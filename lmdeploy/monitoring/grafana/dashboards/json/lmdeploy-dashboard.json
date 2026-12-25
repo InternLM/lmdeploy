@@ -1,7 +1,7 @@
 {
   "uid": "lmdeploy-dashboard",
   "title": "LMDeploy",
-  "description": "按部署组和模型查看 Worker 趋势。PD 输入和输出分开统计，Hybrid 使用单池。DP 实例筛选所有面板，榜单池仅控制双榜。必须配置 pd_group 与 pd_role。",
+  "description": "Worker metrics by deployment and model. Split deployments use Prefill for input and Decode for output. Hybrid workers handle both stages. DP Instance filters every panel. Ranking Pool affects only rankings. Scrape targets require pd_group and pd_role labels.",
   "editable": true,
   "graphTooltip": 1,
   "schemaVersion": 39,
@@ -18,7 +18,7 @@
   },
   "links": [
     {
-      "title": "Mooncake Store 详情",
+      "title": "Mooncake Store Details",
       "type": "link",
       "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&${instance:queryparam}",
       "targetBlank": false,
@@ -46,7 +46,7 @@
       },
       {
         "name": "pd_group",
-        "label": "部署组",
+        "label": "Deployment",
         "type": "query",
         "datasource": {
           "type": "prometheus",
@@ -66,7 +66,7 @@
       },
       {
         "name": "model_name",
-        "label": "模型",
+        "label": "Model",
         "type": "query",
         "datasource": {
           "type": "prometheus",
@@ -86,7 +86,7 @@
       },
       {
         "name": "instance",
-        "label": "DP 实例（全局）",
+        "label": "DP Instance",
         "type": "query",
         "datasource": {
           "type": "prometheus",
@@ -108,11 +108,11 @@
           "value": "$__all"
         },
         "regex": "/dp_choice=\"(?<text>[^\"]* · (?<value>[^\"]+))\"/",
-        "description": "按角色、DP 编号和抓取地址选择。默认全部。仅选 Prefill 或 Decode 时，另一侧指标无数据。"
+        "description": "Filter all panels by role, data parallel rank and scrape address. All instances are selected by default. Select both Prefill and Decode instances to see both stages."
       },
       {
         "name": "window",
-        "label": "统计窗口",
+        "label": "Rate Window",
         "type": "custom",
         "options": [
           {
@@ -140,7 +140,7 @@
       },
       {
         "name": "pool",
-        "label": "榜单池",
+        "label": "Ranking Pool",
         "type": "query",
         "datasource": {
           "type": "prometheus",
@@ -160,7 +160,7 @@
       },
       {
         "name": "load",
-        "label": "负载排序",
+        "label": "Rank By",
         "type": "custom",
         "options": [
           {
@@ -174,7 +174,7 @@
             "selected": false
           },
           {
-            "text": "完成速率 req/s",
+            "text": "Successful req/s",
             "value": "2",
             "selected": false
           }
@@ -184,7 +184,7 @@
           "value": "0",
           "selected": true
         },
-        "query": "Waiting : 0, Running : 1, 完成速率 req/s : 2"
+        "query": "Waiting : 0, Running : 1, Successful req/s : 2"
       }
     ]
   },
@@ -192,7 +192,7 @@
     {
       "id": 1,
       "type": "row",
-      "title": "01   服务总览   /   Worker 口径",
+      "title": "01   Service Overview   /   Worker Metrics",
       "collapsed": false,
       "panels": [],
       "gridPos": {
@@ -205,8 +205,8 @@
     {
       "id": 100,
       "type": "stat",
-      "title": "采集在线 / 已发现",
-      "description": "在线表示 Prometheus 最近抓取成功。推理进程退出后 API 仍可能响应，请同时查看成功完成和中止率。",
+      "title": "Scrape Targets",
+      "description": "Up counts targets that responded to the latest Prometheus scrape. An API can still respond after its inference engine exits. Check successful requests and aborts as well.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -215,7 +215,7 @@
         {
           "refId": "A",
           "expr": "sum(up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"})",
-          "legendFormat": "在线",
+          "legendFormat": "Up",
           "editorMode": "code",
           "instant": true,
           "range": false,
@@ -228,7 +228,7 @@
         {
           "refId": "B",
           "expr": "count(up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"})",
-          "legendFormat": "发现",
+          "legendFormat": "Total",
           "editorMode": "code",
           "instant": true,
           "range": false,
@@ -284,8 +284,8 @@
     {
       "id": 101,
       "type": "stat",
-      "title": "调度快照陈旧",
-      "description": "最近 45 秒未更新。失联目标同时查看在线数。",
+      "title": "Stale Snapshots",
+      "description": "Workers whose scheduler snapshot is at least 45 seconds old. Check scrape targets for outages.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -350,8 +350,8 @@
     {
       "id": 2,
       "type": "stat",
-      "title": "成功完成",
-      "description": "PD 只计 Decode。入口重试和 Prefill 失败请在入口单独统计。",
+      "title": "Successful Requests",
+      "description": "Successful requests per second on Decode or Hybrid. Check the router for retries and Prefill failures.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -416,8 +416,8 @@
     {
       "id": 102,
       "type": "stat",
-      "title": "错误率 / 中止率",
-      "description": "输出侧 error、abort 分别占全部终态的比例。引擎退出可能表现为中止。主动取消见各池异常终态。",
+      "title": "Error and Abort Rates",
+      "description": "Errors and aborts as separate shares of all terminal outcomes on Decode or Hybrid workers. An engine exit can cause aborts. See the outcome breakdown by pool for cancellations.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -426,7 +426,7 @@
         {
           "refId": "A",
           "expr": "(sum(rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\",outcome=\"error\"}[$window]))) / ((sum(rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
-          "legendFormat": "错误",
+          "legendFormat": "Error",
           "editorMode": "code",
           "instant": true,
           "range": false,
@@ -439,7 +439,7 @@
         {
           "refId": "B",
           "expr": "(sum(rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\",outcome=\"abort\"}[$window]))) / ((sum(rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
-          "legendFormat": "中止",
+          "legendFormat": "Abort",
           "editorMode": "code",
           "instant": true,
           "range": false,
@@ -497,8 +497,8 @@
     {
       "id": 7,
       "type": "stat",
-      "title": "TTFT · P99",
-      "description": "",
+      "title": "TTFT (P99)",
+      "description": "99th percentile of worker time to first token on Prefill or Hybrid workers.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -563,8 +563,8 @@
     {
       "id": 103,
       "type": "stat",
-      "title": "请求 TPOT · P99",
-      "description": "",
+      "title": "Request TPOT (P99)",
+      "description": "99th percentile of time per output token across completed requests on Decode or Hybrid workers.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -629,8 +629,8 @@
     {
       "id": 104,
       "type": "stat",
-      "title": "逻辑输入",
-      "description": "",
+      "title": "Input Throughput",
+      "description": "Prompt tokens processed per second, including cached tokens.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -695,8 +695,8 @@
     {
       "id": 3,
       "type": "stat",
-      "title": "输出吞吐",
-      "description": "",
+      "title": "Output Throughput",
+      "description": "Tokens generated per second, including work on requests that are later canceled.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -761,8 +761,8 @@
     {
       "id": 105,
       "type": "stat",
-      "title": "等待调度",
-      "description": "",
+      "title": "Waiting Requests",
+      "description": "Requests waiting for scheduling in each pool. Decode includes requests waiting for KV transfer.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -827,8 +827,8 @@
     {
       "id": 4,
       "type": "stat",
-      "title": "最高 KV 占用",
-      "description": "",
+      "title": "Max KV Cache Usage",
+      "description": "Highest current KV cache utilization among reachable workers with fresh scheduler snapshots.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -894,8 +894,8 @@
     {
       "id": 5,
       "type": "stat",
-      "title": "总复用率",
-      "description": "输入侧本地与 Store 贡献之和。无来源归因时按完成请求的缓存 token / 输入 token 计算。",
+      "title": "Prefix Cache Hit Rate",
+      "description": "Share of input tokens reused locally or from Store. Without source data, this uses the cached share of prompt tokens in completed requests.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -961,8 +961,8 @@
     {
       "id": 6,
       "type": "stat",
-      "title": "MTP 接受率",
-      "description": "",
+      "title": "MTP Acceptance Rate",
+      "description": "Fraction of draft tokens accepted during multi-token prediction (MTP).",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1028,7 +1028,7 @@
     {
       "id": 32,
       "type": "row",
-      "title": "02   性能与等待   /   输入侧取 Prefill 或 Hybrid，输出侧取 Decode 或 Hybrid",
+      "title": "02   Request Latency   /   Input on Prefill or Hybrid, Output on Decode or Hybrid",
       "collapsed": false,
       "panels": [],
       "gridPos": {
@@ -1041,8 +1041,8 @@
     {
       "id": 33,
       "type": "timeseries",
-      "title": "输入侧 · TTFT",
-      "description": "获取 handle 后到首个非空响应。客户端网络和前置排队另计。",
+      "title": "Time to First Token (TTFT) Over Time",
+      "description": "Time from dispatch after API handle acquisition to the first nonempty worker response. Excludes client network time, routing and earlier queueing.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1266,8 +1266,8 @@
     {
       "id": 61,
       "type": "timeseries",
-      "title": "输出侧 · 请求级 TPOT",
-      "description": "每个完成请求只观察一次。至少需要两个生成 token 和可靠的首尾时间。",
+      "title": "Time per Output Token (TPOT) by Request",
+      "description": "For each completed request, divide the time between the first and last generated tokens by the output length minus one. Requires at least two tokens and valid timestamps.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1491,8 +1491,8 @@
     {
       "id": 30,
       "type": "timeseries",
-      "title": "输入侧 · 引擎排队 Queue",
-      "description": "首次入队至首次本地调度。PD 接收排队在调度详情中单列。",
+      "title": "Request Queue Time",
+      "description": "Time from the first engine enqueue to the first local scheduling decision. See the scheduling section for the separate PD receive queue.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1716,8 +1716,8 @@
     {
       "id": 34,
       "type": "timeseries",
-      "title": "输出侧 · 请求 E2E（Worker）",
-      "description": "不含获取 API handle 的等待与前置路由。",
+      "title": "Worker E2E Latency Over Time",
+      "description": "End-to-end time on the Decode or Hybrid worker after handle acquisition. Excludes routing and any work on a separate Prefill worker.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1941,8 +1941,8 @@
     {
       "id": 106,
       "type": "timeseries",
-      "title": "输入侧 · API handle 等待",
-      "description": "",
+      "title": "API Handle Wait Time",
+      "description": "Time spent acquiring an ordinary API request handle. Includes successful acquisitions only.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -2166,8 +2166,8 @@
     {
       "id": 37,
       "type": "timeseries",
-      "title": "输入侧 · Prefill 计算阶段",
-      "description": "",
+      "title": "Prefill Latency",
+      "description": "Time from first local scheduling to the first generated token on Prefill or Hybrid workers.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -2391,7 +2391,7 @@
     {
       "id": 107,
       "type": "row",
-      "title": "更多阶段与区间统计   /   TPOT、样本量与 Decode 接管",
+      "title": "Latency by Stage and Time Range",
       "collapsed": false,
       "panels": [],
       "gridPos": {
@@ -2404,8 +2404,8 @@
     {
       "id": 62,
       "type": "timeseries",
-      "title": "输出侧 · TPOT 均值",
-      "description": "",
+      "title": "Average TPOT",
+      "description": "The request average gives each eligible request equal weight. The token average divides total decode time by the number of output tokens after the first token of each request.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -2414,7 +2414,7 @@
         {
           "refId": "A",
           "expr": "(sum(rate(lmdeploy:request_tpot_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_tpot_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
-          "legendFormat": "请求等权",
+          "legendFormat": "Request-weighted",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -2427,7 +2427,7 @@
         {
           "refId": "B",
           "expr": "(sum(rate(lmdeploy:request_tpot_decode_seconds_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_tpot_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
-          "legendFormat": "Token 加权",
+          "legendFormat": "Token-weighted",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -2492,8 +2492,8 @@
     {
       "id": 38,
       "type": "timeseries",
-      "title": "输出侧 · Decode 阶段耗时",
-      "description": "",
+      "title": "Decode Latency",
+      "description": "Time from the first generated token to request completion on the output worker.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -2717,8 +2717,8 @@
     {
       "id": 39,
       "type": "timeseries",
-      "title": "输入侧 · Worker 推理耗时",
-      "description": "",
+      "title": "Inference Latency on Input Workers",
+      "description": "Time from first local scheduling to request completion on Prefill or Hybrid workers.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -2942,8 +2942,8 @@
     {
       "id": 108,
       "type": "timeseries",
-      "title": "仅 PD · Decode 接管至首输出",
-      "description": "",
+      "title": "Decode Handoff to First Output (PD)",
+      "description": "Time from dispatch on the Decode worker to its first output in a split deployment.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3167,8 +3167,8 @@
     {
       "id": 109,
       "type": "stat",
-      "title": "区间均值 · 整段时间",
-      "description": "",
+      "title": "Average Latency over the Selected Range",
+      "description": "Mean worker latency across the entire selected range. TTFT uses input workers. Request TPOT and worker E2E use output workers.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3259,8 +3259,8 @@
     {
       "id": 110,
       "type": "stat",
-      "title": "区间样本量 · 整段时间",
-      "description": "按所选时间段用 increase 估算并取整。抓取间隔和区间边界会影响结果，精确核对请看计数器差值。",
+      "title": "Latency Samples over the Selected Range",
+      "description": "Prometheus estimates the count over the selected time range with increase(). Grafana rounds the result. Scrape timing can affect the estimate. For exact counts, compare counter values at both boundaries.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3352,7 +3352,7 @@
     {
       "id": 8,
       "type": "row",
-      "title": "03   KV Cache   /   当前占用、历史峰值与实例分布",
+      "title": "03   KV Cache   /   Usage, Hit Rates and Instance Rankings",
       "collapsed": false,
       "panels": [],
       "gridPos": {
@@ -3365,8 +3365,8 @@
     {
       "id": 9,
       "type": "bargauge",
-      "title": "当前占用 · 容量加权与池内最高",
-      "description": "",
+      "title": "Current KV Cache Usage",
+      "description": "Pool usage is weighted by block capacity. Max is the highest individual utilization at each point in time. If active block tracking is disabled, usage counts allocated blocks. Use consistent block sizes and accounting modes within a pool.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3375,7 +3375,7 @@
         {
           "refId": "A",
           "expr": "(sum by (pd_role)((lmdeploy:kv_cache_blocks{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\",kind=\"active\"} or ignoring(kind) lmdeploy:kv_cache_blocks{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\",kind=\"allocated\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) < 45))) / ((sum by (pd_role)((lmdeploy:kv_cache_blocks{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\",kind=\"capacity\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) < 45))) > 0)",
-          "legendFormat": "{{pd_role}} · 整体",
+          "legendFormat": "{{pd_role}} · Pool",
           "editorMode": "code",
           "instant": true,
           "range": false,
@@ -3388,7 +3388,7 @@
         {
           "refId": "B",
           "expr": "max by (pd_role)((lmdeploy:gpu_cache_usage_perc{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) < 45))",
-          "legendFormat": "{{pd_role}} · 最高",
+          "legendFormat": "{{pd_role}} · Max",
           "editorMode": "code",
           "instant": true,
           "range": false,
@@ -3449,8 +3449,8 @@
     {
       "id": 12,
       "type": "bargauge",
-      "title": "当前命中率 · 输入侧",
-      "description": "总命中和本地以已归因输入为分母。Store 条件命中 = Store 匹配 token / 扣除本地前缀后查询的 token，不含 PD 导入，无查询时留空。输入 1000，本地复用 600，Store 匹配并复用 200，分别为 80%、60%、50%。匹配后加载失败仍计入 Store 匹配，但不计入实际复用。无来源归因时总命中回退到完成请求的缓存占比。",
+      "title": "Current Prefix Cache Hit Rates · Prefill and Hybrid",
+      "description": "Overall and local rates use all input tokens with a known source. The Store rate divides matched tokens by tokens queried after local reuse, excluding PD imports. For 1,000 input tokens with 600 local hits and 200 more tokens matched and loaded from Store, the rates are 80% overall, 60% local and 50% for Store. A failed load still counts as a match. The Store rate is blank without queries. If source data is missing, the overall rate uses the cached share of completed prompts.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3459,7 +3459,7 @@
         {
           "refId": "A",
           "expr": "((sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"local\"}[$window])) + sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"store\"}[$window]))) / ((sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)) or ((sum(rate(lmdeploy:request_cached_tokens_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_prompt_tokens_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0))",
-          "legendFormat": "总命中",
+          "legendFormat": "Overall",
           "editorMode": "code",
           "instant": true,
           "range": false,
@@ -3472,7 +3472,7 @@
         {
           "refId": "B",
           "expr": "(sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"local\"}[$window]))) / ((sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
-          "legendFormat": "本地",
+          "legendFormat": "Local",
           "editorMode": "code",
           "instant": true,
           "range": false,
@@ -3485,7 +3485,7 @@
         {
           "refId": "C",
           "expr": "(sum(rate(lmdeploy:mooncake_store_matched_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_query_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
-          "legendFormat": "Store 条件命中",
+          "legendFormat": "Store (conditional)",
           "editorMode": "code",
           "instant": true,
           "range": false,
@@ -3546,8 +3546,8 @@
     {
       "id": 10,
       "type": "timeseries",
-      "title": "KV 占用率 · 按池",
-      "description": "整体按块容量加权，最高取每个时刻的单实例峰值。关闭活跃块采集时使用已分配块。同池应统一块规格与统计模式。",
+      "title": "KV Cache Usage by Pool Over Time",
+      "description": "Pool usage is weighted by block capacity. Max is the highest individual utilization at each point in time. If active block tracking is disabled, usage counts allocated blocks. Use consistent block sizes and accounting modes within a pool.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3556,7 +3556,7 @@
         {
           "refId": "A",
           "expr": "(sum by (pd_role)((lmdeploy:kv_cache_blocks{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\",kind=\"active\"} or ignoring(kind) lmdeploy:kv_cache_blocks{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\",kind=\"allocated\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) < 45))) / ((sum by (pd_role)((lmdeploy:kv_cache_blocks{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\",kind=\"capacity\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) < 45))) > 0)",
-          "legendFormat": "{{pd_role}} · 整体",
+          "legendFormat": "{{pd_role}} · Pool",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -3569,7 +3569,7 @@
         {
           "refId": "B",
           "expr": "max by (pd_role)((lmdeploy:gpu_cache_usage_perc{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) < 45))",
-          "legendFormat": "{{pd_role}} · 最高",
+          "legendFormat": "{{pd_role}} · Max",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -3635,8 +3635,8 @@
     {
       "id": 56,
       "type": "timeseries",
-      "title": "前缀缓存命中率 · 输入侧",
-      "description": "总命中和本地以已归因输入为分母。Store 条件命中 = Store 匹配 token / 扣除本地前缀后查询的 token，不含 PD 导入，无查询时留空。输入 1000，本地复用 600，Store 匹配并复用 200，分别为 80%、60%、50%。匹配后加载失败仍计入 Store 匹配，但不计入实际复用。无来源归因时总命中回退到完成请求的缓存占比。",
+      "title": "Prefix Cache Hit Rates · Prefill and Hybrid",
+      "description": "Overall and local rates use all input tokens with a known source. The Store rate divides matched tokens by tokens queried after local reuse, excluding PD imports. For 1,000 input tokens with 600 local hits and 200 more tokens matched and loaded from Store, the rates are 80% overall, 60% local and 50% for Store. A failed load still counts as a match. The Store rate is blank without queries. If source data is missing, the overall rate uses the cached share of completed prompts.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3645,7 +3645,7 @@
         {
           "refId": "A",
           "expr": "((sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"local\"}[$window])) + sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"store\"}[$window]))) / ((sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)) or ((sum(rate(lmdeploy:request_cached_tokens_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_prompt_tokens_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0))",
-          "legendFormat": "总命中",
+          "legendFormat": "Overall",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -3658,7 +3658,7 @@
         {
           "refId": "B",
           "expr": "(sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"local\"}[$window]))) / ((sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
-          "legendFormat": "本地",
+          "legendFormat": "Local",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -3671,7 +3671,7 @@
         {
           "refId": "C",
           "expr": "(sum(rate(lmdeploy:mooncake_store_matched_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_query_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
-          "legendFormat": "Store 条件命中",
+          "legendFormat": "Store (conditional)",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -3735,7 +3735,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "总命中"
+              "options": "Overall"
             },
             "properties": [
               {
@@ -3750,7 +3750,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "本地"
+              "options": "Local"
             },
             "properties": [
               {
@@ -3765,7 +3765,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "Store 条件命中"
+              "options": "Store (conditional)"
             },
             "properties": [
               {
@@ -3783,8 +3783,8 @@
     {
       "id": 170,
       "type": "timeseries",
-      "title": "前缀缓存命中率 · Decode",
-      "description": "仅 PD。成功接收的前缀 token 中，已在 Decode 本地缓存的占比与从 Prefill 补齐的占比之和为 100%。接收成功率按终态请求数计算。没有接收样本时留空。",
+      "title": "Prefix Cache Hit Rate · Decode",
+      "description": "Split deployments only. Among successfully received prefix tokens, the shares already cached on Decode and fetched from Prefill add up to 100%. Receive success is the share of receive requests that succeeded across all terminal outcomes. The panel is blank without receive samples.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3793,7 +3793,7 @@
         {
           "refId": "A",
           "expr": "(sum(rate(lmdeploy:pd_receive_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",source=\"local\"}[$window]))) / ((sum(rate(lmdeploy:pd_receive_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) > 0)",
-          "legendFormat": "本地命中",
+          "legendFormat": "Local hits",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -3806,7 +3806,7 @@
         {
           "refId": "B",
           "expr": "(sum(rate(lmdeploy:pd_receive_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",source=\"remote\"}[$window]))) / ((sum(rate(lmdeploy:pd_receive_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) > 0)",
-          "legendFormat": "Prefill 补齐",
+          "legendFormat": "From Prefill",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -3819,7 +3819,7 @@
         {
           "refId": "C",
           "expr": "(sum(rate(lmdeploy:pd_receives_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",outcome=\"success\"}[$window]))) / ((sum(rate(lmdeploy:pd_receives_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) > 0)",
-          "legendFormat": "接收成功率（请求）",
+          "legendFormat": "Receive success (requests)",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -3885,8 +3885,8 @@
     {
       "id": 11,
       "type": "bargauge",
-      "title": "$pool · KV 占用 最高 5",
-      "description": "有效实例少于 10 时两榜可能重叠。 取时间范围终点。只保留在线且调度快照不超过 45 秒的实例。",
+      "title": "$pool · Top 5 by KV Cache Usage",
+      "description": "The two lists can overlap when fewer than ten instances qualify. Rankings use the end of the selected range. Only reachable instances with scheduler snapshots less than 45 seconds old qualify.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3951,7 +3951,7 @@
           "max": 1,
           "links": [
             {
-              "title": "查看实例趋势",
+              "title": "View Instance Trends",
               "url": "/d/lmdeploy-dashboard/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&var-pool=${pool}&var-instance=${__field.labels.instance:percentencode}&viewPanel=168",
               "targetBlank": true
             }
@@ -3963,8 +3963,8 @@
     {
       "id": 111,
       "type": "bargauge",
-      "title": "$pool · KV 占用 最低 5",
-      "description": "有效实例少于 10 时两榜可能重叠。 取时间范围终点。只保留在线且调度快照不超过 45 秒的实例。",
+      "title": "$pool · Bottom 5 by KV Cache Usage",
+      "description": "The two lists can overlap when fewer than ten instances qualify. Rankings use the end of the selected range. Only reachable instances with scheduler snapshots less than 45 seconds old qualify.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4029,7 +4029,7 @@
           "max": 1,
           "links": [
             {
-              "title": "查看实例趋势",
+              "title": "View Instance Trends",
               "url": "/d/lmdeploy-dashboard/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&var-pool=${pool}&var-instance=${__field.labels.instance:percentencode}&viewPanel=168",
               "targetBlank": true
             }
@@ -4041,7 +4041,7 @@
     {
       "id": 41,
       "type": "row",
-      "title": "04   吞吐与负载   /   请求量、并发与排队",
+      "title": "04   Throughput and Load   /   Request Rates, Concurrency and Queues",
       "collapsed": false,
       "panels": [],
       "gridPos": {
@@ -4054,8 +4054,8 @@
     {
       "id": 42,
       "type": "timeseries",
-      "title": "输入侧 · 逻辑输入与实际计算",
-      "description": "",
+      "title": "Input Token Throughput",
+      "description": "Prompt tokens include cache hits. Computed tokens count actual prefill work, including recomputation.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4064,7 +4064,7 @@
         {
           "refId": "A",
           "expr": "sum(rate(lmdeploy:prompt_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))",
-          "legendFormat": "逻辑输入",
+          "legendFormat": "Prompt tokens",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -4077,7 +4077,7 @@
         {
           "refId": "B",
           "expr": "sum(rate(lmdeploy:prefill_computed_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))",
-          "legendFormat": "实际计算",
+          "legendFormat": "Computed tokens",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -4142,8 +4142,8 @@
     {
       "id": 112,
       "type": "timeseries",
-      "title": "输出侧 · 生成吞吐",
-      "description": "",
+      "title": "Output Token Throughput",
+      "description": "Tokens generated per second on Decode or Hybrid workers.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4152,7 +4152,7 @@
         {
           "refId": "A",
           "expr": "sum(rate(lmdeploy:generation_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))",
-          "legendFormat": "输出",
+          "legendFormat": "Generated tokens",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -4217,8 +4217,8 @@
     {
       "id": 43,
       "type": "timeseries",
-      "title": "输出侧 · 请求到达与完成",
-      "description": "",
+      "title": "Request Rates on Output Workers",
+      "description": "Starts and completions per second. Outcomes include successes, errors, aborts and cancellations.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4227,7 +4227,7 @@
         {
           "refId": "A",
           "expr": "sum(rate(lmdeploy:requests_started_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))",
-          "legendFormat": "到达",
+          "legendFormat": "Started",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -4240,7 +4240,7 @@
         {
           "refId": "B",
           "expr": "sum(rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\",outcome=\"success\"}[$window]))",
-          "legendFormat": "成功完成",
+          "legendFormat": "Successful",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -4253,7 +4253,7 @@
         {
           "refId": "C",
           "expr": "sum(rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))",
-          "legendFormat": "全部终态",
+          "legendFormat": "All outcomes",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -4318,8 +4318,8 @@
     {
       "id": 113,
       "type": "timeseries",
-      "title": "各池 · 异常终态 / $window",
-      "description": "按 Worker 角色分别统计 error、abort 和 cancel。同一个 PD 请求可能在两侧留下记录。",
+      "title": "Errors, Aborts and Cancellations by Pool / $window",
+      "description": "Counts each outcome by worker role. The same request can appear in both Prefill and Decode.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4393,8 +4393,8 @@
     {
       "id": 29,
       "type": "timeseries",
-      "title": "Running · 正在执行",
-      "description": "",
+      "title": "Running Requests",
+      "description": "Requests currently running on the selected workers in each pool.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4468,8 +4468,8 @@
     {
       "id": 114,
       "type": "timeseries",
-      "title": "Waiting · 等待调度",
-      "description": "Decode 等待包含 PD 排队、接收中及已就绪请求。",
+      "title": "Waiting Requests",
+      "description": "Decode includes requests queued for KV transfer, receiving KV or ready to resume.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4543,8 +4543,8 @@
     {
       "id": 115,
       "type": "bargauge",
-      "title": "$pool · ${load:text} 最高 5",
-      "description": "按最近 5 min 的平均请求数或成功完成速率排名。 取时间范围终点。只保留在线且调度快照不超过 45 秒的实例。",
+      "title": "$pool · Top 5 by ${load:text}",
+      "description": "Rank by average request count or successful requests per second over the last five minutes. Rankings use the end of the selected range. Only reachable instances with scheduler snapshots less than 45 seconds old qualify.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4608,7 +4608,7 @@
           },
           "links": [
             {
-              "title": "查看实例趋势",
+              "title": "View Instance Trends",
               "url": "/d/lmdeploy-dashboard/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&var-pool=${pool}&var-instance=${__field.labels.instance:percentencode}&viewPanel=169",
               "targetBlank": true
             }
@@ -4620,8 +4620,8 @@
     {
       "id": 116,
       "type": "bargauge",
-      "title": "$pool · ${load:text} 最低 5",
-      "description": "按最近 5 min 的平均请求数或成功完成速率排名。 取时间范围终点。只保留在线且调度快照不超过 45 秒的实例。",
+      "title": "$pool · Bottom 5 by ${load:text}",
+      "description": "Rank by average request count or successful requests per second over the last five minutes. Rankings use the end of the selected range. Only reachable instances with scheduler snapshots less than 45 seconds old qualify.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4685,7 +4685,7 @@
           },
           "links": [
             {
-              "title": "查看实例趋势",
+              "title": "View Instance Trends",
               "url": "/d/lmdeploy-dashboard/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&var-pool=${pool}&var-instance=${__field.labels.instance:percentencode}&viewPanel=169",
               "targetBlank": true
             }
@@ -4697,7 +4697,7 @@
     {
       "id": 27,
       "type": "row",
-      "title": "05   调度细节   /   等待层级与资源压力",
+      "title": "05   Scheduling   /   Queueing and Resource Pressure",
       "collapsed": false,
       "panels": [],
       "gridPos": {
@@ -4710,8 +4710,8 @@
     {
       "id": 28,
       "type": "timeseries",
-      "title": "API 已派发",
-      "description": "",
+      "title": "Dispatched API Requests",
+      "description": "Active API requests already sent to the engine.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4785,8 +4785,8 @@
     {
       "id": 117,
       "type": "timeseries",
-      "title": "API 尚未派发",
-      "description": "",
+      "title": "API Requests Awaiting Dispatch",
+      "description": "Active API requests awaiting dispatch to the engine.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4860,8 +4860,8 @@
     {
       "id": 118,
       "type": "timeseries",
-      "title": "API 正在等 handle",
-      "description": "",
+      "title": "Requests Waiting for API Handles",
+      "description": "Pending acquisitions of ordinary API request handles.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4935,8 +4935,8 @@
     {
       "id": 119,
       "type": "timeseries",
-      "title": "最老等待年龄",
-      "description": "",
+      "title": "Oldest Waiting Request by Stage",
+      "description": "Longest current wait across instances in each pool and stage.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -5010,8 +5010,8 @@
     {
       "id": 120,
       "type": "timeseries",
-      "title": "抢占与块驱逐",
-      "description": "",
+      "title": "Preemptions and Block Evictions",
+      "description": "Request preemptions and KV cache blocks evicted per second in each pool.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -5020,7 +5020,7 @@
         {
           "refId": "A",
           "expr": "sum by (pd_role)(rate(lmdeploy:preemptions_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}[$window]))",
-          "legendFormat": "{{pd_role}} · 抢占",
+          "legendFormat": "{{pd_role}} · Preemptions",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -5033,7 +5033,7 @@
         {
           "refId": "B",
           "expr": "sum by (pd_role)(rate(lmdeploy:evicted_blocks_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}[$window]))",
-          "legendFormat": "{{pd_role}} · 驱逐",
+          "legendFormat": "{{pd_role}} · Evicted blocks",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -5098,8 +5098,8 @@
     {
       "id": 121,
       "type": "timeseries",
-      "title": "预填充计算与重算",
-      "description": "",
+      "title": "Prefill Computation and Recomputation",
+      "description": "Total prefill tokens computed per second and the subset computed again.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -5108,7 +5108,7 @@
         {
           "refId": "A",
           "expr": "sum(rate(lmdeploy:prefill_computed_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))",
-          "legendFormat": "计算",
+          "legendFormat": "Computed",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -5121,7 +5121,7 @@
         {
           "refId": "B",
           "expr": "sum(rate(lmdeploy:prefill_recomputed_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))",
-          "legendFormat": "其中重算",
+          "legendFormat": "Recomputed",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -5186,8 +5186,8 @@
     {
       "id": 15,
       "type": "timeseries",
-      "title": "输入复用与缺口",
-      "description": "",
+      "title": "Input Tokens by Cache Source",
+      "description": "Input tokens per second grouped by actual reuse on completed requests with a known cache source.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -5196,7 +5196,7 @@
         {
           "refId": "A",
           "expr": "sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"local\"}[$window]))",
-          "legendFormat": "本地",
+          "legendFormat": "Local",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -5222,7 +5222,7 @@
         {
           "refId": "C",
           "expr": "sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"uncached\"}[$window]))",
-          "legendFormat": "未复用",
+          "legendFormat": "Uncached",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -5285,7 +5285,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "本地"
+              "options": "Local"
             },
             "properties": [
               {
@@ -5318,8 +5318,8 @@
     {
       "id": 60,
       "type": "timeseries",
-      "title": "命中与归因覆盖",
-      "description": "",
+      "title": "Local Cache Hit Rate and Attribution Coverage",
+      "description": "Local hit rate uses tokens checked in the local cache. Coverage is the share of completed prompt tokens attributed to local cache, Store or uncached input.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -5328,7 +5328,7 @@
         {
           "refId": "A",
           "expr": "(sum(rate(lmdeploy:prefix_cache_hits_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:prefix_cache_queries_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
-          "legendFormat": "本地条件命中",
+          "legendFormat": "Local hit rate",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -5341,7 +5341,7 @@
         {
           "refId": "B",
           "expr": "(sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_prompt_tokens_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
-          "legendFormat": "归因覆盖",
+          "legendFormat": "Attribution coverage",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -5407,8 +5407,8 @@
     {
       "id": 122,
       "type": "timeseries",
-      "title": "仅 PD · 接收准入排队",
-      "description": "",
+      "title": "KV Receive Queue Time (PD)",
+      "description": "Time a Decode request waits for admission to receive KV blocks.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -5632,8 +5632,8 @@
     {
       "id": 123,
       "type": "timeseries",
-      "title": "仅 PD · KV 就绪至首次调度",
-      "description": "",
+      "title": "KV Ready to First Scheduling (PD)",
+      "description": "Time from KV readiness to the first scheduling decision on Decode.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -5857,7 +5857,7 @@
     {
       "id": 124,
       "type": "row",
-      "title": "06   Mooncake Store   /   命中、有效带宽与异常",
+      "title": "06   Mooncake Store   /   Hit Rate, Payload Bandwidth and Errors",
       "collapsed": false,
       "panels": [],
       "gridPos": {
@@ -5870,8 +5870,8 @@
     {
       "id": 58,
       "type": "timeseries",
-      "title": "输入侧 · Store 条件命中率",
-      "description": "",
+      "title": "Store Hit Rate After Local Reuse",
+      "description": "Matched tokens divided by tokens queried in Store after local reuse on Prefill or Hybrid workers.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -5880,7 +5880,7 @@
         {
           "refId": "A",
           "expr": "(sum(rate(lmdeploy:mooncake_store_matched_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_query_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
-          "legendFormat": "匹配 / 查询",
+          "legendFormat": "Matched / queried",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -5899,7 +5899,7 @@
       },
       "links": [
         {
-          "title": "Mooncake Store 详情",
+          "title": "Mooncake Store Details",
           "type": "link",
           "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&${instance:queryparam}",
           "targetBlank": false,
@@ -5954,8 +5954,8 @@
     {
       "id": 125,
       "type": "timeseries",
-      "title": "加载回退 / $window",
-      "description": "",
+      "title": "Load Fallbacks / $window",
+      "description": "Store loads that fell back to local processing, grouped by reason.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -5983,7 +5983,7 @@
       },
       "links": [
         {
-          "title": "Mooncake Store 详情",
+          "title": "Mooncake Store Details",
           "type": "link",
           "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&${instance:queryparam}",
           "targetBlank": false,
@@ -6037,8 +6037,8 @@
     {
       "id": 126,
       "type": "timeseries",
-      "title": "有效读写带宽",
-      "description": "",
+      "title": "Read and Write Bandwidth",
+      "description": "Payload bytes successfully read or written per second by worker role and Store operation.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -6066,7 +6066,7 @@
       },
       "links": [
         {
-          "title": "Mooncake Store 详情",
+          "title": "Mooncake Store Details",
           "type": "link",
           "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&${instance:queryparam}",
           "targetBlank": false,
@@ -6106,7 +6106,7 @@
           },
           "links": [
             {
-              "title": "查看该池与操作的错误和时延",
+              "title": "View Errors and Latency for This Pool and Operation",
               "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&${instance:queryparam}&var-store_role=${__field.labels.pd_role}&var-operation=${__field.labels.operation}",
               "targetBlank": true
             }
@@ -6127,8 +6127,8 @@
     {
       "id": 127,
       "type": "timeseries",
-      "title": "异常调用 / $window",
-      "description": "",
+      "title": "Failed and Partially Failed RPCs / $window",
+      "description": "RPCs with a partial failure, error or timeout. Each batch counts once.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -6156,7 +6156,7 @@
       },
       "links": [
         {
-          "title": "Mooncake Store 详情",
+          "title": "Mooncake Store Details",
           "type": "link",
           "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&${instance:queryparam}",
           "targetBlank": false,
@@ -6196,7 +6196,7 @@
           },
           "links": [
             {
-              "title": "查看该池与操作的错误和时延",
+              "title": "View Errors and Latency for This Pool and Operation",
               "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&${instance:queryparam}&var-store_role=${__field.labels.pd_role}&var-operation=${__field.labels.operation}",
               "targetBlank": true
             }
@@ -6217,8 +6217,8 @@
     {
       "id": 128,
       "type": "timeseries",
-      "title": "Store RPC · P95",
-      "description": "",
+      "title": "Store RPC Latency (P95)",
+      "description": "95th percentile of worker RPC duration by pool and Store operation.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -6246,7 +6246,7 @@
       },
       "links": [
         {
-          "title": "Mooncake Store 详情",
+          "title": "Mooncake Store Details",
           "type": "link",
           "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&${instance:queryparam}",
           "targetBlank": false,
@@ -6286,7 +6286,7 @@
           },
           "links": [
             {
-              "title": "查看该池与操作的错误和时延",
+              "title": "View Errors and Latency for This Pool and Operation",
               "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&${instance:queryparam}&var-store_role=${__field.labels.pd_role}&var-operation=${__field.labels.operation}",
               "targetBlank": true
             }
@@ -6307,8 +6307,8 @@
     {
       "id": 129,
       "type": "timeseries",
-      "title": "待完成保存",
-      "description": "",
+      "title": "Pending Saves",
+      "description": "Save operations that the scheduler is still tracking in each pool.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -6336,7 +6336,7 @@
       },
       "links": [
         {
-          "title": "Mooncake Store 详情",
+          "title": "Mooncake Store Details",
           "type": "link",
           "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&${instance:queryparam}",
           "targetBlank": false,
@@ -6390,7 +6390,7 @@
     {
       "id": 130,
       "type": "row",
-      "title": "07   Mooncake PD   /   仅适用于 Prefill、Decode 分离部署",
+      "title": "07   Mooncake KV Transfer   /   Disaggregated Prefill and Decode Only",
       "collapsed": false,
       "panels": [],
       "gridPos": {
@@ -6403,8 +6403,8 @@
     {
       "id": 131,
       "type": "timeseries",
-      "title": "P · 源端持有",
-      "description": "",
+      "title": "Prefill · Outstanding KV Exports",
+      "description": "KV exports still held by Prefill and the subset claimed by Decode.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -6413,7 +6413,7 @@
         {
           "refId": "A",
           "expr": "sum(lmdeploy:pd_exports{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"})",
-          "legendFormat": "未释放",
+          "legendFormat": "Outstanding",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -6426,7 +6426,7 @@
         {
           "refId": "B",
           "expr": "sum(lmdeploy:pd_grants{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"})",
-          "legendFormat": "已领取",
+          "legendFormat": "Claimed",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -6491,8 +6491,8 @@
     {
       "id": 132,
       "type": "timeseries",
-      "title": "D · 接收三态",
-      "description": "",
+      "title": "Decode · Requests by Receive Stage",
+      "description": "Requests waiting for admission, receiving KV blocks or ready to resume. All three count as waiting requests.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -6501,7 +6501,7 @@
         {
           "refId": "A",
           "expr": "sum(lmdeploy:num_pd_requests_queued{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"})",
-          "legendFormat": "排队",
+          "legendFormat": "Queued",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -6514,7 +6514,7 @@
         {
           "refId": "B",
           "expr": "sum(lmdeploy:num_pd_requests_receiving{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"})",
-          "legendFormat": "传输中",
+          "legendFormat": "Receiving",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -6527,7 +6527,7 @@
         {
           "refId": "C",
           "expr": "sum(lmdeploy:num_pd_requests_ready{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"})",
-          "legendFormat": "就绪",
+          "legendFormat": "Ready",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -6592,8 +6592,8 @@
     {
       "id": 133,
       "type": "timeseries",
-      "title": "P · 发布至首次领取",
-      "description": "",
+      "title": "Prefill · Time to First Claim",
+      "description": "Time from publication of a KV export until a Decode worker first claims it.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -6817,8 +6817,8 @@
     {
       "id": 134,
       "type": "timeseries",
-      "title": "D · 接收至可用",
-      "description": "",
+      "title": "Decode · Time to KV Readiness",
+      "description": "Time from receive admission until the imported KV blocks are ready for scheduling.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -7042,8 +7042,8 @@
     {
       "id": 135,
       "type": "timeseries",
-      "title": "P · 持有至释放",
-      "description": "",
+      "title": "Prefill · KV Export Hold Time",
+      "description": "Time from export publication until Prefill releases the held KV blocks.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -7267,8 +7267,8 @@
     {
       "id": 136,
       "type": "timeseries",
-      "title": "D · 跨 rank 传输耗时",
-      "description": "",
+      "title": "Decode · Cross-Rank Transfer Latency",
+      "description": "Elapsed time for completed transfers with at least one data segment.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -7492,8 +7492,8 @@
     {
       "id": 137,
       "type": "timeseries",
-      "title": "P · 发布与释放",
-      "description": "",
+      "title": "Prefill · KV Exports and Releases",
+      "description": "KV exports published and released per second. Releases are grouped by reason.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -7502,7 +7502,7 @@
         {
           "refId": "A",
           "expr": "sum(rate(lmdeploy:pd_exports_published_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window]))",
-          "legendFormat": "发布",
+          "legendFormat": "Published",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -7515,7 +7515,7 @@
         {
           "refId": "B",
           "expr": "sum by (reason)(rate(lmdeploy:pd_exports_released_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window]))",
-          "legendFormat": "释放 · {{reason}}",
+          "legendFormat": "Released · {{reason}}",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -7580,8 +7580,8 @@
     {
       "id": 138,
       "type": "timeseries",
-      "title": "D · 接收终态 / $window",
-      "description": "",
+      "title": "Decode · Receive Outcomes / $window",
+      "description": "Receive requests that reached a terminal state, grouped by outcome.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -7655,8 +7655,8 @@
     {
       "id": 139,
       "type": "timeseries",
-      "title": "D · 接收来源",
-      "description": "",
+      "title": "Decode · Prefix Tokens by Source",
+      "description": "Prefix tokens per second served from the local cache or transferred from Prefill on successful receives.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -7730,8 +7730,8 @@
     {
       "id": 140,
       "type": "timeseries",
-      "title": "D · 成功传输带宽",
-      "description": "",
+      "title": "Decode · Transfer Bandwidth",
+      "description": "Payload bytes per second from successful KV transfers.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -7740,7 +7740,7 @@
         {
           "refId": "A",
           "expr": "sum(rate(lmdeploy:mooncake_pd_transfer_bytes_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])) / 1048576",
-          "legendFormat": "有效载荷",
+          "legendFormat": "Payload",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -7805,8 +7805,8 @@
     {
       "id": 141,
       "type": "timeseries",
-      "title": "D · 接收失败 / $window",
-      "description": "",
+      "title": "Decode · Receive Failures / $window",
+      "description": "KV handoff failures grouped by the reason reported by Decode.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -7880,8 +7880,8 @@
     {
       "id": 142,
       "type": "timeseries",
-      "title": "D · 原生传输终态 / $window",
-      "description": "",
+      "title": "Decode · Native Transfer Outcomes / $window",
+      "description": "Transfer results reported by the native Mooncake backend, grouped by status.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -7955,8 +7955,8 @@
     {
       "id": 143,
       "type": "timeseries",
-      "title": "D · 未结束请求年龄",
-      "description": "",
+      "title": "Decode · Oldest Pending Receive by Stage",
+      "description": "Longest time a pending request has spent in each receive stage across the selected Decode workers.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -7965,7 +7965,7 @@
         {
           "refId": "A",
           "expr": "max(lmdeploy:pd_oldest_queued_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"})",
-          "legendFormat": "排队",
+          "legendFormat": "Queued",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -7978,7 +7978,7 @@
         {
           "refId": "B",
           "expr": "max(lmdeploy:pd_oldest_receiving_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"})",
-          "legendFormat": "传输",
+          "legendFormat": "Receiving",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -7991,7 +7991,7 @@
         {
           "refId": "C",
           "expr": "max(lmdeploy:pd_oldest_quarantine_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"})",
-          "legendFormat": "隔离",
+          "legendFormat": "Quarantined",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -8056,8 +8056,8 @@
     {
       "id": 144,
       "type": "timeseries",
-      "title": "P · 最老未释放年龄",
-      "description": "",
+      "title": "Prefill · Oldest Outstanding Export",
+      "description": "Age of the oldest unreleased KV export across the selected Prefill workers.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -8066,7 +8066,7 @@
         {
           "refId": "A",
           "expr": "max(lmdeploy:pd_oldest_export_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"})",
-          "legendFormat": "持有",
+          "legendFormat": "Age",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -8131,8 +8131,8 @@
     {
       "id": 145,
       "type": "timeseries",
-      "title": "D · 隔离与在途 ticket",
-      "description": "",
+      "title": "Decode · Quarantined Requests and Pending Tickets",
+      "description": "Requests held in quarantine and transfer tickets still awaiting completion.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -8141,7 +8141,7 @@
         {
           "refId": "A",
           "expr": "sum(lmdeploy:pd_quarantined{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"})",
-          "legendFormat": "隔离请求",
+          "legendFormat": "Quarantined requests",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -8154,7 +8154,7 @@
         {
           "refId": "B",
           "expr": "sum(lmdeploy:mooncake_pd_pending_tickets{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"})",
-          "legendFormat": "在途 ticket",
+          "legendFormat": "Pending tickets",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -8219,8 +8219,8 @@
     {
       "id": 146,
       "type": "timeseries",
-      "title": "P · 强制回收 / $window",
-      "description": "",
+      "title": "Prefill · Forced Releases / $window",
+      "description": "Claimed exports that Prefill forcibly released after the receiver lease expired.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -8229,7 +8229,7 @@
         {
           "refId": "A",
           "expr": "sum(increase(lmdeploy:pd_forced_releases_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window]))",
-          "legendFormat": "强制回收",
+          "legendFormat": "Forced releases",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -8294,8 +8294,8 @@
     {
       "id": 147,
       "type": "timeseries",
-      "title": "控制消息",
-      "description": "",
+      "title": "PD Control Message Rate",
+      "description": "Control messages per second by worker role, action and result.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -8369,8 +8369,8 @@
     {
       "id": 148,
       "type": "timeseries",
-      "title": "D · 控制耗时 P95",
-      "description": "",
+      "title": "Decode · Control Latency (P95)",
+      "description": "95th percentile of control message latency by action.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -8444,8 +8444,8 @@
     {
       "id": 149,
       "type": "timeseries",
-      "title": "D · 传输分段数",
-      "description": "",
+      "title": "Decode · Segments per Transfer",
+      "description": "Number of data segments per successful, nonempty KV transfer.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -8669,8 +8669,8 @@
     {
       "id": 150,
       "type": "timeseries",
-      "title": "D · 最慢 rank 计划耗时",
-      "description": "",
+      "title": "Decode · Transfer Planning Time",
+      "description": "Time taken by the slowest rank to plan each successful, nonempty transfer.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -8894,8 +8894,8 @@
     {
       "id": 158,
       "type": "timeseries",
-      "title": "P · 持有的块引用",
-      "description": "",
+      "title": "Prefill · Pinned Block References",
+      "description": "KV block references that Prefill must retain for outstanding exports.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -8904,7 +8904,7 @@
         {
           "refId": "A",
           "expr": "sum(lmdeploy:pd_pinned_block_refs{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"})",
-          "legendFormat": "引用",
+          "legendFormat": "References",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -8969,8 +8969,8 @@
     {
       "id": 159,
       "type": "timeseries",
-      "title": "D · 接收中的请求总数",
-      "description": "",
+      "title": "Decode · In-Flight Receives",
+      "description": "Total receive requests still tracked by the Decode coordinator, including quarantined requests.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -8979,7 +8979,7 @@
         {
           "refId": "A",
           "expr": "sum(lmdeploy:pd_receives_inflight{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"})",
-          "legendFormat": "在途",
+          "legendFormat": "In flight",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -9044,8 +9044,8 @@
     {
       "id": 160,
       "type": "timeseries",
-      "title": "D · 单次成功传输量",
-      "description": "",
+      "title": "Decode · Payload per Transfer",
+      "description": "Payload size in bytes per successful, nonempty KV transfer.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -9269,8 +9269,8 @@
     {
       "id": 161,
       "type": "timeseries",
-      "title": "D · 其他等待",
-      "description": "接收三态均计入 Waiting，不可重复相加。",
+      "title": "Decode · Other Waiting Requests",
+      "description": "Waiting requests after subtracting the queued, receiving and ready counts already included in the total.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -9279,7 +9279,7 @@
         {
           "refId": "A",
           "expr": "sum(lmdeploy:num_requests_waiting{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}) - sum(lmdeploy:num_pd_requests_queued{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}) - sum(lmdeploy:num_pd_requests_receiving{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}) - sum(lmdeploy:num_pd_requests_ready{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"})",
-          "legendFormat": "扣除 PD 三态",
+          "legendFormat": "Outside receive stages",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -9344,7 +9344,7 @@
     {
       "id": 17,
       "type": "row",
-      "title": "08   请求画像与 MTP   /   长度分布、接受率与输出间隔",
+      "title": "08   Request Statistics and MTP   /   Token Counts, Acceptance and Output Timing",
       "collapsed": false,
       "panels": [],
       "gridPos": {
@@ -9357,8 +9357,8 @@
     {
       "id": 44,
       "type": "timeseries",
-      "title": "输入长度",
-      "description": "",
+      "title": "Input Tokens per Request",
+      "description": "Average and percentiles of input token counts per completed request.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -9582,8 +9582,8 @@
     {
       "id": 45,
       "type": "timeseries",
-      "title": "输出长度",
-      "description": "",
+      "title": "Output Tokens per Request",
+      "description": "Average and percentiles of output token counts per completed request.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -9807,8 +9807,8 @@
     {
       "id": 46,
       "type": "heatmap",
-      "title": "输入长度分布",
-      "description": "使用相邻累积桶之差展示每个时间窗口的样本量。空白表示该桶无样本。",
+      "title": "Input Token Length Distribution",
+      "description": "Each cell shows the estimated sample count in a bucket over the rolling window. Grafana subtracts adjacent cumulative buckets. Empty cells have no samples.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -9883,8 +9883,8 @@
     {
       "id": 47,
       "type": "heatmap",
-      "title": "输出长度分布",
-      "description": "使用相邻累积桶之差展示每个时间窗口的样本量。空白表示该桶无样本。",
+      "title": "Output Token Length Distribution",
+      "description": "Each cell shows the estimated sample count in a bucket over the rolling window. Grafana subtracts adjacent cumulative buckets. Empty cells have no samples.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -9959,8 +9959,8 @@
     {
       "id": 14,
       "type": "timeseries",
-      "title": "零复用请求占比",
-      "description": "",
+      "title": "Requests Without Prefix Reuse",
+      "description": "Share of completed requests with a nonempty prompt and no cached input tokens.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -9969,7 +9969,7 @@
         {
           "refId": "A",
           "expr": "(sum(rate(lmdeploy:request_cache_hit_ratio_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",le=~\"0([.]0)?\"}[$window]))) / ((sum(rate(lmdeploy:request_cache_hit_ratio_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
-          "legendFormat": "零复用",
+          "legendFormat": "No reuse",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -10035,8 +10035,8 @@
     {
       "id": 16,
       "type": "timeseries",
-      "title": "每请求复用 token",
-      "description": "",
+      "title": "Cached Tokens per Request",
+      "description": "Input tokens reused per completed request, including local and Store hits.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -10260,8 +10260,8 @@
     {
       "id": 18,
       "type": "timeseries",
-      "title": "MTP · 接受率",
-      "description": "",
+      "title": "MTP Acceptance Rate",
+      "description": "Accepted draft tokens divided by all proposed draft tokens in the rolling window.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -10270,7 +10270,7 @@
         {
           "refId": "A",
           "expr": "(sum(rate(lmdeploy:spec_decode_num_accepted_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:spec_decode_num_draft_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
-          "legendFormat": "接受率",
+          "legendFormat": "Accepted",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -10336,8 +10336,8 @@
     {
       "id": 19,
       "type": "timeseries",
-      "title": "MTP · 平均接受长度",
-      "description": "",
+      "title": "MTP Average Acceptance Length",
+      "description": "Average number of accepted draft tokens per verification round plus one bonus token.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -10346,7 +10346,7 @@
         {
           "refId": "A",
           "expr": "1 + (sum(rate(lmdeploy:spec_decode_num_accepted_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:spec_decode_num_drafts_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
-          "legendFormat": "含额外 token",
+          "legendFormat": "Including bonus token",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -10380,7 +10380,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "suffix:tok/轮",
+          "unit": "suffix:tok/round",
           "min": 0,
           "noValue": "N/A",
           "color": {
@@ -10411,8 +10411,8 @@
     {
       "id": 20,
       "type": "timeseries",
-      "title": "MTP · 按草稿位置接受率",
-      "description": "位置从 0 开始。各位置接受数除以总验证轮数。",
+      "title": "MTP Acceptance Rate by Draft Position",
+      "description": "Accepted tokens at each zero-based draft position divided by the total number of verification rounds.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -10421,7 +10421,7 @@
         {
           "refId": "A",
           "expr": "sum by (position)(rate(lmdeploy:spec_decode_num_accepted_tokens_per_pos_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) / on() group_left() (sum(rate(lmdeploy:spec_decode_num_drafts_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) > 0)",
-          "legendFormat": "位置 {{position}}",
+          "legendFormat": "Position {{position}}",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -10487,8 +10487,8 @@
     {
       "id": 21,
       "type": "timeseries",
-      "title": "MTP · 草稿吞吐",
-      "description": "",
+      "title": "MTP Draft Token Throughput",
+      "description": "Draft tokens proposed, accepted and rejected per second.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -10497,7 +10497,7 @@
         {
           "refId": "A",
           "expr": "sum(rate(lmdeploy:spec_decode_num_draft_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))",
-          "legendFormat": "提出",
+          "legendFormat": "Proposed",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -10510,7 +10510,7 @@
         {
           "refId": "B",
           "expr": "sum(rate(lmdeploy:spec_decode_num_accepted_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))",
-          "legendFormat": "接受",
+          "legendFormat": "Accepted",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -10523,7 +10523,7 @@
         {
           "refId": "C",
           "expr": "sum(rate(lmdeploy:spec_decode_num_draft_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) - sum(rate(lmdeploy:spec_decode_num_accepted_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))",
-          "legendFormat": "拒绝",
+          "legendFormat": "Rejected",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -10588,8 +10588,8 @@
     {
       "id": 36,
       "type": "timeseries",
-      "title": "输出迭代间隔",
-      "description": "",
+      "title": "Time Between Output Iterations",
+      "description": "Time between output iterations for a request. Each iteration can emit multiple tokens.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -10813,8 +10813,8 @@
     {
       "id": 35,
       "type": "timeseries",
-      "title": "迭代等权 TPOT",
-      "description": "",
+      "title": "TPOT by Output Iteration",
+      "description": "Time since the last output divided by tokens emitted this iteration. Each iteration has equal weight.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -11038,7 +11038,7 @@
     {
       "id": 48,
       "type": "row",
-      "title": "09   健康与排障   /   采集、调度推进与实例诊断",
+      "title": "09   Health and Diagnostics   /   Scrapes, Scheduler Progress and Instances",
       "collapsed": false,
       "panels": [],
       "gridPos": {
@@ -11051,8 +11051,8 @@
     {
       "id": 51,
       "type": "timeseries",
-      "title": "在线目标",
-      "description": "",
+      "title": "Reachable Scrape Targets",
+      "description": "Number of targets in each pool that responded to the last Prometheus scrape.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -11126,8 +11126,8 @@
     {
       "id": 151,
       "type": "timeseries",
-      "title": "最老调度快照",
-      "description": "",
+      "title": "Oldest Scheduler Snapshot",
+      "description": "Time since the oldest scheduler update among selected workers in each pool.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -11201,8 +11201,8 @@
     {
       "id": 152,
       "type": "timeseries",
-      "title": "有请求时距上次调度推进的时间",
-      "description": "",
+      "title": "Time Since Last Scheduler Progress",
+      "description": "Longest time without scheduler progress among workers with running or waiting requests.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -11276,8 +11276,8 @@
     {
       "id": 153,
       "type": "timeseries",
-      "title": "指标队列深度",
-      "description": "",
+      "title": "Metrics Queue Depth",
+      "description": "Largest number of pending metrics updates on any worker in each pool.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -11351,8 +11351,8 @@
     {
       "id": 154,
       "type": "timeseries",
-      "title": "异常样本 / $window",
-      "description": "",
+      "title": "Invalid Timing Samples / $window",
+      "description": "Invalid timings and skipped TPOT samples by reason. Excludes requests too short to measure TPOT.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -11439,8 +11439,8 @@
     {
       "id": 155,
       "type": "timeseries",
-      "title": "指标采集失败 / $window",
-      "description": "",
+      "title": "Metrics Collection Failures / $window",
+      "description": "Failed metrics updates by stage and failed attempts to fetch worker transfer metrics.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -11462,7 +11462,7 @@
         {
           "refId": "B",
           "expr": "sum(increase(lmdeploy:transfer_metrics_poll_failures_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}[$window]))",
-          "legendFormat": "传输快照",
+          "legendFormat": "Transfer snapshot",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -11527,8 +11527,8 @@
     {
       "id": 52,
       "type": "timeseries",
-      "title": "最短运行时间",
-      "description": "",
+      "title": "Minimum Process Uptime",
+      "description": "Uptime of the most recently started process in each pool.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -11602,8 +11602,8 @@
     {
       "id": 53,
       "type": "timeseries",
-      "title": "CPU 使用量",
-      "description": "",
+      "title": "CPU Usage",
+      "description": "CPU cores used by all selected processes in each pool.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -11677,8 +11677,8 @@
     {
       "id": 54,
       "type": "timeseries",
-      "title": "常驻内存",
-      "description": "",
+      "title": "Resident Memory",
+      "description": "Total resident memory of the selected processes in each pool.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -11752,8 +11752,8 @@
     {
       "id": 55,
       "type": "timeseries",
-      "title": "最大打开文件数",
-      "description": "",
+      "title": "Max Open File Descriptors",
+      "description": "Highest number of open file descriptors on a single process in each pool.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -11827,8 +11827,8 @@
     {
       "id": 156,
       "type": "timeseries",
-      "title": "Worker 传输快照年龄",
-      "description": "",
+      "title": "Oldest Transfer Metrics Snapshot",
+      "description": "Age of the oldest worker transfer metrics snapshot in each pool.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -11902,8 +11902,8 @@
     {
       "id": 162,
       "type": "timeseries",
-      "title": "引擎配置 · 实例数",
-      "description": "依次为抓取角色、实际引擎角色、Store 能力和 KV 使用量口径。角色不一致时检查抓取标签。",
+      "title": "Instances by Engine Configuration",
+      "description": "Groups instances by scrape role, engine role, Store capability and KV accounting mode, in that order. Check target labels if the scrape and engine roles differ.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -11977,8 +11977,8 @@
     {
       "id": 163,
       "type": "timeseries",
-      "title": "进程重启 / $window",
-      "description": "",
+      "title": "Process Restarts / $window",
+      "description": "Changes in process start time observed by Prometheus, summed across each pool.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -12052,8 +12052,8 @@
     {
       "id": 157,
       "type": "timeseries",
-      "title": "PD handle 拒绝 / $window",
-      "description": "",
+      "title": "PD Handle Rejections / $window",
+      "description": "Requests rejected before Decode admission because the handle limit was reached.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -12062,7 +12062,7 @@
         {
           "refId": "A",
           "expr": "sum(increase(lmdeploy:pd_handle_rejections_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))",
-          "legendFormat": "拒绝",
+          "legendFormat": "Rejected",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -12127,8 +12127,8 @@
     {
       "id": 168,
       "type": "timeseries",
-      "title": "各 DP 实例 · KV 占用",
-      "description": "",
+      "title": "KV Cache Usage by DP Instance",
+      "description": "KV cache utilization over time for each selected instance.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -12203,8 +12203,8 @@
     {
       "id": 169,
       "type": "timeseries",
-      "title": "各 DP 实例 · 请求数",
-      "description": "",
+      "title": "Running and Waiting Requests by DP Instance",
+      "description": "Running and waiting request counts over time for each selected instance.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"

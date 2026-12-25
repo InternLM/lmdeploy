@@ -29,7 +29,9 @@ def generate():
     """
     board = build().data
     variables = board["templating"]["list"]
-    variables[:] = [choices("window", "预聚合窗口", {"5m": "5m"}) if v["name"] == "window" else v for v in variables]
+    variables[:] = [
+        choices("window", "Recording Rule Window", {"5m": "5m"}) if v["name"] == "window" else v for v in variables
+    ]
     rules, replacements = [], {}
     metrics = {PROMPT: INPUT, GEN: OUTPUT}
     for name, role in HISTOGRAMS.items():

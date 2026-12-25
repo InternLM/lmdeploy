@@ -17,7 +17,10 @@ POOL = "$pool"
 STORE = "$store_role"
 MAIN_UID = "lmdeploy-dashboard"
 STORE_UID = "lmdeploy-mooncake-store"
-RANGE_COUNT_HELP = "按所选时间段用 increase 估算并取整。抓取间隔和区间边界会影响结果，精确核对请看计数器差值。"
+RANGE_COUNT_HELP = (
+    "Prometheus estimates the count over the selected time range with increase(). Grafana rounds the result. "
+    "Scrape timing can affect the estimate. For exact counts, compare counter values at both boundaries."
+)
 WINDOW = "$window"
 INSTANCE = "{{pd_role}} · {{pd_instance}} · {{instance}}"
 GROUP_KEYS = "pd_group,pd_role,job,instance,model_name,engine"
@@ -31,10 +34,10 @@ COLOR = {
     "Query": "purple",
     "Load": "blue",
     "Save": "green",
-    "本地": "blue",
+    "Local": "blue",
     "Store": "purple",
-    "Store 条件命中": "purple",
-    "总命中": "green",
+    "Store (conditional)": "purple",
+    "Overall": "green",
     "prefill": "blue",
     "decode": "green",
     "hybrid": "purple",
@@ -101,11 +104,14 @@ def instance_variable():
         f"query_result(label_join(max by (pd_role, pd_instance, instance) (max_over_time({targets}[$__range])), "
         '"dp_choice", " · ", "pd_role", "pd_instance", "instance"))'
     )
-    var = query_var("instance", "DP 实例（全局）", query, all_values=True)
+    var = query_var("instance", "DP Instance", query, all_values=True)
     var.update(
         multi=True,
         regex='/dp_choice="(?<text>[^"]* · (?<value>[^"]+))"/',
-        description="按角色、DP 编号和抓取地址选择。默认全部。仅选 Prefill 或 Decode 时，另一侧指标无数据。",
+        description=(
+            "Filter all panels by role, data parallel rank and scrape address. All instances are selected by default. "
+            "Select both Prefill and Decode instances to see both stages."
+        ),
     )
     return var
 
@@ -155,11 +161,11 @@ class Dashboard:
                 options=[],
             ),
             query_var(
-                "pd_group", "部署组", f'label_values(lmdeploy:num_requests_running{{pd_role=~"{ALL}"}}, pd_group)'
+                "pd_group", "Deployment", f'label_values(lmdeploy:num_requests_running{{pd_role=~"{ALL}"}}, pd_group)'
             ),
-            query_var("model_name", "模型", f"label_values(lmdeploy:num_requests_running{{{GROUP}}}, model_name)"),
+            query_var("model_name", "Model", f"label_values(lmdeploy:num_requests_running{{{GROUP}}}, model_name)"),
             instance_variable(),
-            choices("window", "统计窗口", {v: v for v in ("5m", "1m", "15m")}),
+            choices("window", "Rate Window", {v: v for v in ("5m", "1m", "15m")}),
         ]
         self.data = dict(
             uid=uid,
@@ -334,7 +340,8 @@ class Dashboard:
             unit,
             kind="heatmap",
             heatmap_scheme=scheme,
-            desc="使用相邻累积桶之差展示每个时间窗口的样本量。空白表示该桶无样本。",
+            desc="Each cell shows the estimated sample count in a bucket over the rolling window. "
+            "Grafana subtracts adjacent cumulative buckets. Empty cells have no samples.",
         )
 
     def save(self, filename):
