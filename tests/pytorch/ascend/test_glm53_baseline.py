@@ -348,6 +348,7 @@ def test_kda_prefill_reuses_host_offsets(monkeypatch, host_offsets):
 
 
 def test_float_moe_scales_only_routed_experts(monkeypatch):
+    pytest.importorskip('torch_npu')
     from lmdeploy.pytorch.backends.ascend import moe
     from lmdeploy.pytorch.models.deepseek_v2 import DeepseekV2MoE
 
