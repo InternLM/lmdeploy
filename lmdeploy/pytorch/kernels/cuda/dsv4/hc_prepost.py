@@ -80,9 +80,9 @@ def hc_pre_reduce_norm(x: torch.Tensor, pre: torch.Tensor, hc_mult: int,
     dim = x.size(-1)
     assert weight.shape == (dim,) and weight.is_contiguous()
     out_shape = (*x.shape[:-2], dim)
+    if x.numel() == 0 or pre.numel() == 0 or weight.numel() == 0:
+        return torch.zeros(out_shape, device=x.device, dtype=out_dtype)
     out = torch.empty(out_shape, device=x.device, dtype=out_dtype)
-    if x.numel() == 0:
-        return out
     x = x.reshape(-1, hc_mult, dim)
     pre = pre.reshape(-1, hc_mult)
     block_d = triton.next_power_of_2(dim)
@@ -161,9 +161,9 @@ def hc_pre_reduce(
         out_dtype = x.dtype
     dim = x.size(-1)
     out_shape = (*x.shape[:-2], dim)
+    if x.numel() == 0 or pre.numel() == 0:
+        return torch.zeros(out_shape, device=x.device, dtype=out_dtype)
     out = torch.empty(out_shape, device=x.device, dtype=out_dtype)
-    if x.numel() == 0:
-        return out
 
     x = x.reshape(-1, hc_mult, dim)
     pre = pre.reshape(-1, hc_mult)
@@ -200,9 +200,17 @@ def hc_post_expand(
     out_shape = (*x.shape[:-1], hc_mult, dim)
     if out_fp32 is not None:
         assert out_fp32.shape == out_shape and out_fp32.dtype == torch.float32 and out_fp32.is_contiguous()
+    if (
+        hc_mult == 0
+        or x.numel() == 0
+        or residual.numel() == 0
+        or post.numel() == 0
+        or comb.numel() == 0
+    ):
+        if out_fp32 is not None and out_fp32.numel() > 0:
+            out_fp32.zero_()
+        return torch.zeros(out_shape, device=x.device, dtype=x.dtype)
     out = torch.empty(out_shape, device=x.device, dtype=x.dtype)
-    if x.numel() == 0:
-        return out
 
     x = x.reshape(-1, dim)
     residual = residual.reshape(-1, hc_mult, dim)
