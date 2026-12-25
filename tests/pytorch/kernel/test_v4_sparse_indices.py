@@ -16,13 +16,16 @@ def _pad_ref(indices: torch.Tensor, block: int):
     return torch.nn.functional.pad(indices, (0, padded_topk - topk), value=-1)
 
 
+@pytest.mark.parametrize('strided_padding', [False, True])
 @torch.inference_mode()
-def test_build_decode_window_sparse_indices_matches_reference():
+def test_build_decode_window_sparse_indices_matches_reference(strided_padding):
     from lmdeploy.pytorch.kernels.cuda.v4_sparse_indices import build_decode_window_sparse_indices
 
     kv_seqlens = torch.tensor([3, 9, 17], dtype=torch.int32, device='cuda')
     start_pos = torch.tensor([2, 8, 16], dtype=torch.int64, device='cuda')
     is_padded = torch.tensor([False, True, False], dtype=torch.bool, device='cuda')
+    if strided_padding:
+        is_padded = is_padded.repeat_interleave(2)[::2]
     window_size = 6
     block = 4
 
