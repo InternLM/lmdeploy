@@ -13,6 +13,15 @@ from urllib3.response import HTTPResponse
 from lmdeploy.vl.media import connection
 
 
+def test_data_url_media_parameters():
+    media_io = Mock()
+    connection.load_from_url('data:image/png;foo=bar;base64,AAAA', media_io)
+    media_io.load_base64.assert_called_once_with('image/png', 'AAAA')
+
+    with pytest.raises(NotImplementedError):
+        connection.load_from_url('data:image/png;foo=bar;notbase64,AAAA', media_io)
+
+
 class CountingBody(BytesIO):
     def __init__(self, data):
         super().__init__(data)
