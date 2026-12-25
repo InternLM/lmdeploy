@@ -95,27 +95,27 @@ def overview(d):
     d.row(1, "01   Service Overview   /   Worker Metrics")
     d.stat(
         100,
-        "Scrape Targets",
+        "Scrape Stats",
         [("Up", f"sum({UP})"), ("Total", f"count({UP})")],
         desc="Up counts targets that responded to the latest Prometheus scrape. An API can still respond after "
         "its inference engine exits. Check successful requests and aborts as well.",
     )
     d.stat(
         101,
-        "Stale Snapshots",
+        "Stale Workers",
         f"sum(({GAP}) >= bool 45)",
         desc="Workers whose scheduler snapshot is at least 45 seconds old. Check scrape targets for outages.",
     )
     d.stat(
         2,
-        "Successful Requests",
+        "Success RPS",
         COMPLETE,
         REQ,
         desc="Successful requests per second on Decode or Hybrid. Check the router for retries and Prefill failures.",
     )
     d.stat(
         102,
-        "Error and Abort Rates",
+        "Error / Abort",
         [
             ("Error", ratio(rate("requests_finished_total", OUTPUT, 'outcome="error"'), FINISHED)),
             ("Abort", ratio(rate("requests_finished_total", OUTPUT, 'outcome="abort"'), FINISHED)),
@@ -134,41 +134,41 @@ def overview(d):
     )
     d.stat(
         103,
-        "Request TPOT (P99)",
+        "TPOT (P99)",
         quantile(TPOT, OUTPUT, 99),
         S,
         desc="99th percentile of time per output token across completed requests on Decode or Hybrid workers.",
     )
     d.stat(
         104,
-        "Input Throughput",
+        "Input TPS",
         rate(PROMPT, INPUT),
         TOK,
         desc="Prompt tokens processed per second, including cached tokens.",
     )
     d.stat(
         3,
-        "Output Throughput",
+        "Output TPS",
         rate(GEN, OUTPUT),
         TOK,
         desc="Tokens generated per second, including work on requests that are later canceled.",
     )
     d.stat(
         105,
-        "Waiting Requests",
+        "Waiting",
         [(PER_POOL, grouped("num_requests_waiting"))],
         desc="Requests waiting for scheduling in each pool. Decode includes requests waiting for KV transfer.",
     )
     d.stat(
         4,
-        "Max KV Cache Usage",
+        "Max KV Use",
         aggregate(healthy(selector("gpu_cache_usage_perc"), ALL), op="max"),
         PCT,
         desc="Highest current KV cache utilization among reachable workers with fresh scheduler snapshots.",
     )
     d.stat(
         5,
-        "Prefix Cache Hit Rate",
+        "Prefix Hit %",
         HIT,
         PCT,
         desc="Share of input tokens reused locally or from Store. Without source data, this uses the cached "
@@ -176,7 +176,7 @@ def overview(d):
     )
     d.stat(
         6,
-        "MTP Acceptance Rate",
+        "MTP Accept",
         ACCEPT_RATE,
         PCT,
         desc="Fraction of draft tokens accepted during multi-token prediction (MTP).",

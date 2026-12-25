@@ -205,7 +205,7 @@
     {
       "id": 100,
       "type": "stat",
-      "title": "Scrape Targets",
+      "title": "Scrape Stats",
       "description": "Up counts targets that responded to the latest Prometheus scrape. An API can still respond after its inference engine exits. Check successful requests and aborts as well.",
       "datasource": {
         "type": "prometheus",
@@ -284,7 +284,7 @@
     {
       "id": 101,
       "type": "stat",
-      "title": "Stale Snapshots",
+      "title": "Stale Workers",
       "description": "Workers whose scheduler snapshot is at least 45 seconds old. Check scrape targets for outages.",
       "datasource": {
         "type": "prometheus",
@@ -350,7 +350,7 @@
     {
       "id": 2,
       "type": "stat",
-      "title": "Successful Requests",
+      "title": "Success RPS",
       "description": "Successful requests per second on Decode or Hybrid. Check the router for retries and Prefill failures.",
       "datasource": {
         "type": "prometheus",
@@ -416,7 +416,7 @@
     {
       "id": 102,
       "type": "stat",
-      "title": "Error and Abort Rates",
+      "title": "Error / Abort",
       "description": "Errors and aborts as separate shares of all terminal outcomes on Decode or Hybrid workers. An engine exit can cause aborts. See the outcome breakdown by pool for cancellations.",
       "datasource": {
         "type": "prometheus",
@@ -563,7 +563,7 @@
     {
       "id": 103,
       "type": "stat",
-      "title": "Request TPOT (P99)",
+      "title": "TPOT (P99)",
       "description": "99th percentile of time per output token across completed requests on Decode or Hybrid workers.",
       "datasource": {
         "type": "prometheus",
@@ -629,7 +629,7 @@
     {
       "id": 104,
       "type": "stat",
-      "title": "Input Throughput",
+      "title": "Input TPS",
       "description": "Prompt tokens processed per second, including cached tokens.",
       "datasource": {
         "type": "prometheus",
@@ -695,7 +695,7 @@
     {
       "id": 3,
       "type": "stat",
-      "title": "Output Throughput",
+      "title": "Output TPS",
       "description": "Tokens generated per second, including work on requests that are later canceled.",
       "datasource": {
         "type": "prometheus",
@@ -761,7 +761,7 @@
     {
       "id": 105,
       "type": "stat",
-      "title": "Waiting Requests",
+      "title": "Waiting",
       "description": "Requests waiting for scheduling in each pool. Decode includes requests waiting for KV transfer.",
       "datasource": {
         "type": "prometheus",
@@ -827,7 +827,7 @@
     {
       "id": 4,
       "type": "stat",
-      "title": "Max KV Cache Usage",
+      "title": "Max KV Use",
       "description": "Highest current KV cache utilization among reachable workers with fresh scheduler snapshots.",
       "datasource": {
         "type": "prometheus",
@@ -894,7 +894,7 @@
     {
       "id": 5,
       "type": "stat",
-      "title": "Prefix Cache Hit Rate",
+      "title": "Prefix Hit %",
       "description": "Share of input tokens reused locally or from Store. Without source data, this uses the cached share of prompt tokens in completed requests.",
       "datasource": {
         "type": "prometheus",
@@ -961,7 +961,7 @@
     {
       "id": 6,
       "type": "stat",
-      "title": "MTP Acceptance Rate",
+      "title": "MTP Accept",
       "description": "Fraction of draft tokens accepted during multi-token prediction (MTP).",
       "datasource": {
         "type": "prometheus",
