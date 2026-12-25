@@ -146,6 +146,15 @@ def build_executor(
     )
 
     hf_config = getattr(model_config, 'hf_config', None)
+    if device_type in ('ascend', 'npu') and getattr(hf_config, 'model_type', None) == 'glm5_next':
+        # Check the resolved dtype and the original policy before converting
+        # quant_policy=16 to CUDA's packed MLA cache layout.
+        if model_config.dtype != torch.bfloat16:
+            raise ValueError(f'GLM-5.3 recurrent KDA on Ascend requires bfloat16, got {model_config.dtype}.')
+        if cache_config.quant_policy != QuantPolicy.NONE:
+            raise ValueError(f'GLM-5.3 MLA on Ascend does not support quant_policy={int(cache_config.quant_policy)}. '
+                             'Use quant_policy=0 for BF16 KV cache.')
+
     if getattr(hf_config, '_lmdeploy_task', None) == 'intern-decision':
         from lmdeploy.intern_decision_encoding import noncausal_attention_policy, validate_noncausal_backend
         if noncausal_attention_policy(hf_config) is not None:

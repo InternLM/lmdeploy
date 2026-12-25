@@ -25,6 +25,7 @@ class AscendGatedDeltaMeta(GatedDeltaMeta):
     ) -> None:
         super().__init__(num_tokens, conv_kernel_size, state_ids, attn_metadata)
         self.max_q_seq_len = attn_metadata.max_q_seqlen
+        self.cu_seqlens_q_cpu = getattr(attn_metadata, 'cu_seqlens_q_cpu', None)
         self.is_multi_token_decoding = attn_metadata.is_multi_token_decoding
         self.has_initial_state = attn_metadata.has_initial_state
         self.spec_conv_offsets = getattr(attn_metadata, 'spec_conv_offsets', None)

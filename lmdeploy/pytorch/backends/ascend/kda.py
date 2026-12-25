@@ -236,8 +236,12 @@ class AscendKdaImpl(KdaImpl):
             initial = initial.clone()
             initial[~metadata.has_initial_state.to(torch.bool)] = 0
 
-        # The AscendC chunk wrapper accepts host sequence offsets.
-        cu_host = cu.to(device='cpu', dtype=torch.int32).tolist()
+        # Share host offsets across all KDA layers in this prefill step.
+        cu_host = getattr(metadata, 'kda_cu_seqlens', None)
+        if cu_host is None:
+            offsets = getattr(metadata, 'cu_seqlens_q_cpu', None)
+            cu_host = (cu if offsets is None else offsets).tolist()
+            metadata.kda_cu_seqlens = cu_host
         output, final_state, *_ = self.chunk_kda_fwd(
             q.contiguous(),
             k.contiguous(),

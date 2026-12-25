@@ -346,7 +346,7 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
         # DeepSeek-V3.2 token indexer selected by mla_index_topk.  Keeping this
         # unset avoids selecting the generic token indexer.
         config.mla_index_topk = None
-        config.supports_mla_fp8_cache = True
+        config.supports_mla_fp8_cache = not ascend
         config.reserve_dsa_score_workspace = True
         config.k_head_dim = text_config.kv_lora_rank
         # CUDA stores exact-boundary KDA units; KPool remains request-private.

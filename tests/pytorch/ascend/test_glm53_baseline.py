@@ -300,6 +300,53 @@ def test_mtp_sharded_rotation_filter():
     assert model.is_unused_checkpoint_weight('rot.weight')
 
 
+@pytest.mark.parametrize('dtype, policy, error', [
+    (torch.float16, 0, 'bfloat16'), (torch.bfloat16, 16, 'quant_policy=16')
+])
+def test_ascend_glm_rejects_unsupported_layouts(monkeypatch, dtype, policy, error):
+    from lmdeploy.pytorch.config import CacheConfig, DistConfig, MiscConfig, ModelConfig
+    from lmdeploy.pytorch.engine.executor import build_executor
+
+    config = SimpleNamespace(dtype=dtype, hf_config=SimpleNamespace(model_type='glm5_next'))
+    monkeypatch.setattr(ModelConfig, 'from_pretrained', lambda *args, **kwargs: config)
+    cache = CacheConfig(max_batches=1, block_size=64, num_cpu_blocks=0, num_gpu_blocks=32,
+                        device_type='ascend', quant_policy=policy)
+    with pytest.raises(ValueError, match=error):
+        build_executor('glm', cache, None, DistConfig(), MiscConfig(), device_type='ascend', dtype='auto')
+    assert cache.quant_policy == policy
+
+
+@pytest.mark.parametrize('host_offsets', [True, False])
+def test_kda_prefill_reuses_host_offsets(monkeypatch, host_offsets):
+    from lmdeploy.pytorch.backends import gated_delta_rule
+    from lmdeploy.pytorch.backends.ascend.gated_delta_rule import AscendGatedDeltaMeta
+
+    manager = SimpleNamespace(build_ctx=SimpleNamespace(num_spec_tokens=0))
+    monkeypatch.setattr(gated_delta_rule, 'get_step_ctx_manager', lambda: manager)
+    lengths = torch.tensor([2, 1])
+    cu = torch.tensor([0, 2, 3])
+    attn = SimpleNamespace(is_decoding=False, is_multi_token_decoding=False, q_seqlens=lengths, kv_seqlens=lengths,
+                           max_q_seqlen=2, cu_seqlens_q=cu, cu_seqlens_q_cpu=cu if host_offsets else None,
+                           has_initial_state=None)
+    meta = AscendGatedDeltaMeta(3, 2, torch.arange(2), attn)
+    if host_offsets:
+        # A device read here would fail, even in a CPU-only test.
+        meta.cu_seqlens = torch.empty(3, device='meta')
+    calls = []
+
+    def chunk(q, *args, **kwargs):
+        calls.append(kwargs['cu_seqlens'])
+        return q, kwargs['initial_state']
+
+    impl = AscendKdaImpl.__new__(AscendKdaImpl)
+    impl.conv = SimpleNamespace(forward=lambda x, *args, **kwargs: x)
+    impl.chunk_kda_fwd = chunk
+    for _ in range(2):
+        impl.forward(torch.zeros(1, 3, 6), torch.zeros(1, 3, 2), torch.zeros(1, 3, 1), None, None, torch.zeros(1),
+                     torch.zeros(2), None, torch.zeros(2, 1, 2, 2), meta, 1, 2, None)
+    assert calls[0] == [0, 2, 3] and calls[1] is calls[0]
+
+
 def test_float_moe_scales_only_routed_experts(monkeypatch):
     from lmdeploy.pytorch.backends.ascend import moe
     from lmdeploy.pytorch.models.deepseek_v2 import DeepseekV2MoE
