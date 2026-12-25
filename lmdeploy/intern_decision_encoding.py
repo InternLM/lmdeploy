@@ -61,8 +61,8 @@ def noncausal_attention_policy(config: Any) -> dict | None:
 def validate_noncausal_backend(config, *, device_type: str, dcp: int) -> None:
     """Require an attention backend and cache policy compatible with full-
     sequence scoring."""
-    if device_type != 'cuda' or dcp != 1:
-        raise ValueError('noncausal_full_attention requires CUDA and dcp=1')
+    if device_type not in ('cuda', 'maca') or dcp != 1:
+        raise ValueError('noncausal_full_attention requires CUDA or MACA and dcp=1')
     transfer = config.kv_transfer_config
     if config.enable_prefix_caching or (transfer is not None and transfer.is_kv_transfer_instance):
         raise ValueError('noncausal_full_attention requires enable_prefix_caching=False and no KV connector')

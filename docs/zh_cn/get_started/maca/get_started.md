@@ -1,87 +1,81 @@
-# 沐曦C500
+# 沐曦 MACA
 
-我们基于 LMDeploy 的 PytorchEngine，增加了沐曦C500设备的支持。所以，在沐曦上使用 LMDeploy 的方法与在英伟达 GPU 上使用 PytorchEngine 后端的方法几乎相同。在阅读本教程之前，请先阅读原版的[快速开始](../get_started.md)。
+LMDeploy 已在原生 PyTorch 后端中内置支持沐曦 GPU（如 MetaX C500 / C550），无需依赖 `dlinfer`。使用方式与在 NVIDIA GPU 上使用 `PytorchEngine` 基本一致。在阅读本教程之前，请先阅读原版的[快速开始](../get_started.md)。
 
-支持的模型列表在[这里](../../supported_models/supported_models.md#pytorchengine-其他平台).
+## 推荐环境（`mc3.10.3.1` + PyTorch 2.13 + Python 3.12）
 
-> \[!IMPORTANT\]
-> 我们已经在阿里云上提供了构建完成的沐曦的镜像。
-> 请使用下面的命令来拉取镜像:
-> `docker pull crpi-4crprmm5baj1v8iv.cn-hangzhou.personal.cr.aliyuncs.com/lmdeploy_dlinfer/maca:latest`
+推荐使用沐曦 MACA `mc3.10.3.1+` 容器与驱动，配合 Python 3.12 安装官方适配 wheel：
+
+```bash
+pip install --extra-index-url https://repos.metax-tech.com/r/maca-pypi/simple \
+    -c requirements/maca_mc3_10_3_constraints.txt \
+    torch torchvision triton mcoplib flash_attn flash-linear-attention causal_conv1d
+LMDEPLOY_TARGET_DEVICE=maca pip install --no-build-isolation --no-deps -e .
+```
 
 ## 离线批处理
 
-### LLM 推理
+### LLM / Qwen3.5 推理
 
-将`device_type="maca"`加入`PytorchEngineConfig`的参数中。
+将 `device_type="maca"` 加入 `PytorchEngineConfig` 的参数中（脚本入口请放在 `if __name__ == "__main__":` 中，因为环境检查使用 `spawn` 子进程以避免父进程提前占用 GPU 上下文）：
 
 ```python
-from lmdeploy import pipeline
-from lmdeploy import PytorchEngineConfig
-pipe = pipeline("internlm/internlm2_5-7b-chat",
-             backend_config=PytorchEngineConfig(tp=1, device_type="maca"))
-question = ["Shanghai is", "Please introduce China", "How are you?"]
-response = pipe(question)
-print(response)
+from lmdeploy import pipeline, PytorchEngineConfig
+
+if __name__ == "__main__":
+    pipe = pipeline(
+        "Qwen/Qwen3.5-4B",
+        backend_config=PytorchEngineConfig(tp=1, device_type="maca"),
+    )
+    response = pipe(["Shanghai is", "Please introduce China", "How are you?"])
+    print(response)
 ```
 
-### VLM 推理
+对于 `Qwen/Qwen3.5-35B-A3B` 等 MoE 模型，可使用多卡张量并行（如 `tp=2` 或 `tp=4`）：
 
-将`device_type="maca"`加入`PytorchEngineConfig`的参数中。
+```python
+if __name__ == "__main__":
+    pipe = pipeline(
+        "Qwen/Qwen3.5-35B-A3B",
+        backend_config=PytorchEngineConfig(tp=2, device_type="maca"),
+    )
+```
+
+> **提示（外部 Ray 集群）：** 单机多卡推理时，LMDeploy 会自动按本机可见沐曦 GPU 数量初始化本地 Ray 集群。如连接已启动的外部 Ray 集群（设置 `RAY_ADDRESS`），请在启动节点时显式声明卡数并保留设备可见性：
+> `RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1 ray start --head --num-gpus=8`
+
+### VLM 推理
 
 ```python
 from lmdeploy import pipeline, PytorchEngineConfig
 from lmdeploy.vl import load_image
-pipe = pipeline('OpenGVLab/InternVL2-2B',
-     backend_config=PytorchEngineConfig(tp=1, device_type='maca'))
-image = load_image('https://raw.githubusercontent.com/open-mmlab/mmdeploy/main/tests/data/tiger.jpeg')
-response = pipe(('describe this image', image))
-print(response)
+
+if __name__ == "__main__":
+    pipe = pipeline(
+        "Qwen/Qwen3.5-4B",
+        backend_config=PytorchEngineConfig(tp=1, device_type="maca"),
+    )
+    image = load_image("https://raw.githubusercontent.com/open-mmlab/mmdeploy/main/tests/data/tiger.jpeg")
+    response = pipe(("describe this image", image))
+    print(response)
 ```
 
 ## 在线服务
 
-### LLM 模型服务
-
-将`--device maca`加入到服务启动命令中。
+### LLM / VLM 模型服务
 
 ```bash
-lmdeploy serve api_server --backend pytorch --device maca internlm/internlm2_5-7b-chat
+lmdeploy serve api_server --backend pytorch --device maca Qwen/Qwen3.5-4B
 ```
 
-也可以运行以下命令启动容器运行LLM模型服务。
+### Intern-Decision-1.5 模型服务
 
 ```bash
-docker run -it --net=host crpi-4crprmm5baj1v8iv.cn-hangzhou.personal.cr.aliyuncs.com/lmdeploy_dlinfer/maca:latest \
-    bash -i -c "lmdeploy serve api_server --backend pytorch --device maca internlm/internlm2_5-7b-chat"
+lmdeploy serve api_server --backend pytorch --device maca --task intern-decision internlm/Sage-Decision-1.5-4B
 ```
 
-### VLM 模型服务
-
-将`--device maca`加入到服务启动命令中。
+## 使用命令行对话
 
 ```bash
-lmdeploy serve api_server --backend pytorch --device maca OpenGVLab/InternVL2-2B
-```
-
-也可以运行以下命令启动容器运行VLM模型服务。
-
-```bash
-docker run -it --net=host crpi-4crprmm5baj1v8iv.cn-hangzhou.personal.cr.aliyuncs.com/lmdeploy_dlinfer/maca:latest \
-    bash -i -c "lmdeploy serve api_server --backend pytorch --device maca OpenGVLab/InternVL2-2B"
-```
-
-## 使用命令行与LLM模型对话
-
-将`--device maca`加入到服务启动命令中。
-
-```bash
-lmdeploy chat internlm/internlm2_5-7b-chat --backend pytorch --device maca
-```
-
-也可以运行以下命令使启动容器后开启lmdeploy聊天
-
-```bash
-docker run -it crpi-4crprmm5baj1v8iv.cn-hangzhou.personal.cr.aliyuncs.com/lmdeploy_dlinfer/maca:latest \
-    bash -i -c "lmdeploy chat --backend pytorch --device maca internlm/internlm2_5-7b-chat"
+lmdeploy chat Qwen/Qwen3.5-4B --backend pytorch --device maca
 ```

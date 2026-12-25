@@ -22,13 +22,13 @@ from .default import DefaultModelConfigBuilder
 
 def _check_env_qwen3_next(device: str):
     """Check env for qwen3 next."""
-    if device != 'cuda':
+    if device not in ('cuda', 'maca'):
         return
 
     try:
         import fla  # noqa: F401
     except ImportError:
-        raise ImportError('Qwen3-Next cuda support requires https://github.com/fla-org/flash-linear-attention.')
+        raise ImportError(f'Qwen3-Next {device} support requires https://github.com/fla-org/flash-linear-attention.')
 
 
 def configure_gdn_replayssm(cfg,
@@ -127,6 +127,12 @@ class Qwen3NextModelConfigBuilder(AutoModelConfigBuilder):
     @classmethod
     def build(cls, hf_config, model_path: str = None, tp: int = 1, **kwargs):
         """build."""
+        device_type = kwargs.get('device_type', 'cuda')
+        if device_type == 'maca':
+            raise NotImplementedError(
+                'Qwen3-Next packed multi-layer GDN state layout is not supported on MACA yet; '
+                'use Qwen3.5 models for native MACA GDN inference.'
+            )
         is_draft_model = kwargs.get('is_draft_model', False)
         enable_replayssm = kwargs.get('enable_replayssm', False) and not is_draft_model
         cfg = DefaultModelConfigBuilder.build(hf_config, model_path, tp=tp, **kwargs)
