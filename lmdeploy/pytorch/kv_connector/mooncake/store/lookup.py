@@ -11,6 +11,7 @@ import time
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
@@ -20,6 +21,7 @@ from lmdeploy.pytorch.kv_connector.base import RequestId
 from lmdeploy.utils import get_logger
 
 from .data import BlobBlockHashes
+from .metrics import StoreOperation
 from .protocol import LOOKUP_COVERAGE_MSG, LOOKUP_MSG, RESP_ERR
 
 if TYPE_CHECKING:
@@ -258,6 +260,22 @@ class _LookupQuery:
     future: Future[int | tuple[int, int]]
     submitted_at: float
     admission_started: bool = False
+    operation: StoreOperation | None = None
+
+    def cancel(self):
+        if self.operation and not self.future.done():
+            self.operation.finish('cancel')
+        self.future.cancel()
+
+    @staticmethod
+    def completed(operation, future):
+        if future.cancelled():
+            outcome = 'cancel'
+        elif isinstance(future.exception(), (TimeoutError, zmq.Again)):
+            outcome = 'timeout'
+        else:
+            outcome = 'error' if future.exception() is not None else 'success'
+        operation.finish(outcome)
 
 
 class LookupKeyClient:
@@ -270,6 +288,7 @@ class LookupKeyClient:
         self.socket: zmq.Socket | None = None
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='MooncakeLookupClient')
         self.queries: dict[RequestId, _LookupQuery] = {}
+        self.metrics = None
         self._closed = False
 
     def _make_socket(self) -> zmq.Socket:
@@ -371,9 +390,19 @@ class LookupKeyClient:
         if self._closed:
             raise RuntimeError('LookupKeyClient is closed')
         if req_id not in self.queries:
-            future = self.executor.submit(self._lookup, token_len, tuple(block_hashes), recompute_blocks,
-                                          coverage_limit)
-            self.queries[req_id] = _LookupQuery(future, submitted_at=time.monotonic())
+            operation = self.metrics.begin('query') if self.metrics else None
+            try:
+                future = self.executor.submit(self._lookup, token_len, tuple(block_hashes), recompute_blocks,
+                                              coverage_limit)
+            except Exception:
+                if operation:
+                    operation.finish('error')
+                raise
+            query = _LookupQuery(future, submitted_at=time.monotonic(), operation=operation)
+            self.queries[req_id] = query
+            if operation:
+                # Avoid a Future -> bound callback -> query -> Future cycle.
+                future.add_done_callback(partial(_LookupQuery.completed, operation))
 
     def lookup(
         self,
@@ -412,7 +441,7 @@ class LookupKeyClient:
         """Drop an in-flight or completed lookup for an aborted request."""
         query = self.queries.pop(req_id, None)
         if query is not None:
-            query.future.cancel()
+            query.cancel()
 
     def is_pending(self, req_id: RequestId) -> bool:
         """Whether admission already needs an unfinished query.
@@ -431,7 +460,7 @@ class LookupKeyClient:
         queries = list(self.queries.values())
         self.queries.clear()
         for query in queries:
-            query.future.cancel()
+            query.cancel()
         close_future = self.executor.submit(self._close_transport)
         close_future.result()
         self.executor.shutdown(wait=True, cancel_futures=True)

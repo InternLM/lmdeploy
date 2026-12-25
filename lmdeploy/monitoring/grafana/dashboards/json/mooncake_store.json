@@ -1,0 +1,5358 @@
+{
+  "uid": "lmdeploy-mooncake-store",
+  "title": "LMDeploy / Mooncake Store",
+  "description": "Choose a Store role and an operation supported by the selected instances. The Operation selector applies only to section 04. Other sections compare all available operations.",
+  "editable": true,
+  "graphTooltip": 1,
+  "schemaVersion": 39,
+  "version": 0,
+  "tags": [
+    "LMDeploy",
+    "inference"
+  ],
+  "timezone": "browser",
+  "refresh": "15s",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "links": [
+    {
+      "title": "LMDeploy Overview",
+      "type": "link",
+      "url": "/d/lmdeploy-dashboard/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&${instance:queryparam}",
+      "targetBlank": false,
+      "icon": "external link"
+    }
+  ],
+  "timepicker": {
+    "refresh_intervals": [
+      "15s",
+      "30s",
+      "1m",
+      "5m"
+    ]
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "DS_PROMETHEUS",
+        "label": "Prometheus",
+        "type": "datasource",
+        "query": "prometheus",
+        "refresh": 1,
+        "current": {},
+        "options": []
+      },
+      {
+        "name": "pd_group",
+        "label": "Deployment",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "definition": "label_values(lmdeploy:num_requests_running{pd_role=~\"prefill|decode|hybrid\"}, pd_group)",
+        "query": {
+          "query": "label_values(lmdeploy:num_requests_running{pd_role=~\"prefill|decode|hybrid\"}, pd_group)",
+          "refId": "StandardVariableQuery"
+        },
+        "options": [],
+        "includeAll": false,
+        "multi": false,
+        "current": {}
+      },
+      {
+        "name": "model_name",
+        "label": "Model",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "definition": "label_values(lmdeploy:num_requests_running{pd_group=\"$pd_group\"}, model_name)",
+        "query": {
+          "query": "label_values(lmdeploy:num_requests_running{pd_group=\"$pd_group\"}, model_name)",
+          "refId": "StandardVariableQuery"
+        },
+        "options": [],
+        "includeAll": false,
+        "multi": false,
+        "current": {}
+      },
+      {
+        "name": "instance",
+        "label": "DP Instance",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "definition": "query_result(label_join(max by (pd_role, pd_instance, instance) (max_over_time(lmdeploy:num_requests_running{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}[$__range])), \"dp_choice\", \" · \", \"pd_role\", \"pd_instance\", \"instance\"))",
+        "query": {
+          "query": "query_result(label_join(max by (pd_role, pd_instance, instance) (max_over_time(lmdeploy:num_requests_running{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}[$__range])), \"dp_choice\", \" · \", \"pd_role\", \"pd_instance\", \"instance\"))",
+          "refId": "StandardVariableQuery"
+        },
+        "options": [],
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "regex": "/dp_choice=\"(?<text>[^\"]* · (?<value>[^\"]+))\"/",
+        "description": "Filter all panels by role, data parallel rank and scrape address. All instances are selected by default. Select both Prefill and Decode instances to see both stages."
+      },
+      {
+        "name": "window",
+        "label": "Rate Window",
+        "type": "custom",
+        "options": [
+          {
+            "text": "5m",
+            "value": "5m",
+            "selected": true
+          },
+          {
+            "text": "1m",
+            "value": "1m",
+            "selected": false
+          },
+          {
+            "text": "15m",
+            "value": "15m",
+            "selected": false
+          }
+        ],
+        "current": {
+          "text": "5m",
+          "value": "5m",
+          "selected": true
+        },
+        "query": "5m, 1m, 15m"
+      },
+      {
+        "name": "store_role",
+        "label": "Store Role",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "refresh": 2,
+        "sort": 2,
+        "definition": "label_values(lmdeploy:mooncake_store_submitted_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"},pd_role)",
+        "query": {
+          "query": "label_values(lmdeploy:mooncake_store_submitted_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"},pd_role)",
+          "refId": "StandardVariableQuery"
+        },
+        "options": [],
+        "includeAll": false,
+        "multi": false,
+        "current": {}
+      },
+      {
+        "name": "operation",
+        "label": "Operation",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "definition": "label_values(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"},operation)",
+        "query": {
+          "query": "label_values(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"},operation)",
+          "refId": "StandardVariableQuery"
+        },
+        "options": [],
+        "includeAll": false,
+        "multi": false,
+        "current": {}
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "01   Store Overview   /   RPC Counts over the Selected Range and Current Activity",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Total RPCs",
+      "description": "All completed Store RPCs, including timeouts and failures. Prometheus estimates the count over the selected time range with increase(). Grafana rounds the result. Scrape timing can affect the estimate. For exact counts, compare counter values at both boundaries.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$__range]))",
+          "legendFormat": "",
+          "editorMode": "code",
+          "instant": true,
+          "range": false,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "links": [],
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "orientation": "horizontal",
+        "textMode": "auto",
+        "colorMode": "none",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Successful",
+      "description": "RPCs that completed successfully, including normal lookup misses. Prometheus estimates the count over the selected time range with increase(). Grafana rounds the result. Scrape timing can affect the estimate. For exact counts, compare counter values at both boundaries.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",status=~\"ok\"}[$__range]))",
+          "legendFormat": "",
+          "editorMode": "code",
+          "instant": true,
+          "range": false,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 4,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "links": [],
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "orientation": "horizontal",
+        "textMode": "auto",
+        "colorMode": "none",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Partial",
+      "description": "RPC batches where only some keys failed. Prometheus estimates the count over the selected time range with increase(). Grafana rounds the result. Scrape timing can affect the estimate. For exact counts, compare counter values at both boundaries.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",status=~\"partial_failure\"}[$__range]))",
+          "legendFormat": "",
+          "editorMode": "code",
+          "instant": true,
+          "range": false,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 8,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "links": [],
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "orientation": "horizontal",
+        "textMode": "auto",
+        "colorMode": "none",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Failed RPCs",
+      "description": "RPC errors and timeouts. Partial failures are counted separately. Prometheus estimates the count over the selected time range with increase(). Grafana rounds the result. Scrape timing can affect the estimate. For exact counts, compare counter values at both boundaries.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",status=~\"error|timeout\"}[$__range]))",
+          "legendFormat": "",
+          "editorMode": "code",
+          "instant": true,
+          "range": false,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "links": [],
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "orientation": "horizontal",
+        "textMode": "auto",
+        "colorMode": "none",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "In Flight",
+      "description": "Logical queries, loads and saves still in progress at the end of the selected range.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(lmdeploy:mooncake_store_inflight{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
+          "legendFormat": "",
+          "editorMode": "code",
+          "instant": true,
+          "range": false,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 16,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "links": [],
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "orientation": "horizontal",
+        "textMode": "auto",
+        "colorMode": "none",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "Bandwidth",
+      "description": "Successful payload bytes per second by operation over the last rolling window.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (operation)(rate(lmdeploy:mooncake_store_operation_bytes_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])) / 1048576",
+          "legendFormat": "{{operation}}",
+          "editorMode": "code",
+          "instant": true,
+          "range": false,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 20,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "links": [],
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "orientation": "horizontal",
+        "textMode": "auto",
+        "colorMode": "none",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix:MiB/s",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 8,
+      "type": "row",
+      "title": "02   Logical Operations   /   Queries, Loads and Saves",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "x": 0,
+        "y": 5,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Operation Submission Rate",
+      "description": "Operations submitted per second. Each query, load or save counts once across ranks.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (action)(rate(lmdeploy:mooncake_store_submitted_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
+          "legendFormat": "{{action}}",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 6,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Operation Completion Rate",
+      "description": "Logical operations reaching any terminal state per second, including errors, timeouts and cancellations.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(lmdeploy:mooncake_store_queries_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
+          "legendFormat": "Query",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window]))",
+          "legendFormat": "Load",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(rate(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window]))",
+          "legendFormat": "Save",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 6,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Query"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Load"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Save"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Successful Operations / $window",
+      "description": "Each operation has one outcome. A cache miss is a successful query from the client's perspective. Check lookup_exists and lookup_probe for backend failures.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(lmdeploy:mooncake_store_queries_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",outcome=\"success\"}[$window]))",
+          "legendFormat": "Query",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\",outcome=\"success\"}[$window]))",
+          "legendFormat": "Load",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\",outcome=\"success\"}[$window]))",
+          "legendFormat": "Save",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 14,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Query"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Load"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Save"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Failed Operations / $window",
+      "description": "Each operation has one outcome. A cache miss is a successful query from the client's perspective. Check lookup_exists and lookup_probe for backend failures.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(lmdeploy:mooncake_store_queries_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",outcome=\"error\"}[$window]))",
+          "legendFormat": "Query",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\",outcome=\"error\"}[$window]))",
+          "legendFormat": "Load",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\",outcome=\"error\"}[$window]))",
+          "legendFormat": "Save",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 14,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Query"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Load"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Save"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Timeouts / $window",
+      "description": "Each operation has one outcome. A cache miss is a successful query from the client's perspective. Check lookup_exists and lookup_probe for backend failures.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(lmdeploy:mooncake_store_queries_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",outcome=\"timeout\"}[$window]))",
+          "legendFormat": "Query",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\",outcome=\"timeout\"}[$window]))",
+          "legendFormat": "Load",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\",outcome=\"timeout\"}[$window]))",
+          "legendFormat": "Save",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 22,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Query"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Load"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Save"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Cancellations / $window",
+      "description": "Each operation has one outcome. A cache miss is a successful query from the client's perspective. Check lookup_exists and lookup_probe for backend failures.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(lmdeploy:mooncake_store_queries_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",outcome=\"cancel\"}[$window]))",
+          "legendFormat": "Query",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\",outcome=\"cancel\"}[$window]))",
+          "legendFormat": "Load",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\",outcome=\"cancel\"}[$window]))",
+          "legendFormat": "Save",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 22,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Query"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Load"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Save"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Operation Latency (Avg)",
+      "description": "Query latency runs from submission to client completion. Load and save latency ends when the operation finishes across ranks. Timeouts and cancellations include the time spent waiting.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum(rate(lmdeploy:mooncake_store_query_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_query_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) > 0)",
+          "legendFormat": "Query",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "(sum(rate(lmdeploy:mooncake_store_transfer_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_transfer_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window]))) > 0)",
+          "legendFormat": "Load",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "(sum(rate(lmdeploy:mooncake_store_transfer_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_transfer_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window]))) > 0)",
+          "legendFormat": "Save",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 30,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Query"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Load"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Save"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Operation Latency (P50)",
+      "description": "Query latency runs from submission to client completion. Load and save latency ends when the operation finishes across ranks. Timeouts and cancellations include the time spent waiting.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "legendFormat": "Query",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
+          "legendFormat": "Load",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
+          "legendFormat": "Save",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 30,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Query"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Load"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Save"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 17,
+      "type": "timeseries",
+      "title": "Operation Latency (P90)",
+      "description": "Query latency runs from submission to client completion. Load and save latency ends when the operation finishes across ranks. Timeouts and cancellations include the time spent waiting.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "legendFormat": "Query",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
+          "legendFormat": "Load",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
+          "legendFormat": "Save",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 38,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Query"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Load"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Save"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 18,
+      "type": "timeseries",
+      "title": "Operation Latency (P95)",
+      "description": "Query latency runs from submission to client completion. Load and save latency ends when the operation finishes across ranks. Timeouts and cancellations include the time spent waiting.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "legendFormat": "Query",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
+          "legendFormat": "Load",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
+          "legendFormat": "Save",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 38,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Query"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Load"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Save"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 19,
+      "type": "timeseries",
+      "title": "Operation Latency (P99)",
+      "description": "Query latency runs from submission to client completion. Load and save latency ends when the operation finishes across ranks. Timeouts and cancellations include the time spent waiting.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "legendFormat": "Query",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
+          "legendFormat": "Load",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
+          "legendFormat": "Save",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 46,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Query"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Load"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Save"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 20,
+      "type": "timeseries",
+      "title": "In-Flight Operations Over Time",
+      "description": "Number of logical operations still in progress by action.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (action)(lmdeploy:mooncake_store_inflight{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
+          "legendFormat": "{{action}}",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 46,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 21,
+      "type": "stat",
+      "title": "Completed Operations over the Selected Range",
+      "description": "Includes successes, errors, cancellations and timeouts. Prometheus estimates the count over the selected time range with increase(). Grafana rounds the result. Scrape timing can affect the estimate. For exact counts, compare counter values at both boundaries.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(lmdeploy:mooncake_store_queries_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$__range]))",
+          "legendFormat": "Query",
+          "editorMode": "code",
+          "instant": true,
+          "range": false,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$__range]))",
+          "legendFormat": "Load",
+          "editorMode": "code",
+          "instant": true,
+          "range": false,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$__range]))",
+          "legendFormat": "Save",
+          "editorMode": "code",
+          "instant": true,
+          "range": false,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 54,
+        "w": 12,
+        "h": 5
+      },
+      "links": [],
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "orientation": "horizontal",
+        "textMode": "auto",
+        "colorMode": "none",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 22,
+      "type": "stat",
+      "title": "Successful Operations over the Selected Range",
+      "description": "Prometheus estimates the count over the selected time range with increase(). Grafana rounds the result. Scrape timing can affect the estimate. For exact counts, compare counter values at both boundaries.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(lmdeploy:mooncake_store_queries_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",outcome=\"success\"}[$__range]))",
+          "legendFormat": "Query",
+          "editorMode": "code",
+          "instant": true,
+          "range": false,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\",outcome=\"success\"}[$__range]))",
+          "legendFormat": "Load",
+          "editorMode": "code",
+          "instant": true,
+          "range": false,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\",outcome=\"success\"}[$__range]))",
+          "legendFormat": "Save",
+          "editorMode": "code",
+          "instant": true,
+          "range": false,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 54,
+        "w": 12,
+        "h": 5
+      },
+      "links": [],
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "orientation": "horizontal",
+        "textMode": "auto",
+        "colorMode": "none",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 23,
+      "type": "row",
+      "title": "03   Worker RPCs   /   Lookups, Reads, Duplicate Checks and Writes",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "x": 0,
+        "y": 59,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 24,
+      "type": "timeseries",
+      "title": "RPC Completion Rate",
+      "description": "Worker RPCs completed per second by operation. One logical operation can issue multiple RPCs.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (operation)(rate(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
+          "legendFormat": "{{operation}}",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 60,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 25,
+      "type": "timeseries",
+      "title": "Read and Write Bandwidth",
+      "description": "Payload bytes per second from complete reads and confirmed writes. Excludes short reads, failed objects, existence checks and network overhead.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (operation)(rate(lmdeploy:mooncake_store_operation_bytes_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])) / 1048576",
+          "legendFormat": "{{operation}}",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 60,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix:MiB/s",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 26,
+      "type": "timeseries",
+      "title": "Key Submission Rate",
+      "description": "Keys submitted to worker RPCs per second, grouped by operation.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (operation)(rate(lmdeploy:mooncake_store_operation_keys_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
+          "legendFormat": "{{operation}}",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 68,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix:keys/s",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 27,
+      "type": "timeseries",
+      "title": "Average Batch Size",
+      "description": "Submitted keys divided by completed RPC batches in the rolling window.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum by (operation)(rate(lmdeploy:mooncake_store_operation_keys_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) / ((sum by (operation)(rate(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) > 0)",
+          "legendFormat": "{{operation}}",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 68,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix:keys/batch",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 28,
+      "type": "timeseries",
+      "title": "RPC Latency (P95)",
+      "description": "95th percentile of worker RPC duration by operation.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le,operation)(rate(lmdeploy:mooncake_store_operation_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "legendFormat": "{{operation}}",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 76,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 29,
+      "type": "timeseries",
+      "title": "RPC Failure Rate",
+      "description": "Share of completed RPCs with a partial failure, error or timeout.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum by (operation)(rate(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",status!=\"ok\"}[$window]))) / ((sum by (operation)(rate(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) > 0)",
+          "legendFormat": "{{operation}}",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 76,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "max": 1,
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 30,
+      "type": "timeseries",
+      "title": "Key Failure Rate",
+      "description": "Keys with a confirmed failure divided by all submitted keys. Batch exceptions without individual results contribute no per-key failures.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum by (operation)(rate(lmdeploy:mooncake_store_operation_failed_keys_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) / ((sum by (operation)(rate(lmdeploy:mooncake_store_operation_keys_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) > 0)",
+          "legendFormat": "{{operation}}",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 84,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "max": 1,
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 31,
+      "type": "timeseries",
+      "title": "Lookup Hits and Duplicate Keys on Save",
+      "description": "Share of submitted keys already present in Store during lookups or duplicate checks before a save.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum by (operation)(rate(lmdeploy:mooncake_store_existing_keys_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) / ((sum by (operation)(rate(lmdeploy:mooncake_store_operation_keys_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) > 0)",
+          "legendFormat": "{{operation}}",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 84,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "max": 1,
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 50,
+      "type": "timeseries",
+      "title": "Keys Processed Successfully",
+      "description": "Successful key results per second. Lookup misses are valid replies. Batch exceptions and replies with the wrong number of results provide no per-key success count.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (operation)(rate(lmdeploy:mooncake_store_operation_successful_keys_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
+          "legendFormat": "{{operation}}",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 92,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix:keys/s",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 51,
+      "type": "timeseries",
+      "title": "Partial RPC Failure Rate",
+      "description": "Share of completed RPC batches with both successful and failed keys.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum by (operation)(rate(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",status=\"partial_failure\"}[$window]))) / ((sum by (operation)(rate(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) > 0)",
+          "legendFormat": "{{operation}}",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 92,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "max": 1,
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 32,
+      "type": "row",
+      "title": "04   Operation Details   /   $operation",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "x": 0,
+        "y": 100,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 33,
+      "type": "timeseries",
+      "title": "$operation · RPC Latency",
+      "description": "Mean latency and percentiles for the selected Store RPC over time.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum(rate(lmdeploy:mooncake_store_operation_time_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_operation_time_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window]))) > 0)",
+          "legendFormat": "Avg",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_operation_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window])))",
+          "legendFormat": "P50",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_operation_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window])))",
+          "legendFormat": "P90",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "D",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_operation_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window])))",
+          "legendFormat": "P95",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "E",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_operation_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window])))",
+          "legendFormat": "P99",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 101,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Avg"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "gray"
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P50"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P90"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    6,
+                    4
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P95"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P99"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 34,
+      "type": "heatmap",
+      "title": "$operation · RPC Latency Distribution",
+      "description": "Each cell shows the estimated sample count in a bucket over the rolling window. Grafana subtracts adjacent cumulative buckets. Empty cells have no samples.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (le)(increase(lmdeploy:mooncake_store_operation_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window]))",
+          "legendFormat": "{{le}}",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "heatmap"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 101,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "calculate": false,
+        "cellGap": 1,
+        "color": {
+          "mode": "scheme",
+          "scheme": "Blues",
+          "scale": "exponential",
+          "exponent": 0.5,
+          "steps": 64,
+          "min": 0
+        },
+        "yAxis": {
+          "unit": "s",
+          "axisPlacement": "left"
+        },
+        "legend": {
+          "show": true
+        },
+        "tooltip": {
+          "mode": "single",
+          "yHistogram": true,
+          "showColorScale": true
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 35,
+      "type": "timeseries",
+      "title": "$operation · Successful RPCs / $window",
+      "description": "RPC batches that completed successfully for the selected operation.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\",status=\"ok\"}[$window]))",
+          "legendFormat": "Successful",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 109,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 36,
+      "type": "timeseries",
+      "title": "$operation · RPC Failures / $window",
+      "description": "RPC batches grouped by failure status, including partial failures and timeouts.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (status)(increase(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\",status!=\"ok\"}[$window]))",
+          "legendFormat": "{{status}}",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 109,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 37,
+      "type": "timeseries",
+      "title": "$operation · Failed Keys by Error Code / $window",
+      "description": "Counts only keys with an explicit failure result. Codes -704, -800 and -901 indicate a missing object, transfer failure and RPC timeout, respectively. short_read indicates an incomplete read. other_negative groups unknown negative codes. An existence check returning 0 is a normal miss.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (code)(increase(lmdeploy:mooncake_store_key_errors_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window])) and on(code) (sum by (code)(increase(lmdeploy:mooncake_store_key_errors_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$__range] @ end())) > 0)",
+          "legendFormat": "{{code}}",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 117,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 38,
+      "type": "bargauge",
+      "title": "$operation · Error Code Counts over the Selected Range",
+      "description": "Counts only keys with an explicit failure result. Codes -704, -800 and -901 indicate a missing object, transfer failure and RPC timeout, respectively. short_read indicates an incomplete read. other_negative groups unknown negative codes. An existence check returning 0 is a normal miss. Prometheus estimates the count over the selected time range with increase(). Grafana rounds the result. Scrape timing can affect the estimate. For exact counts, compare counter values at both boundaries.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sort_desc(sum by (code)(increase(lmdeploy:mooncake_store_key_errors_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$__range])) > 0)",
+          "legendFormat": "{{code}}",
+          "editorMode": "code",
+          "instant": true,
+          "range": false,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 117,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "orientation": "horizontal",
+        "textMode": "auto",
+        "colorMode": "none",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "displayMode": "basic",
+        "showUnfilled": true,
+        "valueMode": "text",
+        "namePlacement": "left"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "decimals": 0
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 39,
+      "type": "timeseries",
+      "title": "$operation · RPC Failures by Cause / $window",
+      "description": "Each failed batch has one primary cause. Timeouts, SDK exceptions, invalid replies and mixed errors appear separately.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (reason)(increase(lmdeploy:mooncake_store_call_errors_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window]))",
+          "legendFormat": "{{reason}}",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 125,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 40,
+      "type": "bargauge",
+      "title": "$operation · Error Code Shares over the Selected Range",
+      "description": "Each code's share of all keys with an explicit failure result for this operation. Displays N/A when there are no failed keys.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum by (code)(increase(lmdeploy:mooncake_store_key_errors_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$__range])) > 0) / on() group_left() (sum(sum by (code)(increase(lmdeploy:mooncake_store_key_errors_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$__range]))) > 0)",
+          "legendFormat": "{{code}}",
+          "editorMode": "code",
+          "instant": true,
+          "range": false,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 125,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "orientation": "horizontal",
+        "textMode": "auto",
+        "colorMode": "none",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "displayMode": "basic",
+        "showUnfilled": true,
+        "valueMode": "text",
+        "namePlacement": "left"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "max": 1
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 41,
+      "type": "row",
+      "title": "05   Wait Times, Fallbacks and Save Backlog   /   All Operations",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "x": 0,
+        "y": 133,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 42,
+      "type": "timeseries",
+      "title": "Client, Queue and GPU Wait Times (P95)",
+      "description": "lookup_client measures submission to query completion, including backend calls. Queue and GPU wait times cover the stages where the worker records a wait.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "legendFormat": "lookup_client",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le,stage)(rate(lmdeploy:mooncake_store_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "legendFormat": "{{stage}}",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 134,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 43,
+      "type": "timeseries",
+      "title": "In-Flight Queries and Queued Worker Tasks",
+      "description": "Outstanding client lookups and tasks waiting in each worker queue.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(lmdeploy:mooncake_store_inflight{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",action=\"query\"})",
+          "legendFormat": "lookup_client",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (stage)(lmdeploy:mooncake_store_pending{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
+          "legendFormat": "{{stage}}",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 134,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 44,
+      "type": "timeseries",
+      "title": "Load Fallbacks / $window",
+      "description": "Loads that fell back to local processing, grouped by reason.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (reason)(increase(lmdeploy:mooncake_store_fallback_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
+          "legendFormat": "{{reason}}",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 142,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 45,
+      "type": "timeseries",
+      "title": "Skipped Saves / $window",
+      "description": "Save operations skipped by the scheduler, grouped by reason.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (reason)(increase(lmdeploy:mooncake_store_save_skipped_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
+          "legendFormat": "{{reason}}",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 142,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 46,
+      "type": "timeseries",
+      "title": "Loaded Token Throughput",
+      "description": "Tokens successfully loaded and published per second in pools that support loads.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(lmdeploy:external_prefix_cache_loaded_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])) and on() lmdeploy:mooncake_store_submitted_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",action=\"load\"}",
+          "legendFormat": "Loaded",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 150,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix:tok/s",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 47,
+      "type": "timeseries",
+      "title": "Block References Pinned for Saves",
+      "description": "KV block references retained while save operations are pending.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(lmdeploy:mooncake_store_pinned_block_refs{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
+          "legendFormat": "Block references",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 150,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 48,
+      "type": "timeseries",
+      "title": "Oldest Worker Snapshot",
+      "description": "Age of the oldest transfer metrics snapshot among selected workers.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(time() - lmdeploy:transfer_metrics_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
+          "legendFormat": "Max age",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 158,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 49,
+      "type": "timeseries",
+      "title": "Worker Metrics Collection Failures / $window",
+      "description": "Failed attempts to collect transfer metrics from the selected workers.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(lmdeploy:transfer_metrics_poll_failures_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
+          "legendFormat": "Failures",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 158,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 52,
+      "type": "row",
+      "title": "06   Latency by Operation   /   Available Operations in the Selected Pool",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "x": 0,
+        "y": 166,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 53,
+      "type": "timeseries",
+      "title": "Query Latency",
+      "description": "Time from submission to client completion, including queries that miss.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum(rate(lmdeploy:mooncake_store_query_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_query_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) > 0)",
+          "legendFormat": "Avg",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "legendFormat": "P50",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "legendFormat": "P90",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "D",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "legendFormat": "P95",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "E",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "legendFormat": "P99",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 167,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Avg"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "gray"
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P50"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P90"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    6,
+                    4
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P95"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P99"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 54,
+      "type": "timeseries",
+      "title": "Load Latency",
+      "description": "Time from load submission to a terminal outcome across ranks, including publication or rollback.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum(rate(lmdeploy:mooncake_store_transfer_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_transfer_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window]))) > 0)",
+          "legendFormat": "Avg",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
+          "legendFormat": "P50",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
+          "legendFormat": "P90",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "D",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
+          "legendFormat": "P95",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "E",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
+          "legendFormat": "P99",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 167,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Avg"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "gray"
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P50"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P90"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    6,
+                    4
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P95"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P99"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 55,
+      "type": "timeseries",
+      "title": "Save Latency",
+      "description": "Time from save submission to a terminal outcome across ranks. Each save ID contributes one sample.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum(rate(lmdeploy:mooncake_store_transfer_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_transfer_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window]))) > 0)",
+          "legendFormat": "Avg",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
+          "legendFormat": "P50",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
+          "legendFormat": "P90",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "D",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
+          "legendFormat": "P95",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "E",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
+          "legendFormat": "P99",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 175,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Avg"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "gray"
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P50"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P90"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    6,
+                    4
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P95"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P99"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 56,
+      "type": "timeseries",
+      "title": "Pending Saves in the Scheduler",
+      "description": "Save operations that the scheduler is still tracking across the selected workers.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(lmdeploy:mooncake_store_pending_saves{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
+          "legendFormat": "Saves",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 175,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    }
+  ],
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0,211,255,1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  }
+}

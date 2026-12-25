@@ -31,6 +31,7 @@ from .data import (
     build_store_key,
 )
 from .lookup import LookupKeyServer
+from .metrics import StoreWorkerMetrics, call_store
 from .transfer_backend import TransferBackend, build_transfer_backend
 from .worker_threads import KVCacheStoreRecvingThread, KVCacheStoreSendingThread
 
@@ -99,6 +100,7 @@ def _resolve_device_backend(extra_config: Mapping[str, Any], device_type: str) -
 class MooncakeStoreWorker:
     """Worker-side component of the Mooncake Store connector."""
 
+    metrics: StoreWorkerMetrics | None = None
     _probe_incompatible = False
 
     def __init__(
@@ -127,6 +129,9 @@ class MooncakeStoreWorker:
                              'state shards. This hybrid reader uses untagged legacy shards.')
 
         self._cache_config = cache_config
+        if cache_config.enable_metrics:
+            selective = _envs.mooncake_store_selective_lease and bool(cache_config.states_shapes)
+            self.metrics = StoreWorkerMetrics(kv_transfer_config, selective_lease=selective)
         self.kv_role = kv_transfer_config.kv_role
         self.global_rank = global_rank
         self.tp_rank = tp_rank
@@ -263,6 +268,7 @@ class MooncakeStoreWorker:
 
         receiver = KVCacheStoreRecvingThread(
             store=store,
+            metrics=self.metrics,
             registrations=registrations,
             row_block_sizes=row_block_sizes,
             num_gpu_blocks=self._cache_config.num_gpu_blocks,
@@ -291,6 +297,7 @@ class MooncakeStoreWorker:
 
         sender = KVCacheStoreSendingThread(
             store=store,
+            metrics=self.metrics,
             registrations=registrations,
             row_block_sizes=row_block_sizes,
             num_gpu_blocks=self._cache_config.num_gpu_blocks,
@@ -691,13 +698,14 @@ class MooncakeStoreWorker:
     def _probe_state_keys(self, candidates: list[str]) -> list[int]:
         """Native bindings need not expose an inspectable signature."""
         try:
-            return self.store.batch_probe_key(candidates, policy='LastHitOnly', candidate_size=self.tp_size)
+            return call_store(self.metrics, 'lookup_probe', self.store.batch_probe_key, candidates,
+                              policy='LastHitOnly', candidate_size=self.tp_size)
         except TypeError:
             # Lease every candidate now and use a single combined RPC thereafter.
             self._probe_incompatible = True
             logger.warning('Mooncake batch_probe_key rejected policy/candidate_size. '
                            'Falling back to batch_is_exist for this worker.')
-            return self.store.batch_is_exist(candidates)
+            return call_store(self.metrics, 'lookup_exists', self.store.batch_is_exist, candidates)
 
     def lookup(self, token_len: int, block_hashes: Sequence[bytes], *, recompute_blocks: int = 0,
                coverage_limit: int = 0) -> int | tuple[int, int]:
@@ -758,7 +766,7 @@ class MooncakeStoreWorker:
         )
         start = time.perf_counter()
         try:
-            exists_states = store.batch_is_exist(keys)
+            exists_states = call_store(self.metrics, 'lookup_exists', store.batch_is_exist, keys)
             if len(exists_states) != len(keys):
                 raise ValueError(
                     f'batch_is_exist returned {len(exists_states)} states for {len(keys)} keys')

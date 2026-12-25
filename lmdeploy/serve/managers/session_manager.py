@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from lmdeploy.messages import GenerationConfig, Response
+from lmdeploy.metrics.metrics_processor import metrics_processor
 from lmdeploy.serve.core.exceptions import ErrorCode, RequestError, SafeRunException
 from lmdeploy.utils import get_logger
 
@@ -181,6 +182,7 @@ class RequestHandlePool:
             # Waiting for a model-sized handle would strand P's export before
             # the scheduler can claim it. These handles own no GPU capacity.
             if len(self.pd_handles) >= pd_max_pending_receives:
+                metrics_processor.reject_pd_handle()
                 raise RequestError(ErrorCode.ENGINE_UNAVAILABLE, 'PD request handle limit exceeded.')
             handle = self.engine.create_instance()
             self.pd_handles[id(handle)] = handle
@@ -191,7 +193,10 @@ class RequestHandlePool:
             for inst in self.handles:
                 self.pool.put_nowait(inst)
 
-        return await self.pool.get()
+        if not getattr(metrics_processor, 'enable_metrics', False):
+            return await self.pool.get()
+        with metrics_processor.handle_wait():
+            return await self.pool.get()
 
     def put(self, handle):
         """Put a handle back to the pool."""

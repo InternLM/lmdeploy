@@ -2,6 +2,7 @@
 # modify from: https://github.com/vllm-project/vllm
 """Public paging scheduler and sequence-lifecycle facade."""
 
+import time
 from collections import OrderedDict
 from collections.abc import Iterable
 from contextlib import contextmanager
@@ -13,6 +14,7 @@ import numpy as np
 from torch.profiler import record_function
 
 from lmdeploy.messages import ScheduleMetrics
+from lmdeploy.metrics.engine import EngineMetrics
 from lmdeploy.pytorch import envs as _envs
 
 from ..config import CacheConfig, SchedulerConfig, SSMStateCapacity
@@ -98,6 +100,41 @@ class Scheduler:
         self.kv_connector = kv_connector
         self.is_ssm = bool(cache_config.states_shapes)
         seq_meta = seq_meta or SequenceMeta(self.cache_config.block_size)
+        seq_meta.enable_metrics = cache_config.enable_metrics
+        self.metrics = EngineMetrics() if cache_config.enable_metrics else None
+        self.worker_metrics = {}
+        if self.metrics:
+            self.metrics.inc('preemptions_total', 0)
+            # Seed bounded outcomes so rate() sees even the first failure.
+            if cache_config.role == EngineRole.Decode:
+                for stage in ('queue', 'receive', 'ready_wait'):
+                    self.metrics.init_histogram('pd_receive_stage_seconds', stage=stage)
+                for metric in ('plan_seconds', 'transfer_seconds', 'transfer_bytes', 'transfer_segments'):
+                    self.metrics.init_histogram('mooncake_pd_' + metric)
+                for source in ('local', 'remote'):
+                    self.metrics.inc('pd_receive_tokens_total', 0, source=source)
+                for outcome in ('success', 'error', 'cancel', 'rejected'):
+                    self.metrics.inc('pd_receives_total', 0, outcome=outcome)
+                for status in ('completed', 'failed_drained', 'completion_unknown'):
+                    self.metrics.inc('mooncake_pd_transfers_total', 0, status=status)
+                for reason in ('contract', 'admission', 'transfer', 'control', 'queue_timeout',
+                               'transfer_timeout', 'lease', 'completion_unknown'):
+                    self.metrics.inc('pd_failures_total', 0, reason=reason)
+                for action in ('claim', 'renew'):
+                    self.metrics.init_histogram('pd_control_seconds', action=action)
+                    for result in ('ack', 'retry', 'rejected', 'error'):
+                        self.metrics.inc('pd_control_total', 0, action=action, result=result)
+            elif cache_config.role == EngineRole.Prefill:
+                self.metrics.init_histogram('pd_export_claim_seconds')
+                self.metrics.init_histogram('pd_export_hold_seconds')
+                self.metrics.inc('pd_exports_published_total', 0)
+                for reason in ('unclaimed_revoke', 'unclaimed_timeout', 'receiver_release', 'receiver_lease_expired'):
+                    self.metrics.inc('pd_exports_released_total', 0, reason=reason)
+            role = cache_config.role.name.lower()
+            transfer = cache_config.kv_transfer_config
+            self.metrics.set('engine_info', 1, role=role,
+                             store=transfer.kv_role if cache_config.use_mooncake_store else 'disabled',
+                             cache='active' if _envs.enable_request_cache_usage_metric else 'allocated')
         seq_meta.enable_prefix_caching = self.cache_config.enable_prefix_caching
         seq_meta.enable_mooncake_store = cache_config.use_mooncake_store
         seq_meta.prefill_save_alignment = (
@@ -190,7 +227,8 @@ class Scheduler:
             connector=kv_connector, save_coordinator=self.kv_save_coordinator,
             store_last_only=cache_config.defer_decode_store_save)
 
-        self.pd_coordinator = PDCoordinator(self.block_manager, self.state_manager)
+        self.pd_coordinator = PDCoordinator(self.block_manager, self.state_manager,
+                                            self.metrics if cache_config.role != EngineRole.Hybrid else None)
         self.scheduler_tick = 0
 
     def tick(self):
@@ -679,6 +717,8 @@ class Scheduler:
                 seq.prefix_cache.suppress_match_stats = True
             self.kv_load_coordinator.release_tracking(seq)
             seq.state.evict()
+            if self.metrics:
+                self.metrics.inc('preemptions_total')
 
     @contextmanager
     def seqs_migration_activation(self, running: SeqList):
@@ -710,6 +750,9 @@ class Scheduler:
                          key=lambda seq: seq.arrive_time)
         running = pending[:available]
         for seq in running:
+            if self.metrics and seq.pd_ready_at is not None:
+                self.metrics.observe('pd_receive_stage_seconds', time.monotonic() - seq.pd_ready_at, stage='ready_wait')
+                seq.pd_ready_at = None
             seq.state.activate()
             seq.state.activate()
             if isinstance(self.state_manager, SSMStateManager):
@@ -784,7 +827,34 @@ class Scheduler:
         waiting = (self.num_waiting() + self.num_ready() + self.num_remote_loading()
                    + num_sequences(MessageStatus.WAITING_FOR_MULTIMODALS)
                    + pd_queued + pd_receiving + pd_ready)
+        snapshots = {}
+        oldest = None
+        if self.metrics:
+            m = self.metrics
+            m.set('kv_cache_blocks', total_blocks, kind='capacity')
+            m.set('kv_cache_blocks', total_blocks - free_blocks, kind='allocated')
+            if _envs.enable_request_cache_usage_metric:
+                m.set('kv_cache_blocks', round(cache_usage * total_blocks), kind='active')
+            if self.block_trie.enabled:
+                m.counter('prefix_cache_queries_total', self.block_trie.stats.num_query_tokens)
+                m.counter('prefix_cache_hits_total', self.block_trie.stats.num_hit_tokens)
+            if self.kv_load_coordinator.lookup_enabled:
+                m.counter('mooncake_store_query_tokens_total', external_stats.num_query_tokens)
+                m.counter('mooncake_store_matched_tokens_total', external_stats.num_hit_tokens)
+            now = time.monotonic()
+            oldest = max((now - seq.waiting_since for seq in self.waiting if seq.waiting_since), default=0.)
+            store = getattr(self.kv_connector, 'connector_scheduler', None)
+            if store is not None and store.metrics:
+                if self.cache_config.kv_transfer_config.is_kv_producer:
+                    m.set('mooncake_store_pinned_block_refs', self.kv_save_coordinator.pinned_block_refs)
+                    m.set('mooncake_store_pending_saves', len(store._inflight_saves))
+                snapshots['store'] = store.metrics.snapshot()
+            self.pd_coordinator.record_metrics()
+            snapshots['scheduler'] = m.snapshot()
+            snapshots.update(self.worker_metrics)
         return ScheduleMetrics(
+            engine_metrics=snapshots,
+            oldest_waiting_seconds=oldest,
             active_seqs=self.num_running(),
             waiting_seqs=waiting,
             pd_queued_seqs=pd_queued,

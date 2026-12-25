@@ -890,7 +890,9 @@ def test_scheduler_load_failure_falls_back_until_next_request():
 
 @pytest.mark.parametrize('first_save_failed', [False, True])
 def test_scheduler_builds_incremental_save_operations_and_poll_metadata(first_save_failed):
-    scheduler = MooncakeStoreScheduler(_cache_config('kv_producer'))
+    config = _cache_config('kv_producer')
+    config.enable_metrics = True
+    scheduler = MooncakeStoreScheduler(config)
     request = _request(range(17), adapter_name='adapter-a')
 
     first = scheduler.build_connector_meta(
@@ -957,6 +959,12 @@ def test_scheduler_builds_incremental_save_operations_and_poll_metadata(first_sa
     result = scheduler.update_connector_output(
         KVConnectorOutput(completed_save_ids={1, retry.save_id}))
     assert result.completed_save_ids == frozenset({1, retry.save_id})
+    assert scheduler.metrics.pending == {'save': 0}
+    _, rows, _ = scheduler.metrics.snapshot()
+    counts = {dict(labels)['outcome']: value[0] for name, labels, value in rows
+              if name == 'mooncake_store_transfers_total'}
+    assert counts['error'] == int(first_save_failed)
+    assert counts['success'] == 3 - int(first_save_failed)
     assert result.num_failed_saves == 0
     assert scheduler.build_connector_meta(_connector_step()) is None
     scheduler.shutdown()

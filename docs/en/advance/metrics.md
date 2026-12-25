@@ -8,7 +8,7 @@ excluded. This default is useful for comparing request load when routing across 
 `LMDEPLOY_ENABLE_REQUEST_CACHE_USAGE_METRIC=0` before starting the server to report total logical GPU-block occupancy
 instead, including blocks retained for prefix reuse.
 
-The PyTorch backend reports local prefix caching and Mooncake Store separately, using cumulative counts per engine:
+In a Hybrid deployment with Mooncake Store, the PyTorch backend reports cumulative local and external hits per engine.
 
 - `Prefix cache hit rate` / `lmdeploy:prefix_cache_hit_rate` is the ratio of local hit tokens to locally queried tokens.
 - With Mooncake Store enabled, logs also show `External prefix cache hit rate`, including when it is `0.0%`.
@@ -38,18 +38,93 @@ The throughput log also reports the three cumulative transfer counters as
 block overlap and retry transfers. Load failures exclude cancelled requests.
 Each failed save operation counts once even if multiple workers report failures.
 
-For example, this PromQL expression computes the external token hit rate over five minutes, combining DP engines per model:
+The legacy `external_prefix_cache_queries_total` and `external_prefix_cache_hits_total` counters also include PD imports. The following query isolates Store matches and omits zero denominators.
 
 ```promql
-sum by (model_name) (rate(lmdeploy:external_prefix_cache_hits_total[5m]))
+sum by (pd_group, pd_role, model_name) (
+  rate(lmdeploy:mooncake_store_matched_tokens_total{pd_role=~"prefill|hybrid"}[5m])
+)
 /
-sum by (model_name) (rate(lmdeploy:external_prefix_cache_queries_total[5m]))
+(sum by (pd_group, pd_role, model_name) (
+  rate(lmdeploy:mooncake_store_query_tokens_total{pd_role=~"prefill|hybrid"}[5m])
+) > 0)
 ```
 
 For the Turbomind backend, `lmdeploy:gpu_cache_usage_perc` is the number of bytes held by live prefix-cache and
 checkpoint objects divided by the configured cache-region size. Prefix-cache hit metrics count prompt tokens that
 the engine actually skips when a request is first scheduled. Turbomind currently reports scheduler metrics for DP 1;
 per-rank Turbomind metrics with DP greater than 1 are not yet supported.
+
+## Dashboards and troubleshooting
+
+Both dashboards use a rolling five-minute window by default. Use **Rate Window** to select one or fifteen minutes. Hover over a panel’s information icon to see what it measures.
+
+**DP Instance** defaults to all replicas. Select one or more by role, rank and scrape address. Every panel and dashboard link respects this selection. A rank such as dp0 can occur in both roles. Selecting only Decode leaves input panels empty. Select replicas from both roles to compare them. **Ranking Pool** limits the rankings to one pool. **Rank By** selects the load metric. **Store Role** filters Store metrics within the selected replicas.
+
+- **LMDeploy** (`lmdeploy-dashboard.json`) shows service health and latency first, followed by KV usage, throughput and load. Both dashboards open with all rows expanded. You can collapse individual rows.
+- **LMDeploy / Mooncake Store** (`mooncake_store.json`) separates logical operations from worker calls. Follow a bandwidth, error or P95 series from the overview to retain the deployment, model, time range, role and operation. **Operation** only affects section 04.
+
+### Label the scrape targets
+
+Scrape each DP process once. Use either its dedicated monitoring port or its API port. The sample `lmdeploy/monitoring/prometheus.yaml` labels a single Hybrid process. Add the following target labels to existing static configurations or service discovery.
+
+| Label                  | Purpose                                                                                                                                                              |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pd_group`             | One name per deployment. Use the same name for the Prefill and Decode pools of a service. Use a separate name for another deployment of that model, including Hybrid |
+| `pd_role`              | Set to `prefill`, `decode` or `hybrid`. The dashboards only aggregate explicitly labeled roles                                                                       |
+| `pd_instance`          | A short pool-local name such as `dp0`. Keep the host and port in `instance`                                                                                          |
+| `model_name`, `engine` | Supplied by LMDeploy. Use the same model name on both sides of PD                                                                                                    |
+
+A split deployment can use the following targets in the existing scrape job.
+
+```yaml
+static_configs:
+  - targets: ['prefill-01:9300']
+    labels: {pd_group: chat-prod, pd_role: prefill, pd_instance: dp0}
+  - targets: ['decode-01:9300']
+    labels: {pd_group: chat-prod, pd_role: decode, pd_instance: dp0}
+```
+
+If existing targets have labels such as `service=lmdeploy-prefill-dp0`, set `pd_group` on the deployment's targets and extract the role and short name as follows. Explicitly label an older standalone job or target with `pd_role: hybrid`.
+
+```yaml
+relabel_configs:
+  - source_labels: [service]
+    regex: 'lmdeploy-(prefill|decode|hybrid)-(dp[0-9]+)'
+    target_label: pd_role
+    replacement: '$1'
+  - source_labels: [service]
+    regex: 'lmdeploy-(prefill|decode|hybrid)-(dp[0-9]+)'
+    target_label: pd_instance
+    replacement: '$2'
+```
+
+Dashboard queries use the `lmdeploy:` prefix. Some Python clients replace the colon with an underscore when OpenMetrics negotiation omits UTF-8 support. The sample scrape job sets `scrape_protocols: [PrometheusText0.0.4]` to preserve the prefix. If an older Prometheus rejects this setting, check the ingested metric names and the protocols supported by the client.
+
+### Reading the panels
+
+- **PD and Hybrid**. Prefill supplies input throughput, TTFT, engine queue time and reuse. Decode supplies output throughput, completion rate, request TPOT and worker E2E. Hybrid uses one pool for both stages. PD handoff panels have no samples in Hybrid mode. Measure retries, routing and network latency at the router or client. Adding percentiles across workers gives a misleading result.
+- **Waiting**. `api_handle_wait_seconds` measures successful ordinary handle acquisition. `request_queue_time_seconds` covers the first engine enqueue to first local scheduling. PD imports skip local queue and prefill timing. Inspect the queue, receive and ready_wait stages of `pd_receive_stage_seconds`. All three receive states are already included in Waiting. Worker E2E starts after handle acquisition.
+- **TPOT**. Each measurable completion contributes one `request_tpot_seconds` observation, computed as the interval between the first and last generated tokens divided by the generated count minus one. The token-weighted mean divides the rates of `request_tpot_decode_seconds_total` and `request_tpot_tokens_total` for the same requests. Inspect `request_tpot_skipped_total` for short requests and missing boundaries. MTP acceptance uses accepted tokens divided by draft tokens in the selected window. Gaps indicate missing samples.
+- **KV and rankings**. Keep block sizes and accounting modes consistent in each pool. The pool ratio is capacity weighted and uses allocated blocks when active tracking is disabled. Move the end of the time range to a historical peak, select the pool and follow an instance link to see its history. Each ranking shows up to five online replicas with snapshots less than 45 seconds old. Load rankings use a fixed five-minute window. The lists can overlap for small pools.
+- **Cache attribution**. `prompt_tokens_by_source_total` partitions attributed inputs into local, store and uncached tokens. Total reuse divides local plus Store tokens by all three sources. The conditional Store hit rate divides Store matches by tokens queried after local reuse. With 1,000 input tokens, 600 reused locally and 200 matched and reused from Store, total reuse is 80%, local reuse is 60%, and the Store hit rate is 50%. The two hit rates have different denominators. When summaries are unavailable the dashboard falls back to the overall cached fraction of completed prompts. Check coverage before interpreting individual contributions. The Decode panel splits successfully received prefix tokens (`pd_receive_tokens_total`) into local cache hits and tokens fetched from Prefill. The separate receive success rate counts terminal requests (`pd_receives_total`). All requests can succeed even when many tokens need a transfer.
+- **Mooncake Store**. Query counts submitted lookup futures. Load ends on publication or rollback. Save counts each save ID once across ranks. A miss is a normal query result. Check `lookup_exists` and `lookup_probe` for backend failures that the client may receive as zero matches. With selective leases, `lookup_probe` counts separate state probes. The remaining operations are load_get, save_exists and save_put. Write-only pools omit read operations. Get and Put count successful payload bytes. A partially failed batch counts once, while error codes count identifiable failed keys. Some SDK versions only expose a generic negative result or an exception.
+- **Time ranges**. Rates and percentiles use sliding windows. Totals use increases over the entire selection. Prometheus extrapolates at interval boundaries. Short windows may lack samples. Check scrape status and scheduler snapshot age before interpreting a gap.
+
+### Rollout, alerts and large deployments
+
+Back up the existing dashboard. New target labels apply to future scrapes only. Queue histograms now include millisecond buckets. Use a separate deployment group for the new version or wait for a full window after cutover. Avoid merging histograms with different bucket boundaries.
+
+Compose loads `lmdeploy.rules.yml` for unreachable targets, stale snapshots, stalled schedulers, role configuration, PD releases and quarantine, and Store errors. The sample Store alert requires at least 100 calls per pool and operation in five minutes with an error fraction above 1% for five minutes. Tune thresholds and drain budgets to your deployment. Configure Alertmanager separately for notifications. Set TTFT and TPOT targets from your service SLOs.
+
+The default dashboard reads raw metrics. For large DP pools, generate a fixed five-minute variant from the repository root. Its recorded rates retain the instance address, so series count scales with the number of replicas. Upgrade the dashboard and rules together because older pool-level rules omit the instance label.
+
+```bash
+python lmdeploy/monitoring/grafana/generate_recorded.py /tmp/lmdeploy-monitor
+promtool check rules /tmp/lmdeploy-monitor/lmdeploy.pool.yml
+```
+
+Mount `lmdeploy.pool.yml` in Prometheus and add it to `rule_files`. Once the rules produce samples, replace the default overview with the generated `lmdeploy-dashboard.json`. The two variants share a UID, so provision only one. Interval totals, replica details and the Store dashboard still read raw metrics. Restore the default JSON before disabling the rules.
 
 ## Dedicated monitoring port
 
@@ -121,7 +196,7 @@ cd lmdeploy/monitoring
 3. **Start the monitoring stack**
 
 ```
-docker compose up
+docker compose up -d
 ```
 
 This command will start Prometheus and Grafana in the background.
@@ -132,15 +207,9 @@ This command will start Prometheus and Grafana in the background.
 
 - Grafana: Open your web browser and go to http://localhost:3000.
 
-5. **Log in to Grafana**
+5. **View the dashboards**
 
-- Default Username: `admin`
-
-- Default Password: `admin` You will be prompted to change the password upon your first login.
-
-6. **View the Dashboard**
-
-The LMDeploy dashboard is pre-configured and should be available automatically.
+The sample Compose setup enables anonymous viewer access. Both dashboards appear in the LMDeploy Monitoring folder. Use this configuration on a trusted network only.
 
 ## Usage (DP > 1)
 
@@ -179,20 +248,25 @@ http://$host_ip:$api_server_port2
 
 2. **Modify the Prometheus configuration**
 
-When `DP > 1`, LMDeploy will launch one API server for each DP rank. If you want to monitor a specific API server, e.g. `http://$host_ip:$api_server_port1`, modify the configuration file `lmdeploy/monitoring/prometheus.yaml` as follows.
+Configure one target per DP process in `lmdeploy/monitoring/prometheus.yaml`. The following example uses two Hybrid instances.
 
 > Note that you should use the actual host machine IP instead of `127.0.0.1` here, since LMDeploy starts the API server using the actual host IP when `DP > 1`
 
-```
+```yaml
 global:
   scrape_interval: 5s
   evaluation_interval: 30s
 
+rule_files: [lmdeploy.rules.yml]
+
 scrape_configs:
   - job_name: lmdeploy
+    scrape_protocols: [PrometheusText0.0.4]
     static_configs:
-      - targets:
-          - '$host_ip:$api_server_port1' # <= Modify this
+      - targets: ['$host_ip:$api_server_port1']
+        labels: {pd_group: chat, pd_role: hybrid, pd_instance: dp0}
+      - targets: ['$host_ip:$api_server_port2']
+        labels: {pd_group: chat, pd_role: hybrid, pd_instance: dp1}
 ```
 
 3. **Navigate to the monitoring folder and perform the same steps as described above**
@@ -207,16 +281,20 @@ Check if any services are occupying ports `23333` (LMDeploy server port), `9090`
 
 In `lmdeploy/monitoring/prometheus.yaml`
 
-```
+```yaml
 global:
   scrape_interval: 5s
   evaluation_interval: 30s
 
+rule_files: [lmdeploy.rules.yml]
+
 scrape_configs:
   - job_name: lmdeploy
+    scrape_protocols: [PrometheusText0.0.4]
     static_configs:
       - targets:
           - '127.0.0.1:23333' # <= Modify this LMDeploy server port 23333, need to match the running server port
+        labels: {pd_group: local, pd_role: hybrid, pd_instance: dp0}
 ```
 
 - Modify Prometheus port

@@ -246,12 +246,15 @@ def create_lifespan_handler(backend_config: PytorchEngineConfig
                         await asyncio.sleep(log_interval)
 
                         # periodically update schedule metrics, as they change less frequently than iteration stats
-                        schedule_metrics = await async_engine.get_schedule_metrics(
-                        )
-                        await metrics_processor.update_schedule_stats(
-                            schedule_metrics)
-
-                        await async_engine.do_log_stats()
+                        try:
+                            serving = not async_engine.is_sleeping and not context.draining.is_set()
+                            metrics_processor.set_serving(serving)
+                            schedule_metrics = await async_engine.get_schedule_metrics()
+                            await metrics_processor.update_schedule_stats(schedule_metrics)
+                            await async_engine.do_log_stats()
+                        except Exception:
+                            metrics_processor.record_failure('schedule')
+                            logger.exception('Scheduler metrics update failed, retrying on the next poll.')
 
                 task = asyncio.create_task(_force_log())
 

@@ -1,0 +1,98 @@
+# Operational starting points. Tune durations and volume thresholds per deployment.
+groups:
+  - name: lmdeploy.health
+    interval: 15s
+    rules:
+      - alert: LMDeployTargetDown
+        expr: up{pd_group!="",pd_role=~"prefill|decode|hybrid"} == 0
+        for: 45s
+        labels: {severity: warning}
+        annotations:
+          summary: 'Cannot scrape {{ $labels.pd_role }} {{ $labels.instance }}'
+          dashboard: '/d/lmdeploy-dashboard/lmdeploy?var-pd_group={{ $labels.pd_group | urlquery }}'
+      - alert: LMDeploySnapshotStale
+        expr: |
+          (time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group!=""} > 45)
+          and (lmdeploy:serving == 1)
+          and on (pd_group,pd_role,job,instance) (up == 1)
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Scheduler snapshot stale on {{ $labels.instance }}'
+          dashboard: '/d/lmdeploy-dashboard/lmdeploy?var-pd_group={{ $labels.pd_group | urlquery }}&var-model_name={{ $labels.model_name | urlquery }}'
+      - alert: LMDeploySchedulerStalled
+        expr: |
+          (time() - lmdeploy:scheduler_last_progress_timestamp_seconds{pd_group!=""} > 45)
+          and (time() - lmdeploy:scheduler_last_update_timestamp_seconds <= 45)
+          and (lmdeploy:serving == 1)
+          and (lmdeploy:num_requests_running + lmdeploy:num_requests_waiting > 0)
+          and on (pd_group,pd_role,job,instance) (up == 1)
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Busy scheduler has stopped advancing on {{ $labels.instance }}'
+          dashboard: '/d/lmdeploy-dashboard/lmdeploy?var-pd_group={{ $labels.pd_group | urlquery }}&var-model_name={{ $labels.model_name | urlquery }}'
+      - alert: LMDeployRoleMismatch
+        expr: |
+          lmdeploy:engine_info{pd_group!="",pd_role="hybrid",role!="hybrid"}
+          or lmdeploy:engine_info{pd_group!="",pd_role="prefill",role!="prefill"}
+          or lmdeploy:engine_info{pd_group!="",pd_role="decode",role!="decode"}
+          or lmdeploy:engine_info{pd_role!~"hybrid|prefill|decode"}
+          or lmdeploy:engine_info{pd_group=""}
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Check pd_group and pd_role for {{ $labels.instance }} (engine role {{ $labels.role }})'
+      - alert: LMDeployMixedDeployment
+        expr: |
+          count by (pd_group) (up{pd_group!="",pd_role="hybrid"})
+          and count by (pd_group) (up{pd_group!="",pd_role=~"prefill|decode"})
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Assign separate pd_group labels for Hybrid and PD in {{ $labels.pd_group }}'
+      - alert: LMDeployMissingPool
+        expr: |
+          count by (pd_group) (count by (pd_group,pd_role) (up{pd_group!="",pd_role=~"prefill|decode"})) == 1
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Missing Prefill or Decode pool in {{ $labels.pd_group }}'
+  - name: lmdeploy.transfers
+    interval: 30s
+    rules:
+      - alert: LMDeployForcedRelease
+        expr: |
+          sum by (pd_group,pd_role,model_name) (
+            increase(lmdeploy:pd_forced_releases_total{pd_group!="",pd_role="prefill"}[5m])
+          ) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: 'Granted PD export expired for {{ $labels.model_name }}'
+          dashboard: '/d/lmdeploy-dashboard/lmdeploy?var-pd_group={{ $labels.pd_group | urlquery }}&var-model_name={{ $labels.model_name | urlquery }}'
+      - alert: LMDeployReceiveQuarantined
+        expr: lmdeploy:pd_oldest_quarantine_seconds{pd_group!="",pd_role="decode"} > 180
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: 'PD quarantine exceeds drain budget on {{ $labels.instance }}'
+          dashboard: '/d/lmdeploy-dashboard/lmdeploy?var-pd_group={{ $labels.pd_group | urlquery }}&var-model_name={{ $labels.model_name | urlquery }}'
+      - alert: LMDeployStoreErrors
+        expr: |
+          (
+            sum by (pd_group,pd_role,model_name,operation) (
+              rate(lmdeploy:mooncake_store_operation_total{pd_group!="",status!="ok"}[5m])
+            )
+            /
+            sum by (pd_group,pd_role,model_name,operation) (
+              rate(lmdeploy:mooncake_store_operation_total{pd_group!=""}[5m])
+            ) > 0.01
+          )
+          and sum by (pd_group,pd_role,model_name,operation) (
+            increase(lmdeploy:mooncake_store_operation_total{pd_group!=""}[5m])
+          ) >= 100
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: 'Elevated Mooncake {{ $labels.operation }} error rate for {{ $labels.model_name }}'
+          dashboard: '/d/lmdeploy-mooncake-store/lmdeploy?var-pd_group={{ $labels.pd_group | urlquery }}&var-model_name={{ $labels.model_name | urlquery }}&var-store_role={{ $labels.pd_role }}&var-operation={{ $labels.operation }}'

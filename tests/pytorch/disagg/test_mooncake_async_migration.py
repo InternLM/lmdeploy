@@ -341,3 +341,16 @@ def test_scatter_ticket_drains_after_cancellation_without_blocking_other_transfe
         resources.engine.unregister_memory.assert_called_once_with(1000)
 
     asyncio.run(run())
+
+
+def test_transfer_metrics_count_physical_bytes_only_on_all_rank_success():
+    from lmdeploy.pytorch.disagg.messages import PDTransferResult
+
+    ranks = [[PDTransferResult(transfer_id='a', status='completed', plan_seconds=i / 1000,
+                               transfer_bytes=i * 100, transfer_segments=i)] for i in (1, 2)]
+    result, = aggregate_transfer_results(ranks, ['a'])
+    assert (result.transfer_bytes, result.transfer_segments, result.plan_seconds) == (300, 3, .002)
+    ranks[1][0].status = 'failed_drained'
+    result, = aggregate_transfer_results(ranks, ['a'])
+    assert result.status == 'failed_drained'
+    assert result.transfer_bytes == 0

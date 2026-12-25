@@ -38,6 +38,7 @@ from .block_trie import PrefixCacheStats
 
 if TYPE_CHECKING:
     from lmdeploy.pytorch.kv_connector import KVConnectorBase
+    from lmdeploy.pytorch.kv_connector.mooncake.store.metrics import StoreOperation
 
     from .block_manager.base_block_manager import BaseBlockManager
     from .block_trie import BlockTrie
@@ -109,6 +110,7 @@ class _LoadRecord:
     remote_step: int
     phase: _LoadPhase = _LoadPhase.LOADING
     deferred_cleanup: _DeferredLoadCleanup = _DeferredLoadCleanup.NONE
+    operation: StoreOperation | None = None
 
 
 class KVLoadCoordinator:
@@ -138,6 +140,7 @@ class KVLoadCoordinator:
         state_manager: StateManager | None = None,
     ) -> None:
         self.lookup_enabled = lookup_enabled
+        self.metrics = getattr(getattr(connector, 'connector_scheduler', None), 'metrics', None)
         self.connector = connector
         self.block_manager = block_manager
         self.block_trie = block_trie
@@ -413,6 +416,8 @@ class KVLoadCoordinator:
         if TRACE_ENABLED:
             seq.record_event(EventType.KV_LOAD_STARTED, value=plan.remote_step - plan.load_start_step)
         self.record_cache_query(seq, plan.load_start_step, plan.remote_step - plan.load_start_step)
+        if self.metrics:
+            self._loads[request_id].operation = self.metrics.begin('load')
 
     def start_load(
         self,
@@ -466,6 +471,11 @@ class KVLoadCoordinator:
                     record.seq.record_event(event)
                 self._rollback(record)
                 self._finish_cancelled_or_failed(record)
+                if record.operation:
+                    if cancelled:
+                        record.operation.finish('cancel')
+                    else:
+                        record.operation.finish('error', fallback='io_or_validation')
                 if not cancelled:
                     self.num_failed_loads += 1
             else:
@@ -480,10 +490,15 @@ class KVLoadCoordinator:
                             record.seq.record_event(EventType.KV_LOAD_FAILED)
                         self._rollback(record)
                         self._finish_cancelled_or_failed(record)
+                        self.num_failed_loads += 1
+                        if record.operation:
+                            record.operation.finish('error', fallback='invalid_routes')
                         continue
                     record.seq.all_routed_experts.resize(start)
                     record.seq.append_routed_experts(routes)
                 self._publish(record)
+                if record.operation:
+                    record.operation.finish('success')
                 self.num_loaded_tokens += record.remote_step - record.load_start_step
                 if TRACE_ENABLED:
                     record.seq.record_event(EventType.KV_LOAD_FINISHED)
@@ -638,6 +653,8 @@ class KVLoadCoordinator:
                 and record.deferred_cleanup is _DeferredLoadCleanup.END)
         ]
         for record in records:
+            if record.operation:
+                record.operation.finish('cancel')
             self._rollback(record)
             self._finish_cancelled_or_failed(record)
 
@@ -654,5 +671,8 @@ class KVLoadCoordinator:
         self.connector = None
 
     def clear(self) -> None:
+        for record in self._loads.values():
+            if record.operation:
+                record.operation.finish('cancel')
         self._loads.clear()
         self._prefill_targets.clear()

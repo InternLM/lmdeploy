@@ -13,6 +13,7 @@ from lmdeploy.messages import KVTransferConfig
 from lmdeploy.pytorch.config import CacheConfig
 from lmdeploy.pytorch.kv_connector.mooncake.store.data import BlobBlockHashes
 from lmdeploy.pytorch.kv_connector.mooncake.store.lookup import LookupKeyClient, LookupKeyServer
+from lmdeploy.pytorch.kv_connector.mooncake.store.metrics import StoreMetrics
 from lmdeploy.pytorch.kv_connector.mooncake.store.protocol import LOOKUP_MSG, RESP_ERR
 
 
@@ -142,7 +143,8 @@ def test_async_lookup_is_pending_and_submitted_only_once(lookup_pair_factory):
     gate = threading.Event()
     store_worker = _FakeStoreWorker([23])
     store_worker.lookup_gate = gate
-    client, _, _ = lookup_pair_factory(store_worker)
+    client, _, endpoint = lookup_pair_factory(store_worker)
+    client.metrics = StoreMetrics(_make_cache_config(endpoint).kv_transfer_config)
     hashes = [b'a' * 16]
 
     try:
@@ -155,6 +157,11 @@ def test_async_lookup_is_pending_and_submitted_only_once(lookup_pair_factory):
         gate.set()
         assert _poll_lookup(client, 2, 64, hashes) == 23
         assert not client.is_pending(2)
+        client.executor.submit(lambda: None).result(timeout=2)  # also wait for the completion callback
+        assert client.metrics.pending['query'] == 0
+        _, rows, _ = client.metrics.snapshot()
+        assert ('mooncake_store_submitted_total', (('action', 'query'),), (1,)) in rows
+        assert ('mooncake_store_queries_total', (('outcome', 'success'),), (1,)) in rows
     finally:
         gate.set()
 
@@ -202,7 +209,8 @@ def test_discard_drops_an_inflight_result_before_reusing_request_id(lookup_pair_
     second_gate = threading.Event()
     store_worker = _FakeStoreWorker([7, 29])
     store_worker.lookup_gate = first_gate
-    client, _, _ = lookup_pair_factory(store_worker)
+    client, _, endpoint = lookup_pair_factory(store_worker)
+    client.metrics = StoreMetrics(_make_cache_config(endpoint).kv_transfer_config)
     hashes = [b'c' * 16]
 
     try:
@@ -216,6 +224,11 @@ def test_discard_drops_an_inflight_result_before_reusing_request_id(lookup_pair_
         assert client.lookup(3, 64, hashes, non_block=True) is None
         second_gate.set()
         assert _poll_lookup(client, 3, 64, hashes) == 29
+        client.executor.submit(lambda: None).result(timeout=2)
+        _, rows, _ = client.metrics.snapshot()
+        assert ('mooncake_store_queries_total', (('outcome', 'cancel'),), (1,)) in rows
+        assert ('mooncake_store_queries_total', (('outcome', 'success'),), (1,)) in rows
+        assert client.metrics.pending['query'] == 0
         assert store_worker.lookup_calls == [(64, hashes, 0), (64, hashes, 0)]
     finally:
         first_gate.set()
@@ -236,6 +249,7 @@ def test_timeout_is_a_miss_and_next_lookup_reconnects():
     cache_config = _make_cache_config(endpoint, timeout_ms=200)
     first_server = LookupKeyServer(_FakeStoreWorker(), cache_config)
     client = LookupKeyClient(cache_config)
+    client.metrics = StoreMetrics(cache_config.kv_transfer_config)
     first_server.close()
 
     try:
@@ -245,6 +259,10 @@ def test_timeout_is_a_miss_and_next_lookup_reconnects():
         second_server = LookupKeyServer(second_worker, cache_config)
         try:
             assert client.lookup(41, 64, [b'u' * 16], non_block=False) == 31
+            client.executor.submit(lambda: None).result(timeout=2)
+            _, rows, _ = client.metrics.snapshot()
+            assert ('mooncake_store_queries_total', (('outcome', 'timeout'),), (1,)) in rows
+            assert ('mooncake_store_queries_total', (('outcome', 'success'),), (1,)) in rows
         finally:
             second_server.close()
     finally:

@@ -62,6 +62,7 @@ class PDReceive:
     logical_blocks: np.ndarray | None = None
     state_access: StateAccess | None = None
     queued_at: float = field(default_factory=monotonic)
+    admitted_at: float | None = None
     lease_deadline: float = 0.0
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     external_tokens: int = 0
@@ -82,7 +83,8 @@ class PDCoordinator:
     grants. Destination reuse requires proof of drain.
     """
 
-    def __init__(self, block_manager, state_manager):
+    def __init__(self, block_manager, state_manager, metrics=None):
+        self.metrics = metrics
         self.block_manager = block_manager
         self.state_manager = state_manager
         self.epoch = uuid4().hex
@@ -145,6 +147,8 @@ class PDCoordinator:
         self.block_manager.pin_logical_blocks(blocks)
         receive.logical_blocks, receive.state_access = blocks, access
         receive.external_tokens = external_tokens
+        if self.metrics:
+            receive.admitted_at = monotonic()
         receive.changed.set()
         # Count the eligible external span at admission; only completed receives count as hits.
         self.external_prefix_cache_queries += external_tokens
@@ -180,11 +184,15 @@ class PDCoordinator:
         if receive is None or result.transfer_id != receive.request.handoff.transfer_id:
             return 'stale'
         if result.status not in ('completed', 'failed_drained'):
-            self.quarantine_receive(seq, result.error or 'PD native completion is unknown.')
+            self.quarantine_receive(seq, result.error or 'PD native completion is unknown.', 'completion_unknown')
             return 'quarantined'
         success = (result.status == 'completed' and receive.logical_blocks is not None
                    and not receive.cancelled and not receive.quarantined)
         self._release_receive(receive, success=success)
+        if self.metrics and not receive.quarantined:
+            self.metrics.inc('pd_receives_total', outcome='success' if success else 'error')
+            if not success:
+                self.metrics.inc('pd_failures_total', reason='transfer')
         if success:
             self.external_prefix_cache_hits += receive.external_tokens
             handoff = receive.request.handoff
@@ -195,17 +203,29 @@ class PDCoordinator:
             seq.sampling_param.random_seed = handoff.random_seed
             seq.remote_prefill_cached_tokens = handoff.prefill_cached_tokens
             seq.pd_decode_pending = True
+            if self.metrics and receive.admitted_at is not None:
+                seq.pd_ready_at = monotonic()
+                self.metrics.observe('pd_receive_stage_seconds', receive.admitted_at - receive.queued_at, stage='queue')
+                self.metrics.observe('pd_receive_stage_seconds', seq.pd_ready_at - receive.admitted_at, stage='receive')
+                self.metrics.inc('pd_receive_tokens_total', receive.external_tokens, source='remote')
+                self.metrics.inc('pd_receive_tokens_total', handoff.valid_token_count - receive.external_tokens,
+                                 source='local')
             seq.migration_request = None
             seq.kv_token_limit = None
             return 'ready'
         return receive.cancelled or 'error'
 
-    def quarantine_receive(self, seq, reason):
+    def quarantine_receive(self, seq, reason, category='control'):
         """Record the first receive failure while retaining its cache holds."""
         receive = self.receives[seq.seq_id]
         if receive.failed_at is None:
             receive.failed_at = monotonic()
             receive.error = reason
+            if self.metrics:
+                # A later proof of drain releases ownership but cannot change the terminal outcome.
+                self.metrics.inc('pd_receives_total', outcome='cancel' if receive.cancelled else 'error')
+                if not receive.cancelled:
+                    self.metrics.inc('pd_failures_total', reason=category)
             receive.changed.set()
 
     def _release_receive(self, receive, *, success):
@@ -265,12 +285,25 @@ class PDCoordinator:
         self.block_manager.pin_logical_blocks(blocks)
         self.exports[handoff.transfer_id] = PDExport(seq, handoff, blocks, access)
         self._export_by_sequence[seq.seq_id] = handoff.transfer_id
+        if self.metrics:
+            self.metrics.inc('pd_exports_published_total')
         logger.info('PD export published: transfer_id=%s session_id=%s seq_id=%s engine_epoch=%s '
                     'prompt_tokens=%s block_count=%s', handoff.transfer_id, seq.session_id, seq.seq_id,
                     self.epoch, handoff.valid_token_count, len(blocks))
         return handoff
 
     def control(self, request: PDControlRequest):
+        if not self.metrics:
+            return self._control(request)
+        try:
+            result = self._control(request)
+        except ValueError:
+            self.metrics.inc('pd_control_total', action=request.action, result='rejected')
+            raise
+        self.metrics.inc('pd_control_total', action=request.action, result='processed')
+        return result
+
+    def _control(self, request: PDControlRequest):
         """Return the released sequence, or None while its resources stay
         held."""
         if request.action == 'abort':
@@ -336,6 +369,8 @@ class PDCoordinator:
             export.receiver_engine_id = request.receiver_engine_id
             export.renewed_at = now
             if initial_claim:
+                if self.metrics:
+                    self.metrics.observe('pd_export_claim_seconds', now - export.published_at)
                 logger.info('PD export claimed: transfer_id=%s session_id=%s seq_id=%s '
                             'receiver_engine_id=%s receiver_epoch=%s age_s=%.3f',
                             request.transfer_id, export.sequence.session_id, export.sequence.seq_id,
@@ -429,6 +464,45 @@ class PDCoordinator:
         self.epoch = uuid4().hex
         self.notifications.clear()
 
+    def record_metrics(self):
+        """Expose gauges without changing ownership or renewing any lease."""
+        m = self.metrics
+        if not m:
+            return
+        now = monotonic()
+        snapshot = self.snapshot()
+        # Counter families strip _total in OpenMetrics. Keep the gauge distinct
+        # from the pd_receives_total counter even when both are present.
+        m.set('pd_receives_inflight', snapshot['receives'])
+        for key in ('exports', 'grants', 'quarantined', 'oldest_quarantine_seconds'):
+            m.set('pd_' + key, snapshot[key])
+        m.set('pd_pinned_block_refs', snapshot['pinned_blocks'])
+        m.counter('pd_forced_releases_total', self.forced_releases)
+        m.set('pd_oldest_export_seconds', max((now - x.published_at for x in self.exports.values()), default=0))
+        queued, receiving = 0., 0.
+        for r in self.receives.values():
+            if not r.quarantined:
+                if r.admitted_at is None:
+                    queued = max(queued, now - r.queued_at)
+                else:
+                    receiving = max(receiving, now - r.admitted_at)
+        m.set('pd_oldest_queued_seconds', queued)
+        m.set('pd_oldest_receiving_seconds', receiving)
+
+    def record_transfer(self, result, elapsed):
+        if not self.metrics:
+            return
+        m = self.metrics
+        m.inc('mooncake_pd_transfers_total', status=result.status)
+        if result.status == 'completed':
+            if not result.transfer_segments:
+                m.inc('mooncake_pd_empty_plans_total')
+                return
+            m.observe('mooncake_pd_plan_seconds', result.plan_seconds)
+            m.observe('mooncake_pd_transfer_seconds', elapsed)
+            m.observe('mooncake_pd_transfer_bytes', result.transfer_bytes)
+            m.observe('mooncake_pd_transfer_segments', result.transfer_segments)
+
     def snapshot(self):
         """Report PD holds, quarantine age in seconds and forced releases."""
         now = monotonic()
@@ -453,6 +527,9 @@ class PDCoordinator:
         del self._export_by_sequence[export.sequence.seq_id]
         self.exports_released.set()
         now = monotonic()
+        if self.metrics:
+            self.metrics.inc('pd_exports_released_total', reason=reason)
+            self.metrics.observe('pd_export_hold_seconds', now - export.published_at)
         log = logger.warning if reason in ('unclaimed_timeout', 'receiver_lease_expired') else logger.info
         log('PD export removed: transfer_id=%s session_id=%s seq_id=%s engine_epoch=%s '
             'reason=%s age_s=%.3f idle_s=%.3f receiver_engine_id=%s receiver_epoch=%s '

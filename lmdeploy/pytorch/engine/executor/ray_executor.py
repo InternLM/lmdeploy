@@ -455,6 +455,9 @@ class RayExecutor(ExecutorBase):
         """Update params."""
         self.collective_rpc('update_params', (request, ))
 
+    async def get_transfer_metrics(self):
+        return await self.collective_rpc_async('get_transfer_metrics')
+
     def get_checkpoint_engine_status(self):
         """Get checkpoint-engine readiness from all workers."""
         return self.collective_rpc('get_checkpoint_engine_status')

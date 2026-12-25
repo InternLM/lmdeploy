@@ -70,6 +70,10 @@ class KVSaveCoordinator:
             if logical_block_ids is not None:
                 block_manager.release_logical_blocks(logical_block_ids)
 
+    @property
+    def pinned_block_refs(self):
+        return sum(len(blocks) for blocks in self._leases.values())
+
     def has_pending(self) -> bool:
         return bool(self._leases)
 

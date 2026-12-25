@@ -73,6 +73,7 @@ class ConfigBuilder:
     def build_cache_config(engine_config: PytorchEngineConfig):
         """Build cache config."""
         cache_config = CacheConfig(
+            enable_metrics=engine_config.enable_metrics,
             max_batches=engine_config.max_batch_size,
             block_size=engine_config.block_size,
             kernel_block_size=engine_config.kernel_block_size,

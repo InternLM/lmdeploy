@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import enum
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -231,6 +232,7 @@ class SequenceMeta:
     store_checkpoint_interval: int = 0
     prefix_cache_checkpoint_block_size: int = 0
     prefix_cache_token_lookahead: int = 0
+    enable_metrics: bool = False
 
 
 class SequenceManager:
@@ -267,6 +269,8 @@ class SequenceManager:
         status_map = self._status_seq_map[status]
         self._seq_map[seq_id] = seq
         status_map[seq_id] = seq
+        if self.seq_meta.enable_metrics and status == MessageStatus.WAITING:
+            seq.waiting_since = time.monotonic()
 
     def unregister_sequence(self, seq: 'SchedulerSequence'):
         """Remove a sequence from the global and status indexes."""
@@ -288,6 +292,8 @@ class SequenceManager:
         if seq_id in old_status_map:
             old_status_map.pop(seq_id)
             new_status_map[seq_id] = seq
+            if self.seq_meta.enable_metrics and new_status == MessageStatus.WAITING:
+                seq.waiting_since = time.monotonic()
 
 
 def _to_ndarray(token_ids) -> np.ndarray:
@@ -710,10 +716,12 @@ class SchedulerSequence:
     # API usage follows P's cache reuse; D's local paging statistics stay separate.
     remote_prefill_cached_tokens: int | None = None
     prefill_trace: 'PrefillTrace | None' = None
+    waiting_since: float = 0.
+    pd_ready_at: float | None = None
 
     def reset_prefill_trace(self):
         """Start an independent summary for each input turn."""
-        if TRACE_ENABLED:
+        if TRACE_ENABLED or self._seq_meta.enable_metrics:
             from lmdeploy.pytorch.trace import PrefillTrace
             self.prefill_trace = PrefillTrace()
         else:

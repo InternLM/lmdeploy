@@ -17,13 +17,14 @@ from lmdeploy.pytorch.paging.scheduler import Scheduler
 from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
 
 
-def make_transfer(migrate, logprobs=None, *, admit=True):
-    def scheduler():
+def make_transfer(migrate, logprobs=None, *, admit=True, metrics=False):
+    def scheduler(role):
         return Scheduler(SchedulerConfig(max_batches=2, max_session_len=32),
-                         CacheConfig(max_batches=2, block_size=4, num_gpu_blocks=8, num_cpu_blocks=0),
+                         CacheConfig(max_batches=2, block_size=4, num_gpu_blocks=8, num_cpu_blocks=0,
+                                     role=role if metrics else EngineRole.Hybrid, enable_metrics=metrics),
                          SequenceMeta(4, strategy=ARSequenceStrategy()))
 
-    prefill, decode = scheduler(), scheduler()
+    prefill, decode = scheduler(EngineRole.Prefill), scheduler(EngineRole.Decode)
     source = prefill.add_session(1).add_sequence(np.arange(8), preserve_cache=True)
     source.pd_prompt_tokens = np.arange(8)
     prefill.block_manager.allocate(source)
@@ -61,7 +62,7 @@ def make_transfer(migrate, logprobs=None, *, admit=True):
         state_checkpoints=decode.state_checkpoints, executor=SimpleNamespace(migrate=migrate),
         seq_strategy=ARSequenceStrategy(),
         inputs_maker=SimpleNamespace(has_pending_long_context_chunk=lambda: False),
-        config=EngineLoopConfig(role=EngineRole.Decode),
+        config=EngineLoopConfig(role=EngineRole.Decode, enable_metrics=metrics),
         engine_conn=SimpleNamespace(local_engine_id='decode', control=control,
                                     queue_control=lambda peer, request: notifications.append((peer, request)),
                                     flush_controls=flush_controls))
@@ -103,7 +104,7 @@ def test_cancelled_receive_survives_300s_on_both_peers_until_drain(terminal, mon
             await complete.wait()
             return [PDTransferResult(transfer_id=batch.receives[0].handoff.transfer_id, status=terminal)]
 
-        loop, prefill, seq, responses = make_transfer(migrate)
+        loop, prefill, seq, responses = make_transfer(migrate, metrics=True)
         owner, source = loop.scheduler.pd_coordinator, prefill.pd_coordinator
         clock = [monotonic()]
         monkeypatch.setattr(engine_loop, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
@@ -145,6 +146,13 @@ def test_cancelled_receive_survives_300s_on_both_peers_until_drain(terminal, mon
         await asyncio.wait_for(task, 2)
         await loop.engine_conn.flush_controls()
         assert controls == ['claim', 'revoke'] + ['renew'] * 11 + ['release']
+        _, counts, _ = owner.metrics.snapshot()
+        assert ('pd_receives_total', (('outcome', 'cancel'),), (1,)) in counts
+        assert sum(v[0] for k, _, v in counts if k == 'pd_receives_total') == 1
+        assert ('mooncake_pd_transfers_total', (('status', terminal),), (1,)) in counts
+        _, publications, _ = source.metrics.snapshot()
+        assert ('pd_exports_published_total', (), (1,)) in publications
+        assert ('pd_exports_released_total', (('reason', 'receiver_release'),), (1,)) in publications
         assert not owner.has_pending() and not source.has_pending()
         assert owner.forced_releases == source.forced_releases == 0
         assert loop.scheduler.block_manager.get_num_free_gpu_blocks() == 8
@@ -170,7 +178,7 @@ def test_renewal_loss_retries_within_lease_and_keeps_destination_until_drain(rec
             await complete.wait()
             return [PDTransferResult(transfer_id=batch.receives[0].handoff.transfer_id, status='completed')]
 
-        loop, prefill, seq, responses = make_transfer(migrate)
+        loop, prefill, seq, responses = make_transfer(migrate, metrics=True)
         owner, source = loop.scheduler.pd_coordinator, prefill.pd_coordinator
         clock = [monotonic()]
         monkeypatch.setattr(engine_loop, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=time.time))

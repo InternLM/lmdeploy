@@ -1,8 +1,9 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 # adapted from https://github.com/vllm-project/vllm/blob/main/vllm/v1/metrics/stats.py
 
+import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -59,6 +60,9 @@ class SchedulerStats:
     num_api_routed_reqs: int = 0
 
     # engine core
+    engine_metrics: dict = field(default_factory=dict)
+    oldest_waiting_seconds: float | None = None
+    scheduler_tick: int = 0
     num_running_reqs: int = 0
     num_waiting_reqs: int = 0
     num_pd_queued_reqs: int = 0
@@ -119,6 +123,9 @@ class SchedulerStats:
                 ')')
 
     def update_from_schedule_metrics(self, scheduled_metrics: ScheduleMetrics):
+        self.engine_metrics = scheduled_metrics.engine_metrics
+        self.oldest_waiting_seconds = scheduled_metrics.oldest_waiting_seconds
+        self.scheduler_tick = scheduled_metrics.scheduler_tick
         self.num_running_reqs = scheduled_metrics.active_seqs
         self.num_waiting_reqs = scheduled_metrics.waiting_seqs
         self.num_pd_queued_reqs = scheduled_metrics.pd_queued_seqs
@@ -155,6 +162,7 @@ class RequestStats:
                 It will be updated according the EngineEvent.
             first_token_time (float): Time when the first token is generated.
                 It will be updated by IterationStats.update_from_output.
+            first_generation_time (float | None): First native token time, if known before output coalescing.
             lastest_token_time (float): Time when the latest token is generated.
                 It will be updated by IterationStats.update_from_output.
             finish_time (float): Time when a request finishes generation.
@@ -166,9 +174,14 @@ class RequestStats:
 
         self.generation_tokens: int = 0
         self.cached_tokens: int = 0
+        self.pd_import = False
+        self.prefill = None
+        self.invalid_token_time = False
         self.queued_time: float = 0.0
         self.scheduled_time: float = 0.0
         self.first_token_time: float = 0.0
+        # A coalesced first output may lack the original first-token boundary.
+        self.first_generation_time: float | None = None
         self.lastest_token_time: float = 0.0
         self.finish_time: float = 0.0
         self.finish_reason: ResponseType = None
@@ -189,7 +202,7 @@ class RequestStats:
         from lmdeploy.messages import EventType
 
         for event in engine_events:
-            if event.type == EventType.QUEUED:
+            if event.type == EventType.QUEUED and not self.queued_time:
                 self.queued_time = event.timestamp
             elif event.type == EventType.SCHEDULED:
                 if self.scheduled_time == 0.0:  # ignore preemptions
@@ -218,11 +231,21 @@ class RequestStats:
 
     @property
     def decode_time_interval(self) -> float:
-        """Decode interval is from first NEW_TOKEN to last NEW_TOKEN.
+        """Decode phase from first output to API finish, including terminal
+        delivery.
 
         Any preemptions during decode are included.
         """
         return self.finish_time - self.first_token_time
+
+    @property
+    def token_generation_interval(self) -> float | None:
+        """Native first-to-last output interval for a completed request's
+        TPOT."""
+        if (not self.invalid_token_time and self.generation_tokens > 1 and self.first_generation_time is not None
+                and self.lastest_token_time >= self.first_generation_time):
+            return self.lastest_token_time - self.first_generation_time
+        return None
 
     @property
     def inference_time_interval(self) -> float:
@@ -279,6 +302,8 @@ class IterationStats:
             # when users visit "/abort_request" endpoint, `req_metrics` might be None
             return
 
+        if outputs.req_metrics.prefill is not None:
+            req_stats.prefill = outputs.req_metrics.prefill
         new_generation_tokens = len(outputs.token_ids)
         if outputs.status != ResponseType.SUCCESS:
             req_stats.finish_reason = outputs.status
@@ -295,16 +320,30 @@ class IterationStats:
 
         self.new_generation_tokens = new_generation_tokens
 
-        if req_stats.first_token_time == 0:
-            # the first token is generated in this iteration
-            req_stats.first_token_time = outputs.req_metrics.token_timestamp
+        # Compare engine timestamps at both ends. The API receives each
+        # output later, so mixing the two stages charges delivery on every step.
+        timestamp = outputs.req_metrics.token_timestamp
+        if not math.isfinite(timestamp) or timestamp <= 0:
+            timestamp = 0.0
+        if req_stats.generation_tokens == 0:
+            req_stats.first_token_time = timestamp or self.iteration_timestamp
+            first = outputs.req_metrics.first_token_timestamp
+            if 0 < first <= timestamp:
+                req_stats.first_generation_time = first
+                req_stats.first_token_time = first
+            elif first:
+                req_stats.invalid_token_time = True
+            elif timestamp and new_generation_tokens == 1:
+                req_stats.first_generation_time = timestamp
             self.prompt_tokens = req_stats.prompt_tokens
             self.ttft = self._time_since(req_stats.arrival_time)
+        elif 0 < req_stats.lastest_token_time <= timestamp:
+            self.itl = timestamp - req_stats.lastest_token_time
+            self.tpot = self.itl / self.new_generation_tokens
         else:
-            self.itl = self._time_since(req_stats.lastest_token_time)
-            self.tpot = self._time_since(req_stats.lastest_token_time) / self.new_generation_tokens
+            req_stats.invalid_token_time = True
 
-        req_stats.lastest_token_time = outputs.req_metrics.token_timestamp
+        req_stats.lastest_token_time = timestamp
         req_stats.generation_tokens += new_generation_tokens
 
 # modify from vllm

@@ -6,7 +6,8 @@ services:
     container_name: prometheus
     network_mode: host
     volumes:
-      - ./prometheus.yaml:/etc/prometheus/prometheus.yml
+      - ./prometheus.yaml:/etc/prometheus/prometheus.yml:ro
+      - ./lmdeploy.rules.yml:/etc/prometheus/lmdeploy.rules.yml:ro
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.path=/prometheus'
