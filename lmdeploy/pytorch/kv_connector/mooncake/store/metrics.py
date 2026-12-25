@@ -40,6 +40,7 @@ class StoreMetrics(EngineMetrics):
             self.inc('mooncake_store_transfers_total', count, direction=action, outcome=outcome)
 
     def begin(self, action):
+        """Count a logical submission and start its completion timer."""
         with self._lock:
             self.pending[action] += 1
             self.set('mooncake_store_inflight', self.pending[action], action=action)
@@ -58,6 +59,7 @@ class StoreOperation:
         self.done = False
 
     def finish(self, outcome, *, fallback=None):
+        """Record the first terminal outcome and ignore duplicate callbacks."""
         m, action = self.metrics, self.action
         with m._lock:
             if self.done:

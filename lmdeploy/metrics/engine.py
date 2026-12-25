@@ -37,6 +37,7 @@ class EngineMetrics:
         self._histograms = {}
 
     def inc(self, name, value=1, **labels):
+        """Add a delta to the counter for this label set."""
         with self._lock:
             self._counters[name, tuple(labels.items())] += value
 
@@ -46,6 +47,7 @@ class EngineMetrics:
             self._counters[name, tuple(labels.items())] = value
 
     def set(self, name, value, **labels):
+        """Replace the current gauge reading for this label set."""
         with self._lock:
             self._gauges[name, tuple(labels.items())] = value
 
@@ -56,6 +58,7 @@ class EngineMetrics:
             self._histograms.setdefault((name, tuple(labels.items())), [0] * (len(_bounds(name)) + 1))
 
     def observe(self, name, value, **labels):
+        """Add a finite, nonnegative sample to one bin and the running sum."""
         if value < 0 or not math.isfinite(value):
             return
         bounds = _bounds(name)
@@ -69,6 +72,8 @@ class EngineMetrics:
             values[-1] += value
 
     def snapshot(self):
+        """Copy the source epoch, cumulative measurements and current
+        gauges."""
         with self._lock:
             return (self._epoch, [(name, labels, (value,)) for (name, labels), value in self._counters.items()]
                     + [(name, labels, tuple(values)) for (name, labels), values in self._histograms.items()],
@@ -88,6 +93,10 @@ class EngineCollector:
         self._samples = {}
 
     def update(self, snapshots):
+        """Accumulate per-source deltas and rebuild gauges for this poll.
+
+        A new source epoch or a counter reset starts a fresh baseline without discarding previously exported totals.
+        """
         # API event loop is the sole writer. Publish an immutable view to the scrape thread.
         gauges = defaultdict(int)
         for source, (epoch, rows, current) in snapshots.items():
@@ -108,6 +117,7 @@ class EngineCollector:
         self._samples = {**self._totals, **gauges}
 
     def collect(self):
+        """Export the latest snapshot with cumulative Prometheus buckets."""
         from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, HistogramMetricFamily
 
         families = {}

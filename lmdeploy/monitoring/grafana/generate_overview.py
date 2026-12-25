@@ -59,10 +59,12 @@ PER_POOL = '{{pd_role}}'
 
 
 def grouped(name, op='sum', role=ALL):
+    """Aggregate the selected instances into one series per worker role."""
     return aggregate(selector(name, role), 'pd_role', op)
 
 
 def kv(role=ALL, by='pd_role'):
+    """Compute KV usage weighted by the capacity of healthy workers."""
     # Same healthy population and same instant for both sides. Fall back to
     # allocated only when active block tracking is explicitly disabled.
     active = selector('kv_cache_blocks', role, 'kind="active"')
@@ -74,6 +76,7 @@ def kv(role=ALL, by='pd_role'):
 
 
 def rank_panels(d, ids, title, metric, unit, desc, detail):
+    """Link the top and bottom five workers to their individual trends."""
     url = dashboard_url(MAIN_UID, keep_instance=False)
     url += '&var-pool=${pool}&var-instance=${__field.labels.instance:percentencode}'
     data_links = [dict(title='View Instance Trends', url=url + f'&viewPanel={detail}', targetBlank=True)]
@@ -92,6 +95,7 @@ def rank_panels(d, ids, title, metric, unit, desc, detail):
 
 
 def overview(d):
+    """Summarize worker health, throughput, tail latency and cache usage."""
     d.row(1, '01   Service Overview   /   Worker Metrics')
     d.stat(
         100,
@@ -184,6 +188,7 @@ def overview(d):
 
 
 def timing(d):
+    """Plot latency by stage using the workers that measure each interval."""
     d.row(32, '02   Request Latency   /   Input on Prefill or Hybrid, Output on Decode or Hybrid')
     d.latency(
         33,
@@ -290,6 +295,7 @@ def timing(d):
 
 
 def cache(d):
+    """Separate input prefix reuse from Decode hits and rank KV usage."""
     d.row(8, '03   KV Cache   /   Usage, Hit Rates and Instance Rankings')
     hit_lines = [('Overall', HIT), ('Local', ratio(LOCAL, TOTAL)), ('Store (conditional)', MATCHED)]
     hit_help = (
@@ -341,6 +347,7 @@ def cache(d):
 
 
 def throughput(d):
+    """Compare token rates, request outcomes and concurrency across pools."""
     d.row(41, '04   Throughput and Load   /   Request Rates, Concurrency and Queues')
     d.panel(
         42,
@@ -407,6 +414,7 @@ def throughput(d):
 
 
 def scheduling(d):
+    """Show queue age, preemptions, recomputation and KV receive delays."""
     d.row(27, '05   Scheduling   /   Queueing and Resource Pressure')
     for pid, title, name, desc in (
         (28, 'Dispatched API Requests', 'num_api_requests_routed', 'Active API requests already sent to the engine.'),
@@ -491,6 +499,7 @@ def scheduling(d):
 
 
 def store_summary(d):
+    """Link Store hit rates, bandwidth and failures to the detail dashboard."""
     d.row(124, '06   Mooncake Store   /   Hit Rate, Payload Bandwidth and Errors')
     d.panel(
         58,
@@ -560,6 +569,7 @@ def store_summary(d):
 
 
 def handoff(d):
+    """Track KV exports on Prefill and receive progress on Decode."""
     d.row(130, '07   Mooncake KV Transfer   /   Disaggregated Prefill and Decode Only')
 
     def gauges(pid, title, role, names, desc, unit=COUNT, op='sum'):
@@ -758,6 +768,7 @@ def handoff(d):
 
 
 def profile(d):
+    """Plot request length distributions, MTP acceptance and output timing."""
     d.row(17, '08   Request Statistics and MTP   /   Token Counts, Acceptance and Output Timing')
     for i, (role, label, name) in enumerate(
         ((INPUT, 'Input', 'request_prompt_tokens'), (OUTPUT, 'Output', 'request_generation_tokens'))
@@ -843,6 +854,7 @@ def profile(d):
 
 
 def health(d):
+    """Compare scrape availability with scheduler progress by instance."""
     d.row(48, '09   Health and Diagnostics   /   Scrapes, Scheduler Progress and Instances')
     d.panel(
         51,
@@ -988,6 +1000,7 @@ def health(d):
 
 
 def build():
+    """Assemble the overview for both Hybrid and split deployments."""
     d = Dashboard(
         MAIN_UID,
         'LMDeploy',

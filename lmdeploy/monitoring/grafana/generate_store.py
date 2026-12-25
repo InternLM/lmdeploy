@@ -30,6 +30,7 @@ MB = 'suffix:MiB/s'
 
 
 def summary(d):
+    """Show RPC totals for the selected range alongside current activity."""
     d.row(1, '01   Store Overview   /   RPC Counts over the Selected Range and Current Activity')
     for i, (title, status, description) in enumerate(
         (
@@ -57,6 +58,7 @@ def summary(d):
 
 
 def terminal(action, outcome='', *, count=False, window='$window'):
+    """Select completed logical queries or transfers by outcome."""
     if action == 'query':
         name, extra = 'mooncake_store_queries_total', ''
     else:
@@ -67,6 +69,7 @@ def terminal(action, outcome='', *, count=False, window='$window'):
 
 
 def logical(d):
+    """Count each scheduler operation once across tensor parallel ranks."""
     d.row(8, '02   Logical Operations   /   Queries, Loads and Saves')
     d.panel(
         9,
@@ -141,6 +144,7 @@ def logical(d):
 
 
 def physical(d):
+    """Compare RPC batches, per-key outcomes and payload rates by operation."""
     d.row(23, '03   Worker RPCs   /   Lookups, Reads, Duplicate Checks and Writes')
     by_op = '{{operation}}'
     qps = rate(RPC, STORE, by='operation')
@@ -223,6 +227,7 @@ def physical(d):
 
 
 def operation(d):
+    """Break down latency, RPC failures and key errors for one operation."""
     d.row(32, '04   Operation Details   /   $operation')
     d.latency(
         33,
@@ -288,6 +293,7 @@ def operation(d):
 
 
 def queues(d):
+    """Show wait times, load fallbacks, save pressure and snapshot age."""
     d.row(41, '05   Wait Times, Fallbacks and Save Backlog   /   All Operations')
     d.panel(
         42,
@@ -357,6 +363,7 @@ def queues(d):
 
 
 def distributions(d):
+    """Compare latency distributions across the selected pool's operations."""
     d.row(52, '06   Latency by Operation   /   Available Operations in the Selected Pool')
     d.latency(
         53,
@@ -390,6 +397,7 @@ def distributions(d):
 
 
 def build():
+    """Assemble the Store dashboard with role and operation selectors."""
     d = Dashboard(
         STORE_UID,
         'LMDeploy / Mooncake Store',

@@ -46,6 +46,8 @@ COLOR = {
 
 
 def selector(name, role=ALL, extra=''):
+    """Scope a metric to the selected deployment, model, instances and
+    roles."""
     match = SCOPED_MODEL + f',pd_role=~"{role}"'
     if extra:
         match += ',' + extra
@@ -53,35 +55,46 @@ def selector(name, role=ALL, extra=''):
 
 
 def aggregate(expr, by='', op='sum'):
+    """Apply a PromQL aggregation and retain only the requested labels."""
     return (f'{op} by ({by})' if by else op) + f'({expr})'
 
 
 def rate(name, role=ALL, extra='', by='', *, count=False, window=WINDOW, at_end=False):
+    """Compute rates or increases per series before summing across workers.
+
+    Set at_end to anchor the window at the end of the dashboard time range.
+    """
     fn = 'increase' if count else 'rate'
     anchor = ' @ end()' if at_end else ''
     return aggregate(f'{fn}({selector(name, role, extra)}[{window}]{anchor})', by)
 
 
 def ratio(numerator, denominator):
+    """Leave gaps where the denominator is zero or missing."""
     return f'({numerator}) / (({denominator}) > 0)'
 
 
 def quantile(name, role, p, extra='', by='', window=WINDOW):
+    """Estimate percentile p on a 0–100 scale from pooled bucket rates."""
     buckets = rate(name + '_bucket', role, extra, 'le,' + by if by else 'le', window=window)
     return f'histogram_quantile({p / 100}, {buckets})'
 
 
 def mean(name, role, extra='', window=WINDOW):
+    """Compute the histogram mean across workers weighted by sample count."""
     return ratio(rate(name + '_sum', role, extra, window=window), rate(name + '_count', role, extra, window=window))
 
 
 def healthy(expr, role):
+    """Keep reachable targets with scheduler updates less than 45 seconds
+    old."""
     live = 'up{' + SCOPE + f',pd_role=~"{role}"}}'
     stamp = selector('scheduler_last_update_timestamp_seconds', role)
     return f'({expr}) and on ({TARGET}) ({live} == 1) and on ({GROUP_KEYS}) ((time() - {stamp}) < 45)'
 
 
 def query_var(name, label, expr, *, all_values=False, sort=1):
+    """Build a Prometheus dropdown that refreshes on time range changes."""
     return dict(
         name=name,
         label=label,
@@ -99,7 +112,7 @@ def query_var(name, label, expr, *, all_values=False, sort=1):
 
 
 def instance_variable():
-    # Keep the address as the URL value. Rank names repeat across roles and hosts.
+    """Display role and rank but filter by the unique scrape address."""
     targets = f'lmdeploy:num_requests_running{{{MODEL},pd_role=~"{ALL}"}}'
     query = (
         f'query_result(label_join(max by (pd_role, pd_instance, instance) (max_over_time({targets}[$__range])), '
@@ -118,6 +131,7 @@ def instance_variable():
 
 
 def choices(name, label, values):
+    """Build a fixed dropdown with the first option selected by default."""
     options = [dict(text=k, value=v, selected=i == 0) for i, (k, v) in enumerate(values.items())]
     return dict(
         name=name,
@@ -130,6 +144,10 @@ def choices(name, label, values):
 
 
 def dashboard_url(uid, *, keep_instance=True):
+    """Preserve the time range and shared filters across dashboards.
+
+    Instance rankings can omit the current selection and supply the clicked worker's address instead.
+    """
     variables = ['DS_PROMETHEUS', 'pd_group', 'model_name', 'window']
     if keep_instance:
         variables.append('instance')
@@ -142,6 +160,7 @@ def dashboard_url(uid, *, keep_instance=True):
 
 
 def link(title, uid, extra=''):
+    """Build a same-tab dashboard link with optional query parameters."""
     return dict(title=title, type='link', url=dashboard_url(uid) + extra, targetBlank=False, icon='external link')
 
 
@@ -214,6 +233,7 @@ class Dashboard:
         return pos
 
     def row(self, pid, title):
+        """Start an expanded section spanning the full Grafana grid."""
         self.panels.append(
             dict(id=pid, type='row', title=title, collapsed=False, panels=[], gridPos=self._position(pid, 24, 1))
         )
@@ -236,6 +256,10 @@ class Dashboard:
         data_links=None,
         heatmap_scheme='Blues',
     ):
+        """Add a panel from a PromQL expression or legend and query pairs.
+
+        Stat and bar gauge panels always use instant queries. Heatmaps take cumulative histogram buckets.
+        """
         if isinstance(queries, str):
             queries = [('', queries)]
         instant = instant or kind in ('stat', 'bargauge')
@@ -325,14 +349,17 @@ class Dashboard:
         )
 
     def stat(self, pid, title, expr, unit='short', **kwargs):
+        """Add an instant value tile that occupies a sixth of the row."""
         self.panel(pid, title, expr, unit, kind='stat', w=4, h=4, **kwargs)
 
     def latency(self, pid, title, name, role, extra='', unit='s', **kwargs):
+        """Plot the histogram mean alongside P50, P90, P95 and P99."""
         curves = [('Avg', mean(name, role, extra))]
         curves.extend((f'P{p}', quantile(name, role, p, extra)) for p in (50, 90, 95, 99))
         self.panel(pid, title, curves, unit, **kwargs)
 
     def heatmap(self, pid, title, name, role, extra='', unit='s', scheme='Blues'):
+        """Show rolling sample counts by bucket with units on the y-axis."""
         expr = rate(name + '_bucket', role, extra, 'le', count=True)
         self.panel(
             pid,
@@ -346,5 +373,6 @@ class Dashboard:
         )
 
     def save(self, filename):
+        """Write the dashboard JSON to the Grafana provisioning directory."""
         path = Path(__file__).parent / 'dashboards' / 'json' / filename
         path.write_text(json.dumps(self.data, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')

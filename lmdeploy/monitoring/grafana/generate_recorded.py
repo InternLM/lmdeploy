@@ -59,6 +59,7 @@ def generate():
 
 
 def main():
+    """Write the fixed-window dashboard and its matching recording rules."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path, help='Output directory outside Grafana provisioning')
     directory = parser.parse_args().directory

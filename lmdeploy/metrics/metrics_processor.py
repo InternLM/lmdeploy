@@ -31,10 +31,12 @@ class MetricsProcessor:
             return next((log for log in self.stat_loggers if isinstance(log, PrometheusStatLogger)), None)
 
     def set_serving(self, serving: bool):
+        """Report whether the engine is serving requests."""
         if log := self._prometheus():
             log.serving.set(int(serving))
 
     def record_failure(self, stage):
+        """Count metrics collection failures by processing stage."""
         log = self._prometheus()
         if log:
             log.metrics_failures.labels(*log.labelvalues, stage).inc()
@@ -59,6 +61,7 @@ class MetricsProcessor:
             log.handle_waiters.dec()
 
     def reject_pd_handle(self):
+        """Count requests rejected at the pending PD receive limit."""
         log = self._prometheus()
         if log:
             log.pd_handle_rejections.inc()
