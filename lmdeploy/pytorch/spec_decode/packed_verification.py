@@ -681,6 +681,7 @@ class _ReplayPrices:
 
     def __init__(self, policy, fit):
         self.batches = tuple(policy.batches)
+        self.projection = policy.target_projection
         grids = [packed_token_sizes(c, policy.width) for c in self.batches]
         size = max(map(len, grids))
         self.tokens = np.array([g + (g[-1],) * (size - len(g)) for g in grids])
@@ -709,8 +710,7 @@ class _ReplayPrices:
         self.native_base[index] = query + native_overhead
 
     def budgets(self, expected, batch, index, local, native):
-        # The graph refills every free slot up to the owner's cap. Only
-        # the selector and KV materialization pay local rather than DP costs.
+        # Refill each physical graph up to the owner's remaining draft cap.
         limit = expected.size - 1
         if native is None:
             slots = np.clip(self.tokens - batch, 0, limit)
@@ -723,15 +723,19 @@ class _ReplayPrices:
                 self.native_shapes[batch] = shape
             slots, full = shape
         costs = self.packed if local is None else self.packed + local[slots]
+        if self.projection is not None:
+            # The target returns only live rows to the TP-local LM head.
+            costs = costs + self.projection[batch + slots]
         rates = expected[slots] / costs
         best = rates.argmax(axis=1)
         votes = slots[self.rows, best].tolist()
         route = 0
         if native is not None:
+            # Native profiles already include the projection at this occupancy.
             native_ms = self.native_base[index] + native
-            if native_ms <= self.packed[index, full]:
-                if local is not None:
-                    native_ms += local[limit]
+            if local is not None:
+                native_ms += local[limit]
+            if native_ms <= costs[index, full]:
                 native_rate = expected[limit] / native_ms
                 if native_rate >= rates[index, best[index]]:
                     route = PackedBatch.NATIVE_OPTIMAL
@@ -761,6 +765,7 @@ class PackedVerification:
         self.graphs = ()
         self.batches = ()
         self.target = {}
+        self.target_projection = None
         self.native = {}
         self.native_live = {}
         self.local_costs = {}
@@ -916,7 +921,7 @@ class PackedVerification:
         shapes = [(t, b) for b in self.batches for t in packed_token_sizes(b, self.width)]
         self.graphs = sorted({tokens for tokens, _ in shapes})
         costs = {}
-        projection_costs = {} if agent.dist_config.dp == 1 else None
+        projection_costs = {}
         for tokens, batch in sorted(shapes, reverse=True):
             inputs = agent.inputs_strategy.make_dummy(batch, is_decoding=True, device=agent.device,
                                                        vocab_size=agent.model_config.vocab_size,
@@ -939,11 +944,14 @@ class PackedVerification:
                 table[tokens] = self._measure_target(agent, packed, overrides, projection_costs=projection_costs)
         if agent.dist_config.dp > 1:
             agent.patched_model.get_meta().padding_batch_size = None
+            # DP shares the decoder graph, but each replica can exhaust its
+            # eligible drafts before filling the physical token capacity.
+            self.target_projection = cost_table(projection_costs, self.graphs[-1], 0, minimum=0.)
         self.target = {}
         for key, curve in costs.items():
             limit = max(curve)
             target = cost_table(curve, limit, limit)
-            if projection_costs is not None:
+            if agent.dist_config.dp == 1:
                 # DP1 trims graph outputs before get_logits. Only decoder
                 # execution follows the capture grid; the head uses live rows.
                 target += cost_table(projection_costs, limit, 0, minimum=0.)
@@ -1253,8 +1261,12 @@ class PackedBatch:
                 self.graph_shape = capacity, physical
             if self.policy.timing is not None:
                 key = fit, capacity
-                target = (self.policy.native_live.get((fit, largest), self.policy.native.get(key))
-                          if self.full_block else self.policy.target[key][physical])
+                if self.full_block:
+                    target = self.policy.native_live.get((fit, largest), self.policy.native.get(key))
+                else:
+                    target = self.policy.target[key][physical]
+                    if self.policy.target_projection is not None:
+                        target += self.policy.target_projection[tokens[self.rank]]
                 device_ms = self.policy.draft[largest] + target
                 local = self.policy.local_costs.get(int(batches[self.rank]))
                 if local is not None and not idle[self.rank]:

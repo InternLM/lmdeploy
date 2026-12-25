@@ -405,6 +405,7 @@ def test_every_shared_vote_matches_exhaustive_refill(width, buckets):
     policy = PackedVerification(width)
     policy.batches = buckets
     policy.draft = np.arange(buckets[-1] + 1) * .25
+    policy.target_projection = np.arange(width * buckets[-1] + 1) * .05
     for capacity in buckets:
         grid = packed_token_sizes(capacity, width)
         times = np.cumsum(rng.uniform(.01, .8, len(grid)))
@@ -425,10 +426,11 @@ def test_every_shared_vote_matches_exhaustive_refill(width, buckets):
                 for proposed in range(limit + 1):
                     physical = next(n for n in grid if n >= batch + proposed)
                     admitted = min(limit, physical - batch)
-                    scores[admitted] = expected[admitted] / (costs[physical] + local[admitted])
+                    head = policy.target_projection[batch + admitted]
+                    scores[admitted] = expected[admitted] / (costs[physical] + head + local[admitted])
                 assert scores[vote] == max(scores.values())
     policy.reset()
-    assert not policy.shared_prices
+    assert not policy.shared_prices and policy.target_projection is None
 
 
 @pytest.mark.parametrize('native', [None, 1.5])

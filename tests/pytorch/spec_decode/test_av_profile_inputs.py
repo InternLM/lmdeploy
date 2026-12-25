@@ -382,15 +382,13 @@ def test_draft_projection_charges_only_projected_rows(monkeypatch, dp, expected)
     assert policy.draft[3] == expected
 
 
-@pytest.mark.parametrize('dp', [1, 4])
-@pytest.mark.parametrize('batches', [(1, 2, 4), (4,)])
-def test_target_projection_charges_live_rows_after_graph_replay(monkeypatch, dp, batches):
+def _profile_graph_target(monkeypatch, dp, batches):
     from lmdeploy.pytorch.model_inputs import DPMeta, ModelInputs
     from lmdeploy.pytorch.spec_decode import packed_verification as module
 
     agent = _agent()
     agent.cache_config.cudagraph_capture_batch_sizes = list(batches)
-    agent.dist_config = SimpleNamespace(dp=dp, world_size=dp)
+    agent.dist_config = SimpleNamespace(dp=dp, world_size=8 if dp > 1 else 1)
     agent.device = 'cpu'
     agent.make_dummy_meta = None
     agent.model_config.vocab_size = 128
@@ -426,22 +424,77 @@ def test_target_projection_charges_live_rows_after_graph_replay(monkeypatch, dp,
     agent.spec_agent = SimpleNamespace(update_main_model_outputs=lambda out, _: (out['hidden_states'], {}))
     policy = PackedVerification(8)
     policy._warmup_graph_target(agent, batches)
+    return policy, projected
 
+
+@pytest.mark.parametrize('batches', [(1, 2, 4), (4,)])
+def test_target_projection_charges_live_rows_after_graph_replay(monkeypatch, batches):
+    from lmdeploy.pytorch.spec_decode.packed_verification import choose_budget
+
+    policy, projected = _profile_graph_target(monkeypatch, 1, batches)
     prior = np.full((3, 7), .6)
     available = np.full(3, 7)
     draft = np.full(5, 2.)
     for fit in (False, True):
         target = policy.target[fit, 4]
-        # Six live rows replay eight decoder rows. DP1 projects only six;
-        # DP still projects the shared padded rows.
-        assert target[6] == (7. if dp == 1 else 9.)
+        assert target[6] == 7.
         assert target[8] == 9.
         # An underfilled custom capture also needs the three-anchor price.
-        assert target[3] == (4. if dp == 1 else 5.)
-        budget = module.choose_budget(prior, available, draft, target)
-        assert budget == (3 if dp == 1 else 1)
-    if batches == (4,):
-        assert (1 in projected) == (dp == 1)
+        assert target[3] == 4.
+        assert choose_budget(prior, available, draft, target) == 3
+    assert 1 in projected
+
+
+@pytest.mark.parametrize('dp,tp', [(4, 2), (8, 1)])
+@pytest.mark.parametrize('fit', [False, True])
+@pytest.mark.parametrize('batches', [(1, 2, 4), (4,)])
+def test_dp_target_projection_uses_refilled_live_rows(monkeypatch, dp, tp, fit, batches):
+    from lmdeploy.pytorch.spec_decode.packed_verification import DecodeTiming, DraftConfidence
+
+    policy, _ = _profile_graph_target(monkeypatch, dp, batches)
+    policy.draft = policy.mixed_draft = np.full(5, 2.)
+    policy.mixed_target[3] = np.ones(25)
+    policy.mixed_native = np.ones(5)
+    policy.all_fit_limit = 128
+    policy.timing = DecodeTiming()
+    agent = SimpleNamespace(rank=0, need_output=True, dist_config=SimpleNamespace(dp=dp, attn_tp=tp),
+                            dist_ctx=SimpleNamespace(attn_tp_group=None))
+    inputs = make_dummy_inputs(3, 8, True)
+    inputs.is_dummy = False
+    inputs.max_kv_seqlen = 128 if fit else 129
+    counts = torch.full((dp * tp,), 3)
+
+    def resolve(remaining, probability, native):
+        policy.native_live[fit, 3] = native
+        lengths = torch.full((3,), remaining)
+        prior = torch.full((3, 7), probability)
+        confidence = DraftConfidence(prior, *DraftConfidence.stage(prior, lengths, 1))
+        extra = SimpleNamespace(draft_confidence=confidence, draft_features=prior)
+        plan = policy.prepare(agent, inputs, extra, SimpleNamespace(num_appendable_ids=lengths))
+        votes = torch.tensor([plan.values()] * len(counts))
+        votes[:, 0] = torch.arange(len(counts)) // tp * tp
+        meta = SimpleNamespace(batch_size=counts, num_tokens=counts * 8, is_decoding=torch.ones_like(counts),
+                               is_dummy=torch.zeros_like(counts),
+                               max_kv_seqlen=torch.full_like(counts, inputs.max_kv_seqlen))
+        result = plan.resolve(inputs, meta, votes)
+        assert result.input_ids.numel() == 3 + plan.budget
+        return plan
+
+    # Six live rows on an eight-token graph: 4.8/9 beats 3.6/7.
+    # Charging two padded projections would instead compare 4.8/11 to 3.6/7.
+    capped = resolve(2, .6, 1.)
+    assert capped.budget == 3 and capped.graph_shape == (4, 8)
+    assert policy.timing.previous[1] == 9.
+    # Without caps the same graph projects all eight rows.
+    uncapped = resolve(8, .6, 100.)
+    assert uncapped.budget == 1 and uncapped.graph_shape == (4, 4)
+    assert policy.timing.previous[1] == 7.
+    # Native includes the projection already. Compare it with the full
+    # packed price of 1 + 24, and subtract the selected cost exactly once.
+    assert resolve(8, 1., 24.5).full_block
+    assert policy.timing.previous[1] == 26.5
+    assert not resolve(8, 1., 25.5).full_block
+    assert policy.timing.previous[1] == 27.
 
 
 @pytest.fixture
