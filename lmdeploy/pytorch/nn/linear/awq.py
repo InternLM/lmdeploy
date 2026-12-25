@@ -1,4 +1,4 @@
-# Copyright (c) OpenMMLab. All rights reserved.
+# Copyright (c) Shanghai AI Laboratory. All rights reserved.
 from contextlib import nullcontext
 from typing import Any
 
@@ -41,20 +41,15 @@ class AwqLinear(LinearBase):
             in_features, out_features = self._get_io_features(in_features, out_features, w_bit, group_size, colwise)
         qweight, scales, qzeros, bias = self.create_weights(in_features, out_features, w_bit, group_size, bias,
                                                             self.dtype, self.device)
-        # Provider checks must inspect the device that owns these weights.
-        device_guard = torch.cuda.device(scales.device) if scales.is_cuda else nullcontext()
-        with device_guard:
-            self.impl = get_backend().build_op(
-                LinearW4A16BuildSpec(
-                    in_features=in_features,
-                    out_features=out_features,
-                    w_bit=w_bit,
-                    group_size=group_size,
-                    bias=bias is not None,
-                    output_dtype=scales.dtype,
-                ),
-                enable_deterministic=get_build_model_context().enable_deterministic,
-            )
+        self.impl = self._build_impl(
+            in_features=in_features,
+            out_features=out_features,
+            w_bit=w_bit,
+            group_size=group_size,
+            bias=bias is not None,
+            output_dtype=scales.dtype,
+            device=scales.device,
+        )
         self.register_all_parameters(qweight, scales, qzeros, bias)
 
         self.in_features = in_features
@@ -62,6 +57,28 @@ class AwqLinear(LinearBase):
         self.w_bit = w_bit
         self.group_size = group_size
         self.elem_per_int = 32 // w_bit
+
+    def _build_impl(self, in_features: int, out_features: int, w_bit: int, group_size: int, bias: bool,
+                    output_dtype: torch.dtype, device: torch.device):
+        """Build the backend operator that serves this linear.
+
+        Subclasses override this to swap the implementation while keeping the weight layout, loaders, and forward
+        plumbing of the AWQ shape family.
+        """
+        # Provider checks must inspect the device that owns these weights.
+        device_guard = torch.cuda.device(device) if device.type == 'cuda' else nullcontext()
+        with device_guard:
+            return get_backend().build_op(
+                LinearW4A16BuildSpec(
+                    in_features=in_features,
+                    out_features=out_features,
+                    w_bit=w_bit,
+                    group_size=group_size,
+                    bias=bias,
+                    output_dtype=output_dtype,
+                ),
+                enable_deterministic=get_build_model_context().enable_deterministic,
+            )
 
     def setup_loaders(self):
         """Setup weight loaders."""
@@ -181,6 +198,22 @@ class AwqLinear(LinearBase):
     def _forward_default(self, x, all_reduce, tp_sizes):
         """Default forward implement."""
         return self.impl.forward(x, self.qweight, self.scales, self.qzeros, self.bias, all_reduce, group=self.tp_group)
+
+    def get_unquantized_weight(self, out_dtype: torch.dtype) -> torch.Tensor:
+        """Return the local dequantized weight in ``[out_features,
+        in_features]`` layout."""
+        param = next(self.parameters())
+        inputs = torch.eye(self.in_features, dtype=out_dtype, device=param.device)
+        outputs = self._forward_default(inputs, all_reduce=False, tp_sizes=None)
+        bias = getattr(self, 'bias', None)
+        if bias is not None:
+            outputs = outputs - bias
+        # The packed forward returns one [K, N] plane per input row.
+        if outputs.dim() == 3:
+            assert outputs.size(0) == 1, 'expected a single [K, N] plane from the packed forward'
+            outputs = outputs.squeeze(0)
+        assert outputs.dim() == 2, f'unexpected forward output rank {outputs.dim()}, expected [1, K, N] or [K, N]'
+        return outputs.T.to(out_dtype)
 
 
 class MergedAwqLinear(AwqLinear):

@@ -1,0 +1,43 @@
+# W4A16 GEMM kernel switch
+
+The PyTorch engine can serve W4A16 (INT4 weights, FP16 activations)
+linear layers either with the AWQ Triton kernels (the historical path) or
+with the TurboMind GEMM kernels packed at load time. The
+`LMDEPLOY_TM_KERNELS` switch decides per kernel class which one runs.
+
+## `LMDEPLOY_TM_KERNELS`
+
+Use a global value (`auto`, `all`, or `off`) or a `<class>=<state>` entry
+with state `auto`, `on`, or `off`. Separate multiple entries with `,` or `;`.
+A class setting overrides the global value.
+
+- `auto` *(default)* — use TurboMind for supported layers. Unsupported
+  unfused layers fall back to AWQ Triton. The TurboMind builder logs
+  a warning once per fallback reason.
+- `all` *(global)* or `w4a16=on` *(per class)* — force TurboMind. An
+  unsupported layer raises an error at build time.
+- `off` — use AWQ Triton.
+
+For example, `LMDEPLOY_TM_KERNELS=all` forces TurboMind globally.
+`LMDEPLOY_TM_KERNELS=w4a16=on` forces it for dense W4A16 layers.
+
+## Kernel classes
+
+| Class   | Formats  | `off` semantics                       |
+| ------- | -------- | ------------------------------------- |
+| `w4a16` | AWQ INT4 | Triton fallback (the historical path) |
+
+AWQ Triton cannot fuse SiLU gate/up projections. A layer that explicitly
+requests this fusion raises a build-time error if routed to Triton.
+
+## Legacy variable
+
+`LMDEPLOY_W4A16_GEMM_BACKEND` (`auto` / `turbomind` / `triton`) keeps
+working and maps onto the `w4a16` class state. If `LMDEPLOY_TM_KERNELS`
+also sets that state, it takes precedence and any conflict is logged once.
+
+## Notes
+
+- Set the switch before launching the engine. The W4A16 backend is
+  resolved at import time.
+- Set `LMDEPLOY_TM_KERNELS=off` to use the original AWQ Triton kernels.

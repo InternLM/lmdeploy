@@ -121,7 +121,7 @@ class Qwen3_5MoeSparseMoeBlock(nn.Module):
         shared_states = self.shared_expert(hidden_states)
         shared_states = self.shared_expert_gate(hidden_states).sigmoid() * shared_states
 
-        out_states += shared_states
+        out_states += shared_states.reshape(out_states.shape)
         out_states = out_states.reshape(batch_size, sequence_length, -1)
 
         out_states = self.moe_all_reduce(out_states)

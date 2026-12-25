@@ -2020,8 +2020,13 @@ class BaseModelAgent:
             if hasattr(self.patched_model, 'reset'):
                 self.patched_model.reset()
 
-            self.spec_agent.reset_graph_runner()
-            if self.memdecode_agent is not None:
+            # Minimal engine doubles in the unit suite carry no spec or
+            # memdecode graph machinery; dispatch defensively so hot-update
+            # finalization may reset graphs on any agent shape.
+            spec_reset = getattr(self.spec_agent, 'reset_graph_runner', None)
+            if spec_reset is not None:
+                spec_reset()
+            if getattr(self, 'memdecode_agent', None) is not None:
                 self.memdecode_agent.reset_graph_runner()
 
     def _split_updated_weights(self, weights: list[tuple[str, torch.Tensor]]):
@@ -2087,7 +2092,14 @@ class BaseModelAgent:
 
     def _load_updated_weight_bucket(self, weights: list[tuple[str, torch.Tensor]], op_name: str):
         """Load one externally supplied bucket into the target and draft
-        models."""
+        models.
+
+        The initial load runs under ``torch.inference_mode()`` and its
+        parameter storages are inference tensors; a hot update runs outside
+        that mode, where mutating them is illegal. Wrap the loader writes in
+        the same mode so the update lands regardless of which engine flow
+        created the storages.
+        """
         self._begin_rl_store_weight_update()
         model = self.patched_model.get_model() if self.patched_model is not None else None
         spec_model = self.spec_agent.get_model()
@@ -2098,25 +2110,51 @@ class BaseModelAgent:
                 continue
             renamed = list(ModelWeightLoader._rename_weights_iterator(target_weights, target))
             logger.info(f'{op_name}: {tag}_num_tensors={len(renamed)}')
-            target.load_weights(iter(renamed))
+            with torch.inference_mode():
+                target.load_weights(iter(renamed))
 
     def _finalize_updated_modules(self):
         """Finalize refreshed target and draft weights before graph reuse."""
         model = self.patched_model.get_model() if self.patched_model is not None else None
         spec_model = self.spec_agent.get_model()
-        for target in filter(None, [model, spec_model]):
-            process_weights_after_loading(target)
-            torch.cuda.synchronize()
+        try:
+            for target in filter(None, [model, spec_model]):
+                process_weights_after_loading(target)
+                torch.cuda.synchronize()
+        except Exception:
+            # A mid-walk failure leaves modules that already re-packed holding
+            # closed native allocations the captured graphs still reference.
+            # Invalidate the graphs before raising so a failed update can
+            # never replay freed memory; serving falls back to eager on the
+            # mixed per-layer state until the operator discards or reloads.
+            self.reset_graph_runner()
+            raise
 
     def _refresh_updated_graphs(self):
-        """Reset stale graphs and warm active prefill plans when needed."""
-        # FusedMoE finalization may replace Parameter objects, so captured
-        # graphs must not retain pointers to the previous weights.
+        """Reset stale graphs and warm active prefill plans when needed.
+
+        All engine-owned update channels (checkpoint-engine IPC, the NCCL
+        distributed flow, and the ``update_params`` tail) refresh here so a
+        PCG runner never serves from cleared plans: replays of missing plans
+        fall through to eager decode.
+
+        dp>1 deployments must deliver the same finished update to every DP
+        replica: ``warmup()`` opens with a DP-wide barrier (pre-existing
+        collective semantics), so a replica whose update finished while
+        another replica's update is missing or failed earlier waits at that
+        barrier indefinitely.
+        """
+        # FusedMoE finalization may replace Parameter objects, and TurboMind
+        # repacking closes the native allocations that captured graphs still
+        # reference, so graphs must be dropped and recaptured before the
+        # next replay.
         self.reset_graph_runner()
         # PCG serving never captures missing plans. An active PCG runner must
         # be refreshed here; a sleeping runner has no cache arena and is
         # warmed by KV-cache wakeup instead.
-        if not self.state.is_sleeping and self.patched_model.get_prefill_warmup_token_sizes():
+        state = getattr(self, 'state', None)
+        warmup_sizes = getattr(getattr(self, 'patched_model', None), 'get_prefill_warmup_token_sizes', None)
+        if ((state is None or not state.is_sleeping) and warmup_sizes is not None and warmup_sizes()):
             self.warmup()
 
     def _finalize_updated_weights(self, weight_version: str | None = None):
@@ -2301,7 +2339,7 @@ class BaseModelAgent:
                 return list(bucket.reconstruct_tensors())
             return [(k, _construct(v)) for k, v in weights]
 
-        def _apply_bucket():
+        def _load_bucket():
             self._begin_rl_store_weight_update()
             self._pending_weight_group = None
             # After deserialization, weights is a dict with following keys:
@@ -2330,28 +2368,29 @@ class BaseModelAgent:
                 if self._update_params_ipc_event is not None:
                     self._update_params_ipc_event.record()
 
-            if request.finished:
-                for m in filter(None, [model, spec_model]):
-                    process_weights_after_loading(m)
-
-                    torch.cuda.synchronize()
-                    self._update_params_ipc_event = None
-                    self._update_params_ipc_tensor = None
-
-            torch.cuda.empty_cache()
-
         with self.all_context():
-            local_error = None
             try:
-                _apply_bucket()
+                _load_bucket()
             except Exception as e:
                 if not (request.finished and self._rl_store_versioning_enabled() and self.dist_config.world_size > 1):
                     raise
                 # Peers may already be waiting to commit. Vote even if this rank
                 # failed before loading a tensor (e.g. malformed per-rank IPC).
-                local_error = f'{type(e).__name__}: {e}'
+                # The vote happens exactly once per rank: either here (load
+                # failed) or inside _finalize_updated_weights (load succeeded).
+                self._advance_rl_store_weight_version(version=request.weight_version,
+                                                      local_error=f'{type(e).__name__}: {e}')
+                raise
+
             if request.finished:
-                self._advance_rl_store_weight_version(version=request.weight_version, local_error=local_error)
+                # TurboMind repacking closes the native allocations that
+                # captured graphs still reference, so graphs must be dropped
+                # and recaptured before the next replay.
+                self._finalize_updated_weights(weight_version=request.weight_version)
+                self._update_params_ipc_event = None
+                self._update_params_ipc_tensor = None
+
+            torch.cuda.empty_cache()
 
     def init_weights_update_group(self, request: InitWeightsUpdateGroupRequest):
         """Create a NCCL process group with an external trainer for the
@@ -2480,6 +2519,30 @@ class BaseModelAgent:
         return bool(weight_version) and extra.get('weight_version') == weight_version
 
     @torch.inference_mode()
+    def _tm_sleep_release(self, level: int):
+        """Release TurboMind packing resources before the model moves.
+
+        Level 1 retains host packing buffers for wakeup. Level 2 rebuilds the model and therefore releases them with the
+        packed native handles.
+        """
+        model = self.patched_model.get_model()
+        spec_model = self.spec_agent.get_model()
+        for target in filter(None, [model, spec_model]):
+            for mod in target.modules():
+                hook = getattr(mod, 'sleep_release', None)
+                if hook is not None:
+                    hook(level)
+
+    def _tm_sleep_wakeup(self):
+        """Restore and re-pack TurboMind weights after the model is back."""
+        model = self.patched_model.get_model()
+        spec_model = self.spec_agent.get_model()
+        for target in filter(None, [model, spec_model]):
+            for mod in target.modules():
+                hook = getattr(mod, 'sleep_wakeup', None)
+                if hook is not None:
+                    hook()
+
     async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
         if self.memdecode_agent is not None:
@@ -2504,6 +2567,7 @@ class BaseModelAgent:
         self.pd_runtime = None
         self.state_cache_engine = None
         self.reset_graph_runner()
+        self._tm_sleep_release(level)
         model = self.patched_model.get_model()
         spec_model = self.spec_agent.get_model()
         # Nonblocking D2H uses pinned host allocations. Their power-of-two
@@ -2567,6 +2631,7 @@ class BaseModelAgent:
                 self.patched_model.get_model().to(torch.cuda.current_device())
                 if spec_model is not None:
                     spec_model.to(torch.cuda.current_device())
+                self._tm_sleep_wakeup()
             else:
                 # user should update weights after wakeup
                 self._rebuild_models_after_level2_sleep()
