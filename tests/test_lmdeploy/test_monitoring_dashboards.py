@@ -94,6 +94,9 @@ def test_role_separation_and_trends():
         assert target['instant'] and target['expr'].startswith(op + '(5,')
         assert 'scheduler_last_update_timestamp_seconds' in target['expr'] and 'up{' in target['expr']
     assert board[130]['collapsed']
+    for pid in (46, 47):
+        color = board[pid]['options']['color']
+        assert color['scheme'] == 'Spectral' and not color.get('reverse')
     assert all('hybrid' not in t['expr'] for p in board[130]['panels'] for t in p['targets'])
 
 

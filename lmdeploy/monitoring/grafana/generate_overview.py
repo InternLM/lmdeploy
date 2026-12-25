@@ -421,8 +421,8 @@ def profile(d):
         ((INPUT, "输入", "request_prompt_tokens"), (OUTPUT, "输出", "request_generation_tokens"))
     ):
         d.latency(44 + i, label + "长度", name, role, unit=COUNT)
-    d.heatmap(46, "输入长度分布", "request_prompt_tokens", INPUT, unit=COUNT)
-    d.heatmap(47, "输出长度分布", "request_generation_tokens", OUTPUT, unit=COUNT)
+    d.heatmap(46, "输入长度分布", "request_prompt_tokens", INPUT, unit=COUNT, scheme="Spectral")
+    d.heatmap(47, "输出长度分布", "request_generation_tokens", OUTPUT, unit=COUNT, scheme="Spectral")
     d.panel(
         14,
         "零复用请求占比",

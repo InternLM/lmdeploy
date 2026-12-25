@@ -207,6 +207,7 @@ class Dashboard:
         maximum=None,
         decimals=None,
         data_links=None,
+        heatmap_scheme="Blues",
     ):
         if isinstance(queries, str):
             queries = [("", queries)]
@@ -265,7 +266,7 @@ class Dashboard:
             options = dict(
                 calculate=False,
                 cellGap=1,
-                color=dict(mode="scheme", scheme="Blues", scale="exponential", exponent=0.5, steps=64, min=0),
+                color=dict(mode="scheme", scheme=heatmap_scheme, scale="exponential", exponent=0.5, steps=64, min=0),
                 yAxis=dict(unit=unit, axisPlacement="left"),
                 legend=dict(show=True),
                 tooltip=dict(mode="single", yHistogram=True, showColorScale=True),
@@ -304,7 +305,7 @@ class Dashboard:
         curves.extend((f"P{p}", quantile(name, role, p, extra)) for p in (50, 90, 95, 99))
         self.panel(pid, title, curves, unit, **kwargs)
 
-    def heatmap(self, pid, title, name, role, extra="", unit="s"):
+    def heatmap(self, pid, title, name, role, extra="", unit="s", scheme="Blues"):
         expr = rate(name + "_bucket", role, extra, "le", count=True)
         self.panel(
             pid,
@@ -312,6 +313,7 @@ class Dashboard:
             [("{{le}}", expr)],
             unit,
             kind="heatmap",
+            heatmap_scheme=scheme,
             desc="使用相邻累积桶之差展示每个时间窗口的样本量。空白表示该桶无样本。",
         )
 

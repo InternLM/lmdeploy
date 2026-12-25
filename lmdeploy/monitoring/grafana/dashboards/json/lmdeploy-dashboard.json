@@ -9716,7 +9716,7 @@
             "cellGap": 1,
             "color": {
               "mode": "scheme",
-              "scheme": "Blues",
+              "scheme": "Spectral",
               "scale": "exponential",
               "exponent": 0.5,
               "steps": 64,
@@ -9792,7 +9792,7 @@
             "cellGap": 1,
             "color": {
               "mode": "scheme",
-              "scheme": "Blues",
+              "scheme": "Spectral",
               "scale": "exponential",
               "exponent": 0.5,
               "steps": 64,
