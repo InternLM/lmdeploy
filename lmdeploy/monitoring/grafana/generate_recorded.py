@@ -44,14 +44,13 @@ def generate():
         replacements[rate(metric, role, by=by)] = aggregate(selector(record.removeprefix("lmdeploy:"), role), by)
 
     for panel in board["panels"]:
-        for child in [panel, *panel.get("panels", [])]:
-            for target in child.get("targets", []):
-                if target.get("format") == "heatmap":
-                    continue
-                expr = target["expr"]
-                for raw, recorded in replacements.items():
-                    expr = expr.replace(raw, recorded)
-                target["expr"] = expr
+        for target in panel.get("targets", []):
+            if target.get("format") == "heatmap":
+                continue
+            expr = target["expr"]
+            for raw, recorded in replacements.items():
+                expr = expr.replace(raw, recorded)
+            target["expr"] = expr
     return board, dict(groups=[dict(name="lmdeploy.pool", interval="15s", rules=rules)])
 
 

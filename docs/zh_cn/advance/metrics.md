@@ -54,7 +54,7 @@ sum by (pd_group, pd_role, model_name) (
 
 监控套件提供两张看板，默认使用 5 分钟滚动窗口，可切换到 1 或 15 分钟。
 
-- **LMDeploy**（`lmdeploy-dashboard.json`）先看服务状态和时延，再对照 KV、吞吐与负载。展开调度、Store、PD、请求画像与 MTP、健康行查看细节。
+- **LMDeploy**（`lmdeploy-dashboard.json`）先看服务状态和时延，再对照 KV、吞吐与负载。两张看板的分区默认全部展开，可按需折叠。
 - **LMDeploy / Mooncake Store**（`mooncake_store.json`）区分逻辑操作和 Worker 实际调用。从总览的带宽、异常或 P95 曲线进入对应角色和操作，保留部署组、模型和时间范围。单操作选择器只影响第 04 区。
 
 ### 先配置抓取标签
@@ -96,7 +96,7 @@ relabel_configs:
 
 ### 读图口径
 
-- **PD 与 Hybrid**。PD 输入量、TTFT、引擎排队和缓存复用取 Prefill。输出量、完成速率、请求 TPOT 和 Worker E2E 取 Decode。Hybrid 在同一池完成两阶段，PD 交接行保持折叠。入口重试、网络和路由耗时需从 Router 或客户端观测，不能相加 P、D 的分位数。
+- **PD 与 Hybrid**。PD 输入量、TTFT、引擎排队和缓存复用取 Prefill。输出量、完成速率、请求 TPOT 和 Worker E2E 取 Decode。Hybrid 在同一池完成两阶段，仅 PD 使用的交接面板没有样本。入口重试、网络和路由耗时需从 Router 或客户端观测，不能相加 P、D 的分位数。
 - **时延与调度**。`api_handle_wait_seconds` 统计成功获取普通 handle 前的等待，`request_queue_time_seconds` 统计引擎首次入队至首次本地调度。PD 导入跳过本地排队和 Prefill 时延，另看 `pd_receive_stage_seconds` 的 queue、receive、ready_wait。三种接收状态已包含在 Waiting 中。Worker E2E 从获取 handle 后开始计时。
 - **TPOT**。`request_tpot_seconds` 每个可测的完成请求记录一次首尾生成间隔除以生成数减一。Token 加权均值使用同批请求的 `request_tpot_decode_seconds_total` 与 `request_tpot_tokens_total` 的速率之比。无有效边界或不足两个 token 时查看 `request_tpot_skipped_total`。MTP 接受率按窗口累计接受量除以草稿量，无样本保留空缺。
 - **KV 与榜单**。同池应使用相同块规格和统计模式。池级 KV 占用按块容量加权，关闭活跃块统计时使用已分配块。峰值看历史曲线，把时间范围右端移到峰值，切换榜单池，点击实例查看历史。双榜各保留最多 5 个在线且快照小于 45 秒的实例，负载榜固定使用最近 5 分钟。少于 10 个实例时两榜可能重叠。

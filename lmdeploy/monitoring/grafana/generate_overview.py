@@ -126,7 +126,7 @@ def timing(d):
     d.latency(34, "输出侧 · 请求 E2E（Worker）", E2E, OUTPUT, desc="不含获取 API handle 的等待与前置路由。")
     d.latency(106, "输入侧 · API handle 等待", "api_handle_wait_seconds", INPUT)
     d.latency(37, "输入侧 · Prefill 计算阶段", "request_prefill_time_seconds", INPUT)
-    d.row(107, "更多阶段与区间统计   /   TPOT、样本量与 Decode 接管", True)
+    d.row(107, "更多阶段与区间统计   /   TPOT、样本量与 Decode 接管")
     d.panel(62, "输出侧 · TPOT 均值", [("请求等权", mean(TPOT, OUTPUT)), ("Token 加权", TPOT_WEIGHTED)], S)
     d.latency(38, "输出侧 · Decode 阶段耗时", "request_decode_time_seconds", OUTPUT)
     d.latency(39, "输入侧 · Worker 推理耗时", "request_inference_time_seconds", INPUT)
@@ -245,7 +245,7 @@ def throughput(d):
 
 
 def scheduling(d):
-    d.row(27, "05   调度细节   /   等待层级与资源压力", True)
+    d.row(27, "05   调度细节   /   等待层级与资源压力")
     for pid, title, name in (
         (28, "API 已派发", "num_api_requests_routed"),
         (117, "API 尚未派发", "num_api_requests_waiting"),
@@ -296,7 +296,7 @@ def scheduling(d):
 
 
 def store_summary(d):
-    d.row(124, "06   Mooncake Store   /   命中、有效带宽与异常", True)
+    d.row(124, "06   Mooncake Store   /   命中、有效带宽与异常")
     d.panel(58, "输入侧 · Store 条件命中率", [("匹配 / 查询", MATCHED)], PCT, links=[STORE_LINK])
     d.panel(
         125,
@@ -346,7 +346,7 @@ def store_summary(d):
 
 
 def handoff(d):
-    d.row(130, "07   Mooncake PD   /   仅适用于 Prefill、Decode 分离部署", True)
+    d.row(130, "07   Mooncake PD   /   仅适用于 Prefill、Decode 分离部署")
 
     def gauges(pid, title, role, names, unit=COUNT, op="sum"):
         d.panel(pid, title, [(label, aggregate(selector(name, role), op=op)) for label, name in names], unit)
@@ -438,7 +438,7 @@ def handoff(d):
 
 
 def profile(d):
-    d.row(17, "08   请求画像与 MTP   /   长度分布、接受率与输出间隔", True)
+    d.row(17, "08   请求画像与 MTP   /   长度分布、接受率与输出间隔")
     for i, (role, label, name) in enumerate(
         ((INPUT, "输入", "request_prompt_tokens"), (OUTPUT, "输出", "request_generation_tokens"))
     ):
@@ -478,7 +478,7 @@ def profile(d):
 
 
 def health(d):
-    d.row(48, "09   健康与排障   /   采集、调度推进与实例诊断", True)
+    d.row(48, "09   健康与排障   /   采集、调度推进与实例诊断")
     d.panel(51, "在线目标", [(PER_POOL, aggregate(UP, "pd_role"))])
     d.panel(151, "最老调度快照", [(PER_POOL, aggregate(GAP, "pd_role", "max"))], S)
     busy = selector("num_requests_waiting") + " + " + selector("num_requests_running")

@@ -197,7 +197,7 @@ def operation(d):
 
 
 def queues(d):
-    d.row(41, "05   等待、回退与保存压力   /   所有操作", True)
+    d.row(41, "05   等待、回退与保存压力   /   所有操作")
     d.panel(
         42,
         "客户端、队列与 GPU ready 等待 P95",
@@ -247,7 +247,7 @@ def queues(d):
 
 
 def distributions(d):
-    d.row(52, "06   逻辑耗时分布   /   只读或只写池仅查看已启用的操作", True)
+    d.row(52, "06   逻辑耗时分布   /   只读或只写池仅查看已启用的操作")
     d.latency(53, "Query · 客户端", "mooncake_store_query_seconds", STORE)
     d.latency(54, "Load · 提交至终态", "mooncake_store_transfer_seconds", STORE, 'direction="load"')
     d.latency(55, "Save · 提交至终态", "mooncake_store_transfer_seconds", STORE, 'direction="save"')

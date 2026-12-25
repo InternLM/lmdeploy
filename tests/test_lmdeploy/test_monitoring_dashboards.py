@@ -58,7 +58,7 @@ def test_provisioned_dashboard(monkeypatch, module, filename, uid):
         assert not (used & cells)
         used.update(cells)
         if p['type'] == 'row':
-            assert p['collapsed'] == bool(p['panels'])
+            assert not p['collapsed'] and not p['panels']
             continue
         assert p['targets']
         # With zero decimals, Grafana's short unit turns 1,319 and 1,001 into the same "1 K".
@@ -93,12 +93,13 @@ def test_role_separation_and_trends():
         target, = board[pid]['targets']
         assert target['instant'] and target['expr'].startswith(op + '(5,')
         assert 'scheduler_last_update_timestamp_seconds' in target['expr'] and 'up{' in target['expr']
-    assert board[130]['collapsed']
     assert all('pd_role=~"decode"' in t['expr'] for t in board[170]['targets'])
     for pid in (46, 47):
         color = board[pid]['options']['color']
         assert color['scheme'] == 'Spectral' and not color.get('reverse')
-    assert all('hybrid' not in t['expr'] for p in board[130]['panels'] for t in p['targets'])
+    ids = list(board)
+    handoff = ids[ids.index(130) + 1:ids.index(17)]
+    assert handoff and all('hybrid' not in t['expr'] for pid in handoff for t in board[pid]['targets'])
 
 
 @pytest.mark.skipif(not PROMTOOL, reason='promtool is optional')

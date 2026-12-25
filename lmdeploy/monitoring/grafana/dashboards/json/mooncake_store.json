@@ -3914,635 +3914,8 @@
       "id": 41,
       "type": "row",
       "title": "05   等待、回退与保存压力   /   所有操作",
-      "collapsed": true,
-      "panels": [
-        {
-          "id": 42,
-          "type": "timeseries",
-          "title": "客户端、队列与 GPU ready 等待 P95",
-          "description": "lookup_client 从提交至查询完成，已包含后台调用耗时。队列和 GPU 等待只统计已有等待点。",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "targets": [
-            {
-              "refId": "A",
-              "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
-              "legendFormat": "lookup_client",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            },
-            {
-              "refId": "B",
-              "expr": "histogram_quantile(0.95, sum by (le,stage)(rate(lmdeploy:mooncake_store_wait_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
-              "legendFormat": "{{stage}}",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            }
-          ],
-          "gridPos": {
-            "x": 0,
-            "y": 134,
-            "w": 12,
-            "h": 8
-          },
-          "links": [],
-          "options": {
-            "legend": {
-              "calcs": [
-                "lastNotNull"
-              ],
-              "displayMode": "list",
-              "placement": "bottom",
-              "showLegend": true
-            },
-            "tooltip": {
-              "mode": "multi",
-              "sort": "desc"
-            }
-          },
-          "fieldConfig": {
-            "defaults": {
-              "unit": "s",
-              "min": 0,
-              "noValue": "N/A",
-              "color": {
-                "mode": "palette-classic"
-              },
-              "thresholds": {
-                "mode": "absolute",
-                "steps": [
-                  {
-                    "value": null,
-                    "color": "green"
-                  }
-                ]
-              },
-              "custom": {
-                "lineWidth": 2,
-                "fillOpacity": 4,
-                "showPoints": "never",
-                "spanNulls": false,
-                "lineInterpolation": "linear",
-                "drawStyle": "line",
-                "axisCenteredZero": false
-              }
-            },
-            "overrides": []
-          }
-        },
-        {
-          "id": 43,
-          "type": "timeseries",
-          "title": "在途查询与 Worker 排队任务",
-          "description": "",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "targets": [
-            {
-              "refId": "A",
-              "expr": "sum(lmdeploy:mooncake_store_inflight{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",action=\"query\"})",
-              "legendFormat": "lookup_client",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            },
-            {
-              "refId": "B",
-              "expr": "sum by (stage)(lmdeploy:mooncake_store_pending{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
-              "legendFormat": "{{stage}}",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            }
-          ],
-          "gridPos": {
-            "x": 12,
-            "y": 134,
-            "w": 12,
-            "h": 8
-          },
-          "links": [],
-          "options": {
-            "legend": {
-              "calcs": [
-                "lastNotNull"
-              ],
-              "displayMode": "list",
-              "placement": "bottom",
-              "showLegend": true
-            },
-            "tooltip": {
-              "mode": "multi",
-              "sort": "desc"
-            }
-          },
-          "fieldConfig": {
-            "defaults": {
-              "unit": "short",
-              "min": 0,
-              "noValue": "N/A",
-              "color": {
-                "mode": "palette-classic"
-              },
-              "thresholds": {
-                "mode": "absolute",
-                "steps": [
-                  {
-                    "value": null,
-                    "color": "green"
-                  }
-                ]
-              },
-              "custom": {
-                "lineWidth": 2,
-                "fillOpacity": 4,
-                "showPoints": "never",
-                "spanNulls": false,
-                "lineInterpolation": "linear",
-                "drawStyle": "line",
-                "axisCenteredZero": false
-              }
-            },
-            "overrides": []
-          }
-        },
-        {
-          "id": 44,
-          "type": "timeseries",
-          "title": "加载回退 / $window",
-          "description": "",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "targets": [
-            {
-              "refId": "A",
-              "expr": "sum by (reason)(increase(lmdeploy:mooncake_store_fallback_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
-              "legendFormat": "{{reason}}",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            }
-          ],
-          "gridPos": {
-            "x": 0,
-            "y": 142,
-            "w": 12,
-            "h": 8
-          },
-          "links": [],
-          "options": {
-            "legend": {
-              "calcs": [
-                "lastNotNull"
-              ],
-              "displayMode": "list",
-              "placement": "bottom",
-              "showLegend": true
-            },
-            "tooltip": {
-              "mode": "multi",
-              "sort": "desc"
-            }
-          },
-          "fieldConfig": {
-            "defaults": {
-              "unit": "short",
-              "min": 0,
-              "noValue": "N/A",
-              "color": {
-                "mode": "palette-classic"
-              },
-              "thresholds": {
-                "mode": "absolute",
-                "steps": [
-                  {
-                    "value": null,
-                    "color": "green"
-                  }
-                ]
-              },
-              "custom": {
-                "lineWidth": 2,
-                "fillOpacity": 4,
-                "showPoints": "never",
-                "spanNulls": false,
-                "lineInterpolation": "linear",
-                "drawStyle": "line",
-                "axisCenteredZero": false
-              }
-            },
-            "overrides": []
-          }
-        },
-        {
-          "id": 45,
-          "type": "timeseries",
-          "title": "跳过保存 / $window",
-          "description": "",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "targets": [
-            {
-              "refId": "A",
-              "expr": "sum by (reason)(increase(lmdeploy:mooncake_store_save_skipped_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
-              "legendFormat": "{{reason}}",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            }
-          ],
-          "gridPos": {
-            "x": 12,
-            "y": 142,
-            "w": 12,
-            "h": 8
-          },
-          "links": [],
-          "options": {
-            "legend": {
-              "calcs": [
-                "lastNotNull"
-              ],
-              "displayMode": "list",
-              "placement": "bottom",
-              "showLegend": true
-            },
-            "tooltip": {
-              "mode": "multi",
-              "sort": "desc"
-            }
-          },
-          "fieldConfig": {
-            "defaults": {
-              "unit": "short",
-              "min": 0,
-              "noValue": "N/A",
-              "color": {
-                "mode": "palette-classic"
-              },
-              "thresholds": {
-                "mode": "absolute",
-                "steps": [
-                  {
-                    "value": null,
-                    "color": "green"
-                  }
-                ]
-              },
-              "custom": {
-                "lineWidth": 2,
-                "fillOpacity": 4,
-                "showPoints": "never",
-                "spanNulls": false,
-                "lineInterpolation": "linear",
-                "drawStyle": "line",
-                "axisCenteredZero": false
-              }
-            },
-            "overrides": []
-          }
-        },
-        {
-          "id": 46,
-          "type": "timeseries",
-          "title": "成功发布的加载量",
-          "description": "",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "targets": [
-            {
-              "refId": "A",
-              "expr": "sum(rate(lmdeploy:external_prefix_cache_loaded_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])) and on() lmdeploy:mooncake_store_submitted_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",action=\"load\"}",
-              "legendFormat": "加载",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            }
-          ],
-          "gridPos": {
-            "x": 0,
-            "y": 150,
-            "w": 12,
-            "h": 8
-          },
-          "links": [],
-          "options": {
-            "legend": {
-              "calcs": [
-                "lastNotNull"
-              ],
-              "displayMode": "list",
-              "placement": "bottom",
-              "showLegend": true
-            },
-            "tooltip": {
-              "mode": "multi",
-              "sort": "desc"
-            }
-          },
-          "fieldConfig": {
-            "defaults": {
-              "unit": "suffix:tok/s",
-              "min": 0,
-              "noValue": "N/A",
-              "color": {
-                "mode": "palette-classic"
-              },
-              "thresholds": {
-                "mode": "absolute",
-                "steps": [
-                  {
-                    "value": null,
-                    "color": "green"
-                  }
-                ]
-              },
-              "custom": {
-                "lineWidth": 2,
-                "fillOpacity": 4,
-                "showPoints": "never",
-                "spanNulls": false,
-                "lineInterpolation": "linear",
-                "drawStyle": "line",
-                "axisCenteredZero": false
-              }
-            },
-            "overrides": []
-          }
-        },
-        {
-          "id": 47,
-          "type": "timeseries",
-          "title": "保存持有的块引用",
-          "description": "",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "targets": [
-            {
-              "refId": "A",
-              "expr": "sum(lmdeploy:mooncake_store_pinned_block_refs{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
-              "legendFormat": "块引用",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            }
-          ],
-          "gridPos": {
-            "x": 12,
-            "y": 150,
-            "w": 12,
-            "h": 8
-          },
-          "links": [],
-          "options": {
-            "legend": {
-              "calcs": [
-                "lastNotNull"
-              ],
-              "displayMode": "list",
-              "placement": "bottom",
-              "showLegend": true
-            },
-            "tooltip": {
-              "mode": "multi",
-              "sort": "desc"
-            }
-          },
-          "fieldConfig": {
-            "defaults": {
-              "unit": "short",
-              "min": 0,
-              "noValue": "N/A",
-              "color": {
-                "mode": "palette-classic"
-              },
-              "thresholds": {
-                "mode": "absolute",
-                "steps": [
-                  {
-                    "value": null,
-                    "color": "green"
-                  }
-                ]
-              },
-              "custom": {
-                "lineWidth": 2,
-                "fillOpacity": 4,
-                "showPoints": "never",
-                "spanNulls": false,
-                "lineInterpolation": "linear",
-                "drawStyle": "line",
-                "axisCenteredZero": false
-              }
-            },
-            "overrides": []
-          }
-        },
-        {
-          "id": 48,
-          "type": "timeseries",
-          "title": "最后一次 Worker 快照距今",
-          "description": "",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "targets": [
-            {
-              "refId": "A",
-              "expr": "max(time() - lmdeploy:transfer_metrics_last_update_timestamp_seconds{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
-              "legendFormat": "最长",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            }
-          ],
-          "gridPos": {
-            "x": 0,
-            "y": 158,
-            "w": 12,
-            "h": 8
-          },
-          "links": [],
-          "options": {
-            "legend": {
-              "calcs": [
-                "lastNotNull"
-              ],
-              "displayMode": "list",
-              "placement": "bottom",
-              "showLegend": true
-            },
-            "tooltip": {
-              "mode": "multi",
-              "sort": "desc"
-            }
-          },
-          "fieldConfig": {
-            "defaults": {
-              "unit": "s",
-              "min": 0,
-              "noValue": "N/A",
-              "color": {
-                "mode": "palette-classic"
-              },
-              "thresholds": {
-                "mode": "absolute",
-                "steps": [
-                  {
-                    "value": null,
-                    "color": "green"
-                  }
-                ]
-              },
-              "custom": {
-                "lineWidth": 2,
-                "fillOpacity": 4,
-                "showPoints": "never",
-                "spanNulls": false,
-                "lineInterpolation": "linear",
-                "drawStyle": "line",
-                "axisCenteredZero": false
-              }
-            },
-            "overrides": []
-          }
-        },
-        {
-          "id": 49,
-          "type": "timeseries",
-          "title": "Worker 采集失败 / $window",
-          "description": "",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "targets": [
-            {
-              "refId": "A",
-              "expr": "sum(increase(lmdeploy:transfer_metrics_poll_failures_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
-              "legendFormat": "失败",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            }
-          ],
-          "gridPos": {
-            "x": 12,
-            "y": 158,
-            "w": 12,
-            "h": 8
-          },
-          "links": [],
-          "options": {
-            "legend": {
-              "calcs": [
-                "lastNotNull"
-              ],
-              "displayMode": "list",
-              "placement": "bottom",
-              "showLegend": true
-            },
-            "tooltip": {
-              "mode": "multi",
-              "sort": "desc"
-            }
-          },
-          "fieldConfig": {
-            "defaults": {
-              "unit": "short",
-              "min": 0,
-              "noValue": "N/A",
-              "color": {
-                "mode": "palette-classic"
-              },
-              "thresholds": {
-                "mode": "absolute",
-                "steps": [
-                  {
-                    "value": null,
-                    "color": "green"
-                  }
-                ]
-              },
-              "custom": {
-                "lineWidth": 2,
-                "fillOpacity": 4,
-                "showPoints": "never",
-                "spanNulls": false,
-                "lineInterpolation": "linear",
-                "drawStyle": "line",
-                "axisCenteredZero": false
-              }
-            },
-            "overrides": []
-          }
-        }
-      ],
+      "collapsed": false,
+      "panels": [],
       "gridPos": {
         "x": 0,
         "y": 133,
@@ -4551,767 +3924,1392 @@
       }
     },
     {
+      "id": 42,
+      "type": "timeseries",
+      "title": "客户端、队列与 GPU ready 等待 P95",
+      "description": "lookup_client 从提交至查询完成，已包含后台调用耗时。队列和 GPU 等待只统计已有等待点。",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "legendFormat": "lookup_client",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le,stage)(rate(lmdeploy:mooncake_store_wait_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "legendFormat": "{{stage}}",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 134,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 43,
+      "type": "timeseries",
+      "title": "在途查询与 Worker 排队任务",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(lmdeploy:mooncake_store_inflight{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",action=\"query\"})",
+          "legendFormat": "lookup_client",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (stage)(lmdeploy:mooncake_store_pending{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
+          "legendFormat": "{{stage}}",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 134,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 44,
+      "type": "timeseries",
+      "title": "加载回退 / $window",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (reason)(increase(lmdeploy:mooncake_store_fallback_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
+          "legendFormat": "{{reason}}",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 142,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 45,
+      "type": "timeseries",
+      "title": "跳过保存 / $window",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (reason)(increase(lmdeploy:mooncake_store_save_skipped_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
+          "legendFormat": "{{reason}}",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 142,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 46,
+      "type": "timeseries",
+      "title": "成功发布的加载量",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(lmdeploy:external_prefix_cache_loaded_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])) and on() lmdeploy:mooncake_store_submitted_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",action=\"load\"}",
+          "legendFormat": "加载",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 150,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix:tok/s",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 47,
+      "type": "timeseries",
+      "title": "保存持有的块引用",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(lmdeploy:mooncake_store_pinned_block_refs{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
+          "legendFormat": "块引用",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 150,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 48,
+      "type": "timeseries",
+      "title": "最后一次 Worker 快照距今",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(time() - lmdeploy:transfer_metrics_last_update_timestamp_seconds{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
+          "legendFormat": "最长",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 158,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 49,
+      "type": "timeseries",
+      "title": "Worker 采集失败 / $window",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(lmdeploy:transfer_metrics_poll_failures_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
+          "legendFormat": "失败",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 158,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
       "id": 52,
       "type": "row",
       "title": "06   逻辑耗时分布   /   只读或只写池仅查看已启用的操作",
-      "collapsed": true,
-      "panels": [
-        {
-          "id": 53,
-          "type": "timeseries",
-          "title": "Query · 客户端",
-          "description": "",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "targets": [
-            {
-              "refId": "A",
-              "expr": "(sum(rate(lmdeploy:mooncake_store_query_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_query_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) > 0)",
-              "legendFormat": "Avg",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            },
-            {
-              "refId": "B",
-              "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
-              "legendFormat": "P50",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            },
-            {
-              "refId": "C",
-              "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
-              "legendFormat": "P90",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            },
-            {
-              "refId": "D",
-              "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
-              "legendFormat": "P95",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            },
-            {
-              "refId": "E",
-              "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
-              "legendFormat": "P99",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            }
-          ],
-          "gridPos": {
-            "x": 0,
-            "y": 167,
-            "w": 12,
-            "h": 8
-          },
-          "links": [],
-          "options": {
-            "legend": {
-              "calcs": [
-                "lastNotNull"
-              ],
-              "displayMode": "list",
-              "placement": "bottom",
-              "showLegend": true
-            },
-            "tooltip": {
-              "mode": "multi",
-              "sort": "desc"
-            }
-          },
-          "fieldConfig": {
-            "defaults": {
-              "unit": "s",
-              "min": 0,
-              "noValue": "N/A",
-              "color": {
-                "mode": "palette-classic"
-              },
-              "thresholds": {
-                "mode": "absolute",
-                "steps": [
-                  {
-                    "value": null,
-                    "color": "green"
-                  }
-                ]
-              },
-              "custom": {
-                "lineWidth": 2,
-                "fillOpacity": 4,
-                "showPoints": "never",
-                "spanNulls": false,
-                "lineInterpolation": "linear",
-                "drawStyle": "line",
-                "axisCenteredZero": false
-              }
-            },
-            "overrides": [
-              {
-                "matcher": {
-                  "id": "byName",
-                  "options": "Avg"
-                },
-                "properties": [
-                  {
-                    "id": "color",
-                    "value": {
-                      "mode": "fixed",
-                      "fixedColor": "gray"
-                    }
-                  },
-                  {
-                    "id": "custom.lineWidth",
-                    "value": 1
-                  }
-                ]
-              },
-              {
-                "matcher": {
-                  "id": "byName",
-                  "options": "P50"
-                },
-                "properties": [
-                  {
-                    "id": "color",
-                    "value": {
-                      "mode": "fixed",
-                      "fixedColor": "blue"
-                    }
-                  },
-                  {
-                    "id": "custom.lineWidth",
-                    "value": 1
-                  }
-                ]
-              },
-              {
-                "matcher": {
-                  "id": "byName",
-                  "options": "P90"
-                },
-                "properties": [
-                  {
-                    "id": "color",
-                    "value": {
-                      "mode": "fixed",
-                      "fixedColor": "purple"
-                    }
-                  },
-                  {
-                    "id": "custom.lineWidth",
-                    "value": 1
-                  },
-                  {
-                    "id": "custom.lineStyle",
-                    "value": {
-                      "fill": "dash",
-                      "dash": [
-                        6,
-                        4
-                      ]
-                    }
-                  }
-                ]
-              },
-              {
-                "matcher": {
-                  "id": "byName",
-                  "options": "P95"
-                },
-                "properties": [
-                  {
-                    "id": "color",
-                    "value": {
-                      "mode": "fixed",
-                      "fixedColor": "orange"
-                    }
-                  }
-                ]
-              },
-              {
-                "matcher": {
-                  "id": "byName",
-                  "options": "P99"
-                },
-                "properties": [
-                  {
-                    "id": "color",
-                    "value": {
-                      "mode": "fixed",
-                      "fixedColor": "red"
-                    }
-                  }
-                ]
-              }
-            ]
-          }
-        },
-        {
-          "id": 54,
-          "type": "timeseries",
-          "title": "Load · 提交至终态",
-          "description": "",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "targets": [
-            {
-              "refId": "A",
-              "expr": "(sum(rate(lmdeploy:mooncake_store_transfer_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_transfer_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window]))) > 0)",
-              "legendFormat": "Avg",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            },
-            {
-              "refId": "B",
-              "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
-              "legendFormat": "P50",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            },
-            {
-              "refId": "C",
-              "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
-              "legendFormat": "P90",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            },
-            {
-              "refId": "D",
-              "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
-              "legendFormat": "P95",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            },
-            {
-              "refId": "E",
-              "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
-              "legendFormat": "P99",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            }
-          ],
-          "gridPos": {
-            "x": 12,
-            "y": 167,
-            "w": 12,
-            "h": 8
-          },
-          "links": [],
-          "options": {
-            "legend": {
-              "calcs": [
-                "lastNotNull"
-              ],
-              "displayMode": "list",
-              "placement": "bottom",
-              "showLegend": true
-            },
-            "tooltip": {
-              "mode": "multi",
-              "sort": "desc"
-            }
-          },
-          "fieldConfig": {
-            "defaults": {
-              "unit": "s",
-              "min": 0,
-              "noValue": "N/A",
-              "color": {
-                "mode": "palette-classic"
-              },
-              "thresholds": {
-                "mode": "absolute",
-                "steps": [
-                  {
-                    "value": null,
-                    "color": "green"
-                  }
-                ]
-              },
-              "custom": {
-                "lineWidth": 2,
-                "fillOpacity": 4,
-                "showPoints": "never",
-                "spanNulls": false,
-                "lineInterpolation": "linear",
-                "drawStyle": "line",
-                "axisCenteredZero": false
-              }
-            },
-            "overrides": [
-              {
-                "matcher": {
-                  "id": "byName",
-                  "options": "Avg"
-                },
-                "properties": [
-                  {
-                    "id": "color",
-                    "value": {
-                      "mode": "fixed",
-                      "fixedColor": "gray"
-                    }
-                  },
-                  {
-                    "id": "custom.lineWidth",
-                    "value": 1
-                  }
-                ]
-              },
-              {
-                "matcher": {
-                  "id": "byName",
-                  "options": "P50"
-                },
-                "properties": [
-                  {
-                    "id": "color",
-                    "value": {
-                      "mode": "fixed",
-                      "fixedColor": "blue"
-                    }
-                  },
-                  {
-                    "id": "custom.lineWidth",
-                    "value": 1
-                  }
-                ]
-              },
-              {
-                "matcher": {
-                  "id": "byName",
-                  "options": "P90"
-                },
-                "properties": [
-                  {
-                    "id": "color",
-                    "value": {
-                      "mode": "fixed",
-                      "fixedColor": "purple"
-                    }
-                  },
-                  {
-                    "id": "custom.lineWidth",
-                    "value": 1
-                  },
-                  {
-                    "id": "custom.lineStyle",
-                    "value": {
-                      "fill": "dash",
-                      "dash": [
-                        6,
-                        4
-                      ]
-                    }
-                  }
-                ]
-              },
-              {
-                "matcher": {
-                  "id": "byName",
-                  "options": "P95"
-                },
-                "properties": [
-                  {
-                    "id": "color",
-                    "value": {
-                      "mode": "fixed",
-                      "fixedColor": "orange"
-                    }
-                  }
-                ]
-              },
-              {
-                "matcher": {
-                  "id": "byName",
-                  "options": "P99"
-                },
-                "properties": [
-                  {
-                    "id": "color",
-                    "value": {
-                      "mode": "fixed",
-                      "fixedColor": "red"
-                    }
-                  }
-                ]
-              }
-            ]
-          }
-        },
-        {
-          "id": 55,
-          "type": "timeseries",
-          "title": "Save · 提交至终态",
-          "description": "",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "targets": [
-            {
-              "refId": "A",
-              "expr": "(sum(rate(lmdeploy:mooncake_store_transfer_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_transfer_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window]))) > 0)",
-              "legendFormat": "Avg",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            },
-            {
-              "refId": "B",
-              "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
-              "legendFormat": "P50",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            },
-            {
-              "refId": "C",
-              "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
-              "legendFormat": "P90",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            },
-            {
-              "refId": "D",
-              "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
-              "legendFormat": "P95",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            },
-            {
-              "refId": "E",
-              "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
-              "legendFormat": "P99",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            }
-          ],
-          "gridPos": {
-            "x": 0,
-            "y": 175,
-            "w": 12,
-            "h": 8
-          },
-          "links": [],
-          "options": {
-            "legend": {
-              "calcs": [
-                "lastNotNull"
-              ],
-              "displayMode": "list",
-              "placement": "bottom",
-              "showLegend": true
-            },
-            "tooltip": {
-              "mode": "multi",
-              "sort": "desc"
-            }
-          },
-          "fieldConfig": {
-            "defaults": {
-              "unit": "s",
-              "min": 0,
-              "noValue": "N/A",
-              "color": {
-                "mode": "palette-classic"
-              },
-              "thresholds": {
-                "mode": "absolute",
-                "steps": [
-                  {
-                    "value": null,
-                    "color": "green"
-                  }
-                ]
-              },
-              "custom": {
-                "lineWidth": 2,
-                "fillOpacity": 4,
-                "showPoints": "never",
-                "spanNulls": false,
-                "lineInterpolation": "linear",
-                "drawStyle": "line",
-                "axisCenteredZero": false
-              }
-            },
-            "overrides": [
-              {
-                "matcher": {
-                  "id": "byName",
-                  "options": "Avg"
-                },
-                "properties": [
-                  {
-                    "id": "color",
-                    "value": {
-                      "mode": "fixed",
-                      "fixedColor": "gray"
-                    }
-                  },
-                  {
-                    "id": "custom.lineWidth",
-                    "value": 1
-                  }
-                ]
-              },
-              {
-                "matcher": {
-                  "id": "byName",
-                  "options": "P50"
-                },
-                "properties": [
-                  {
-                    "id": "color",
-                    "value": {
-                      "mode": "fixed",
-                      "fixedColor": "blue"
-                    }
-                  },
-                  {
-                    "id": "custom.lineWidth",
-                    "value": 1
-                  }
-                ]
-              },
-              {
-                "matcher": {
-                  "id": "byName",
-                  "options": "P90"
-                },
-                "properties": [
-                  {
-                    "id": "color",
-                    "value": {
-                      "mode": "fixed",
-                      "fixedColor": "purple"
-                    }
-                  },
-                  {
-                    "id": "custom.lineWidth",
-                    "value": 1
-                  },
-                  {
-                    "id": "custom.lineStyle",
-                    "value": {
-                      "fill": "dash",
-                      "dash": [
-                        6,
-                        4
-                      ]
-                    }
-                  }
-                ]
-              },
-              {
-                "matcher": {
-                  "id": "byName",
-                  "options": "P95"
-                },
-                "properties": [
-                  {
-                    "id": "color",
-                    "value": {
-                      "mode": "fixed",
-                      "fixedColor": "orange"
-                    }
-                  }
-                ]
-              },
-              {
-                "matcher": {
-                  "id": "byName",
-                  "options": "P99"
-                },
-                "properties": [
-                  {
-                    "id": "color",
-                    "value": {
-                      "mode": "fixed",
-                      "fixedColor": "red"
-                    }
-                  }
-                ]
-              }
-            ]
-          }
-        },
-        {
-          "id": 56,
-          "type": "timeseries",
-          "title": "调度器待完成保存",
-          "description": "",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "targets": [
-            {
-              "refId": "A",
-              "expr": "sum(lmdeploy:mooncake_store_pending_saves{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
-              "legendFormat": "操作数",
-              "editorMode": "code",
-              "instant": false,
-              "range": true,
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${DS_PROMETHEUS}"
-              },
-              "format": "time_series"
-            }
-          ],
-          "gridPos": {
-            "x": 12,
-            "y": 175,
-            "w": 12,
-            "h": 8
-          },
-          "links": [],
-          "options": {
-            "legend": {
-              "calcs": [
-                "lastNotNull"
-              ],
-              "displayMode": "list",
-              "placement": "bottom",
-              "showLegend": true
-            },
-            "tooltip": {
-              "mode": "multi",
-              "sort": "desc"
-            }
-          },
-          "fieldConfig": {
-            "defaults": {
-              "unit": "short",
-              "min": 0,
-              "noValue": "N/A",
-              "color": {
-                "mode": "palette-classic"
-              },
-              "thresholds": {
-                "mode": "absolute",
-                "steps": [
-                  {
-                    "value": null,
-                    "color": "green"
-                  }
-                ]
-              },
-              "custom": {
-                "lineWidth": 2,
-                "fillOpacity": 4,
-                "showPoints": "never",
-                "spanNulls": false,
-                "lineInterpolation": "linear",
-                "drawStyle": "line",
-                "axisCenteredZero": false
-              }
-            },
-            "overrides": []
-          }
-        }
-      ],
+      "collapsed": false,
+      "panels": [],
       "gridPos": {
         "x": 0,
         "y": 166,
         "w": 24,
         "h": 1
+      }
+    },
+    {
+      "id": 53,
+      "type": "timeseries",
+      "title": "Query · 客户端",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum(rate(lmdeploy:mooncake_store_query_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_query_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) > 0)",
+          "legendFormat": "Avg",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "legendFormat": "P50",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "legendFormat": "P90",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "D",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "legendFormat": "P95",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "E",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "legendFormat": "P99",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 167,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Avg"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "gray"
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P50"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P90"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    6,
+                    4
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P95"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P99"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 54,
+      "type": "timeseries",
+      "title": "Load · 提交至终态",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum(rate(lmdeploy:mooncake_store_transfer_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_transfer_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window]))) > 0)",
+          "legendFormat": "Avg",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
+          "legendFormat": "P50",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
+          "legendFormat": "P90",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "D",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
+          "legendFormat": "P95",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "E",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
+          "legendFormat": "P99",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 167,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Avg"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "gray"
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P50"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P90"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    6,
+                    4
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P95"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P99"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 55,
+      "type": "timeseries",
+      "title": "Save · 提交至终态",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum(rate(lmdeploy:mooncake_store_transfer_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_transfer_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window]))) > 0)",
+          "legendFormat": "Avg",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
+          "legendFormat": "P50",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
+          "legendFormat": "P90",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "D",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
+          "legendFormat": "P95",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "E",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
+          "legendFormat": "P99",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 175,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Avg"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "gray"
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P50"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P90"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 1
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    6,
+                    4
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P95"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "P99"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 56,
+      "type": "timeseries",
+      "title": "调度器待完成保存",
+      "description": "",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(lmdeploy:mooncake_store_pending_saves{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
+          "legendFormat": "操作数",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        }
+      ],
+      "gridPos": {
+        "x": 12,
+        "y": 175,
+        "w": 12,
+        "h": 8
+      },
+      "links": [],
+      "options": {
+        "legend": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "noValue": "N/A",
+          "color": {
+            "mode": "palette-classic"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              }
+            ]
+          },
+          "custom": {
+            "lineWidth": 2,
+            "fillOpacity": 4,
+            "showPoints": "never",
+            "spanNulls": false,
+            "lineInterpolation": "linear",
+            "drawStyle": "line",
+            "axisCenteredZero": false
+          }
+        },
+        "overrides": []
       }
     }
   ],

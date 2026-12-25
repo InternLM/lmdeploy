@@ -118,7 +118,7 @@ def link(title, uid, extra=""):
 
 
 class Dashboard:
-    """Classic Grafana JSON, including folded rows and deterministic panel IDs."""
+    """Classic Grafana JSON, with expanded rows and deterministic panel IDs."""
 
     def __init__(self, uid, title, description):
         self.panels = []
@@ -170,7 +170,6 @@ class Dashboard:
             ),
         )
         self.x = self.y = self.height = 0
-        self.group = self.panels
         self.ids = set()
 
     def _position(self, pid, w, h):
@@ -185,12 +184,10 @@ class Dashboard:
         self.height = max(self.height, h)
         return pos
 
-    def row(self, pid, title, folded=False):
-        children = []
+    def row(self, pid, title):
         self.panels.append(
-            dict(id=pid, type="row", title=title, collapsed=folded, panels=children, gridPos=self._position(pid, 24, 1))
+            dict(id=pid, type="row", title=title, collapsed=False, panels=[], gridPos=self._position(pid, 24, 1))
         )
-        self.group = children if folded else self.panels
 
     def panel(
         self,
@@ -283,7 +280,7 @@ class Dashboard:
             )
             if kind == "bargauge":
                 options.update(displayMode="basic", showUnfilled=True, valueMode="text", namePlacement="left")
-        self.group.append(
+        self.panels.append(
             dict(
                 id=pid,
                 type=kind,

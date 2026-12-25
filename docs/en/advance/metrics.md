@@ -59,7 +59,7 @@ per-rank Turbomind metrics with DP greater than 1 are not yet supported.
 
 The bundled dashboards use a rolling five-minute window by default. You can also select one or fifteen minutes.
 
-- **LMDeploy** (`lmdeploy-dashboard.json`) shows service health and latency first, followed by KV usage, throughput and load. Expand the scheduling, Store, PD, request profile, MTP and health sections for details.
+- **LMDeploy** (`lmdeploy-dashboard.json`) shows service health and latency first, followed by KV usage, throughput and load. Both dashboards open with all rows expanded. You can collapse individual rows.
 - **LMDeploy / Mooncake Store** (`mooncake_store.json`) separates logical operations from worker calls. Follow a bandwidth, error or P95 series from the overview to retain the deployment, model, time range, role and operation. The operation selector only affects section 04.
 
 ### Label the scrape targets
@@ -101,7 +101,7 @@ Dashboard queries use the `lmdeploy:` prefix. Some Python clients replace the co
 
 ### Reading the panels
 
-- **PD and Hybrid**. Prefill supplies input throughput, TTFT, engine queue time and reuse. Decode supplies output throughput, completion rate, request TPOT and worker E2E. Hybrid uses one pool for both stages. The PD handoff row stays collapsed. Measure retries, routing and network latency at the router or client. Adding percentiles across workers gives a misleading result.
+- **PD and Hybrid**. Prefill supplies input throughput, TTFT, engine queue time and reuse. Decode supplies output throughput, completion rate, request TPOT and worker E2E. Hybrid uses one pool for both stages. PD handoff panels have no samples in Hybrid mode. Measure retries, routing and network latency at the router or client. Adding percentiles across workers gives a misleading result.
 - **Waiting**. `api_handle_wait_seconds` measures successful ordinary handle acquisition. `request_queue_time_seconds` covers the first engine enqueue to first local scheduling. PD imports skip local queue and prefill timing. Inspect the queue, receive and ready_wait stages of `pd_receive_stage_seconds`. All three receive states are already included in Waiting. Worker E2E starts after handle acquisition.
 - **TPOT**. Each measurable completion contributes one `request_tpot_seconds` observation, computed as the interval between the first and last generated tokens divided by the generated count minus one. The token-weighted mean divides the rates of `request_tpot_decode_seconds_total` and `request_tpot_tokens_total` for the same requests. Inspect `request_tpot_skipped_total` for short requests and missing boundaries. MTP acceptance uses accepted tokens divided by draft tokens in the selected window. Gaps indicate missing samples.
 - **KV and rankings**. Keep block sizes and accounting modes consistent in each pool. The pool ratio is capacity weighted and uses allocated blocks when active tracking is disabled. Move the end of the time range to a historical peak, select the pool and follow an instance link to see its history. Each ranking shows up to five online replicas with snapshots less than 45 seconds old. Load rankings use a fixed five-minute window. The lists can overlap for small pools.
