@@ -205,8 +205,8 @@
     {
       "id": 100,
       "type": "stat",
-      "title": "在线 / 已发现",
-      "description": "",
+      "title": "采集在线 / 已发现",
+      "description": "在线表示 Prometheus 最近抓取成功。推理进程退出后 API 仍可能响应，请同时查看成功完成和中止率。",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -416,8 +416,8 @@
     {
       "id": 102,
       "type": "stat",
-      "title": "错误率",
-      "description": "error / 全部终态。主动取消和中止单列。",
+      "title": "错误率 / 中止率",
+      "description": "输出侧 error、abort 分别占全部终态的比例。引擎退出可能表现为中止。主动取消见各池异常终态。",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -426,7 +426,20 @@
         {
           "refId": "A",
           "expr": "(sum(rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\",outcome=\"error\"}[$window]))) / ((sum(rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
-          "legendFormat": "",
+          "legendFormat": "错误",
+          "editorMode": "code",
+          "instant": true,
+          "range": false,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "(sum(rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\",outcome=\"abort\"}[$window]))) / ((sum(rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
+          "legendFormat": "中止",
           "editorMode": "code",
           "instant": true,
           "range": false,
@@ -4305,8 +4318,8 @@
     {
       "id": 113,
       "type": "timeseries",
-      "title": "输出侧 · 异常终态 / $window",
-      "description": "",
+      "title": "各池 · 异常终态 / $window",
+      "description": "按 Worker 角色分别统计 error、abort 和 cancel。同一个 PD 请求可能在两侧留下记录。",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4314,8 +4327,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (outcome)(increase(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\",outcome!=\"success\"}[$window]))",
-          "legendFormat": "{{outcome}}",
+          "expr": "sum by (pd_role, outcome)(increase(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\",outcome!=\"success\"}[$window]))",
+          "legendFormat": "{{pd_role}} · {{outcome}}",
           "editorMode": "code",
           "instant": false,
           "range": true,

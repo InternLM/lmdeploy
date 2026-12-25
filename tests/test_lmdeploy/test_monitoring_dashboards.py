@@ -149,6 +149,9 @@ def test_promql_replay(tmp_path, size):
         add('lmdeploy:num_requests_waiting', tags, '3x5')
         add('lmdeploy:num_requests_running', tags, '4x5')
         add('lmdeploy:requests_finished_total', tags + ',outcome="success"', '0+60x5' if i < size else '0x5')
+        if i == 0:
+            for outcome, count in [('error', 1), ('abort', 2), ('cancel', 4)]:
+                add('lmdeploy:requests_finished_total', tags + f',outcome="{outcome}"', f'0+{60 * count}x5')
     for role, group in [('prefill', 'split'), ('hybrid', 'single')]:
         tags = f'pd_group="{group}",pd_role="{role}",job="worker",instance="other",model_name="model"'
         add('lmdeploy:requests_finished_total', tags + ',outcome="success"', '0+600x5')
@@ -166,6 +169,9 @@ def test_promql_replay(tmp_path, size):
     check(render(completed), size)
     check(render(completed, instance='host:0'), 1)
     check(render(completed, instance='host:(0|1)'), min(size, 2))
+    for target, count in zip(board[102]['targets'], (1, 2), strict=True):
+        check(render(target['expr']), count / (size + 7))
+        check(render(target['expr'], instance='host:0'), count / 8)
     check(f'count({render(board[11]["targets"][0]["expr"], instance="host:0")})', 1)
     check(render(completed, pd_group='single'), 10)
     path = tmp_path / 'replay.yml'

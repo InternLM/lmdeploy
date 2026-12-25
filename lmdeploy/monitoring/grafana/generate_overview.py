@@ -44,7 +44,7 @@ MTP_DRAFT = rate("spec_decode_num_draft_tokens_total", OUTPUT)
 MTP_ROUNDS = rate("spec_decode_num_drafts_total", OUTPUT)
 ACCEPT_RATE = ratio(MTP_ACCEPT, MTP_DRAFT)
 COMPLETE = rate("requests_finished_total", OUTPUT, 'outcome="success"')
-ERROR_RATE = ratio(rate("requests_finished_total", OUTPUT, 'outcome="error"'), rate("requests_finished_total", OUTPUT))
+FINISHED = rate("requests_finished_total", OUTPUT)
 UP = "up{" + SCOPE + ',pd_role=~"' + ALL + '"}'
 STAMP = selector("scheduler_last_update_timestamp_seconds")
 GAP = f"time() - {STAMP}"
@@ -92,10 +92,25 @@ def rank_panels(d, ids, title, metric, unit, desc, detail):
 
 def overview(d):
     d.row(1, "01   服务总览   /   Worker 口径")
-    d.stat(100, "在线 / 已发现", [("在线", f"sum({UP})"), ("发现", f"count({UP})")])
+    d.stat(
+        100,
+        "采集在线 / 已发现",
+        [("在线", f"sum({UP})"), ("发现", f"count({UP})")],
+        desc="在线表示 Prometheus 最近抓取成功。推理进程退出后 API 仍可能响应，请同时查看成功完成和中止率。",
+    )
     d.stat(101, "调度快照陈旧", f"sum(({GAP}) >= bool 45)", desc="最近 45 秒未更新。失联目标同时查看在线数。")
     d.stat(2, "成功完成", COMPLETE, REQ, desc="PD 只计 Decode。入口重试和 Prefill 失败请在入口单独统计。")
-    d.stat(102, "错误率", ERROR_RATE, PCT, decimals=2, desc="error / 全部终态。主动取消和中止单列。")
+    d.stat(
+        102,
+        "错误率 / 中止率",
+        [
+            ("错误", ratio(rate("requests_finished_total", OUTPUT, 'outcome="error"'), FINISHED)),
+            ("中止", ratio(rate("requests_finished_total", OUTPUT, 'outcome="abort"'), FINISHED)),
+        ],
+        PCT,
+        decimals=2,
+        desc="输出侧 error、abort 分别占全部终态的比例。引擎退出可能表现为中止。主动取消见各池异常终态。",
+    )
     d.stat(7, "TTFT · P99", quantile(TTFT, INPUT, 99), S)
     d.stat(103, "请求 TPOT · P99", quantile(TPOT, OUTPUT, 99), S)
     d.stat(104, "逻辑输入", rate(PROMPT, INPUT), TOK)
@@ -220,14 +235,20 @@ def throughput(d):
         [
             ("到达", rate("requests_started_total", OUTPUT)),
             ("成功完成", COMPLETE),
-            ("全部终态", rate("requests_finished_total", OUTPUT)),
+            ("全部终态", FINISHED),
         ],
         REQ,
     )
     d.panel(
         113,
-        "输出侧 · 异常终态 / $window",
-        [("{{outcome}}", rate("requests_finished_total", OUTPUT, 'outcome!="success"', "outcome", count=True))],
+        "各池 · 异常终态 / $window",
+        [
+            (
+                "{{pd_role}} · {{outcome}}",
+                rate("requests_finished_total", ALL, 'outcome!="success"', "pd_role, outcome", count=True),
+            )
+        ],
+        desc="按 Worker 角色分别统计 error、abort 和 cancel。同一个 PD 请求可能在两侧留下记录。",
     )
     d.panel(29, "Running · 正在执行", [(PER_POOL, grouped("num_requests_running"))])
     d.panel(
