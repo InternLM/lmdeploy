@@ -1,13 +1,16 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import importlib
+
 import pytest
 import torch
 
 from lmdeploy.pytorch.kernels.cuda import (
     activation,
-    apply_rotary_pos_emb,
     blocked_gemm_fp8,
     rejection_sampling,
 )
+
+apply_rotary_pos_emb = importlib.import_module('lmdeploy.pytorch.kernels.cuda.apply_rotary_pos_emb')
 
 
 class _FailOnLaunchKernel:
