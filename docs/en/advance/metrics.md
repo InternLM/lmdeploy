@@ -57,12 +57,12 @@ per-rank Turbomind metrics with DP greater than 1 are not yet supported.
 
 ## Dashboards and troubleshooting
 
-The bundled dashboards use a rolling five-minute window by default. You can also select one or fifteen minutes.
+Both dashboards use a rolling five-minute window by default. Use **Rate Window** to select one or fifteen minutes. Hover over a panel’s information icon to see what it measures.
 
-The global DP selector defaults to all replicas. Select one or more by role, rank and scrape address. Every panel and dashboard link respects this selection. A rank such as dp0 can occur in both roles. Selecting only Decode leaves input panels empty. Select replicas from both roles to compare them. The ranking pool only affects the leaderboards. Store panels show the chosen Store role within the selected replicas.
+**DP Instance** defaults to all replicas. Select one or more by role, rank and scrape address. Every panel and dashboard link respects this selection. A rank such as dp0 can occur in both roles. Selecting only Decode leaves input panels empty. Select replicas from both roles to compare them. **Ranking Pool** limits the rankings to one pool. **Rank By** selects the load metric. **Store Role** filters Store metrics within the selected replicas.
 
 - **LMDeploy** (`lmdeploy-dashboard.json`) shows service health and latency first, followed by KV usage, throughput and load. Both dashboards open with all rows expanded. You can collapse individual rows.
-- **LMDeploy / Mooncake Store** (`mooncake_store.json`) separates logical operations from worker calls. Follow a bandwidth, error or P95 series from the overview to retain the deployment, model, time range, role and operation. The operation selector only affects section 04.
+- **LMDeploy / Mooncake Store** (`mooncake_store.json`) separates logical operations from worker calls. Follow a bandwidth, error or P95 series from the overview to retain the deployment, model, time range, role and operation. **Operation** only affects section 04.
 
 ### Label the scrape targets
 
