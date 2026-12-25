@@ -3234,7 +3234,7 @@
           "id": 110,
           "type": "stat",
           "title": "区间样本量 · 整段时间",
-          "description": "",
+          "description": "按所选时间段用 increase 估算并取整。抓取间隔和区间边界会影响结果，精确核对请看计数器差值。",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -3303,7 +3303,7 @@
           },
           "fieldConfig": {
             "defaults": {
-              "unit": "short",
+              "unit": "none",
               "min": 0,
               "noValue": "N/A",
               "color": {

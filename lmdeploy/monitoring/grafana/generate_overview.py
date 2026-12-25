@@ -10,6 +10,7 @@ from dashboard import (
     MODEL,
     OUTPUT,
     POOL,
+    RANGE_COUNT_HELP,
     STORE_UID,
     Dashboard,
     aggregate,
@@ -150,6 +151,8 @@ def timing(d):
         ],
         kind="stat",
         h=5,
+        unit="none",
+        desc=RANGE_COUNT_HELP,
         decimals=0,
     )
 

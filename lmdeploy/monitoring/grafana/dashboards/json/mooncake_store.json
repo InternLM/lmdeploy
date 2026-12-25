@@ -172,7 +172,7 @@
       "id": 2,
       "type": "stat",
       "title": "RPC 总数",
-      "description": "",
+      "description": "按所选时间段用 increase 估算并取整。抓取间隔和区间边界会影响结果，精确核对请看计数器差值。",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -215,7 +215,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "none",
           "min": 0,
           "noValue": "N/A",
           "color": {
@@ -239,7 +239,7 @@
       "id": 3,
       "type": "stat",
       "title": "成功",
-      "description": "",
+      "description": "按所选时间段用 increase 估算并取整。抓取间隔和区间边界会影响结果，精确核对请看计数器差值。",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -282,7 +282,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "none",
           "min": 0,
           "noValue": "N/A",
           "color": {
@@ -306,7 +306,7 @@
       "id": 4,
       "type": "stat",
       "title": "部分失败",
-      "description": "",
+      "description": "按所选时间段用 increase 估算并取整。抓取间隔和区间边界会影响结果，精确核对请看计数器差值。",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -349,7 +349,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "none",
           "min": 0,
           "noValue": "N/A",
           "color": {
@@ -373,7 +373,7 @@
       "id": 5,
       "type": "stat",
       "title": "全失败及超时",
-      "description": "",
+      "description": "按所选时间段用 increase 估算并取整。抓取间隔和区间边界会影响结果，精确核对请看计数器差值。",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -416,7 +416,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "none",
           "min": 0,
           "noValue": "N/A",
           "color": {
@@ -2205,7 +2205,7 @@
       "id": 21,
       "type": "stat",
       "title": "区间完成量 · 包含失败、取消和超时",
-      "description": "",
+      "description": "按所选时间段用 increase 估算并取整。抓取间隔和区间边界会影响结果，精确核对请看计数器差值。",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -2274,7 +2274,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "none",
           "min": 0,
           "noValue": "N/A",
           "color": {
@@ -2298,7 +2298,7 @@
       "id": 22,
       "type": "stat",
       "title": "区间成功量",
-      "description": "",
+      "description": "按所选时间段用 increase 估算并取整。抓取间隔和区间边界会影响结果，精确核对请看计数器差值。",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -2367,7 +2367,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "none",
           "min": 0,
           "noValue": "N/A",
           "color": {
@@ -3697,7 +3697,7 @@
       "id": 38,
       "type": "bargauge",
       "title": "$operation · 区间错误码分布",
-      "description": "仅统计有明确结果的失败 key。-704 对象不存在，-800 传输失败，-901 RPC 超时。short_read 为短读，other_negative 为未识别负码。0 在 exists 中表示正常未命中。",
+      "description": "仅统计有明确结果的失败 key。-704 对象不存在，-800 传输失败，-901 RPC 超时。short_read 为短读，other_negative 为未识别负码。0 在 exists 中表示正常未命中。按所选时间段用 increase 估算并取整。抓取间隔和区间边界会影响结果，精确核对请看计数器差值。",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3744,7 +3744,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "none",
           "min": 0,
           "noValue": "N/A",
           "color": {

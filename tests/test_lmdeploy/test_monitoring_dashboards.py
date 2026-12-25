@@ -61,6 +61,10 @@ def test_provisioned_dashboard(monkeypatch, module, filename, uid):
             assert p['collapsed'] == bool(p['panels'])
             continue
         assert p['targets']
+        # With zero decimals, Grafana's short unit turns 1,319 and 1,001 into the same "1 K".
+        defaults = p['fieldConfig']['defaults']
+        if defaults.get('decimals') == 0:
+            assert defaults['unit'] != 'short'
         for t in p['targets']:
             assert t['instant'] == (p['type'] in ('stat', 'bargauge'))
             assert t['range'] != t['instant']

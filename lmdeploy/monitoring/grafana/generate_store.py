@@ -4,6 +4,7 @@
 from dashboard import (
     ALL,
     MAIN_UID,
+    RANGE_COUNT_HELP,
     STORE,
     STORE_UID,
     Dashboard,
@@ -34,7 +35,7 @@ def summary(d):
         (("RPC 总数", ""), ("成功", "ok"), ("部分失败", "partial_failure"), ("全失败及超时", "error|timeout"))
     ):
         expr = rate(RPC, STORE, f'status=~"{status}"' if status else "", count=True, window="$__range")
-        d.stat(2 + i, title, expr, decimals=0)
+        d.stat(2 + i, title, expr, unit="none", decimals=0, desc=RANGE_COUNT_HELP)
     d.stat(6, "未完成逻辑操作", aggregate(selector("mooncake_store_inflight", STORE)))
     d.stat(7, "有效载荷 · $window", [("{{operation}}", rate(BYTES, STORE, by="operation") + " / 1048576")], MB)
 
@@ -81,6 +82,8 @@ def logical(d):
         21,
         "区间完成量 · 包含失败、取消和超时",
         [(a.title(), terminal(a, count=True, window="$__range")) for a in ACTIONS],
+        unit="none",
+        desc=RANGE_COUNT_HELP,
         kind="stat",
         h=5,
         decimals=0,
@@ -89,6 +92,8 @@ def logical(d):
         22,
         "区间成功量",
         [(a.title(), terminal(a, "success", count=True, window="$__range")) for a in ACTIONS],
+        unit="none",
+        desc=RANGE_COUNT_HELP,
         kind="stat",
         h=5,
         decimals=0,
@@ -171,7 +176,8 @@ def operation(d):
         "$operation · 区间错误码分布",
         [("{{code}}", f"sort_desc({total} > 0)")],
         kind="bargauge",
-        desc=error_help,
+        unit="none",
+        desc=error_help + RANGE_COUNT_HELP,
         decimals=0,
     )
     d.panel(
