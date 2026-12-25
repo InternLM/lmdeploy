@@ -2,6 +2,7 @@
 """Dashboard contract tests. Install promtool on PATH for PromQL replay."""
 import importlib
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -27,6 +28,17 @@ def read_board(filename):
     return json.loads((GRAFANA / 'dashboards/json' / filename).read_text(encoding='utf-8'))
 
 
+def assert_english_dashboard(data):
+    # Include generated legends, custom units, link titles and dropdown options.
+    text = json.dumps(data, ensure_ascii=False)
+    assert not re.search(r'[\u3400-\u9fff]', text), data['uid']
+    assert data['description'].strip()
+    for panel in panels(data):
+        assert panel['title'].strip(), panel['id']
+        if panel['type'] != 'row':
+            assert panel['description'].strip(), panel['title']
+
+
 def render(expr, **overrides):
     values = dict(pd_group='split', model_name='model', window='5m', __range='1h', pool='decode',
                   instance='.*', load='0', store_role='prefill', operation='load_get')
@@ -42,6 +54,7 @@ def test_provisioned_dashboard(monkeypatch, module, filename, uid):
     monkeypatch.syspath_prepend(str(GRAFANA))
     data = read_board(filename)
     assert importlib.import_module(module).build().data == data
+    assert_english_dashboard(data)
     assert data['uid'] == uid
     url = data['links'][0]['url']
     assert '${__from}' in url and '${__to}' in url
@@ -275,6 +288,7 @@ def test_store_capabilities_and_diagnostics():
 def test_recorded_dashboard(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(GRAFANA))
     data, groups = importlib.import_module('generate_recorded').generate()
+    assert_english_dashboard(data)
     window = next(v for v in data['templating']['list'] if v['name'] == 'window')
     assert window['query'] == '5m'
     board = {p['id']: p for p in panels(data)}
