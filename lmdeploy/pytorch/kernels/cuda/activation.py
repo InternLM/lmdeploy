@@ -84,6 +84,8 @@ def silu_and_mul(gate_up: torch.Tensor,
     N = gate_up.size(-1) // 2
     if out is None:
         out = gate_up.new_empty((M, N))
+    if M == 0 or N == 0 or gate_up.numel() == 0 or out.numel() == 0:
+        return out
 
     BLOCK_SIZE_N = triton.next_power_of_2(N)
     BLOCK_SIZE_N = min(BLOCK_SIZE_N, 512)
@@ -210,10 +212,6 @@ def silu_and_mul_moe_ep(gate_up: torch.Tensor, mask_m: torch.Tensor, out: torch.
     # gate_up: [num_experts, batch_size, 2*hidden_size]
     assert gate_up.dim() == 3
     assert mask_m.dim() == 1
-    assert mask_m.size(0) == gate_up.size(0)
-
-    stride_m = mask_m.stride(0)
-    assert gate_up.size(0) % stride_m == 0
 
     E = gate_up.size(0)
     M = gate_up.size(1)
@@ -221,6 +219,20 @@ def silu_and_mul_moe_ep(gate_up: torch.Tensor, mask_m: torch.Tensor, out: torch.
     if out is None:
         out_shape = (E, M, N)
         out = gate_up.new_empty(out_shape)
+    if (
+        E == 0
+        or M == 0
+        or N == 0
+        or gate_up.numel() == 0
+        or mask_m.numel() == 0
+        or out.numel() == 0
+        or (output_scale is not None and output_scale.numel() == 0)
+    ):
+        return out
+
+    assert mask_m.size(0) == E
+    stride_m = mask_m.stride(0)
+    assert E % stride_m == 0
 
     BLOCK_SIZE_N = triton.next_power_of_2(N)
     BLOCK_SIZE_N = min(BLOCK_SIZE_N, 512)
@@ -279,6 +291,13 @@ def silu_and_mul_masked_post_quant_fwd(input: torch.Tensor, output: torch.Tensor
     assert input.is_contiguous()
     assert output.is_contiguous()
     assert input.dim() == 3
+    if (
+        input.numel() == 0
+        or output.numel() == 0
+        or output_scale.numel() == 0
+        or masked_m.numel() == 0
+    ):
+        return
     assert input.shape[0] == masked_m.shape[0]
     assert input.shape[-1] % 2 == 0
     size_n = input.shape[-1] // 2

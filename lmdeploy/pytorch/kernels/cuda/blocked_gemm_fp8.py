@@ -1,5 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
+import math
+
 import torch
 import triton
 import triton.language as tl
@@ -118,6 +120,8 @@ def _quant_fp8_launcher(A: Tensor,
     round_scale = 1 if scale_fmt == 'ue8m0' else 0
     M, K = A.shape
     M_out = out.size(0)
+    if M_out == 0 or K == 0 or out.numel() == 0 or scales.numel() == 0:
+        return out, scales
 
     dtype = out.dtype
     finfo = torch.finfo(dtype)
@@ -201,7 +205,7 @@ def per_token_group_quant_fp8(A: Tensor,
     dims."""
     assert A.dim() >= 2
     assert A.stride(-1) == 1, f'{A} groups must be contiguous'
-    M = A.numel() // A.size(-1)
+    M = math.prod(A.shape[:-1])
     K = A.size(-1)
     assert K % group_size == 0
     out = torch.empty_like(A, dtype=dtype)
@@ -438,7 +442,11 @@ def blocked_gemm_fp8(A: Tensor,
     assert B_scale.dim() == 2
 
     M, K = A.shape
-    _, N = B.shape
+    K_b, N = B.shape
+    if M == 0 or N == 0:
+        return A.new_empty(M, N, dtype=out_dtype)
+    if K == 0 or K_b == 0 or A_scale.numel() == 0 or B_scale.numel() == 0:
+        return A.new_zeros(M, N, dtype=out_dtype)
 
     group_ak = triton.cdiv(K, A_scale.size(1))
     group_bk = triton.cdiv(K, B_scale.size(0))
