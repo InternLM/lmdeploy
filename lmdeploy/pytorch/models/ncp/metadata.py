@@ -105,9 +105,11 @@ class NCPMetadata:
             rows = text.num_tokens
             tail_rows = sum(tails)
             resumed = any(text.history_lengths)
-            added_padding = sum(graph.execution_rows(rows, resumed)
-                                - graph.execution_rows(rows - tail_rows, resumed) - tail_rows
-                                for graph in (stage_graphs[0], stage_graphs[2]))
+            added_padding = sum(
+                (graph.execution_rows(rows, resumed)
+                 - graph.execution_rows(rows - tail_rows, resumed) - tail_rows)
+                if hasattr(graph, 'execution_rows') else 0
+                for graph in (stage_graphs[0], stage_graphs[2]))
             # Conservative H200 crossover: a serial text-stack pass costs roughly
             # 7.5 ms for both stacks. Allow at most 384 extra padded rows per pass.
             if added_padding > 2 * 384 * rounds:

@@ -233,6 +233,29 @@ class NCPGraphMixin(CudaGraphMixin):
                                    max_packed_tokens=packed_limit)
                      for stack in (self.model.encoder, self.model.predictor, self.model.decoder))
 
+    def create_prefill_stage_graphs_ascend(self, max_tokens):
+        """Ascend piecewise prefill stage graphs (NCP_PREFILL_PIECEWISE=1).
+
+        Mirrors the CUDA factory without the CUDA-only cold-GDN pool;
+        ``NCP_PREFILL_STAGES`` selects which stacks get plans (default
+        encoder only).
+        """
+        if get_backend().get_name() != 'ascend':
+            return None
+        from lmdeploy.pytorch.backends.ascend.graph_runner.piecewise import piecewise_enabled, piecewise_stages
+        if not piecewise_enabled():
+            return None
+        from .prefill_graph_ascend import AscendNCPStageGraph
+
+        stages = piecewise_stages()
+        max_tokens = min(max_tokens, self.model.gdn_workspace.max_rows)
+        # NCPModel.forward unpacks exactly (encoder, predictor, decoder);
+        # non-enabled stages keep their raw stacks (plain eager path).
+        return tuple(AscendNCPStageGraph(stack, self.model.mudd.routes[stack.stage],
+                                         max(1, max_tokens // (4 if stack.stage == 'predictor' else 1)))
+                     if stages == 'all' or stack.stage == stages else stack
+                     for stack in (self.model.encoder, self.model.predictor, self.model.decoder))
+
     # Whole-model decode buffers/hooks (make_buffers_cudagraph /
     # fill_buffers_cudagraph / update_context_cudagraph) are backend-agnostic:
     # on ascend the base CudaGraphMixin already dispatches them to the ascend

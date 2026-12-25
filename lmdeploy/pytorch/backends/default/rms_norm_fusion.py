@@ -16,7 +16,14 @@ fp32 reference used by the Default*Impl implementations):
 The weight (effective gain, e.g. ``weight + 1`` for zero-centered norms)
 must be passed explicitly, matching the eager reference; no folding.
 """
+import os
+
 import torch
+
+# Host-cut candidate (20261223_112111, default ON since 2026-12-23 card0 gate
+# keep): skip the no-op ``x.contiguous()`` dispatcher call when ``x`` is
+# already contiguous (bit-exact; gate parity proven).
+_HOSTCUT_ENABLED = os.environ.get('NCP_MUDD_HOSTCUT', '1') == '1'
 
 
 def is_npu_tensor(x: torch.Tensor) -> bool:
@@ -29,4 +36,6 @@ def fused_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.T
     Returns a new tensor; inputs are not mutated. ``x.contiguous()`` matches the aclnn op's last-dim-contiguous
     requirement and also matches the eager path's behaviour of producing contiguous outputs.
     """
-    return torch.ops.npu.npu_rms_norm(x.contiguous(), weight, eps)[0]
+    if not _HOSTCUT_ENABLED or not x.is_contiguous():
+        x = x.contiguous()
+    return torch.ops.npu.npu_rms_norm(x, weight, eps)[0]

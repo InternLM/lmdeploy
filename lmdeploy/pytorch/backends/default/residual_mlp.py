@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Device-independent NCP residual MLP and input normalization."""
+import os
 
 import torch
 from torch.nn import functional as F
@@ -9,14 +10,59 @@ from .rms_norm_fusion import fused_rms_norm, is_npu_tensor
 
 _EPS = 1e-6
 
+# Round3 candidate (default OFF): ``NCP_MUDD_CONST_F32=1`` caches the fp32
+# views of the three read-only scales (3 cast kernels per layer per stage
+# saved).  The Triton epilogue candidate for this tail was prototyped and
+# dropped - see the note in ``_forward_npu``.
+_CONST_F32_ENABLED = os.environ.get('NCP_MUDD_CONST_F32', '0') == '1'
+# Host-cut candidate (20261223_112111, default ON since 2026-12-23 card0 gate
+# keep): identity+version keyed fp32 scale cache that works under
+# torch.inference_mode() (the source gain buffer is a regular tensor; the
+# cached fp32 output is an inference tensor).  Gate: golden real-b1/random-b1
+# position-wise == baseline (0/4096 diffs); prefill b1 paired -7.5%.
+_HOSTCUT_ENABLED = os.environ.get('NCP_MUDD_HOSTCUT', '1') == '1'
+
 
 def _inv_rms(values: torch.Tensor) -> torch.Tensor:
     return torch.rsqrt(values.square().mean(-1, keepdim=True) + _EPS)
 
 
+def _tensor_version(tensor):
+    try:
+        return tensor._version
+    except RuntimeError:
+        return None
+
+
+def _cached_float(tensor, cache):
+    if (cache is not None and cache.shape == tensor.shape and cache.dtype == torch.float32
+            and cache.device == tensor.device
+            and _tensor_version(cache) == _tensor_version(tensor)):
+        return cache
+    return tensor.detach().float()
+
+
 class DefaultResidualMLPImpl(ResidualMLPImpl):
     def __init__(self):
         self._ones_cache = {}
+        self._scales_f32_cache = [None, None, None]
+
+    def _scale_f32(self, scale, index):
+        """fp32 view of a read-only per-layer scale (constant weight; a fresh
+        cast yields identical values, so the identity/version cache is exact)."""
+        if _HOSTCUT_ENABLED:
+            cache = self._scales_f32_cache[index]
+            ver = -1 if scale.is_inference() else scale._version
+            if cache is not None and cache[0] is scale and cache[1] == ver:
+                return cache[2]
+            out = scale.detach().float()
+            self._scales_f32_cache[index] = (scale, ver, out)
+            return out
+        if not _CONST_F32_ENABLED:
+            return scale.float()
+        cached = _cached_float(scale, self._scales_f32_cache[index])
+        self._scales_f32_cache[index] = cached
+        return cached
 
     def _ones(self, width, device):
         """Cached fp32 ones weight so fused_rms_norm computes a bare x *
@@ -57,8 +103,8 @@ class DefaultResidualMLPImpl(ResidualMLPImpl):
         if attention.numel() == 0:
             return attention.new_empty(attention.shape)
         if is_npu_tensor(attention):
-            return self._forward_npu(attention, residual, attention_scale.float(), post_scale.float(),
-                                     mlp_scale.float(), fc1, fc2)
+            return self._forward_npu(attention, residual, self._scale_f32(attention_scale, 0),
+                                     self._scale_f32(post_scale, 1), self._scale_f32(mlp_scale, 2), fc1, fc2)
         att_f = attention.float()
         res_f = residual.float()
         att_scale_f = attention_scale.float()
@@ -88,11 +134,18 @@ class DefaultResidualMLPImpl(ResidualMLPImpl):
         att_norm = fused_rms_norm(att_f, ones, _EPS)
         combined = torch.addcmul(res_f, att_norm, att_scale_f)
         normalized = fused_rms_norm(combined, post_scale_f, _EPS).to(attention.dtype)
-        packed = F.linear(normalized, fc1).float()
-        width = packed.shape[-1] // 2
-        gate, up = packed[:, :width], packed[:, width:]
-        activated = ((gate * torch.sigmoid(gate)) * up).to(attention.dtype)
+        packed = F.linear(normalized, fc1)
+        # aclnnSwiglu (gate-first layout) is bit-identical to the eager fp32
+        # silu(gate)*up chain computed on the bf16 linear output (op-level
+        # probe: 100% bit-exact at rows 1/4/16/1024, both end-to-end and
+        # op-level). Avoids materializing the fp32 packed tensor plus the
+        # 4-kernel slice/sigmoid/mul/mul chain (~0.07ms/call).
+        activated = torch.ops.npu.npu_swiglu(packed, -1)
         projected = F.linear(activated, fc2).float()
         proj_norm = fused_rms_norm(projected, ones, _EPS)
+        # NOTE: a Triton fusion of this tail (addcmul + cast -> one kernel) was
+        # prototyped and reverted: at decode-sized rows the Triton launch cost
+        # exceeds the two eager dispatches it replaces (0.320 -> 0.416 ms in the
+        # component microbench), and the hook is unreachable at larger rows.
         output = torch.addcmul(combined, proj_norm, mlp_scale_f)
         return output.to(attention.dtype)

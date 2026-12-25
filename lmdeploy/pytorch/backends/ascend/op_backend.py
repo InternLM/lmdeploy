@@ -169,8 +169,13 @@ class AscendOpsBackend(DefaultOpsBackend):
             GatedDeltaMetaBuildSpec,
             GatedDeltaRuleBuildSpec,
         )
+        from ..ncp_sampling import NCPSamplingBuildSpec
         from ..rejection_sampling import RejectionSamplingBuildSpec
 
+        if isinstance(spec, NCPSamplingBuildSpec):
+            from .ncp_sampling import AscendNCPSamplingImpl
+
+            return cast(ImplT, AscendNCPSamplingImpl())
         if isinstance(spec, RejectionSamplingBuildSpec):
             from .rejection_sampling import AscendRejectionSamplingImpl
 

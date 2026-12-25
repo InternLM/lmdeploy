@@ -189,3 +189,97 @@ def test_default_phase_scheduling_scoped_to_four_token_clock():
 
     assert InputsMakerConfig.from_engine(make_engine(4)).decode_phase_scheduling == 'align'
     assert InputsMakerConfig.from_engine(make_engine(0)).decode_phase_scheduling == 'off'
+
+
+def _observability_fake_engine(mode='align', period=4, dp=1, spec_decoding=False, role=None):
+    from lmdeploy import PytorchEngineConfig
+    from lmdeploy.pytorch.config import EngineRole
+
+    return SimpleNamespace(
+        engine_config=PytorchEngineConfig(decode_phase_scheduling=mode),
+        specdecode_config=(object() if spec_decoding else None),
+        dist_config=SimpleNamespace(dp=dp),
+        misc_config=SimpleNamespace(enable_chunked_prefill=False),
+        scheduler=SimpleNamespace(state_manager=None),
+        cache_config=SimpleNamespace(
+            max_batches=8, max_prefill_token_num=4096,
+            role=EngineRole.Hybrid if role is None else role,
+            block_size=64, kernel_block_size=64, window_size=-1,
+            enable_prefix_caching=False, prefix_cache_decode_state_interval=0,
+            states_shapes=[], prefill_checkpoint_policy=None, prefill_chunk_policy=None,
+            prefix_cache_save_prompt_tail=False, enable_decode_checkpoints=False,
+        ),
+        model_config=SimpleNamespace(
+            decode_phase_period=period, requires_sequence_info=period == 4,
+            supports_mixed_prefill=period == 4, use_mrope=False, enable_replayssm=False,
+        ),
+    )
+
+
+def _observability_inputs_maker(mode):
+    from lmdeploy.pytorch.config import EngineRole
+    from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync, InputsMakerConfig
+
+    config = InputsMakerConfig(
+        max_batches=8, max_prefill_token_num=4096, role=EngineRole.Hybrid,
+        block_size=64, kernel_block_size=64, window_size=-1,
+        enable_prefix_caching=False, prefix_cache_decode_state_interval=0,
+        decode_phase_scheduling=mode)
+    dummy = SimpleNamespace(device_type='cpu')
+    return InputsMakerAsync(
+        executor=dummy,
+        scheduler=SimpleNamespace(),
+        state_checkpoints=SimpleNamespace(),
+        adapter_manager=SimpleNamespace(),
+        engine_strategy=SimpleNamespace(),
+        sampling_strategy=SimpleNamespace(),
+        model_agent_strategy=SimpleNamespace(),
+        config=config,
+        compact_state_manager=None,
+    )
+
+
+def test_effective_decode_phase_scheduling_is_derived_from_policy():
+    from lmdeploy.pytorch.config import EngineRole
+    from lmdeploy.pytorch.engine.inputs_maker import (
+        get_effective_decode_phase_scheduling,
+        logger as inputs_maker_logger,
+    )
+
+    # Live InputsMakerAsync: OFF keeps the attribute but policy is None.
+    off_maker = _observability_inputs_maker('off')
+    assert hasattr(off_maker, 'decode_phase_policy') and off_maker.decode_phase_policy is None
+    assert off_maker.effective_decode_phase_scheduling == 'off'
+    assert _observability_inputs_maker('admission').effective_decode_phase_scheduling == 'admission'
+    assert _observability_inputs_maker('align').effective_decode_phase_scheduling == 'align'
+
+    # Pre-loop fallback mirrors the exact instantiation predicate.
+    assert get_effective_decode_phase_scheduling(_observability_fake_engine('off')) == 'off'
+    assert get_effective_decode_phase_scheduling(_observability_fake_engine('admission')) == 'admission'
+    assert get_effective_decode_phase_scheduling(_observability_fake_engine('align')) == 'align'
+    assert get_effective_decode_phase_scheduling(_observability_fake_engine('align', period=0)) == 'off'
+    assert get_effective_decode_phase_scheduling(_observability_fake_engine('align', dp=2)) == 'off'
+    assert get_effective_decode_phase_scheduling(
+        _observability_fake_engine('align', spec_decoding=True)) == 'off'
+    assert get_effective_decode_phase_scheduling(
+        _observability_fake_engine('align', role=EngineRole.Prefill)) == 'off'
+
+    # Once the engine loop exists, the live policy is authoritative.
+    live = SimpleNamespace(_engine_loop=SimpleNamespace(
+        inputs_maker=SimpleNamespace(effective_decode_phase_scheduling='admission')))
+    assert get_effective_decode_phase_scheduling(live) == 'admission'
+
+    # WARN only for an effective align; OFF/admission stay quiet.
+    warnings = []
+    orig_warning = inputs_maker_logger.warning
+    inputs_maker_logger.warning = lambda msg, *args, **kwargs: warnings.append(msg)
+    try:
+        _observability_inputs_maker('off')
+        _observability_inputs_maker('admission')
+        assert warnings == []
+        _observability_inputs_maker('align')
+    finally:
+        inputs_maker_logger.warning = orig_warning
+    assert len(warnings) == 1
+    assert '-23 questions' in warnings[0] and '-38 questions' in warnings[0]
+    assert 'not the default' in warnings[0]
