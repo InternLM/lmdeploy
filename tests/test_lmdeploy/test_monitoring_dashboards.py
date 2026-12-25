@@ -94,6 +94,7 @@ def test_role_separation_and_trends():
         assert target['instant'] and target['expr'].startswith(op + '(5,')
         assert 'scheduler_last_update_timestamp_seconds' in target['expr'] and 'up{' in target['expr']
     assert board[130]['collapsed']
+    assert all('pd_role=~"decode"' in t['expr'] for t in board[170]['targets'])
     for pid in (46, 47):
         color = board[pid]['options']['color']
         assert color['scheme'] == 'Spectral' and not color.get('reverse')
@@ -175,6 +176,14 @@ def test_store_conditional_hit_rate(tmp_path):
             for target, expected in zip(board[pid]['targets'], (.8, .6, .5), strict=True):
                 expr = render(target['expr'], pd_group=group)
                 checks.append(dict(expr=expr, eval_time='5m', exp_samples=[dict(labels='{}', value=expected)]))
+    tags = 'pd_group="split",pd_role="decode",model_name="model",instance="decoder"'
+    for metric, label, amount in [('tokens', 'source="local"', 900), ('tokens', 'source="remote"', 100),
+                                  ('receives', 'outcome="success"', 3), ('receives', 'outcome="error"', 1)]:
+        name = 'pd_receive_tokens_total' if metric == 'tokens' else 'pd_receives_total'
+        inputs.append(dict(series=f'lmdeploy:{name}{{{tags},{label}}}', values=f'0+{60 * amount}x5'))
+    for target, expected in zip(board[170]['targets'], (.9, .1, .75), strict=True):
+        checks.append(dict(expr=render(target['expr']), eval_time='5m', exp_samples=[dict(labels='{}', value=expected)]))
+        checks.append(dict(expr=render(target['expr'], pd_group='single'), eval_time='5m', exp_samples=[]))
     path = tmp_path / 'store-hit.yml'
     path.write_text(yaml.safe_dump(dict(tests=[dict(interval='1m', input_series=inputs, promql_expr_test=checks)])))
     subprocess.run([PROMTOOL, 'test', 'rules', path], check=True)

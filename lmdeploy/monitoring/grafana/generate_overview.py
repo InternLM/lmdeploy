@@ -174,6 +174,7 @@ def cache(d):
         "KV 占用率 · 按池",
         usage,
         PCT,
+        w=24,
         desc="整体按块容量加权，最高取每个时刻的单实例峰值。关闭活跃块采集时使用已分配块。同池应统一块规格与统计模式。",
     )
     d.panel(
@@ -182,6 +183,22 @@ def cache(d):
         hit_lines,
         PCT,
         desc=hit_help,
+    )
+    received = rate("pd_receive_tokens_total", "decode")
+    d.panel(
+        170,
+        "前缀缓存命中率 · Decode",
+        [
+            ("本地命中", ratio(rate("pd_receive_tokens_total", "decode", 'source="local"'), received)),
+            ("Prefill 补齐", ratio(rate("pd_receive_tokens_total", "decode", 'source="remote"'), received)),
+            (
+                "接收成功率（请求）",
+                ratio(rate("pd_receives_total", "decode", 'outcome="success"'), rate("pd_receives_total", "decode")),
+            ),
+        ],
+        PCT,
+        desc="仅 PD。成功接收的前缀 token 中，已在 Decode 本地缓存的占比与从 Prefill 补齐的占比之和为 100%。"
+        "接收成功率按终态请求数计算。没有接收样本时留空。",
     )
     rank_panels(
         d, [11, 111], "KV 占用", selector("gpu_cache_usage_perc", POOL), PCT, "有效实例少于 10 时两榜可能重叠。", 168
