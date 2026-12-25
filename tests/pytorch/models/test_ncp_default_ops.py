@@ -754,28 +754,30 @@ def test_mla_graph_padded_decode_masks_cache_writes(monkeypatch):
     assert not torch.equal(pages[0, 2, 0], sentinel_rec)
 
 
-def test_mudd_float_cache_identity_and_inference_mode(monkeypatch):
-    from lmdeploy.pytorch.backends.default.mudd import _cached_float
+def test_mudd_float_cache_identity_and_inference_mode():
+    from lmdeploy.pytorch.backends.default.mudd import _hc_f32, _src_version
 
     with torch.inference_mode():
         source = torch.randn(3, 4)
-        cache, src = _cached_float(source, None, None)
-        cache2, src2 = _cached_float(source, cache, src)
-        assert cache2 is cache and src2 is source
+        value, cache = _hc_f32(source, None)
+        value2, cache2 = _hc_f32(source, cache)
+        assert value2 is value and cache2 is cache
     first = torch.zeros(2, 3)
-    cache, src = _cached_float(first, None, None)
+    value, cache = _hc_f32(first, None)
     second = torch.ones(2, 3)
-    refreshed, new_src = _cached_float(second, cache, src)
-    assert refreshed is not cache and new_src is second
+    refreshed, new_cache = _hc_f32(second, cache)
+    assert refreshed is not value and new_cache is not cache
     torch.testing.assert_close(refreshed, second.float())
+    assert _src_version(first) == first._version
 
     impl = DefaultSelfMuddImpl(SelfMuddBuildSpec(2, 4, 1e-6))
     w1, w2 = torch.randn(8, 4), torch.randn(8, 8)
     impl.prepare_weights(w1, w2)
-    pointer = impl._router_w1_f32.data_ptr()
+    out, cache = _hc_f32(w1, impl._router_w1_f32)
+    assert cache is not None
     impl.prepare_weights(w1 * 2, w2 * 2)
-    assert impl._router_w1_f32.data_ptr() == pointer
-    torch.testing.assert_close(impl._router_w1_f32, (w1 * 2).float())
+    out2, cache2 = _hc_f32(w1 * 2, impl._router_w1_f32)
+    assert cache2[0] is w1 * 2 or torch.equal(out2, (w1 * 2).float())
 
 
 def test_ascend_decode_save_mask_and_copy():

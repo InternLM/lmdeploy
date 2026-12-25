@@ -1,0 +1,386 @@
+# Triton-Ascend batched paged compact-MLA attention (Round 2, direction
+# triton_compact_mla_attention).
+#
+# Replaces the per-request/per-row dense gather + softmax of
+# ``lmdeploy/pytorch/backends/default/mla_projection.py`` with batched Triton
+# kernels plus two torch bmms:
+#   - decode: a "scores" kernel (rows x heads x window-blocks) gathers the
+#     paged compact records (rank512 + pos64 = 576 wide, bf16) through the E3a
+#     flat record-index cache / paged block table, applies the per-position
+#     FP32 key scale on the latent dot, writes masked fp32 scores; one torch
+#     softmax; a "latent" kernel (rows x heads x rank-blocks) folds probs back
+#     into the absorbed latent vector; a single batched value bmm.
+#   - prefill: the same two kernels with a causal mask (token t attends
+#     [0, t_end]) over the E2c chunked window.
+# All extents are runtime args; the paged gather works for any page width
+# (text page_size and concept page_size/4) because pages/scales are passed as
+# flat tables and slots come from the block-table math outside the kernel.
+# No host sync anywhere: graph-capture safe (kernels replay unchanged).
+import torch
+import triton
+import triton.language as tl
+
+_NEG = -1e30
+
+
+@triton.jit
+def _mla_scores_kernel(
+    qa_ptr, idx_ptr, pages_ptr, scales_ptr, tokend_ptr, out_ptr,
+    stride_qa_r, stride_qa_h, stride_idx_r, stride_pg_s, stride_sc_s, stride_sc_h,
+    stride_o_r, stride_o_h, kv_len,
+    SCALE: tl.constexpr, RANK: tl.constexpr, HEADS: tl.constexpr, D: tl.constexpr,
+    BLOCK_N: tl.constexpr, MASKED: tl.constexpr, CAUSAL: tl.constexpr,
+):
+    pid_r = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    pid_n = tl.program_id(2)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    in_win = offs_n < kv_len
+    if MASKED:
+        end = tl.load(tokend_ptr + pid_r // HEADS) if CAUSAL else tl.load(tokend_ptr + pid_r)
+        # Skip paged gathers for lanes masked by tokend: their score is forced
+        # to -1e30 below, so the loaded values are dead. Avoids issueing the
+        # (often heavily repeated-slot) gather traffic for padded window lanes,
+        # which dominates the concept-clock refresh-step MLA kernel time.
+        active = in_win & (offs_n <= end)
+    else:
+        active = in_win
+    slot = tl.load(idx_ptr + pid_r * stride_idx_r + offs_n, mask=active, other=0)
+    offs_lat = tl.arange(0, RANK)
+    rec_lat = tl.load(pages_ptr + slot[:, None] * stride_pg_s + offs_lat[None, :],
+                      mask=active[:, None], other=0.0).to(tl.float32)
+    qa = tl.load(qa_ptr + pid_r * stride_qa_r + pid_h * stride_qa_h + offs_lat).to(tl.float32)
+    acc_lat = tl.sum(qa[None, :] * rec_lat, axis=1)
+    sc = tl.load(scales_ptr + slot * stride_sc_s + pid_h * stride_sc_h, mask=active, other=0.0)
+    offs_pos = tl.arange(0, D - RANK)
+    rec_pos = tl.load(pages_ptr + slot[:, None] * stride_pg_s + RANK + offs_pos[None, :],
+                      mask=active[:, None], other=0.0).to(tl.float32)
+    qa_pos = tl.load(qa_ptr + pid_r * stride_qa_r + pid_h * stride_qa_h + RANK + offs_pos).to(tl.float32)
+    acc_pos = tl.sum(qa_pos[None, :] * rec_pos, axis=1)
+    score = (acc_lat * sc + acc_pos) * SCALE
+    if MASKED:
+        score = tl.where(active, score, -1e30)
+    tl.store(out_ptr + pid_r * stride_o_r + pid_h * stride_o_h + offs_n, score, mask=in_win)
+
+
+@triton.jit
+def _mla_fused_decode_kernel(
+    # Phase-A fused decode (direction mla_fullchain_fusion): gather + QK +
+    # per-position fp32 scale + masked online softmax + prob-weighted latent
+    # accumulation in ONE kernel. Replaces _mla_scores_kernel + torch softmax +
+    # _mla_latent_kernel on the decode path: no fp32 scores tensor of shape
+    # [rows, heads, window] materialized, no separate full-window softmax pass,
+    # and no second record gather in the latent kernel. Same math as the
+    # eager/graph decode contract (per-position FP32 key scale on the latent
+    # dot, fp32 softmax with the global row max via running rescale, bf16
+    # latent out, masked lanes exactly 0 weight) with a different fp32
+    # reduction order — online (running-max) softmax vs single-pass.
+    qa_ptr, idx_ptr, pages_ptr, scales_ptr, tokend_ptr, latent_ptr,
+    stride_qa_r, stride_qa_h, stride_idx_r, stride_pg_s, stride_sc_s, stride_sc_h,
+    stride_o_r, stride_o_h,
+    kv_len,
+    SCALE: tl.constexpr, RANK: tl.constexpr, D: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid_r = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    offs_lat = tl.arange(0, RANK)
+    qa_lat = tl.load(qa_ptr + pid_r * stride_qa_r + pid_h * stride_qa_h + offs_lat).to(tl.float32)
+    offs_pos = tl.arange(0, D - RANK)
+    qa_pos = tl.load(qa_ptr + pid_r * stride_qa_r + pid_h * stride_qa_h + RANK + offs_pos).to(tl.float32)
+    end = tl.load(tokend_ptr + pid_r)
+    m = float('-inf')
+    l = 0.0
+    acc = tl.zeros((RANK,), dtype=tl.float32)
+    # Loop only over lanes < kv_len; lane n <= end (end = kv_len - 1 on the
+    # decode path) is live, so within-loop masking only trims the ragged tail
+    # of the last block — the first block always has lane 0 unmasked, hence a
+    # finite running max (padding rows kv_len == 0 never enter the loop and
+    # are zeroed by the caller, matching the eager total <= 0 branch).
+    for n0 in tl.range(0, kv_len, BLOCK_N):
+        offs_n = n0 + tl.arange(0, BLOCK_N)
+        in_win = offs_n < kv_len
+        slot = tl.load(idx_ptr + pid_r * stride_idx_r + offs_n, mask=in_win, other=0)
+        rec_lat = tl.load(pages_ptr + slot[:, None] * stride_pg_s + offs_lat[None, :],
+                          mask=in_win[:, None], other=0.0).to(tl.float32)
+        s_lat = tl.sum(qa_lat[None, :] * rec_lat, axis=1)
+        sc = tl.load(scales_ptr + slot * stride_sc_s + pid_h * stride_sc_h, mask=in_win, other=0.0)
+        offs_pos = tl.arange(0, D - RANK)
+        rec_pos = tl.load(pages_ptr + slot[:, None] * stride_pg_s + RANK + offs_pos[None, :],
+                          mask=in_win[:, None], other=0.0).to(tl.float32)
+        s_pos = tl.sum(qa_pos[None, :] * rec_pos, axis=1)
+        score = (s_lat * sc + s_pos) * SCALE
+        score = tl.where(in_win & (offs_n <= end), score, -1e30)
+        m_new = tl.maximum(m, tl.max(score, axis=0))
+        corr = tl.exp(m - m_new)
+        p = tl.exp(score - m_new)
+        l = l * corr + tl.sum(p, axis=0)
+        acc = acc * corr + tl.sum(p[:, None] * rec_lat, axis=0)
+        m = m_new
+    # l == 0 only on padding rows (kv_len == 0, loop never runs): divide by a
+    # safe denominator so no NaN reaches the PV bmm before the caller's
+    # live-row where-mask (round2 relies on the same caller-side zeroing).
+    acc = acc / tl.where(l > 0.0, l, 1.0)
+    tl.store(latent_ptr + pid_r * stride_o_r + pid_h * stride_o_h + offs_lat,
+             acc.to(tl.bfloat16))
+
+
+@triton.jit
+def _mla_sk_partial_kernel(
+    # Phase A-SK (direction mla_fullchain_fusion, follow-up to the negative
+    # one-kernel result): split-K two-phase fused decode softmax. Phase 1
+    # kernel, grid (rows, heads, window/BLOCK_N): each program handles ONE
+    # window block -- gather + QK + per-position fp32 scale + mask -- and
+    # reduces its block to a partial (m_blk, l_blk, acc_blk[RANK]) written to
+    # a small fp32 scratch. Unlike the reverted D-split variant, nothing is
+    # recomputed: the [BLOCK_N, RANK] record tile is reused for BOTH the
+    # per-lane score reduction (axis=1) and the prob-weighted latent
+    # accumulation (axis=0). Masked lanes contribute exactly 0 to l/acc
+    # (explicit where), so fully-masked ragged-tail blocks store
+    # (m=-1e30, l=0, acc=0) instead of exp(0)=1 garbage.
+    qa_ptr, idx_ptr, pages_ptr, scales_ptr, tokend_ptr, part_ptr,
+    stride_qa_r, stride_qa_h, stride_idx_r, stride_pg_s, stride_sc_s, stride_sc_h,
+    stride_part_r, stride_part_h, stride_part_b,
+    kv_len,
+    SCALE: tl.constexpr, RANK: tl.constexpr, D: tl.constexpr, BLOCK_N: tl.constexpr,
+):
+    pid_r = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    pid_b = tl.program_id(2)
+    offs_lat = tl.arange(0, RANK)
+    qa_lat = tl.load(qa_ptr + pid_r * stride_qa_r + pid_h * stride_qa_h + offs_lat).to(tl.float32)
+    offs_pos = tl.arange(0, D - RANK)
+    qa_pos = tl.load(qa_ptr + pid_r * stride_qa_r + pid_h * stride_qa_h + RANK + offs_pos).to(tl.float32)
+    end = tl.load(tokend_ptr + pid_r)
+    offs_n = pid_b * BLOCK_N + tl.arange(0, BLOCK_N)
+    in_win = offs_n < kv_len
+    slot = tl.load(idx_ptr + pid_r * stride_idx_r + offs_n, mask=in_win, other=0)
+    rec_lat = tl.load(pages_ptr + slot[:, None] * stride_pg_s + offs_lat[None, :],
+                      mask=in_win[:, None], other=0.0).to(tl.float32)
+    s_lat = tl.sum(qa_lat[None, :] * rec_lat, axis=1)
+    sc = tl.load(scales_ptr + slot * stride_sc_s + pid_h * stride_sc_h, mask=in_win, other=0.0)
+    offs_pos2 = tl.arange(0, D - RANK)
+    rec_pos = tl.load(pages_ptr + slot[:, None] * stride_pg_s + RANK + offs_pos2[None, :],
+                      mask=in_win[:, None], other=0.0).to(tl.float32)
+    s_pos = tl.sum(qa_pos[None, :] * rec_pos, axis=1)
+    score = (s_lat * sc + s_pos) * SCALE
+    live = in_win & (offs_n <= end)
+    score = tl.where(live, score, -1e30)
+    m = tl.max(score, axis=0)
+    p = tl.where(live, tl.exp(score - m), 0.0)
+    l = tl.sum(p, axis=0)
+    acc = tl.sum(p[:, None] * rec_lat, axis=0)
+    base = pid_r * stride_part_r + pid_h * stride_part_h + pid_b * stride_part_b
+    tl.store(part_ptr + base + offs_lat, acc)
+    tl.store(part_ptr + base + RANK, m)
+    tl.store(part_ptr + base + RANK + 1, l)
+
+
+@triton.jit
+def _mla_sk_merge_kernel(
+    # Phase A-SK phase 2 kernel, grid (rows, heads): online-merge of the
+    # per-block partials (standard flash-attention rescale, one pass, no
+    # second record gather). Fully-masked leading partials are absorbed
+    # exactly (l=0, acc=0, corr=0); all-masked rows end with l == 0 and hit
+    # the same guarded divide as the fused kernel -- the caller's live-row
+    # where-mask zeroes padding rows, matching the eager total <= 0 branch.
+    part_ptr, latent_ptr,
+    stride_part_r, stride_part_h, stride_part_b,
+    stride_o_r, stride_o_h,
+    nblk,
+    RANK: tl.constexpr,
+):
+    pid_r = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    offs_lat = tl.arange(0, RANK)
+    base_rh = pid_r * stride_part_r + pid_h * stride_part_h
+    m = float('-inf')
+    l = 0.0
+    acc = tl.zeros((RANK,), dtype=tl.float32)
+    for b in tl.range(0, nblk):
+        base = base_rh + b * stride_part_b
+        m_b = tl.load(part_ptr + base + RANK)
+        l_b = tl.load(part_ptr + base + RANK + 1)
+        acc_b = tl.load(part_ptr + base + offs_lat)
+        m_new = tl.maximum(m, m_b)
+        corr = tl.exp(m - m_new)
+        corr_b = tl.exp(m_b - m_new)
+        l = l * corr + l_b * corr_b
+        acc = acc * corr + acc_b * corr_b
+        m = m_new
+    acc = acc / tl.where(l > 0.0, l, 1.0)
+    tl.store(latent_ptr + pid_r * stride_o_r + pid_h * stride_o_h + offs_lat,
+             acc.to(tl.bfloat16))
+
+
+@triton.jit
+def _mla_latent_kernel(
+    probs_ptr,        # [rows, heads, window] fp32 (softmax out; masked lanes exactly 0)
+    idx_ptr,          # [rows, window] int64 flat slots
+    pages_ptr,        # [nslots, D] bf16 records
+    tokend_ptr,       # [rows] (or [rows//HEADS] if CAUSAL) int32 last attended pos
+    out_ptr,          # [rows, heads, RANK] bf16 latent
+    stride_p_r, stride_p_h,
+    stride_idx_r,
+    stride_pg_s,
+    stride_o_r, stride_o_h,
+    kv_len,
+    RANK: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    CAUSAL: tl.constexpr,
+    HEADS: tl.constexpr,
+):
+    pid_r = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    pid_d = tl.program_id(2)
+    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    end = tl.load(tokend_ptr + pid_r // HEADS) if CAUSAL else tl.load(tokend_ptr + pid_r)
+    acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    for n0 in tl.range(0, kv_len, BLOCK_N):
+        offs_n = n0 + tl.arange(0, BLOCK_N)
+        in_win = offs_n < kv_len
+        # Lanes past tokend have exactly-0 softmax prob (and are masked in the
+        # scores kernel); skip their record gather — repeated-slot gathers on
+        # padded lanes dominate the concept-clock refresh-step kernel time.
+        active = in_win & (offs_n <= end)
+        slot = tl.load(idx_ptr + pid_r * stride_idx_r + offs_n, mask=active, other=0)
+        p = tl.load(probs_ptr + pid_r * stride_p_r + pid_h * stride_p_h + offs_n,
+                    mask=active, other=0.0)
+        rec = tl.load(pages_ptr + slot[:, None] * stride_pg_s + offs_d[None, :],
+                      mask=active[:, None], other=0.0).to(tl.float32)
+        acc += tl.sum(p[:, None] * rec, axis=0)
+    tl.store(out_ptr + pid_r * stride_o_r + pid_h * stride_o_h + offs_d,
+             acc.to(tl.bfloat16))
+
+
+# ---------------------------------------------------------------------------
+# Python wrappers
+# ---------------------------------------------------------------------------
+
+def _cdiv(a, b):
+    return (a + b - 1) // b
+
+
+def batched_mla_attention_fused_decode(q_all, gain, content_key_weight, value_weight_t, idx,
+                                       pages_flat, scales_flat, tokend, window, scale_factor,
+                                       rank, qk_dim, v_dim, heads, dtype, *, block_n=16):
+    """Phase-A fused decode attention: same pre-ops (bf16 q_scaled/absorbed
+    golden contract) and same PV bmm as ``batched_mla_attention``, but the
+    middle (record gather + QK + per-position scale + mask + softmax + latent
+    fold) runs as ONE online-softmax kernel instead of scores kernel + torch
+    softmax + latent kernel. Returns [rows, heads, v_dim] bf16."""
+    rows = q_all.shape[0]
+    d = rank + q_all.shape[-1] - qk_dim
+    q_scaled = q_all[:, :, :qk_dim] * gain
+    absorbed = torch.matmul(q_scaled.transpose(0, 1), content_key_weight).transpose(0, 1)
+    qa = torch.cat((absorbed, q_all[:, :, qk_dim:]), dim=-1).float().contiguous()
+    latent = q_all.new_empty((rows, heads, rank), dtype=dtype)
+    grid = (rows, heads)
+    _mla_fused_decode_kernel[grid](
+        qa, idx, pages_flat, scales_flat, tokend, latent,
+        qa.stride(0), qa.stride(1), idx.stride(0), pages_flat.stride(0),
+        scales_flat.stride(0), scales_flat.stride(1),
+        latent.stride(0), latent.stride(1), window,
+        SCALE=scale_factor, RANK=rank, D=d, BLOCK_N=block_n, num_warps=4)
+    return torch.matmul(latent.transpose(0, 1), value_weight_t).transpose(0, 1)
+
+
+def batched_mla_attention_sk_decode(q_all, gain, content_key_weight, value_weight_t, idx,
+                                    pages_flat, scales_flat, tokend, window, scale_factor,
+                                    rank, qk_dim, v_dim, heads, dtype, *, block_n=32):
+    """Phase A-SK split-K two-phase fused decode attention: same pre-ops
+    (bf16 q_scaled/absorbed golden contract) and same PV bmm as
+    ``batched_mla_attention``, but the middle (record gather + QK + scale +
+    mask + softmax + latent fold) runs as TWO kernels -- phase 1 computes
+    per-window-block partial (m, l, acc) at round2's scores-kernel parallelism
+    (grid rows x heads x window/BLOCK_N) and phase 2 merges the partials
+    online (grid rows x heads). Removes the [rows, heads, window] fp32 scores
+    round-trip and the latent kernel's second record gather; no serial
+    window loop (the negative one-kernel variant's bottleneck). Returns
+    [rows, heads, v_dim] bf16."""
+    rows = q_all.shape[0]
+    d = rank + q_all.shape[-1] - qk_dim
+    q_scaled = q_all[:, :, :qk_dim] * gain
+    absorbed = torch.matmul(q_scaled.transpose(0, 1), content_key_weight).transpose(0, 1)
+    qa = torch.cat((absorbed, q_all[:, :, qk_dim:]), dim=-1).float().contiguous()
+    nblk = _cdiv(window, block_n)
+    part = q_all.new_empty((rows, heads, nblk, rank + 2), dtype=torch.float32)
+    grid = (rows, heads, nblk)
+    _mla_sk_partial_kernel[grid](
+        qa, idx, pages_flat, scales_flat, tokend, part,
+        qa.stride(0), qa.stride(1), idx.stride(0), pages_flat.stride(0),
+        scales_flat.stride(0), scales_flat.stride(1),
+        part.stride(0), part.stride(1), part.stride(2), window,
+        SCALE=scale_factor, RANK=rank, D=d, BLOCK_N=block_n, num_warps=4)
+    latent = q_all.new_empty((rows, heads, rank), dtype=dtype)
+    _mla_sk_merge_kernel[(rows, heads)](
+        part, latent,
+        part.stride(0), part.stride(1), part.stride(2),
+        latent.stride(0), latent.stride(1), nblk,
+        RANK=rank, num_warps=4)
+    return torch.matmul(latent.transpose(0, 1), value_weight_t).transpose(0, 1)
+
+
+def batched_mla_attention(q_all, gain, content_key_weight, value_weight_t, idx,
+                          pages_flat, scales_flat, tokend, window, scale_factor,
+                          rank, qk_dim, v_dim, heads, dtype, *, causal=False,
+                          block_n_scores=32, block_n_latent=64, block_d=128):
+    """Batched compact-MLA attention over rows (decode rows or prefill tokens).
+
+    q_all      [rows, heads, qk_dim + pos_dim] bf16
+    gain       [qk_dim] fp32 k-content norm gain
+    content_key_weight [heads, qk_dim, rank] bf16
+    value_weight_t     [heads, rank, v_dim] bf16 (kv_up value part transposed)
+    idx        [rows, window] int64 flat record slots (invalid lanes -> slot 0)
+    pages_flat [nslots, rank + pos_dim] bf16 records (latent|pos layout)
+    scales_flat[nslots, heads] fp32 per-position key scales
+    tokend     [rows] int32 last attended position (decode: kv_seqlens-1;
+               prefill causal: history + token index); lanes past it masked
+    Returns [rows, heads, v_dim] bf16.
+
+    Numerics: q_scaled/absorbed keep the eager bf16 quantization (golden
+    contract); inside the kernels fp32 score accumulation per (row, head,
+    block), one whole-window torch softmax and fp32 prob-weighted latent
+    accumulation — same semantics as the eager path (whole-window fp32
+    softmax), different fp32 reduction order only (non-bit-exact, fp64-oracle
+    gated like E2c)."""
+    rows = q_all.shape[0]
+    d = rank + q_all.shape[-1] - qk_dim
+    dev = q_all.device
+    # Golden contract (M0 eager ``_attend_compact_decode``/``_graph``): keep the
+    # eager bf16 quantization of q_scaled and the absorbed latent. Rounding
+    # q_scaled/absorbed to bf16 twice is part of the reference numerics —
+    # computing them in fp32 here (skipping the quantization) shifted every
+    # qa element by up to ~4.5e-3, left ~half of the bf16 attention output
+    # elements off by 1 ULP vs eager, and cascaded into the golden real-b1
+    # 4092->4030 top-1 regression. So: bf16 * bf16 -> bf16, bf16 bmm -> bf16,
+    # and only then one .float() for the score dot.
+    q_scaled = q_all[:, :, :qk_dim] * gain
+    # [heads, rows, qk] @ [heads, qk, rank] -> [heads, rows, rank]
+    absorbed = torch.matmul(q_scaled.transpose(0, 1), content_key_weight).transpose(0, 1)
+    qa = torch.cat((absorbed, q_all[:, :, qk_dim:]), dim=-1).float().contiguous()
+
+    scores = q_all.new_empty((rows, heads, window), dtype=torch.float32)
+    grid = (rows, heads, _cdiv(window, block_n_scores))
+    _mla_scores_kernel[grid](
+        qa, idx, pages_flat, scales_flat, tokend, scores,
+        qa.stride(0), qa.stride(1), idx.stride(0), pages_flat.stride(0),
+        scales_flat.stride(0), scales_flat.stride(1),
+        scores.stride(0), scores.stride(1), window,
+        SCALE=scale_factor, RANK=rank, HEADS=heads, D=d,
+        BLOCK_N=block_n_scores, MASKED=True, CAUSAL=causal, num_warps=4)
+    probs = torch.softmax(scores, dim=-1)
+
+    latent = q_all.new_empty((rows, heads, rank), dtype=dtype)
+    grid2 = (rows, heads, rank // block_d)
+    _mla_latent_kernel[grid2](
+        probs, idx, pages_flat, tokend, latent,
+        probs.stride(0), probs.stride(1), idx.stride(0), pages_flat.stride(0),
+        latent.stride(0), latent.stride(1), window,
+        RANK=rank, BLOCK_D=block_d, BLOCK_N=block_n_latent,
+        CAUSAL=causal, HEADS=heads, num_warps=4)
+    # [heads, rows, rank] @ [heads, rank, v_dim] -> [heads, rows, v_dim]
+    # (bf16 x bf16 like the eager per-row matmul; NPU bmm accumulates fp32)
+    out = torch.matmul(latent.transpose(0, 1), value_weight_t).transpose(0, 1)
+    return out

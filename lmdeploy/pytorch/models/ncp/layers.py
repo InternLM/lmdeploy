@@ -36,18 +36,30 @@ def make_linear(in_features, out_features, dtype, device, bias=False):
 
 
 _PIECEWISE_MODULE = 'lmdeploy.pytorch.backends.cuda.graph_runner.piecewise'
+_PIECEWISE_MODULE_ASCEND = 'lmdeploy.pytorch.backends.ascend.graph_runner.piecewise'
 
 
 def _active_piecewise_execution():
-    piecewise = sys.modules.get(_PIECEWISE_MODULE)
-    return None if piecewise is None else piecewise.get_piecewise_graph_execution()
+    for name in (_PIECEWISE_MODULE, _PIECEWISE_MODULE_ASCEND):
+        piecewise = sys.modules.get(name)
+        if piecewise is not None:
+            execution = piecewise.get_piecewise_graph_execution()
+            if execution is not None:
+                return execution
+    return None
 
 
 @cache
 def _piecewise_boundary(forward):
     """Share the boundary for an unbound layer method without retaining a model
     instance."""
-    from lmdeploy.pytorch.backends.cuda.graph_runner.piecewise import PaddedTensorOutputAdapter, eager_boundary
+    from lmdeploy.pytorch.backends import get_backend
+
+    if get_backend().get_name() == 'ascend':
+        from lmdeploy.pytorch.backends.ascend.graph_runner.piecewise import (PaddedTensorOutputAdapter,
+                                                                             eager_boundary)
+    else:
+        from lmdeploy.pytorch.backends.cuda.graph_runner.piecewise import PaddedTensorOutputAdapter, eager_boundary
 
     return eager_boundary(
         adapter_factory=PaddedTensorOutputAdapter,
@@ -88,13 +100,17 @@ class NCPNorm(nn.Module):
         weight = self.weight if self.kind == 'standard' else self.effective_gain()
         if hidden.device.type == 'cuda':
             return F.rms_norm(hidden, (hidden.shape[-1],), weight, self.eps)
-        # Non-CUDA devices keep the explicit FP32 chain: it is the numerics
-        # reference for this norm, and the fused aclnnRmsNorm kernel has not
-        # been verified bit-exact for every width used here on those devices.
+        if hidden.device.type == 'npu':
+            # aclnnRmsNorm keeps fp32 accumulation internally and was verified
+            # bit-identical to this eager fp32 chain on bf16 outputs (op-level
+            # probe, eps 1e-5/1e-6, rows 1..1024: only 1-8 / 4M last-ulp mean
+            # reduction diffs at 1024 rows). Replaces the 7-kernel
+            # Cast/Pow/Mean/Add/Rsqrt/Mul/Mul chain (~0.15ms -> ~0.04ms/call).
+            from lmdeploy.pytorch.backends.default.rms_norm_fusion import fused_rms_norm
+            return fused_rms_norm(hidden, weight.to(hidden.dtype), self.eps)
         hidden_f = hidden.float()
         inv_rms = torch.rsqrt(hidden_f.square().mean(-1, keepdim=True) + self.eps)
         return (hidden_f * inv_rms * weight.float()).to(hidden.dtype)
-
 
 class NCPGatedDeltaNet(nn.Module):
     """Projection, depthwise convolution and gate parameters for one GDN

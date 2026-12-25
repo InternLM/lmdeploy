@@ -63,6 +63,11 @@ class ARStoppingCriteria(StoppingCriteria):
 
         # I don't know why assign inplace does not works...
         new_stopping = ARStoppingCriteria(num_appendable_ids=num_appendable_ids)
+        if inputs is not None and not inputs.is_decoding:
+            # Prefill decode state mirrors host update_running_seqs(), which
+            # retains only max_new_tokens > 0 requests. Prefill rows have
+            # num_new_tokens == 0, so this pre-step mask is exact.
+            new_stopping.prefill_keep_mask = self.num_appendable_ids > 0
         return stopped, stop_pos, new_stopping
 
 

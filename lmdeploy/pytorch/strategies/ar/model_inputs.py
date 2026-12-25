@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
-from lmdeploy.pytorch.model_inputs import ModelInputs
+from lmdeploy.pytorch.model_inputs import ModelInputs, VisionModelInputs
 
 from ..base.model_inputs import MakeDummyMeta, ModelInputsStrategy, make_dummy_inputs
 
@@ -51,6 +51,92 @@ def get_model_inputs_next_decoding(inputs: ModelInputs, input_ids: torch.Tensor,
         mrope_pos_ids=mrope_pos_ids,
         ssm_state_meta=ssm_state_meta,
     )
+
+
+def select_prefill_model_inputs(inputs: ModelInputs, indices: list[int]) -> ModelInputs:
+    """Select rows from packed prefill inputs before decode conversion.
+
+    ``input_ids`` and ``mrope_pos_ids`` pack every row's query tokens along the
+    last dimension; row tensors use dim 0. Kept rows preserve row order.
+    """
+    keep = [int(i) for i in indices]
+    if not keep:
+        raise ValueError('Cannot select an empty prefill batch.')
+    batch = int(inputs.seq_length.numel())
+    if any(i < 0 or i >= batch for i in keep):
+        raise ValueError(f'Prefill row index out of range: {keep} for batch {batch}.')
+    seq_lengths = [int(v) for v in inputs.seq_length.tolist()]
+    history_lengths = [int(v) for v in inputs.history_lengths.tolist()]
+    offsets = [0]
+    for length in seq_lengths:
+        offsets.append(offsets[-1] + length)
+
+    def _select_rows(tensor):
+        if tensor is None:
+            return None
+        index = torch.tensor(keep, dtype=torch.long, device=tensor.device)
+        return tensor[index]
+
+    def _select_packed(tensor):
+        if tensor is None:
+            return None
+        if tensor.size(-1) != offsets[-1]:
+            raise ValueError(
+                f'Packed prefill tensor width {tensor.size(-1)} does not match '
+                f'sum(seq_length)={offsets[-1]}.')
+        return torch.cat([tensor[..., offsets[i]:offsets[i + 1]] for i in keep], dim=-1)
+
+    sequence_info = inputs.sequence_info.select(keep) if inputs.sequence_info is not None else None
+
+    model_metas = inputs.model_metas
+    if model_metas is not None and len(model_metas) == batch:
+        model_metas = [model_metas[i] for i in keep]
+
+    vision_inputs = inputs.vision_inputs
+    if vision_inputs is not None:
+
+        def _select_vision(value):
+            if value is None:
+                return None
+            if isinstance(value, torch.Tensor):
+                return _select_rows(value)
+            if isinstance(value, list) and len(value) == batch:
+                return [value[i] for i in keep]
+            return value
+
+        vision_inputs = VisionModelInputs(
+            history_lengths=_select_vision(vision_inputs.history_lengths),
+            input_embeddings=_select_vision(vision_inputs.input_embeddings),
+            input_embedding_ranges=_select_vision(vision_inputs.input_embedding_ranges),
+            input_embedding_indexing=_select_vision(vision_inputs.input_embedding_indexing),
+            input_multimodals=_select_vision(vision_inputs.input_multimodals),
+        )
+
+    ssm_state_meta = inputs.ssm_state_meta
+    if ssm_state_meta is not None:
+        index = torch.tensor(keep, dtype=torch.long, device=ssm_state_meta.state_ids.device)
+        ssm_state_meta = ssm_state_meta.index_select(index)
+
+    kept_q = [seq_lengths[i] for i in keep]
+    kept_kv = [seq_lengths[i] + history_lengths[i] for i in keep]
+    return inputs.clone(
+        input_ids=_select_packed(inputs.input_ids),
+        seq_length=_select_rows(inputs.seq_length),
+        history_lengths=_select_rows(inputs.history_lengths),
+        block_offsets=_select_rows(inputs.block_offsets),
+        num_ignored_history=_select_rows(inputs.num_ignored_history),
+        max_q_seqlen=max(kept_q),
+        max_kv_seqlen=max(kept_kv),
+        sum_kv_seqlen=sum(kept_kv),
+        local_adapter_ids=_select_rows(inputs.local_adapter_ids),
+        vision_inputs=vision_inputs,
+        model_metas=model_metas,
+        sequence_info=sequence_info,
+        state_offsets=_select_rows(inputs.state_offsets),
+        mrope_pos_ids=_select_packed(inputs.mrope_pos_ids),
+        ssm_state_meta=ssm_state_meta,
+    )
+
 
 
 def merge_model_inputs(inputs: ModelInputs, other: ModelInputs, *, mixed: bool = False) -> ModelInputs:

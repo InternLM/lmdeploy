@@ -173,8 +173,17 @@ class InputsMakerConfig:
             prefill_checkpoint_policy=getattr(cache_config, 'prefill_checkpoint_policy', None),
             shared_prefill_chunk_size=(chunk_policy.shared_rows if chunk_policy is not None
                                        and cache_config.max_prefill_token_num > chunk_policy.shared_rows else None),
-            decode_phase_scheduling=(getattr(engine.engine_config, 'decode_phase_scheduling', 'off')
-                                     if getattr(model_config, 'decode_phase_period', 0) == 4 else 'off'),
+            decode_phase_scheduling=(
+                # NCP predictor/concept-clock optimization (flag default 'off').
+                # P0 2026-12-25 (q1_align_review): removed the
+                # NCP_PREDICTOR_CLOCK_ALIGN default-'1' env fallback that
+                # silently promoted config 'off' -> 'align'; explicit opt-in
+                # only (NCP_EVAL_DECODE_PHASE / engine_config).  Attribution
+                # evidence: align ON cost ~23/500 MATH500 (185 -> 208 Q2off,
+                # 215 Q2on), card-robust (trueoff r4 clean-card 208/500
+                # IDENTICAL to Alarm-card4 arm).
+                getattr(engine.engine_config, 'decode_phase_scheduling', 'off')
+                if getattr(model_config, 'decode_phase_period', 0) == 4 else 'off'),
             requires_sequence_info=getattr(model_config, 'requires_sequence_info', False),
             enable_mixed_prefill=(getattr(model_config, 'supports_mixed_prefill', False)
                                   and cache_config.role == EngineRole.Hybrid
@@ -916,7 +925,29 @@ class InputsMakerAsync:
                 and config.role == EngineRole.Hybrid and compact_state_manager is None):
             from lmdeploy.pytorch.paging.decode_phase import DecodePhasePolicy
             self.decode_phase_policy = DecodePhasePolicy(align=config.decode_phase_scheduling == 'align')
+        if self.effective_decode_phase_scheduling == 'align':
+            logger.warning(
+                'decode_phase_scheduling=align is ENABLED (explicit opt-in, not the default): '
+                'the align-ON era measured MATH500 185/500 vs 208/500 OFF (-23 questions, -4.6pp) '
+                'and 177/500 vs 215/500 OFF (-38 questions, -7.6pp; arbitration cost band '
+                '-4.4..-6.0pp); b16 graph decode median '
+                'moves 43.5 -> 29.7 ms/step. Do not compare cross-era bench/eval JSON without '
+                'checking effective_decode_phase_scheduling.')
         self._init_runtime_state()
+
+    @property
+    def effective_decode_phase_scheduling(self) -> str:
+        """Authoritative effective value of ``decode_phase_scheduling``.
+
+        Derived from the live policy that actually gates decode rows.
+        ``decode_phase_policy`` is always an attribute (``None`` when OFF), so
+        ``hasattr(inputs_maker, 'decode_phase_policy')`` is a pseudo-signal and
+        must not be used to detect whether scheduling is active.
+        """
+        policy = self.decode_phase_policy
+        if policy is None:
+            return 'off'
+        return 'align' if policy.allow_alignment else 'admission'
 
     def _init_runtime_state(self):
         """Initialize request-local scheduling state."""
@@ -1845,6 +1876,31 @@ class InputsMakerAsync:
         # send next forward
         logger.debug('Prefetching next forward inputs.')
         return await self._send_next_inputs_impl(enable_empty=True)
+
+
+def get_effective_decode_phase_scheduling(engine: 'Engine') -> str:
+    """Return the authoritative effective ``decode_phase_scheduling`` mode.
+
+    Prefers the live ``InputsMakerAsync`` policy on the engine loop (the same
+    object that gates decode rows). Before the loop is built, applies the exact
+    instantiation predicate used by ``InputsMakerAsync.__init__`` to the
+    resolved ``InputsMakerConfig`` so the value matches what will take effect.
+    Never infer this from ``hasattr(inputs_maker, 'decode_phase_policy')``.
+    """
+    engine_loop = getattr(engine, '_engine_loop', None)
+    inputs_maker = getattr(engine_loop, 'inputs_maker', None)
+    if inputs_maker is not None:
+        return inputs_maker.effective_decode_phase_scheduling
+
+    config = InputsMakerConfig.from_engine(engine)
+    if (config.decode_phase_scheduling != 'off' and config.dp == 1 and not config.spec_decoding
+            and config.role == EngineRole.Hybrid):
+        from lmdeploy.pytorch.paging.compact_state import SSMStateManager
+        scheduler = getattr(engine, 'scheduler', None)
+        state_manager = getattr(scheduler, 'state_manager', None)
+        if not isinstance(state_manager, SSMStateManager):
+            return 'align' if config.decode_phase_scheduling == 'align' else 'admission'
+    return 'off'
 
 
 def build_inputs_maker(engine: 'Engine'):

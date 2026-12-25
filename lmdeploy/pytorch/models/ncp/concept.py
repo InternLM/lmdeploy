@@ -1,8 +1,20 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Raw-logit prediction heads and codebook composition."""
+import os
 from dataclasses import dataclass
 
 import torch
+
+# Round2 qwen35_ncp_specific_cann_audit candidate (2026-12-22): replace the
+# ``einsum('bshn,hnd->bshd')`` in :func:`predict_concept` with an explicit
+# permute+bmm. torch.einsum lowers to a permute/copy + bmm chain that aclnn
+# dispatches less efficiently; the explicit path is bit-exact (max_abs_diff
+# 0.000e+00 at T=1/4/16 with real shapes [T,4096] heads, codebooks [32,128,128])
+# and faster on NPU (full path, eager, warmup30+reps800: 84.1->50.8us at T=1,
+# 97.0->53.1 at T=4, 85.7->58.2 at T=16). Called once per forward phase on
+# every decode/prefill step. Set ``NCP_CONCEPT_BMM=0`` to restore the einsum
+# path for golden-gate attribution.
+_CONCEPT_BMM_ENABLED = os.environ.get('NCP_CONCEPT_BMM', '1') == '1'
 
 
 def predict_concept(hidden, heads, codebooks, project_heads):
@@ -10,6 +22,11 @@ def predict_concept(hidden, heads, codebooks, project_heads):
     if not len(hidden):
         return hidden
     logits = project_heads(hidden, heads.weight, heads.bias)
+    if _CONCEPT_BMM_ENABLED and hidden.device.type == 'npu':
+        num_books, book_size, width = codebooks.shape
+        projected = logits.reshape(len(hidden), num_books, book_size).permute(1, 0, 2)
+        return torch.bmm(projected, codebooks).permute(1, 0, 2).reshape(
+            len(hidden), num_books * width)
     logits = logits.reshape(1, len(hidden), codebooks.shape[0], codebooks.shape[1])
     return torch.einsum('bshn,hnd->bshd', logits, codebooks).flatten(-2).squeeze(0)
 
