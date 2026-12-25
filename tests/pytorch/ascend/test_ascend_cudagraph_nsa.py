@@ -129,3 +129,50 @@ def test_sparse_graph_replay_skips_cpu_metadata_update():
 
     assert graph.replayed
     assert actual is output
+
+
+def test_first_capture_returns_warmup_output_without_replaying_graph(monkeypatch):
+    created = []
+
+    class _FakeSingleRunner:
+
+        def __init__(self, *args, **kwargs):
+            self.captured = 0
+            self.forwarded = 0
+            created.append(self)
+
+        def capture(self, **kwargs):
+            self.captured += 1
+            return {'source': 'capture'}
+
+        def forward(self, **kwargs):
+            self.forwarded += 1
+            return {'source': 'forward'}
+
+    monkeypatch.setattr(ascend_cudagraph, 'AscendSingleGraphRunner', _FakeSingleRunner)
+    ctx = SimpleNamespace(global_is_decoding=lambda: True)
+    monkeypatch.setattr(ascend_cudagraph, 'get_step_ctx_manager',
+                        lambda: SimpleNamespace(current_context=lambda: ctx))
+    runner = object.__new__(ascend_cudagraph.AscendGraphRunner)
+    runner._runner_map = {}
+    runner.num_blocks = 8
+    runner.graph_pool_handle = None
+    runner.model_config = SimpleNamespace()
+    runner.device = torch.device('cpu')
+    runner.is_mla = False
+    runner.enable_graph = lambda **kwargs: True
+    runner.model = SimpleNamespace(get_cudagraph_extra_key=lambda **kwargs: ())
+    runner.get_graph_key = lambda **kwargs: (4, True, False, 1)
+    kwargs = {'input_ids': torch.zeros(1, 4, dtype=torch.long)}
+
+    # First use: capture's warmup forward already advanced model state; return
+    # its output and do not replay the freshly captured graph.
+    first = runner(**kwargs)
+    assert first == {'source': 'capture'}
+    assert len(created) == 1
+    assert created[0].captured == 1 and created[0].forwarded == 0
+
+    # Subsequent calls use the captured graph normally.
+    second = runner(**kwargs)
+    assert second == {'source': 'forward'}
+    assert created[0].captured == 1 and created[0].forwarded == 1

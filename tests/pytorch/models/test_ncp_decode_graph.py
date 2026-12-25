@@ -89,6 +89,7 @@ def test_decode_refills_captured_rows_and_pages(compact, active_concepts, reserv
     attention = Attention(24, 256, paged_prefill=True, num_splits=1, device='cuda')
     layer = SimpleNamespace(attention=attention, compact_cache=compact, _get_attention=lambda device: attention)
     layer.prepare_metadata = partial(NCPMLAttention.prepare_metadata, layer)
+    layer._compact_attention_metadata = partial(NCPMLAttention._compact_attention_metadata, layer)
     stack = SimpleNamespace(layers=[SimpleNamespace(attention=layer)] * 4, mla_attention=layer)
     rotary = SimpleNamespace(inv_freq=torch.ones(32, dtype=torch.float32, device='cuda'), mscale=1.0)
     model = SimpleNamespace(model=SimpleNamespace(encoder=stack, decoder=stack, predictor=stack), rotary=rotary)
@@ -151,7 +152,7 @@ def test_decode_refills_captured_rows_and_pages(compact, active_concepts, reserv
                 assert torch.equal(clock.attention.scheduler_metadata, reference.attention.scheduler_metadata)
 
 
-def test_support_cuda_graph_returns_false_for_non_cuda_backend(monkeypatch):
+def test_support_cuda_graph_allows_cuda_and_ascend_backends(monkeypatch):
     from types import SimpleNamespace
 
     from lmdeploy.pytorch.models.ncp import decode_graph
@@ -163,6 +164,44 @@ def test_support_cuda_graph_returns_false_for_non_cuda_backend(monkeypatch):
     )
     kwargs = dict(input_ids=torch.tensor([[1]]), ncp_metadata=meta, is_dummy=False, inputs_embeds=None)
     monkeypatch.setattr(decode_graph, 'get_backend', lambda: SimpleNamespace(get_name=lambda: 'ascend'))
-    assert mixin.support_cuda_graph(**kwargs) is False
+    assert mixin.support_cuda_graph(**kwargs) is True
     monkeypatch.setattr(decode_graph, 'get_backend', lambda: SimpleNamespace(get_name=lambda: 'cuda'))
     assert mixin.support_cuda_graph(**kwargs) is True
+    monkeypatch.setattr(decode_graph, 'get_backend', lambda: SimpleNamespace(get_name=lambda: 'other'))
+    assert mixin.support_cuda_graph(**kwargs) is False
+
+
+@pytest.mark.parametrize('backend_name', ['cuda', 'ascend'])
+def test_support_cuda_graph_history_window_is_ascend_only(monkeypatch, backend_name):
+    """The static graph-read-window session gate applies to Ascend only.
+
+    CUDA's compact MLA guards history per call, so long requests must keep using the CUDA decode graph instead of
+    silently falling back to eager.
+    """
+    from lmdeploy.pytorch import envs as _envs
+    from lmdeploy.pytorch.models.ncp import decode_graph as _dg
+
+    def build_meta(history):
+        return SimpleNamespace(
+            text=SimpleNamespace(query_lengths=(1,), history_lengths=(history,)),
+            concept=SimpleNamespace(history_lengths=(min(history, 4),)),
+        )
+
+    def support(history, window):
+        monkeypatch.setattr(_envs, 'ncp_graph_window', window, raising=False)
+        meta = build_meta(history)
+        kw = dict(input_ids=torch.tensor([[1]]), ncp_metadata=meta, is_dummy=False, inputs_embeds=None)
+        monkeypatch.setattr(_dg, 'get_backend',
+                            lambda: SimpleNamespace(get_name=lambda: backend_name))
+        return _dg.NCPGraphMixin().support_cuda_graph(**kw)
+
+    assert support(100, 2048) is True
+    assert support(2047, 2048) is True
+    if backend_name == 'cuda':
+        # No session-length gate on CUDA.
+        assert support(2048, 2048) is True
+        assert support(4096, 2048) is True
+    else:
+        # The static read window keeps longer requests on the eager path.
+        assert support(2048, 2048) is False
+        assert support(4096, 2048) is False

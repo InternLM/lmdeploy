@@ -19,13 +19,20 @@ class DefaultOpsBackend(OpsBackend):
         from ..activation import GeluAndMulBuildSpec, SiluAndMulBuildSpec
         from ..apply_rotary_emb import ApplyRotaryEmbBuildSpec
         from ..awq_modules import LinearW4A16BuildSpec
+        from ..concept_injection import ConceptInjectionBuildSpec
+        from ..concept_state import ConceptStateBuildSpec
         from ..embedding import EmbeddingBuildSpec
+        from ..gated_delta_chunk import GatedDeltaChunkBuildSpec
         from ..linear import LinearBuildSpec
+        from ..mla_projection import MLAProjectionBuildSpec
         from ..moe import SoftmaxTopKBuildSpec
         from ..moe_router import RouterGemmBuildSpec, RouterNoauxTCBuildSpec
+        from ..mudd import CrossMuddBuildSpec, SelfMuddBuildSpec
         from ..multinomial_sampling import MultinomialSamplingBuildSpec
+        from ..ncp_sampling import NCPSamplingBuildSpec
         from ..norm import LayerNormBuildSpec, RMSNormBuildSpec, RMSNormGatedBuildSpec
         from ..rejection_sampling import RejectionSamplingBuildSpec
+        from ..residual_mlp import ResidualMLPBuildSpec
         from ..rotary_embedding import RotaryEmbeddingBuildSpec
         if isinstance(spec, SiluAndMulBuildSpec):
             from .activation import DefaultSiluAndMulImpl
@@ -92,6 +99,30 @@ class DefaultOpsBackend(OpsBackend):
         if isinstance(spec, LinearBuildSpec):
             from .linear import DefaultLinearImpl
             return cast(ImplT, DefaultLinearImpl())
+        if isinstance(spec, ConceptInjectionBuildSpec):
+            from .concept_injection import DefaultConceptInjectionImpl
+            return cast(ImplT, DefaultConceptInjectionImpl())
+        if isinstance(spec, ConceptStateBuildSpec):
+            from .concept_state import DefaultConceptStateImpl
+            return cast(ImplT, DefaultConceptStateImpl())
+        if isinstance(spec, ResidualMLPBuildSpec):
+            from .residual_mlp import DefaultResidualMLPImpl
+            return cast(ImplT, DefaultResidualMLPImpl())
+        if isinstance(spec, SelfMuddBuildSpec):
+            from .mudd import DefaultSelfMuddImpl
+            return cast(ImplT, DefaultSelfMuddImpl(spec))
+        if isinstance(spec, CrossMuddBuildSpec):
+            from .mudd import DefaultCrossMuddImpl
+            return cast(ImplT, DefaultCrossMuddImpl(spec))
+        if isinstance(spec, MLAProjectionBuildSpec):
+            from .mla_projection import DefaultMLAProjectionImpl
+            return cast(ImplT, DefaultMLAProjectionImpl())
+        if isinstance(spec, GatedDeltaChunkBuildSpec):
+            from .gated_delta_chunk import DefaultGatedDeltaChunkImpl
+            return cast(ImplT, DefaultGatedDeltaChunkImpl(spec))
+        if isinstance(spec, NCPSamplingBuildSpec):
+            from .ncp_sampling import DefaultNCPSamplingImpl
+            return cast(ImplT, DefaultNCPSamplingImpl())
         spec_name = type(spec).__name__
         raise RuntimeError(f'Build spec {spec_name} is not supported by {cls.get_name()} backend.')
 
