@@ -4,6 +4,7 @@
 import torch
 from torch import Tensor
 
+from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
 from lmdeploy.pytorch.nn.kpool import (
     _finish_compressed_pool,
     _validate_compress_inputs,
@@ -235,11 +236,16 @@ def select_indices(indexer, hidden_states, q_lora, cache, meta, topk, selection=
         width = query.size(0) // table.size(0)
         steps = torch.arange(width, device=query.device)
         lengths = (meta.kv_seqlens.long()[:, None] - width + 1 + steps).flatten().clamp_min(0)
+        # Bound only the fallback score tiles. The graph and cache writers
+        # need the complete page table, including speculative reservations.
+        session_len = get_step_ctx_manager().current_context().cache_config.max_session_len
+        num_groups = table.size(1) * cache.size(1)
+        if session_len:
+            num_groups = min(num_groups, (session_len + pool_size - 1) // pool_size)
+            table = table[:, :(num_groups + cache.size(1) - 1) // cache.size(1)]
         if width > 1:
             table = table.repeat_interleave(width, dim=0)
-        return _select(
-            query, gates, cache, table, lengths, pool_size, topk, table.size(1) * cache.size(1), indexer.softmax_scale
-        )
+        return _select(query, gates, cache, table, lengths, pool_size, topk, num_groups, indexer.softmax_scale)
 
     results = []
     offset = 0

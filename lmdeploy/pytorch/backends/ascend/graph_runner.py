@@ -412,14 +412,6 @@ class AscendGraphRunner(GraphRunner):
         self.max_batches = cache_config.max_batches
         self.max_tokens = cache_config.max_prefill_token_num
         self.num_blocks = cache_config.num_gpu_blocks
-        # KPool scans the captured page table. Bound its static width by the
-        # scheduler limit, independent of the number of slots in the KV pool.
-        max_len = getattr(cache_config, 'max_session_len', None)
-        hf_config = getattr(model_config, 'hf_config', None)
-        if max_len and getattr(hf_config, 'model_type', None) == 'glm5_next':
-            block_size = cache_config.kernel_block_size
-            # Leave room for the scheduler's speculative lookahead pages.
-            self.num_blocks = min(self.num_blocks, (max_len + block_size - 1) // block_size + 2)
         self.enable_graph = self.check_enable_graph()
         self.graph_pool_handle = torch.npu.graph_pool_handle()
         self._runner_map: dict[Any, AscendSingleGraphRunner] = dict()

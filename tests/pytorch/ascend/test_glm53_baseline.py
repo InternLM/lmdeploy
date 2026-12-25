@@ -233,3 +233,48 @@ def test_glm_pool_key_decode_padding():
     assert not selection.block_table[:2].any()
     assert torch.equal(selection.block_table[2], table[2])
     assert torch.equal(meta.block_offsets, table)
+
+
+def test_mtp_graph_preserves_lookahead_pages(monkeypatch):
+    from lmdeploy.pytorch.backends.ascend.graph_runner import AscendGraphRunner
+    from lmdeploy.pytorch.config import CacheConfig, ModelConfig, SchedulerConfig, SpecDecodeConfig
+    from lmdeploy.pytorch.paging.block_manager.default_block_manager import DefaultBlockManager
+    from lmdeploy.pytorch.strategies.ar_spec.engine import ARSpecEngineStrategy
+
+    cache = CacheConfig(max_batches=1, block_size=64, num_cpu_blocks=0, num_gpu_blocks=128,
+                        device_type='ascend', max_session_len=4096)
+    scheduler = SchedulerConfig(max_batches=1, max_session_len=4096, prefill_interval=64)
+    reserve = ARSpecEngineStrategy(scheduler, cache, 3).get_prealloc_size(True)
+    seq = SimpleNamespace(num_all_ids=4092, kv_token_limit=4096, block_size=64, logical_blocks=[])
+    pages = DefaultBlockManager.num_required_blocks(SimpleNamespace(dcp=1), seq, reserve)
+    assert pages == 68
+
+    config = SimpleNamespace(hf_config=SimpleNamespace(model_type='glm5_next'))
+    monkeypatch.setattr(ModelConfig, 'from_pretrained', lambda *args, **kwargs: config)
+    npu = SimpleNamespace(graph_pool_handle=object, empty_cache=lambda: None)
+    monkeypatch.setattr(torch, 'npu', npu, raising=False)
+    draft = SpecDecodeConfig.from_config('deepseek_mtp', 3, 'draft', cache)
+    assert draft.cache_config.max_session_len == cache.max_session_len
+    for cfg in (cache, draft.cache_config):
+        runner = AscendGraphRunner(SimpleNamespace(ctx_mgr=None), config, cfg, SimpleNamespace(eager_mode=False), 'cpu')
+        assert runner.num_blocks == cache.num_gpu_blocks >= pages
+
+
+@pytest.mark.parametrize('limit', [None, 65, 128])
+def test_kpool_fallback_limits_only_scores(monkeypatch, limit):
+    from lmdeploy.pytorch.backends.ascend import kpool
+
+    ctx = SimpleNamespace(cache_config=SimpleNamespace(max_session_len=limit))
+    monkeypatch.setattr(kpool, 'get_step_ctx_manager', lambda: SimpleNamespace(current_context=lambda: ctx))
+    # The first two pages contain all visible pools. A speculative reservation
+    # beyond the session must not be accessed by the bounded score gather.
+    table = torch.tensor([[0, 1, 2 if limit is None else 999]], dtype=torch.int32)
+    meta = SimpleNamespace(block_offsets=table, kv_seqlens=torch.tensor([65]), is_decoding=True)
+    query = torch.ones(4, 1, 1)
+    cache = torch.arange(48, dtype=torch.float).reshape(3, 16, 1, 1)
+    indexer = SimpleNamespace(index_kpool=4, softmax_scale=1.0, project_query=lambda _: (query,),
+                              project_head_gate=lambda _: (query.squeeze(-1),))
+    indices = kpool.select_indices(indexer, None, None, cache, meta, 4)
+    expected = _select(query, query.squeeze(-1), cache, table[:, :2].expand(4, -1), torch.arange(62, 66), 4, 4, 32, 1.0)
+    torch.testing.assert_close(indices, expected)
+    assert meta.block_offsets is table and table.shape == (1, 3)
