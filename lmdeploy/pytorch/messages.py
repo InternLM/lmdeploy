@@ -81,6 +81,8 @@ class SamplingParam:
     # Token IDs whose scores must be returned regardless of top-k selection.
     logprob_extra_token_ids: tuple[int, ...] | None = None
     return_routed_experts: bool = False
+    # Trailing prompt tokens that are previously generated output (internal continuation).
+    internal_output_prefix_len: int = 0
 
     # ngram
     repetition_ngram_size: int = 0
@@ -181,6 +183,7 @@ class SamplingParam:
             logprob_extra_token_ids=(tuple(gen_config.logprob_extra_token_ids)
                                if gen_config.logprob_extra_token_ids is not None else None),
             return_routed_experts=gen_config.return_routed_experts,
+            internal_output_prefix_len=gen_config.internal_output_prefix_len,
             repetition_ngram_size=repetition_ngram_size,
             repetition_ngram_threshold=repetition_ngram_threshold,
         )

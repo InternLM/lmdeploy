@@ -227,12 +227,14 @@ class EngineWorkerBase:
         """Check whether this engine can reuse the requested Store version."""
         return await self.engine.can_reuse_weight_version(weight_version)
 
-    async def sleep(self, level: int = 1, weight_version: str | None = None):
+    async def sleep(self, level: int = 1, weight_version: str | None = None, mode: str = 'cancel'):
         """sleep."""
-        if weight_version is None:
-            await self.engine.sleep(level)
-        else:
-            await self.engine.sleep(level, weight_version=weight_version)
+        kwargs = {}
+        if weight_version is not None:
+            kwargs['weight_version'] = weight_version
+        if mode != 'cancel':
+            kwargs['mode'] = mode
+        await self.engine.sleep(level, **kwargs)
 
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
@@ -273,6 +275,10 @@ class EngineWorkerBase:
     async def trim_routed_experts(self, key: str, num_rows: int) -> str:
         from ..engine_instance import EngineInstance
         return await EngineInstance.trim_routed_experts(key, num_rows)
+
+    async def discard_routed_experts_keys(self, keys: list[str]) -> None:
+        from ..engine_instance import EngineInstance
+        await EngineInstance.discard_routed_experts_keys(keys)
 
     async def instance_async_end(self, session_id: int):
         """End the given session."""

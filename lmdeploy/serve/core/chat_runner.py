@@ -13,10 +13,13 @@ from lmdeploy.serve.core.generation_config import build_generation_config
 from lmdeploy.serve.openai.protocol import ChatCompletionRequest, DeltaMessage, ToolChoice
 from lmdeploy.serve.parsers.tool_parser.tool_parser import ToolParser
 from lmdeploy.serve.utils.request_cleanup import cleanup_result_generators
+from lmdeploy.utils import get_logger
 
 from .content_stop import ChatContentStop
 from .exceptions import ErrorCode, RequestError
 from .pd import prefill_response
+
+logger = get_logger('lmdeploy')
 
 
 @dataclass
@@ -49,6 +52,7 @@ class ChatStreamChunk:
     reasoning_tokens: int | None = None
     is_last_delta: bool = True
     stop_sequence: str | None = None
+    weight_version_spans: list[list[int]] | None = None
 
 
 @dataclass
@@ -70,6 +74,7 @@ class ChatResult:
     pd_handoff: dict | None = None
     reasoning_tokens: int | None = None
     stop_sequence: str | None = None
+    weight_version_spans: list[list[int]] | None = None
 
 
 @dataclass
@@ -82,6 +87,7 @@ class ChatRunner:
     session: Any
     result_generator: Any
     session_manager: Any
+    engine: Any = None
     prompt_text: str | None = None
     prompt_token_ids: list[int] | None = None
     content_stop: ChatContentStop | None = None
@@ -196,6 +202,7 @@ class ChatRunner:
             session=session,
             result_generator=result_generator,
             session_manager=server_context.session_manager,
+            engine=server_context.async_engine,
             content_stop=content_stop,
             prompt_text=preprocessed.inputs.get('prompt') if parsed_request.return_prompt_text else None,
             prompt_token_ids=prompt_token_ids,
@@ -219,7 +226,25 @@ class ChatRunner:
         )
         await asyncio.shield(cleanup_task)
 
-    async def stream(self, *, collect_token_metadata: bool = False) -> AsyncGenerator[ChatStreamChunk, None]:
+    def _bind_disconnect(self, raw_request) -> Any:
+        """Bind the client-disconnect probe for suspend waits, returning the
+        previous slot."""
+        previous = getattr(self.session, '_is_disconnected', None)
+        self.session._is_disconnected = (
+            getattr(raw_request, 'is_disconnected', None) if raw_request is not None else None)
+        return previous
+
+    async def _discard_routed_experts(self, raw_routes: Any) -> None:
+        keys = _routed_expert_keys(raw_routes)
+        if not keys or self.engine is None:
+            return
+        try:
+            await asyncio.shield(self.engine.discard_routed_experts_keys(keys))
+        except BaseException:
+            logger.exception('[chat_runner] failed to discard routed-expert keys')
+
+    async def stream(self, *, collect_token_metadata: bool = False,
+                     raw_request=None) -> AsyncGenerator[ChatStreamChunk, None]:
         """Yield parser-normalized streaming chunks and clean up the
         session."""
         streaming_tools = False
@@ -230,6 +255,7 @@ class ChatRunner:
             or self.request.logprobs
             or self.request.return_logprob
         )
+        previous_disconnect = self._bind_disconnect(raw_request)
         try:
             async for res in self.result_generator:
                 delta_text = res.response or ''
@@ -265,6 +291,7 @@ class ChatRunner:
                         stream_deltas = [(DeltaMessage(role='assistant', content=''), False)]
 
                 except Exception as err:
+                    await self._discard_routed_experts(getattr(res, 'routed_experts', None))
                     raise RequestError(ErrorCode.INVALID_REQUEST, f'Failed to parse output: {err}') from err
 
                 for delta_index, (delta_message, tool_emitted) in enumerate(stream_deltas):
@@ -281,8 +308,12 @@ class ChatRunner:
                         for call in delta_message.tool_calls or []:
                             if call.function is not None and call.function.name:
                                 named_calls[call.index] = call.function.name
-                        self._validate_named_tool_output(
-                            list(named_calls.values()), finish_reason, stop_sequence)
+                        try:
+                            self._validate_named_tool_output(
+                                list(named_calls.values()), finish_reason, stop_sequence)
+                        except BaseException:
+                            await self._discard_routed_experts(getattr(res, 'routed_experts', None))
+                            raise
                     if (
                             self.request.tool_choice != 'none'
                             and self.response_parser.tool_parser is not None
@@ -306,8 +337,12 @@ class ChatRunner:
                         reasoning_tokens=self.response_parser.reasoning_tokens,
                         is_last_delta=is_last_delta,
                         stop_sequence=stop_sequence if is_last_delta else None,
+                        weight_version_spans=(
+                            getattr(res, 'weight_version_spans', None)
+                            if is_last_delta and finish_reason is not None else None),
                     )
         finally:
+            self.session._is_disconnected = previous_disconnect
             await self.close()
 
     async def collect_prefill(self, raw_request):
@@ -335,7 +370,7 @@ class ChatRunner:
         cache_blocks = []
         remote_ids = []
         last = None
-        stream = self.stream(collect_token_metadata=True)
+        stream = self.stream(collect_token_metadata=True, raw_request=raw_request)
         try:
             async for chunk in stream:
                 if raw_request is not None and await raw_request.is_disconnected():
@@ -354,27 +389,31 @@ class ChatRunner:
                     logprobs.extend(chunk.logprobs or [])
                     cache_blocks.append(chunk.cache_block_ids)
                     remote_ids.append(chunk.token_ids)
+            if last is None:
+                raise RequestError(ErrorCode.INTERNAL_ERROR, 'No generation output from engine.')
+            return ChatResult(
+                text=''.join(content) or None,
+                tool_calls=ToolParser.build_tool_calls(tools) or None,
+                reasoning_content=''.join(reasoning) or None,
+                finish_reason=last.finish_reason,
+                input_token_len=last.input_token_len,
+                generate_token_len=last.generate_token_len,
+                cached_tokens=last.cached_tokens,
+                token_ids=token_ids,
+                logprobs=logprobs,
+                routed_experts=last.routed_experts,
+                cache_block_ids=cache_blocks,
+                remote_token_ids=remote_ids,
+                pd_handoff=last.pd_handoff,
+                reasoning_tokens=last.reasoning_tokens,
+                stop_sequence=last.stop_sequence,
+                weight_version_spans=last.weight_version_spans,
+            )
+        except BaseException:
+            await self._discard_routed_experts(getattr(last, 'routed_experts', None))
+            raise
         finally:
             await stream.aclose()
-        if last is None:
-            raise RequestError(ErrorCode.INTERNAL_ERROR, 'No generation output from engine.')
-        return ChatResult(
-            text=''.join(content) or None,
-            tool_calls=ToolParser.build_tool_calls(tools) or None,
-            reasoning_content=''.join(reasoning) or None,
-            finish_reason=last.finish_reason,
-            input_token_len=last.input_token_len,
-            generate_token_len=last.generate_token_len,
-            cached_tokens=last.cached_tokens,
-            token_ids=token_ids,
-            logprobs=logprobs,
-            routed_experts=last.routed_experts,
-            cache_block_ids=cache_blocks,
-            remote_token_ids=remote_ids,
-            pd_handoff=last.pd_handoff,
-            reasoning_tokens=last.reasoning_tokens,
-            stop_sequence=last.stop_sequence,
-        )
 
     async def collect(self, raw_request=None) -> ChatResult:
         """Collect, parse, and clean up a non-streaming generation."""
@@ -389,6 +428,7 @@ class ChatRunner:
         output_chunks: list[tuple[str, list[int], bool]] | None = (
             [] if getattr(self.response_parser, 'requires_output_chunks', False) else None)
         completed = False
+        previous_disconnect = self._bind_disconnect(raw_request)
         try:
             async for res in self.result_generator:
                 if raw_request is not None and await raw_request.is_disconnected():
@@ -408,7 +448,12 @@ class ChatRunner:
                 remote_token_ids.append(res.token_ids)
             completed = final_res is not None
         finally:
-            await self.close(record_reasoning=not completed)
+            self.session._is_disconnected = previous_disconnect
+            try:
+                await self.close(record_reasoning=not completed)
+            except BaseException:
+                await self._discard_routed_experts(getattr(final_res, 'routed_experts', None))
+                raise
 
         if final_res is None:
             raise RequestError(ErrorCode.INTERNAL_ERROR, 'No generation output from engine.')
@@ -429,6 +474,9 @@ class ChatRunner:
                          for call in tool_calls or []]
                 self._validate_named_tool_output(names, final_res.finish_reason,
                                                  getattr(final_res, 'stop_sequence', None))
+        except BaseException:
+            await self._discard_routed_experts(getattr(final_res, 'routed_experts', None))
+            raise
         finally:
             if self.trace is not None:
                 self.trace.record_reasoning(self.response_parser)
@@ -449,6 +497,7 @@ class ChatRunner:
             pd_handoff=final_res.pd_handoff,
             reasoning_tokens=self.response_parser.reasoning_tokens,
             stop_sequence=getattr(final_res, 'stop_sequence', None),
+            weight_version_spans=getattr(final_res, 'weight_version_spans', None),
         )
 
     def _validate_named_tool_output(self, names: list[str], finish_reason: str | None,
@@ -463,6 +512,14 @@ class ChatRunner:
         if invalid_calls or missing_call:
             raise RequestError(ErrorCode.INTERNAL_ERROR,
                                f'Generated output did not contain exactly one call to the named tool {name!r}.')
+
+
+def _routed_expert_keys(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list | tuple) and value and all(isinstance(key, str) for key in value):
+        return list(value)
+    return []
 
 
 def _build_runner_generation_config(

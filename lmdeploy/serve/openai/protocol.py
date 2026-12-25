@@ -344,7 +344,8 @@ class ChatCompletionResponseChoice(BaseModel):
     output_token_logprobs: list[tuple[float, int]] | None = None
     finish_reason: Literal['stop', 'length', 'tool_calls', 'parse_error', 'error', 'abort'] | None = None
     output_ids: list[int] | None = None
-    routed_experts: list[list[list[int]]] | str | None = None
+    routed_experts: list[list[list[int]]] | str | list[str] | None = None
+    weight_version_spans: list[list[int]] | None = None
 
 
 class ChatCompletionResponse(BaseModel):
@@ -390,7 +391,7 @@ class ChatCompletionResponseStreamChoice(BaseModel):
     output_token_logprobs: list[tuple[float, int]] | None = None
     output_ids: list[int] | None = None
     finish_reason: Literal['stop', 'length', 'tool_calls', 'parse_error', 'error', 'abort'] | None = None
-    routed_experts: list[list[list[int]]] | str | None = None
+    routed_experts: list[list[list[int]]] | str | list[str] | None = None
 
 
 class ChatCompletionStreamResponse(BaseModel):
@@ -665,7 +666,7 @@ class GenerateReqMetaOutput(BaseModel):
     input_token_logprobs: list[tuple[float, int]] | None = None  # (logprob, token_id)
     output_top_logprobs: list[list[tuple[float, int]]] | None = None  # per-output-token top (logprob, token_id)
     input_top_logprobs: list[list[tuple[float, int]]] | None = None  # per-input-token top (logprob, token_id)
-    routed_experts: list[list[list[int]]] | str | None = None  # (num_token, num_layer, topk_expert)
+    routed_experts: list[list[list[int]]] | str | list[str] | None = None  # (num_token, num_layer, topk_expert)
 
 
 # /generate output

@@ -114,7 +114,7 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
             async def stream_generator():
                 try:
                     async for event in stream_messages_response(
-                            chat_runner.stream(),
+                            chat_runner.stream(raw_request=raw_request),
                             request_id=request_id,
                             request=chat_request,
                             prompt_token_ids=chat_runner.prompt_token_ids,
@@ -165,5 +165,9 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
             prompt_token_ids=chat_runner.prompt_token_ids if chat_request.return_token_ids else None,
             output_token_logprobs=output_token_logprobs,
             routed_experts=res.routed_experts if chat_request.return_routed_experts else None,
+            weight_version_spans=res.weight_version_spans if chat_request.return_token_ids else None,
         )
-        return response.model_dump(exclude={'prompt_token_ids'} if not chat_request.return_token_ids else None)
+        payload = response.model_dump(exclude={'prompt_token_ids'} if not chat_request.return_token_ids else None)
+        if payload.get('weight_version_spans') is None:
+            payload.pop('weight_version_spans', None)
+        return payload

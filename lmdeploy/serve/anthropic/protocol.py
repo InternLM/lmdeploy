@@ -10,7 +10,7 @@ import shortuuid
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_core import PydanticCustomError
 
-RoutedExperts = list[list[list[int]]] | str | None
+RoutedExperts = list[list[list[int]]] | str | list[str] | None
 MessageStopReason = Literal['end_turn', 'max_tokens', 'stop_sequence', 'tool_use', 'parse_error']
 ReasoningEffort = Literal['low', 'medium', 'high', 'xhigh', 'max']
 LOCAL_THINKING_SIGNATURE = 'lmdeploy-local'
@@ -246,6 +246,7 @@ class MessagesResponse(BaseModel):
     prompt_token_ids: list[int] | None = None
     output_token_logprobs: list[tuple[float, int]] | None = None  # (logprob, token_id)
     routed_experts: RoutedExperts = None
+    weight_version_spans: list[list[int]] | None = None
 
 
 class StreamTextBlock(BaseModel):

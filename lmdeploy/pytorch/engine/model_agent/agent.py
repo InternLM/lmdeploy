@@ -419,6 +419,9 @@ class BaseModelAgent:
         trust_remote_code (bool): Trust remote code
     """
 
+    _pending_steps: int = 0
+    _idle_event: asyncio.Event | None = None
+
     def __init__(
         self,
         model_path: str,
@@ -452,6 +455,9 @@ class BaseModelAgent:
         self._postprocess_task = None
         self._pending_h2d_transfers = deque()
         self.tasks = set()
+        self._pending_steps = 0
+        self._idle_event = asyncio.Event()
+        self._idle_event.set()
 
         # cuda stream
         self.stream = torch.cuda.Stream()
@@ -1465,27 +1471,41 @@ class BaseModelAgent:
             # may recycle this auxiliary slot for another request.
             self._push_output(batched_output)
 
+    async def _run_background_step(self, forward_inputs: dict, forward_event: asyncio.Event, input_maker):
+        """Run one background forward step and advance the input maker."""
+        try:
+            h2d_transfer = forward_inputs.pop(_H2D_TRANSFER_KEY, None)
+            if h2d_transfer is not None:
+                self._keep_h2d_transfer(h2d_transfer)
+                self.stream.wait_event(h2d_transfer.event)
+                _record_forward_input_stream(forward_inputs, self.stream)
+
+            await self._async_step(**forward_inputs, )
+            if forward_event is not None:
+                forward_event.set()
+
+            input_maker.step()
+            self._release_completed_h2d_transfers()
+        finally:
+            if getattr(getattr(self, 'dist_config', None), 'dp', 1) == 1 and self._pending_steps > 0:
+                self._pending_steps -= 1
+                if self._pending_steps == 0 and self._idle_event is not None:
+                    self._idle_event.set()
+
     async def _async_loop_background(self, forward_event: asyncio.Event = None):
         """Async loop background."""
-        with self.all_context(), torch.cuda.stream(self.stream), torch.inference_mode():
+        try:
+            with self.all_context(), torch.cuda.stream(self.stream), torch.inference_mode():
 
-            # for dp
-            input_maker = build_inputs_maker(self)
+                # for dp
+                input_maker = build_inputs_maker(self)
 
-            while True:
-                forward_inputs = await input_maker.get()
-                h2d_transfer = forward_inputs.pop(_H2D_TRANSFER_KEY, None)
-                if h2d_transfer is not None:
-                    self._keep_h2d_transfer(h2d_transfer)
-                    self.stream.wait_event(h2d_transfer.event)
-                    _record_forward_input_stream(forward_inputs, self.stream)
-
-                await self._async_step(**forward_inputs, )
-                if forward_event is not None:
-                    forward_event.set()
-
-                input_maker.step()
-                self._release_completed_h2d_transfers()
+                while True:
+                    forward_inputs = await input_maker.get()
+                    await self._run_background_step(forward_inputs, forward_event, input_maker)
+        finally:
+            if self._idle_event is not None:
+                self._idle_event.set()
 
     def _keep_h2d_transfer(self, transfer: _H2DTransfer | None):
         """Keep H2D source refs alive until their async copies finish."""
@@ -1511,27 +1531,31 @@ class BaseModelAgent:
         falling back to dummy inputs.
         """
         non_blocking = True
-        while True:
-            forward_inputs = await self._pre_in_que.get()
-            forward_inputs_cuda = {}
-            forward_inputs_cuda.update(forward_inputs)
-            h2d_refs = {
-                key: forward_inputs_cuda[key]
-                for key in _H2D_INPUT_KEYS if forward_inputs_cuda.get(key) is not None
-            }
-            logger.debug('preprocessing forward inputs.')
-            with torch.cuda.stream(self.out_stream), torch.inference_mode(), record_function('inputs_H2D'):
-                for key in _H2D_INPUT_KEYS:
-                    if key not in forward_inputs_cuda:
-                        continue
-                    forward_inputs_cuda[key] = _try_to_cuda(forward_inputs_cuda[key], non_blocking=non_blocking)
-                h2d_event = torch.cuda.Event()
-                h2d_event.record()
-                forward_inputs_cuda[_H2D_TRANSFER_KEY] = _H2DTransfer(h2d_event, h2d_refs)
-            logger.debug('preprocessing forward inputs done.')
-            self._in_que.put_nowait(forward_inputs_cuda)
-            if forward_event is not None:
-                forward_event.clear()
+        try:
+            while True:
+                forward_inputs = await self._pre_in_que.get()
+                forward_inputs_cuda = {}
+                forward_inputs_cuda.update(forward_inputs)
+                h2d_refs = {
+                    key: forward_inputs_cuda[key]
+                    for key in _H2D_INPUT_KEYS if forward_inputs_cuda.get(key) is not None
+                }
+                logger.debug('preprocessing forward inputs.')
+                with torch.cuda.stream(self.out_stream), torch.inference_mode(), record_function('inputs_H2D'):
+                    for key in _H2D_INPUT_KEYS:
+                        if key not in forward_inputs_cuda:
+                            continue
+                        forward_inputs_cuda[key] = _try_to_cuda(forward_inputs_cuda[key], non_blocking=non_blocking)
+                    h2d_event = torch.cuda.Event()
+                    h2d_event.record()
+                    forward_inputs_cuda[_H2D_TRANSFER_KEY] = _H2DTransfer(h2d_event, h2d_refs)
+                logger.debug('preprocessing forward inputs done.')
+                self._in_que.put_nowait(forward_inputs_cuda)
+                if forward_event is not None:
+                    forward_event.clear()
+        finally:
+            if self._idle_event is not None:
+                self._idle_event.set()
 
     def start(self, forward_event: asyncio.Event = None):
         """Start event loop."""
@@ -1615,6 +1639,10 @@ class BaseModelAgent:
     def set_forward_inputs(self, inputs):
         """Set forward inputs."""
         assert self._pre_in_que is not None, ('Please start backendground task before forward.')
+        if getattr(getattr(self, 'dist_config', None), 'dp', 1) == 1:
+            self._pending_steps += 1
+            if self._idle_event is not None:
+                self._idle_event.clear()
         self._pre_in_que.put_nowait(inputs)
 
     def _drain_queues(self):
@@ -2490,9 +2518,16 @@ class BaseModelAgent:
             if not self.can_reuse_weight_version(weight_version):
                 raise RuntimeError('Committed-weight reuse requires a successful Store weight commit')
         self._pending_weight_group = None
-        self.state.is_sleeping = True
         if self.dist_config.dp > 1:
+            self.state.is_sleeping = True
             await self.state.to_sleep.wait()
+        else:
+            if self._idle_event is not None:
+                await self._idle_event.wait()
+            for task in (getattr(self, '_background_task', None), getattr(self, '_preprocess_task', None)):
+                if task is not None and task.done() and not task.cancelled():
+                    task.result()
+            self.state.is_sleeping = True
         device = 'cpu' if level == 1 else 'meta'
         # Stop producers of GPU work and wait for queued work before closing the
         # connector threads that still reference registered cache addresses.

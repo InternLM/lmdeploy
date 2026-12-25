@@ -498,6 +498,18 @@ class RayExecutor(ExecutorBase):
 
     async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
+        if getattr(self, '_prev_out', None) is not None:
+            try:
+                await asyncio.gather(*self._prev_out)
+            finally:
+                # free ray.put inputs
+                try:
+                    if getattr(self, '_prev_inputs', None) is not None:
+                        ray.internal.free(self._prev_inputs, local_only=False)
+                except Exception as e:
+                    logger.warning(f'Free input ref failed: {e}')
+                self._prev_out = None
+                self._prev_inputs = None
         args = (level, ) if weight_version is None else (level, weight_version)
         await self.collective_rpc_async('sleep', args)
         # Workers drain their queues while sleeping, so their driver-side step
