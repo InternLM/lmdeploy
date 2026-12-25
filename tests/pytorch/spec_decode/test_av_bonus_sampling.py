@@ -81,7 +81,11 @@ def test_refit_changes_admission_but_not_sampling_given_the_same_layout(monkeypa
 
     before = [sample(v) for v in (0, 1)]
     assert budget() == 0
+    before_selected = sample(budget())
     for _ in range(estimator.REFIT_INTERVAL):
         estimator.step(features, estimator.predict(features), one, one)
     assert budget() == 1
     assert before == [sample(v) for v in (0, 1)] == [1 - drafts.item(), drafts.item()]
+    # A seed alone cannot freeze admission as the estimator learns. The
+    # actually selected target-only and verified paths may emit different IDs.
+    assert before_selected != sample(budget())

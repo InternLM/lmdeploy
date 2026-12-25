@@ -261,7 +261,10 @@ global prefill execution mode. Target timings include the output projection.
 On DP8 × TP1 + EP8, decoding replicas can verify all eligible prefixes when one
 prefill is at least as large as their combined full blocks.
 
-AV assigns independent random streams to concurrent sampling requests.
+AV assigns fresh random streams to sampling requests throughout the engine's
+lifetime. Ending every session releases request mappings but does not recycle
+stream IDs, because the online estimator retains feedback from earlier draws.
+Repeating a seed therefore does not reset the request's random stream.
 Reproducing a sample also requires the same stream assignment, token offsets
 and verified prefix lengths. The online estimator and timing measurements can
 change those lengths even after previous sessions end. At a prefix boundary,

@@ -99,7 +99,7 @@ def test_av_keys_follow_requests_across_batches_and_replicas():
     assert torch.cat(draws).unique().numel() == 4
 
 
-def test_seeded_av_repeats_after_independent_sessions_but_never_recycles_live_keys():
+def test_av_never_recycles_keys_after_sessions_end():
     strategy = _strategy(rank=2)
     first = _sampling(ids=(0,), strategy=strategy)
     peer = _sampling(ids=(1,), strategy=strategy)
@@ -109,10 +109,74 @@ def test_seeded_av_repeats_after_independent_sessions_but_never_recycles_live_ke
     assert torch.cat([first.random_seeds, peer.random_seeds, new.random_seeds]).unique().numel() == 3
     strategy.on_session_end(1)
     strategy.on_session_end(2)
-    repeated = _sampling(ids=(999,), strategy=strategy)
+    repeated = _sampling(ids=(0,), strategy=strategy)
     assert repeated.session_to_cleanup == [1, 2]
-    torch.testing.assert_close(first.random_seeds, repeated.random_seeds)
+    assert torch.cat([first.random_seeds, peer.random_seeds, new.random_seeds,
+                      repeated.random_seeds]).unique().numel() == 4
     torch.testing.assert_close(first.random_offsets, repeated.random_offsets)
+    assert set(strategy._av_streams) == {0}
+
+
+def test_prior_session_feedback_cannot_select_a_recycled_draw():
+    # First request has p=q=(.45,.55) at position zero. Its second
+    # position is accepted only after A, so actual feedback reveals A.
+    # Integrate the next request exactly, rather than trusting Monte Carlo.
+    predictions, expected = [], []
+    for accepted in (1, 2):
+        estimator = AcceptanceEstimator(7, 'cpu')
+        estimator.steps = estimator.REFIT_INTERVAL - 1
+        features = torch.zeros(1, 7)
+        estimator.step(features, estimator.predict(features), torch.tensor([2]), torch.tensor([accepted]))
+        prior = estimator.predict(features).numpy()
+        predictions.append(prior)
+        expected.append(1 + prior.cumprod(axis=1)[0, :2].sum())
+    target = np.array([0., 1., 99., sum(expected) - 1])
+    budgets = [choose_budget(p, np.array([2]), np.ones(2), target) for p in predictions]
+    assert budgets == [0, 2]
+    strategy = _strategy()
+    first = _sampling(ids=(0,), strategy=strategy).random_seeds.item()
+    strategy.on_session_end(0)
+    later = _sampling(ids=(1,), strategy=strategy).random_seeds.item()
+
+    def probability(reused):
+        # When the old A draw is reused, the full-prefix branch forces A.
+        full = 1. if reused else .45
+        return .45 * full + .55 * .45
+
+    assert probability(True) == pytest.approx(.6975)
+    assert probability(first == later) == pytest.approx(.45)
+
+
+def test_fresh_session_keys_preserve_the_marginal_after_feedback():
+    strategy = _strategy()
+    old = _sampling(ids=(0,), strategy=strategy).random_seeds.item()
+    strategy.on_session_end(0)
+    new = _sampling(ids=(0,), strategy=strategy).random_seeds.item()
+    seeds = torch.arange(100000) + 1
+    positions = torch.full_like(seeds, 16)
+    lanes = torch.zeros_like(seeds)
+    old_keys = seeds | (old & ~0xffffffff)
+    new_keys = seeds | (new & ~0xffffffff)
+    history = rejection_uniform(old_keys ^ 0xDFA52, positions, lanes, 0) < .45
+    proposal = rejection_uniform(new_keys ^ 0xDFA52, positions, lanes, 0) < .45
+    direct = rejection_uniform(new_keys, positions, lanes, 0) < .45
+    # The preceding request's second-position feedback chooses full verification
+    # after A and anchor-only sampling after B. p=q at the new first position.
+    observed = torch.where(history, proposal, direct).double().mean().item()
+    recycled_direct = rejection_uniform(old_keys, positions, lanes, 0) < .45
+    recycled = torch.where(history, history, recycled_direct).double().mean().item()
+    assert abs(observed - .45) < .008
+    assert abs(recycled - .6975) < .008
+
+
+def test_av_stream_identity_never_wraps():
+    strategy = _strategy(rank=2)
+    strategy._next_stream = (0xffffffff - 3) // 4
+    last = _sampling(ids=(0,), strategy=strategy).random_seeds.item()
+    assert (last >> 32) & 0xffffffff == 0xffffffff
+    strategy.on_session_end(0)
+    with pytest.raises(RuntimeError, match='RNG streams exhausted'):
+        _sampling(ids=(1,), strategy=strategy)
 
 
 @pytest.mark.parametrize('draw', ['proposal', 'bonus'])

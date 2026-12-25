@@ -25,17 +25,18 @@ class ARSpecSamplingStrategy(ARSamplingStrategy):
         streams = self._av_streams.setdefault(seq.session.session_id, {})
         if seq.seq_id not in streams:
             dist = self.av_dist_config
-            streams[seq.seq_id] = self._next_stream * dist.dp + dist.dp_rank + 1
+            stream = self._next_stream * dist.dp + dist.dp_rank + 1
+            if stream > 0xffffffff:
+                raise RuntimeError('AV request RNG streams exhausted; restart the engine before reusing streams.')
+            streams[seq.seq_id] = stream
             self._next_stream += 1
         return streams[seq.seq_id]
 
     def on_session_end(self, session_id: int):
         super().on_session_end(session_id)
         self._av_streams.pop(session_id, None)
-        # A surviving request can still carry information about previous
-        # draws. Only reuse keys after all competing sessions have ended.
-        if not self._av_streams:
-            self._next_stream = 0
+        # The estimator and measured costs outlive sessions. Their feedback
+        # can reveal a previous draw, so an idle engine must not recycle keys.
 
     def make_sampling_inputs(self, seqs: SeqList):
         """Attach proposal identity and isolate all competing AV draws."""
