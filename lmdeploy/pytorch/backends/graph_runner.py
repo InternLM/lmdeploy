@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import functools
+from collections import OrderedDict, deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -144,10 +145,6 @@ class GraphRunner:
     def get_prefill_warmup_token_sizes(self) -> list[int]:
         """Return extra single-batch token sizes to warm up before serving."""
         return []
-
-
-# Copyright (c) OpenMMLab. All rights reserved.
-from collections import OrderedDict, deque
 
 
 class DecodeGraphCachePolicy:

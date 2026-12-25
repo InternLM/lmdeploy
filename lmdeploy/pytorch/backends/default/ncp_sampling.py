@@ -55,7 +55,7 @@ def _murmur3_hash32(seed: torch.Tensor, position: torch.Tensor, offset: torch.Te
     seed = seed.to(torch.int64)
     position = position.to(torch.int64)
     offset = offset.to(torch.int64)
-    shape = torch.broadcast_shapes(seed.shape, position.shape, offset.shape)
+    shape = torch.broadcast_shapes(seed.shape, position.shape)
     state = torch.zeros(shape, dtype=torch.int64, device=seed.device)
     # Keep the request-wide prefix scalar until the token offset is mixed in.
     state = _murmur3_mix(state, seed & _MASK32)

@@ -9,8 +9,7 @@ from torch import Tensor
 from torch.profiler import record_function
 
 from lmdeploy.pytorch import envs as _envs
-from lmdeploy.pytorch.backends.graph_runner import DecodeGraphCachePolicy
-from lmdeploy.pytorch.backends.graph_runner import GraphRunner, is_preparing_prefill
+from lmdeploy.pytorch.backends.graph_runner import DecodeGraphCachePolicy, GraphRunner, is_preparing_prefill
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, ModelConfig
 from lmdeploy.pytorch.model_inputs import StepContext, get_step_ctx_manager
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta
@@ -555,7 +554,9 @@ class AscendGraphRunner(GraphRunner):
                 del self._runner_map[victim]
                 decode_cache.evicted(victim)
                 if not self._runner_map:
-                    self.graph_pool_handle = torch.npu.graph_pool_handle()
+                    self.graph_pool_handle = None
+        if self.graph_pool_handle is None:
+            self.graph_pool_handle = torch.npu.graph_pool_handle()
         runner = AscendSingleGraphRunner(
             self.model,
             max_batches=max_batches,
@@ -605,9 +606,8 @@ class AscendGraphRunner(GraphRunner):
         self._runner_map.clear()
         if getattr(self, '_decode_cache', None) is not None:
             self._decode_cache.clear()
-        # A released NPU allocator pool cannot capture another graph; always
-        # publish a fresh handle for any later capture.
-        self.graph_pool_handle = torch.npu.graph_pool_handle()
+        # Drop the released pool handle; the next capture lazily opens one.
+        self.graph_pool_handle = None
         torch.npu.empty_cache()
 
     def __del__(self):
