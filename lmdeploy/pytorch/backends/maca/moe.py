@@ -90,6 +90,8 @@ class MacaFusedMoEImpl(FusedMoEImpl):
 
 def _build_fused_moe(spec: FusedMoEBuildSpec) -> FusedMoEImpl:
     """Build a native MACA fused MoE implementation."""
+    if spec.ep_size > 1:
+        raise NotImplementedError('MACA FusedMoE does not support expert parallelism (ep_size > 1) yet.')
     return MacaFusedMoEImpl(
         top_k=spec.top_k,
         num_experts=spec.num_experts,

@@ -42,8 +42,11 @@ def _causal_conv1d_single_seq(
         init_w = initial_state.to(weight.dtype)
         x_cat = torch.cat([init_w, x_w], dim=-1)
 
-    out = F.conv1d(x_cat.unsqueeze(0), weight.unsqueeze(1), bias, padding=0, groups=dim).squeeze(0)
-    out = out[..., :seqlen]
+    # Avoid MetaX mcDNN fp16 depthwise conv1d bias bug by adding bias explicitly in fp32.
+    out = F.conv1d(x_cat.unsqueeze(0), weight.unsqueeze(1), None, padding=0, groups=dim).squeeze(0)
+    out = out[..., :seqlen].float()
+    if bias is not None:
+        out = out + bias.float().unsqueeze(-1)
     if activation in ('silu', 'swish'):
         out = F.silu(out)
     elif activation is not None:
@@ -207,10 +210,10 @@ def _causal_conv1d_decode_update_kernel(
         cache_seqlen = tl.load(cache_seqlens_ptr + batch_id).to(tl.int64)
         for t in range(q_len):
             cur_pos = cache_seqlen + t
-            x_cur = tl.load(x_base + t * stride_xt, mask=mask_d, other=0.0)
+            x_cur = tl.load(x_base + t * stride_xt, mask=mask_d, other=0.0).to(tl.float32)
             # Triton `%` compiles to signed remainder (remsi), so normalize to [0, state_len).
             write_pos = ((cur_pos % state_len) + state_len) % state_len
-            tl.store(cs_base + write_pos * stride_cs_t, x_cur, mask=mask_d)
+            tl.store(cs_base + write_pos * stride_cs_t, x_cur.to(conv_state_ptr.dtype.element_ty), mask=mask_d)
 
             acc = b_val
             if WIDTH == 4:
@@ -220,19 +223,19 @@ def _causal_conv1d_decode_update_kernel(
                 s0 = tl.load(cs_base + p0 * stride_cs_t, mask=mask_d, other=0.0).to(tl.float32)
                 s1 = tl.load(cs_base + p1 * stride_cs_t, mask=mask_d, other=0.0).to(tl.float32)
                 s2 = tl.load(cs_base + p2 * stride_cs_t, mask=mask_d, other=0.0).to(tl.float32)
-                acc = acc + s0 * w0 + s1 * w1 + s2 * w2 + x_cur.to(tl.float32) * w3
+                acc = acc + s0 * w0 + s1 * w1 + s2 * w2 + x_cur * w3
             elif WIDTH == 3:
                 p0 = (((cur_pos - 2) % state_len) + state_len) % state_len
                 p1 = (((cur_pos - 1) % state_len) + state_len) % state_len
                 s0 = tl.load(cs_base + p0 * stride_cs_t, mask=mask_d, other=0.0).to(tl.float32)
                 s1 = tl.load(cs_base + p1 * stride_cs_t, mask=mask_d, other=0.0).to(tl.float32)
-                acc = acc + s0 * w0 + s1 * w1 + x_cur.to(tl.float32) * w2
+                acc = acc + s0 * w0 + s1 * w1 + x_cur * w2
             elif WIDTH == 2:
                 p0 = (((cur_pos - 1) % state_len) + state_len) % state_len
                 s0 = tl.load(cs_base + p0 * stride_cs_t, mask=mask_d, other=0.0).to(tl.float32)
-                acc = acc + s0 * w0 + x_cur.to(tl.float32) * w1
+                acc = acc + s0 * w0 + x_cur * w1
             else:
-                acc = acc + x_cur.to(tl.float32) * w0
+                acc = acc + x_cur * w0
 
             if SILU_ACTIVATION:
                 acc = acc * tl.sigmoid(acc)
@@ -240,44 +243,43 @@ def _causal_conv1d_decode_update_kernel(
     else:
         # Linear state mode: last `WIDTH - 1` history tokens live at
         # `conv_state[slot, :, state_len - (WIDTH - 1) : state_len]`.
+        # Keep loop-carried state in fp32 so mixed activation/cache dtypes
+        # (e.g. fp16 activations with default bf16 conv_state) stay SSA-consistent.
         base_off = state_len - (WIDTH - 1)
-        s0 = tl.load(cs_base + (base_off + 0) * stride_cs_t, mask=mask_d, other=0.0) if WIDTH > 1 else 0.0
-        s1 = tl.load(cs_base + (base_off + 1) * stride_cs_t, mask=mask_d, other=0.0) if WIDTH > 2 else 0.0
-        s2 = tl.load(cs_base + (base_off + 2) * stride_cs_t, mask=mask_d, other=0.0) if WIDTH > 3 else 0.0
+        s0 = (tl.load(cs_base + (base_off + 0) * stride_cs_t, mask=mask_d, other=0.0).to(tl.float32)
+              if WIDTH > 1 else 0.0)
+        s1 = (tl.load(cs_base + (base_off + 1) * stride_cs_t, mask=mask_d, other=0.0).to(tl.float32)
+              if WIDTH > 2 else 0.0)
+        s2 = (tl.load(cs_base + (base_off + 2) * stride_cs_t, mask=mask_d, other=0.0).to(tl.float32)
+              if WIDTH > 3 else 0.0)
 
         for t in range(q_len):
-            x_cur = tl.load(x_base + t * stride_xt, mask=mask_d, other=0.0)
+            x_cur = tl.load(x_base + t * stride_xt, mask=mask_d, other=0.0).to(tl.float32)
             if WIDTH == 4:
-                acc = (
-                    b_val
-                    + s0.to(tl.float32) * w0
-                    + s1.to(tl.float32) * w1
-                    + s2.to(tl.float32) * w2
-                    + x_cur.to(tl.float32) * w3
-                )
+                acc = b_val + s0 * w0 + s1 * w1 + s2 * w2 + x_cur * w3
                 s0 = s1
                 s1 = s2
                 s2 = x_cur
             elif WIDTH == 3:
-                acc = b_val + s0.to(tl.float32) * w0 + s1.to(tl.float32) * w1 + x_cur.to(tl.float32) * w2
+                acc = b_val + s0 * w0 + s1 * w1 + x_cur * w2
                 s0 = s1
                 s1 = x_cur
             elif WIDTH == 2:
-                acc = b_val + s0.to(tl.float32) * w0 + x_cur.to(tl.float32) * w1
+                acc = b_val + s0 * w0 + x_cur * w1
                 s0 = x_cur
             else:
-                acc = b_val + x_cur.to(tl.float32) * w0
+                acc = b_val + x_cur * w0
 
             if SILU_ACTIVATION:
                 acc = acc * tl.sigmoid(acc)
             tl.store(o_base + t * stride_ot, acc.to(out_ptr.dtype.element_ty), mask=mask_d)
 
         if WIDTH > 1:
-            tl.store(cs_base + (base_off + 0) * stride_cs_t, s0, mask=mask_d)
+            tl.store(cs_base + (base_off + 0) * stride_cs_t, s0.to(conv_state_ptr.dtype.element_ty), mask=mask_d)
         if WIDTH > 2:
-            tl.store(cs_base + (base_off + 1) * stride_cs_t, s1, mask=mask_d)
+            tl.store(cs_base + (base_off + 1) * stride_cs_t, s1.to(conv_state_ptr.dtype.element_ty), mask=mask_d)
         if WIDTH > 3:
-            tl.store(cs_base + (base_off + 2) * stride_cs_t, s2, mask=mask_d)
+            tl.store(cs_base + (base_off + 2) * stride_cs_t, s2.to(conv_state_ptr.dtype.element_ty), mask=mask_d)
 
 
 def causal_conv1d_update(

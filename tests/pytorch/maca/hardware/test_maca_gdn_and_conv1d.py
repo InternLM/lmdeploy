@@ -131,6 +131,108 @@ def test_causal_conv1d_ring_wraparound_and_width1():
     torch.testing.assert_close(out1, F.silu(x1), atol=2e-2, rtol=2e-2)
 
 
+def test_causal_conv1d_fp16_activations_with_bf16_conv_state():
+    """Verify fp16 activations with default bf16 conv_state across prefill and
+    decode."""
+    from lmdeploy.pytorch.kernels.maca.causal_conv1d import causal_conv1d_update
+
+    torch.manual_seed(43)
+    dim, width, num_slots = 256, 4, 6
+    weight = torch.randn((dim, 1, width), device='cuda', dtype=torch.float16) * 0.2
+    bias = torch.randn((dim, ), device='cuda', dtype=torch.float16) * 0.05
+    conv_state = torch.randn((num_slots, dim, width), device='cuda', dtype=torch.bfloat16)
+    conv_state_ref = conv_state.clone()
+    impl = MacaCausalConv1dImpl()
+
+    # Varlen prefill (fresh + resumed) with fp16 x and bf16 conv_state
+    cu = torch.tensor([0, 6, 8], device='cuda', dtype=torch.int32)
+    x_pre = torch.randn((1, 8, dim), device='cuda', dtype=torch.float16)
+    has_init = torch.tensor([False, True], device='cuda', dtype=torch.bool)
+    state_ids = torch.tensor([1, 3], device='cuda', dtype=torch.int32)
+    meta_pre = SimpleNamespace(
+        is_decoding=False,
+        is_multi_token_decoding=False,
+        cu_seqlens=cu,
+        has_initial_state=has_init,
+        conv_state_indices=state_ids,
+        spec_conv_offsets=None,
+        cache_seqlens=None,
+    )
+    out_pre = impl.forward(x_pre, weight, bias, conv_state, meta_pre, activation='silu')
+    assert out_pre.dtype == torch.float16
+    assert conv_state.dtype == torch.bfloat16
+
+    ref_outs = []
+    for s, e, slot, hi in zip([0, 6], [6, 8], [1, 3], [False, True]):
+        init_s = conv_state_ref[slot, :, -(width - 1):] if hi else torch.zeros(
+            (dim, width - 1), device='cuda', dtype=torch.bfloat16)
+        ro, rs = _ref_causal_conv1d_seq(x_pre[0, s:e].t(), weight[:, 0], bias, init_s)
+        ref_outs.append(ro.t())
+        conv_state_ref[slot, :, -(width - 1):] = rs.to(torch.bfloat16)
+    ref_pre = torch.cat(ref_outs, dim=0).unsqueeze(0)
+    assert (out_pre.float() - ref_pre.float()).abs().max().item() < 2e-2
+
+    # Single-token decode steps (q_len=1) with padded slot -1
+    slot0_snapshot = conv_state[0].clone()
+    dec_ids = torch.tensor([1, 3, -1], device='cuda', dtype=torch.int32)
+    meta_dec = SimpleNamespace(
+        is_decoding=True,
+        is_multi_token_decoding=False,
+        cu_seqlens=torch.arange(4, device='cuda', dtype=torch.int32),
+        has_initial_state=None,
+        conv_state_indices=dec_ids,
+        spec_conv_offsets=None,
+        cache_seqlens=None,
+    )
+    for _ in range(3):
+        x_dec = torch.randn((1, 3, dim), device='cuda', dtype=torch.float16)
+        out_dec = impl.forward(x_dec, weight, bias, conv_state, meta_dec, activation='silu')
+        assert out_dec.dtype == torch.float16
+        assert torch.all(out_dec[0, 2] == 0)
+        torch.testing.assert_close(conv_state[0], slot0_snapshot, atol=0.0, rtol=0.0)
+        for b, slot in enumerate([1, 3]):
+            hist = conv_state_ref[slot, :, -(width - 1):]
+            ro, rs = _ref_causal_conv1d_seq(x_dec[0, b:b + 1].t(), weight[:, 0], bias, hist)
+            conv_state_ref[slot, :, -(width - 1):] = rs.to(torch.bfloat16)
+            assert (out_dec[0, b].float() - ro[:, 0].float()).abs().max().item() < 2e-2
+
+    # Multi-token decode (q_len=2) with fp16 x and bf16 conv_state
+    x_multi = torch.randn((1, 6, dim), device='cuda', dtype=torch.float16)
+    meta_multi = SimpleNamespace(
+        is_decoding=False,
+        is_multi_token_decoding=True,
+        cu_seqlens=torch.tensor([0, 2, 4, 6], device='cuda', dtype=torch.int32),
+        has_initial_state=None,
+        conv_state_indices=dec_ids,
+        spec_conv_offsets=None,
+        cache_seqlens=None,
+    )
+    out_multi = impl.forward(x_multi, weight, bias, conv_state, meta_multi, activation='silu')
+    assert out_multi.dtype == torch.float16
+    assert torch.all(out_multi[0, 4:6] == 0)
+    for b, slot in enumerate([1, 3]):
+        hist = conv_state_ref[slot, :, -(width - 1):]
+        ro, rs = _ref_causal_conv1d_seq(x_multi[0, 2 * b:2 * b + 2].t(), weight[:, 0], bias, hist)
+        conv_state_ref[slot, :, -(width - 1):] = rs.to(torch.bfloat16)
+        assert (out_multi[0, 2 * b:2 * b + 2].float() - ro.t().float()).abs().max().item() < 2e-2
+
+    # Ring-buffer decode with fp16 x and bf16 conv_state
+    ring_state = torch.zeros((2, dim, 5), device='cuda', dtype=torch.bfloat16)
+    ring_state[0, :, 0] = 2.0
+    w_ring = torch.tensor([[1.0, 2.0, 3.0, 4.0]], device='cuda', dtype=torch.float16).expand(dim, 4).contiguous()
+    x_ring = torch.full((1, dim), 5.0, device='cuda', dtype=torch.float16)
+    out_ring = causal_conv1d_update(
+        x_ring,
+        ring_state,
+        w_ring,
+        activation=None,
+        conv_state_indices=torch.tensor([0], device='cuda', dtype=torch.int32),
+        cache_seqlens=torch.tensor([1], device='cuda', dtype=torch.int32),
+    )
+    assert out_ring.dtype == torch.float16
+    torch.testing.assert_close(out_ring, torch.full_like(out_ring, 26.0), atol=5e-2, rtol=1e-2)
+
+
 def _ref_gdn_step_fp32(q, k, v, a, b, dt_bias, a_log_exp, state):
     """Exact FP32 sequential Gated Delta Rule step for one sequence [T, H, K],
     [T, HV, V]."""
