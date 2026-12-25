@@ -160,6 +160,27 @@ def test_promql_replay(tmp_path, size):
 
 
 @pytest.mark.skipif(not PROMTOOL, reason='promtool is optional')
+def test_store_conditional_hit_rate(tmp_path):
+    board = {p['id']: p for p in panels(read_board('lmdeploy-dashboard.json'))}
+    inputs, checks = [], []
+    for role, group in [('hybrid', 'single'), ('prefill', 'split')]:
+        tags = f'pd_group="{group}",pd_role="{role}",model_name="model",instance="worker"'
+        for source, amount in [('local', 600), ('store', 200), ('uncached', 200)]:
+            series = f'lmdeploy:prompt_tokens_by_source_total{{{tags},source="{source}"}}'
+            inputs.append(dict(series=series, values=f'0+{60 * amount}x5'))
+        for metric, amount in [('matched', 200), ('query', 400)]:
+            series = f'lmdeploy:mooncake_store_{metric}_tokens_total{{{tags}}}'
+            inputs.append(dict(series=series, values=f'0+{60 * amount}x5'))
+        for pid in (12, 56):
+            for target, expected in zip(board[pid]['targets'], (.8, .6, .5), strict=True):
+                expr = render(target['expr'], pd_group=group)
+                checks.append(dict(expr=expr, eval_time='5m', exp_samples=[dict(labels='{}', value=expected)]))
+    path = tmp_path / 'store-hit.yml'
+    path.write_text(yaml.safe_dump(dict(tests=[dict(interval='1m', input_series=inputs, promql_expr_test=checks)])))
+    subprocess.run([PROMTOOL, 'test', 'rules', path], check=True)
+
+
+@pytest.mark.skipif(not PROMTOOL, reason='promtool is optional')
 def test_store_error_panels(tmp_path):
     """Exercise failures that a healthy deployment will rarely produce."""
     board = {p['id']: p for p in panels(read_board('mooncake_store.json'))}

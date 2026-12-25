@@ -3431,8 +3431,8 @@
     {
       "id": 12,
       "type": "bargauge",
-      "title": "当前复用 · 同一批输入 token",
-      "description": "",
+      "title": "当前命中率 · 输入侧",
+      "description": "总命中和本地以已归因输入为分母。Store 条件命中 = Store 匹配 token / 扣除本地前缀后查询的 token，不含 PD 导入，无查询时留空。输入 1000，本地复用 600，Store 匹配并复用 200，分别为 80%、60%、50%。匹配后加载失败仍计入 Store 匹配，但不计入实际复用。无来源归因时总命中回退到完成请求的缓存占比。",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3466,8 +3466,8 @@
         },
         {
           "refId": "C",
-          "expr": "(sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"store\"}[$window]))) / ((sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
-          "legendFormat": "Store",
+          "expr": "(sum(rate(lmdeploy:mooncake_store_matched_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_query_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
+          "legendFormat": "Store 条件命中",
           "editorMode": "code",
           "instant": true,
           "range": false,
@@ -3618,7 +3618,7 @@
       "id": 56,
       "type": "timeseries",
       "title": "前缀缓存命中率 · 输入侧",
-      "description": "PD 导入单独统计。无来源归因时仅展示完成请求的总复用率，归因覆盖率见调度细节。",
+      "description": "总命中和本地以已归因输入为分母。Store 条件命中 = Store 匹配 token / 扣除本地前缀后查询的 token，不含 PD 导入，无查询时留空。输入 1000，本地复用 600，Store 匹配并复用 200，分别为 80%、60%、50%。匹配后加载失败仍计入 Store 匹配，但不计入实际复用。无来源归因时总命中回退到完成请求的缓存占比。",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3652,8 +3652,8 @@
         },
         {
           "refId": "C",
-          "expr": "(sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"store\"}[$window]))) / ((sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
-          "legendFormat": "Store",
+          "expr": "(sum(rate(lmdeploy:mooncake_store_matched_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_query_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
+          "legendFormat": "Store 条件命中",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -3747,7 +3747,7 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "Store"
+              "options": "Store 条件命中"
             },
             "properties": [
               {

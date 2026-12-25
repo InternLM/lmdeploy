@@ -31,6 +31,7 @@ COLOR = {
     "Save": "green",
     "本地": "blue",
     "Store": "purple",
+    "Store 条件命中": "purple",
     "总命中": "green",
     "prefill": "blue",
     "decode": "green",

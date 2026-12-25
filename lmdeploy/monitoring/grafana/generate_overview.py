@@ -159,11 +159,16 @@ def timing(d):
 
 def cache(d):
     d.row(8, "03   KV Cache   /   当前占用、历史峰值与实例分布")
-    hit_lines = [("总命中", HIT), ("本地", ratio(LOCAL, TOTAL)), ("Store", ratio(EXTERNAL, TOTAL))]
+    hit_lines = [("总命中", HIT), ("本地", ratio(LOCAL, TOTAL)), ("Store 条件命中", MATCHED)]
+    hit_help = (
+        "总命中和本地以已归因输入为分母。Store 条件命中 = Store 匹配 token / 扣除本地前缀后查询的 token，"
+        "不含 PD 导入，无查询时留空。输入 1000，本地复用 600，Store 匹配并复用 200，分别为 80%、60%、50%。"
+        "匹配后加载失败仍计入 Store 匹配，但不计入实际复用。无来源归因时总命中回退到完成请求的缓存占比。"
+    )
     peak = aggregate(healthy(selector("gpu_cache_usage_perc"), ALL), "pd_role", "max")
     usage = [("{{pd_role}} · 整体", kv()), ("{{pd_role}} · 最高", peak)]
     d.panel(9, "当前占用 · 容量加权与池内最高", usage, PCT, kind="bargauge", h=6)
-    d.panel(12, "当前复用 · 同一批输入 token", hit_lines, PCT, kind="bargauge", h=6)
+    d.panel(12, "当前命中率 · 输入侧", hit_lines, PCT, kind="bargauge", h=6, desc=hit_help)
     d.panel(
         10,
         "KV 占用率 · 按池",
@@ -176,7 +181,7 @@ def cache(d):
         "前缀缓存命中率 · 输入侧",
         hit_lines,
         PCT,
-        desc="PD 导入单独统计。无来源归因时仅展示完成请求的总复用率，归因覆盖率见调度细节。",
+        desc=hit_help,
     )
     rank_panels(
         d, [11, 111], "KV 占用", selector("gpu_cache_usage_perc", POOL), PCT, "有效实例少于 10 时两榜可能重叠。", 168

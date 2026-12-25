@@ -100,7 +100,7 @@ relabel_configs:
 - **时延与调度**。`api_handle_wait_seconds` 统计成功获取普通 handle 前的等待，`request_queue_time_seconds` 统计引擎首次入队至首次本地调度。PD 导入跳过本地排队和 Prefill 时延，另看 `pd_receive_stage_seconds` 的 queue、receive、ready_wait。三种接收状态已包含在 Waiting 中。Worker E2E 从获取 handle 后开始计时。
 - **TPOT**。`request_tpot_seconds` 每个可测的完成请求记录一次首尾生成间隔除以生成数减一。Token 加权均值使用同批请求的 `request_tpot_decode_seconds_total` 与 `request_tpot_tokens_total` 的速率之比。无有效边界或不足两个 token 时查看 `request_tpot_skipped_total`。MTP 接受率按窗口累计接受量除以草稿量，无样本保留空缺。
 - **KV 与榜单**。同池应使用相同块规格和统计模式。池级 KV 占用按块容量加权，关闭活跃块统计时使用已分配块。峰值看历史曲线，把时间范围右端移到峰值，切换榜单池，点击实例查看历史。双榜各保留最多 5 个在线且快照小于 45 秒的实例，负载榜固定使用最近 5 分钟。少于 10 个实例时两榜可能重叠。
-- **缓存来源**。`prompt_tokens_by_source_total` 按 local、store、uncached 拆分已归因的输入。总复用率按本地与 Store 复用量之和除以三项总量计算。没有来源摘要时只显示完成请求中缓存 token 的总体占比。检查归因覆盖率后再解读分项。Decode 从 Prefill 导入的 token 单独计入 `pd_receive_tokens_total`。
+- **缓存来源**。`prompt_tokens_by_source_total` 按 local、store、uncached 拆分已归因的输入。总复用率按本地与 Store 复用量之和除以三项总量计算。命中率面板的 Store 条件命中率按 Store 匹配量除以本地处理后实际查询的 token 数计算。输入 1000 个 token，本地命中 600，Store 匹配并复用 200 时，总命中为 80%，本地为 60%，Store 为 50%。分母不同，两项命中率不能相加。没有来源摘要时只显示完成请求中缓存 token 的总体占比。检查归因覆盖率后再解读分项。Decode 从 Prefill 导入的 token 单独计入 `pd_receive_tokens_total`。
 - **Store**。Query 按一次提交的 future，Load 按一次发布或回滚，Save 按一个跨 rank 的 save_id 统计。查询未命中属于正常完成。客户端收到零匹配时可能已丢失后台异常，需对照 `lookup_exists` 和 `lookup_probe`。启用选择性租约时，状态边界探测单列为 `lookup_probe`。其他操作包括 load_get、save_exists、save_put。只写池没有读取操作。Get/Put 带宽只含成功载荷。部分失败按调用计一次，错误码按可归因的失败 key 计数。SDK 只返回通用负码或抛异常时，保留实际可见粒度。
 - **样本与时间**。曲线上的速率和分位数使用滚动窗口，区间合计直接对所选范围求增量。Prometheus 会对窗口边界外推，短区间可能无样本。指标更新依赖调度轮询，先检查抓取状态和快照年龄。
 
