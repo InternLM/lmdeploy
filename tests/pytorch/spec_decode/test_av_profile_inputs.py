@@ -382,6 +382,68 @@ def test_draft_projection_charges_only_projected_rows(monkeypatch, dp, expected)
     assert policy.draft[3] == expected
 
 
+@pytest.mark.parametrize('dp', [1, 4])
+@pytest.mark.parametrize('batches', [(1, 2, 4), (4,)])
+def test_target_projection_charges_live_rows_after_graph_replay(monkeypatch, dp, batches):
+    from lmdeploy.pytorch.model_inputs import DPMeta, ModelInputs
+    from lmdeploy.pytorch.spec_decode import packed_verification as module
+
+    agent = _agent()
+    agent.cache_config.cudagraph_capture_batch_sizes = list(batches)
+    agent.dist_config = SimpleNamespace(dp=dp, world_size=dp)
+    agent.device = 'cpu'
+    agent.make_dummy_meta = None
+    agent.model_config.vocab_size = 128
+    agent.inputs_strategy = SimpleNamespace(make_dummy=lambda batch, **kw: make_dummy_inputs(batch, 8, True))
+    agent._decode_warmup_variants = lambda: ({'kpool_all_fit': False}, {'kpool_all_fit': True})
+    meta = SimpleNamespace()
+    agent.patched_model.get_meta = lambda: meta
+    elapsed = [0.]
+    projected = []
+
+    def forward(query, **kwargs):
+        assert query.input_ids.numel() == query.packed_graph_shape[1]
+        elapsed[0] += 1.  # One ms of decoder work for every capture.
+        return {'hidden_states': torch.zeros(1, query.input_ids.numel(), 4)}
+
+    def project(hidden):
+        rows = hidden.size(-2)
+        projected.append(rows)
+        elapsed[0] += rows  # Linear synthetic LM Head cost.
+
+    def measure(run):
+        start = elapsed[0]
+        run()
+        return elapsed[0] - start
+
+    def build_meta(inputs, counts):
+        inputs.dp_meta = DPMeta(dp_token_counts=tuple(counts))
+
+    monkeypatch.setattr(ModelInputs, 'build_dp_meta', build_meta)
+    monkeypatch.setattr(module, 'median_latency', measure)
+    agent._forward_impl = forward
+    agent.get_logits = project
+    agent.spec_agent = SimpleNamespace(update_main_model_outputs=lambda out, _: (out['hidden_states'], {}))
+    policy = PackedVerification(8)
+    policy._warmup_graph_target(agent, batches)
+
+    prior = np.full((3, 7), .6)
+    available = np.full(3, 7)
+    draft = np.full(5, 2.)
+    for fit in (False, True):
+        target = policy.target[fit, 4]
+        # Six live rows replay eight decoder rows. DP1 projects only six;
+        # DP still projects the shared padded rows.
+        assert target[6] == (7. if dp == 1 else 9.)
+        assert target[8] == 9.
+        # An underfilled custom capture also needs the three-anchor price.
+        assert target[3] == (4. if dp == 1 else 5.)
+        budget = module.choose_budget(prior, available, draft, target)
+        assert budget == (3 if dp == 1 else 1)
+    if batches == (4,):
+        assert (1 in projected) == (dp == 1)
+
+
 @pytest.fixture
 def eager_profile(monkeypatch):
     agent = _agent()

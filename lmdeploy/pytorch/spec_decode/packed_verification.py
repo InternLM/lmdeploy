@@ -8,7 +8,7 @@ import asyncio
 import time
 from collections import deque
 from dataclasses import dataclass, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from statistics import median
 
 import numpy as np
@@ -853,15 +853,31 @@ class PackedVerification:
             pool.tensor.zero_()
 
     @staticmethod
-    def _measure_target(agent, inputs, overrides):
-        def run():
-            output = agent._forward_impl(inputs, decode_warmup_kwargs=overrides)
-            # Project exactly the verified rows, including the TP collective
-            # on non-owner ranks. Sampling is outside the target interval.
-            hidden, _ = agent.spec_agent.update_main_model_outputs(output, inputs)
-            agent.get_logits(hidden)
+    def _measure_target(agent, inputs, overrides, *, projection_costs=None):
+        """Time the target, optionally caching separate live-row head costs.
 
-        run()
+        With projection_costs, return only the decoder time. Otherwise include projection in the measured interval.
+        """
+        def forward():
+            output = agent._forward_impl(inputs, decode_warmup_kwargs=overrides)
+            hidden, _ = agent.spec_agent.update_main_model_outputs(output, inputs)
+            return hidden
+
+        def run():
+            # Include projection and TP collectives on every rank, but not sampling.
+            agent.get_logits(forward())
+
+        hidden = forward()
+        agent.get_logits(hidden)
+        if projection_costs is not None:
+            # Projection depends on live rows, not request capacity or KPool
+            # mode. Include one row for batches below the smallest capture.
+            for rows in (1, hidden.size(-2)):
+                if rows not in projection_costs:
+                    project = partial(agent.get_logits, hidden[..., :rows, :])
+                    project()
+                    projection_costs[rows] = median(median_latency(project) for _ in range(3))
+            run = forward
         # Repeated warmed windows keep a transient stall from inflating
         # every larger bucket when the cost table enforces monotonicity.
         return median(median_latency(run) for _ in range(3))
@@ -900,6 +916,7 @@ class PackedVerification:
         shapes = [(t, b) for b in self.batches for t in packed_token_sizes(b, self.width)]
         self.graphs = sorted({tokens for tokens, _ in shapes})
         costs = {}
+        projection_costs = {} if agent.dist_config.dp == 1 else None
         for tokens, batch in sorted(shapes, reverse=True):
             inputs = agent.inputs_strategy.make_dummy(batch, is_decoding=True, device=agent.device,
                                                        vocab_size=agent.model_config.vocab_size,
@@ -919,10 +936,18 @@ class PackedVerification:
                     packed.dp_meta.dp_is_decoding = True
                     agent.patched_model.get_meta().padding_batch_size = tokens
                 table = costs.setdefault((bool(overrides.get('kpool_all_fit')), batch), {})
-                table[tokens] = self._measure_target(agent, packed, overrides)
+                table[tokens] = self._measure_target(agent, packed, overrides, projection_costs=projection_costs)
         if agent.dist_config.dp > 1:
             agent.patched_model.get_meta().padding_batch_size = None
-        self.target = {key: cost_table(curve, max(curve), max(curve)) for key, curve in costs.items()}
+        self.target = {}
+        for key, curve in costs.items():
+            limit = max(curve)
+            target = cost_table(curve, limit, limit)
+            if projection_costs is not None:
+                # DP1 trims graph outputs before get_logits. Only decoder
+                # execution follows the capture grid; the head uses live rows.
+                target += cost_table(projection_costs, limit, 0, minimum=0.)
+            self.target[key] = target
 
     def _warmup_mixed_target(self, agent, batches):
         self.mixed_target, self.mixed_native = self._profile_unpadded_target(agent, batches, {}, global_decode=False)
