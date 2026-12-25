@@ -416,9 +416,14 @@ def test_smaller_owner_uses_shared_graph_prices(monkeypatch, fit, tp):
 
 
 def _decode_plans(policy, rows, fit=False, tp=1):
+    return _decode_round([policy] * (len(rows) * tp), rows, fit, tp)
+
+
+def _decode_round(policies, rows, fit, tp):
     plans = []
     counts = torch.tensor([row[0] for row in rows]).repeat_interleave(tp)
     for rank, batch in enumerate(counts.tolist()):
+        policy = policies[rank]
         _, prob, remaining = rows[rank // tp]
         agent = SimpleNamespace(rank=rank, need_output=rank % tp == 0,
                                 dist_config=SimpleNamespace(attn_tp=tp, dp=len(rows)),
@@ -433,10 +438,63 @@ def _decode_plans(policy, rows, fit=False, tp=1):
     votes = torch.tensor([plan.values() for plan in plans])
     for plan in plans:
         meta = SimpleNamespace(is_decoding=torch.ones_like(counts), is_dummy=torch.zeros_like(counts),
-                               batch_size=counts, num_tokens=counts * policy.width,
+                               batch_size=counts, num_tokens=counts * plan.policy.width,
                                max_kv_seqlen=torch.full_like(counts, 128 if fit else 129))
         plan.resolve(plan.original, meta, votes)
     return plans
+
+
+@pytest.mark.parametrize('dp,tp', [(4, 2), (8, 1)])
+@pytest.mark.parametrize('head_ms', [.1, 0.])
+def test_dp_timing_excludes_peer_wait_after_rebalancing(monkeypatch, dp, tp, head_ms):
+    from lmdeploy.pytorch.spec_decode import packed_verification as av
+
+    # The same per-row time is spent either in the target head or on
+    # draft KV writes. Neither should look like a layout-specific penalty.
+    policies = [PackedVerification(8) for _ in range(dp * tp)]
+    for rank, policy in enumerate(policies):
+        policy.batches = (1, 2, 4)
+        policy.graphs = capture_sizes(policy.batches, 8)
+        policy.draft = policy.mixed_draft = np.ones(5)
+        policy.mixed_native = np.full(5, 4.)
+        policy.target_projection = np.arange(33) * head_ms
+        if rank % tp == 0:
+            policy.timing = DecodeTiming()
+        for b in policy.batches:
+            policy.target[False, b] = policy.mixed_target[b] = np.ones(b * 8 + 1)
+            policy.native_live[False, b] = .8 + b * 8 * head_ms
+            policy.local_costs[b] = np.arange(b, b * 8 + 1) * (.1 - head_ms)
+
+    now = 0.
+    monkeypatch.setattr(av, 'time', SimpleNamespace(perf_counter=lambda: now))
+    # This host-only test has no TP group to broadcast the device layout.
+    monkeypatch.setattr(PackedBatch, 'pack', lambda self, inputs: inputs)
+    # Alternate small and large owners. Every gather waits for the 4-request
+    # owner, which projects 32 live rows on native and 16 on packed.
+    for prob, native, ms in [(.95, True, 5.), (.7, False, 3.6)]:
+        rows = [(1, prob, 8), (4, prob, 8)] * (dp // 2)
+        for _ in range(DecodeTiming.MIN_SAMPLES + 1):
+            plans = _decode_round(policies, rows, False, tp)
+            assert all(plan.full_block == native for plan in plans)
+            now += ms / 1000
+
+    # Owners previously projecting just eight rows are now also allowed
+    # to choose native for the entire group. Packed must still win.
+    plans = _decode_round(policies, [(4, .7, 8)] * dp, False, tp)
+    assert all(plan.graph_shape == (4, 16) for plan in plans)
+    for policy in policies[::tp]:
+        assert policy.timing.route_costs((False, 4)) == pytest.approx((0., 0.))
+
+
+def test_dp_timing_uses_one_active_owner_for_projection_and_local_work():
+    policy = PackedVerification(8)
+    policy.target_projection = np.arange(33) * .1
+    policy.local_costs = {1: np.full(8, .2), 4: np.full(29, .5), 2: np.full(15, 5.)}
+    plan = PackedBatch(policy, None, None, 0, 0, None)
+    # The capped owner has the larger active batch but projects just four
+    # rows. The idle owner's selector does not run.
+    peak = plan._peak_replica_ms(np.arange(3), [False, False, True], [1, 4, 2], [7, 0, 0])
+    assert peak == pytest.approx(max(.8 + .2, .4 + .5))
 
 
 @pytest.mark.parametrize('fit', [False, True])

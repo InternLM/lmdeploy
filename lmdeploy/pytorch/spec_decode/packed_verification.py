@@ -1193,6 +1193,24 @@ class PackedBatch:
                                for i in range(self.ROUTE_BITS, 2 * (self.policy.width + 1), self.ROUTE_BITS))]
         return [*fields, *mixed, *(self.shared_budgets or ())]
 
+    def _peak_replica_ms(self, leaders, idle, batches, budgets):
+        """Estimate the slowest replica's unshared device time."""
+        # Consecutive DP gathers include time spent waiting for peers. Sum
+        # costs per owner first: the largest batch may have fewer live rows
+        # than a smaller peer. Native timing already includes the target head.
+        projection = None if self.full_block else self.policy.target_projection
+        peak = 0.
+        for rank, leader in enumerate(leaders):
+            if rank != leader or idle[rank]:
+                continue
+            batch, budget = batches[rank], budgets[rank]
+            local = self.policy.local_costs.get(batch)
+            cost = local[budget] if local is not None else 0.
+            if projection is not None:
+                cost += projection[batch + budget]
+            peak = max(peak, cost)
+        return peak
+
     def resolve(self, inputs, meta, gathered):
         # DP scalar metadata already lives on the host. Use NumPy views for
         # these small vectors instead of dispatching dozens of CPU tensor
@@ -1265,12 +1283,8 @@ class PackedBatch:
                     target = self.policy.native_live.get((fit, largest), self.policy.native.get(key))
                 else:
                     target = self.policy.target[key][physical]
-                    if self.policy.target_projection is not None:
-                        target += self.policy.target_projection[tokens[self.rank]]
                 device_ms = self.policy.draft[largest] + target
-                local = self.policy.local_costs.get(int(batches[self.rank]))
-                if local is not None and not idle[self.rank]:
-                    device_ms += local[budgets[self.rank]]
+                device_ms += self._peak_replica_ms(leaders, idle, batches, budgets)
                 self.policy.timing.update(key, device_ms, time.perf_counter(), native=self.full_block, tokens=physical)
                 if fit in self.policy.shared_prices:
                     self.policy.shared_prices[fit].refresh(self.policy, key)
