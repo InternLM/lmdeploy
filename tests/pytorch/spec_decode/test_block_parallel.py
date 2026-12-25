@@ -192,7 +192,7 @@ def test_context_local_metadata_preserves_cuda_backend_inputs(monkeypatch, mode)
     mgr = StepContextManager()
     model_config = ModelConfig(8, 1, 1, 1, 0, [1], 8)
     cache_config = CacheConfig(max_batches=4, block_size=16, num_gpu_blocks=8, num_cpu_blocks=0)
-    cache = SimpleNamespace(cache_config=cache_config, gpu_cache=[])
+    cache = SimpleNamespace(cache_config=cache_config, gpu_cache=[], block_caches={})
     # The old helper produced fresh counts and forced global prefill mode.
     old_meta = None if meta is None else DPMeta(
         tp_sizes=[n, 9], moe_tp_sizes=[n, 9], dp_batches=[2, 4], dp_is_decoding=False)
@@ -396,7 +396,7 @@ def test_low_capacity_block_query_warmup(monkeypatch, method, explicit):
                         num_cpu_blocks=0, num_gpu_blocks=public.num_gpu_blocks)
     executor.dist_config = DistConfig(dp=2, tp=2)
     executor.specdecode_config = SimpleNamespace(
-        method=method, num_speculative_tokens=3, dspark=SimpleNamespace(draft_query_len=3),
+        method=method, num_speculative_tokens=3, dspark=SimpleNamespace(draft_query_len=3, bundled_draft=False),
         cache_config=draft, mask_token_id=9)
     executor._sync_spec_cache_block_size()
     mib = 1024 * 1024

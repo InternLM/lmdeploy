@@ -1,10 +1,10 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""DeepGEMM SM90 block-FP8 MegaMoE for the GLM-5.3 expert layout."""
+"""DeepGEMM SM90 MegaMoE for block-FP8 and packed-FP4 experts."""
 
 from __future__ import annotations
 
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import torch
 import triton
@@ -229,24 +229,35 @@ class Sm90MegaMoE:
         return result if rows else result[:0]
 
 
-def build_sm90_mega_moe(config, dtype: torch.dtype, device: torch.device, build_ctx: BuildModelContext) -> Sm90MegaMoE:
-    """Build the decode runner and a larger prefill runner when needed."""
+def build_sm90_mega_moe(config, dtype: torch.dtype, device: torch.device, build_ctx: BuildModelContext,
+                        *, layout: Literal['block_fp8', 'packed_fp4'] = 'block_fp8'):
+    """Select the runner by expert storage and shared-expert contract."""
     dist_ctx = get_dist_manager().current_context()
     dist_config = dist_ctx.dist_config
-    device_type = torch.device(device).type if device is not None else None
-    validate_sm90_mega_moe_topology(dist_config.dp, dist_config.ep, dist_config.tp, device_type,
-                                    moe_tp_size=dist_config.moe_tp)
-    if dtype != torch.bfloat16 or torch.cuda.get_device_capability(device) != (9, 0):
+    if layout == 'block_fp8':
+        device_type = torch.device(device).type if device is not None else None
+        validate_sm90_mega_moe_topology(dist_config.dp, dist_config.ep, dist_config.tp, device_type,
+                                        moe_tp_size=dist_config.moe_tp)
+    if dtype != torch.bfloat16 or device is None or torch.device(device).type != 'cuda' or (
+            torch.cuda.get_device_capability(device) != (9, 0)):
         raise ValueError('SM90 MegaMoE requires BF16 activations on a CUDA SM90 GPU.')
+    if layout == 'packed_fp4':
+        from .mega_moe_fp4 import Sm90FP4MegaMoE
+
+        if getattr(config, 'expert_dtype', None) != 'fp4':
+            raise ValueError('Packed FP4 MegaMoE requires FP4 experts with a separate shared expert.')
+        return Sm90FP4MegaMoE(build_ctx, dist_ctx.ep_gpu_group, dist_config)
+    if layout != 'block_fp8':
+        raise ValueError(f'Unsupported MegaMoE expert layout: {layout}.')
     quant = build_ctx.quant_config
     if quant.quant_method != 'fp8' or tuple(quant.weight_block_size or ()) != (128, 128) or quant.scale_fmt is not None:
         raise ValueError('SM90 MegaMoE requires 128x128 block-FP8 weights with FP32 scales.')
     expert_shape = (config.hidden_size, config.moe_intermediate_size,
                     config.n_routed_experts, config.num_experts_per_tok)
     if expert_shape != (4096, 2048, 288, 8):
-        raise ValueError(f'Unsupported GLM-5.3-Flash expert shape for SM90 MegaMoE: {expert_shape}.')
+        raise ValueError(f'Unsupported block-FP8 expert shape for SM90 MegaMoE: {expert_shape}.')
     if config.n_shared_experts != 1:
-        raise ValueError('GLM-5.3 SM90 MegaMoE requires one fused shared expert.')
+        raise ValueError('Block-FP8 SM90 MegaMoE requires one fused shared expert.')
     group = dist_ctx.ep_gpu_group
     decode_capacity = build_ctx.deep_ep_max_tokens_per_rank
     if decode_capacity > _MAX_WORKSPACE_TOKENS:

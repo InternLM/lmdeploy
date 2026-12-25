@@ -54,6 +54,7 @@ class BaseSpecModelAgent:
         self.device = device
         self.cache_engine = None
         self.block_cache_plan = None
+        self.state_cache_engine = None
         self.inputs_strategy = inputs_strategy
         self.agent_strategy = agent_strategy
         self.misc_config = misc_config
@@ -85,7 +86,9 @@ class BaseSpecModelAgent:
             return weights, []
 
         method = self.method
-        if method == 'qwen3_5_mtp':
+        bundled_dspark = (method == 'dspark' and self.specdecode_config.dspark is not None
+                          and self.specdecode_config.dspark.bundled_draft)
+        if method == 'qwen3_5_mtp' or bundled_dspark:
             draft_prefixes = ('mtp.', )
         elif method == 'deepseek_mtp':
             # DeepSeek/GLM store physical MTP layers after the main stack, not

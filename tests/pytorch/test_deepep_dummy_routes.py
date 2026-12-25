@@ -9,7 +9,8 @@ from lmdeploy.pytorch.backends.cuda.graph_runner.full_graph import CUDASingleGra
 from lmdeploy.pytorch.backends.cuda.token_dispatcher import DeepEPTokenDispatcherLowLatency
 
 
-@pytest.mark.parametrize(('has_dp_meta', 'deepep_enabled'), [(False, True), (True, False), (True, True)])
+@pytest.mark.parametrize(('has_dp_meta', 'deepep_enabled'),
+                         [(False, True), (True, False), (True, True), (False, False)])
 def test_full_graph_rebinds_dummy_and_unpadded_count(has_dp_meta, deepep_enabled, monkeypatch):
     """Changing a Python dummy flag must change an already-captured graph."""
     import lmdeploy.pytorch.backends.cuda.graph_runner.full_graph as full_graph
@@ -26,7 +27,7 @@ def test_full_graph_rebinds_dummy_and_unpadded_count(has_dp_meta, deepep_enabled
     runner._moe_valid_token_count = None
     runner._ctx_mgr = SimpleNamespace(current_context=lambda: context)
     runner.meta = SimpleNamespace(device=torch.device('cuda'))
-    runner.model = Mock()
+    runner.model = Mock(mega_moe=object() if not (has_dp_meta or deepep_enabled) else None)
     runner.model.fill_buffers_cudagraph.return_value = {'padded': True}
     original = torch.arange(64, device='cuda', dtype=torch.int64).view(8, 8)
     routes = original.clone()
@@ -60,7 +61,7 @@ def test_full_graph_without_dp_or_deepep_skips_route_count(monkeypatch, is_dummy
     runner._moe_valid_token_count = None
     runner._ctx_mgr = SimpleNamespace(current_context=lambda: context)
     runner.meta = SimpleNamespace(device=torch.device('cpu'))
-    runner.model = Mock()
+    runner.model = Mock(mega_moe=None)
     runner.model.fill_buffers_cudagraph.return_value = {'padded': True}
     input_ids = torch.zeros(1, 4, dtype=torch.long)
     with pytest.MonkeyPatch.context() as patch:

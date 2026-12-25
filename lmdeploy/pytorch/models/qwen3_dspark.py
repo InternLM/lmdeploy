@@ -153,6 +153,7 @@ class Qwen3DSparkModel(DFlashDraftModel):
         missing = required - self._loaded_dspark_weights
         if missing:
             raise ValueError(f'DSpark checkpoint is missing required weights: {", ".join(sorted(missing))}.')
+        super().process_weights_after_loading()
 
 
 # Raw Speculators checkpoints use this architecture alias.

@@ -215,6 +215,28 @@ GLM 草稿的因果滑窗当前需要 CUDA paged FA3：同一提议块的各行�
 例如 `{"model_name":"glm53-flash","cache_prefix":"target-r1-dspark-r1"}`。这里的 `model_name` 是 connector 的名称，
 不是 HTTP 模型名；默认取目标模型真实路径的最后一级目录名。任一权重变更时都要更换 prefix，目标和草稿模型的配置及缓存布局也必须匹配。
 
+### DeepSeek-V4 内置草稿模型
+
+V4 内置 DSpark 草稿在 Hybrid 模式下允许 MooncakeStoreConnector，不要求开启本地前缀缓存。主模型和草稿的 KV head 复制倍数必须一致，不支持 CPU 换页或 PD。跨实例须使用一致的权重版本和 Store 命名空间。Store 路径尚属实验性：准入不证明远端 KV 和窗口状态恢复正确。
+
+DeepSeek-V4-Flash-0731 的 `mtp.*` 包含 DSpark 草稿权重，不需要另指定草稿模型。
+本地对齐前缀缓存支持纯 TP4 和 attention TP=1 的 DP/EP。
+
+```shell
+lmdeploy serve api_server deepseek-ai/DeepSeek-V4-Flash-0731 \
+  --backend pytorch --tp 4 \
+  --speculative-algorithm dspark --speculative-num-draft-tokens 3 \
+  --enable-prefix-caching
+```
+
+可选的 V4 Flash 路由专家后端：在上例 TP4 命令中追加 `--ep 4 --moe-backend deepgemm_mega_moe`，
+或将 `--tp 4` 替换为 `--tp 1 --dp 4 --ep 4 --moe-backend deepgemm_mega_moe`。
+需要单机 SM90、BF16 激活、原生 FP4 专家以及支持 SM90 FP8×FP4 的 `deep_gemm_mega` 和配套
+JIT 工具链（验证使用 NVCC 13.2 和 CCCL）。要求 EP > 1、DP × TP = EP、256 个专家能按 EP 均分，
+且各 rank 所在 GPU 支持节点内对等访问。
+TP 切分注意力而非单个专家。不支持 DCP、EPLB 或微批重叠。共享专家仍使用原生路径。
+省略此选项保留默认 Triton；同一后端对支持的分块 FP8 布局使用融合共享专家。
+
 ## 投机解码与结构化输出
 
 投机解码（MTP）可以与[结构化输出](./structed_output.md)结合使用，使草稿模型提出的 token 也遵循语法约束（如 JSON Schema、正则表达式），从而显著提高接受率。

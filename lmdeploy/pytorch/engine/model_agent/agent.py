@@ -242,7 +242,7 @@ def _restore_cache_checkpoint(inputs: ModelInputs, cache_inputs: CacheCheckpoint
 
     if cache_inputs.kv_restore_plan is not None:
         cache_engine.copy_logical_blocks(cache_inputs.kv_restore_plan)
-    if cache_inputs.state_restore_plan is not None:
+    if state_cache_engine is not None and cache_inputs.state_restore_plan is not None:
         state_cache_engine.copy_slots(*cache_inputs.state_restore_plan, checkpoint_only=True)
 
 
@@ -254,7 +254,7 @@ def _save_cache_checkpoint(inputs: ModelInputs, cache_inputs: CacheCheckpointInp
 
     if cache_inputs.kv_save_plan is not None:
         cache_engine.copy_logical_blocks(cache_inputs.kv_save_plan)
-    if cache_inputs.state_save_plan is not None:
+    if state_cache_engine is not None and cache_inputs.state_save_plan is not None:
         state_cache_engine.copy_slots(*cache_inputs.state_save_plan, checkpoint_only=True)
 
 
@@ -552,10 +552,15 @@ class BaseModelAgent:
         self._prev_chunk_output: dict = None
         # Last logit row of the previous chunk, used to score cross-chunk prompt tokens.
         self._prev_chunk_last_logit: torch.Tensor | None = None
+        self._v4_speculative_state_transaction = None
 
     def reset_runtime_state(self):
         """Discard request-local decode and chunk state after sleep cancels
         sessions."""
+        transaction = getattr(self, '_v4_speculative_state_transaction', None)
+        if transaction is not None:
+            self._finish_v4_speculative_state_transaction(
+                transaction['q_seqlens'])
         self.step_inputs = self.strategy_factory.build_step_inputs()
         self.ssm_state_cursor = None
         self._prev_chunk_output = None
@@ -619,7 +624,7 @@ class BaseModelAgent:
             with prefill_preparation_scope():
                 for num_tokens in tqdm(token_sizes, desc='Warming up prefill', disable=self.rank != 0):
                     inputs = self._make_prefill_warmup_inputs(1, num_tokens)
-                    if self.dist_config.dp > 1 and self.backend_config.moe_backend == 'deepgemm_mega_moe':
+                    if self.dist_config.dp > 1 and self.backend_config.moe_backend != 'default':
                         inputs.build_dp_meta([inputs.input_ids.numel()] * self.dist_config.world_size)
                     start = time.perf_counter()
                     logger.debug('Warmup prefill num_tokens=%d start.', num_tokens)
@@ -629,7 +634,7 @@ class BaseModelAgent:
                                  time.perf_counter() - start)
         else:
             batch_size = self.cache_config.max_batches
-            if self.dist_config.dp > 1 and self.backend_config.moe_backend == 'deepgemm_mega_moe':
+            if self.dist_config.dp > 1 and self.backend_config.moe_backend != 'default':
                 batch_size = min(batch_size, self.cache_config.max_prefill_token_num)
             inputs = self._make_prefill_warmup_inputs(batch_size)
             if self.dist_config.dp > 1:
@@ -731,32 +736,86 @@ class BaseModelAgent:
         if memdecode_agent is not None and return_logits:
             raise RuntimeError('MemDecode does not support returned prompt logits yet.')
 
-        ret = await self.async_forward(inputs, cache_inputs=cache_inputs)
-        if self._is_prefill_input_logprobs(inputs):
-            # This is the only lm-head projection for scoring: return before
-            # the ordinary all/sampling-logits projection below.
-            ret['logits'] = self._get_input_logits(ret['hidden_states'][0], inputs)
+        spec_agent = getattr(self, 'spec_agent', None)
+        spec_config = getattr(spec_agent, 'specdecode_config', None)
+        state_cache_engine = getattr(self, 'state_cache_engine', None)
+        use_v4_transaction = (
+            spec_config is not None and spec_config.method == 'dspark'
+            and inputs.is_decoding and not inputs.is_dummy
+            and state_cache_engine is not None
+            and 'v4_window_kv_fp8' in state_cache_engine.named_state_caches)
+        if use_v4_transaction:
+            self._v4_speculative_state_transaction = (
+                self.state_cache_engine.begin_v4_speculative_transaction(
+                    inputs.state_offsets,
+                    inputs.history_lengths,
+                    inputs.seq_length,
+                    inputs.max_q_seqlen,
+                ))
+
+        try:
+            ret = await self.async_forward(
+                inputs, cache_inputs=cache_inputs)
+
+            if self._is_prefill_input_logprobs(inputs):
+                # This is the only lm-head projection for scoring: return
+                # before the ordinary all/sampling-logits projection below.
+                ret['logits'] = self._get_input_logits(
+                    ret['hidden_states'][0], inputs)
+                return ret
+
+            if not return_logits:
+                ret = self._postprocess_forward_output(ret, inputs)
+
+            if memdecode_agent is not None:
+                base_hidden_states = ret['hidden_states']
+                base_logits = self.get_logits(base_hidden_states)
+
+                return await memdecode_agent.fuse_with_base(
+                    inputs=inputs,
+                    base_output=ret,
+                    base_logits=base_logits,
+                    postprocess_output=self._postprocess_forward_output,
+                )
+
+            hidden_states, ret = self.spec_agent.update_main_model_outputs(
+                ret, inputs)
+
+            if use_v4_transaction and inputs.max_q_seqlen > 1:
+                # Keep the comparatively cheap LM head at the ordinary
+                # per-position batch shape while the transformer verifies the
+                # whole candidate block in one batched forward.
+                query_len = inputs.max_q_seqlen
+                logits = torch.stack([
+                    self.get_logits(
+                        hidden_states[:, position::query_len])
+                    for position in range(query_len)
+                ], dim=2).flatten(1, 2)
+            else:
+                logits = self.get_logits(hidden_states)
+            ret['logits'] = logits
             return ret
+        except BaseException:
+            # No rejection decision exists when the target path fails. Undo
+            # every speculative row before leaving the agent reusable.
+            self._finish_v4_speculative_state_transaction(
+                inputs.seq_length)
+            raise
 
-        if not return_logits:
-            ret = self._postprocess_forward_output(ret, inputs)
-
-        if memdecode_agent is not None:
-            base_hidden_states = ret['hidden_states']
-            base_logits = self.get_logits(base_hidden_states)
-
-            return await memdecode_agent.fuse_with_base(
-                inputs=inputs,
-                base_output=ret,
-                base_logits=base_logits,
-                postprocess_output=self._postprocess_forward_output,
-            )
-
-        hidden_states, ret = self.spec_agent.update_main_model_outputs(ret, inputs)
-
-        logits = self.get_logits(hidden_states)
-        ret['logits'] = logits
-        return ret
+    def _finish_v4_speculative_state_transaction(
+            self, num_rejected_tokens: torch.Tensor | None):
+        """Commit accepted V4 verifier rows and restore its rejected tail."""
+        transaction = getattr(self, '_v4_speculative_state_transaction', None)
+        if transaction is None:
+            return
+        if num_rejected_tokens is None:
+            raise RuntimeError(
+                'Missing rejection counts for a pending V4 transaction.')
+        try:
+            self.state_cache_engine.finish_v4_speculative_transaction(
+                transaction, num_rejected_tokens)
+        finally:
+            self._v4_speculative_state_transaction = None
 
     def _get_outputs_with_logprobs(
         self,
@@ -1064,6 +1123,10 @@ class BaseModelAgent:
         with self._broadcast_next_token(next_token_ids, extra_inputs, enable=need_broadcast_next):
             logger.debug(f'<ForwardTask> rank[{rank}]: synchronize token ids')
 
+        # Rejection results are now available on every TP rank. Roll back the
+        # rejected target rows before any rank starts the next draft proposal.
+        self._finish_v4_speculative_state_transaction(
+            getattr(extra_inputs, 'num_rejected_tokens', None))
         extra_inputs = await self.spec_agent.async_model_forward(inputs, extra_inputs, sampling_inputs)
 
         if inputs.is_dummy:
@@ -1121,6 +1184,8 @@ class BaseModelAgent:
         with self._broadcast_next_token(next_token_ids, extra_inputs, enable=need_broadcast_next):
             logger.debug(f'<ForwardTask> rank[{rank}]: synchronize token ids')
 
+        self._finish_v4_speculative_state_transaction(
+            getattr(extra_inputs, 'num_rejected_tokens', None))
         extra_inputs = await self.spec_agent.async_model_forward(inputs, extra_inputs, sampling_inputs)
 
         if inputs.is_dummy:
@@ -1288,8 +1353,9 @@ class BaseModelAgent:
         mtp_cache_engine = None
         if cache_inputs is not None and not inputs.is_dummy:
             mtp_cache_engine = self.spec_agent.cache_engine
-            if mtp_cache_engine is not None and cache_inputs.kv_restore_plan is not None:
-                mtp_cache_engine.copy_logical_blocks(cache_inputs.kv_restore_plan)
+            if mtp_cache_engine is not None:
+                _restore_cache_checkpoint(inputs, cache_inputs, mtp_cache_engine,
+                                          getattr(self.spec_agent, 'state_cache_engine', None))
         output = await self._async_model_forward(
             inputs,
             return_logits=return_logits or return_ce_loss,
@@ -1394,10 +1460,11 @@ class BaseModelAgent:
         if cache_inputs is not None and cache_inputs.decode_save_plan is not None:
             self._save_decode_checkpoints(cache_inputs, inputs, batched_output)
 
-        # Partial checkpoints share logical block IDs across target and MTP.
-        # Copy the MTP rows only after its prefill writes have completed.
-        if mtp_cache_engine is not None and cache_inputs.kv_save_plan is not None:
-            mtp_cache_engine.copy_logical_blocks(cache_inputs.kv_save_plan)
+        # Target/draft share checkpoint IDs. Save the draft only after context
+        # materialization and query-state rollback, before publishing readiness.
+        if mtp_cache_engine is not None:
+            _save_cache_checkpoint(inputs, cache_inputs, mtp_cache_engine,
+                                   getattr(self.spec_agent, 'state_cache_engine', None))
 
         # The speculative model writes the MTP cache during postprocess.  The
         # readiness event must be recorded only after that work has been
@@ -1671,9 +1738,6 @@ class BaseModelAgent:
         spec_model_ctx = self.spec_agent.build_model_context()
 
         moe_backend = self.backend_config.moe_backend
-        if moe_backend != 'default' and self.model_config.hf_config.model_type != 'glm5_next':
-            raise ValueError('SM90 MegaMoE is supported for GLM-5.3-Flash block-FP8 weights.')
-
         build_model_ctx = BuildModelContext(language_model_only=self.misc_config.language_model_only,
                                             state_cache_is_indexed=self.model_config.state_cache_is_indexed,
                                             enable_deterministic=self.backend_config.enable_deterministic,
@@ -1690,6 +1754,8 @@ class BaseModelAgent:
                                             spec_model_ctx=spec_model_ctx,
                                             replayssm_buffer_len=self.model_config.replayssm_buffer_len)
         patched_model = build_patched_model(self.model_config, device=device, build_model_ctx=build_model_ctx)
+        if moe_backend == 'deepgemm_mega_moe' and build_model_ctx.mega_moe is None:
+            raise ValueError('The requested DeepGEMM MegaMoE backend requires a compatible expert adapter.')
         logger.debug(msg_with_rank(rank, 'loading weights.'))
         if not self.misc_config.empty_init:
             load_model_weights(patched_model, model_path, device=device,
@@ -1859,6 +1925,12 @@ class BaseModelAgent:
                    if engine is not None else None for engine in engines],
             state=[asdict(spec) for spec in self.model_config.state_cache_specs],
         )
+        draft_state = getattr(self.spec_agent, 'state_cache_engine', None)
+        if draft_state is not None:
+            spec = self.spec_agent.specdecode_config
+            schema.update(draft_state=[asdict(item) for item in spec.model_config.state_cache_specs],
+                          method=spec.method, num_speculative_tokens=spec.num_speculative_tokens,
+                          target_layer_ids=spec.target_layer_ids)
         return json.dumps(schema, sort_keys=True, default=str)
 
     def _get_connector_kv_head_replica_num(self) -> int:
@@ -1963,11 +2035,17 @@ class BaseModelAgent:
                 kv_head_replica_num=self._get_connector_kv_head_replica_num(),
             )
             if self.kv_connector is not None:
+                state_pools = self.state_cache_engine.connector_state_cache_pools
+                draft_state = getattr(self.spec_agent, 'state_cache_engine', None)
+                if draft_state is not None:
+                    if draft_state.cache_config.num_state_caches != self.cache_config.num_state_caches:
+                        raise ValueError('Store target and draft must share the same checkpoint slot namespace.')
+                    state_pools = (*state_pools, *draft_state.connector_state_cache_pools)
                 self.kv_connector.register_kv_caches(
                     self._get_connector_kv_caches(),
-                    state_cache_pools=self.state_cache_engine.connector_state_cache_pools,
+                    state_cache_pools=state_pools,
                     **({'cache_schema': self._get_connector_cache_schema()}
-                       if self.model_config.enable_replayssm else {}),
+                       if self.model_config.enable_replayssm or draft_state is not None else {}),
                     **({'state_cache_schema': schema} if schema is not None else {}),
                     **({'routed_experts_cache': self.cache_engine.routed_experts_cache}
                        if self.cache_engine.routed_experts_cache is not None else {}),
@@ -2514,6 +2592,7 @@ class BaseModelAgent:
         model.to(device=device, non_blocking=non_blocking)
         if spec_model is not None:
             self.spec_agent.cache_engine = None
+            self.spec_agent.state_cache_engine = None
             spec_model.to(device=device, non_blocking=non_blocking)
 
         torch.cuda.synchronize()
@@ -2598,6 +2677,8 @@ class BaseModelAgent:
         self.block_cache_plan = None
         self.state_cache_engine = None
         self.spec_agent.cache_engine = None
+        self.spec_agent.state_cache_engine = None
+
         self.compact_state_plan = None
         self.ssm_state_cursor = None
         if self.cache_config.compact_state_capacity is not None:
