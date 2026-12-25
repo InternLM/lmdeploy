@@ -233,9 +233,9 @@ class GemmaMLP(nn.Module):
         )
 
         hidden_activation = getattr(config, 'hidden_activation', None)
-        if hidden_activation is None:
-            hidden_activation = 'gelu_pytorch_tanh'
-            assert hidden_activation == 'gelu_pytorch_tanh'
+        if hidden_activation not in (None, 'gelu_pytorch_tanh'):
+            raise ValueError(f'Unsupported hidden_activation {hidden_activation!r} for GemmaMLP; '
+                             'expected gelu_pytorch_tanh.')
         self.act_fn = GeluAndMul(approximate='tanh')
 
         # down
