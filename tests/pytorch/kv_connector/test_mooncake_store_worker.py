@@ -385,10 +385,16 @@ def test_selective_lookup_fails_closed_on_state_error(tmp_path, monkeypatch, res
     monkeypatch.setattr(worker_module._envs, 'mooncake_store_selective_lease', True)
     config = replace(make_cache_config(write_store_config(tmp_path)),
                      states_shapes=[((2,), torch.float32)], prefill_save_alignment=64)
+    config.enable_metrics = True
     store = FakeStore(lookup_results=[1])
     store.batch_probe_key = Mock(side_effect=[result])
     worker = MooncakeStoreWorker(config, store_factory=lambda: store)
     assert worker.lookup(64, build_prefix_block_hashes(range(64), 64), coverage_limit=64) == (0, 0)
+    _, rows, _ = worker.metrics.snapshot()
+    probe = (('operation', 'lookup_probe'),)
+    assert ('mooncake_store_operation_total', probe + (('status', 'error'),), (1,)) in rows
+    assert ('mooncake_store_operation_keys_total', probe, (1,)) in rows
+    assert not any(n.endswith('_bytes_total') and tags == probe for n, tags, _ in rows)
     worker.shutdown()
 
 

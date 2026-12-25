@@ -129,7 +129,9 @@ class MooncakeStoreWorker:
                              'state shards. This hybrid reader uses untagged legacy shards.')
 
         self._cache_config = cache_config
-        self.metrics = StoreWorkerMetrics(kv_transfer_config) if cache_config.enable_metrics else None
+        if cache_config.enable_metrics:
+            selective = _envs.mooncake_store_selective_lease and bool(cache_config.states_shapes)
+            self.metrics = StoreWorkerMetrics(kv_transfer_config, selective_lease=selective)
         self.kv_role = kv_transfer_config.kv_role
         self.global_rank = global_rank
         self.tp_rank = tp_rank
@@ -696,13 +698,14 @@ class MooncakeStoreWorker:
     def _probe_state_keys(self, candidates: list[str]) -> list[int]:
         """Native bindings need not expose an inspectable signature."""
         try:
-            return self.store.batch_probe_key(candidates, policy='LastHitOnly', candidate_size=self.tp_size)
+            return call_store(self.metrics, 'lookup_probe', self.store.batch_probe_key, candidates,
+                              policy='LastHitOnly', candidate_size=self.tp_size)
         except TypeError:
             # Lease every candidate now and use a single combined RPC thereafter.
             self._probe_incompatible = True
             logger.warning('Mooncake batch_probe_key rejected policy/candidate_size. '
                            'Falling back to batch_is_exist for this worker.')
-            return self.store.batch_is_exist(candidates)
+            return call_store(self.metrics, 'lookup_exists', self.store.batch_is_exist, candidates)
 
     def lookup(self, token_len: int, block_hashes: Sequence[bytes], *, recompute_blocks: int = 0,
                coverage_limit: int = 0) -> int | tuple[int, int]:

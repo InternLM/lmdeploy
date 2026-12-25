@@ -79,11 +79,13 @@ _CODES = frozenset({-1, -10, -11, -12, -100, -101, -102, -103, -200, -300, -400,
 class StoreWorkerMetrics(EngineMetrics):
     """Physical batches, before connector fallback or result coercion."""
 
-    def __init__(self, config):
+    def __init__(self, config, *, selective_lease=False):
         super().__init__()
         operations = []
         if config.is_kv_consumer:
             operations.extend(('lookup_exists', 'load_get'))
+            if selective_lease:
+                operations.append('lookup_probe')
         if config.is_kv_producer:
             operations.extend(('save_exists', 'save_put'))
         for operation in operations:
@@ -98,7 +100,7 @@ class StoreWorkerMetrics(EngineMetrics):
                 self.inc(f'mooncake_store_operation_{kind}_total', 0, operation=operation)
             for reason in ('timeout', 'exception', 'invalid_reply', 'mixed', 'key_error'):
                 self.inc('mooncake_store_call_errors_total', 0, operation=operation, reason=reason)
-            if operation.endswith('_exists'):
+            if operation.endswith(('_exists', '_probe')):
                 self.inc('mooncake_store_existing_keys_total', 0, operation=operation)
             else:
                 self.inc('mooncake_store_operation_bytes_total', 0, operation=operation)
@@ -120,7 +122,7 @@ class StoreWorkerMetrics(EngineMetrics):
                     errors['invalid_reply'] += 1
                 elif result < 0:
                     errors[str(result) if result in _CODES else 'other_negative'] += 1
-                elif op.endswith('_exists'):
+                elif op.endswith(('_exists', '_probe')):
                     if result > 1:
                         errors['invalid_reply'] += 1
                     else:
@@ -147,7 +149,7 @@ class StoreWorkerMetrics(EngineMetrics):
             self.inc('mooncake_store_operation_failed_keys_total', failed, operation=op)
             if error is None and results is not None and len(results) == count:
                 self.inc('mooncake_store_operation_successful_keys_total', count - failed, operation=op)
-            if op.endswith('_exists'):
+            if op.endswith(('_exists', '_probe')):
                 self.inc('mooncake_store_existing_keys_total', exists, operation=op)
             else:
                 self.inc('mooncake_store_operation_bytes_total', payload, operation=op)
@@ -157,13 +159,13 @@ class StoreWorkerMetrics(EngineMetrics):
                 self.inc('mooncake_store_key_errors_total', n, operation=op, code=code)
 
 
-def call_store(metrics, operation, method, keys, *args):
+def call_store(metrics, operation, method, keys, *args, **kwargs):
     """Observe SDK output before existing connector validation and fallback."""
     if not metrics:
-        return method(keys, *args)
+        return method(keys, *args, **kwargs)
     started = time.perf_counter()
     try:
-        results = method(keys, *args)
+        results = method(keys, *args, **kwargs)
         if not isinstance(results, (list, tuple)):
             results = list(results)
     except Exception as exc:
