@@ -364,9 +364,10 @@ speculative_config = SpeculativeConfig(
 )
 ```
 
-AV 需要 CUDA 和预热，主模型须为使用索引式状态缓存的 `glm5_next`，
-草稿模型须为 `DFlash2DraftModel`。请设置 `DCP=1`。
-DP/EP 部署还须满足 `mlp_tp_size == attn_tp_size` 和 `moe_tp_size == 1`。
+AV 需要 CUDA 和预热，主模型须为使用 Gated Delta 和索引式状态缓存的 `glm5_next`，
+草稿模型须为 `DFlash2DraftModel`。请设置 `DCP=1`，保持 MLP 与注意力的 TP 大小一致。
+仅使用 TP 时，可省略 `mlp_tp_size` 和 `attn_tp_size`，或将两者都设为 `tp`。
+DP/EP 部署还须满足 `moe_tp_size == 1`。
 AV 支持 CUDA Graph 回放，仅允许通过预填充检查点复用本地前缀。
 暂不支持 KV 传输（包括 Mooncake Store）、微批重叠执行、ReplaySSM 和路由专家输出。
 

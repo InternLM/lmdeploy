@@ -33,11 +33,51 @@ def test_packed_av_rejects_stateless_target_but_fixed_width_is_allowed():
     target.hf_config.model_type = 'glm_moe_dsa'
     target.is_gated_delta = target.state_cache_is_indexed = False
     validate_dflash2_dist_config(target, draft, DistConfig(tp=4))
-    with pytest.raises(ValueError, match='standalone adaptive verification requires an indexed'):
+    with pytest.raises(ValueError, match='glm5_next.*is_gated_delta=True.*state_cache_is_indexed=True.*DFlash2'):
         validate_packed_dflash2_target(target, spec)
 
     spec.enable_adaptive_verification = False
     validate_packed_dflash2_target(target, spec)
+
+
+@pytest.mark.parametrize('field', ['is_gated_delta', 'state_cache_is_indexed'])
+def test_av_requires_each_target_capability(field):
+    target, draft = pair()
+    setattr(target, field, False)
+    spec = SimpleNamespace(method='dflash', model_config=draft, enable_adaptive_verification=True)
+    with pytest.raises(ValueError, match=f'{field}=True'):
+        validate_packed_dflash2_target(target, spec)
+
+
+@pytest.mark.parametrize('mlp,attn', [(2, None), (None, 2), (2, 2), (4, 2)])
+def test_av_rejects_conflicting_standalone_tp_overrides_before_loading(mlp, attn):
+    from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig
+    from lmdeploy.pytorch.config import CacheConfig
+    from lmdeploy.pytorch.spec_decode.config import build_specdecode_config
+
+    engine = PytorchEngineConfig(tp=4, mlp_tp_size=mlp, attn_tp_size=attn)
+    dist = DistConfig.from_engine_config(engine)
+    assert dist.mlp_tp == dist.attn_tp == 4
+    spec = SpeculativeConfig(method='dflash', enable_adaptive_verification=True)
+    with pytest.raises(ValueError, match='dense MLP TP equal to attention TP'):
+        build_specdecode_config('target', spec, engine, CacheConfig(32, 64, 0, 8), dist)
+
+
+def test_av_validates_resolved_tp_and_only_limits_distributed_moe():
+    from lmdeploy.messages import PytorchEngineConfig
+    from lmdeploy.pytorch.config import CacheConfig
+    from lmdeploy.pytorch.spec_decode.dflash_utils import validate_adaptive_verification_config
+
+    engine = PytorchEngineConfig(tp=4, mlp_tp_size=4, attn_tp_size=4)
+    cache = CacheConfig(32, 64, 0, 8)
+    dist = DistConfig.from_engine_config(engine)
+    assert dist.moe_tp == 4
+    validate_adaptive_verification_config(engine, cache, dist)
+    dist.mlp_tp = 2
+    with pytest.raises(ValueError, match='dense MLP TP'):
+        validate_adaptive_verification_config(engine, cache, dist)
+    with pytest.raises(ValueError, match='MoE TP=1'):
+        validate_adaptive_verification_config(engine, cache, DistConfig(dp=4, ep=8, tp=2, moe_tp=2))
 
 
 @pytest.mark.parametrize('object_name,field,value', [

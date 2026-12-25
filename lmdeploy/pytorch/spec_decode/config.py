@@ -37,16 +37,8 @@ def build_specdecode_config(target_model,
     specdecode_config = None
     if speculative_config is not None:
         if speculative_config.enable_adaptive_verification:
-            transfer = cache_config.kv_transfer_config
-            distributed = dist_config.dp != 1 or dist_config.ep != 1
-            if (engine_config.device_type != 'cuda'
-                    or (distributed and dist_config.moe_tp != 1)
-                    or engine_config.enable_microbatch or engine_config.enable_return_routed_experts
-                    or engine_config.enable_replayssm or (transfer is not None and transfer.is_kv_transfer_instance)
-                    or cache_config.role != EngineRole.Hybrid):
-                raise ValueError('DFlash2 adaptive verification requires CUDA and MoE TP=1 '
-                                 'for distributed inference. Microbatch, routed-expert '
-                                 'output, ReplaySSM and KV transfer are unsupported.')
+            from lmdeploy.pytorch.spec_decode.dflash_utils import validate_adaptive_verification_config
+            validate_adaptive_verification_config(engine_config, cache_config, dist_config)
         if speculative_config.method == 'dspark':
             if engine_config.empty_init:
                 raise ValueError('DSpark requires checkpoint-loaded draft weights; empty_init is not supported.')

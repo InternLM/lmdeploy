@@ -251,14 +251,45 @@ def validate_dflash2_prefix_config(model_config, cache_config, dist_config, spec
     return True
 
 
+def _validate_dflash2_mlp_tp(dist_config):
+    if dist_config.mlp_tp != dist_config.attn_tp:
+        raise ValueError('DFlash2 requires dense MLP TP equal to attention TP; set mlp_tp_size accordingly.')
+
+
+def validate_adaptive_verification_config(engine_config, cache_config, dist_config):
+    """Check AV serving constraints before loading the draft checkpoint."""
+    from ..disagg.config import EngineRole
+
+    distributed = dist_config.dp != 1 or dist_config.ep != 1
+    _validate_dflash2_mlp_tp(dist_config)
+    # DistConfig normalizes single-replica layer overrides to TP. Reject
+    # conflicting explicit values before they can silently be ignored.
+    if not distributed:
+        for name in ('mlp_tp_size', 'attn_tp_size'):
+            size = getattr(engine_config, name)
+            if size is not None and size != dist_config.attn_tp:
+                raise ValueError('DFlash2 adaptive verification requires dense MLP TP equal to attention TP. '
+                                 f'Omit {name}={size} or set it to tp={dist_config.attn_tp}.')
+    if distributed and dist_config.moe_tp != 1:
+        raise ValueError('DFlash2 adaptive verification requires MoE TP=1 for DP/EP.')
+    transfer = cache_config.kv_transfer_config
+    if (engine_config.device_type != 'cuda' or engine_config.enable_microbatch
+            or engine_config.enable_return_routed_experts or engine_config.enable_replayssm
+            or (transfer is not None and transfer.is_kv_transfer_instance)
+            or cache_config.role != EngineRole.Hybrid):
+        raise ValueError('DFlash2 adaptive verification requires CUDA and hybrid serving. Microbatch, '
+                         'routed-expert output, ReplaySSM and KV transfer are unsupported.')
+
+
 def validate_packed_dflash2_target(model_config, specdecode_config):
     """Reject unsupported targets before packed-AV graph warmup."""
     if specdecode_config is None or not specdecode_config.enable_adaptive_verification:
         return
     if not (is_glm5_dflash2_pair(model_config, specdecode_config.model_config)
             and model_config.is_gated_delta and model_config.state_cache_is_indexed):
-        raise ValueError('DFlash standalone adaptive verification requires an indexed Sage2.1-Flash (glm5_next) '
-                         'target with a DFlash2 draft.')
+        raise ValueError('Adaptive verification requires a glm5_next target with Gated Delta '
+                         '(is_gated_delta=True), an indexed state cache (state_cache_is_indexed=True) '
+                         'and a DFlash2DraftModel draft.')
 
 
 def validate_dflash2_dist_config(target_config: Any, draft_config: Any, dist_config: Any) -> None:
@@ -277,8 +308,7 @@ def validate_dflash2_dist_config(target_config: Any, draft_config: Any, dist_con
     if topology not in ((2, 4, 2), (4, 4, 1), (4, 8, 2), (8, 8, 1)):
         raise ValueError('DFlash2 DP/EP currently supports DP2/EP4/TP2, DP4/EP4/TP1, '
                          'DP4/EP8/TP2 or DP8/EP8/TP1.')
-    if dist_config.mlp_tp != dist_config.attn_tp:
-        raise ValueError('DFlash2 DP/EP requires dense MLP TP equal to attention TP; set mlp_tp_size accordingly.')
+    _validate_dflash2_mlp_tp(dist_config)
     import torch
     if (target_config.dtype != torch.bfloat16 or draft_config.dtype != torch.bfloat16
             or target_config.quant_config.quant_method != 'fp8'):

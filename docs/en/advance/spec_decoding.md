@@ -292,9 +292,10 @@ speculative_config = SpeculativeConfig(
 )
 ```
 
-AV requires CUDA, warmup, a `glm5_next` target with an indexed state cache and a
-`DFlash2DraftModel`. Use `DCP=1`. Distributed DP/EP also requires
-`mlp_tp_size == attn_tp_size` and `moe_tp_size == 1`. AV supports CUDA Graph replay and
+AV requires CUDA, warmup, a `glm5_next` target with Gated Delta and an indexed state cache,
+and a `DFlash2DraftModel`. Use `DCP=1` and equal MLP and attention TP sizes.
+For standalone TP, omit `mlp_tp_size` and `attn_tp_size` or set both to `tp`.
+DP/EP also requires `moe_tp_size == 1`. AV supports CUDA Graph replay and
 local prefix reuse for prefill checkpoints only. KV transfer, including Mooncake Store,
 microbatch overlap, ReplaySSM and routed-expert output are unsupported.
 
