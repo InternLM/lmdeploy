@@ -1,7 +1,7 @@
 {
   "uid": "lmdeploy-mooncake-store",
   "title": "LMDeploy / Mooncake Store",
-  "description": "按实际能力筛选 Store 角色与操作。操作选择器仅影响第 04 区，其他区域同屏对照所有操作。",
+  "description": "Choose a Store role and an operation supported by the selected instances. The Operation selector applies only to section 04. Other sections compare all available operations.",
   "editable": true,
   "graphTooltip": 1,
   "schemaVersion": 39,
@@ -18,7 +18,7 @@
   },
   "links": [
     {
-      "title": "返回服务总览",
+      "title": "LMDeploy Overview",
       "type": "link",
       "url": "/d/lmdeploy-dashboard/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&${instance:queryparam}",
       "targetBlank": false,
@@ -140,7 +140,7 @@
       },
       {
         "name": "store_role",
-        "label": "Store 角色",
+        "label": "Store Role",
         "type": "query",
         "datasource": {
           "type": "prometheus",
@@ -160,7 +160,7 @@
       },
       {
         "name": "operation",
-        "label": "单操作诊断",
+        "label": "Operation",
         "type": "query",
         "datasource": {
           "type": "prometheus",
@@ -184,7 +184,7 @@
     {
       "id": 1,
       "type": "row",
-      "title": "01   Store 总览   /   调用数按所选时间段累计，积压和带宽取区间末端",
+      "title": "01   Store Overview   /   RPC Counts over the Selected Range and Current Activity",
       "collapsed": false,
       "panels": [],
       "gridPos": {
@@ -197,8 +197,8 @@
     {
       "id": 2,
       "type": "stat",
-      "title": "RPC 总数",
-      "description": "Prometheus estimates the count over the selected time range with increase(). Grafana rounds the result. Scrape timing can affect the estimate. For exact counts, compare counter values at both boundaries.",
+      "title": "Total RPCs",
+      "description": "All completed Store RPCs, including timeouts and failures. Prometheus estimates the count over the selected time range with increase(). Grafana rounds the result. Scrape timing can affect the estimate. For exact counts, compare counter values at both boundaries.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -264,8 +264,8 @@
     {
       "id": 3,
       "type": "stat",
-      "title": "成功",
-      "description": "Prometheus estimates the count over the selected time range with increase(). Grafana rounds the result. Scrape timing can affect the estimate. For exact counts, compare counter values at both boundaries.",
+      "title": "Successful",
+      "description": "RPCs that completed successfully, including normal lookup misses. Prometheus estimates the count over the selected time range with increase(). Grafana rounds the result. Scrape timing can affect the estimate. For exact counts, compare counter values at both boundaries.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -331,8 +331,8 @@
     {
       "id": 4,
       "type": "stat",
-      "title": "部分失败",
-      "description": "Prometheus estimates the count over the selected time range with increase(). Grafana rounds the result. Scrape timing can affect the estimate. For exact counts, compare counter values at both boundaries.",
+      "title": "Partial",
+      "description": "RPC batches where only some keys failed. Prometheus estimates the count over the selected time range with increase(). Grafana rounds the result. Scrape timing can affect the estimate. For exact counts, compare counter values at both boundaries.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -398,8 +398,8 @@
     {
       "id": 5,
       "type": "stat",
-      "title": "全失败及超时",
-      "description": "Prometheus estimates the count over the selected time range with increase(). Grafana rounds the result. Scrape timing can affect the estimate. For exact counts, compare counter values at both boundaries.",
+      "title": "Failed RPCs",
+      "description": "RPC errors and timeouts. Partial failures are counted separately. Prometheus estimates the count over the selected time range with increase(). Grafana rounds the result. Scrape timing can affect the estimate. For exact counts, compare counter values at both boundaries.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -465,8 +465,8 @@
     {
       "id": 6,
       "type": "stat",
-      "title": "未完成逻辑操作",
-      "description": "",
+      "title": "In Flight",
+      "description": "Logical queries, loads and saves still in progress at the end of the selected range.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -531,8 +531,8 @@
     {
       "id": 7,
       "type": "stat",
-      "title": "有效载荷 · $window",
-      "description": "",
+      "title": "Bandwidth",
+      "description": "Successful payload bytes per second by operation over the last rolling window.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -597,7 +597,7 @@
     {
       "id": 8,
       "type": "row",
-      "title": "02   逻辑操作   /   每个查询、加载或保存操作计一次",
+      "title": "02   Logical Operations   /   Queries, Loads and Saves",
       "collapsed": false,
       "panels": [],
       "gridPos": {
@@ -610,8 +610,8 @@
     {
       "id": 9,
       "type": "timeseries",
-      "title": "提交量",
-      "description": "",
+      "title": "Operation Submission Rate",
+      "description": "Operations submitted per second. Each query, load or save counts once across ranks.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -685,8 +685,8 @@
     {
       "id": 10,
       "type": "timeseries",
-      "title": "完成量 · 全部终态",
-      "description": "",
+      "title": "Operation Completion Rate",
+      "description": "Logical operations reaching any terminal state per second, including errors, timeouts and cancellations.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -832,8 +832,8 @@
     {
       "id": 11,
       "type": "timeseries",
-      "title": "成功数 / $window",
-      "description": "四种终态互斥。Query 以客户端完成为准，正常未命中也属于成功。后台查询异常请对照 lookup_exists。",
+      "title": "Successful Operations / $window",
+      "description": "Each operation has one outcome. A cache miss is a successful query from the client's perspective. Check lookup_exists and lookup_probe for backend failures.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -979,8 +979,8 @@
     {
       "id": 12,
       "type": "timeseries",
-      "title": "失败数 / $window",
-      "description": "四种终态互斥。Query 以客户端完成为准，正常未命中也属于成功。后台查询异常请对照 lookup_exists。",
+      "title": "Failed Operations / $window",
+      "description": "Each operation has one outcome. A cache miss is a successful query from the client's perspective. Check lookup_exists and lookup_probe for backend failures.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1126,8 +1126,8 @@
     {
       "id": 13,
       "type": "timeseries",
-      "title": "超时数 / $window",
-      "description": "四种终态互斥。Query 以客户端完成为准，正常未命中也属于成功。后台查询异常请对照 lookup_exists。",
+      "title": "Timeouts / $window",
+      "description": "Each operation has one outcome. A cache miss is a successful query from the client's perspective. Check lookup_exists and lookup_probe for backend failures.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1273,8 +1273,8 @@
     {
       "id": 14,
       "type": "timeseries",
-      "title": "取消数 / $window",
-      "description": "四种终态互斥。Query 以客户端完成为准，正常未命中也属于成功。后台查询异常请对照 lookup_exists。",
+      "title": "Cancellations / $window",
+      "description": "Each operation has one outcome. A cache miss is a successful query from the client's perspective. Check lookup_exists and lookup_probe for backend failures.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1420,8 +1420,8 @@
     {
       "id": 15,
       "type": "timeseries",
-      "title": "逻辑耗时 · Avg",
-      "description": "Query 从提交到客户端完成。Load / Save 等到跨 rank 终态，取消和超时也记录实际等待。",
+      "title": "Operation Latency (Avg)",
+      "description": "Query latency runs from submission to client completion. Load and save latency ends when the operation finishes across ranks. Timeouts and cancellations include the time spent waiting.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1567,8 +1567,8 @@
     {
       "id": 16,
       "type": "timeseries",
-      "title": "逻辑耗时 · P50",
-      "description": "Query 从提交到客户端完成。Load / Save 等到跨 rank 终态，取消和超时也记录实际等待。",
+      "title": "Operation Latency (P50)",
+      "description": "Query latency runs from submission to client completion. Load and save latency ends when the operation finishes across ranks. Timeouts and cancellations include the time spent waiting.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1714,8 +1714,8 @@
     {
       "id": 17,
       "type": "timeseries",
-      "title": "逻辑耗时 · P90",
-      "description": "Query 从提交到客户端完成。Load / Save 等到跨 rank 终态，取消和超时也记录实际等待。",
+      "title": "Operation Latency (P90)",
+      "description": "Query latency runs from submission to client completion. Load and save latency ends when the operation finishes across ranks. Timeouts and cancellations include the time spent waiting.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1861,8 +1861,8 @@
     {
       "id": 18,
       "type": "timeseries",
-      "title": "逻辑耗时 · P95",
-      "description": "Query 从提交到客户端完成。Load / Save 等到跨 rank 终态，取消和超时也记录实际等待。",
+      "title": "Operation Latency (P95)",
+      "description": "Query latency runs from submission to client completion. Load and save latency ends when the operation finishes across ranks. Timeouts and cancellations include the time spent waiting.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -2008,8 +2008,8 @@
     {
       "id": 19,
       "type": "timeseries",
-      "title": "逻辑耗时 · P99",
-      "description": "Query 从提交到客户端完成。Load / Save 等到跨 rank 终态，取消和超时也记录实际等待。",
+      "title": "Operation Latency (P99)",
+      "description": "Query latency runs from submission to client completion. Load and save latency ends when the operation finishes across ranks. Timeouts and cancellations include the time spent waiting.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -2155,8 +2155,8 @@
     {
       "id": 20,
       "type": "timeseries",
-      "title": "未完成操作",
-      "description": "",
+      "title": "In-Flight Operations Over Time",
+      "description": "Number of logical operations still in progress by action.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -2230,8 +2230,8 @@
     {
       "id": 21,
       "type": "stat",
-      "title": "区间完成量 · 包含失败、取消和超时",
-      "description": "Prometheus estimates the count over the selected time range with increase(). Grafana rounds the result. Scrape timing can affect the estimate. For exact counts, compare counter values at both boundaries.",
+      "title": "Completed Operations over the Selected Range",
+      "description": "Includes successes, errors, cancellations and timeouts. Prometheus estimates the count over the selected time range with increase(). Grafana rounds the result. Scrape timing can affect the estimate. For exact counts, compare counter values at both boundaries.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -2323,7 +2323,7 @@
     {
       "id": 22,
       "type": "stat",
-      "title": "区间成功量",
+      "title": "Successful Operations over the Selected Range",
       "description": "Prometheus estimates the count over the selected time range with increase(). Grafana rounds the result. Scrape timing can affect the estimate. For exact counts, compare counter values at both boundaries.",
       "datasource": {
         "type": "prometheus",
@@ -2416,7 +2416,7 @@
     {
       "id": 23,
       "type": "row",
-      "title": "03   实际调用   /   查找、读取、保存查重与写入",
+      "title": "03   Worker RPCs   /   Lookups, Reads, Duplicate Checks and Writes",
       "collapsed": false,
       "panels": [],
       "gridPos": {
@@ -2429,8 +2429,8 @@
     {
       "id": 24,
       "type": "timeseries",
-      "title": "RPC 完成速率",
-      "description": "",
+      "title": "RPC Completion Rate",
+      "description": "Worker RPCs completed per second by operation. One logical operation can issue multiple RPCs.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -2504,8 +2504,8 @@
     {
       "id": 25,
       "type": "timeseries",
-      "title": "有效读写带宽 · Get 读 / Put 写",
-      "description": "只统计完整读出或确认写入的载荷。排除短读、失败对象和 exists 操作。网卡流量另计。",
+      "title": "Read and Write Bandwidth",
+      "description": "Payload bytes per second from complete reads and confirmed writes. Excludes short reads, failed objects, existence checks and network overhead.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -2579,8 +2579,8 @@
     {
       "id": 26,
       "type": "timeseries",
-      "title": "提交的 key",
-      "description": "",
+      "title": "Key Submission Rate",
+      "description": "Keys submitted to worker RPCs per second, grouped by operation.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -2654,8 +2654,8 @@
     {
       "id": 27,
       "type": "timeseries",
-      "title": "平均批量",
-      "description": "",
+      "title": "Average Batch Size",
+      "description": "Submitted keys divided by completed RPC batches in the rolling window.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -2698,7 +2698,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "suffix:keys/批",
+          "unit": "suffix:keys/batch",
           "min": 0,
           "noValue": "N/A",
           "color": {
@@ -2729,8 +2729,8 @@
     {
       "id": 28,
       "type": "timeseries",
-      "title": "RPC 耗时 · P95",
-      "description": "",
+      "title": "RPC Latency (P95)",
+      "description": "95th percentile of worker RPC duration by operation.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -2804,8 +2804,8 @@
     {
       "id": 29,
       "type": "timeseries",
-      "title": "异常调用占比",
-      "description": "",
+      "title": "RPC Failure Rate",
+      "description": "Share of completed RPCs with a partial failure, error or timeout.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -2880,8 +2880,8 @@
     {
       "id": 30,
       "type": "timeseries",
-      "title": "实际失败 key / 提交 key",
-      "description": "仅含明确可归因的失败 key。整批抛异常不虚构逐 key 结果。",
+      "title": "Key Failure Rate",
+      "description": "Keys with a confirmed failure divided by all submitted keys. Batch exceptions without individual results contribute no per-key failures.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -2956,8 +2956,8 @@
     {
       "id": 31,
       "type": "timeseries",
-      "title": "查询命中与保存查重 · key 口径",
-      "description": "",
+      "title": "Lookup Hits and Duplicate Keys on Save",
+      "description": "Share of submitted keys already present in Store during lookups or duplicate checks before a save.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3032,8 +3032,8 @@
     {
       "id": 50,
       "type": "timeseries",
-      "title": "成功处理的 key",
-      "description": "查找未命中属于正常回复。整批失败或回复长度不符时不推算成功数。",
+      "title": "Keys Processed Successfully",
+      "description": "Successful key results per second. Lookup misses are valid replies. Batch exceptions and replies with the wrong number of results provide no per-key success count.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3107,8 +3107,8 @@
     {
       "id": 51,
       "type": "timeseries",
-      "title": "部分失败调用占比",
-      "description": "",
+      "title": "Partial RPC Failure Rate",
+      "description": "Share of completed RPC batches with both successful and failed keys.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3183,7 +3183,7 @@
     {
       "id": 32,
       "type": "row",
-      "title": "04   单操作诊断   /   $operation",
+      "title": "04   Operation Details   /   $operation",
       "collapsed": false,
       "panels": [],
       "gridPos": {
@@ -3196,8 +3196,8 @@
     {
       "id": 33,
       "type": "timeseries",
-      "title": "$operation · RPC 分位数",
-      "description": "",
+      "title": "$operation · RPC Latency",
+      "description": "Mean latency and percentiles for the selected Store RPC over time.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3421,7 +3421,7 @@
     {
       "id": 34,
       "type": "heatmap",
-      "title": "$operation · 时间 × 耗时分布",
+      "title": "$operation · RPC Latency Distribution",
       "description": "Each cell shows the estimated sample count in a bucket over the rolling window. Grafana subtracts adjacent cumulative buckets. Empty cells have no samples.",
       "datasource": {
         "type": "prometheus",
@@ -3497,8 +3497,8 @@
     {
       "id": 35,
       "type": "timeseries",
-      "title": "$operation · 成功数 / $window",
-      "description": "",
+      "title": "$operation · Successful RPCs / $window",
+      "description": "RPC batches that completed successfully for the selected operation.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3507,7 +3507,7 @@
         {
           "refId": "A",
           "expr": "sum(increase(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\",status=\"ok\"}[$window]))",
-          "legendFormat": "成功",
+          "legendFormat": "Successful",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -3572,8 +3572,8 @@
     {
       "id": 36,
       "type": "timeseries",
-      "title": "$operation · 异常数 / $window",
-      "description": "",
+      "title": "$operation · RPC Failures / $window",
+      "description": "RPC batches grouped by failure status, including partial failures and timeouts.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3647,8 +3647,8 @@
     {
       "id": 37,
       "type": "timeseries",
-      "title": "$operation · 失败 key 错误码 / $window",
-      "description": "仅统计有明确结果的失败 key。-704 对象不存在，-800 传输失败，-901 RPC 超时。short_read 为短读，other_negative 为未识别负码。0 在 exists 中表示正常未命中。",
+      "title": "$operation · Failed Keys by Error Code / $window",
+      "description": "Counts only keys with an explicit failure result. Codes -704, -800 and -901 indicate a missing object, transfer failure and RPC timeout, respectively. short_read indicates an incomplete read. other_negative groups unknown negative codes. An existence check returning 0 is a normal miss.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3722,8 +3722,8 @@
     {
       "id": 38,
       "type": "bargauge",
-      "title": "$operation · 区间错误码分布",
-      "description": "仅统计有明确结果的失败 key。-704 对象不存在，-800 传输失败，-901 RPC 超时。short_read 为短读，other_negative 为未识别负码。0 在 exists 中表示正常未命中。Prometheus estimates the count over the selected time range with increase(). Grafana rounds the result. Scrape timing can affect the estimate. For exact counts, compare counter values at both boundaries.",
+      "title": "$operation · Error Code Counts over the Selected Range",
+      "description": "Counts only keys with an explicit failure result. Codes -704, -800 and -901 indicate a missing object, transfer failure and RPC timeout, respectively. short_read indicates an incomplete read. other_negative groups unknown negative codes. An existence check returning 0 is a normal miss. Prometheus estimates the count over the selected time range with increase(). Grafana rounds the result. Scrape timing can affect the estimate. For exact counts, compare counter values at both boundaries.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3793,8 +3793,8 @@
     {
       "id": 39,
       "type": "timeseries",
-      "title": "$operation · 异常批次主因 / $window",
-      "description": "一次调用只记一个原因。整批超时、SDK 异常、非法回复和混合错误分列。",
+      "title": "$operation · RPC Failures by Cause / $window",
+      "description": "Each failed batch has one primary cause. Timeouts, SDK exceptions, invalid replies and mixed errors appear separately.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3868,8 +3868,8 @@
     {
       "id": 40,
       "type": "bargauge",
-      "title": "$operation · 区间错误码占比",
-      "description": "分母为该操作的可归因失败 key 总数。无失败样本显示 N/A。",
+      "title": "$operation · Error Code Shares over the Selected Range",
+      "description": "Each code's share of all keys with an explicit failure result for this operation. Displays N/A when there are no failed keys.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3939,7 +3939,7 @@
     {
       "id": 41,
       "type": "row",
-      "title": "05   等待、回退与保存压力   /   所有操作",
+      "title": "05   Wait Times, Fallbacks and Save Backlog   /   All Operations",
       "collapsed": false,
       "panels": [],
       "gridPos": {
@@ -3952,8 +3952,8 @@
     {
       "id": 42,
       "type": "timeseries",
-      "title": "客户端、队列与 GPU ready 等待 P95",
-      "description": "lookup_client 从提交至查询完成，已包含后台调用耗时。队列和 GPU 等待只统计已有等待点。",
+      "title": "Client, Queue and GPU Wait Times (P95)",
+      "description": "lookup_client measures submission to query completion, including backend calls. Queue and GPU wait times cover the stages where the worker records a wait.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4040,8 +4040,8 @@
     {
       "id": 43,
       "type": "timeseries",
-      "title": "在途查询与 Worker 排队任务",
-      "description": "",
+      "title": "In-Flight Queries and Queued Worker Tasks",
+      "description": "Outstanding client lookups and tasks waiting in each worker queue.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4128,8 +4128,8 @@
     {
       "id": 44,
       "type": "timeseries",
-      "title": "加载回退 / $window",
-      "description": "",
+      "title": "Load Fallbacks / $window",
+      "description": "Loads that fell back to local processing, grouped by reason.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4203,8 +4203,8 @@
     {
       "id": 45,
       "type": "timeseries",
-      "title": "跳过保存 / $window",
-      "description": "",
+      "title": "Skipped Saves / $window",
+      "description": "Save operations skipped by the scheduler, grouped by reason.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4278,8 +4278,8 @@
     {
       "id": 46,
       "type": "timeseries",
-      "title": "成功发布的加载量",
-      "description": "",
+      "title": "Loaded Token Throughput",
+      "description": "Tokens successfully loaded and published per second in pools that support loads.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4288,7 +4288,7 @@
         {
           "refId": "A",
           "expr": "sum(rate(lmdeploy:external_prefix_cache_loaded_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])) and on() lmdeploy:mooncake_store_submitted_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",action=\"load\"}",
-          "legendFormat": "加载",
+          "legendFormat": "Loaded",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -4353,8 +4353,8 @@
     {
       "id": 47,
       "type": "timeseries",
-      "title": "保存持有的块引用",
-      "description": "",
+      "title": "Block References Pinned for Saves",
+      "description": "KV block references retained while save operations are pending.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4363,7 +4363,7 @@
         {
           "refId": "A",
           "expr": "sum(lmdeploy:mooncake_store_pinned_block_refs{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
-          "legendFormat": "块引用",
+          "legendFormat": "Block references",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -4428,8 +4428,8 @@
     {
       "id": 48,
       "type": "timeseries",
-      "title": "最后一次 Worker 快照距今",
-      "description": "",
+      "title": "Oldest Worker Snapshot",
+      "description": "Age of the oldest transfer metrics snapshot among selected workers.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4438,7 +4438,7 @@
         {
           "refId": "A",
           "expr": "max(time() - lmdeploy:transfer_metrics_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
-          "legendFormat": "最长",
+          "legendFormat": "Max age",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -4503,8 +4503,8 @@
     {
       "id": 49,
       "type": "timeseries",
-      "title": "Worker 采集失败 / $window",
-      "description": "",
+      "title": "Worker Metrics Collection Failures / $window",
+      "description": "Failed attempts to collect transfer metrics from the selected workers.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4513,7 +4513,7 @@
         {
           "refId": "A",
           "expr": "sum(increase(lmdeploy:transfer_metrics_poll_failures_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
-          "legendFormat": "失败",
+          "legendFormat": "Failures",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -4578,7 +4578,7 @@
     {
       "id": 52,
       "type": "row",
-      "title": "06   逻辑耗时分布   /   只读或只写池仅查看已启用的操作",
+      "title": "06   Latency by Operation   /   Available Operations in the Selected Pool",
       "collapsed": false,
       "panels": [],
       "gridPos": {
@@ -4591,8 +4591,8 @@
     {
       "id": 53,
       "type": "timeseries",
-      "title": "Query · 客户端",
-      "description": "",
+      "title": "Query Latency",
+      "description": "Time from submission to client completion, including queries that miss.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4816,8 +4816,8 @@
     {
       "id": 54,
       "type": "timeseries",
-      "title": "Load · 提交至终态",
-      "description": "",
+      "title": "Load Latency",
+      "description": "Time from load submission to a terminal outcome across ranks, including publication or rollback.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -5041,8 +5041,8 @@
     {
       "id": 55,
       "type": "timeseries",
-      "title": "Save · 提交至终态",
-      "description": "",
+      "title": "Save Latency",
+      "description": "Time from save submission to a terminal outcome across ranks. Each save ID contributes one sample.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -5266,8 +5266,8 @@
     {
       "id": 56,
       "type": "timeseries",
-      "title": "调度器待完成保存",
-      "description": "",
+      "title": "Pending Saves in the Scheduler",
+      "description": "Save operations that the scheduler is still tracking across the selected workers.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -5276,7 +5276,7 @@
         {
           "refId": "A",
           "expr": "sum(lmdeploy:mooncake_store_pending_saves{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
-          "legendFormat": "操作数",
+          "legendFormat": "Saves",
           "editorMode": "code",
           "instant": false,
           "range": true,
