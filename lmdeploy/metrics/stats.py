@@ -231,7 +231,8 @@ class RequestStats:
 
     @property
     def decode_time_interval(self) -> float:
-        """Decode phase from first output to API finish, including terminal delivery.
+        """Decode phase from first output to API finish, including terminal
+        delivery.
 
         Any preemptions during decode are included.
         """
@@ -239,7 +240,8 @@ class RequestStats:
 
     @property
     def token_generation_interval(self) -> float | None:
-        """Native first-to-last output interval for a completed request's TPOT."""
+        """Native first-to-last output interval for a completed request's
+        TPOT."""
         if (not self.invalid_token_time and self.generation_tokens > 1 and self.first_generation_time is not None
                 and self.lastest_token_time >= self.first_generation_time):
             return self.lastest_token_time - self.first_generation_time

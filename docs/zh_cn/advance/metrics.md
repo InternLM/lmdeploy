@@ -61,12 +61,12 @@ sum by (pd_group, pd_role, model_name) (
 
 每个 DP 端口只抓取一次。使用独立监控端口时不要同时抓取同一进程的 API 端口。示例 `lmdeploy/monitoring/prometheus.yaml` 默认标记单机 Hybrid。已有服务需要在 Prometheus 静态配置或服务发现中补齐标签。
 
-| 标签 | 用途 |
-| --- | --- |
-| `pd_group` | 部署组名。同一服务的 P、D 共用组名。不同服务、同模型的另一套部署或 Hybrid 使用独立组名 |
-| `pd_role` | `prefill`、`decode` 或 `hybrid`。看板只汇总有明确角色的目标 |
-| `pd_instance` | 池内短名，例如 `dp0`。保留原始 `instance` 的主机和端口 |
-| `model_name`、`engine` | 应用提供。保持同一 PD 部署的模型名一致 |
+| 标签                   | 用途                                                                                   |
+| ---------------------- | -------------------------------------------------------------------------------------- |
+| `pd_group`             | 部署组名。同一服务的 P、D 共用组名。不同服务、同模型的另一套部署或 Hybrid 使用独立组名 |
+| `pd_role`              | `prefill`、`decode` 或 `hybrid`。看板只汇总有明确角色的目标                            |
+| `pd_instance`          | 池内短名，例如 `dp0`。保留原始 `instance` 的主机和端口                                 |
+| `model_name`、`engine` | 应用提供。保持同一 PD 部署的模型名一致                                                 |
 
 例如，将分离部署的目标写入现有抓取任务的 `static_configs`。
 

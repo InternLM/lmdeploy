@@ -1,99 +1,100 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Common PromQL, layout and variable builders for the provisioned dashboards."""
+"""Common PromQL, layout and variable builders for the provisioned
+dashboards."""
 
 import json
 from pathlib import Path
 from string import ascii_uppercase
 
-DS = {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}
+DS = {'type': 'prometheus', 'uid': '${DS_PROMETHEUS}'}
 GROUP = 'pd_group="$pd_group"'
 MODEL = GROUP + ',model_name="$model_name"'
 SCOPE = GROUP + ',instance=~"$instance"'
 SCOPED_MODEL = SCOPE + ',model_name="$model_name"'
-INPUT = "prefill|hybrid"
-OUTPUT = "decode|hybrid"
-ALL = "prefill|decode|hybrid"
-POOL = "$pool"
-STORE = "$store_role"
-MAIN_UID = "lmdeploy-dashboard"
-STORE_UID = "lmdeploy-mooncake-store"
+INPUT = 'prefill|hybrid'
+OUTPUT = 'decode|hybrid'
+ALL = 'prefill|decode|hybrid'
+POOL = '$pool'
+STORE = '$store_role'
+MAIN_UID = 'lmdeploy-dashboard'
+STORE_UID = 'lmdeploy-mooncake-store'
 RANGE_COUNT_HELP = (
-    "Prometheus estimates the count over the selected time range with increase(). Grafana rounds the result. "
-    "Scrape timing can affect the estimate. For exact counts, compare counter values at both boundaries."
+    'Prometheus estimates the count over the selected time range with increase(). Grafana rounds the result. '
+    'Scrape timing can affect the estimate. For exact counts, compare counter values at both boundaries.'
 )
-WINDOW = "$window"
-INSTANCE = "{{pd_role}} · {{pd_instance}} · {{instance}}"
-GROUP_KEYS = "pd_group,pd_role,job,instance,model_name,engine"
-TARGET = "pd_group,pd_role,job,instance"
+WINDOW = '$window'
+INSTANCE = '{{pd_role}} · {{pd_instance}} · {{instance}}'
+GROUP_KEYS = 'pd_group,pd_role,job,instance,model_name,engine'
+TARGET = 'pd_group,pd_role,job,instance'
 COLOR = {
-    "Avg": "gray",
-    "P50": "blue",
-    "P90": "purple",
-    "P95": "orange",
-    "P99": "red",
-    "Query": "purple",
-    "Load": "blue",
-    "Save": "green",
-    "Local": "blue",
-    "Store": "purple",
-    "Store (conditional)": "purple",
-    "Overall": "green",
-    "prefill": "blue",
-    "decode": "green",
-    "hybrid": "purple",
+    'Avg': 'gray',
+    'P50': 'blue',
+    'P90': 'purple',
+    'P95': 'orange',
+    'P99': 'red',
+    'Query': 'purple',
+    'Load': 'blue',
+    'Save': 'green',
+    'Local': 'blue',
+    'Store': 'purple',
+    'Store (conditional)': 'purple',
+    'Overall': 'green',
+    'prefill': 'blue',
+    'decode': 'green',
+    'hybrid': 'purple',
 }
 
 
-def selector(name, role=ALL, extra=""):
+def selector(name, role=ALL, extra=''):
     match = SCOPED_MODEL + f',pd_role=~"{role}"'
     if extra:
-        match += "," + extra
-    return "lmdeploy:" + name + "{" + match + "}"
+        match += ',' + extra
+    return 'lmdeploy:' + name + '{' + match + '}'
 
 
-def aggregate(expr, by="", op="sum"):
-    return (f"{op} by ({by})" if by else op) + f"({expr})"
+def aggregate(expr, by='', op='sum'):
+    return (f'{op} by ({by})' if by else op) + f'({expr})'
 
 
-def rate(name, role=ALL, extra="", by="", *, count=False, window=WINDOW, at_end=False):
-    fn = "increase" if count else "rate"
-    anchor = " @ end()" if at_end else ""
-    return aggregate(f"{fn}({selector(name, role, extra)}[{window}]{anchor})", by)
+def rate(name, role=ALL, extra='', by='', *, count=False, window=WINDOW, at_end=False):
+    fn = 'increase' if count else 'rate'
+    anchor = ' @ end()' if at_end else ''
+    return aggregate(f'{fn}({selector(name, role, extra)}[{window}]{anchor})', by)
 
 
 def ratio(numerator, denominator):
-    return f"({numerator}) / (({denominator}) > 0)"
+    return f'({numerator}) / (({denominator}) > 0)'
 
 
-def quantile(name, role, p, extra="", by="", window=WINDOW):
-    buckets = rate(name + "_bucket", role, extra, "le," + by if by else "le", window=window)
-    return f"histogram_quantile({p / 100}, {buckets})"
+def quantile(name, role, p, extra='', by='', window=WINDOW):
+    buckets = rate(name + '_bucket', role, extra, 'le,' + by if by else 'le', window=window)
+    return f'histogram_quantile({p / 100}, {buckets})'
 
 
-def mean(name, role, extra="", window=WINDOW):
-    return ratio(rate(name + "_sum", role, extra, window=window), rate(name + "_count", role, extra, window=window))
+def mean(name, role, extra='', window=WINDOW):
+    return ratio(rate(name + '_sum', role, extra, window=window), rate(name + '_count', role, extra, window=window))
 
 
 def healthy(expr, role):
-    live = "up{" + SCOPE + f',pd_role=~"{role}"}}'
-    stamp = selector("scheduler_last_update_timestamp_seconds", role)
-    return f"({expr}) and on ({TARGET}) ({live} == 1) and on ({GROUP_KEYS}) ((time() - {stamp}) < 45)"
+    live = 'up{' + SCOPE + f',pd_role=~"{role}"}}'
+    stamp = selector('scheduler_last_update_timestamp_seconds', role)
+    return f'({expr}) and on ({TARGET}) ({live} == 1) and on ({GROUP_KEYS}) ((time() - {stamp}) < 45)'
 
 
 def query_var(name, label, expr, *, all_values=False, sort=1):
     return dict(
         name=name,
         label=label,
-        type="query",
+        type='query',
         datasource=DS,
         refresh=2,
         sort=sort,
         definition=expr,
-        query=dict(query=expr, refId="StandardVariableQuery"),
+        query=dict(query=expr, refId='StandardVariableQuery'),
         options=[],
         includeAll=all_values,
         multi=False,
-        **(dict(allValue=".*", current={"text": "All", "value": "$__all"}) if all_values else {"current": {}}),
+        **(dict(allValue='.*', current={'text': 'All', 'value': '$__all'}) if all_values else {'current': {}}),
     )
 
 
@@ -101,16 +102,16 @@ def instance_variable():
     # Keep the address as the URL value. Rank names repeat across roles and hosts.
     targets = f'lmdeploy:num_requests_running{{{MODEL},pd_role=~"{ALL}"}}'
     query = (
-        f"query_result(label_join(max by (pd_role, pd_instance, instance) (max_over_time({targets}[$__range])), "
+        f'query_result(label_join(max by (pd_role, pd_instance, instance) (max_over_time({targets}[$__range])), '
         '"dp_choice", " · ", "pd_role", "pd_instance", "instance"))'
     )
-    var = query_var("instance", "DP Instance", query, all_values=True)
+    var = query_var('instance', 'DP Instance', query, all_values=True)
     var.update(
         multi=True,
         regex='/dp_choice="(?<text>[^"]* · (?<value>[^"]+))"/',
         description=(
-            "Filter all panels by role, data parallel rank and scrape address. All instances are selected by default. "
-            "Select both Prefill and Decode instances to see both stages."
+            'Filter all panels by role, data parallel rank and scrape address. All instances are selected by default. '
+            'Select both Prefill and Decode instances to see both stages.'
         ),
     )
     return var
@@ -121,27 +122,27 @@ def choices(name, label, values):
     return dict(
         name=name,
         label=label,
-        type="custom",
+        type='custom',
         options=options,
         current=options[0],
-        query=", ".join(k if k == v else f"{k} : {v}" for k, v in values.items()),
+        query=', '.join(k if k == v else f'{k} : {v}' for k, v in values.items()),
     )
 
 
 def dashboard_url(uid, *, keep_instance=True):
-    variables = ["DS_PROMETHEUS", "pd_group", "model_name", "window"]
+    variables = ['DS_PROMETHEUS', 'pd_group', 'model_name', 'window']
     if keep_instance:
-        variables.append("instance")
+        variables.append('instance')
     return (
-        "/d/"
+        '/d/'
         + uid
-        + "/lmdeploy?from=${__from}&to=${__to}&"
-        + "&".join("${" + var + ":queryparam}" for var in variables)
+        + '/lmdeploy?from=${__from}&to=${__to}&'
+        + '&'.join('${' + var + ':queryparam}' for var in variables)
     )
 
 
-def link(title, uid, extra=""):
-    return dict(title=title, type="link", url=dashboard_url(uid) + extra, targetBlank=False, icon="external link")
+def link(title, uid, extra=''):
+    return dict(title=title, type='link', url=dashboard_url(uid) + extra, targetBlank=False, icon='external link')
 
 
 class Dashboard:
@@ -152,20 +153,20 @@ class Dashboard:
         self.links = []
         self.variables = [
             dict(
-                name="DS_PROMETHEUS",
-                label="Prometheus",
-                type="datasource",
-                query="prometheus",
+                name='DS_PROMETHEUS',
+                label='Prometheus',
+                type='datasource',
+                query='prometheus',
                 refresh=1,
                 current={},
                 options=[],
             ),
             query_var(
-                "pd_group", "Deployment", f'label_values(lmdeploy:num_requests_running{{pd_role=~"{ALL}"}}, pd_group)'
+                'pd_group', 'Deployment', f'label_values(lmdeploy:num_requests_running{{pd_role=~"{ALL}"}}, pd_group)'
             ),
-            query_var("model_name", "Model", f"label_values(lmdeploy:num_requests_running{{{GROUP}}}, model_name)"),
+            query_var('model_name', 'Model', f'label_values(lmdeploy:num_requests_running{{{GROUP}}}, model_name)'),
             instance_variable(),
-            choices("window", "Rate Window", {v: v for v in ("5m", "1m", "15m")}),
+            choices('window', 'Rate Window', {v: v for v in ('5m', '1m', '15m')}),
         ]
         self.data = dict(
             uid=uid,
@@ -175,24 +176,24 @@ class Dashboard:
             graphTooltip=1,
             schemaVersion=39,
             version=0,
-            tags=["LMDeploy", "inference"],
-            timezone="browser",
-            refresh="15s",
-            time={"from": "now-1h", "to": "now"},
+            tags=['LMDeploy', 'inference'],
+            timezone='browser',
+            refresh='15s',
+            time={'from': 'now-1h', 'to': 'now'},
             links=self.links,
-            timepicker=dict(refresh_intervals=["15s", "30s", "1m", "5m"]),
+            timepicker=dict(refresh_intervals=['15s', '30s', '1m', '5m']),
             templating=dict(list=self.variables),
             panels=self.panels,
             annotations=dict(
                 list=[
                     dict(
                         builtIn=1,
-                        datasource=dict(type="grafana", uid="-- Grafana --"),
+                        datasource=dict(type='grafana', uid='-- Grafana --'),
                         enable=True,
                         hide=True,
-                        iconColor="rgba(0,211,255,1)",
-                        name="Annotations & Alerts",
-                        type="dashboard",
+                        iconColor='rgba(0,211,255,1)',
+                        name='Annotations & Alerts',
+                        type='dashboard',
                     )
                 ]
             ),
@@ -214,7 +215,7 @@ class Dashboard:
 
     def row(self, pid, title):
         self.panels.append(
-            dict(id=pid, type="row", title=title, collapsed=False, panels=[], gridPos=self._position(pid, 24, 1))
+            dict(id=pid, type='row', title=title, collapsed=False, panels=[], gridPos=self._position(pid, 24, 1))
         )
 
     def panel(
@@ -222,92 +223,92 @@ class Dashboard:
         pid,
         title,
         queries,
-        unit="short",
+        unit='short',
         *,
-        kind="timeseries",
+        kind='timeseries',
         w=12,
         h=8,
-        desc="",
+        desc='',
         links=None,
         instant=False,
         maximum=None,
         decimals=None,
         data_links=None,
-        heatmap_scheme="Blues",
+        heatmap_scheme='Blues',
     ):
         if isinstance(queries, str):
-            queries = [("", queries)]
-        instant = instant or kind in ("stat", "bargauge")
+            queries = [('', queries)]
+        instant = instant or kind in ('stat', 'bargauge')
         targets = [
             dict(
                 refId=key,
                 expr=expr,
                 legendFormat=legend,
-                editorMode="code",
+                editorMode='code',
                 instant=instant,
                 range=not instant,
                 datasource=DS,
-                format="heatmap" if kind == "heatmap" else "time_series",
+                format='heatmap' if kind == 'heatmap' else 'time_series',
             )
             for key, (legend, expr) in zip(ascii_uppercase, queries)
         ]
         defaults = dict(
             # Heatmap cells contain sample counts. Only the bucket axis carries the measured unit.
-            unit="none" if kind == "heatmap" else unit,
+            unit='none' if kind == 'heatmap' else unit,
             min=0,
-            noValue="N/A",
-            color=dict(mode="palette-classic"),
-            thresholds=dict(mode="absolute", steps=[dict(value=None, color="green")]),
+            noValue='N/A',
+            color=dict(mode='palette-classic'),
+            thresholds=dict(mode='absolute', steps=[dict(value=None, color='green')]),
         )
         if decimals is not None:
-            defaults["decimals"] = decimals
-        if maximum is not None or unit == "percentunit":
-            defaults["max"] = maximum if maximum is not None else 1
+            defaults['decimals'] = decimals
+        if maximum is not None or unit == 'percentunit':
+            defaults['max'] = maximum if maximum is not None else 1
         if data_links:
-            defaults["links"] = data_links
+            defaults['links'] = data_links
         overrides = []
-        if kind == "timeseries":
-            defaults["custom"] = dict(
+        if kind == 'timeseries':
+            defaults['custom'] = dict(
                 lineWidth=2,
                 fillOpacity=4,
-                showPoints="never",
+                showPoints='never',
                 spanNulls=False,
-                lineInterpolation="linear",
-                drawStyle="line",
+                lineInterpolation='linear',
+                drawStyle='line',
                 axisCenteredZero=False,
             )
             for legend, _ in queries:
                 if legend in COLOR:
-                    properties = [dict(id="color", value=dict(mode="fixed", fixedColor=COLOR[legend]))]
-                    if legend in ("Avg", "P50", "P90"):
-                        properties.append(dict(id="custom.lineWidth", value=1))
-                    if legend == "P90":
-                        properties.append(dict(id="custom.lineStyle", value=dict(fill="dash", dash=[6, 4])))
-                    overrides.append(dict(matcher=dict(id="byName", options=legend), properties=properties))
+                    properties = [dict(id='color', value=dict(mode='fixed', fixedColor=COLOR[legend]))]
+                    if legend in ('Avg', 'P50', 'P90'):
+                        properties.append(dict(id='custom.lineWidth', value=1))
+                    if legend == 'P90':
+                        properties.append(dict(id='custom.lineStyle', value=dict(fill='dash', dash=[6, 4])))
+                    overrides.append(dict(matcher=dict(id='byName', options=legend), properties=properties))
             options = dict(
-                legend=dict(calcs=["lastNotNull"], displayMode="list", placement="bottom", showLegend=True),
-                tooltip=dict(mode="multi", sort="desc"),
+                legend=dict(calcs=['lastNotNull'], displayMode='list', placement='bottom', showLegend=True),
+                tooltip=dict(mode='multi', sort='desc'),
             )
-        elif kind == "heatmap":
+        elif kind == 'heatmap':
             options = dict(
                 calculate=False,
                 cellGap=1,
-                color=dict(mode="scheme", scheme=heatmap_scheme, scale="exponential", exponent=0.5, steps=64, min=0),
-                yAxis=dict(unit=unit, axisPlacement="left"),
+                color=dict(mode='scheme', scheme=heatmap_scheme, scale='exponential', exponent=0.5, steps=64, min=0),
+                yAxis=dict(unit=unit, axisPlacement='left'),
                 legend=dict(show=True),
-                tooltip=dict(mode="single", yHistogram=True, showColorScale=True),
+                tooltip=dict(mode='single', yHistogram=True, showColorScale=True),
             )
         else:
             options = dict(
-                reduceOptions=dict(values=False, calcs=["lastNotNull"], fields=""),
-                orientation="horizontal",
-                textMode="auto",
-                colorMode="none",
-                graphMode="none",
-                justifyMode="auto",
+                reduceOptions=dict(values=False, calcs=['lastNotNull'], fields=''),
+                orientation='horizontal',
+                textMode='auto',
+                colorMode='none',
+                graphMode='none',
+                justifyMode='auto',
             )
-            if kind == "bargauge":
-                options.update(displayMode="basic", showUnfilled=True, valueMode="text", namePlacement="left")
+            if kind == 'bargauge':
+                options.update(displayMode='basic', showUnfilled=True, valueMode='text', namePlacement='left')
         self.panels.append(
             dict(
                 id=pid,
@@ -323,27 +324,27 @@ class Dashboard:
             )
         )
 
-    def stat(self, pid, title, expr, unit="short", **kwargs):
-        self.panel(pid, title, expr, unit, kind="stat", w=4, h=4, **kwargs)
+    def stat(self, pid, title, expr, unit='short', **kwargs):
+        self.panel(pid, title, expr, unit, kind='stat', w=4, h=4, **kwargs)
 
-    def latency(self, pid, title, name, role, extra="", unit="s", **kwargs):
-        curves = [("Avg", mean(name, role, extra))]
-        curves.extend((f"P{p}", quantile(name, role, p, extra)) for p in (50, 90, 95, 99))
+    def latency(self, pid, title, name, role, extra='', unit='s', **kwargs):
+        curves = [('Avg', mean(name, role, extra))]
+        curves.extend((f'P{p}', quantile(name, role, p, extra)) for p in (50, 90, 95, 99))
         self.panel(pid, title, curves, unit, **kwargs)
 
-    def heatmap(self, pid, title, name, role, extra="", unit="s", scheme="Blues"):
-        expr = rate(name + "_bucket", role, extra, "le", count=True)
+    def heatmap(self, pid, title, name, role, extra='', unit='s', scheme='Blues'):
+        expr = rate(name + '_bucket', role, extra, 'le', count=True)
         self.panel(
             pid,
             title,
-            [("{{le}}", expr)],
+            [('{{le}}', expr)],
             unit,
-            kind="heatmap",
+            kind='heatmap',
             heatmap_scheme=scheme,
-            desc="Each cell shows the estimated sample count in a bucket over the rolling window. "
-            "Grafana subtracts adjacent cumulative buckets. Empty cells have no samples.",
+            desc='Each cell shows the estimated sample count in a bucket over the rolling window. '
+            'Grafana subtracts adjacent cumulative buckets. Empty cells have no samples.',
         )
 
     def save(self, filename):
-        path = Path(__file__).parent / "dashboards" / "json" / filename
-        path.write_text(json.dumps(self.data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        path = Path(__file__).parent / 'dashboards' / 'json' / filename
+        path.write_text(json.dumps(self.data, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')

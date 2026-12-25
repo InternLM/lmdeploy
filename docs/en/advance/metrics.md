@@ -68,12 +68,12 @@ Both dashboards use a rolling five-minute window by default. Use **Rate Window**
 
 Scrape each DP process once. Use either its dedicated monitoring port or its API port. The sample `lmdeploy/monitoring/prometheus.yaml` labels a single Hybrid process. Add the following target labels to existing static configurations or service discovery.
 
-| Label | Purpose |
-| --- | --- |
-| `pd_group` | One name per deployment. Use the same name for the Prefill and Decode pools of a service. Use a separate name for another deployment of that model, including Hybrid |
-| `pd_role` | Set to `prefill`, `decode` or `hybrid`. The dashboards only aggregate explicitly labeled roles |
-| `pd_instance` | A short pool-local name such as `dp0`. Keep the host and port in `instance` |
-| `model_name`, `engine` | Supplied by LMDeploy. Use the same model name on both sides of PD |
+| Label                  | Purpose                                                                                                                                                              |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pd_group`             | One name per deployment. Use the same name for the Prefill and Decode pools of a service. Use a separate name for another deployment of that model, including Hybrid |
+| `pd_role`              | Set to `prefill`, `decode` or `hybrid`. The dashboards only aggregate explicitly labeled roles                                                                       |
+| `pd_instance`          | A short pool-local name such as `dp0`. Keep the host and port in `instance`                                                                                          |
+| `model_name`, `engine` | Supplied by LMDeploy. Use the same model name on both sides of PD                                                                                                    |
 
 A split deployment can use the following targets in the existing scrape job.
 

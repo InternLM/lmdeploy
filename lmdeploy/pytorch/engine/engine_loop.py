@@ -895,7 +895,8 @@ class EngineLoop:
         task.add_done_callback(self._pd_receive_tasks.discard)
 
     async def _timed_migrate(self, batch, owner):
-        """Time the executor call itself, excluding later lease RPCs and polling."""
+        """Time the executor call itself, excluding later lease RPCs and
+        polling."""
         start = time.monotonic()
         try:
             results = await self.executor.migrate(batch)
@@ -1129,7 +1130,8 @@ class EngineLoop:
                     pass
 
     async def _transfer_metrics_loop(self):
-        """Collect even on idle workers and lookup misses without a subsequent forward."""
+        """Collect even on idle workers and lookup misses without a subsequent
+        forward."""
         metrics = self.scheduler.metrics
         metrics.inc('transfer_metrics_poll_failures_total', 0)
         while not self.stop_event.is_set():

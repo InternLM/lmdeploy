@@ -1,5 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""CPU-only Mooncake Store instrumentation. No SDK or device imports."""
+"""CPU-only Mooncake Store instrumentation.
+
+No SDK or device imports.
+"""
 import time
 from collections import Counter
 
@@ -45,7 +48,8 @@ class StoreMetrics(EngineMetrics):
 
 
 class StoreOperation:
-    """A terminal latch shared with future callbacks, rollback and worker drain."""
+    """A terminal latch shared with future callbacks, rollback and worker
+    drain."""
 
     def __init__(self, metrics, action):
         self.metrics = metrics

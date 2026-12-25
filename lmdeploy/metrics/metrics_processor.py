@@ -41,7 +41,8 @@ class MetricsProcessor:
 
     @contextmanager
     def handle_wait(self):
-        """Track successful acquisition latency and remove cancelled waiters."""
+        """Track successful acquisition latency and remove cancelled
+        waiters."""
         log = self._prometheus()
         if not log:
             yield

@@ -1786,7 +1786,8 @@ class BaseModelAgent:
         self.shutdown_kv_connector()
 
     def get_transfer_metrics(self):
-        """Snapshot counters and queue sizes without synchronizing any device."""
+        """Snapshot counters and queue sizes without synchronizing any
+        device."""
         worker = getattr(self.kv_connector, 'connector_worker', None)
         snapshot = None
         if worker is not None and worker.metrics:

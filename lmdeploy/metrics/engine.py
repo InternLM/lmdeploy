@@ -1,8 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Bounded CPU-only aggregates shared by paging and executor processes.
 
-A poll copies cumulative data. Scrapes never contact a worker, and health
-polls never consume events. Only the API process needs prometheus_client.
+A poll copies cumulative data. Scrapes never contact a worker, and health polls never consume events. Only the API
+process needs prometheus_client.
 """
 import math
 from bisect import bisect_left
@@ -24,7 +24,10 @@ def _bounds(name):
 
 
 class EngineMetrics:
-    """One writer group per scheduler or worker. Labels must be bounded enums."""
+    """One writer group per scheduler or worker.
+
+    Labels must be bounded enums.
+    """
 
     def __init__(self):
         self._lock = RLock()
@@ -47,7 +50,8 @@ class EngineMetrics:
             self._gauges[name, tuple(labels.items())] = value
 
     def init_histogram(self, name, **labels):
-        """Expose a zero baseline before the first observation of a supported operation."""
+        """Expose a zero baseline before the first observation of a supported
+        operation."""
         with self._lock:
             self._histograms.setdefault((name, tuple(labels.items())), [0] * (len(_bounds(name)) + 1))
 
@@ -72,7 +76,8 @@ class EngineMetrics:
 
 
 class EngineCollector:
-    """Merge snapshots by source before aggregating ranks, including restarts."""
+    """Merge snapshots by source before aggregating ranks, including
+    restarts."""
 
     _name = 'lmdeploy:engine_metrics'
 

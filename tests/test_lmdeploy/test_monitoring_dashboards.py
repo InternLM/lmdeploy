@@ -1,5 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Dashboard contract tests. Install promtool on PATH for PromQL replay."""
+"""Dashboard contract tests.
+
+Install promtool on PATH for PromQL replay.
+"""
 import importlib
 import json
 import re
