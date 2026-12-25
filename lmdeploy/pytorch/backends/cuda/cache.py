@@ -32,6 +32,8 @@ class CudaBlockCacheCopy(BlockCacheCopy):
 class CudaCacheBackend(DefaultCacheBackend):
     """Select default layouts and CUDA-local cache primitives."""
 
+    supports_decode_snapshots = True
+
     @classmethod
     def build_block_copy(cls, allocation: CacheAllocation, num_logical_blocks: int,
                          pages_per_block: int):

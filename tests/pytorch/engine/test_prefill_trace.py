@@ -9,7 +9,8 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import torch
 
-from lmdeploy.pytorch.engine.engine_loop import EngineLoop
+from lmdeploy.pytorch.disagg.config import EngineRole
+from lmdeploy.pytorch.engine.engine_loop import EngineLoop, EngineLoopConfig
 from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync
 from lmdeploy.pytorch.engine.model_agent import BatchedOutputs
 from lmdeploy.pytorch.messages import MessageStatus
@@ -141,7 +142,7 @@ def test_prefetched_decode_preemption_keeps_accounting_until_output_accepted(mon
     native = BatchedOutputs(next_token_ids=torch.tensor([1]), stopped=torch.tensor([False]),
                             new_token_timestamp=10)
     loop = EngineLoop.__new__(EngineLoop)
-    loop.config = NS(num_speculative_tokens=3, enable_metrics=False)
+    loop.config = EngineLoopConfig(role=EngineRole.Hybrid, num_speculative_tokens=3)
     loop.seq_strategy = NS(update_running=lambda **kwargs: None)
     loop.scheduler = NS(update_connector_output=lambda output: None,
                         cache_routed_experts=lambda seqs: None,
@@ -206,7 +207,7 @@ def test_native_output_retains_summary_until_api_read(monkeypatch, enabled, term
             seq.status = MessageStatus.STOPPED
 
     loop = EngineLoop.__new__(EngineLoop)
-    loop.config = NS(num_speculative_tokens=None, enable_metrics=metrics_enabled)
+    loop.config = EngineLoopConfig(role=EngineRole.Hybrid, enable_metrics=metrics_enabled)
     loop.seq_strategy = NS(update_running=update_running)
     loop.scheduler = NS(cache_routed_experts=lambda seqs: None)
     native_output = BatchedOutputs(next_token_ids=torch.tensor([1]), stopped=torch.tensor([terminal]),

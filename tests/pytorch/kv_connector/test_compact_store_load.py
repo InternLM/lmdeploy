@@ -401,3 +401,48 @@ def test_pressure_load_failure_or_cancel_keeps_lease_until_all_ranks(setup_load,
     else:
         assert paging.schedule(is_prefill=True).running == [seq]
         assert store.client.lookup.call_count == 1
+
+
+@pytest.mark.parametrize('retry_succeeds', [False, True])
+def test_strict_publication_retry_releases_all_ranks_and_reprobes_once(setup_load, retry_succeeds, monkeypatch):
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch import envs
+    from lmdeploy.pytorch.kv_connector.mooncake.store.data import MooncakeStoreKeyMetadata
+    from lmdeploy.pytorch.kv_connector.mooncake.store.worker import MooncakeStoreWorker
+
+    monkeypatch.setattr(envs, 'mooncake_store_selective_lease', True)
+    paging, store = setup_load(apc=True, role='kv_both')
+    worker = object.__new__(MooncakeStoreWorker)
+    worker._cache_config = store._cache_config
+    worker.tp_size, worker.tp_rank, worker.global_rank = 2, 0, 0
+    worker._store_routes = False
+    worker.key_metadata = MooncakeStoreKeyMetadata('test', '', 2, 16, state_schema='compact-state-v1:' + 'a' * 64,
+                                                  tagged_shards=True)
+    probe = Mock(side_effect=lambda keys, **kwargs: [1] * len(keys))
+    worker.store = SimpleNamespace(batch_is_exist=lambda keys: [1] * len(keys), batch_probe_key=probe)
+    store.client.lookup.side_effect = lambda rid, length, hashes, **kwargs: worker.lookup(
+        length, hashes, recompute_blocks=kwargs.get('recompute_blocks', 0))
+    seq = paging.add_session(0).add_sequence(torch.arange(201))
+    rid = seq.seq_id
+    aggregator = KVConnectorOutputAggregator(2)
+    for attempt, boundary in enumerate([192, 128]):
+        assert not paging.schedule(is_prefill=True).running
+        (load,) = paging.build_connector_meta([]).load_requests
+        assert load.remote_block_count * 16 == boundary
+        failure = attempt == 0 or not retry_succeeds
+        rank = KVConnectorOutput(finished_receiving={rid}, failed_receiving={rid} if failure else set(),
+                                 state_publication_mismatches={rid} if failure else set())
+        paging.update_connector_output(aggregator.aggregate([rank, None]))
+        assert seq.status == MessageStatus.WAITING_FOR_REMOTE_KVS
+        assert store.num_state_publication_mismatches == attempt
+        paging.update_connector_output(aggregator.aggregate([None, KVConnectorOutput(finished_receiving={rid})]))
+    assert [len(call.args[0]) for call in probe.call_args_list] == [6, 4]
+    assert probe.call_args.args[0] == probe.call_args_list[0].args[0][:4]
+    assert probe.call_args.kwargs == dict(policy='LastHitOnly', candidate_size=2)
+    assert store.num_state_publication_mismatches == (1 if retry_succeeds else 2)
+    assert seq.num_history_ids == (128 if retry_succeeds else 0)
+    assert paging.schedule(is_prefill=True).running == [seq]
+    assert store.client.lookup.call_count == 2
+    paging.end_session(0)
+    assert not store._retry_limits and not store._state_publication_mismatches

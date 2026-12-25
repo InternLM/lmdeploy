@@ -25,12 +25,13 @@ This feature is independent of prefill/decode disaggregation. See
   the store asynchronously. On a hit, the matched blocks are loaded directly into
   GPU blocks over RDMA without a host copy, and prefill computes only the
   unmatched suffix.
-- **Asynchronous publication.** Prefill publishes completed blocks in the
-  background. Decode publishes only at configured decode checkpoints
-  (`prefix_cache_decode_save_first` and `prefix_cache_decode_state_interval`,
-  hybrid models only); with their defaults, generated tokens are not published.
-  Saves do not block inference; when the store or its transfer credits are slower
-  than the engine, the save is skipped and can be retried by a later checkpoint.
+- **Asynchronous writes.** The engine writes complete KV cache blocks to
+  Mooncake Store in the background while inference continues. By default,
+  it saves only the prefill cache. For hybrid attention models with decode
+  checkpoints enabled, you can save the decode cache at each checkpoint or
+  once when the turn finishes normally. If the engine reaches its limit on
+  concurrent writes, it skips the current save. When saving a later checkpoint,
+  it can include complete KV blocks skipped earlier.
 - **Hybrid attention.** Models with linear-attention layers need more than
   full-attention KV blocks to resume a prefix. The connector stores the attention
   KV blocks together with the corresponding recurrent and convolution states at a
@@ -162,6 +163,78 @@ independent of the store and may be omitted when MTP is not used.
 | `kv_consumer` | Load matched blocks; do not publish          |
 | `kv_both`     | Publish and load; use this for a shared pool |
 
+**Can the engine reuse state added later by another request?** Yes, by default.
+Suppose request A saves the full-attention (FA) KV blocks for the first 2048
+tokens. Request B later saves the missing state at token 2048 for the same
+prefix. LMDeploy uses a publication ID (`publication_id`) to track the origin
+of cached data. In this example, A's KV blocks and B's state have different IDs.
+
+For hybrid attention models, set `LMDEPLOY_MOONCAKE_STORE_STRICT_STATE_PUBLICATION`
+on workers that read from the store (`kv_consumer` or `kv_both`) to control this behavior.
+
+- `0` (default) allows the engine to combine A's KV blocks with B's state and
+  resume at token 2048.
+- `1` (strict) requires the state and the last KV block of the prefix to have
+  the same publication ID. Earlier KV blocks can have different IDs. In this
+  example, the engine rolls back the load and looks up a shorter prefix once.
+  If selective leases are enabled, this lookup renews the lease on the newly
+  selected state. If the lookup misses or the
+  load fails, the engine checks the local cache and recomputes the missing
+  tokens. The scheduler counts publication ID mismatches separately.
+
+LMDeploy stores publication IDs with the KV blocks and state only when using
+the compact state cache layout. The legacy layout omits these IDs. For hybrid
+readers using the legacy layout, keep the default value of `0`. Setting it to
+`1` causes the worker to fail at startup. Pure FA models and write-only workers
+(`kv_producer`) do not need this check.
+
+Both modes validate read sizes. When the data carries publication IDs, both
+modes also check that TP ranks agree on each object's ID and that R3 routing
+data, if enabled, matches the ID of the corresponding KV block.
+With the default setting, restoring a state produced with a different prefill
+chunk size can change logits, expert routing, and generated tokens. Use
+strict mode if you need to reject such cross-publication restores. Even with
+matching IDs, changing the prefill chunk size can affect numerical results.
+LMDeploy forwards this setting to Ray workers. Switching modes preserves
+the store keys and data format.
+
+**Selective state leases** are enabled by default for hybrid attention models
+(`LMDEPLOY_MOONCAKE_STORE_SELECTIVE_LEASE=1`). Each lookup renews the lease only
+on the complete state checkpoint that can restore the longest prefix. To renew
+leases on all matching state candidates, set the variable to `0` on the reader.
+LMDeploy forwards this setting to Ray workers.
+
+Selective leases require a Mooncake client and master that support
+`batch_probe_key` with `LastHitOnly` (available in Mooncake v0.3.14). If the
+client lacks `batch_probe_key`, the reader fails at startup. Upgrade Mooncake
+or disable selective leases. If an older client exposes the method but rejects
+the policy arguments, the worker warns once and uses `batch_is_exist` to renew
+leases on all matching state candidates.
+
+1. One `batch_is_exist` call checks candidate FA blocks and optional expert
+   routes. It renews all existing keys in the batch, including GPU hits and
+   blocks beyond a gap in the prefix.
+2. The worker limits state checkpoints to the contiguous FA prefix after MTP
+   rewind and route checks. If any candidates remain, it orders them by
+   increasing prefix length and places each checkpoint's shard keys together
+   in TP rank order. It passes the entire list to `batch_probe_key` in one
+   call with `policy='LastHitOnly'` and `candidate_size=TP`.
+3. The master probes all keys for readability, then scans the list backwards
+   in groups of TP consecutive keys. For each group with all shards readable,
+   it rechecks and leases each shard. It stops when an entire group succeeds
+   or it runs out of groups. The worker uses the per-key results to choose
+   the resume boundary and determine coverage at earlier checkpoints.
+
+For example, with TP=2, the worker sends checkpoints at 1024, 2048 and 3072
+tokens in that order in one batch. If the probe returns `[1, 1, 1, 1, 1, 0]`,
+the master skips 3072 because one shard is unreadable. It renews both leases
+at 2048, the deepest complete checkpoint. The lookup reports both shards at
+1024 as hits without renewing their leases.
+
+By default, each hybrid lookup makes up to two store calls. With selective
+leases disabled, a single `batch_is_exist` call renews every candidate hit.
+The setting does not affect FA-only models or save-side deduplication.
+
 `kv_connector_extra_config` accepts:
 
 | Key                       | Meaning                                                                    |
@@ -198,14 +271,45 @@ which removes cold-start prefill for common system prompts and few-shot prefixes
 For linear-attention models, checkpoints are saved at `prefill_save_alignment`
 (default 1024, a positive multiple of the block size). `prefill_save_last_only`
 saves only the last safe boundary of each input turn, reducing copies and store
-submissions for append-only conversations. Decode checkpoints are controlled by
-`prefix_cache_decode_save_first` and `prefix_cache_decode_state_interval`, and
-are shared by the local cache and the store.
+submissions for append-only conversations. Decode checkpoints are disabled by
+default. Once you enable them with `prefix_cache_decode_save_first` or
+`prefix_cache_decode_state_interval`, the engine attempts to write each
+checkpoint to the store by default.
 
-`--mooncake-state-save-slots` (default 8) reserves temporary state snapshots for
-asynchronous hybrid Store saves and increases state-cache memory. When all slots
-are busy, the save is skipped without blocking inference; raise it if you need
-more concurrent checkpoint writes.
+To request at most one extra write per turn, use these options on the decode worker.
+
+```bash
+--enable-prefix-caching --prefix-cache-decode-save-first \
+  --prefix-cache-decode-state-interval 1024 --prefix-cache-decode-store-last-only
+```
+
+Decode state checkpoints currently require the CUDA cache backend.
+Only the **compact state layout** supports `--prefix-cache-decode-store-last-only`.
+The legacy layout rejects this flag at startup. Omit the flag to let the
+engine try to save each decode checkpoint to the Store as it becomes available.
+
+Last-only export also requires local prefix caching and at least one decode
+checkpoint policy. The flag alone does not enable decode saves.
+
+The GPU still takes the first safe snapshot and subsequent snapshots at the
+configured interval. At normal completion, the engine tries to send the
+latest snapshot and the new full-attention (FA) blocks **up to that snapshot**.
+For example, with 64-token blocks, a snapshot at 2240 and 2495 computed
+tokens, the last block sent ends at 2240. The remaining 255 tokens stay out
+of this write. With both prefill last-only and decode save-first enabled,
+an aligned prompt's last block can wait for the first decode checkpoint.
+
+This write is best effort. The engine skips it on cancellation, if no new
+block is due, if the snapshot was evicted or replaced, or if all write slots
+are busy. Requests with an identical prefix can submit the same snapshot
+once using its original FA blocks. If the engine cannot verify that the
+blocks and state came from the same computation, it skips the write.
+A recompute after preemption cannot publish generated tokens early.
+
+`--mooncake-state-save-slots` (default 8) limits how many state snapshots a
+hybrid attention model can write to the store concurrently. When all slots
+are busy, the engine skips the current state write and continues inference.
+Increasing this limit allows more concurrent state writes and uses more GPU memory.
 
 The store-only tail-relative checkpoint grid is configured with:
 

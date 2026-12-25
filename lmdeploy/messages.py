@@ -543,6 +543,10 @@ class PytorchEngineConfig:
             prefill_save_alignment boundary at or after each prompt, once the
             accepted decode history satisfies its dependencies. Defaults to
             False. With interval 0, save only this first decode checkpoint.
+        prefix_cache_decode_store_last_only: Keep decode checkpoints local
+            during generation. On normal completion, try to save the latest
+            checkpoint and matching blocks through its boundary to Mooncake Store.
+            Requires the compact state layout.
         prefill_save_alignment: Token alignment for prefill state checkpoints,
             also used for the first decode checkpoint with prefix_cache_decode_save_first.
             Shared by local prefix caching and Mooncake Store. Defaults to
@@ -639,6 +643,7 @@ class PytorchEngineConfig:
     prefix_cache_state_budget: int = 0
     prefix_cache_decode_state_interval: int = 0
     prefix_cache_decode_save_first: bool = False
+    prefix_cache_decode_store_last_only: bool = field(default=False, kw_only=True)
     prefill_save_alignment: int = 1024
     prefill_save_last_only: bool = False
     mooncake_state_save_slots: int = 8
