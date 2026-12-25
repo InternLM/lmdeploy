@@ -3449,7 +3449,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
+          "unit": "none",
           "min": 0,
           "noValue": "N/A",
           "color": {

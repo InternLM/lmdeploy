@@ -65,6 +65,9 @@ def test_provisioned_dashboard(monkeypatch, module, filename, uid):
         defaults = p['fieldConfig']['defaults']
         if defaults.get('decimals') == 0:
             assert defaults['unit'] != 'short'
+        if p['type'] == 'heatmap':
+            assert defaults['unit'] == 'none'
+            assert p['options']['yAxis']['unit'] in ('s', 'short')
         for t in p['targets']:
             assert t['instant'] == (p['type'] in ('stat', 'bargauge'))
             assert t['range'] != t['instant']

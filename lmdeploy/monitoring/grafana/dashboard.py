@@ -225,7 +225,8 @@ class Dashboard:
             for key, (legend, expr) in zip(ascii_uppercase, queries)
         ]
         defaults = dict(
-            unit=unit,
+            # Heatmap cells contain sample counts. Only the bucket axis carries the measured unit.
+            unit="none" if kind == "heatmap" else unit,
             min=0,
             noValue="N/A",
             color=dict(mode="palette-classic"),
