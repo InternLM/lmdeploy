@@ -45,6 +45,8 @@ class ARSpecExtraInputs(ExtraInputs):
     num_rejected_tokens: torch.Tensor = None
     output_token_ids: torch.Tensor = None
     logprobs: Any = None
+    # Owner-only matchers resolved before the AV vote, consumed in this round.
+    verification_processors: dict | None = None
 
     def __repr__(self):
         return (f'ARSpecExtraInputs(next_token_ids={self.next_token_ids}, '

@@ -455,7 +455,9 @@ class DFlash(BaseSpecProposer):
         orig_processors = self.guided_helper.get_processors(
             sampling_inputs.session_ctx if sampling_inputs else None,
             sampling_inputs.response_formats if sampling_inputs else None)
-        if orig_processors:
+        # AV reserves the guided rows on the target. Keep the draft's
+        # proposal distribution intact for rejection sampling.
+        if orig_processors and not self.specdecode_config.enable_adaptive_verification:
             raise NotImplementedError('DFlash guided decoding is not implemented yet.')
 
         extra_inputs.proposal = None

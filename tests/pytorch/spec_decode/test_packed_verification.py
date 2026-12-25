@@ -770,7 +770,7 @@ def test_zero_verification_uses_one_direct_target_decision(batch, policy, monkey
             return expected
 
         monkeypatch.setattr(FusedLogitsProcessor, 'sampling', sample)
-        result = sampler.forward_packed(logits, drafts, cfg, layout=layout, request_inputs=cfg)
+        result = sampler(logits, drafts, cfg, layout=layout, request_inputs=cfg)
     output, rejected, last = result
     assert torch.equal(last, expected)
     assert torch.equal(output[:, 0], expected)
@@ -815,8 +815,8 @@ def test_packed_random_filter_and_bonus_rng(mixed, monkeypatch):
     result = sampler(logits[layout.restore], drafts, expanded)
     expected = sampler._truncate(result, verified, result[-1])
     dense = observed.copy()
-    actual = sampler.forward_packed(logits, drafts, _expand_sampling_inputs(policy, 4, layout), layout=layout,
-                                    request_inputs=policy)
+    actual = sampler(logits, drafts, _expand_sampling_inputs(policy, 4, layout), layout=layout,
+                     request_inputs=policy)
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(observed['bonus'], dense['bonus'])
     assert torch.equal(observed['bonus'][2], policy.random_offsets + verified)

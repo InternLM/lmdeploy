@@ -67,6 +67,9 @@ def _expand_sampling_inputs(sampling_inputs: SamplingInputs, num_tokens: int, la
         return sampling_inputs
 
     from dataclasses import fields
+    # Only the internal processor fallback needs host row indices. Never
+    # synchronize on the device layout for ordinary AV requests.
+    host_rows = layout.rows.tolist() if layout is not None and layout.full_rows else None
     out_dict = {}
     for f in fields(sampling_inputs):
         k = f.name
@@ -91,9 +94,12 @@ def _expand_sampling_inputs(sampling_inputs: SamplingInputs, num_tokens: int, la
         elif k in _SCALAR_FIELDS or k in _GLOBAL_FIELDS:
             pass
         elif isinstance(v, np.ndarray) and v.ndim >= 1 and v.shape[0] == sampling_inputs.batch_size:
-            v = np.repeat(v, num_tokens, axis=0)
+            v = np.repeat(v, num_tokens, axis=0) if host_rows is None else v[host_rows]
         elif isinstance(v, (list, tuple)) and len(v) == sampling_inputs.batch_size:
-            v = type(v)(_item for elem in v for _item in [elem] * num_tokens)
+            if host_rows is None:
+                v = type(v)(_item for elem in v for _item in [elem] * num_tokens)
+            else:
+                v = type(v)(v[i] for i in host_rows)
         out_dict[k] = v
 
     out_dict['batch_size'] = layout.rows.numel() if layout is not None else sampling_inputs.batch_size * num_tokens
@@ -329,14 +335,28 @@ class SpecModelAgent(BaseSpecModelAgent):
         )
         return new_model_inputs, new_extra_inputs
 
-    async def prepare_verification(self, target, inputs, extra, stopping, delta):
+    def _guided_processors(self, sampling_inputs):
+        self.guided_helper.cleanup_sessions(sampling_inputs.session_to_cleanup)
+        return self.guided_helper.get_processors(sampling_inputs.session_ctx, sampling_inputs.response_formats)
+
+    async def prepare_verification(self, target, inputs, extra, stopping, delta, sampling_inputs):
         """Prepare a target call and retain its request layout through
         feedback."""
         if delta is not None:
             confidence = target.step_inputs.extra_inputs.draft_confidence
             if confidence is not None:
                 await confidence.wait_ready()
-        plan = self.packed_verification.prepare(target, inputs, extra, stopping)
+        full_rows = ()
+        if target.need_output and inputs.is_decoding and not inputs.is_dummy and sampling_inputs is not None:
+            # Public DFlash2 admission rejects processors. Protect internal
+            # callers before voting, without disabling AV for other requests.
+            guided = extra.verification_processors = self._guided_processors(sampling_inputs)
+            processors = sampling_inputs.logits_processors or ()
+            if guided or any(processors):
+                rows = set(guided)
+                rows.update(i for i, custom in enumerate(processors) if custom)
+                full_rows = tuple(sorted(rows))
+        plan = self.packed_verification.prepare(target, inputs, extra, stopping, full_rows=full_rows)
         if target.dist_config.dp == 1:
             inputs = plan.pack(inputs, local=True)
         return plan, inputs
@@ -386,15 +406,17 @@ class SpecModelAgent(BaseSpecModelAgent):
 
         num_expand_sampling = self.num_spec_tokens + 1 if model_inputs.is_decoding else 1
         guided_helper = self.guided_helper
-        guided_helper.cleanup_sessions(sampling_inputs.session_to_cleanup)
-        guided_processors = guided_helper.get_processors(
-            sampling_inputs.session_ctx, sampling_inputs.response_formats)
+        guided_processors = extra_inputs.verification_processors
+        if guided_processors is None:
+            guided_processors = self._guided_processors(sampling_inputs)
         layout = extra_inputs.verification_layout
         if layout is not None and layout.full:
             layout = None
         packed = layout is not None
         if packed and (guided_processors or any(sampling_inputs.logits_processors or ())):
-            raise RuntimeError('Stateful processors require full target verification.')
+            assert all(i in layout.full_rows for i in guided_processors)
+            assert all(not custom or i in layout.full_rows
+                       for i, custom in enumerate(sampling_inputs.logits_processors or ()))
         expanded_sampling_inputs = _expand_sampling_inputs(sampling_inputs, num_expand_sampling, layout)
 
         if model_inputs.is_decoding:
@@ -404,7 +426,7 @@ class SpecModelAgent(BaseSpecModelAgent):
                 processed_logits, raw_logprobs = await self._guided_spec_logits_process(
                     target_logits, expanded_sampling_inputs, guided_helper,
                     guided_processors, batch_size, num_expand_sampling,
-                    draft_token_ids=extra_inputs.output_draft_token_ids)
+                    draft_token_ids=extra_inputs.output_draft_token_ids, layout=layout)
             else:
                 logits_processor = FusedLogitsProcessor(
                     expanded_sampling_inputs,
@@ -413,14 +435,10 @@ class SpecModelAgent(BaseSpecModelAgent):
                 processed_logits, raw_logprobs = await logits_processor(target_logits)
 
             sampler_kwargs = {}
-            sampler = self.rejection_sampler
             if not packed:
                 processed_logits = processed_logits.view(batch_size, num_expand_sampling, -1)
-            if layout is not None:
-                sampler_kwargs['layout'] = layout
-                if sampling_inputs.max_top_k != 1:
-                    sampler = sampler.forward_packed
-                    sampler_kwargs['request_inputs'] = sampling_inputs
+            else:
+                sampler_kwargs.update(layout=layout, request_inputs=sampling_inputs)
                 if raw_logprobs is not None:
                     raw_logprobs = raw_logprobs.index_select(0, layout.restore.flatten())
             if extra_inputs.proposal is not None:
@@ -435,7 +453,7 @@ class SpecModelAgent(BaseSpecModelAgent):
                 if is_dflash2(getattr(getattr(self.specdecode_config, 'model_config', None), 'hf_config', None)):
                     raise RuntimeError('DFlash2 verification is missing its matching proposal q.')
             output_token_ids, num_rejected_tokens, next_token_ids = (
-                sampler(
+                self.rejection_sampler(
                     processed_logits,
                     extra_inputs.output_draft_token_ids,
                     expanded_sampling_inputs,
@@ -500,6 +518,7 @@ class SpecModelAgent(BaseSpecModelAgent):
             target_logits=None,  # clear for next step
             logprobs=logprobs,
             proposal=None,  # consumed; proposer must publish a fresh distribution
+            verification_processors=None,
         )
         return new_extra_inputs
 
@@ -512,6 +531,7 @@ class SpecModelAgent(BaseSpecModelAgent):
         batch_size: int,
         num_expand: int,
         draft_token_ids: torch.LongTensor,
+        layout=None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Apply position-serial grammar mask to target logits for spec decode.
 
@@ -530,11 +550,13 @@ class SpecModelAgent(BaseSpecModelAgent):
         if not guided_processors:
             return scores, raw_logprobs
 
-        scores_3d = scores.view(batch_size, num_expand, -1)
+        scores_3d = scores.view(batch_size, num_expand, -1) if layout is None else scores[layout.restore]
         await guided_helper.apply_serial_bitmask(
             scores_3d, guided_processors, draft_token_ids, self.num_spec_tokens)
 
         scores = scores_3d.view(batch_size * num_expand, -1)
+        if layout is not None:
+            scores = scores.index_select(0, layout.flat_indices)
         return scores, raw_logprobs
 
     def _forward_impl(self, inputs: ModelInputs):

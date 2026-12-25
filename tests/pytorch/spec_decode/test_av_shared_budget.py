@@ -146,9 +146,11 @@ def test_plain_text_keeps_adaptive_budget(monkeypatch, mixed, response_format):
     import asyncio
 
     from lmdeploy.messages import GenerationConfig
+    from lmdeploy.pytorch.engine.logits_process import SamplingInputs
     from lmdeploy.pytorch.engine.model_agent import agent as model_agent
     from lmdeploy.pytorch.messages import SamplingParam
     from lmdeploy.pytorch.spec_decode.dflash_utils import validate_dflash2_sampling
+    from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
     from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
 
     policy = PackedVerification(8)
@@ -162,6 +164,7 @@ def test_plain_text_keeps_adaptive_budget(monkeypatch, mixed, response_format):
     policy.mixed_target[1] = policy.target[False, 1]
     policy.timing = DecodeTiming()
     spec = SpecModelAgent.__new__(SpecModelAgent)
+    spec.guided_helper = GuidedSpecHelper()
     spec.packed_verification = policy
     config = SimpleNamespace(attn_tp=1, dp=4)
     ctx = SimpleNamespace(dist_config=config)
@@ -182,7 +185,7 @@ def test_plain_text_keeps_adaptive_budget(monkeypatch, mixed, response_format):
         fmt = response_format if rank == 0 else None
         param = SamplingParam.from_gen_config(GenerationConfig(response_format=fmt))
         validate_dflash2_sampling(param)
-        sampling = SimpleNamespace(response_formats=(param.response_format,), logits_processors=None)
+        sampling = SamplingInputs(response_formats=(param.response_format,), batch_size=1)
         decode = not mixed or rank < 3
         inputs = make_dummy_inputs(1, 8 if decode else 30, decode)
         inputs.is_dummy = False

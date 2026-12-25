@@ -31,7 +31,7 @@ def test_anchor_bonus_keeps_filters_and_rng(monkeypatch, policy):
     sampler = RejectionSampler.__new__(RejectionSampler)
     torch.nn.Module.__init__(sampler)
     sampler._impl = Mock()
-    tokens, rejected, bonus = sampler.forward_packed(logits, drafts, inputs, layout=layout, request_inputs=inputs)
+    tokens, rejected, bonus = sampler(logits, drafts, inputs, layout=layout, request_inputs=inputs)
     assert len(observed) == 1 and observed[0][0] is inputs and observed[0][1] is logits
     assert inputs.random_seeds is seeds and inputs.random_offsets is offsets
     assert bonus.tolist() == [2, 1] and rejected.tolist() == [7, 7]
@@ -69,7 +69,7 @@ def test_refit_changes_admission_but_not_sampling_given_the_same_layout(monkeypa
         if layout.full:
             result = sampler.forward(logits[None], drafts, _expand_sampling_inputs(request, 2), probs)
         else:
-            result = sampler.forward_packed(logits[:1], drafts, request, probs, layout=layout, request_inputs=request)
+            result = sampler(logits[:1], drafts, request, probs, layout=layout, request_inputs=request)
         return result[0][0, 0].item()
 
     estimator = AcceptanceEstimator(1, 'cpu')

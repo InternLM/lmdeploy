@@ -148,5 +148,5 @@ def test_cuda_packed_random_sampler_matches_dense(mixed):
         result = sampler(real[layout.restore], drafts, dense, q)
         bonus = FusedLogitsProcessor(bonus_policy).sampling(logits[torch.arange(8, device='cuda'), lengths])
         expected = sampler._truncate(result, lengths, bonus)
-        actual = sampler.forward_packed(real, drafts, packed, q, layout=layout, request_inputs=request)
+        actual = sampler(real, drafts, packed, q, layout=layout, request_inputs=request)
         torch.testing.assert_close(actual, expected)

@@ -33,21 +33,14 @@ class RejectionSampler(nn.Module):
         draft_token_ids: LongTensor,
         expanded_sampling_inputs: SamplingInputs,
         draft_probs: Tensor | None = None,
+        *,
         layout=None,
+        request_inputs: SamplingInputs | None = None,
     ):
         """Route processed draft-plus-bonus logits through verification."""
-        if layout is not None and expanded_sampling_inputs.max_top_k == 1:
-            target = target_logits.argmax(dim=-1)
-            if target.ndim == 1:
-                if layout.anchors_only:
-                    return self._anchors(draft_token_ids, target)
-                target = target[layout.restore]
-            # Force a mismatch at the first unverified column so the target
-            # prediction there becomes the bonus, including for V=0.
-            steps = torch.arange(draft_token_ids.size(1), device=target.device)
-            valid_drafts = draft_token_ids.masked_fill(steps >= layout.verified[:, None], -1)
-            return self._impl.forward_greedy(target, valid_drafts)
-        assert layout is None, 'Partial sampling must use forward_packed.'
+        if layout is not None:
+            return self._forward_packed(target_logits, draft_token_ids, expanded_sampling_inputs, draft_probs,
+                                        layout, request_inputs)
         assert target_logits.ndim == 3
         assert draft_token_ids.ndim == 2
         batch_size, num_tokens = target_logits.shape[:2]
@@ -102,12 +95,24 @@ class RejectionSampler(nn.Module):
             draft_probs=draft_probs,
         )
 
-    def forward_packed(self, logits, draft_ids, sampling_inputs, draft_probs=None, *, layout, request_inputs):
+    def _forward_packed(self, logits, draft_ids, sampling_inputs, draft_probs, layout, request_inputs):
         """Process only live logits until the rejection backend needs a dense
         buffer."""
         batch, num_drafts = draft_ids.shape
-        assert request_inputs.batch_size == batch and layout.restore.shape == (batch, num_drafts + 1)
-        assert logits.ndim == 2 and logits.size(0) == layout.rows.numel() == sampling_inputs.batch_size
+        assert layout.restore.shape == (batch, num_drafts + 1)
+        assert logits.ndim == 2 and logits.size(0) == layout.rows.numel()
+        if sampling_inputs.max_top_k == 1:
+            target = logits.argmax(dim=-1)
+            if layout.anchors_only:
+                return self._anchors(draft_ids, target)
+            # Force a mismatch at the first unverified column so its
+            # target prediction becomes the bonus, including for V=0.
+            steps = torch.arange(num_drafts, device=target.device)
+            valid_drafts = draft_ids.masked_fill(steps >= layout.verified[:, None], -1)
+            return self._impl.forward_greedy(target[layout.restore], valid_drafts)
+
+        assert request_inputs is not None and request_inputs.batch_size == batch
+        assert logits.size(0) == sampling_inputs.batch_size
         if draft_probs is not None:
             assert draft_probs.shape == (batch, num_drafts, logits.size(-1))
 

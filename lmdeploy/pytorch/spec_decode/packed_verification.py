@@ -321,9 +321,17 @@ def cost_table(samples, limit, graph_limit, minimum=1e-6):
     return result.clip(min=minimum)
 
 
-def _expected_tokens(stale, available):
+def _expected_tokens(stale, available, full_rows=()):
     """Expected committed tokens for each feasible prefix budget."""
     batch, width = stale.shape
+    if full_rows:
+        # A mandatory prefix contributes its own expected gain. Only
+        # optional positions compete for the remaining verification slots.
+        required = np.zeros(batch, dtype=bool)
+        required[list(full_rows)] = True
+        fixed = _expected_tokens(stale[required], available[required])
+        optional = _expected_tokens(stale[~required], available[~required])
+        return np.pad(optional + fixed[-1], (fixed.size - 1, 0))
     survival = np.cumprod(stale, axis=1, dtype=np.float64)
     if batch == 1:
         scores = survival[0, :available[0]]
@@ -394,18 +402,23 @@ def _unpadded_budgets(expected, batch, draft_ms, verify_ms, native_ms=None, *, l
     return [0] * (batch - 1) + (costs.argmax(axis=1) + lower).tolist()
 
 
-def _prefix_ranks(current, available):
+def _prefix_ranks(current, available, full_rows=()):
     """Order eligible positions independently of the delayed budget."""
     batch, width = current.shape
     valid = torch.arange(width, device=current.device) < available[:, None]
-    survival = current.float().cumprod(-1).masked_fill(~valid, -1.)
+    survival = current.float().cumprod(-1)
+    if full_rows:
+        # Reserve the processor rows before ranking ordinary requests.
+        # Apply the remaining-token cap even to reserved rows.
+        survival[list(full_rows)] = torch.inf
+    survival.masked_fill_(~valid, -1.)
     order = survival.flatten().argsort(descending=True, stable=True)
     ranks = torch.empty_like(order)
     ranks.scatter_(0, order, torch.arange(order.numel(), device=current.device))
     return ranks.view(batch, width)
 
 
-def allocate_prefixes(current, available, budget):
+def allocate_prefixes(current, available, budget, full_rows=()):
     """Admit the globally best survival scores.
 
     Equal scores favor row order. With a fixed/stale total, this is equivalent to admitting one frontier slot at a time.
@@ -418,7 +431,7 @@ def allocate_prefixes(current, available, budget):
         return available
     # A stable sort also orders ties within a request by position. Since
     # survival cannot increase, the admitted positions form a prefix.
-    return (_prefix_ranks(current, available) < budget).sum(-1)
+    return (_prefix_ranks(current, available, full_rows) < budget).sum(-1)
 
 
 @dataclass
@@ -436,6 +449,7 @@ class VerificationLayout:
     # static layout cache must never retain request data.
     context_ids: torch.Tensor | None = None
     context_lengths: torch.Tensor | None = None
+    full_rows: tuple[int, ...] = ()
 
     @classmethod
     def build(cls, verified, width, tokens):
@@ -1088,7 +1102,7 @@ class PackedVerification:
             prices = self.shared_prices[fit] = _ReplayPrices(self, fit)
         return prices.budgets(expected, batch, self.batches.index(capacity), self.local_costs.get(batch), native)
 
-    def prepare(self, agent, inputs, extra, stopping):
+    def prepare(self, agent, inputs, extra, stopping, *, full_rows=()):
         """Publish owner budgets through the existing CPU DP metadata
         gather."""
         tp = agent.dist_config.attn_tp
@@ -1107,7 +1121,8 @@ class PackedVerification:
             plan.limit = int(available.sum())
             batch = len(available)
             capacity = padded_tokens(self.batches, batch) if self.graphs else batch
-            expected = _expected_tokens(stale, available)
+            plan.full_rows = full_rows
+            expected = _expected_tokens(stale, available, full_rows)
             can_fill = plan.limit == batch * (self.width - 1)
 
             def budgets(all_fit):
@@ -1159,6 +1174,8 @@ class PackedBatch:
     # Bit pair zero is the unconditional preference. Subsequent pairs
     # correspond to packed graph columns, with 31 pairs per signed int64.
     ROUTE_BITS = 62
+    # The top non-sign bit is free even when route words spill.
+    HAS_FULL_ROWS = 1 << ROUTE_BITS
 
     policy: PackedVerification
     original: object
@@ -1176,6 +1193,7 @@ class PackedBatch:
     shared_budgets: list[int] | None = None
     native_mask: int = 0
     graph_shape: tuple[int, int] | None = None
+    full_rows: tuple[int, ...] = ()
 
     def values(self):
         """One owner vote for each possible global execution mode."""
@@ -1191,6 +1209,8 @@ class PackedBatch:
             fields[4] &= mask
             mixed = [*mixed, *((self.native_mask >> i) & mask
                                for i in range(self.ROUTE_BITS, 2 * (self.policy.width + 1), self.ROUTE_BITS))]
+        if self.full_rows:
+            fields[4] |= self.HAS_FULL_ROWS
         return [*fields, *mixed, *(self.shared_budgets or ())]
 
     def _peak_replica_ms(self, leaders, idle, batches, budgets):
@@ -1243,7 +1263,10 @@ class PackedBatch:
                     budgets = shared[:, int(fit) * (bounds - 1) + index - 1]
         else:
             budgets = votes[:, 5 + largest - 1]
-        if not global_decode and self.policy.ep_refill:
+        # A required prefix can force a larger physical graph. Keep the
+        # other owners' votes instead of refilling them to that width.
+        constrained = votes[:, 4].max() >= self.HAS_FULL_ROWS
+        if not global_decode and self.policy.ep_refill and not constrained:
             # EP already waits for the largest prefill. When even the
             # combined maximum decode work fits inside one such peer,
             # reuse the available prefixes instead of paying for a
@@ -1257,11 +1280,14 @@ class PackedBatch:
         if global_decode and self.policy.graphs:
             # Size the packed fallback once, independently of native prices.
             capacity, physical = packed_graph_shape(self.policy.batches, largest, int(tokens.max()), self.policy.width)
-            budgets = np.minimum(votes[:, 1], physical - batches)
-            tokens = batches + budgets
+            if not constrained:
+                budgets = np.minimum(votes[:, 1], physical - batches)
+                tokens = batches + budgets
             # Only an uncapped owner of the largest batch can switch all
             # replicas to native. Use the actual shared physical graph.
             eligible = (((batches + votes[:, 1] == full) | idle) & (original_tokens == full)).all()
+            if constrained:
+                eligible = eligible and ((tokens == full) | idle).all()
             column = packed_token_sizes(capacity, self.policy.width).index(physical)
             bit = 2 * (column + 1) + int(fit)
             match = self.NATIVE_OPTIMAL << int(fit)
@@ -1329,7 +1355,8 @@ class PackedBatch:
         if self.layout is None:
             if self.rank == self.leader:
                 verified = (self.available if self.budget == self.limit else
-                            allocate_prefixes(self.extra.draft_confidence.current, self.available, self.budget))
+                            allocate_prefixes(self.extra.draft_confidence.current, self.available, self.budget,
+                                              self.full_rows))
             else:
                 verified = inputs.seq_length.new_empty(batch)
             if self.group is not None:
@@ -1353,7 +1380,7 @@ class PackedBatch:
             # the physical lengths until the common output slice is done.
             output['seq_length'] = packed.seq_length
         self.extra.verification_layout = replace(self.layout, context_ids=packed.input_ids,
-                                                  context_lengths=packed.packed_q_lengths)
+                                                  context_lengths=packed.packed_q_lengths, full_rows=self.full_rows)
         return self.original.clone(dp_meta=packed.dp_meta)
 
     def complete(self, extra, output, stopping):
