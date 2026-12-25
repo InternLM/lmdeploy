@@ -149,6 +149,41 @@ def test_promql_replay(tmp_path, size):
     subprocess.run([PROMTOOL, 'test', 'rules', path], check=True)
 
 
+@pytest.mark.skipif(not PROMTOOL, reason='promtool is optional')
+def test_store_error_panels(tmp_path):
+    """Exercise failures that a healthy deployment will rarely produce."""
+    board = {p['id']: p for p in panels(read_board('mooncake_store.json'))}
+    inputs, checks = [], []
+
+    def add(metric, label, increment, operation='load_get'):
+        tags = f'pd_group="split",pd_role="prefill",model_name="model",operation="{operation}",{label}'
+        inputs.append(dict(series=f'lmdeploy:mooncake_store_{metric}_total{{{tags}}}', values=f'0+{increment}x10'))
+
+    def check(pid, label, expected, operation='load_get'):
+        expr = render(board[pid]['targets'][0]['expr'], __range='10m', operation=operation)
+        samples = [dict(labels=f'{{{label}="{key}"}}', value=value) for key, value in expected.items()]
+        checks.append(dict(expr=expr, eval_time='10m', exp_samples=samples))
+
+    # A mixed batch counts once as an RPC, with the key errors grouped separately.
+    add('operation', 'status="partial_failure"', 1)
+    add('call_errors', 'reason="mixed"', 1)
+    add('key_errors', 'code="-704"', 1)
+    add('key_errors', 'code="-800"', 3)
+    add('key_errors', 'code="short_read"', 0)
+    add('key_errors', 'code="-800"', 10, 'save_put')
+    add('key_errors', 'code="-901"', 0, 'lookup_probe')
+    check(36, 'status', {'partial_failure': 5})
+    check(37, 'code', {'-704': 5, '-800': 15})
+    check(38, 'code', {'-704': 10, '-800': 30})
+    check(39, 'reason', {'mixed': 5})
+    check(40, 'code', {'-704': .25, '-800': .75})
+    for pid in (37, 38, 40):
+        check(pid, 'code', {}, 'lookup_probe')
+    path = tmp_path / 'store.yml'
+    path.write_text(yaml.safe_dump(dict(tests=[dict(interval='1m', input_series=inputs, promql_expr_test=checks)])))
+    subprocess.run([PROMTOOL, 'test', 'rules', path], check=True)
+
+
 def test_store_capabilities_and_diagnostics():
     overview, store = (read_board(filename) for _, filename, _ in DASHBOARDS)
     assert store['uid'] in overview['links'][0]['url']
