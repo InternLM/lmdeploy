@@ -193,3 +193,60 @@ def test_glm_pool_key_indexer():
     for row in range(4):
         assert actual[row, 2048:].tolist() == list(range(2060, 2060 + row)) + [-1] * (3 - row)
     assert (actual[4:] == -1).all()
+
+
+@pytest.mark.parametrize('method', ['FLOAT', 'W8A8_DYNAMIC', 'W8A8'])
+def test_glm_modelslim_kv_b_absorption(method):
+    from lmdeploy.pytorch.config import QuantizationConfig
+    from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
+    from lmdeploy.pytorch.model_inputs import BuildModelContext
+    from lmdeploy.pytorch.models.glm5_next import Glm5NextForConditionalGeneration, Glm5NextSparseAttention
+    from lmdeploy.pytorch.models.patch import build_model_context
+    from lmdeploy.pytorch.weight_loader.model_weight_loader import process_weights_after_loading
+
+    prefix = 'model.language_model.layers.0.self_attn.kv_b_proj.'
+    quant = dict(quant_method='modelslim', quant_dtype='int8', quant_description={prefix + 'weight': method})
+    cfg = SimpleNamespace(quantization_config=quant, hidden_size=128, num_attention_heads=2, q_lora_rank=64,
+                          kv_lora_rank=64, qk_nope_head_dim=64, qk_rope_head_dim=0, v_head_dim=64, rms_norm_eps=1e-6,
+                          attention_bias=False, num_hidden_layers=1, linear_layer_ids=[], full_attention_layer_ids=[0],
+                          index_topk=2048, index_kpool=4, index_n_heads=32, index_head_dim=128,
+                          n_routed_experts=0, tie_word_embeddings=False)
+    ctx = BuildModelContext(quant_config=QuantizationConfig.from_config(cfg))
+    with get_device_manager().context(DeviceContext('ascend')), build_model_context(ctx):
+        attn = Glm5NextSparseAttention(cfg, 0, dtype=torch.bfloat16, device=torch.device('npu'))
+    model = Glm5NextForConditionalGeneration.__new__(Glm5NextForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model.config = cfg
+    model.quantization_config = quant
+    model._load_buffers = {}
+    model.model = torch.nn.Module()
+    model.model.layers = torch.nn.ModuleList([torch.nn.Module()])
+    model.model.layers[0].self_attn = attn
+    weight = torch.arange(256 * 64).reshape(256, 64).remainder(17).sub(8).to(torch.int8)
+    scale = torch.arange(1, 257).float().view(-1, 1) / 256
+    expected = (weight * scale).bfloat16()
+    if method == 'FLOAT':
+        checkpoint = dict(weight=expected)
+    elif method == 'W8A8_DYNAMIC':
+        checkpoint = dict(weight=weight, weight_scale=scale)
+    else:
+        checkpoint = dict(weight=weight, deq_scale=scale.flatten() * 0.375, input_scale=torch.tensor([0.375]),
+                          input_offset=torch.zeros(1, dtype=torch.int8), quant_bias=torch.zeros(256, dtype=torch.int32))
+    model.load_weights((prefix + name, value) for name, value in checkpoint.items())
+    process_weights_after_loading(attn)
+    kc, vc = expected.reshape(2, 128, 64).chunk(2, dim=1)
+    torch.testing.assert_close(attn.kc.weight.cpu(), kc, rtol=0, atol=0)
+    torch.testing.assert_close(attn.vc.weight.cpu(), vc.transpose(1, 2), rtol=0, atol=0)
+    assert attn.kv_b_proj.weight.dtype == checkpoint['weight'].dtype
+
+
+def test_glm_float_expert_activation():
+    from lmdeploy.pytorch.kernels.ascend.moe import apply_mlp
+    from lmdeploy.pytorch.models.glm5_next import Glm5NextMoE
+
+    x = torch.full((16, 128), 20.0, dtype=torch.bfloat16, device='npu')
+    down = torch.eye(128, dtype=x.dtype, device=x.device).unsqueeze(0)
+    up = torch.cat([down, down], dim=1)
+    counts = torch.tensor([16], device=x.device, dtype=torch.int64)
+    out = apply_mlp(x, up, down, counts, act_func=Glm5NextMoE.fused_moe_act_func)
+    torch.testing.assert_close(out, torch.full_like(x, 100))

@@ -185,7 +185,8 @@ def test_w8a8_activation_between_grouped_matmuls(monkeypatch):
 
 
 @pytest.mark.parametrize('route', ['naive', 'mc2', 'all2all'])
-def test_w8a8_dispatch_preserves_activation(monkeypatch, route):
+@pytest.mark.parametrize('quantized', [True, False])
+def test_moe_dispatch_preserves_activation(monkeypatch, route, quantized):
     pytest.importorskip('torch_npu')
     from lmdeploy.pytorch.kernels.ascend import npu_ops
     from lmdeploy.pytorch.kernels.ascend.types import MoECommType, MoeMetadata
@@ -197,9 +198,10 @@ def test_w8a8_dispatch_preserves_activation(monkeypatch, route):
     comm = MoECommType.ALLTOALL if route == 'all2all' else MoECommType[route.upper()]
     meta = MoeMetadata(moe_comm_type=comm)
     x = torch.tensor([[11.0]])
-    output = npu_ops.fused_moe_w8a8(
-        x, x, x, x, x, torch.ones_like(x), torch.zeros_like(x).long(), 1, False, meta,
-        act_func=lambda t: t.clamp_max(10),
+    dispatch_moe = npu_ops.fused_moe_w8a8 if quantized else npu_ops.fused_moe
+    weights = (x, x, x, x) if quantized else (x, x)
+    output = dispatch_moe(
+        x, *weights, torch.ones_like(x), torch.zeros_like(x).long(), 1, False, meta, act_func=lambda t: t.clamp_max(10)
     )
     assert output.item() == 10
 
@@ -278,3 +280,40 @@ def test_kpool_fallback_limits_only_scores(monkeypatch, limit):
     expected = _select(query, query.squeeze(-1), cache, table[:, :2].expand(4, -1), torch.arange(62, 66), 4, 4, 32, 1.0)
     torch.testing.assert_close(indices, expected)
     assert meta.block_offsets is table and table.shape == (1, 3)
+
+
+def test_mtp_sharded_rotation_filter():
+    from lmdeploy.pytorch.models.glm5_next import Glm5NextMTPModel
+
+    model = Glm5NextMTPModel.__new__(Glm5NextMTPModel)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(num_hidden_layers=3, n_routed_experts=0)
+    model.quantization_config = {'quant_method': 'modelslim'}
+    model.rot = torch.nn.Linear(2, 2, bias=False)
+    assert not model.is_unused_checkpoint_weight('rot.weight')
+    assert not model.is_unused_checkpoint_weight('model.language_model.layers.3.mlp.weight')
+    assert model.is_unused_checkpoint_weight('model.language_model.layers.2.mlp.weight')
+    model.load_weights([('rot.weight', torch.eye(2))])
+    assert model._rot_loaded
+    torch.testing.assert_close(model.rot.weight, torch.eye(2))
+    model.rot = None
+    assert model.is_unused_checkpoint_weight('rot.weight')
+
+
+def test_float_moe_scales_only_routed_experts(monkeypatch):
+    from lmdeploy.pytorch.backends.ascend import moe
+    from lmdeploy.pytorch.models.deepseek_v2 import DeepseekV2MoE
+
+    spec = SimpleNamespace(fp32_acc=False, output_scale=2.5, top_k=1, num_experts=1,
+                           renormalize=False, ep_size=1, ep_group=None)
+    impl = moe._build_fused_moe(spec)
+    monkeypatch.setattr(moe, 'get_step_ctx_manager', lambda: SimpleNamespace(current_context=lambda: None))
+    monkeypatch.setattr(moe, 'fused_moe', lambda x, *args, act_func: act_func(x))
+    x = torch.tensor([[12.0]])
+
+    def experts(hidden, weights, ids):
+        return impl.forward(hidden, weights, ids, x, x, act_func=lambda t: t.clamp_max(10))
+
+    layer = SimpleNamespace(experts=experts, shared_experts=lambda hidden: hidden)
+    output = DeepseekV2MoE._forward_experts(layer, x, torch.ones_like(x), torch.zeros_like(x).long())
+    assert output.item() == 10 * 2.5 + 12

@@ -16,6 +16,7 @@ def fused_moe(
     renormalize: bool,
     moe_metadata: AscendMoeMetadata,
     chunked_moe_layout=None,
+    act_func=None,
 ):
     """Ascend fused moe."""
     return ext_ops.fused_moe(
@@ -28,6 +29,7 @@ def fused_moe(
         renormalize,
         moe_metadata,
         chunked_moe_layout,
+        act_func=act_func,
     )
 
 

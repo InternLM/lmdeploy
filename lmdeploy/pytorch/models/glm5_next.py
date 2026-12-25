@@ -948,19 +948,19 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                 f'GLM-5.3 full-attention layer {layer_idx} is missing from '
                 'the compact cache map.') from error
 
-        # Keep the checkpoint's BF16 KV-B projection alongside the absorbed
-        # KC/VC views. Short prefill uses the former to reproduce SGLang's
-        # decompressed dense MHA; decode continues to use KC/VC. Both must
-        # shard by attention TP, including when attention DP is enabled.
-        self.kv_b_proj = build_colwise_linear(
-            self.kv_lora_rank,
-            self.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
-            bias=False,
-            dtype=dtype,
-            device=device,
-            is_tp=True,
-            quant_config=None,
-        )
+        # Ascend keeps the parent's ModelSlim-aware projection. Its post-load
+        # hook absorbs the dequantized local weight into KC and VC.
+        if not self.is_ascend:
+            # CUDA short prefill uses the original BF16 projection.
+            self.kv_b_proj = build_colwise_linear(
+                self.kv_lora_rank,
+                self.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
+                bias=False,
+                dtype=dtype,
+                device=device,
+                is_tp=True,
+                quant_config=None,
+            )
         self.prefill_attn_fwd = FlashAttention(
             self.num_heads,
             self.q_head_dim,
@@ -2429,6 +2429,12 @@ class Glm5NextMTPModel(GlmMoeDsaMTPModel):
         return super().prepare_inputs_for_generation(past_key_values, inputs_embeds, context)
 
     _layer_idx = staticmethod(Glm5NextForConditionalGeneration._layer_idx)
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        # Run:ai filters shards before load_weights sees the top-level rotation.
+        if name == 'rot.weight':
+            return self.rot is None
+        return super().is_unused_checkpoint_weight(name)
 
     def load_weights(self, weights):
         def _mtp_weights():

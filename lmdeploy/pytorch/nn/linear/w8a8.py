@@ -128,6 +128,12 @@ class W8A8Linear(LinearBase):
         weight, scale, bias = self.impl.update_weights(self.weight, self.scale, self.bias)
         self.register_all_parameters(weight, scale, bias)
 
+    def get_unquantized_weight(self, out_dtype: torch.dtype) -> torch.Tensor:
+        dequantize = getattr(self.impl, 'get_unquantized_weight', None)
+        if dequantize is None:
+            return super().get_unquantized_weight(out_dtype)
+        return dequantize(self.weight, self.scale).to(out_dtype)
+
     def _forward_default(self, x, all_reduce, tp_sizes):
         """Default forward implement."""
         return self.impl.forward(x, self.weight, self.scale, self.bias, all_reduce, group=self.tp_group)
@@ -217,6 +223,11 @@ class StaticW8A8Linear(W8A8Linear):
 
     def update_weights(self):
         """Static parameters are already in the layout consumed by dlinfer."""
+
+    def get_unquantized_weight(self, out_dtype: torch.dtype) -> torch.Tensor:
+        # ModelSlim folds the activation scale into the matmul dequant scale.
+        weight_scale = self.deq_scale.float() / self.input_scale.float()
+        return (self.weight.float() * weight_scale[:, None]).to(out_dtype)
 
     def _forward_default(self, x, all_reduce, tp_sizes):
         quant_bias = self.quant_bias
