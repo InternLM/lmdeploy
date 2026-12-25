@@ -3,14 +3,13 @@
 
 from dashboard import (
     ALL,
-    GROUP,
     INPUT,
     INSTANCE,
     MAIN_UID,
-    MODEL,
     OUTPUT,
     POOL,
     RANGE_COUNT_HELP,
+    SCOPE,
     STORE_UID,
     Dashboard,
     aggregate,
@@ -46,7 +45,7 @@ MTP_ROUNDS = rate("spec_decode_num_drafts_total", OUTPUT)
 ACCEPT_RATE = ratio(MTP_ACCEPT, MTP_DRAFT)
 COMPLETE = rate("requests_finished_total", OUTPUT, 'outcome="success"')
 ERROR_RATE = ratio(rate("requests_finished_total", OUTPUT, 'outcome="error"'), rate("requests_finished_total", OUTPUT))
-UP = "up{" + GROUP + ',pd_role=~"' + ALL + '"}'
+UP = "up{" + SCOPE + ',pd_role=~"' + ALL + '"}'
 STAMP = selector("scheduler_last_update_timestamp_seconds")
 GAP = f"time() - {STAMP}"
 SOURCE = "prompt_tokens_by_source_total"
@@ -75,7 +74,8 @@ def kv(role=ALL, by="pd_role"):
 
 
 def rank_panels(d, ids, title, metric, unit, desc, detail):
-    url = dashboard_url(MAIN_UID) + "&var-pool=${pool}&var-instance=${__field.labels.instance:percentencode}"
+    url = dashboard_url(MAIN_UID, keep_instance=False)
+    url += "&var-pool=${pool}&var-instance=${__field.labels.instance:percentencode}"
     data_links = [dict(title="查看实例趋势", url=url + f"&viewPanel={detail}", targetBlank=True)]
     for pid, op, label in zip(ids, ["topk", "bottomk"], ["最高", "最低"], strict=True):
         d.panel(
@@ -512,7 +512,7 @@ def health(d):
         (54, "常驻内存", "process_resident_memory_bytes", "bytes", "sum"),
         (55, "最大打开文件数", "process_open_fds", COUNT, "max"),
     ):
-        expr = metric + "{" + GROUP + ',pd_role=~"' + ALL + '"}'
+        expr = metric + "{" + SCOPE + ',pd_role=~"' + ALL + '"}'
         if pid == 52:
             expr = "time() - " + expr
         if pid == 53:
@@ -543,7 +543,7 @@ def health(d):
             (
                 PER_POOL,
                 aggregate(
-                    "changes(process_start_time_seconds{" + GROUP + ',pd_role=~"' + ALL + '"}[$window])', "pd_role"
+                    "changes(process_start_time_seconds{" + SCOPE + ',pd_role=~"' + ALL + '"}[$window])', "pd_role"
                 ),
             )
         ],
@@ -551,14 +551,14 @@ def health(d):
     d.panel(157, "PD handle 拒绝 / $window", [("拒绝", rate("pd_handle_rejections_total", "decode", count=True))])
     d.panel(
         168,
-        "$pool · $instance · KV 占用",
-        [("KV", selector("gpu_cache_usage_perc", POOL, 'instance="$instance"'))],
+        "各 DP 实例 · KV 占用",
+        [(INSTANCE, selector("gpu_cache_usage_perc"))],
         PCT,
     )
     d.panel(
         169,
-        "$pool · $instance · 请求数",
-        [(name, selector("num_requests_" + name, POOL, 'instance="$instance"')) for name in ("running", "waiting")],
+        "各 DP 实例 · 请求数",
+        [(INSTANCE + " · " + name, selector("num_requests_" + name)) for name in ("running", "waiting")],
     )
 
 
@@ -567,15 +567,12 @@ def build():
         MAIN_UID,
         "LMDeploy",
         "按部署组和模型查看 Worker 趋势。PD 输入和输出分开统计，Hybrid 使用单池。"
-        "榜单池与实例选择器只影响双榜和实例诊断。必须配置 pd_group 与 pd_role。",
+        "DP 实例筛选所有面板，榜单池仅控制双榜。必须配置 pd_group 与 pd_role。",
     )
     d.variables.extend(
         [
-            query_var(
-                "pool", "榜单池", f'label_values(lmdeploy:num_requests_running{{{MODEL},pd_role=~"{ALL}"}},pd_role)'
-            ),
+            query_var("pool", "榜单池", f"label_values({selector('num_requests_running')},pd_role)"),
             choices("load", "负载排序", {"Waiting": "0", "Running": "1", "完成速率 req/s": "2"}),
-            query_var("instance", "诊断实例", f"label_values({selector('num_requests_running', POOL)},instance)"),
         ]
     )
     d.links.append(STORE_LINK)

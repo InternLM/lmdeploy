@@ -37,8 +37,9 @@ def generate():
             metrics[name + suffix] = role
     for metric, role in metrics.items():
         by = "le" if metric.endswith("_bucket") else ""
-        labels = "pd_group,pd_role,model_name" + (",le" if by else "")
-        record = f"lmdeploy:pool_{metric}:rate5m"
+        # Precompute each DP rate before applying the dashboard's instance selection.
+        labels = "pd_group,pd_role,model_name,instance" + (",le" if by else "")
+        record = f"lmdeploy:dp_{metric}:rate5m"
         raw = f'lmdeploy:{metric}{{pd_group!="",pd_role=~"{ALL}"}}'
         rules.append(dict(record=record, expr=aggregate(f"rate({raw}[5m])", labels)))
         replacements[rate(metric, role, by=by)] = aggregate(selector(record.removeprefix("lmdeploy:"), role), by)

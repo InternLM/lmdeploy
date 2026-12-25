@@ -8,6 +8,8 @@ from string import ascii_uppercase
 DS = {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}
 GROUP = 'pd_group="$pd_group"'
 MODEL = GROUP + ',model_name="$model_name"'
+SCOPE = GROUP + ',instance=~"$instance"'
+SCOPED_MODEL = SCOPE + ',model_name="$model_name"'
 INPUT = "prefill|hybrid"
 OUTPUT = "decode|hybrid"
 ALL = "prefill|decode|hybrid"
@@ -40,7 +42,7 @@ COLOR = {
 
 
 def selector(name, role=ALL, extra=""):
-    match = MODEL + f',pd_role=~"{role}"'
+    match = SCOPED_MODEL + f',pd_role=~"{role}"'
     if extra:
         match += "," + extra
     return "lmdeploy:" + name + "{" + match + "}"
@@ -70,7 +72,7 @@ def mean(name, role, extra="", window=WINDOW):
 
 
 def healthy(expr, role):
-    live = "up{" + GROUP + f',pd_role=~"{role}"}}'
+    live = "up{" + SCOPE + f',pd_role=~"{role}"}}'
     stamp = selector("scheduler_last_update_timestamp_seconds", role)
     return f"({expr}) and on ({TARGET}) ({live} == 1) and on ({GROUP_KEYS}) ((time() - {stamp}) < 45)"
 
@@ -92,6 +94,22 @@ def query_var(name, label, expr, *, all_values=False, sort=1):
     )
 
 
+def instance_variable():
+    # Keep the address as the URL value. Rank names repeat across roles and hosts.
+    targets = f'lmdeploy:num_requests_running{{{MODEL},pd_role=~"{ALL}"}}'
+    query = (
+        f"query_result(label_join(max by (pd_role, pd_instance, instance) (max_over_time({targets}[$__range])), "
+        '"dp_choice", " · ", "pd_role", "pd_instance", "instance"))'
+    )
+    var = query_var("instance", "DP 实例（全局）", query, all_values=True)
+    var.update(
+        multi=True,
+        regex='/dp_choice="(?<text>[^"]* · (?<value>[^"]+))"/',
+        description="按角色、DP 编号和抓取地址选择。默认全部。仅选 Prefill 或 Decode 时，另一侧指标无数据。",
+    )
+    return var
+
+
 def choices(name, label, values):
     options = [dict(text=k, value=v, selected=i == 0) for i, (k, v) in enumerate(values.items())]
     return dict(
@@ -104,12 +122,15 @@ def choices(name, label, values):
     )
 
 
-def dashboard_url(uid):
+def dashboard_url(uid, *, keep_instance=True):
+    variables = ["DS_PROMETHEUS", "pd_group", "model_name", "window"]
+    if keep_instance:
+        variables.append("instance")
     return (
         "/d/"
         + uid
         + "/lmdeploy?from=${__from}&to=${__to}&"
-        + "&".join("${" + var + ":queryparam}" for var in ("DS_PROMETHEUS", "pd_group", "model_name", "window"))
+        + "&".join("${" + var + ":queryparam}" for var in variables)
     )
 
 
@@ -137,6 +158,7 @@ class Dashboard:
                 "pd_group", "部署组", f'label_values(lmdeploy:num_requests_running{{pd_role=~"{ALL}"}}, pd_group)'
             ),
             query_var("model_name", "模型", f"label_values(lmdeploy:num_requests_running{{{GROUP}}}, model_name)"),
+            instance_variable(),
             choices("window", "统计窗口", {v: v for v in ("5m", "1m", "15m")}),
         ]
         self.data = dict(

@@ -29,7 +29,7 @@ def read_board(filename):
 
 def render(expr, **overrides):
     values = dict(pd_group='split', model_name='model', window='5m', __range='1h', pool='decode',
-                  instance='localhost:23333', load='0', store_role='prefill', operation='load_get')
+                  instance='.*', load='0', store_role='prefill', operation='load_get')
     values.update(overrides)
     for key, value in values.items():
         expr = expr.replace('$' + key, value)
@@ -45,8 +45,14 @@ def test_provisioned_dashboard(monkeypatch, module, filename, uid):
     assert data['uid'] == uid
     url = data['links'][0]['url']
     assert '${__from}' in url and '${__to}' in url
-    for var in ('DS_PROMETHEUS', 'pd_group', 'model_name', 'window'):
+    for var in ('DS_PROMETHEUS', 'pd_group', 'model_name', 'window', 'instance'):
         assert '${' + var + ':queryparam}' in url
+    variables = {v['name']: v for v in data['templating']['list']}
+    dp = variables['instance']
+    assert dp['multi'] and dp['includeAll'] and dp['allValue'] == '.*'
+    assert '$instance' not in dp['definition'] and '$pool' not in dp['definition']
+    assert 'pd_instance' in dp['definition'] and 'instance' in dp['definition']
+    assert '$instance' in variables['pool' if module == 'generate_overview' else 'store_role']['definition']
 
     used, ids = set(), set()
     for p in panels(data):
@@ -72,6 +78,7 @@ def test_provisioned_dashboard(monkeypatch, module, filename, uid):
             assert t['instant'] == (p['type'] in ('stat', 'bargauge'))
             assert t['range'] != t['instant']
             assert 'pd_group="$pd_group"' in t['expr']
+            assert 'instance=~"$instance"' in t['expr']
             if 'lmdeploy:' in t['expr']:
                 assert 'model_name="$model_name"' in t['expr']
             render(t['expr'])
@@ -93,6 +100,8 @@ def test_role_separation_and_trends():
         target, = board[pid]['targets']
         assert target['instant'] and target['expr'].startswith(op + '(5,')
         assert 'scheduler_last_update_timestamp_seconds' in target['expr'] and 'up{' in target['expr']
+        link = board[pid]['fieldConfig']['defaults']['links'][0]['url']
+        assert 'var-instance=' in link and '${instance:queryparam}' not in link
     assert all('pd_role=~"decode"' in t['expr'] for t in board[170]['targets'])
     for pid in (46, 47):
         color = board[pid]['options']['color']
@@ -155,6 +164,9 @@ def test_promql_replay(tmp_path, size):
     check(f'sum({occupancy})', .1)
     completed = board[2]['targets'][0]['expr']
     check(render(completed), size)
+    check(render(completed, instance='host:0'), 1)
+    check(render(completed, instance='host:(0|1)'), min(size, 2))
+    check(f'count({render(board[11]["targets"][0]["expr"], instance="host:0")})', 1)
     check(render(completed, pd_group='single'), 10)
     path = tmp_path / 'replay.yml'
     path.write_text(yaml.safe_dump(dict(tests=[dict(interval='1m', input_series=inputs, promql_expr_test=checks)])))
@@ -183,7 +195,8 @@ def test_store_conditional_hit_rate(tmp_path):
         name = 'pd_receive_tokens_total' if metric == 'tokens' else 'pd_receives_total'
         inputs.append(dict(series=f'lmdeploy:{name}{{{tags},{label}}}', values=f'0+{60 * amount}x5'))
     for target, expected in zip(board[170]['targets'], (.9, .1, .75), strict=True):
-        checks.append(dict(expr=render(target['expr']), eval_time='5m', exp_samples=[dict(labels='{}', value=expected)]))
+        samples = [dict(labels='{}', value=expected)]
+        checks.append(dict(expr=render(target['expr']), eval_time='5m', exp_samples=samples))
         checks.append(dict(expr=render(target['expr'], pd_group='single'), eval_time='5m', exp_samples=[]))
     path = tmp_path / 'store-hit.yml'
     path.write_text(yaml.safe_dump(dict(tests=[dict(interval='1m', input_series=inputs, promql_expr_test=checks)])))
@@ -262,7 +275,7 @@ def test_recorded_dashboard(monkeypatch, tmp_path):
     rules = groups['groups'][0]['rules']
     for rule in rules:
         assert rule['record'] in str(data)
-        assert 'pd_group,pd_role,model_name' in rule['expr']
+        assert 'pd_group,pd_role,model_name,instance' in rule['expr']
         assert '[5m]' in rule['expr']
     for pid in (33, 61, 30, 34, 106, 44, 45):
         for target in board[pid]['targets']:
@@ -285,8 +298,9 @@ def test_recorded_dashboard(monkeypatch, tmp_path):
         raw = next(p for p in panels(read_board('lmdeploy-dashboard.json')) if p['id'] == 33)
         checks = []
         for target, recorded in zip(raw['targets'], board[33]['targets'], strict=True):
-            expr = render(target['expr']) + ' - ' + render(recorded['expr'])
-            checks.append(dict(expr=expr, eval_time='5m', exp_samples=[dict(labels='{}', value=0)]))
+            for instance in ('.*', 'p1'):
+                expr = render(target['expr'], instance=instance) + ' - ' + render(recorded['expr'], instance=instance)
+                checks.append(dict(expr=expr, eval_time='5m', exp_samples=[dict(labels='{}', value=0)]))
         replay = tmp_path / 'compare.yml'
         inputs = dict(interval='1m', input_series=samples, promql_expr_test=checks)
         replay.write_text(yaml.safe_dump(dict(rule_files=[str(path)], evaluation_interval='15s', tests=[inputs])))

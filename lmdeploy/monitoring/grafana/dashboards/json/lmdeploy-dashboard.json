@@ -1,7 +1,7 @@
 {
   "uid": "lmdeploy-dashboard",
   "title": "LMDeploy",
-  "description": "按部署组和模型查看 Worker 趋势。PD 输入和输出分开统计，Hybrid 使用单池。榜单池与实例选择器只影响双榜和实例诊断。必须配置 pd_group 与 pd_role。",
+  "description": "按部署组和模型查看 Worker 趋势。PD 输入和输出分开统计，Hybrid 使用单池。DP 实例筛选所有面板，榜单池仅控制双榜。必须配置 pd_group 与 pd_role。",
   "editable": true,
   "graphTooltip": 1,
   "schemaVersion": 39,
@@ -20,7 +20,7 @@
     {
       "title": "Mooncake Store 详情",
       "type": "link",
-      "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}",
+      "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&${instance:queryparam}",
       "targetBlank": false,
       "icon": "external link"
     }
@@ -85,6 +85,32 @@
         "current": {}
       },
       {
+        "name": "instance",
+        "label": "DP 实例（全局）",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "definition": "query_result(label_join(max by (pd_role, pd_instance, instance) (max_over_time(lmdeploy:num_requests_running{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}[$__range])), \"dp_choice\", \" · \", \"pd_role\", \"pd_instance\", \"instance\"))",
+        "query": {
+          "query": "query_result(label_join(max by (pd_role, pd_instance, instance) (max_over_time(lmdeploy:num_requests_running{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}[$__range])), \"dp_choice\", \" · \", \"pd_role\", \"pd_instance\", \"instance\"))",
+          "refId": "StandardVariableQuery"
+        },
+        "options": [],
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "regex": "/dp_choice=\"(?<text>[^\"]* · (?<value>[^\"]+))\"/",
+        "description": "按角色、DP 编号和抓取地址选择。默认全部。仅选 Prefill 或 Decode 时，另一侧指标无数据。"
+      },
+      {
         "name": "window",
         "label": "统计窗口",
         "type": "custom",
@@ -122,9 +148,9 @@
         },
         "refresh": 2,
         "sort": 1,
-        "definition": "label_values(lmdeploy:num_requests_running{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"},pd_role)",
+        "definition": "label_values(lmdeploy:num_requests_running{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"},pd_role)",
         "query": {
-          "query": "label_values(lmdeploy:num_requests_running{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"},pd_role)",
+          "query": "label_values(lmdeploy:num_requests_running{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"},pd_role)",
           "refId": "StandardVariableQuery"
         },
         "options": [],
@@ -159,26 +185,6 @@
           "selected": true
         },
         "query": "Waiting : 0, Running : 1, 完成速率 req/s : 2"
-      },
-      {
-        "name": "instance",
-        "label": "诊断实例",
-        "type": "query",
-        "datasource": {
-          "type": "prometheus",
-          "uid": "${DS_PROMETHEUS}"
-        },
-        "refresh": 2,
-        "sort": 1,
-        "definition": "label_values(lmdeploy:num_requests_running{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$pool\"},instance)",
-        "query": {
-          "query": "label_values(lmdeploy:num_requests_running{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$pool\"},instance)",
-          "refId": "StandardVariableQuery"
-        },
-        "options": [],
-        "includeAll": false,
-        "multi": false,
-        "current": {}
       }
     ]
   },
@@ -208,7 +214,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(up{pd_group=\"$pd_group\",pd_role=~\"prefill|decode|hybrid\"})",
+          "expr": "sum(up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"})",
           "legendFormat": "在线",
           "editorMode": "code",
           "instant": true,
@@ -221,7 +227,7 @@
         },
         {
           "refId": "B",
-          "expr": "count(up{pd_group=\"$pd_group\",pd_role=~\"prefill|decode|hybrid\"})",
+          "expr": "count(up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"})",
           "legendFormat": "发现",
           "editorMode": "code",
           "instant": true,
@@ -287,7 +293,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) >= bool 45)",
+          "expr": "sum((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) >= bool 45)",
           "legendFormat": "",
           "editorMode": "code",
           "instant": true,
@@ -353,7 +359,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\",outcome=\"success\"}[$window]))",
+          "expr": "sum(rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\",outcome=\"success\"}[$window]))",
           "legendFormat": "",
           "editorMode": "code",
           "instant": true,
@@ -419,7 +425,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\",outcome=\"error\"}[$window]))) / ((sum(rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\",outcome=\"error\"}[$window]))) / ((sum(rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
           "legendFormat": "",
           "editorMode": "code",
           "instant": true,
@@ -487,7 +493,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "",
           "editorMode": "code",
           "instant": true,
@@ -553,7 +559,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
           "legendFormat": "",
           "editorMode": "code",
           "instant": true,
@@ -619,7 +625,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(lmdeploy:prompt_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))",
+          "expr": "sum(rate(lmdeploy:prompt_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))",
           "legendFormat": "",
           "editorMode": "code",
           "instant": true,
@@ -685,7 +691,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(lmdeploy:generation_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))",
+          "expr": "sum(rate(lmdeploy:generation_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))",
           "legendFormat": "",
           "editorMode": "code",
           "instant": true,
@@ -751,7 +757,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (pd_role)(lmdeploy:num_requests_waiting{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
+          "expr": "sum by (pd_role)(lmdeploy:num_requests_waiting{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
           "legendFormat": "{{pd_role}}",
           "editorMode": "code",
           "instant": true,
@@ -817,7 +823,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max((lmdeploy:gpu_cache_usage_perc{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) < 45))",
+          "expr": "max((lmdeploy:gpu_cache_usage_perc{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) < 45))",
           "legendFormat": "",
           "editorMode": "code",
           "instant": true,
@@ -884,7 +890,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "((sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"local\"}[$window])) + sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"store\"}[$window]))) / ((sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)) or ((sum(rate(lmdeploy:request_cached_tokens_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_prompt_tokens_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0))",
+          "expr": "((sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"local\"}[$window])) + sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"store\"}[$window]))) / ((sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)) or ((sum(rate(lmdeploy:request_cached_tokens_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_prompt_tokens_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0))",
           "legendFormat": "",
           "editorMode": "code",
           "instant": true,
@@ -951,7 +957,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:spec_decode_num_accepted_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:spec_decode_num_draft_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:spec_decode_num_accepted_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:spec_decode_num_draft_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
           "legendFormat": "",
           "editorMode": "code",
           "instant": true,
@@ -1031,7 +1037,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:time_to_first_token_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:time_to_first_token_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:time_to_first_token_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:time_to_first_token_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -1044,7 +1050,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -1057,7 +1063,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -1070,7 +1076,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -1083,7 +1089,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -1256,7 +1262,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:request_tpot_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_tpot_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:request_tpot_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_tpot_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -1269,7 +1275,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -1282,7 +1288,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -1295,7 +1301,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -1308,7 +1314,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -1481,7 +1487,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:request_queue_time_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_queue_time_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:request_queue_time_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_queue_time_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -1494,7 +1500,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -1507,7 +1513,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -1520,7 +1526,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -1533,7 +1539,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -1706,7 +1712,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:e2e_request_latency_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:e2e_request_latency_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:e2e_request_latency_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:e2e_request_latency_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -1719,7 +1725,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -1732,7 +1738,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -1745,7 +1751,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -1758,7 +1764,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -1931,7 +1937,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:api_handle_wait_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:api_handle_wait_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:api_handle_wait_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:api_handle_wait_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -1944,7 +1950,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -1957,7 +1963,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -1970,7 +1976,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -1983,7 +1989,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -2156,7 +2162,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:request_prefill_time_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_prefill_time_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:request_prefill_time_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_prefill_time_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -2169,7 +2175,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -2182,7 +2188,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -2195,7 +2201,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -2208,7 +2214,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -2394,7 +2400,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:request_tpot_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_tpot_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:request_tpot_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_tpot_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
           "legendFormat": "请求等权",
           "editorMode": "code",
           "instant": false,
@@ -2407,7 +2413,7 @@
         },
         {
           "refId": "B",
-          "expr": "(sum(rate(lmdeploy:request_tpot_decode_seconds_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_tpot_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:request_tpot_decode_seconds_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_tpot_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
           "legendFormat": "Token 加权",
           "editorMode": "code",
           "instant": false,
@@ -2482,7 +2488,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:request_decode_time_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_decode_time_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:request_decode_time_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_decode_time_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -2495,7 +2501,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -2508,7 +2514,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -2521,7 +2527,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -2534,7 +2540,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -2707,7 +2713,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:request_inference_time_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_inference_time_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:request_inference_time_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_inference_time_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -2720,7 +2726,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:request_inference_time_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:request_inference_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -2733,7 +2739,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:request_inference_time_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:request_inference_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -2746,7 +2752,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:request_inference_time_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:request_inference_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -2759,7 +2765,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:request_inference_time_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:request_inference_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -2932,7 +2938,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:time_to_first_token_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) / ((sum(rate(lmdeploy:time_to_first_token_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:time_to_first_token_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) / ((sum(rate(lmdeploy:time_to_first_token_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -2945,7 +2951,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -2958,7 +2964,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -2971,7 +2977,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -2984,7 +2990,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -3157,7 +3163,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:time_to_first_token_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$__range]))) / ((sum(rate(lmdeploy:time_to_first_token_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$__range]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:time_to_first_token_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$__range]))) / ((sum(rate(lmdeploy:time_to_first_token_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$__range]))) > 0)",
           "legendFormat": "TTFT",
           "editorMode": "code",
           "instant": true,
@@ -3170,7 +3176,7 @@
         },
         {
           "refId": "B",
-          "expr": "(sum(rate(lmdeploy:request_tpot_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$__range]))) / ((sum(rate(lmdeploy:request_tpot_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$__range]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:request_tpot_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$__range]))) / ((sum(rate(lmdeploy:request_tpot_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$__range]))) > 0)",
           "legendFormat": "TPOT",
           "editorMode": "code",
           "instant": true,
@@ -3183,7 +3189,7 @@
         },
         {
           "refId": "C",
-          "expr": "(sum(rate(lmdeploy:e2e_request_latency_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$__range]))) / ((sum(rate(lmdeploy:e2e_request_latency_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$__range]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:e2e_request_latency_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$__range]))) / ((sum(rate(lmdeploy:e2e_request_latency_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$__range]))) > 0)",
           "legendFormat": "E2E",
           "editorMode": "code",
           "instant": true,
@@ -3249,7 +3255,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(lmdeploy:time_to_first_token_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$__range]))",
+          "expr": "sum(increase(lmdeploy:time_to_first_token_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$__range]))",
           "legendFormat": "TTFT",
           "editorMode": "code",
           "instant": true,
@@ -3262,7 +3268,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum(increase(lmdeploy:request_tpot_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$__range]))",
+          "expr": "sum(increase(lmdeploy:request_tpot_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$__range]))",
           "legendFormat": "TPOT",
           "editorMode": "code",
           "instant": true,
@@ -3275,7 +3281,7 @@
         },
         {
           "refId": "C",
-          "expr": "sum(increase(lmdeploy:e2e_request_latency_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$__range]))",
+          "expr": "sum(increase(lmdeploy:e2e_request_latency_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$__range]))",
           "legendFormat": "E2E",
           "editorMode": "code",
           "instant": true,
@@ -3355,7 +3361,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum by (pd_role)((lmdeploy:kv_cache_blocks{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\",kind=\"active\"} or ignoring(kind) lmdeploy:kv_cache_blocks{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\",kind=\"allocated\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) < 45))) / ((sum by (pd_role)((lmdeploy:kv_cache_blocks{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\",kind=\"capacity\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) < 45))) > 0)",
+          "expr": "(sum by (pd_role)((lmdeploy:kv_cache_blocks{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\",kind=\"active\"} or ignoring(kind) lmdeploy:kv_cache_blocks{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\",kind=\"allocated\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) < 45))) / ((sum by (pd_role)((lmdeploy:kv_cache_blocks{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\",kind=\"capacity\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) < 45))) > 0)",
           "legendFormat": "{{pd_role}} · 整体",
           "editorMode": "code",
           "instant": true,
@@ -3368,7 +3374,7 @@
         },
         {
           "refId": "B",
-          "expr": "max by (pd_role)((lmdeploy:gpu_cache_usage_perc{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) < 45))",
+          "expr": "max by (pd_role)((lmdeploy:gpu_cache_usage_perc{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) < 45))",
           "legendFormat": "{{pd_role}} · 最高",
           "editorMode": "code",
           "instant": true,
@@ -3439,7 +3445,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "((sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"local\"}[$window])) + sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"store\"}[$window]))) / ((sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)) or ((sum(rate(lmdeploy:request_cached_tokens_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_prompt_tokens_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0))",
+          "expr": "((sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"local\"}[$window])) + sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"store\"}[$window]))) / ((sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)) or ((sum(rate(lmdeploy:request_cached_tokens_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_prompt_tokens_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0))",
           "legendFormat": "总命中",
           "editorMode": "code",
           "instant": true,
@@ -3452,7 +3458,7 @@
         },
         {
           "refId": "B",
-          "expr": "(sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"local\"}[$window]))) / ((sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"local\"}[$window]))) / ((sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
           "legendFormat": "本地",
           "editorMode": "code",
           "instant": true,
@@ -3465,7 +3471,7 @@
         },
         {
           "refId": "C",
-          "expr": "(sum(rate(lmdeploy:mooncake_store_matched_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_query_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:mooncake_store_matched_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_query_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
           "legendFormat": "Store 条件命中",
           "editorMode": "code",
           "instant": true,
@@ -3536,7 +3542,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum by (pd_role)((lmdeploy:kv_cache_blocks{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\",kind=\"active\"} or ignoring(kind) lmdeploy:kv_cache_blocks{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\",kind=\"allocated\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) < 45))) / ((sum by (pd_role)((lmdeploy:kv_cache_blocks{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\",kind=\"capacity\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) < 45))) > 0)",
+          "expr": "(sum by (pd_role)((lmdeploy:kv_cache_blocks{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\",kind=\"active\"} or ignoring(kind) lmdeploy:kv_cache_blocks{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\",kind=\"allocated\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) < 45))) / ((sum by (pd_role)((lmdeploy:kv_cache_blocks{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\",kind=\"capacity\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) < 45))) > 0)",
           "legendFormat": "{{pd_role}} · 整体",
           "editorMode": "code",
           "instant": false,
@@ -3549,7 +3555,7 @@
         },
         {
           "refId": "B",
-          "expr": "max by (pd_role)((lmdeploy:gpu_cache_usage_perc{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) < 45))",
+          "expr": "max by (pd_role)((lmdeploy:gpu_cache_usage_perc{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) < 45))",
           "legendFormat": "{{pd_role}} · 最高",
           "editorMode": "code",
           "instant": false,
@@ -3625,7 +3631,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "((sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"local\"}[$window])) + sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"store\"}[$window]))) / ((sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)) or ((sum(rate(lmdeploy:request_cached_tokens_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_prompt_tokens_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0))",
+          "expr": "((sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"local\"}[$window])) + sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"store\"}[$window]))) / ((sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)) or ((sum(rate(lmdeploy:request_cached_tokens_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_prompt_tokens_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0))",
           "legendFormat": "总命中",
           "editorMode": "code",
           "instant": false,
@@ -3638,7 +3644,7 @@
         },
         {
           "refId": "B",
-          "expr": "(sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"local\"}[$window]))) / ((sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"local\"}[$window]))) / ((sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
           "legendFormat": "本地",
           "editorMode": "code",
           "instant": false,
@@ -3651,7 +3657,7 @@
         },
         {
           "refId": "C",
-          "expr": "(sum(rate(lmdeploy:mooncake_store_matched_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_query_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:mooncake_store_matched_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_query_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
           "legendFormat": "Store 条件命中",
           "editorMode": "code",
           "instant": false,
@@ -3773,7 +3779,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:pd_receive_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\",source=\"local\"}[$window]))) / ((sum(rate(lmdeploy:pd_receive_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:pd_receive_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",source=\"local\"}[$window]))) / ((sum(rate(lmdeploy:pd_receive_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) > 0)",
           "legendFormat": "本地命中",
           "editorMode": "code",
           "instant": false,
@@ -3786,7 +3792,7 @@
         },
         {
           "refId": "B",
-          "expr": "(sum(rate(lmdeploy:pd_receive_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\",source=\"remote\"}[$window]))) / ((sum(rate(lmdeploy:pd_receive_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:pd_receive_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",source=\"remote\"}[$window]))) / ((sum(rate(lmdeploy:pd_receive_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) > 0)",
           "legendFormat": "Prefill 补齐",
           "editorMode": "code",
           "instant": false,
@@ -3799,7 +3805,7 @@
         },
         {
           "refId": "C",
-          "expr": "(sum(rate(lmdeploy:pd_receives_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\",outcome=\"success\"}[$window]))) / ((sum(rate(lmdeploy:pd_receives_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:pd_receives_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",outcome=\"success\"}[$window]))) / ((sum(rate(lmdeploy:pd_receives_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) > 0)",
           "legendFormat": "接收成功率（请求）",
           "editorMode": "code",
           "instant": false,
@@ -3875,7 +3881,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(5, (lmdeploy:gpu_cache_usage_perc{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$pool\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",pd_role=~\"$pool\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$pool\"}) < 45))",
+          "expr": "topk(5, (lmdeploy:gpu_cache_usage_perc{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"$pool\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"}) < 45))",
           "legendFormat": "{{pd_role}} · {{pd_instance}} · {{instance}}",
           "editorMode": "code",
           "instant": true,
@@ -3953,7 +3959,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "bottomk(5, (lmdeploy:gpu_cache_usage_perc{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$pool\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",pd_role=~\"$pool\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$pool\"}) < 45))",
+          "expr": "bottomk(5, (lmdeploy:gpu_cache_usage_perc{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"$pool\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"}) < 45))",
           "legendFormat": "{{pd_role}} · {{pd_instance}} · {{instance}}",
           "editorMode": "code",
           "instant": true,
@@ -4044,7 +4050,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(lmdeploy:prompt_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))",
+          "expr": "sum(rate(lmdeploy:prompt_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))",
           "legendFormat": "逻辑输入",
           "editorMode": "code",
           "instant": false,
@@ -4057,7 +4063,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum(rate(lmdeploy:prefill_computed_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))",
+          "expr": "sum(rate(lmdeploy:prefill_computed_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))",
           "legendFormat": "实际计算",
           "editorMode": "code",
           "instant": false,
@@ -4132,7 +4138,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(lmdeploy:generation_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))",
+          "expr": "sum(rate(lmdeploy:generation_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))",
           "legendFormat": "输出",
           "editorMode": "code",
           "instant": false,
@@ -4207,7 +4213,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(lmdeploy:requests_started_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))",
+          "expr": "sum(rate(lmdeploy:requests_started_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))",
           "legendFormat": "到达",
           "editorMode": "code",
           "instant": false,
@@ -4220,7 +4226,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum(rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\",outcome=\"success\"}[$window]))",
+          "expr": "sum(rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\",outcome=\"success\"}[$window]))",
           "legendFormat": "成功完成",
           "editorMode": "code",
           "instant": false,
@@ -4233,7 +4239,7 @@
         },
         {
           "refId": "C",
-          "expr": "sum(rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))",
+          "expr": "sum(rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))",
           "legendFormat": "全部终态",
           "editorMode": "code",
           "instant": false,
@@ -4308,7 +4314,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (outcome)(increase(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\",outcome!=\"success\"}[$window]))",
+          "expr": "sum by (outcome)(increase(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\",outcome!=\"success\"}[$window]))",
           "legendFormat": "{{outcome}}",
           "editorMode": "code",
           "instant": false,
@@ -4383,7 +4389,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (pd_role)(lmdeploy:num_requests_running{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
+          "expr": "sum by (pd_role)(lmdeploy:num_requests_running{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
           "legendFormat": "{{pd_role}}",
           "editorMode": "code",
           "instant": false,
@@ -4458,7 +4464,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (pd_role)(lmdeploy:num_requests_waiting{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
+          "expr": "sum by (pd_role)(lmdeploy:num_requests_waiting{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
           "legendFormat": "{{pd_role}}",
           "editorMode": "code",
           "instant": false,
@@ -4533,7 +4539,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(5, ((avg_over_time(lmdeploy:num_requests_waiting{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$pool\"}[5m]) and on() (vector($load) == 0)) or (avg_over_time(lmdeploy:num_requests_running{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$pool\"}[5m]) and on() (vector($load) == 1)) or (rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$pool\",outcome=\"success\"}[5m]) and on() (vector($load) == 2))) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",pd_role=~\"$pool\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$pool\"}) < 45))",
+          "expr": "topk(5, ((avg_over_time(lmdeploy:num_requests_waiting{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"}[5m]) and on() (vector($load) == 0)) or (avg_over_time(lmdeploy:num_requests_running{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"}[5m]) and on() (vector($load) == 1)) or (rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\",outcome=\"success\"}[5m]) and on() (vector($load) == 2))) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"$pool\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"}) < 45))",
           "legendFormat": "{{pd_role}} · {{pd_instance}} · {{instance}}",
           "editorMode": "code",
           "instant": true,
@@ -4610,7 +4616,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "bottomk(5, ((avg_over_time(lmdeploy:num_requests_waiting{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$pool\"}[5m]) and on() (vector($load) == 0)) or (avg_over_time(lmdeploy:num_requests_running{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$pool\"}[5m]) and on() (vector($load) == 1)) or (rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$pool\",outcome=\"success\"}[5m]) and on() (vector($load) == 2))) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",pd_role=~\"$pool\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$pool\"}) < 45))",
+          "expr": "bottomk(5, ((avg_over_time(lmdeploy:num_requests_waiting{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"}[5m]) and on() (vector($load) == 0)) or (avg_over_time(lmdeploy:num_requests_running{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"}[5m]) and on() (vector($load) == 1)) or (rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\",outcome=\"success\"}[5m]) and on() (vector($load) == 2))) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"$pool\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"}) < 45))",
           "legendFormat": "{{pd_role}} · {{pd_instance}} · {{instance}}",
           "editorMode": "code",
           "instant": true,
@@ -4700,7 +4706,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (pd_role)(lmdeploy:num_api_requests_routed{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
+          "expr": "sum by (pd_role)(lmdeploy:num_api_requests_routed{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
           "legendFormat": "{{pd_role}}",
           "editorMode": "code",
           "instant": false,
@@ -4775,7 +4781,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (pd_role)(lmdeploy:num_api_requests_waiting{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
+          "expr": "sum by (pd_role)(lmdeploy:num_api_requests_waiting{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
           "legendFormat": "{{pd_role}}",
           "editorMode": "code",
           "instant": false,
@@ -4850,7 +4856,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (pd_role)(lmdeploy:api_handle_waiters{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
+          "expr": "sum by (pd_role)(lmdeploy:api_handle_waiters{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
           "legendFormat": "{{pd_role}}",
           "editorMode": "code",
           "instant": false,
@@ -4925,7 +4931,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (pd_role,stage)(lmdeploy:oldest_waiting_seconds{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
+          "expr": "max by (pd_role,stage)(lmdeploy:oldest_waiting_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
           "legendFormat": "{{pd_role}} · {{stage}}",
           "editorMode": "code",
           "instant": false,
@@ -5000,7 +5006,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (pd_role)(rate(lmdeploy:preemptions_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}[$window]))",
+          "expr": "sum by (pd_role)(rate(lmdeploy:preemptions_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}[$window]))",
           "legendFormat": "{{pd_role}} · 抢占",
           "editorMode": "code",
           "instant": false,
@@ -5013,7 +5019,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum by (pd_role)(rate(lmdeploy:evicted_blocks_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}[$window]))",
+          "expr": "sum by (pd_role)(rate(lmdeploy:evicted_blocks_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}[$window]))",
           "legendFormat": "{{pd_role}} · 驱逐",
           "editorMode": "code",
           "instant": false,
@@ -5088,7 +5094,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(lmdeploy:prefill_computed_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))",
+          "expr": "sum(rate(lmdeploy:prefill_computed_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))",
           "legendFormat": "计算",
           "editorMode": "code",
           "instant": false,
@@ -5101,7 +5107,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum(rate(lmdeploy:prefill_recomputed_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))",
+          "expr": "sum(rate(lmdeploy:prefill_recomputed_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))",
           "legendFormat": "其中重算",
           "editorMode": "code",
           "instant": false,
@@ -5176,7 +5182,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"local\"}[$window]))",
+          "expr": "sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"local\"}[$window]))",
           "legendFormat": "本地",
           "editorMode": "code",
           "instant": false,
@@ -5189,7 +5195,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"store\"}[$window]))",
+          "expr": "sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"store\"}[$window]))",
           "legendFormat": "Store",
           "editorMode": "code",
           "instant": false,
@@ -5202,7 +5208,7 @@
         },
         {
           "refId": "C",
-          "expr": "sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"uncached\"}[$window]))",
+          "expr": "sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",source=\"uncached\"}[$window]))",
           "legendFormat": "未复用",
           "editorMode": "code",
           "instant": false,
@@ -5308,7 +5314,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:prefix_cache_hits_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:prefix_cache_queries_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:prefix_cache_hits_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:prefix_cache_queries_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
           "legendFormat": "本地条件命中",
           "editorMode": "code",
           "instant": false,
@@ -5321,7 +5327,7 @@
         },
         {
           "refId": "B",
-          "expr": "(sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_prompt_tokens_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:prompt_tokens_by_source_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_prompt_tokens_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
           "legendFormat": "归因覆盖",
           "editorMode": "code",
           "instant": false,
@@ -5397,7 +5403,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:pd_receive_stage_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"queue\"}[$window]))) / ((sum(rate(lmdeploy:pd_receive_stage_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"queue\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:pd_receive_stage_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"queue\"}[$window]))) / ((sum(rate(lmdeploy:pd_receive_stage_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"queue\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -5410,7 +5416,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:pd_receive_stage_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"queue\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:pd_receive_stage_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"queue\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -5423,7 +5429,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:pd_receive_stage_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"queue\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:pd_receive_stage_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"queue\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -5436,7 +5442,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:pd_receive_stage_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"queue\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:pd_receive_stage_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"queue\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -5449,7 +5455,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:pd_receive_stage_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"queue\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:pd_receive_stage_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"queue\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -5622,7 +5628,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:pd_receive_stage_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"ready_wait\"}[$window]))) / ((sum(rate(lmdeploy:pd_receive_stage_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"ready_wait\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:pd_receive_stage_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"ready_wait\"}[$window]))) / ((sum(rate(lmdeploy:pd_receive_stage_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"ready_wait\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -5635,7 +5641,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:pd_receive_stage_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"ready_wait\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:pd_receive_stage_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"ready_wait\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -5648,7 +5654,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:pd_receive_stage_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"ready_wait\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:pd_receive_stage_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"ready_wait\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -5661,7 +5667,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:pd_receive_stage_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"ready_wait\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:pd_receive_stage_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"ready_wait\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -5674,7 +5680,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:pd_receive_stage_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"ready_wait\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:pd_receive_stage_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"ready_wait\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -5860,7 +5866,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:mooncake_store_matched_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_query_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:mooncake_store_matched_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_query_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
           "legendFormat": "匹配 / 查询",
           "editorMode": "code",
           "instant": false,
@@ -5882,7 +5888,7 @@
         {
           "title": "Mooncake Store 详情",
           "type": "link",
-          "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}",
+          "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&${instance:queryparam}",
           "targetBlank": false,
           "icon": "external link"
         }
@@ -5944,7 +5950,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (reason)(increase(lmdeploy:mooncake_store_fallback_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))",
+          "expr": "sum by (reason)(increase(lmdeploy:mooncake_store_fallback_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))",
           "legendFormat": "{{reason}}",
           "editorMode": "code",
           "instant": false,
@@ -5966,7 +5972,7 @@
         {
           "title": "Mooncake Store 详情",
           "type": "link",
-          "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}",
+          "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&${instance:queryparam}",
           "targetBlank": false,
           "icon": "external link"
         }
@@ -6027,7 +6033,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (pd_role,operation)(rate(lmdeploy:mooncake_store_operation_bytes_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}[$window])) / 1048576",
+          "expr": "sum by (pd_role,operation)(rate(lmdeploy:mooncake_store_operation_bytes_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}[$window])) / 1048576",
           "legendFormat": "{{pd_role}} · {{operation}}",
           "editorMode": "code",
           "instant": false,
@@ -6049,7 +6055,7 @@
         {
           "title": "Mooncake Store 详情",
           "type": "link",
-          "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}",
+          "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&${instance:queryparam}",
           "targetBlank": false,
           "icon": "external link"
         }
@@ -6088,7 +6094,7 @@
           "links": [
             {
               "title": "查看该池与操作的错误和时延",
-              "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&var-store_role=${__field.labels.pd_role}&var-operation=${__field.labels.operation}",
+              "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&${instance:queryparam}&var-store_role=${__field.labels.pd_role}&var-operation=${__field.labels.operation}",
               "targetBlank": true
             }
           ],
@@ -6117,7 +6123,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (pd_role,operation)(increase(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\",status!=\"ok\"}[$window]))",
+          "expr": "sum by (pd_role,operation)(increase(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\",status!=\"ok\"}[$window]))",
           "legendFormat": "{{pd_role}} · {{operation}}",
           "editorMode": "code",
           "instant": false,
@@ -6139,7 +6145,7 @@
         {
           "title": "Mooncake Store 详情",
           "type": "link",
-          "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}",
+          "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&${instance:queryparam}",
           "targetBlank": false,
           "icon": "external link"
         }
@@ -6178,7 +6184,7 @@
           "links": [
             {
               "title": "查看该池与操作的错误和时延",
-              "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&var-store_role=${__field.labels.pd_role}&var-operation=${__field.labels.operation}",
+              "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&${instance:queryparam}&var-store_role=${__field.labels.pd_role}&var-operation=${__field.labels.operation}",
               "targetBlank": true
             }
           ],
@@ -6207,7 +6213,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le,pd_role,operation)(rate(lmdeploy:mooncake_store_operation_time_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le,pd_role,operation)(rate(lmdeploy:mooncake_store_operation_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}[$window])))",
           "legendFormat": "{{pd_role}} · {{operation}}",
           "editorMode": "code",
           "instant": false,
@@ -6229,7 +6235,7 @@
         {
           "title": "Mooncake Store 详情",
           "type": "link",
-          "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}",
+          "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&${instance:queryparam}",
           "targetBlank": false,
           "icon": "external link"
         }
@@ -6268,7 +6274,7 @@
           "links": [
             {
               "title": "查看该池与操作的错误和时延",
-              "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&var-store_role=${__field.labels.pd_role}&var-operation=${__field.labels.operation}",
+              "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&${instance:queryparam}&var-store_role=${__field.labels.pd_role}&var-operation=${__field.labels.operation}",
               "targetBlank": true
             }
           ],
@@ -6297,7 +6303,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (pd_role)(lmdeploy:mooncake_store_pending_saves{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
+          "expr": "sum by (pd_role)(lmdeploy:mooncake_store_pending_saves{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
           "legendFormat": "{{pd_role}}",
           "editorMode": "code",
           "instant": false,
@@ -6319,7 +6325,7 @@
         {
           "title": "Mooncake Store 详情",
           "type": "link",
-          "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}",
+          "url": "/d/lmdeploy-mooncake-store/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&${instance:queryparam}",
           "targetBlank": false,
           "icon": "external link"
         }
@@ -6393,7 +6399,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(lmdeploy:pd_exports{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill\"})",
+          "expr": "sum(lmdeploy:pd_exports{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"})",
           "legendFormat": "未释放",
           "editorMode": "code",
           "instant": false,
@@ -6406,7 +6412,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum(lmdeploy:pd_grants{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill\"})",
+          "expr": "sum(lmdeploy:pd_grants{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"})",
           "legendFormat": "已领取",
           "editorMode": "code",
           "instant": false,
@@ -6481,7 +6487,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(lmdeploy:num_pd_requests_queued{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"})",
+          "expr": "sum(lmdeploy:num_pd_requests_queued{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"})",
           "legendFormat": "排队",
           "editorMode": "code",
           "instant": false,
@@ -6494,7 +6500,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum(lmdeploy:num_pd_requests_receiving{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"})",
+          "expr": "sum(lmdeploy:num_pd_requests_receiving{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"})",
           "legendFormat": "传输中",
           "editorMode": "code",
           "instant": false,
@@ -6507,7 +6513,7 @@
         },
         {
           "refId": "C",
-          "expr": "sum(lmdeploy:num_pd_requests_ready{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"})",
+          "expr": "sum(lmdeploy:num_pd_requests_ready{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"})",
           "legendFormat": "就绪",
           "editorMode": "code",
           "instant": false,
@@ -6582,7 +6588,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:pd_export_claim_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window]))) / ((sum(rate(lmdeploy:pd_export_claim_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:pd_export_claim_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window]))) / ((sum(rate(lmdeploy:pd_export_claim_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -6595,7 +6601,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:pd_export_claim_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:pd_export_claim_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -6608,7 +6614,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:pd_export_claim_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:pd_export_claim_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -6621,7 +6627,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:pd_export_claim_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:pd_export_claim_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -6634,7 +6640,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:pd_export_claim_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:pd_export_claim_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -6807,7 +6813,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:pd_receive_stage_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"receive\"}[$window]))) / ((sum(rate(lmdeploy:pd_receive_stage_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"receive\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:pd_receive_stage_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"receive\"}[$window]))) / ((sum(rate(lmdeploy:pd_receive_stage_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"receive\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -6820,7 +6826,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:pd_receive_stage_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"receive\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:pd_receive_stage_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"receive\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -6833,7 +6839,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:pd_receive_stage_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"receive\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:pd_receive_stage_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"receive\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -6846,7 +6852,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:pd_receive_stage_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"receive\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:pd_receive_stage_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"receive\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -6859,7 +6865,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:pd_receive_stage_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"receive\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:pd_receive_stage_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"receive\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -7032,7 +7038,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:pd_export_hold_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window]))) / ((sum(rate(lmdeploy:pd_export_hold_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:pd_export_hold_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window]))) / ((sum(rate(lmdeploy:pd_export_hold_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -7045,7 +7051,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:pd_export_hold_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:pd_export_hold_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -7058,7 +7064,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:pd_export_hold_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:pd_export_hold_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -7071,7 +7077,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:pd_export_hold_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:pd_export_hold_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -7084,7 +7090,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:pd_export_hold_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:pd_export_hold_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -7257,7 +7263,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:mooncake_pd_transfer_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_pd_transfer_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:mooncake_pd_transfer_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_pd_transfer_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -7270,7 +7276,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_pd_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_pd_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -7283,7 +7289,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_pd_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_pd_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -7296,7 +7302,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_pd_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_pd_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -7309,7 +7315,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_pd_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_pd_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -7482,7 +7488,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(lmdeploy:pd_exports_published_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window]))",
+          "expr": "sum(rate(lmdeploy:pd_exports_published_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window]))",
           "legendFormat": "发布",
           "editorMode": "code",
           "instant": false,
@@ -7495,7 +7501,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum by (reason)(rate(lmdeploy:pd_exports_released_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window]))",
+          "expr": "sum by (reason)(rate(lmdeploy:pd_exports_released_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window]))",
           "legendFormat": "释放 · {{reason}}",
           "editorMode": "code",
           "instant": false,
@@ -7570,7 +7576,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (outcome)(increase(lmdeploy:pd_receives_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))",
+          "expr": "sum by (outcome)(increase(lmdeploy:pd_receives_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))",
           "legendFormat": "{{outcome}}",
           "editorMode": "code",
           "instant": false,
@@ -7645,7 +7651,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (source)(rate(lmdeploy:pd_receive_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))",
+          "expr": "sum by (source)(rate(lmdeploy:pd_receive_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))",
           "legendFormat": "{{source}}",
           "editorMode": "code",
           "instant": false,
@@ -7720,7 +7726,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(lmdeploy:mooncake_pd_transfer_bytes_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])) / 1048576",
+          "expr": "sum(rate(lmdeploy:mooncake_pd_transfer_bytes_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])) / 1048576",
           "legendFormat": "有效载荷",
           "editorMode": "code",
           "instant": false,
@@ -7795,7 +7801,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (reason)(increase(lmdeploy:pd_failures_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))",
+          "expr": "sum by (reason)(increase(lmdeploy:pd_failures_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))",
           "legendFormat": "{{reason}}",
           "editorMode": "code",
           "instant": false,
@@ -7870,7 +7876,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (status)(increase(lmdeploy:mooncake_pd_transfers_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))",
+          "expr": "sum by (status)(increase(lmdeploy:mooncake_pd_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))",
           "legendFormat": "{{status}}",
           "editorMode": "code",
           "instant": false,
@@ -7945,7 +7951,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max(lmdeploy:pd_oldest_queued_seconds{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"})",
+          "expr": "max(lmdeploy:pd_oldest_queued_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"})",
           "legendFormat": "排队",
           "editorMode": "code",
           "instant": false,
@@ -7958,7 +7964,7 @@
         },
         {
           "refId": "B",
-          "expr": "max(lmdeploy:pd_oldest_receiving_seconds{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"})",
+          "expr": "max(lmdeploy:pd_oldest_receiving_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"})",
           "legendFormat": "传输",
           "editorMode": "code",
           "instant": false,
@@ -7971,7 +7977,7 @@
         },
         {
           "refId": "C",
-          "expr": "max(lmdeploy:pd_oldest_quarantine_seconds{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"})",
+          "expr": "max(lmdeploy:pd_oldest_quarantine_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"})",
           "legendFormat": "隔离",
           "editorMode": "code",
           "instant": false,
@@ -8046,7 +8052,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max(lmdeploy:pd_oldest_export_seconds{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill\"})",
+          "expr": "max(lmdeploy:pd_oldest_export_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"})",
           "legendFormat": "持有",
           "editorMode": "code",
           "instant": false,
@@ -8121,7 +8127,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(lmdeploy:pd_quarantined{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"})",
+          "expr": "sum(lmdeploy:pd_quarantined{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"})",
           "legendFormat": "隔离请求",
           "editorMode": "code",
           "instant": false,
@@ -8134,7 +8140,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum(lmdeploy:mooncake_pd_pending_tickets{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"})",
+          "expr": "sum(lmdeploy:mooncake_pd_pending_tickets{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"})",
           "legendFormat": "在途 ticket",
           "editorMode": "code",
           "instant": false,
@@ -8209,7 +8215,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(lmdeploy:pd_forced_releases_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window]))",
+          "expr": "sum(increase(lmdeploy:pd_forced_releases_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"}[$window]))",
           "legendFormat": "强制回收",
           "editorMode": "code",
           "instant": false,
@@ -8284,7 +8290,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (pd_role,action,result)(rate(lmdeploy:pd_control_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode\"}[$window]))",
+          "expr": "sum by (pd_role,action,result)(rate(lmdeploy:pd_control_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode\"}[$window]))",
           "legendFormat": "{{pd_role}} · {{action}} · {{result}}",
           "editorMode": "code",
           "instant": false,
@@ -8359,7 +8365,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le,action)(rate(lmdeploy:pd_control_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le,action)(rate(lmdeploy:pd_control_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
           "legendFormat": "{{action}}",
           "editorMode": "code",
           "instant": false,
@@ -8434,7 +8440,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:mooncake_pd_transfer_segments_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_pd_transfer_segments_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:mooncake_pd_transfer_segments_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_pd_transfer_segments_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -8447,7 +8453,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_pd_transfer_segments_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_pd_transfer_segments_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -8460,7 +8466,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_pd_transfer_segments_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_pd_transfer_segments_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -8473,7 +8479,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_pd_transfer_segments_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_pd_transfer_segments_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -8486,7 +8492,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_pd_transfer_segments_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_pd_transfer_segments_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -8659,7 +8665,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:mooncake_pd_plan_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_pd_plan_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:mooncake_pd_plan_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_pd_plan_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -8672,7 +8678,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_pd_plan_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_pd_plan_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -8685,7 +8691,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_pd_plan_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_pd_plan_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -8698,7 +8704,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_pd_plan_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_pd_plan_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -8711,7 +8717,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_pd_plan_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_pd_plan_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -8884,7 +8890,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(lmdeploy:pd_pinned_block_refs{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill\"})",
+          "expr": "sum(lmdeploy:pd_pinned_block_refs{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill\"})",
           "legendFormat": "引用",
           "editorMode": "code",
           "instant": false,
@@ -8959,7 +8965,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(lmdeploy:pd_receives_inflight{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"})",
+          "expr": "sum(lmdeploy:pd_receives_inflight{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"})",
           "legendFormat": "在途",
           "editorMode": "code",
           "instant": false,
@@ -9034,7 +9040,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:mooncake_pd_transfer_bytes_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_pd_transfer_bytes_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:mooncake_pd_transfer_bytes_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_pd_transfer_bytes_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -9047,7 +9053,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_pd_transfer_bytes_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_pd_transfer_bytes_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -9060,7 +9066,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_pd_transfer_bytes_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_pd_transfer_bytes_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -9073,7 +9079,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_pd_transfer_bytes_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_pd_transfer_bytes_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -9086,7 +9092,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_pd_transfer_bytes_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_pd_transfer_bytes_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -9259,7 +9265,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(lmdeploy:num_requests_waiting{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}) - sum(lmdeploy:num_pd_requests_queued{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}) - sum(lmdeploy:num_pd_requests_receiving{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}) - sum(lmdeploy:num_pd_requests_ready{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"})",
+          "expr": "sum(lmdeploy:num_requests_waiting{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}) - sum(lmdeploy:num_pd_requests_queued{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}) - sum(lmdeploy:num_pd_requests_receiving{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}) - sum(lmdeploy:num_pd_requests_ready{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"})",
           "legendFormat": "扣除 PD 三态",
           "editorMode": "code",
           "instant": false,
@@ -9347,7 +9353,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:request_prompt_tokens_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_prompt_tokens_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:request_prompt_tokens_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_prompt_tokens_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -9360,7 +9366,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -9373,7 +9379,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -9386,7 +9392,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -9399,7 +9405,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -9572,7 +9578,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:request_generation_tokens_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_generation_tokens_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:request_generation_tokens_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_generation_tokens_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -9585,7 +9591,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -9598,7 +9604,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -9611,7 +9617,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -9624,7 +9630,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -9797,7 +9803,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (le)(increase(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))",
+          "expr": "sum by (le)(increase(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))",
           "legendFormat": "{{le}}",
           "editorMode": "code",
           "instant": false,
@@ -9873,7 +9879,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (le)(increase(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))",
+          "expr": "sum by (le)(increase(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))",
           "legendFormat": "{{le}}",
           "editorMode": "code",
           "instant": false,
@@ -9949,7 +9955,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:request_cache_hit_ratio_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",le=~\"0([.]0)?\"}[$window]))) / ((sum(rate(lmdeploy:request_cache_hit_ratio_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:request_cache_hit_ratio_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",le=~\"0([.]0)?\"}[$window]))) / ((sum(rate(lmdeploy:request_cache_hit_ratio_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
           "legendFormat": "零复用",
           "editorMode": "code",
           "instant": false,
@@ -10025,7 +10031,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:request_cached_tokens_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_cached_tokens_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:request_cached_tokens_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:request_cached_tokens_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -10038,7 +10044,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:request_cached_tokens_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:request_cached_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -10051,7 +10057,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:request_cached_tokens_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:request_cached_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -10064,7 +10070,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:request_cached_tokens_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:request_cached_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -10077,7 +10083,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:request_cached_tokens_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:request_cached_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -10250,7 +10256,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:spec_decode_num_accepted_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:spec_decode_num_draft_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:spec_decode_num_accepted_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:spec_decode_num_draft_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
           "legendFormat": "接受率",
           "editorMode": "code",
           "instant": false,
@@ -10326,7 +10332,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "1 + (sum(rate(lmdeploy:spec_decode_num_accepted_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:spec_decode_num_drafts_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
+          "expr": "1 + (sum(rate(lmdeploy:spec_decode_num_accepted_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:spec_decode_num_drafts_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
           "legendFormat": "含额外 token",
           "editorMode": "code",
           "instant": false,
@@ -10401,7 +10407,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (position)(rate(lmdeploy:spec_decode_num_accepted_tokens_per_pos_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) / on() group_left() (sum(rate(lmdeploy:spec_decode_num_drafts_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) > 0)",
+          "expr": "sum by (position)(rate(lmdeploy:spec_decode_num_accepted_tokens_per_pos_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) / on() group_left() (sum(rate(lmdeploy:spec_decode_num_drafts_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) > 0)",
           "legendFormat": "位置 {{position}}",
           "editorMode": "code",
           "instant": false,
@@ -10477,7 +10483,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(lmdeploy:spec_decode_num_draft_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))",
+          "expr": "sum(rate(lmdeploy:spec_decode_num_draft_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))",
           "legendFormat": "提出",
           "editorMode": "code",
           "instant": false,
@@ -10490,7 +10496,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum(rate(lmdeploy:spec_decode_num_accepted_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))",
+          "expr": "sum(rate(lmdeploy:spec_decode_num_accepted_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))",
           "legendFormat": "接受",
           "editorMode": "code",
           "instant": false,
@@ -10503,7 +10509,7 @@
         },
         {
           "refId": "C",
-          "expr": "sum(rate(lmdeploy:spec_decode_num_draft_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) - sum(rate(lmdeploy:spec_decode_num_accepted_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))",
+          "expr": "sum(rate(lmdeploy:spec_decode_num_draft_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) - sum(rate(lmdeploy:spec_decode_num_accepted_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))",
           "legendFormat": "拒绝",
           "editorMode": "code",
           "instant": false,
@@ -10578,7 +10584,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:iter_token_latency_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:iter_token_latency_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:iter_token_latency_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:iter_token_latency_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -10591,7 +10597,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -10604,7 +10610,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -10617,7 +10623,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -10630,7 +10636,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -10803,7 +10809,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:time_per_output_token_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:time_per_output_token_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:time_per_output_token_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) / ((sum(rate(lmdeploy:time_per_output_token_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -10816,7 +10822,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:time_per_output_token_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:time_per_output_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -10829,7 +10835,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:time_per_output_token_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:time_per_output_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -10842,7 +10848,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:time_per_output_token_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:time_per_output_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -10855,7 +10861,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:time_per_output_token_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:time_per_output_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -11041,7 +11047,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (pd_role)(up{pd_group=\"$pd_group\",pd_role=~\"prefill|decode|hybrid\"})",
+          "expr": "sum by (pd_role)(up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"})",
           "legendFormat": "{{pd_role}}",
           "editorMode": "code",
           "instant": false,
@@ -11116,7 +11122,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (pd_role)(time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
+          "expr": "max by (pd_role)(time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
           "legendFormat": "{{pd_role}}",
           "editorMode": "code",
           "instant": false,
@@ -11191,7 +11197,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (pd_role)((time() - lmdeploy:scheduler_last_progress_timestamp_seconds{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) and (lmdeploy:num_requests_waiting{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"} + lmdeploy:num_requests_running{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"} > 0))",
+          "expr": "max by (pd_role)((time() - lmdeploy:scheduler_last_progress_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) and (lmdeploy:num_requests_waiting{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"} + lmdeploy:num_requests_running{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"} > 0))",
           "legendFormat": "{{pd_role}}",
           "editorMode": "code",
           "instant": false,
@@ -11266,7 +11272,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (pd_role)(lmdeploy:metrics_queue_depth{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
+          "expr": "max by (pd_role)(lmdeploy:metrics_queue_depth{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
           "legendFormat": "{{pd_role}}",
           "editorMode": "code",
           "instant": false,
@@ -11341,7 +11347,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (phase,reason)(increase(lmdeploy:request_timing_invalid_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}[$window]))",
+          "expr": "sum by (phase,reason)(increase(lmdeploy:request_timing_invalid_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}[$window]))",
           "legendFormat": "{{phase}} · {{reason}}",
           "editorMode": "code",
           "instant": false,
@@ -11354,7 +11360,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum by (reason)(increase(lmdeploy:request_tpot_skipped_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\",reason!=\"too_short\"}[$window]))",
+          "expr": "sum by (reason)(increase(lmdeploy:request_tpot_skipped_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\",reason!=\"too_short\"}[$window]))",
           "legendFormat": "TPOT · {{reason}}",
           "editorMode": "code",
           "instant": false,
@@ -11429,7 +11435,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (stage)(increase(lmdeploy:metrics_update_failures_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}[$window]))",
+          "expr": "sum by (stage)(increase(lmdeploy:metrics_update_failures_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}[$window]))",
           "legendFormat": "{{stage}}",
           "editorMode": "code",
           "instant": false,
@@ -11442,7 +11448,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum(increase(lmdeploy:transfer_metrics_poll_failures_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}[$window]))",
+          "expr": "sum(increase(lmdeploy:transfer_metrics_poll_failures_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}[$window]))",
           "legendFormat": "传输快照",
           "editorMode": "code",
           "instant": false,
@@ -11517,7 +11523,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "min by (pd_role)(time() - process_start_time_seconds{pd_group=\"$pd_group\",pd_role=~\"prefill|decode|hybrid\"})",
+          "expr": "min by (pd_role)(time() - process_start_time_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"})",
           "legendFormat": "{{pd_role}}",
           "editorMode": "code",
           "instant": false,
@@ -11592,7 +11598,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (pd_role)(rate(process_cpu_seconds_total{pd_group=\"$pd_group\",pd_role=~\"prefill|decode|hybrid\"}[$window]))",
+          "expr": "sum by (pd_role)(rate(process_cpu_seconds_total{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"}[$window]))",
           "legendFormat": "{{pd_role}}",
           "editorMode": "code",
           "instant": false,
@@ -11667,7 +11673,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (pd_role)(process_resident_memory_bytes{pd_group=\"$pd_group\",pd_role=~\"prefill|decode|hybrid\"})",
+          "expr": "sum by (pd_role)(process_resident_memory_bytes{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"})",
           "legendFormat": "{{pd_role}}",
           "editorMode": "code",
           "instant": false,
@@ -11742,7 +11748,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (pd_role)(process_open_fds{pd_group=\"$pd_group\",pd_role=~\"prefill|decode|hybrid\"})",
+          "expr": "max by (pd_role)(process_open_fds{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"})",
           "legendFormat": "{{pd_role}}",
           "editorMode": "code",
           "instant": false,
@@ -11817,7 +11823,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (pd_role)(time() - lmdeploy:transfer_metrics_last_update_timestamp_seconds{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
+          "expr": "max by (pd_role)(time() - lmdeploy:transfer_metrics_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
           "legendFormat": "{{pd_role}}",
           "editorMode": "code",
           "instant": false,
@@ -11892,7 +11898,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (pd_role,role,store,cache)(lmdeploy:engine_info{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
+          "expr": "sum by (pd_role,role,store,cache)(lmdeploy:engine_info{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
           "legendFormat": "{{pd_role}} → {{role}} · {{store}} · {{cache}}",
           "editorMode": "code",
           "instant": false,
@@ -11967,7 +11973,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (pd_role)(changes(process_start_time_seconds{pd_group=\"$pd_group\",pd_role=~\"prefill|decode|hybrid\"}[$window]))",
+          "expr": "sum by (pd_role)(changes(process_start_time_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"}[$window]))",
           "legendFormat": "{{pd_role}}",
           "editorMode": "code",
           "instant": false,
@@ -12042,7 +12048,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(lmdeploy:pd_handle_rejections_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))",
+          "expr": "sum(increase(lmdeploy:pd_handle_rejections_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))",
           "legendFormat": "拒绝",
           "editorMode": "code",
           "instant": false,
@@ -12108,7 +12114,7 @@
     {
       "id": 168,
       "type": "timeseries",
-      "title": "$pool · $instance · KV 占用",
+      "title": "各 DP 实例 · KV 占用",
       "description": "",
       "datasource": {
         "type": "prometheus",
@@ -12117,8 +12123,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "lmdeploy:gpu_cache_usage_perc{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$pool\",instance=\"$instance\"}",
-          "legendFormat": "KV",
+          "expr": "lmdeploy:gpu_cache_usage_perc{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}",
+          "legendFormat": "{{pd_role}} · {{pd_instance}} · {{instance}}",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -12184,7 +12190,7 @@
     {
       "id": 169,
       "type": "timeseries",
-      "title": "$pool · $instance · 请求数",
+      "title": "各 DP 实例 · 请求数",
       "description": "",
       "datasource": {
         "type": "prometheus",
@@ -12193,8 +12199,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "lmdeploy:num_requests_running{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$pool\",instance=\"$instance\"}",
-          "legendFormat": "running",
+          "expr": "lmdeploy:num_requests_running{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}",
+          "legendFormat": "{{pd_role}} · {{pd_instance}} · {{instance}} · running",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -12206,8 +12212,8 @@
         },
         {
           "refId": "B",
-          "expr": "lmdeploy:num_requests_waiting{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$pool\",instance=\"$instance\"}",
-          "legendFormat": "waiting",
+          "expr": "lmdeploy:num_requests_waiting{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}",
+          "legendFormat": "{{pd_role}} · {{pd_instance}} · {{instance}} · waiting",
           "editorMode": "code",
           "instant": false,
           "range": true,

@@ -20,7 +20,7 @@
     {
       "title": "返回服务总览",
       "type": "link",
-      "url": "/d/lmdeploy-dashboard/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}",
+      "url": "/d/lmdeploy-dashboard/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}&${instance:queryparam}",
       "targetBlank": false,
       "icon": "external link"
     }
@@ -85,6 +85,32 @@
         "current": {}
       },
       {
+        "name": "instance",
+        "label": "DP 实例（全局）",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "definition": "query_result(label_join(max by (pd_role, pd_instance, instance) (max_over_time(lmdeploy:num_requests_running{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}[$__range])), \"dp_choice\", \" · \", \"pd_role\", \"pd_instance\", \"instance\"))",
+        "query": {
+          "query": "query_result(label_join(max by (pd_role, pd_instance, instance) (max_over_time(lmdeploy:num_requests_running{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}[$__range])), \"dp_choice\", \" · \", \"pd_role\", \"pd_instance\", \"instance\"))",
+          "refId": "StandardVariableQuery"
+        },
+        "options": [],
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "regex": "/dp_choice=\"(?<text>[^\"]* · (?<value>[^\"]+))\"/",
+        "description": "按角色、DP 编号和抓取地址选择。默认全部。仅选 Prefill 或 Decode 时，另一侧指标无数据。"
+      },
+      {
         "name": "window",
         "label": "统计窗口",
         "type": "custom",
@@ -122,9 +148,9 @@
         },
         "refresh": 2,
         "sort": 2,
-        "definition": "label_values(lmdeploy:mooncake_store_submitted_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"},pd_role)",
+        "definition": "label_values(lmdeploy:mooncake_store_submitted_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"},pd_role)",
         "query": {
-          "query": "label_values(lmdeploy:mooncake_store_submitted_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"},pd_role)",
+          "query": "label_values(lmdeploy:mooncake_store_submitted_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"},pd_role)",
           "refId": "StandardVariableQuery"
         },
         "options": [],
@@ -142,9 +168,9 @@
         },
         "refresh": 2,
         "sort": 1,
-        "definition": "label_values(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"},operation)",
+        "definition": "label_values(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"},operation)",
         "query": {
-          "query": "label_values(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"},operation)",
+          "query": "label_values(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"},operation)",
           "refId": "StandardVariableQuery"
         },
         "options": [],
@@ -180,7 +206,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$__range]))",
+          "expr": "sum(increase(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$__range]))",
           "legendFormat": "",
           "editorMode": "code",
           "instant": true,
@@ -247,7 +273,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",status=~\"ok\"}[$__range]))",
+          "expr": "sum(increase(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",status=~\"ok\"}[$__range]))",
           "legendFormat": "",
           "editorMode": "code",
           "instant": true,
@@ -314,7 +340,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",status=~\"partial_failure\"}[$__range]))",
+          "expr": "sum(increase(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",status=~\"partial_failure\"}[$__range]))",
           "legendFormat": "",
           "editorMode": "code",
           "instant": true,
@@ -381,7 +407,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",status=~\"error|timeout\"}[$__range]))",
+          "expr": "sum(increase(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",status=~\"error|timeout\"}[$__range]))",
           "legendFormat": "",
           "editorMode": "code",
           "instant": true,
@@ -448,7 +474,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(lmdeploy:mooncake_store_inflight{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
+          "expr": "sum(lmdeploy:mooncake_store_inflight{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
           "legendFormat": "",
           "editorMode": "code",
           "instant": true,
@@ -514,7 +540,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (operation)(rate(lmdeploy:mooncake_store_operation_bytes_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])) / 1048576",
+          "expr": "sum by (operation)(rate(lmdeploy:mooncake_store_operation_bytes_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])) / 1048576",
           "legendFormat": "{{operation}}",
           "editorMode": "code",
           "instant": true,
@@ -593,7 +619,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (action)(rate(lmdeploy:mooncake_store_submitted_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
+          "expr": "sum by (action)(rate(lmdeploy:mooncake_store_submitted_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
           "legendFormat": "{{action}}",
           "editorMode": "code",
           "instant": false,
@@ -668,7 +694,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(lmdeploy:mooncake_store_queries_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
+          "expr": "sum(rate(lmdeploy:mooncake_store_queries_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
           "legendFormat": "Query",
           "editorMode": "code",
           "instant": false,
@@ -681,7 +707,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum(rate(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window]))",
+          "expr": "sum(rate(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window]))",
           "legendFormat": "Load",
           "editorMode": "code",
           "instant": false,
@@ -694,7 +720,7 @@
         },
         {
           "refId": "C",
-          "expr": "sum(rate(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window]))",
+          "expr": "sum(rate(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window]))",
           "legendFormat": "Save",
           "editorMode": "code",
           "instant": false,
@@ -815,7 +841,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(lmdeploy:mooncake_store_queries_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",outcome=\"success\"}[$window]))",
+          "expr": "sum(increase(lmdeploy:mooncake_store_queries_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",outcome=\"success\"}[$window]))",
           "legendFormat": "Query",
           "editorMode": "code",
           "instant": false,
@@ -828,7 +854,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\",outcome=\"success\"}[$window]))",
+          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\",outcome=\"success\"}[$window]))",
           "legendFormat": "Load",
           "editorMode": "code",
           "instant": false,
@@ -841,7 +867,7 @@
         },
         {
           "refId": "C",
-          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\",outcome=\"success\"}[$window]))",
+          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\",outcome=\"success\"}[$window]))",
           "legendFormat": "Save",
           "editorMode": "code",
           "instant": false,
@@ -962,7 +988,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(lmdeploy:mooncake_store_queries_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",outcome=\"error\"}[$window]))",
+          "expr": "sum(increase(lmdeploy:mooncake_store_queries_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",outcome=\"error\"}[$window]))",
           "legendFormat": "Query",
           "editorMode": "code",
           "instant": false,
@@ -975,7 +1001,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\",outcome=\"error\"}[$window]))",
+          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\",outcome=\"error\"}[$window]))",
           "legendFormat": "Load",
           "editorMode": "code",
           "instant": false,
@@ -988,7 +1014,7 @@
         },
         {
           "refId": "C",
-          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\",outcome=\"error\"}[$window]))",
+          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\",outcome=\"error\"}[$window]))",
           "legendFormat": "Save",
           "editorMode": "code",
           "instant": false,
@@ -1109,7 +1135,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(lmdeploy:mooncake_store_queries_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",outcome=\"timeout\"}[$window]))",
+          "expr": "sum(increase(lmdeploy:mooncake_store_queries_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",outcome=\"timeout\"}[$window]))",
           "legendFormat": "Query",
           "editorMode": "code",
           "instant": false,
@@ -1122,7 +1148,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\",outcome=\"timeout\"}[$window]))",
+          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\",outcome=\"timeout\"}[$window]))",
           "legendFormat": "Load",
           "editorMode": "code",
           "instant": false,
@@ -1135,7 +1161,7 @@
         },
         {
           "refId": "C",
-          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\",outcome=\"timeout\"}[$window]))",
+          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\",outcome=\"timeout\"}[$window]))",
           "legendFormat": "Save",
           "editorMode": "code",
           "instant": false,
@@ -1256,7 +1282,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(lmdeploy:mooncake_store_queries_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",outcome=\"cancel\"}[$window]))",
+          "expr": "sum(increase(lmdeploy:mooncake_store_queries_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",outcome=\"cancel\"}[$window]))",
           "legendFormat": "Query",
           "editorMode": "code",
           "instant": false,
@@ -1269,7 +1295,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\",outcome=\"cancel\"}[$window]))",
+          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\",outcome=\"cancel\"}[$window]))",
           "legendFormat": "Load",
           "editorMode": "code",
           "instant": false,
@@ -1282,7 +1308,7 @@
         },
         {
           "refId": "C",
-          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\",outcome=\"cancel\"}[$window]))",
+          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\",outcome=\"cancel\"}[$window]))",
           "legendFormat": "Save",
           "editorMode": "code",
           "instant": false,
@@ -1403,7 +1429,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:mooncake_store_query_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_query_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:mooncake_store_query_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_query_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) > 0)",
           "legendFormat": "Query",
           "editorMode": "code",
           "instant": false,
@@ -1416,7 +1442,7 @@
         },
         {
           "refId": "B",
-          "expr": "(sum(rate(lmdeploy:mooncake_store_transfer_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_transfer_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:mooncake_store_transfer_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_transfer_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window]))) > 0)",
           "legendFormat": "Load",
           "editorMode": "code",
           "instant": false,
@@ -1429,7 +1455,7 @@
         },
         {
           "refId": "C",
-          "expr": "(sum(rate(lmdeploy:mooncake_store_transfer_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_transfer_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:mooncake_store_transfer_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_transfer_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window]))) > 0)",
           "legendFormat": "Save",
           "editorMode": "code",
           "instant": false,
@@ -1550,7 +1576,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
           "legendFormat": "Query",
           "editorMode": "code",
           "instant": false,
@@ -1563,7 +1589,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
           "legendFormat": "Load",
           "editorMode": "code",
           "instant": false,
@@ -1576,7 +1602,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
           "legendFormat": "Save",
           "editorMode": "code",
           "instant": false,
@@ -1697,7 +1723,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
           "legendFormat": "Query",
           "editorMode": "code",
           "instant": false,
@@ -1710,7 +1736,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
           "legendFormat": "Load",
           "editorMode": "code",
           "instant": false,
@@ -1723,7 +1749,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
           "legendFormat": "Save",
           "editorMode": "code",
           "instant": false,
@@ -1844,7 +1870,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
           "legendFormat": "Query",
           "editorMode": "code",
           "instant": false,
@@ -1857,7 +1883,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
           "legendFormat": "Load",
           "editorMode": "code",
           "instant": false,
@@ -1870,7 +1896,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
           "legendFormat": "Save",
           "editorMode": "code",
           "instant": false,
@@ -1991,7 +2017,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
           "legendFormat": "Query",
           "editorMode": "code",
           "instant": false,
@@ -2004,7 +2030,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
           "legendFormat": "Load",
           "editorMode": "code",
           "instant": false,
@@ -2017,7 +2043,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
           "legendFormat": "Save",
           "editorMode": "code",
           "instant": false,
@@ -2138,7 +2164,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (action)(lmdeploy:mooncake_store_inflight{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
+          "expr": "sum by (action)(lmdeploy:mooncake_store_inflight{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
           "legendFormat": "{{action}}",
           "editorMode": "code",
           "instant": false,
@@ -2213,7 +2239,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(lmdeploy:mooncake_store_queries_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$__range]))",
+          "expr": "sum(increase(lmdeploy:mooncake_store_queries_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$__range]))",
           "legendFormat": "Query",
           "editorMode": "code",
           "instant": true,
@@ -2226,7 +2252,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$__range]))",
+          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$__range]))",
           "legendFormat": "Load",
           "editorMode": "code",
           "instant": true,
@@ -2239,7 +2265,7 @@
         },
         {
           "refId": "C",
-          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$__range]))",
+          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$__range]))",
           "legendFormat": "Save",
           "editorMode": "code",
           "instant": true,
@@ -2306,7 +2332,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(lmdeploy:mooncake_store_queries_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",outcome=\"success\"}[$__range]))",
+          "expr": "sum(increase(lmdeploy:mooncake_store_queries_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",outcome=\"success\"}[$__range]))",
           "legendFormat": "Query",
           "editorMode": "code",
           "instant": true,
@@ -2319,7 +2345,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\",outcome=\"success\"}[$__range]))",
+          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\",outcome=\"success\"}[$__range]))",
           "legendFormat": "Load",
           "editorMode": "code",
           "instant": true,
@@ -2332,7 +2358,7 @@
         },
         {
           "refId": "C",
-          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\",outcome=\"success\"}[$__range]))",
+          "expr": "sum(increase(lmdeploy:mooncake_store_transfers_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\",outcome=\"success\"}[$__range]))",
           "legendFormat": "Save",
           "editorMode": "code",
           "instant": true,
@@ -2412,7 +2438,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (operation)(rate(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
+          "expr": "sum by (operation)(rate(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
           "legendFormat": "{{operation}}",
           "editorMode": "code",
           "instant": false,
@@ -2487,7 +2513,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (operation)(rate(lmdeploy:mooncake_store_operation_bytes_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])) / 1048576",
+          "expr": "sum by (operation)(rate(lmdeploy:mooncake_store_operation_bytes_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])) / 1048576",
           "legendFormat": "{{operation}}",
           "editorMode": "code",
           "instant": false,
@@ -2562,7 +2588,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (operation)(rate(lmdeploy:mooncake_store_operation_keys_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
+          "expr": "sum by (operation)(rate(lmdeploy:mooncake_store_operation_keys_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
           "legendFormat": "{{operation}}",
           "editorMode": "code",
           "instant": false,
@@ -2637,7 +2663,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum by (operation)(rate(lmdeploy:mooncake_store_operation_keys_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) / ((sum by (operation)(rate(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) > 0)",
+          "expr": "(sum by (operation)(rate(lmdeploy:mooncake_store_operation_keys_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) / ((sum by (operation)(rate(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) > 0)",
           "legendFormat": "{{operation}}",
           "editorMode": "code",
           "instant": false,
@@ -2712,7 +2738,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le,operation)(rate(lmdeploy:mooncake_store_operation_time_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le,operation)(rate(lmdeploy:mooncake_store_operation_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
           "legendFormat": "{{operation}}",
           "editorMode": "code",
           "instant": false,
@@ -2787,7 +2813,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum by (operation)(rate(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",status!=\"ok\"}[$window]))) / ((sum by (operation)(rate(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) > 0)",
+          "expr": "(sum by (operation)(rate(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",status!=\"ok\"}[$window]))) / ((sum by (operation)(rate(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) > 0)",
           "legendFormat": "{{operation}}",
           "editorMode": "code",
           "instant": false,
@@ -2863,7 +2889,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum by (operation)(rate(lmdeploy:mooncake_store_operation_failed_keys_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) / ((sum by (operation)(rate(lmdeploy:mooncake_store_operation_keys_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) > 0)",
+          "expr": "(sum by (operation)(rate(lmdeploy:mooncake_store_operation_failed_keys_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) / ((sum by (operation)(rate(lmdeploy:mooncake_store_operation_keys_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) > 0)",
           "legendFormat": "{{operation}}",
           "editorMode": "code",
           "instant": false,
@@ -2939,7 +2965,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum by (operation)(rate(lmdeploy:mooncake_store_existing_keys_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) / ((sum by (operation)(rate(lmdeploy:mooncake_store_operation_keys_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) > 0)",
+          "expr": "(sum by (operation)(rate(lmdeploy:mooncake_store_existing_keys_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) / ((sum by (operation)(rate(lmdeploy:mooncake_store_operation_keys_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) > 0)",
           "legendFormat": "{{operation}}",
           "editorMode": "code",
           "instant": false,
@@ -3015,7 +3041,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (operation)(rate(lmdeploy:mooncake_store_operation_successful_keys_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
+          "expr": "sum by (operation)(rate(lmdeploy:mooncake_store_operation_successful_keys_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
           "legendFormat": "{{operation}}",
           "editorMode": "code",
           "instant": false,
@@ -3090,7 +3116,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum by (operation)(rate(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",status=\"partial_failure\"}[$window]))) / ((sum by (operation)(rate(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) > 0)",
+          "expr": "(sum by (operation)(rate(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",status=\"partial_failure\"}[$window]))) / ((sum by (operation)(rate(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) > 0)",
           "legendFormat": "{{operation}}",
           "editorMode": "code",
           "instant": false,
@@ -3179,7 +3205,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:mooncake_store_operation_time_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_operation_time_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:mooncake_store_operation_time_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_operation_time_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -3192,7 +3218,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_operation_time_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_operation_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -3205,7 +3231,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_operation_time_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_operation_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -3218,7 +3244,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_operation_time_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_operation_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -3231,7 +3257,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_operation_time_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_operation_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -3404,7 +3430,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (le)(increase(lmdeploy:mooncake_store_operation_time_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window]))",
+          "expr": "sum by (le)(increase(lmdeploy:mooncake_store_operation_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window]))",
           "legendFormat": "{{le}}",
           "editorMode": "code",
           "instant": false,
@@ -3480,7 +3506,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\",status=\"ok\"}[$window]))",
+          "expr": "sum(increase(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\",status=\"ok\"}[$window]))",
           "legendFormat": "成功",
           "editorMode": "code",
           "instant": false,
@@ -3555,7 +3581,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (status)(increase(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\",status!=\"ok\"}[$window]))",
+          "expr": "sum by (status)(increase(lmdeploy:mooncake_store_operation_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\",status!=\"ok\"}[$window]))",
           "legendFormat": "{{status}}",
           "editorMode": "code",
           "instant": false,
@@ -3630,7 +3656,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (code)(increase(lmdeploy:mooncake_store_key_errors_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window])) and on(code) (sum by (code)(increase(lmdeploy:mooncake_store_key_errors_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$__range] @ end())) > 0)",
+          "expr": "sum by (code)(increase(lmdeploy:mooncake_store_key_errors_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window])) and on(code) (sum by (code)(increase(lmdeploy:mooncake_store_key_errors_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$__range] @ end())) > 0)",
           "legendFormat": "{{code}}",
           "editorMode": "code",
           "instant": false,
@@ -3705,7 +3731,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sort_desc(sum by (code)(increase(lmdeploy:mooncake_store_key_errors_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$__range])) > 0)",
+          "expr": "sort_desc(sum by (code)(increase(lmdeploy:mooncake_store_key_errors_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$__range])) > 0)",
           "legendFormat": "{{code}}",
           "editorMode": "code",
           "instant": true,
@@ -3776,7 +3802,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (reason)(increase(lmdeploy:mooncake_store_call_errors_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window]))",
+          "expr": "sum by (reason)(increase(lmdeploy:mooncake_store_call_errors_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$window]))",
           "legendFormat": "{{reason}}",
           "editorMode": "code",
           "instant": false,
@@ -3851,7 +3877,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum by (code)(increase(lmdeploy:mooncake_store_key_errors_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$__range])) > 0) / on() group_left() (sum(sum by (code)(increase(lmdeploy:mooncake_store_key_errors_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$__range]))) > 0)",
+          "expr": "(sum by (code)(increase(lmdeploy:mooncake_store_key_errors_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$__range])) > 0) / on() group_left() (sum(sum by (code)(increase(lmdeploy:mooncake_store_key_errors_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",operation=\"$operation\"}[$__range]))) > 0)",
           "legendFormat": "{{code}}",
           "editorMode": "code",
           "instant": true,
@@ -3935,7 +3961,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
           "legendFormat": "lookup_client",
           "editorMode": "code",
           "instant": false,
@@ -3948,7 +3974,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.95, sum by (le,stage)(rate(lmdeploy:mooncake_store_wait_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le,stage)(rate(lmdeploy:mooncake_store_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
           "legendFormat": "{{stage}}",
           "editorMode": "code",
           "instant": false,
@@ -4023,7 +4049,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(lmdeploy:mooncake_store_inflight{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",action=\"query\"})",
+          "expr": "sum(lmdeploy:mooncake_store_inflight{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",action=\"query\"})",
           "legendFormat": "lookup_client",
           "editorMode": "code",
           "instant": false,
@@ -4036,7 +4062,7 @@
         },
         {
           "refId": "B",
-          "expr": "sum by (stage)(lmdeploy:mooncake_store_pending{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
+          "expr": "sum by (stage)(lmdeploy:mooncake_store_pending{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
           "legendFormat": "{{stage}}",
           "editorMode": "code",
           "instant": false,
@@ -4111,7 +4137,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (reason)(increase(lmdeploy:mooncake_store_fallback_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
+          "expr": "sum by (reason)(increase(lmdeploy:mooncake_store_fallback_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
           "legendFormat": "{{reason}}",
           "editorMode": "code",
           "instant": false,
@@ -4186,7 +4212,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (reason)(increase(lmdeploy:mooncake_store_save_skipped_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
+          "expr": "sum by (reason)(increase(lmdeploy:mooncake_store_save_skipped_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
           "legendFormat": "{{reason}}",
           "editorMode": "code",
           "instant": false,
@@ -4261,7 +4287,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(lmdeploy:external_prefix_cache_loaded_tokens_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])) and on() lmdeploy:mooncake_store_submitted_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",action=\"load\"}",
+          "expr": "sum(rate(lmdeploy:external_prefix_cache_loaded_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])) and on() lmdeploy:mooncake_store_submitted_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",action=\"load\"}",
           "legendFormat": "加载",
           "editorMode": "code",
           "instant": false,
@@ -4336,7 +4362,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(lmdeploy:mooncake_store_pinned_block_refs{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
+          "expr": "sum(lmdeploy:mooncake_store_pinned_block_refs{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
           "legendFormat": "块引用",
           "editorMode": "code",
           "instant": false,
@@ -4411,7 +4437,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max(time() - lmdeploy:transfer_metrics_last_update_timestamp_seconds{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
+          "expr": "max(time() - lmdeploy:transfer_metrics_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
           "legendFormat": "最长",
           "editorMode": "code",
           "instant": false,
@@ -4486,7 +4512,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(increase(lmdeploy:transfer_metrics_poll_failures_total{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
+          "expr": "sum(increase(lmdeploy:transfer_metrics_poll_failures_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))",
           "legendFormat": "失败",
           "editorMode": "code",
           "instant": false,
@@ -4574,7 +4600,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:mooncake_store_query_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_query_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:mooncake_store_query_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_query_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -4587,7 +4613,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -4600,7 +4626,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -4613,7 +4639,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -4626,7 +4652,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_query_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -4799,7 +4825,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:mooncake_store_transfer_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_transfer_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:mooncake_store_transfer_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_transfer_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -4812,7 +4838,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -4825,7 +4851,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -4838,7 +4864,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -4851,7 +4877,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"load\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -5024,7 +5050,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(rate(lmdeploy:mooncake_store_transfer_seconds_sum{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_transfer_seconds_count{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window]))) > 0)",
+          "expr": "(sum(rate(lmdeploy:mooncake_store_transfer_seconds_sum{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window]))) / ((sum(rate(lmdeploy:mooncake_store_transfer_seconds_count{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window]))) > 0)",
           "legendFormat": "Avg",
           "editorMode": "code",
           "instant": false,
@@ -5037,7 +5063,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -5050,7 +5076,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -5063,7 +5089,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -5076,7 +5102,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:mooncake_store_transfer_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\",direction=\"save\"}[$window])))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -5249,7 +5275,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(lmdeploy:mooncake_store_pending_saves{pd_group=\"$pd_group\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
+          "expr": "sum(lmdeploy:mooncake_store_pending_saves{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$store_role\"})",
           "legendFormat": "操作数",
           "editorMode": "code",
           "instant": false,

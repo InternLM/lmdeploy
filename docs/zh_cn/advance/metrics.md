@@ -96,6 +96,8 @@ relabel_configs:
 
 ### 读图口径
 
+两张看板的 **DP 实例（全局）** 默认选择全部，按角色、池内编号与抓取地址列出实例。可单选一个 DP 或多选一组 DP，所有面板按所选地址过滤，跨看板跳转也保留选择。相同的 dp0 可能分别属于 Prefill 和 Decode，请按地址区分。仅选 Decode 时输入侧无数据，同时选中两侧可并排观察。榜单池只限制排名，Store 角色只展示选中实例里该角色的指标。
+
 - **PD 与 Hybrid**。PD 输入量、TTFT、引擎排队和缓存复用取 Prefill。输出量、完成速率、请求 TPOT 和 Worker E2E 取 Decode。Hybrid 在同一池完成两阶段，仅 PD 使用的交接面板没有样本。入口重试、网络和路由耗时需从 Router 或客户端观测，不能相加 P、D 的分位数。
 - **时延与调度**。`api_handle_wait_seconds` 统计成功获取普通 handle 前的等待，`request_queue_time_seconds` 统计引擎首次入队至首次本地调度。PD 导入跳过本地排队和 Prefill 时延，另看 `pd_receive_stage_seconds` 的 queue、receive、ready_wait。三种接收状态已包含在 Waiting 中。Worker E2E 从获取 handle 后开始计时。
 - **TPOT**。`request_tpot_seconds` 每个可测的完成请求记录一次首尾生成间隔除以生成数减一。Token 加权均值使用同批请求的 `request_tpot_decode_seconds_total` 与 `request_tpot_tokens_total` 的速率之比。无有效边界或不足两个 token 时查看 `request_tpot_skipped_total`。MTP 接受率按窗口累计接受量除以草稿量，无样本保留空缺。
@@ -110,7 +112,7 @@ relabel_configs:
 
 Compose 自动加载 `lmdeploy.rules.yml`，覆盖失联、快照陈旧、调度停滞、角色配置、PD 回收与隔离、Store 异常。Store 示例阈值为每个池每种操作近 5 分钟至少 100 次调用、异常超过 1% 且持续 5 分钟。阈值与隔离预算需按线上基线调整。通知需自行接入 Alertmanager，TTFT 和 TPOT 的 SLO 由服务方设定。
 
-主看板默认直接查询原始指标。大规模 DP 可在仓库根目录执行以下命令生成固定 5 分钟版本。
+主看板默认直接查询原始指标。大规模 DP 可在仓库根目录执行以下命令生成固定 5 分钟版本。预计算的速率保留实例地址以支持 DP 筛选，序列数随实例数增加。升级时须同时更新规则与模板，旧版池级规则不保留实例维度。
 
 ```bash
 python lmdeploy/monitoring/grafana/generate_recorded.py /tmp/lmdeploy-monitor
