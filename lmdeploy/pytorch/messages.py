@@ -9,7 +9,7 @@ import torch
 from torch import Tensor
 
 from lmdeploy.messages import EngineEvent, EventType, GenerationConfig, LogitsProcessor
-from lmdeploy.pytorch.disagg.conn.protocol import MigrationRequest
+from lmdeploy.pytorch.disagg.conn.protocol import MigrationRequest, PDProposal
 from lmdeploy.pytorch.multimodal.data_type import MultiModalInputs, make_multimodal_content_hash
 
 # Re-export prefix-cache state types from their state-only owner.
@@ -687,6 +687,7 @@ class SchedulerSequence:
     preserve_cache: bool = False
     pd_prompt_tokens: np.ndarray | None = None
     pd_decode_pending: bool = False
+    pd_proposal: PDProposal | None = None
     pd_metadata_only: bool = False
     # Last submitted Decode forward that may still access this block table.
     pd_forward_id: int = 0
@@ -1081,6 +1082,7 @@ class SchedulerSequence:
                 raise ValueError('PD recompute positions do not match Prefill.')
         self.pd_metadata_only = False
         self.pd_decode_pending = False
+        self.pd_proposal = None
 
     @staticmethod
     def _make_multimodal_spans(multimodals: MultiModalInputs):

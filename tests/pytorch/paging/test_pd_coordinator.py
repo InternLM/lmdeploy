@@ -674,3 +674,65 @@ def test_receive_does_not_count_unavailable_hanging_blocks(hold, monkeypatch):
     assert scheduler.schedule_migration() == [incoming]
     assert stopped.num_blocks == 0
     assert scheduler.block_manager.get_num_free_gpu_blocks() == 4
+
+
+@pytest.mark.parametrize('adaptive', [True, False])
+def test_dflash2_pd_first_verification(adaptive):
+    from lmdeploy.pytorch.spec_decode.packed_verification import AcceptanceEstimator
+    from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraOutputs, ARSpecModelAgentStrategy
+
+    def scheduler():
+        cache = CacheConfig(max_batches=2, block_size=4, num_gpu_blocks=32, num_cpu_blocks=0)
+        return Scheduler(SchedulerConfig(max_batches=2, max_session_len=64), cache,
+                         SequenceMeta(4, strategy=ARSpecSequenceStrategy(prefill_input_shift=0)))
+
+    prefill, decode = scheduler(), scheduler()
+    outputs = ARSpecExtraOutputs(
+        draft_token_ids=torch.tensor([[11] * 7, [12] * 7]),
+        pd_candidate_ids=torch.tensor([[[11, 12]] * 7] * 2),
+        pd_candidate_probs=torch.tensor([[[1., 0.]] * 7, [[.25, .75]] * 7]),
+        pd_features=torch.arange(14).float().reshape(2, 7) if adaptive else None)
+    rows = []
+    for i in range(2):
+        tokens = np.arange(8 + i)
+        source = prefill.add_session(i).add_sequence(tokens, preserve_cache=True)
+        source.prepare_pd_prefill()
+        prefill.block_manager.allocate(source)
+        source.sampling_param.random_seed = 42
+        drafts = outputs.draft_token_ids[i].tolist()
+        source.update_token_ids(np.array([8 + i]), draft_token_ids=np.array(drafts),
+                                mode=UpdateTokenMode.PREFILL, stop_pos=0)
+        handoff = prefill.pd_coordinator.publish(source, 'schema', [], draft_token_ids=drafts,
+                                                 proposal=outputs.to_numpy().to_tensor().pd_proposal(i))
+        handoff = PDHandoff.model_validate_json(handoff.model_dump_json())
+        handoff.proposal.validate_for(drafts, 2, 16, adaptive)
+        request = MigrationRequest(protocol=MigrationProtocol.RDMA, remote_engine_id='p',
+                                   remote_session_id=i, handoff=handoff)
+        seq = decode.add_session(100 + i).add_sequence(tokens, migration_request=request)
+        owner = decode.pd_coordinator
+        owner.enqueue_receive(seq)
+        owner.receives[seq.seq_id].lease_deadline = monotonic() + 300
+        assert decode.schedule_migration() == [seq]
+        seq.state.activate()
+        result = PDTransferResult(transfer_id=handoff.transfer_id, status='completed')
+        assert owner.finish_receive(seq, result) == 'ready'
+        seq.state.deactivate()
+        assert seq.num_new_tokens == 1
+        rows.append(seq)
+
+    rows.reverse()
+    inputs = SimpleNamespace(is_decoding=True, input_ids=torch.tensor(np.concatenate([s.token_ids for s in rows])),
+                             history_lengths=torch.tensor([9, 8]))
+    strategy = ARSpecModelAgentStrategy(7)
+    extra = strategy.make_extra_inputs(rows, inputs).to_device('cpu')
+    policy = SimpleNamespace(estimator=AcceptanceEstimator(7, 'cpu'), step=5) if adaptive else None
+    ids = torch.tensor([s.seq_id for s in rows])
+    extra.restore_pd(inputs, ids, SimpleNamespace(num_appendable_ids=torch.tensor([3, 16])), policy)
+    extra.proposal.validate(outputs.draft_token_ids.flip(0), inputs.input_ids.view(2, 8), inputs.history_lengths, ids)
+    torch.testing.assert_close(extra.proposal.dense(16)[:, :, 11:13], outputs.pd_candidate_probs.flip(0))
+    if adaptive:
+        assert extra.draft_confidence.budget_inputs(5)[1].tolist() == [2, 7]
+        expected = policy.estimator.predict(outputs.pd_features.flip(0))
+        torch.testing.assert_close(extra.draft_confidence.current, expected)
+    else:
+        assert extra.draft_confidence is None

@@ -81,3 +81,20 @@ def test_engine_info_uses_runtime_attention_tp():
     assert (info['tp_size'], info['dp_size'], info['ep_size'], info['dp_rank']) == (2, 2, 4, 1)
     assert (info['engine_epoch'], info['protocol_version']) == ('incarnation', 2)
     assert info['control_batch_version'] == 1 and info['control_peers'] == {'peer': 'peer-incarnation'}
+
+
+@pytest.mark.parametrize('ids,probs,features', [
+    ([1, 1], [.5, .5], [0.]),
+    ([1, 16], [.5, .5], [0.]),
+    ([1, 2], [0., 1.], [0.]),
+    ([1, 2], [.9, .9], [0.]),
+    ([1, 2], [float('nan'), .5], [0.]),
+    ([1, 2], [.5, .5], None),
+    ([1, 2], [.5, .5], [float('inf')]),
+    ([1, 2], [.5, .5], []),
+])
+def test_invalid_pd_proposal(ids, probs, features):
+    from lmdeploy.pytorch.disagg.conn.protocol import PDProposal
+    proposal = PDProposal(candidate_ids=[ids], candidate_probs=[probs], features=features)
+    with pytest.raises(ValueError, match='Invalid PD'):
+        proposal.validate_for([1], 2, 16, True)

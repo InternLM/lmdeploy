@@ -28,6 +28,8 @@ def execution_schema(model_config, cache_config, attn_tp, block_plans, state_spe
         draft.pop('_name_or_path', None)
         contract['mtp'] = dict(model=draft, method=spec_config.method, width=spec_config.num_speculative_tokens,
                                dtype=str(spec_config.model_config.dtype))
+        if spec_config.method == 'dflash':
+            contract['mtp']['adaptive'] = spec_config.enable_adaptive_verification
     encoded = json.dumps(contract, sort_keys=True, separators=(',', ':'), default=str).encode()
     return hashlib.sha256(encoded).hexdigest()
 

@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import enum
+import math
 from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
@@ -95,6 +96,27 @@ class DistServeConnectionResponse(BaseModel):
     status: DistServeConnectionStatus
 
 
+class PDProposal(BaseModel):
+    """Conditional DFlash2 distributions for the first Decode verification."""
+
+    candidate_ids: list[list[int]]
+    candidate_probs: list[list[float]]
+    features: list[float] | None = None
+
+    def validate_for(self, drafts, top_k, vocab_size, adaptive):
+        if len(self.candidate_ids) != len(drafts) or len(self.candidate_probs) != len(drafts):
+            raise ValueError('PD proposal length mismatch.')
+        if adaptive != (self.features is not None) or (adaptive and (
+                len(self.features) != len(drafts) or not all(map(math.isfinite, self.features)))):
+            raise ValueError('Invalid PD adaptive features.')
+        for token, ids, probs in zip(drafts, self.candidate_ids, self.candidate_probs):
+            if (len(ids) != top_k or len(probs) != top_k or len(set(ids)) != top_k
+                    or any(i < 0 or i >= vocab_size for i in ids)
+                    or any(not 0 <= p <= 1 for p in probs) or not math.isclose(sum(probs), 1., abs_tol=1e-5)
+                    or token not in ids or probs[ids.index(token)] <= 0):
+                raise ValueError('Invalid PD conditional proposal.')
+
+
 class PDHandoff(BaseModel):
     """One immutable export, valid only within its source engine incarnation.
 
@@ -116,6 +138,7 @@ class PDHandoff(BaseModel):
     valid_token_count: int = Field(ge=0)
     first_token_id: int = Field(ge=0)
     draft_token_ids: list[int] = Field(default_factory=list)
+    proposal: PDProposal | None = None
     random_seed: int
     random_offset: int = Field(ge=0)
     # Preserve engine rows as (values, token IDs); response assembly converts them to dictionaries.

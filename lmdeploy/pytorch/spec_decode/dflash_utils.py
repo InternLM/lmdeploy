@@ -285,8 +285,6 @@ def _validate_dflash2_mlp_tp(dist_config):
 
 def validate_adaptive_verification_config(engine_config, cache_config, dist_config):
     """Check AV serving constraints before loading the draft checkpoint."""
-    from ..disagg.config import EngineRole
-
     distributed = dist_config.dp != 1 or dist_config.ep != 1
     _validate_dflash2_mlp_tp(dist_config)
     # DistConfig normalizes single-replica layer overrides to TP. Reject
@@ -302,9 +300,8 @@ def validate_adaptive_verification_config(engine_config, cache_config, dist_conf
     transfer = cache_config.kv_transfer_config
     if (engine_config.device_type != 'cuda' or engine_config.enable_microbatch
             or engine_config.enable_return_routed_experts or engine_config.enable_replayssm
-            or (transfer is not None and transfer.is_kv_transfer_instance)
-            or cache_config.role != EngineRole.Hybrid):
-        raise ValueError('DFlash2 adaptive verification requires CUDA and hybrid serving. Microbatch, '
+            or (transfer is not None and transfer.is_kv_transfer_instance)):
+        raise ValueError('DFlash2 adaptive verification requires CUDA. Microbatch, '
                          'routed-expert output, ReplaySSM and KV transfer are unsupported.')
 
 

@@ -206,3 +206,35 @@ def test_av_rejects_only_active_kv_transfer(monkeypatch, tmp_path, kv_config):
             module.build_specdecode_config('target', spec, engine, cache, DistConfig())
     else:
         assert module.build_specdecode_config('target', spec, engine, cache, DistConfig()).enable_adaptive_verification
+
+
+@pytest.mark.parametrize('dp,tp', [(4, 2), (8, 1)])
+@pytest.mark.parametrize('adaptive', [False, True])
+def test_dflash2_pd_roles(monkeypatch, tmp_path, dp, tp, adaptive):
+    from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig
+    from lmdeploy.pytorch.backends.cuda import attention
+    from lmdeploy.pytorch.config import CacheConfig
+    from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
+    from lmdeploy.pytorch.spec_decode import config as module
+
+    target, draft = pair()
+    draft.hf_config.head_dim = 128
+
+    def load(**kwargs):
+        validate_dflash2_dist_config(target, draft, kwargs['dist_config'])
+        return SimpleNamespace(model_config=draft, dist_config=kwargs['dist_config'])
+
+    monkeypatch.setattr(module.SpecDecodeConfig, 'from_config', load)
+    monkeypatch.setattr(attention, '_enable_fa3', lambda *args: True)
+    spec = SpeculativeConfig(method='dflash', model=str(tmp_path), num_speculative_tokens=7,
+                             enable_adaptive_verification=adaptive)
+    dist = DistConfig(dp=dp, ep=8, tp=tp, mlp_tp=tp)
+    for role in (EngineRole.Prefill, EngineRole.Decode):
+        engine = PytorchEngineConfig(dp=dp, ep=8, tp=tp, role=role, distributed_executor_backend='ray')
+        cache = CacheConfig(16, 64, 0, 8, role=role, migration_backend=MigrationBackend.Mooncake)
+        result = module.build_specdecode_config('target', spec, engine, cache, dist)
+        assert result.enable_adaptive_verification == adaptive
+        assert result.dist_config.attn_tp == tp
+        cache.migration_backend = None
+        with pytest.raises(ValueError, match='Mooncake TE'):
+            module.build_specdecode_config('target', spec, engine, cache, dist)

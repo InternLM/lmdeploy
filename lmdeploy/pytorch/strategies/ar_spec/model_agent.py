@@ -7,6 +7,7 @@ import torch
 import torch.distributed as dist
 from torch.profiler import record_function
 
+from lmdeploy.pytorch.disagg.conn.protocol import PDProposal
 from lmdeploy.pytorch.distributed import DistContext
 from lmdeploy.pytorch.engine.logits_process import SamplingInputs
 from lmdeploy.pytorch.messages import SchedulerSequence
@@ -32,7 +33,9 @@ class ARSpecExtraInputs(ExtraInputs):
     next_token_ids: torch.LongTensor = None
     last_token_indices: torch.LongTensor = None
 
-    # Owner-rank only; worker state, never a scheduler output.
+    # Only a PD import carries these tensors through the CPU/device boundary.
+    pd_candidate_ids: torch.Tensor | None = None
+    pd_candidate_probs: torch.Tensor | None = None
     proposal: CandidateProposal | None = None
     # The owner retains confidence with each proposal. The layout only
     # describes this round, and must not survive a merge or reindex.
@@ -54,6 +57,18 @@ class ARSpecExtraInputs(ExtraInputs):
                 f'last_token_indices={self.last_token_indices}, '
                 f'num_rejected_tokens={self.num_rejected_tokens}, '
                 f'output_token_ids={self.output_token_ids})')
+
+    def restore_pd(self, inputs, sequence_ids, stopping, policy):
+        """Bind imported q to local request identities before the first budget
+        vote."""
+        anchors = inputs.input_ids.reshape(len(sequence_ids), -1)[:, 0]
+        self.proposal = CandidateProposal(
+            self.pd_candidate_ids, self.pd_candidate_probs, self.output_draft_token_ids,
+            anchors, inputs.history_lengths, torch.ones_like(anchors, dtype=torch.bool), sequence_ids)
+        self.pd_candidate_ids = self.pd_candidate_probs = None
+        if policy is not None:
+            predicted = policy.estimator.predict(self.draft_features)
+            self.draft_confidence = DraftConfidence.publish(predicted, stopping.num_appendable_ids, policy.step)
 
     def broadcast(self, src: int, group, async_op=False):
         # Gloo does not guarantee that waiting for the final collective
@@ -109,6 +124,16 @@ class ARSpecExtraOutputs(ExtraOutputs):
     """ARSpec extra outputs."""
     # output the draft tokens to seq only for last loop step
     draft_token_ids: torch.Tensor = None
+    pd_candidate_ids: torch.Tensor | None = None
+    pd_candidate_probs: torch.Tensor | None = None
+    pd_features: torch.Tensor | None = None
+
+    def pd_proposal(self, index):
+        if self.pd_candidate_ids is None:
+            return None
+        return PDProposal(candidate_ids=self.pd_candidate_ids[index].tolist(),
+                          candidate_probs=self.pd_candidate_probs[index].tolist(),
+                          features=self.pd_features[index].tolist() if self.pd_features is not None else None)
 
     def __repr__(self):
         return (f'ARSpecExtraOutputs(draft_token_ids={self.draft_token_ids})')
@@ -226,8 +251,15 @@ class ARSpecModelAgentStrategy(ModelAgentStrategy):
         """Create extra inputs."""
         if model_inputs.is_decoding:
             tokens = model_inputs.input_ids.reshape(len(seqs), self.num_spec_tokens + 1)
-            return ARSpecExtraInputs(output_draft_token_ids=tokens[:, 1:].contiguous(),
-                                     num_rejected_tokens=torch.zeros(len(seqs), dtype=torch.long))
+            extra = ARSpecExtraInputs(output_draft_token_ids=tokens[:, 1:].contiguous(),
+                                      num_rejected_tokens=torch.zeros(len(seqs), dtype=torch.long))
+            if getattr(seqs[0], 'pd_proposal', None) is not None:
+                rows = [seq.pd_proposal for seq in seqs]
+                extra.pd_candidate_ids = torch.tensor([row.candidate_ids for row in rows], dtype=torch.long)
+                extra.pd_candidate_probs = torch.tensor([row.candidate_probs for row in rows], dtype=torch.float32)
+                if rows[0].features is not None:
+                    extra.draft_features = torch.tensor([row.features for row in rows], dtype=torch.float32)
+            return extra
         return ARSpecExtraInputs()
 
     def make_extra_outputs(self, extra_inputs: ARSpecExtraInputs) -> ARSpecExtraOutputs:

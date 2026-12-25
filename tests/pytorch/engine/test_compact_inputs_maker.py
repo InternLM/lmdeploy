@@ -58,7 +58,7 @@ def _maker(width=4, budget=256, requests=2, *, prefix=False, block_size=16, chec
         config=config, compact_state_manager=scheduler.state_manager if compact else None)
 
 
-@pytest.mark.parametrize('width', [1, 6])
+@pytest.mark.parametrize('width', [1, 6, 8])
 def test_remote_prefill_initializes_decode_with_exact_loaded_state_and_drafts(width):
     from lmdeploy.pytorch.disagg.conn.protocol import MigrationProtocol, MigrationRequest, PDHandoff
     from lmdeploy.pytorch.disagg.messages import PDTransferResult
@@ -72,6 +72,13 @@ def test_remote_prefill_initializes_decode_with_exact_loaded_state_and_drafts(wi
                         prompt_token_count=32, valid_token_count=32, first_token_id=100,
                         draft_token_ids=list(range(101, 100 + width)), random_seed=42, random_offset=33,
                         block_size=16, block_ids=[10, 11], state_ids=[7], auxiliary_id=1)
+    if width == 8:
+        from lmdeploy.pytorch.disagg.conn.protocol import PDProposal
+        from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecModelAgentStrategy
+        maker.scheduler.seq_meta.strategy = ARSpecSequenceStrategy(prefill_input_shift=0)
+        maker.model_agent_strategy = ARSpecModelAgentStrategy(7)
+        handoff.proposal = PDProposal(candidate_ids=[[i, 0] for i in handoff.draft_token_ids],
+                                      candidate_probs=[[.75, .25]] * 7, features=[1.] * 7)
     migration = MigrationRequest(protocol=MigrationProtocol.RDMA, remote_engine_id='prefill', remote_session_id=1,
                                  handoff=handoff)
     seq = maker.scheduler.add_session(1).add_sequence(list(range(32)), migration_request=migration)
@@ -97,6 +104,12 @@ def test_remote_prefill_initializes_decode_with_exact_loaded_state_and_drafts(wi
     assert inputs.ssm_source_state_ids.tolist() == [loaded_id]
     assert inputs.ssm_state_meta.output_state_ids.shape == (1, width)
     assert carrier.pd_first_token_ids == (100,)
+    if width == 8:
+        extra = packet['extra_inputs']
+        assert extra.pd_candidate_ids[0, :, 0].tolist() == handoff.draft_token_ids
+        assert extra.pd_candidate_probs[0].tolist() == handoff.proposal.candidate_probs
+        assert extra.draft_features[0].tolist() == handoff.proposal.features
+        assert seq.pd_proposal is None
     assert bank.loaded_input is None and seq.num_new_tokens == 1
     assert seq.sampling_param.random_seed == 42
     assert seq.generated_ids.tolist() == [100]

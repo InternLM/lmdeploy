@@ -5,7 +5,7 @@ import os
 
 from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig
 from lmdeploy.pytorch.config import CacheConfig, DistConfig, SpecDecodeConfig
-from lmdeploy.pytorch.disagg.config import EngineRole
+from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.transformers import config_from_pretrained
 from lmdeploy.utils import get_model
 
@@ -76,6 +76,14 @@ def build_specdecode_config(target_model,
             dist_config=draft_dist_config,
         )
     if specdecode_config is not None and speculative_config.method in ('dflash', 'dspark'):
+        if cache_config.role != EngineRole.Hybrid:
+            from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2
+            if not is_dflash2(specdecode_config.model_config.hf_config):
+                raise ValueError('DFlash v1 does not support PD.')
+            if (cache_config.migration_backend != MigrationBackend.Mooncake
+                    or (dist_config.dp, dist_config.attn_tp, dist_config.ep) not in ((4, 2, 8), (8, 1, 8))
+                    or cache_config.use_mooncake_store):
+                raise ValueError('DFlash PD requires DFlash2, Mooncake TE without Store and DP4/TP2 or DP8/TP1 + EP8.')
         if dist_config.dp > 1 or dist_config.ep > 1:
             if engine_config.enable_microbatch:
                 raise ValueError('DFlash-family DP/EP does not support microbatch overlap.')
@@ -84,9 +92,8 @@ def build_specdecode_config(target_model,
             paired_store = (cache_config.use_mooncake_store
                             and (speculative_config.method == 'dspark'
                                  or is_dflash2(specdecode_config.model_config.hf_config)))
-            if (transfer is not None and transfer.is_kv_transfer_instance and not paired_store
-                    or cache_config.role != EngineRole.Hybrid):
-                raise ValueError('DFlash-family DP/EP does not support KV transfer or PD.')
+            if transfer is not None and transfer.is_kv_transfer_instance and not paired_store:
+                raise ValueError('DFlash-family DP/EP does not support this KV transfer.')
     if specdecode_config is not None and speculative_config.method == 'dflash':
         from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2, is_dflash2_ep8_topology
         draft_hf = specdecode_config.model_config.hf_config
@@ -103,9 +110,8 @@ def build_specdecode_config(target_model,
                 raise ValueError('DFlash2 requires verified draft FA3; target DSA is independent.')
             transfer = cache_config.kv_transfer_config
             transfer_enabled = transfer is not None and transfer.is_kv_transfer_instance
-            if (transfer_enabled and not cache_config.use_mooncake_store
-                    or cache_config.role != EngineRole.Hybrid):
-                raise ValueError('DFlash2 PD disaggregation is not supported.')
+            if transfer_enabled and not cache_config.use_mooncake_store:
+                raise ValueError('DFlash2 requires paired Store for external KV transfer.')
             if (dist_config.dp > 1 or dist_config.ep > 1
                     or cache_config.enable_prefix_caching or cache_config.use_mooncake_store):
                 # Model/topology compatibility was checked with the resolved

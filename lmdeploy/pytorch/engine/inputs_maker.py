@@ -400,6 +400,7 @@ class _ForwardInputsTask:
                                  maker.model_agent_strategy.make_extra_inputs(imported, inputs), cache_inputs=carrier)
             for seq in imported:
                 seq.pd_decode_pending = False
+                seq.pd_proposal = None
         elif maker.long_context_chunker.enabled():
             seq = maker.long_context_chunker.seq
             if seq._seq_meta.store_checkpoint_interval:

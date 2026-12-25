@@ -553,6 +553,9 @@ class BaseModelAgent:
                                            misc_config=misc_config,
                                            device=device,
                                            guided_decoding_manager=self.guided_decoding_manager)
+        if cache_config.role == EngineRole.Prefill:
+            # P runs the conditional selector but never profiles or verifies decode batches.
+            self.spec_agent.packed_verification = None
         self.memdecode_agent = build_memdecode_agent(
             memdecode_config,
             backend_config,
@@ -1390,6 +1393,11 @@ class BaseModelAgent:
         elif not inputs.is_dummy and inputs.ssm_state_meta is not None:
             raise ValueError('Compact model work requires an owner access identity on every dispatch.')
 
+        if (cache_inputs is not None and cache_inputs.pd_first_token_ids is not None
+                and self.need_output and getattr(extra_inputs, 'pd_candidate_ids', None) is not None):
+            extra_inputs.restore_pd(inputs, sampling_inputs.sequence_ids, stopping_criteria,
+                                    self.spec_agent.packed_verification)
+
         plan = None
         if self.spec_agent.packed_verification is not None:
             plan, inputs = await self.spec_agent.prepare_verification(
@@ -1584,6 +1592,10 @@ class BaseModelAgent:
             batched_output.ssm_state_access_id = ssm_state_access_id
             batched_output.pd_forward_id = pd_forward_id
             if pd_export:
+                if self.need_output and getattr(extra_inputs, 'proposal', None) is not None:
+                    extra_outputs.pd_candidate_ids = extra_inputs.proposal.candidate_ids
+                    extra_outputs.pd_candidate_probs = extra_inputs.proposal.candidate_probs
+                    extra_outputs.pd_features = extra_inputs.draft_features
                 ids = (inputs.ssm_state_meta.output_state_ids[:, 0] if inputs.ssm_state_meta is not None
                        else torch.empty(0, dtype=torch.long, device=self.device))
                 batched_output.pd_state_ids = ids.unsqueeze(0)
