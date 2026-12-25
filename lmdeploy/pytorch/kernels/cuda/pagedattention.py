@@ -58,6 +58,8 @@ def _fwd_grouped_split_kernel(
     stride_oh: tl.constexpr,
     stride_od: tl.constexpr,
     stride_boffb,
+    num_pages,
+    page_table_width,
     kv_group_num: tl.constexpr,
     seq_len: tl.constexpr,
     window_size: tl.constexpr,
@@ -95,6 +97,7 @@ def _fwd_grouped_split_kernel(
     kv_seqlen = tl.load(cache_seqlens_ptr + cur_batch)
     if kv_seqlen <= 0:
         return
+    tl.device_assert(tl.cdiv(kv_seqlen, BLOCK_N) <= page_table_width, 'page_table row is too short for cache_seqlens')
     history_len = kv_seqlen - q_seqlen
     if alibi_slopes_ptr is not None:
         alibi_slopes = tl.load(alibi_slopes_ptr + cur_head, mask=mask_h, other=1.0) * tl_log2(math.e)
@@ -152,6 +155,7 @@ def _fwd_grouped_split_kernel(
     for start_n in range(loop_start, loop_end, BLOCK_N):
         start_n = tl.multiple_of(start_n, BLOCK_N)
         b_offset = tl.load(block_offset_ptrs).to(tl.int64)
+        tl.device_assert((b_offset >= 0) & (b_offset < num_pages), 'page_table id is outside the KV cache')
         block_offset_ptrs += 1
 
         # -- compute qk ----
@@ -300,6 +304,8 @@ def _fwd_grouped_split_quant_kernel(
     stride_oh: tl.constexpr,
     stride_od: tl.constexpr,
     stride_boffb,
+    num_pages,
+    page_table_width,
     kv_group_num: tl.constexpr,
     window_size: tl.constexpr,
     head_size: tl.constexpr,
@@ -340,6 +346,7 @@ def _fwd_grouped_split_quant_kernel(
     kv_seqlen = tl.load(cache_seqlens_ptr + cur_batch)
     if kv_seqlen <= 0:
         return
+    tl.device_assert(tl.cdiv(kv_seqlen, BLOCK_N) <= page_table_width, 'page_table row is too short for cache_seqlens')
     history_len = kv_seqlen - q_seqlen
     if alibi_slopes_ptr is not None:
         alibi_slopes = tl.load(alibi_slopes_ptr + cur_head, mask=mask_h, other=1.0) * tl_log2(math.e)
@@ -440,6 +447,7 @@ def _fwd_grouped_split_quant_kernel(
     for start_n in range(loop_start, loop_end, BLOCK_N):
         start_n = tl.multiple_of(start_n, BLOCK_N)
         b_offset = tl.load(block_offset_ptrs + start_n // BLOCK_N).to(tl.int64)
+        tl.device_assert((b_offset >= 0) & (b_offset < num_pages), 'page_table id is outside the KV cache')
 
         # -- compute qk ----
         # k = tl.load(k_ptrs + b_offset * stride_kp)
@@ -822,6 +830,11 @@ def flash_attn_with_kvcache(
             per-tensor value scale for per-tensor FP8 KV cache.
         return_lse: Return ``(output, lse)`` with natural-log FP32 LSE shaped
             [tokens, heads]. Empty cache rows return zero output and -inf LSE.
+
+    ``page_table`` must be a 2D integer tensor with one row per entry of ``cache_seqlens`` and a unit column stride.
+    Each row with ``cache_seqlens > 0`` must hold at least ``ceil(cache_seqlens / block_size)`` page ids, and every
+    page id that is read must be in ``[0, k_cache.size(0))``. The shape and stride are always checked. The row width
+    and the page ids are checked inside the kernel only when ``TRITON_DEBUG=1`` is set.
     """
 
     if return_lse and quant_policy == QuantPolicy.TURBO_QUANT:
@@ -884,6 +897,16 @@ def flash_attn_with_kvcache(
         softmax_scale = 1.0 / (Lq**0.5)
     batch, head = cache_seqlens.shape[0], q.shape[-2]
     num_tokens = q.shape[-3]
+
+    if page_table.dim() != 2 or page_table.size(0) != batch:
+        raise ValueError(f'`page_table` must have shape [{batch}, max_pages], got {tuple(page_table.shape)}.')
+    if page_table.size(1) > 1 and page_table.stride(1) != 1:
+        raise ValueError('`page_table` must have a unit column stride.')
+    if quant_policy not in (QuantPolicy.NONE, QuantPolicy.FP8, QuantPolicy.FP8_E5M2):
+        for name, cache, scales in (('k', k_cache, k_scales_zeros), ('v', v_cache, v_scales_zeros)):
+            if scales is not None and scales.size(b_dim) != cache.size(b_dim):
+                raise ValueError(f'`{name}_scales_zeros` must have the same page count as `{name}_cache`, '
+                                 f'got {scales.size(b_dim)} and {cache.size(b_dim)}.')
     num_kv_heads = k_cache.shape[h_dim]
     kv_group_num = head // num_kv_heads
 
@@ -991,6 +1014,8 @@ def flash_attn_with_kvcache(
                                               stride_oh=acc.stride(-3),
                                               stride_od=acc.stride(-1),
                                               stride_boffb=page_table.stride(0),
+                                              num_pages=k_cache.size(b_dim),
+                                              page_table_width=page_table.size(1),
                                               kv_group_num=kv_group_num,
                                               window_size=window_size,
                                               head_size=Lq,
@@ -1032,6 +1057,8 @@ def flash_attn_with_kvcache(
                                         stride_oh=acc.stride(-3),
                                         stride_od=acc.stride(-1),
                                         stride_boffb=page_table.stride(0),
+                                        num_pages=k_cache.size(b_dim),
+                                        page_table_width=page_table.size(1),
                                         kv_group_num=kv_group_num,
                                         seq_len=seq_len,
                                         window_size=window_size,
