@@ -127,9 +127,9 @@ Reading symbols from python3...
 # Run
 (gdb) r
 
-# (Optional) Use https://github.com/InternLM/lmdeploy/blob/main/benchmark/profile_restful_api.py to send a request
+# (Optional) From a second shell, send one request to the server running under GDB
 
-python3 profile_restful_api.py --backend lmdeploy --dataset-path /workdir/ShareGPT_V3_unfiltered_cleaned_split.json --num_prompts 1
+python3 /workdir/lmdeploy/benchmark/profile_restful_api.py --backend lmdeploy --dataset-path /workdir/ShareGPT_V3_unfiltered_cleaned_split.json --num-prompts 1 --disable-warmup
 ````
 
 ## Using GDB
