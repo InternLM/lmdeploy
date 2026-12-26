@@ -77,8 +77,13 @@ def register(router: APIRouter, server_context) -> None:
 
         async_engine = server_context.async_engine
 
+        model_name = async_engine.model_name
+        if request.model is not None and request.model != model_name:
+            return create_error_response(
+                HTTPStatus.NOT_FOUND,
+                f'The model {request.model!r} does not exist.')
+
         request_input = request.input
-        model_name = request.model or async_engine.model_name
 
         # Normalize all inputs to be a batch (List[List[int]])
         if isinstance(request_input, str):
