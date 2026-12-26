@@ -202,18 +202,20 @@ if _TRITON_AVAILABLE:
                 n = get_element(n_draft_tokens, (req_i,))
                 for pos in range(n):
                     if not rejected:
-                        draft_id = tl.load(draft_token_ids_ptr + s + pos)
+                        token_idx = s + pos
+                        token_offset = token_idx.to(tl.int64) * vocab_size
+                        draft_id = tl.load(draft_token_ids_ptr + token_idx)
                         if NO_DRAFT_PROBS:
                             draft_prob = 1.0
                         else:
-                            draft_prob = tl.load(draft_probs_ptr + (s + pos) * vocab_size + draft_id)
-                        target_prob = tl.load(target_probs_ptr + (s + pos) * vocab_size + draft_id)
-                        uniform_prob = tl.load(uniform_probs_ptr + s + pos)
+                            draft_prob = tl.load(draft_probs_ptr + token_offset + draft_id)
+                        target_prob = tl.load(target_probs_ptr + token_offset + draft_id)
+                        uniform_prob = tl.load(uniform_probs_ptr + token_idx)
                         if draft_prob > 0 and target_prob / draft_prob >= uniform_prob:
                             token_id = draft_id
                         else:
                             rejected = True
-                            token_id = tl.load(recovered_token_ids_ptr + s + pos)
+                            token_id = tl.load(recovered_token_ids_ptr + token_idx)
                         tl.store(
                             output_token_ids_ptr + req_idx * (max_spec_len + 1) + pos,
                             token_id,
@@ -247,24 +249,27 @@ if _TRITON_AVAILABLE:
         loop = (vocab_size + SUB_BLOCK - 1) // SUB_BLOCK
         global_recovered_id = -1
         global_max_score = -1.0
+        token_idx = start_idx + pos
+        token_offset = token_idx.to(tl.int64) * vocab_size
+        req_offset = req_idx.to(tl.int64) * vocab_size
 
         if NO_DRAFT_PROBS:
             # Load draft token id once; mask it out per sub-block via tl.where
             # to avoid in-place modification of target_probs (which could cause
             # memory pipeline hazards on Ascend with multibuffer enabled).
-            draft_id = tl.load(draft_token_ids_ptr + start_idx + pos)
+            draft_id = tl.load(draft_token_ids_ptr + token_idx)
             for loop_i in range(loop):
                 vocab_start = loop_i * SUB_BLOCK
                 vocab_off = vocab_start + tl.arange(0, SUB_BLOCK)
                 prob = tl.load(
-                    target_probs_ptr + (start_idx + pos) * vocab_size + vocab_off,
+                    target_probs_ptr + token_offset + vocab_off,
                     mask=vocab_off < vocab_size,
                     other=0.0,
                 )
                 # Zero out the draft-token position without modifying the buffer.
                 prob = tl.where(vocab_off == draft_id, 0.0, prob)
                 q = tl.load(
-                    q_ptr + req_idx * vocab_size + vocab_off,
+                    q_ptr + req_offset + vocab_off,
                     mask=vocab_off < vocab_size,
                     other=float('-inf'),
                 )
@@ -279,18 +284,18 @@ if _TRITON_AVAILABLE:
                 vocab_start = loop_i * SUB_BLOCK
                 vocab_off = vocab_start + tl.arange(0, SUB_BLOCK)
                 draft_p = tl.load(
-                    draft_probs_ptr + (start_idx + pos) * vocab_size + vocab_off,
+                    draft_probs_ptr + token_offset + vocab_off,
                     mask=vocab_off < vocab_size,
                     other=0.0,
                 )
                 target_p = tl.load(
-                    target_probs_ptr + (start_idx + pos) * vocab_size + vocab_off,
+                    target_probs_ptr + token_offset + vocab_off,
                     mask=vocab_off < vocab_size,
                     other=0.0,
                 )
                 prob = tl.maximum(target_p - draft_p, 0.0)
                 q = tl.load(
-                    q_ptr + req_idx * vocab_size + vocab_off,
+                    q_ptr + req_offset + vocab_off,
                     mask=vocab_off < vocab_size,
                     other=float('-inf'),
                 )
