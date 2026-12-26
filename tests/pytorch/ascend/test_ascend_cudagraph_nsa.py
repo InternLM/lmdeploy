@@ -129,3 +129,29 @@ def test_sparse_graph_replay_skips_cpu_metadata_update():
 
     assert graph.replayed
     assert actual is output
+
+
+def test_alltoall_decode_uses_eager_path(monkeypatch):
+    from lmdeploy.pytorch.kernels.ascend.types import MoECommType, MoeMetadata
+
+    moe = MoeMetadata(ep_size=8, moe_comm_type=MoECommType.ALLTOALL)
+    ctx = SimpleNamespace(global_is_decoding=lambda: True, moe_metadata=moe)
+    monkeypatch.setattr(ascend_cudagraph, 'get_step_ctx_manager', lambda: SimpleNamespace(current_context=lambda: ctx))
+    runner = ascend_cudagraph.AscendGraphRunner.__new__(ascend_cudagraph.AscendGraphRunner)
+    runner.model = torch.nn.Identity()
+    runner.model.make_output_buffers = lambda x: x
+    runner.enable_graph = lambda **kwargs: True
+    tokens = torch.zeros(1, 4 * 129)
+    assert runner(input=tokens) is tokens
+
+
+@pytest.mark.parametrize('a2, tokens, ranks, expected', [
+    (False, 512, 8, 'MC2'), (False, 516, 8, 'ALLTOALL'),
+    (True, 128, 8, 'ALLTOALL'), (True, 128, 16, 'MC2'), (True, 516, 16, 'ALLTOALL'),
+])
+def test_ep_dispatch_requires_global_expert_mapping(monkeypatch, a2, tokens, ranks, expected):
+    from lmdeploy.pytorch.backends.ascend.op_backend import SocVersion, _select_ep_dispatch
+
+    monkeypatch.setattr(SocVersion, 'is_A2', lambda: a2)
+    monkeypatch.setattr(SocVersion, 'is_A3', lambda: not a2)
+    assert _select_ep_dispatch(tokens, 512, ranks, True).name == expected

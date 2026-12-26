@@ -155,6 +155,8 @@ def test_engine_finally_keeps_baseline_release(monkeypatch, compact):
 
 @pytest.mark.parametrize('device,tp,method,drain', [
     ('ascend', 8, 'deepseek_mtp', True),
+    ('ascend', 8, 'qwen3_5_mtp', True),
+    ('npu', 2, 'eagle', True),
     ('ascend', 1, 'deepseek_mtp', False),
     ('ascend', 8, None, False),
     ('cuda', 8, 'deepseek_mtp', False),

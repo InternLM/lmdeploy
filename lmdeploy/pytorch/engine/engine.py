@@ -905,14 +905,12 @@ class Engine(EngineBase):
                     finally:
                         if engine_loop is not None:
                             engine_loop.stop()
-                    # The last MTP result can reach the caller while other TP
-                    # ranks are still receiving the draft token broadcast.
-                    # Drain all ranks before MP release tears down HCCL.
+                    # Any speculative TP broadcast may outlive the last result.
+                    # Drain all ranks before release tears down HCCL.
                     spec = getattr(self, 'specdecode_config', None)
-                    drain_mtp = (spec is not None and spec.method == 'deepseek_mtp'
-                                 and self.executor.device_type == 'ascend'
-                                 and self.executor.dist_config.attn_tp > 1)
-                    if needs_drain or drain_mtp:
+                    drain_draft = (spec is not None and self.executor.device_type in ('ascend', 'npu')
+                                   and self.executor.dist_config.attn_tp > 1)
+                    if needs_drain or drain_draft:
                         await self.executor.drain_for_shutdown()
                     if needs_drain:
                         self.scheduler.finish_kv_transfers_after_worker_drain()

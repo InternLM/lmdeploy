@@ -10,6 +10,7 @@ from torch.profiler import record_function
 
 from lmdeploy.pytorch.backends.graph_runner import GraphRunner
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, ModelConfig
+from lmdeploy.pytorch.kernels.ascend.types import MoECommType
 from lmdeploy.pytorch.model_inputs import StepContext, get_step_ctx_manager
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta
 from lmdeploy.utils import get_logger
@@ -475,7 +476,11 @@ class AscendGraphRunner(GraphRunner):
         # Graph capture/replay holds the MoE EP collective; gate on the DP-global
         # decode state so every DP rank enters or skips the graph together.
         context = get_step_ctx_manager().current_context()
-        enable_graph = context.global_is_decoding() and self.enable_graph(**kwargs)
+        # ALLTOALL materializes per-expert split sizes on the host. Above
+        # the MC2 capacity every rank must execute this bucket eagerly.
+        moe = getattr(context, 'moe_metadata', None)
+        uses_alltoall = moe is not None and moe.moe_comm_type == MoECommType.ALLTOALL
+        enable_graph = context.global_is_decoding() and not uses_alltoall and self.enable_graph(**kwargs)
 
         if not enable_graph:
             with record_function('forward_eager'):
