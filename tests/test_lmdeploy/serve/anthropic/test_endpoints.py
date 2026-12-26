@@ -809,6 +809,33 @@ def test_messages_named_tool_choice_validation(tools, tool_choice, error_fragmen
     assert error_fragment in response.json()['error']['message']
 
 
+@pytest.mark.parametrize('tool_choice', ['none', {'type': 'none'}])
+@pytest.mark.parametrize('tools', [None, [SEARCH_TOOL]])
+def test_messages_none_tool_choice_allows_without_tool_parser(tools, tool_choice):
+    client, context = _make_client(return_context=True)
+    response = _post_messages(
+        client,
+        tools=tools,
+        tool_choice=tool_choice,
+    )
+
+    assert response.status_code == 200
+    assert response.json()['content'] == [{'type': 'text', 'text': 'Hello world!'}]
+    _, kwargs = context.async_engine.preprocess_calls[-1]
+    assert kwargs['tools'] is None if tools is None else len(kwargs['tools']) == 1
+
+
+def test_normalize_tool_choice_supports_none():
+    from lmdeploy.serve.anthropic.adapter import normalize_tool_choice
+    from lmdeploy.serve.anthropic.protocol import ToolChoiceNoneParam
+
+    assert normalize_tool_choice('none') == 'none'
+    assert normalize_tool_choice(ToolChoiceNoneParam()) == 'none'
+    req = MessagesRequest(model='fake-model', max_tokens=16, tool_choice={'type': 'none'})
+    assert isinstance(req.tool_choice, ToolChoiceNoneParam)
+    assert normalize_tool_choice(req.tool_choice) == 'none'
+
+
 def test_messages_beta_accepts_system_role_message():
     context = _FakeServerContext()
     client = _make_client(server_context=context)
