@@ -135,6 +135,9 @@ class SubCliServe:
 
         # pytorch engine args
         pt_group = parser.add_argument_group('PyTorch engine arguments')
+        pt_group.add_argument('--prefill-interval', type=int, default=None,
+                              help='Number of consecutive decode rounds after which the PyTorch scheduler '
+                              'prioritizes waiting prompts. Must be positive. Defaults to the engine setting.')
         pt_group.add_argument('--load-format', choices=['auto', 'runai_streamer'], default='auto',
                               help='auto loads local weights from disk and selects Run:ai for S3 paths; '
                               'runai_streamer requires an S3 safetensors model.')
@@ -257,6 +260,13 @@ class SubCliServe:
             # set auto backend mode
             backend = autoget_backend(args.model_path, trust_remote_code=args.trust_remote_code)
 
+        prefill_interval = args.prefill_interval
+        if prefill_interval is not None:
+            if backend != 'pytorch':
+                raise ValueError('--prefill-interval is supported only by the PyTorch engine.')
+            if prefill_interval <= 0:
+                raise ValueError('--prefill-interval must be a positive integer.')
+
         kv_transfer_config = getattr(args, 'kv_transfer_config', None)
         if kv_transfer_config is not None and backend != 'pytorch':
             raise ValueError('--kv-transfer-config is supported only by the PyTorch engine; '
@@ -297,6 +307,7 @@ class SubCliServe:
                 eager_mode=args.eager_mode,
                 empty_init=args.empty_init,
                 max_prefill_token_num=args.max_prefill_token_num,
+                prefill_interval=prefill_interval or PytorchEngineConfig.prefill_interval,
                 piecewise_cudagraph_max_tokens=args.piecewise_cudagraph_max_tokens,
                 cudagraph_capture_batch_sizes=args.cudagraph_capture_batch_sizes,
                 enable_microbatch=args.enable_microbatch,
