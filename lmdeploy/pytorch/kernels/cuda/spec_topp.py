@@ -150,6 +150,13 @@ def try_spec_topp(logits: torch.Tensor, top_p: torch.Tensor):
         scores, ids = flat.sort(dim=1, descending=True)
     probs = scores.softmax(-1)
     drafts, bonus = _filter(scores, ids, probs, top_p, width)
+    if batch == 1:
+        # ATen uses CUB for a single row, not the multi-row scan above.
+        # Reuse the sorted row and probabilities, before any masking.
+        p = probs[-1:]
+        drop = p.cumsum(1) - p > top_p[-1:]
+        drop[:, 0] = False
+        bonus = scores[-1:].masked_fill_(drop, -torch.inf)
     # Only the final rows enter the sampler, which returns ids of the
     # same dtype as its indices. Preserve its int64 contract.
     return drafts, bonus, ids.view(batch, width, vocab)[:, -1].long()

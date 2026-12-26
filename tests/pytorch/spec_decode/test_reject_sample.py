@@ -105,7 +105,7 @@ def test_filter_spec_logits_matches_separate_sampling(monkeypatch, policy):
     reference = torch.full_like(logits.flatten(0, 1), -torch.inf).scatter_(1, indices, scores)
 
     calls = []
-    sort = FusedLogitsProcessor._filter_sorted_logits
+    sort = FusedLogitsProcessor._sort_logits
 
     def record_sort(self, x):
         calls.append(x.size(0))
@@ -118,7 +118,7 @@ def test_filter_spec_logits_matches_separate_sampling(monkeypatch, policy):
                             DefaultMultinomialSamplingImpl().forward)
     torch.manual_seed(42)
     expected = FusedLogitsProcessor(bonus).sampling(logits[:, -1])
-    monkeypatch.setattr(FusedLogitsProcessor, '_filter_sorted_logits', record_sort)
+    monkeypatch.setattr(FusedLogitsProcessor, '_sort_logits', record_sort)
     torch.manual_seed(42)
     drafts, sampled = processor.filter_spec_logits(logits, bonus)
     assert calls == [batch if policy == 'unfiltered' else batch * width]
@@ -533,13 +533,43 @@ def test_bf16_spec_topp_matches_seeded_sampling_and_exact_mask(batch, width, voc
         original = logits.clone()
         scores, ids = processor._filter_sorted_logits(logits.flatten(0, 1))
         expected = torch.full_like(scores, -torch.inf).scatter_(1, ids, scores).view_as(logits)
-        expected_ids = sampler._sample_sorted(logits[:, -1], scores.view_as(logits)[:, -1],
-                                              ids.view_as(logits)[:, -1])
+        expected_ids = sampler.sampling(logits[:, -1])
         drafts, bonus_ids = processor.filter_spec_logits(logits, bonus)
         torch.testing.assert_close(drafts, expected[:, :-1], atol=0, rtol=0)
         torch.testing.assert_close(bonus_ids, expected_ids, atol=0, rtol=0)
         torch.testing.assert_close(logits, original, atol=0, rtol=0)
     assert launches == [width] * 5
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+@pytest.mark.parametrize('batch,top_k', [(1, 0), (4, 2048)])
+@torch.inference_mode()
+def test_spec_bonus_uses_original_bf16_scan_shape(batch, top_k, monkeypatch):
+    """A single row uses CUB, and a short top-k changes ATen's scan tree."""
+    width, vocab = 6, 154880
+    logits = torch.full((batch, width, vocab), -torch.inf, dtype=torch.bfloat16, device='cuda')
+    logits[..., :2048] = torch.linspace(0, -.001, 2048, device='cuda')
+    inputs = SamplingInputs(
+        batch_size=batch, max_top_k=top_k,
+        top_k=torch.full((batch,), top_k, device='cuda') if top_k else None,
+        top_p=torch.full((batch,), .95, device='cuda'),
+        random_seeds=torch.arange(batch, device='cuda') + 2910,
+        random_offsets=torch.zeros(batch, dtype=torch.long, device='cuda'))
+    expanded = _expand_sampling_inputs(inputs, width)
+    bonus = expanded.select_sampling_rows(slice(width - 1, None, width))
+    sampler = FusedLogitsProcessor(bonus)
+    expected = sampler.sampling(logits[:, -1])
+    expected_scores, expected_indices = sampler._filter_sorted_logits(logits[:, -1])
+    sample = FusedLogitsProcessor._sample_sorted
+
+    def check_bonus(self, raw, scores, indices):
+        torch.testing.assert_close(scores, expected_scores, atol=0, rtol=0)
+        torch.testing.assert_close(indices, expected_indices, atol=0, rtol=0)
+        return sample(self, raw, scores, indices)
+
+    monkeypatch.setattr(FusedLogitsProcessor, '_sample_sorted', check_bonus)
+    _, actual = FusedLogitsProcessor(expanded).filter_spec_logits(logits, bonus)
+    assert torch.equal(actual, expected)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,

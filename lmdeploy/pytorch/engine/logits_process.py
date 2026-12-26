@@ -502,8 +502,8 @@ class FusedLogitsProcessor:
 
         return scores, logprobs
 
-    def _filter_sorted_logits(self, logits: torch.Tensor):
-        """Shared top-k/top-p/min-p policy for sampling and verification."""
+    def _sort_logits(self, logits: torch.Tensor):
+        """Sort and apply the per-row top-k limits."""
         sampling_inputs = self.sampling_inputs
         max_topk = sampling_inputs.max_top_k
         top_k = sampling_inputs.top_k
@@ -516,11 +516,20 @@ class FusedLogitsProcessor:
             scores, indices = _torch_topk(logits, max_topk, dim=1)
         if top_k is not None:
             scores = _filter_topk_sorted_(scores, top_k)
+        return scores, indices
+
+    def _filter_probs_(self, scores: torch.Tensor):
+        """Apply probability thresholds in the original scan shape."""
+        sampling_inputs = self.sampling_inputs
         if sampling_inputs.top_p is not None:
             scores = _filter_topp_sorted_(scores, sampling_inputs.top_p)
         if sampling_inputs.min_p is not None:
             scores = _filter_minp_sorted_(scores, sampling_inputs.min_p)
-        return scores, indices
+        return scores
+
+    def _filter_sorted_logits(self, logits: torch.Tensor):
+        scores, indices = self._sort_logits(logits)
+        return self._filter_probs_(scores), indices
 
     @torch.inference_mode()
     def filter_spec_logits(self, logits: torch.Tensor, bonus_inputs: SamplingInputs):
@@ -539,10 +548,16 @@ class FusedLogitsProcessor:
                     drafts, scores, indices = filtered
                     return drafts, bonus._sample_sorted(logits[:, -1], scores, indices)
 
-        scores, indices = self._filter_sorted_logits(logits.flatten(0, 1))
+        scores, indices = self._sort_logits(logits.flatten(0, 1))
+        # ATen chooses its cumsum tree from both dimensions. Share the sort,
+        # but preserve [B, K] for sampling and [B * width, K] for verification.
+        bonus_scores = scores[width - 1::width]
+        if inputs.top_p is not None or inputs.min_p is not None:
+            bonus_scores = bonus._filter_probs_(bonus_scores.clone())
+            self._filter_probs_(scores)
         scores = scores.view(batch, width, -1)
         indices = indices.view(batch, width, -1)
-        bonus_ids = bonus._sample_sorted(logits[:, -1], scores[:, -1], indices[:, -1])
+        bonus_ids = bonus._sample_sorted(logits[:, -1], bonus_scores, indices[:, -1])
         # Only the draft positions need to be restored to vocabulary order.
         drafts = logits.new_full(logits[:, :-1].shape, -float('inf'))
         drafts.scatter_(-1, indices[:, :-1], scores[:, :-1])
