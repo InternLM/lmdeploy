@@ -12,6 +12,31 @@ from lmdeploy.pytorch.engine.model_agent.dp_utils import DistGatherScalar
 from lmdeploy.pytorch.spec_decode.packed_verification import DraftConfidence, PackedBatch
 
 
+def test_av_prefill_skips_delta_without_decode_state():
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+    from lmdeploy.pytorch.spec_decode.packed_verification import PackedVerification
+    from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
+    from lmdeploy.pytorch.strategies.ar_spec.step_inputs import ARSpecStepInputs
+    from lmdeploy.pytorch.strategies.base.model_inputs import make_dummy_inputs
+
+    target = BaseModelAgent.__new__(BaseModelAgent)
+    target.rank = 0
+    target.need_output = True
+    target.dist_config = SimpleNamespace(dp=1, attn_tp=1)
+    target.ssm_state_cursor = None
+    target.step_inputs = ARSpecStepInputs()
+    spec = SpecModelAgent.__new__(SpecModelAgent)
+    spec.packed_verification = PackedVerification(8)
+
+    # The previous chunked prefill was aborted before its first merge.
+    delta = object()
+    inputs = make_dummy_inputs(1, 4, False)
+    inputs.is_dummy = False
+    inputs = target._prepare_inputs_prefill(inputs, delta)
+    plan, prepared = asyncio.run(spec.prepare_verification(target, inputs, None, None, delta, None))
+    assert prepared is inputs and plan.layout is None
+
+
 def test_budget_wait_after_merge_and_reindex():
     owner = threading.get_ident()
     waits = []

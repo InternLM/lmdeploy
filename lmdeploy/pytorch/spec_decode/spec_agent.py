@@ -342,7 +342,8 @@ class SpecModelAgent(BaseSpecModelAgent):
     async def prepare_verification(self, target, inputs, extra, stopping, delta, sampling_inputs):
         """Prepare a target call and retain its request layout through
         feedback."""
-        if delta is not None:
+        # An aborted chunked prefill can leave a delta before any decode state exists.
+        if delta is not None and target.step_inputs.extra_inputs is not None:
             confidence = target.step_inputs.extra_inputs.draft_confidence
             if confidence is not None:
                 await confidence.wait_ready()
