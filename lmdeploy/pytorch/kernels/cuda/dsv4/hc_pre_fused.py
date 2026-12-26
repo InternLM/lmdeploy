@@ -83,6 +83,8 @@ def _get_scale_mixes_kernel():
 def hc_scale_mixes(mixes: torch.Tensor, x_fp32: torch.Tensor, eps: float) -> torch.Tensor:
     """Fuse input RMS statistics and projection scaling for small GLM
     batches."""
+    assert mixes.is_contiguous(), 'mixes must be contiguous'
+    assert x_fp32.is_contiguous(), 'x_fp32 must be contiguous'
     out = torch.empty_like(mixes)
     _get_scale_mixes_kernel()[(mixes.numel() // 24,)](
         mixes, x_fp32, out, eps, num_warps=16, enable_fp_fusion=False)
