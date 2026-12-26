@@ -64,9 +64,6 @@ def multinomial_sampling(scores: torch.Tensor,
     batch_size, num_tokens = scores.size()
     device = scores.device
 
-    if num_tokens == 1:
-        return torch.zeros_like(scores, dtype=torch.long)
-
     if indices is None:
         indices = torch.arange(num_tokens, device=device)
         indices = indices.expand_as(scores)
@@ -75,6 +72,8 @@ def multinomial_sampling(scores: torch.Tensor,
     assert indices.size() == scores.size()
 
     outputs = indices[:, 0].clone()
+    if num_tokens == 1:
+        return outputs
 
     BLOCK_N = 128
 
