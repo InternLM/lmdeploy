@@ -118,6 +118,12 @@ from .graph_utils import stream_capturing
 # default is OFF and the aclnn chain stays the live path until debugged.
 # ``NCP_GDN_STATE_TRITON=1`` re-enables the fused path (graph mode only).
 _STATE_IO_TRITON_ENABLED = os.environ.get('NCP_GDN_STATE_TRITON', '1') == '1'
+# 2026-12-26 precision hardening: default 1 keeps the fused Q2 fast path after the
+# gdn_decode_batched_state conv taps were rewritten to pairwise order matching
+# torch `.sum(-1)`. Set =0 for the torch recurrent-math fallback in graph math
+# (keeps bit-exact state_io gather/scatter; 4-card LeetCode both paths = 35/180,
+# fast path 82.5s vs baseline 87.9s; fallback 112.1s).
+_RECURRENT_MATH_TRITON = os.environ.get('NCP_GDN_RECURRENT_MATH_TRITON', '1') == '1'
 try:
     from ...kernels.ascend.triton_ops.gdn_state_io import (
         gather_masked_rows as _gather_masked_rows,
@@ -862,7 +868,7 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
 
         # Only reached from the graph-capture branch of forward().
         state_io_triton = _state_io_triton_enabled() and _gdn_decode_fused_update is not None
-        if (state_io_triton and _batched_state_enabled()
+        if (state_io_triton and _RECURRENT_MATH_TRITON and _batched_state_enabled()
                 and self._f32_weights_cache is not None
                 and recurrent_state.is_contiguous() and conv_state.is_contiguous()
                 and history_len == 3
@@ -887,6 +893,8 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
             # streams the state bank directly and updates it in place.
             history = _gather_masked_rows(conv_state, idx)
             history_g = None
+            if not _RECURRENT_MATH_TRITON:
+                recurrent = _gather_masked_rows(recurrent_state, idx).float()
         else:
             history_g = conv_state[idx]
             history = torch.where(row_mask, history_g,
@@ -945,7 +953,7 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
                 value = convolved[:, 2 * self.key_width:].reshape(
                     num_tokens, spec.num_value_heads, spec.value_head_dim).float()
 
-        if state_io_triton:
+        if state_io_triton and _RECURRENT_MATH_TRITON:
             # Fused recurrent-state math + in-place state update: one kernel
             # streams the bf16 state bank (pass 1: prediction reduction, pass
             # 2: recurrent_new store-back + core reduction). Slot-0 rows skip
@@ -978,6 +986,8 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
             # Fused masked scatter (bit-exact: slot-0 rows skipped); the
             # recurrent state was already updated inside the fused kernel.
             _scatter_masked_rows(conv_state, idx, new_history)
+            if not _RECURRENT_MATH_TRITON:
+                _scatter_masked_rows(recurrent_state, idx, recurrent_new.to(state_dtype))
         else:
             hist_write = torch.where(row_mask, new_history, history_g)
             conv_state.index_copy_(0, idx, hist_write.to(conv_state.dtype))
