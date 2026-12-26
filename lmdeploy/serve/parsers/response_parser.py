@@ -734,6 +734,14 @@ class BaseResponseParser(ResponseParser):
         """
 
         open_tag = self._reasoning_open_tag
+        if (
+            open_tag
+            and open_tag not in self._pending.token_id_terminals
+            and not self._stream_final_received
+            and 0 < len(self._pending) < len(open_tag)
+            and open_tag.startswith(self._pending.text)
+        ):
+            return None, False
         # Drop explicit open tag if model emits it.
         if open_tag and self._pending.startswith_structure(open_tag):
             self._pending.take(len(open_tag))
