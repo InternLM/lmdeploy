@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """NCP attention, normalization and MLP layers."""
+
 import sys
 from dataclasses import dataclass, replace
 from functools import cache
@@ -85,7 +86,15 @@ class NCPNorm(nn.Module):
 
     def forward(self, hidden):
         weight = self.weight if self.kind == 'standard' else self.effective_gain()
-        return F.rms_norm(hidden, (hidden.shape[-1],), weight, self.eps)
+        if hidden.device.type == 'cuda':
+            return F.rms_norm(hidden, (hidden.shape[-1],), weight, self.eps)
+        # Non-CUDA devices keep the explicit FP32 chain: it is the numerics
+        # reference for this norm, and the fused aclnnRmsNorm kernel has not
+        # been verified bit-exact for every width used here on those devices.
+        hidden_f = hidden.float()
+        inv_rms = torch.rsqrt(hidden_f.square().mean(-1, keepdim=True) + self.eps)
+        return (hidden_f * inv_rms * weight.float()).to(hidden.dtype)
+
 
 class NCPGatedDeltaNet(nn.Module):
     """Projection, depthwise convolution and gate parameters for one GDN
@@ -148,9 +157,17 @@ class NCPGatedDeltaNet(nn.Module):
         return self.gdn(q, k, v, weights, state, metadata, workspace)
 
 
+@dataclass
+class NCPCompactAttentionMetadata(AttentionMetadata):
+    """Compact-cache attention metadata with an explicit query-length field."""
+
+    max_q_seqlen: int = 0
+
+
 @dataclass(frozen=True)
 class NCPMLAMetadata:
     """Paged attention and rotary positions for one NCP clock."""
+
     attention: AttentionMetadata
     positions: torch.Tensor
     inv_freq: torch.Tensor
@@ -203,10 +220,36 @@ class NCPMLAttention(nn.Module):
                                        v_head_size=c.v_head_dim, paged_prefill=True, num_splits=1, device=device)
         return self.attention
 
+    def _compact_attention_metadata(self, stage, pages, decode_padding):
+        if decode_padding:
+            if decode_padding < 0 or not all(count == 1 for count in stage.query_lengths):
+                raise ValueError('Only single-token decoding can pad independent cache rows.')
+            pages = torch.nn.functional.pad(pages, (0, 0, 0, decode_padding))
+        # Hopper compact MLA and downstream CUDA kernels require int32 page
+        # indices; Ascend accepts the same dtype.
+        pages = pages.to(torch.int32)
+        device = pages.device
+        q_lengths = list(stage.query_lengths) + [1] * decode_padding
+        kv_lengths = [history + count for history, count in zip(stage.history_lengths, stage.query_lengths)]
+        kv_lengths += [0] * decode_padding
+        q_seqlens = torch.tensor(q_lengths, dtype=torch.int32, device=device)
+        kv_seqlens = torch.tensor(kv_lengths, dtype=torch.int32, device=device)
+        cu_seqlens_q = torch.nn.functional.pad(
+            torch.cumsum(q_seqlens, dim=0, dtype=torch.int32), (1, 0))
+        q_start_loc = cu_seqlens_q[:-1]
+        return NCPCompactAttentionMetadata(
+            is_decoding=all(count == 1 for count in q_lengths),
+            block_offsets=pages,
+            q_start_loc=q_start_loc,
+            q_seqlens=q_seqlens,
+            kv_seqlens=kv_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+            max_q_seqlen=max(q_lengths) if q_lengths else 0,
+        )
+
     def prepare_metadata(self, stage, block_offsets, page_size, rotary, *, decode_padding=0):
         """Select this clock's requests without replacing global
         StepContext."""
-        self._get_attention(block_offsets.device)
         device = block_offsets.device
         positions = torch.tensor(tuple(position for history, count in zip(stage.history_lengths, stage.query_lengths)
                                        for position in range(history, history + count)),
@@ -217,8 +260,12 @@ class NCPMLAttention(nn.Module):
             pages = pages.index_select(0, requests)
         if decode_padding:
             positions = torch.nn.functional.pad(positions, (0, decode_padding))
-        attention = self.attention.build_paged_metadata(stage.history_lengths, stage.query_lengths, pages, page_size,
-                                                        decode_padding=decode_padding)
+        if self.compact_cache:
+            attention = self._compact_attention_metadata(stage, pages, decode_padding)
+        else:
+            self._get_attention(device)
+            attention = self.attention.build_paged_metadata(stage.history_lengths, stage.query_lengths, pages,
+                                                            page_size, decode_padding=decode_padding)
         return NCPMLAMetadata(attention, positions, rotary.inv_freq, rotary.mscale,
                               stage.history_lengths, stage.query_lengths)
 
@@ -245,7 +292,6 @@ class NCPMLAttention(nn.Module):
             raise ValueError('MLA inputs must match the selected clock positions.')
         if not len(q_input):
             return q_input.new_empty((0, self.config.hidden_size))
-        self._get_attention(q_input.device)
         weights = MLAProjectionWeights(self.q_down.weight, self.q_norm.weight, self.q_up.weight,
                                        self.kv_down.weight, self.kv_norm.weight, self.kv_up.weight,
                                        self.q_content_norm.weight, self.k_content_norm.weight,
@@ -263,6 +309,7 @@ class NCPMLAttention(nn.Module):
                                                       decoding=metadata.attention.is_decoding)
         query, key, value = self.mla_projection(q_input, k_input, positions, metadata.inv_freq,
                                                 metadata.attention_factor, weights)
+        self._get_attention(q_input.device)
         k_cache, v_cache = self.get_kv_caches(block_caches)
         output = self.attention(query, key, value, k_cache, v_cache, metadata.attention, inplace=False)
         hidden = output.flatten(-2)

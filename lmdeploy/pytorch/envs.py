@@ -123,6 +123,18 @@ with set_envs():
     # ascend
     ascend_set_rt_visable_devices_by_ray = env_to_bool('ASCEND_SET_RT_VISIBLE_DEVICES_BY_RAY', False)
 
+    # ncp (ascend execution knobs)
+    ncp_gdn_chunk_prefill = env_to_bool('NCP_GDN_CHUNK_PREFILL', True)
+    ncp_mla_prefill_vect = env_to_bool('NCP_MLA_PREFILL_VECT', True)
+    ncp_graph_window = env_to_int('NCP_GRAPH_WINDOW', 2048)
+    # Cross-step MLA record-index cache: disabled by default until request
+    # identity and page-table consistency can be validated (Predictor rows
+    # may switch active requests while per-row totals still grow by one).
+    ncp_idx_cache_disable = env_to_bool('NCP_IDX_CACHE_DISABLE', True)
+    ncp_idx_cache_verify = env_to_bool('NCP_IDX_CACHE_VERIFY', False)
+    ncp_idx_min_window = env_to_int('NCP_IDX_MIN_WINDOW', 0)
+    ncp_graph_debug = env_to_bool('NCP_GRAPH_DEBUG', False)
+
     # dp
     dp_master_addr = os.getenv('LMDEPLOY_DP_MASTER_ADDR', None)
     dp_master_port = os.getenv('LMDEPLOY_DP_MASTER_PORT', None)

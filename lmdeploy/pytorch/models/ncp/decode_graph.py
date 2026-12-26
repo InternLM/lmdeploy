@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Shape selection and state bindings for whole-model NCP decode graphs."""
+
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import cache
@@ -122,6 +123,7 @@ class NCPDecodeGraphInputs:
 
     Only the request records cross from host to GPU.
     """
+
     step: tuple
     records: torch.Tensor
     schedulers: tuple[Callable | None, ...]
@@ -231,10 +233,17 @@ class NCPGraphMixin(CudaGraphMixin):
                                    max_packed_tokens=packed_limit)
                      for stack in (self.model.encoder, self.model.predictor, self.model.decoder))
 
+    # Whole-model decode buffers/hooks (make_buffers_cudagraph /
+    # fill_buffers_cudagraph / update_context_cudagraph) are backend-agnostic:
+    # on ascend the base CudaGraphMixin already dispatches them to the ascend
+    # graph runner (models/utils/cudagraph.py is_ascend branches), so the gate
+    # only needs to check the request-shape conditions below.
+    _graph_backends = ('cuda', 'ascend')
+
     def support_cuda_graph(self, **kwargs):
         """Check that all text requests and active concept requests can use
         whole-model decode."""
-        if get_backend().get_name() != 'cuda':
+        if get_backend().get_name() not in self._graph_backends:
             return False
         data = kwargs.get('ncp_metadata')
         info = kwargs.get('sequence_info')
@@ -242,6 +251,19 @@ class NCPGraphMixin(CudaGraphMixin):
             return False
         if data is None or kwargs.get('is_dummy') or kwargs.get('inputs_embeds') is not None:
             return False
+        if get_backend().get_name() == 'ascend':
+            # Only the default compact MLA graph path reads a static
+            # graph_read_window(); it masks lanes past the fill-refreshed
+            # kv_seqlens inside the graph. Longer requests stay on the eager
+            # decode path. CUDA's compact MLA guards history per call and the
+            # FA3/FlashMLA paths keep the existing CUDA behaviour, so no
+            # session-length gate applies there.
+            from lmdeploy.pytorch.backends.default.graph_utils import graph_read_window
+            window = graph_read_window()
+            if max(data.text.history_lengths, default=0) + 1 > window:
+                return False
+            if max(data.concept.history_lengths, default=0) + 1 > window:
+                return False
         return (kwargs['input_ids'].numel() == len(data.text.query_lengths)
                 and all(q == 1 for q in data.text.query_lengths)
                 and min(data.text.history_lengths, default=0) > 0

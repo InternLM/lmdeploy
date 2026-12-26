@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """NCP cache declarations, using framework-owned state slots and KV pages."""
+
 import torch
 
 from lmdeploy.messages import QuantPolicy
@@ -13,6 +14,7 @@ GDN_STATE_NAMES = ('gdn_conv', 'gdn_recurrent')
 class NCPPrefillChunkPolicy:
     """Size an isolated prefill against free memory after weights, state and
     KV."""
+
     chunk_sizes = (4096, 8192, 16384)
     shared_rows = chunk_sizes[0]
     max_rows = chunk_sizes[-1]
@@ -59,8 +61,8 @@ def build_state_specs(config):
 
 def validate_cache_config(cache_config):
     """Keep text/concept page geometry and unsupported reuse paths explicit."""
-    if cache_config.device_type != 'cuda':
-        raise ValueError('NCP cache execution currently requires CUDA.')
+    if cache_config.device_type not in ('cuda', 'ascend', 'npu'):
+        raise ValueError('NCP cache execution requires a CUDA or Ascend device.')
     if cache_config.kernel_block_size not in NCPPrefillChunkPolicy.supported_kernel_block_sizes:
         raise ValueError('NCP requires text kernel pages of 64, 128 or 256 tokens (concept pages are one quarter).')
     if cache_config.block_size % cache_config.kernel_block_size:

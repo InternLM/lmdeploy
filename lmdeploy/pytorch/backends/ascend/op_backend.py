@@ -341,103 +341,13 @@ class AscendOpsBackend(DefaultOpsBackend):
             raise ValueError(f'LMDeploy Ascend does not support {SocVersion.device_name()} device currently.')
 
     @classmethod
-    def update_step_context(cls, step_context):
-        """Update step context."""
+    def _build_moe_metadata(cls, step_context, *, global_is_decoding, is_decoding, is_multi_token_decoding,
+                            num_spec_tokens):
+        """Build the MoE/graph step metadata shared by every Ascend model.
 
-        block_num, block_size, *_ = step_context.kv_caches[0][0].shape
-        num_spec_tokens = get_step_ctx_manager().build_ctx.num_spec_tokens
-
-        # MoE EP dispatch/combine and graph capture are collective ops shared by all
-        # DP ranks, so they must agree on decode-vs-prefill. Use the DP-global state
-        # (if any rank is prefill, all ranks are prefill) for those paths; the local
-        # is_decoding / is_multi_token_decoding above stay rank-local for attention.
-        global_is_decoding = step_context.global_is_decoding()
-
-        if step_context.block_offsets.dtype != torch.int32:
-            step_context.block_offsets = step_context.block_offsets.to(torch.int32)
-        if step_context.kv_seqlens.dtype != torch.int32:
-            step_context.kv_seqlens = step_context.kv_seqlens.to(torch.int32)
-        if step_context.q_seqlens.dtype != torch.int32:
-            step_context.q_seqlens = step_context.q_seqlens.to(torch.int32)
-
-        kv_seqlens = step_context.kv_seqlens
-        cu_seqlens_q = torch.nn.functional.pad(
-            torch.cumsum(step_context.q_seqlens, dim=0, dtype=torch.int32),
-            (1, 0),
-        )
-        is_sparse_attention = _is_sparse_attention(step_context.model_config)
-        if is_sparse_attention:
-            cu_seqlens_q_cpu, kv_seqlens_cpu = None, None
-        else:
-            cu_seqlens_q_cpu, kv_seqlens_cpu = _get_cpu_attention_metadata(cu_seqlens_q, kv_seqlens)
-
-        if not step_context.is_decoding:
-            is_prefill_no_cache = (
-                False if is_sparse_attention else torch.equal(step_context.q_seqlens, step_context.kv_seqlens)
-            )
-            is_multi_token_decoding = False
-            is_decoding = False
-        else:
-            is_prefill_no_cache = False
-            is_multi_token_decoding = step_context.max_q_seqlen > 1
-            # is_decoding: True only for regular single-token decode (original semantics)
-            is_decoding = not is_multi_token_decoding
-
-        def get_total_slots():
-            if cls.total_slots is None:
-                cls.total_slots = torch.arange(
-                    block_num * block_size, dtype=torch.int32, device=step_context.block_offsets.device
-                )
-                cls.total_slots = cls.total_slots.view(block_num, block_size)
-            return cls.total_slots
-
-        def get_fia_causal_mask():
-            device = step_context.block_offsets.device
-            mask = cls.fia_causal_masks.get(device)
-            if mask is None:
-                mask = torch.triu(torch.ones(2048, 2048, dtype=torch.int8, device=device), diagonal=1)
-                cls.fia_causal_masks[device] = mask
-            return mask
-
-        def get_list_seqlens(is_decoding, is_prefill_no_cache, cu_seqlens_q_cpu=None, kv_seqlens_cpu=None):
-            if is_decoding:
-                q_seqlens_list, kv_seqlens_list = None, None
-            else:
-                cu_seqlens_q_list = cu_seqlens_q_cpu.tolist()
-                q_seqlens_list = [end - start for start, end in zip(cu_seqlens_q_list, cu_seqlens_q_list[1:])]
-                if is_prefill_no_cache:
-                    kv_seqlens_list = q_seqlens_list
-                else:
-                    kv_seqlens_list = kv_seqlens_cpu.tolist()
-            return q_seqlens_list, kv_seqlens_list
-
-        def get_kv_start_indices_and_attention_mask(is_decoding, q_seqlens_list, kv_seqlens_list):
-            kv_start_indices, attention_mask = [], []
-            if is_decoding:
-                idx = (step_context.kv_seqlens - 1) % block_size
-                block_num = (step_context.kv_seqlens - 1) // block_size
-                last_block = step_context.block_offsets.gather(1, block_num.view(-1, 1)).view(-1)
-                kv_start_indices = last_block * block_size + idx
-            else:
-                for i in range(len(q_seqlens_list)):
-                    q_seq_len = q_seqlens_list[i]
-                    kv_seq_len = kv_seqlens_list[i]
-
-                    history_length = kv_seq_len - q_seq_len
-                    total_slots = get_total_slots()
-                    slot_tables = total_slots[step_context.block_offsets[i]].view(-1)
-                    slots = slot_tables[history_length:kv_seq_len]
-                    kv_start_indices.append(slots)
-
-                # Standard GQA/MHA, MLA and paged prefill all use FIA sparse
-                # mode 3. Reuse the fixed split-fuse causal-mask template
-                # across all steps, following vllm-ascend.
-                attention_mask.append(get_fia_causal_mask())
-
-                kv_start_indices = torch.cat(kv_start_indices)
-
-            return kv_start_indices, attention_mask
-
+        Models that own their KV/state caches (e.g. NCP) register no standard KV caches, but graph capture and MoE EP
+        collectives still consume this metadata, so it must be built even when the paged-attention block is skipped.
+        """
         def get_dist_meta():
             if cls.dist_meta is not None:
                 return cls.dist_meta
@@ -554,6 +464,149 @@ class AscendOpsBackend(DefaultOpsBackend):
             group_name = backend.get_hccl_comm_name(local_rank)
             return group_name
 
+        cls.dist_meta = get_dist_meta()
+        actual_tokens_current_rank, padded_tokens_current_rank, max_tokens_across_dp = get_tokens_info(
+            cls.dist_meta.dp_size, cls.dist_meta.tp_size, cls.dist_meta.ep_size, cls.dist_meta.ep_group
+        )
+        moe_comm_type = select_moe_comm_type(
+            max_tokens_across_dp, cls.dist_meta.dp_size, cls.dist_meta.tp_size, cls.dist_meta.ep_size
+        )
+        pad_size, x_active_mask = get_pad_info(
+            actual_tokens_current_rank,
+            padded_tokens_current_rank,
+            max_tokens_across_dp,
+            cls.dist_meta.tp_size,
+            moe_comm_type,
+        )
+        moe_group_name = get_moe_group_name(cls.dist_meta.ep_group)
+
+        moe_metadata = AscendMoeMetadata(
+            max_tokens_across_dp=max_tokens_across_dp,
+            pad_size=pad_size,
+            dp_size=cls.dist_meta.dp_size,
+            tp_size=cls.dist_meta.tp_size,
+            ep_size=cls.dist_meta.ep_size,
+            tp_rank=cls.dist_meta.tp_rank,
+            ep_rank=cls.dist_meta.ep_rank,
+            tp_group=cls.dist_meta.tp_group,
+            ep_group=cls.dist_meta.ep_group,
+            moe_comm_type=moe_comm_type,
+            x_active_mask=x_active_mask,
+            moe_group_name=moe_group_name,
+        )
+        step_context.moe_metadata = moe_metadata
+        return step_context
+
+    @classmethod
+    def update_step_context(cls, step_context):
+        """Update step context."""
+        num_spec_tokens = get_step_ctx_manager().build_ctx.num_spec_tokens
+        if not step_context.kv_caches:
+            # Models that own their KV/state caches (e.g. NCP) register no
+            # standard KV caches, so paged-attention metadata cannot be built
+            # from an empty cache list; downstream consumers handle the None
+            # metadata. MoE/graph metadata below is still required.
+            step_context.attn_metadata = None
+            is_multi_token_decoding = (step_context.is_decoding and step_context.max_q_seqlen is not None
+                                       and step_context.max_q_seqlen > 1)
+            cls._build_moe_metadata(step_context, global_is_decoding=step_context.global_is_decoding(),
+                                    is_decoding=step_context.is_decoding,
+                                    is_multi_token_decoding=is_multi_token_decoding,
+                                    num_spec_tokens=num_spec_tokens)
+            return step_context
+        block_num, block_size, *_ = step_context.kv_caches[0][0].shape
+
+        # MoE EP dispatch/combine and graph capture are collective ops shared by all
+        # DP ranks, so they must agree on decode-vs-prefill. Use the DP-global state
+        # (if any rank is prefill, all ranks are prefill) for those paths; the local
+        # is_decoding / is_multi_token_decoding above stay rank-local for attention.
+        global_is_decoding = step_context.global_is_decoding()
+
+        if step_context.block_offsets.dtype != torch.int32:
+            step_context.block_offsets = step_context.block_offsets.to(torch.int32)
+        if step_context.kv_seqlens.dtype != torch.int32:
+            step_context.kv_seqlens = step_context.kv_seqlens.to(torch.int32)
+        if step_context.q_seqlens.dtype != torch.int32:
+            step_context.q_seqlens = step_context.q_seqlens.to(torch.int32)
+
+        kv_seqlens = step_context.kv_seqlens
+        cu_seqlens_q = torch.nn.functional.pad(
+            torch.cumsum(step_context.q_seqlens, dim=0, dtype=torch.int32),
+            (1, 0),
+        )
+        is_sparse_attention = _is_sparse_attention(step_context.model_config)
+        if is_sparse_attention:
+            cu_seqlens_q_cpu, kv_seqlens_cpu = None, None
+        else:
+            cu_seqlens_q_cpu, kv_seqlens_cpu = _get_cpu_attention_metadata(cu_seqlens_q, kv_seqlens)
+
+        if not step_context.is_decoding:
+            is_prefill_no_cache = (
+                False if is_sparse_attention else torch.equal(step_context.q_seqlens, step_context.kv_seqlens)
+            )
+            is_multi_token_decoding = False
+            is_decoding = False
+        else:
+            is_prefill_no_cache = False
+            is_multi_token_decoding = step_context.max_q_seqlen > 1
+            # is_decoding: True only for regular single-token decode (original semantics)
+            is_decoding = not is_multi_token_decoding
+
+        def get_total_slots():
+            if cls.total_slots is None:
+                cls.total_slots = torch.arange(
+                    block_num * block_size, dtype=torch.int32, device=step_context.block_offsets.device
+                )
+                cls.total_slots = cls.total_slots.view(block_num, block_size)
+            return cls.total_slots
+
+        def get_fia_causal_mask():
+            device = step_context.block_offsets.device
+            mask = cls.fia_causal_masks.get(device)
+            if mask is None:
+                mask = torch.triu(torch.ones(2048, 2048, dtype=torch.int8, device=device), diagonal=1)
+                cls.fia_causal_masks[device] = mask
+            return mask
+
+        def get_list_seqlens(is_decoding, is_prefill_no_cache, cu_seqlens_q_cpu=None, kv_seqlens_cpu=None):
+            if is_decoding:
+                q_seqlens_list, kv_seqlens_list = None, None
+            else:
+                cu_seqlens_q_list = cu_seqlens_q_cpu.tolist()
+                q_seqlens_list = [end - start for start, end in zip(cu_seqlens_q_list, cu_seqlens_q_list[1:])]
+                if is_prefill_no_cache:
+                    kv_seqlens_list = q_seqlens_list
+                else:
+                    kv_seqlens_list = kv_seqlens_cpu.tolist()
+            return q_seqlens_list, kv_seqlens_list
+
+        def get_kv_start_indices_and_attention_mask(is_decoding, q_seqlens_list, kv_seqlens_list):
+            kv_start_indices, attention_mask = [], []
+            if is_decoding:
+                idx = (step_context.kv_seqlens - 1) % block_size
+                block_num = (step_context.kv_seqlens - 1) // block_size
+                last_block = step_context.block_offsets.gather(1, block_num.view(-1, 1)).view(-1)
+                kv_start_indices = last_block * block_size + idx
+            else:
+                for i in range(len(q_seqlens_list)):
+                    q_seq_len = q_seqlens_list[i]
+                    kv_seq_len = kv_seqlens_list[i]
+
+                    history_length = kv_seq_len - q_seq_len
+                    total_slots = get_total_slots()
+                    slot_tables = total_slots[step_context.block_offsets[i]].view(-1)
+                    slots = slot_tables[history_length:kv_seq_len]
+                    kv_start_indices.append(slots)
+
+                # Standard GQA/MHA, MLA and paged prefill all use FIA sparse
+                # mode 3. Reuse the fixed split-fuse causal-mask template
+                # across all steps, following vllm-ascend.
+                attention_mask.append(get_fia_causal_mask())
+
+                kv_start_indices = torch.cat(kv_start_indices)
+
+            return kv_start_indices, attention_mask
+
         max_q_seqlen = step_context.max_q_seqlen
         max_kv_seq_len = step_context.max_kv_seqlen
         if is_sparse_attention:
@@ -662,37 +715,8 @@ class AscendOpsBackend(DefaultOpsBackend):
         )
         step_context.attn_metadata = attn_metadata
 
-        cls.dist_meta = get_dist_meta()
-        actual_tokens_current_rank, padded_tokens_current_rank, max_tokens_across_dp = get_tokens_info(
-            cls.dist_meta.dp_size, cls.dist_meta.tp_size, cls.dist_meta.ep_size, cls.dist_meta.ep_group
-        )
-        moe_comm_type = select_moe_comm_type(
-            max_tokens_across_dp, cls.dist_meta.dp_size, cls.dist_meta.tp_size, cls.dist_meta.ep_size
-        )
-        pad_size, x_active_mask = get_pad_info(
-            actual_tokens_current_rank,
-            padded_tokens_current_rank,
-            max_tokens_across_dp,
-            cls.dist_meta.tp_size,
-            moe_comm_type,
-        )
-        moe_group_name = get_moe_group_name(cls.dist_meta.ep_group)
-
-        moe_metadata = AscendMoeMetadata(
-            max_tokens_across_dp=max_tokens_across_dp,
-            pad_size=pad_size,
-            dp_size=cls.dist_meta.dp_size,
-            tp_size=cls.dist_meta.tp_size,
-            ep_size=cls.dist_meta.ep_size,
-            tp_rank=cls.dist_meta.tp_rank,
-            ep_rank=cls.dist_meta.ep_rank,
-            tp_group=cls.dist_meta.tp_group,
-            ep_group=cls.dist_meta.ep_group,
-            moe_comm_type=moe_comm_type,
-            x_active_mask=x_active_mask,
-            moe_group_name=moe_group_name,
-        )
-        step_context.moe_metadata = moe_metadata
+        cls._build_moe_metadata(step_context, global_is_decoding=global_is_decoding, is_decoding=is_decoding,
+                                is_multi_token_decoding=is_multi_token_decoding, num_spec_tokens=num_spec_tokens)
         return step_context
 
     @staticmethod
