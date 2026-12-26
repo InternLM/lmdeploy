@@ -208,13 +208,15 @@ def _filter_repetition_ngram_(
 ):
     """Filter ngram.
 
-    if generated ngram found, set all scores -inf, and set stop words to 0. We assume that stop words always exist.
+    If a repeated ngram is found, force the first stop token when one exists.
     """
     if stop_words is None or stop_words.numel() == 0:
         return scores
     # use first stop words
     _, found = ngram(generated_ids, n, threshold, max_n, max_ngram_window_size)
     stop_words = stop_words[:, 0]
+    found = found & (stop_words >= 0)
+    stop_words = stop_words.clamp(min=0)
     # fill all scores -inf
     scores.masked_fill_(found[:, None], -float('inf'))
     # set stop words to 0
