@@ -1,4 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import math
+
 import torch
 import torch.nn.functional as F
 import triton
@@ -163,12 +165,21 @@ def matmul_kernel_dynamic_quant(a, b, rms_scale, linear_scale, residual=None, bi
 
     assert a.shape[-1] == b.shape[-1]
     assert b.ndim == 2 and b.is_contiguous()
-    M = a.numel() // a.shape[-1]
     N, K = b.shape
+    M = math.prod(a.shape[:-1])
     c_shape = a.shape[:-1] + (N, )
     if residual is not None:
         assert residual.shape == c_shape
         assert residual.is_contiguous()
+    if M == 0 or N == 0:
+        return a.new_empty(c_shape, dtype=output_dtype)
+    if K == 0:
+        c = a.new_zeros(c_shape, dtype=output_dtype)
+        if residual is not None:
+            c += residual
+        if bias is not None:
+            c += bias
+        return c
     c = a.new_empty(c_shape, dtype=output_dtype)
     accumulator_dtype = tl.float32 if a.is_floating_point() else tl.int32
 
