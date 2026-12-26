@@ -360,3 +360,47 @@ def test_completion_request_sampling_merge():
     gen_config = build_generation_config(request, {'temperature': 0.9})
     assert gen_config.temperature == 0.9
     assert gen_config.top_k == _DEFAULTS.top_k
+
+
+def test_build_generation_config_extra_kwargs_override_server_defaults():
+    request = CompletionRequest(model='test', prompt='hello')
+    defaults = {
+        'temperature': 0.7,
+        'stop_words': ['<|default_stop|>'],
+        'random_seed': 42,
+        'logprobs': 2,
+    }
+    gen_config = build_generation_config(
+        request,
+        defaults,
+        stop_words=['<|override|>'],
+        random_seed=7,
+        logprobs=None,
+    )
+    assert gen_config.temperature == 0.7
+    assert gen_config.stop_words == ['<|override|>']
+    assert gen_config.random_seed == 7
+    assert gen_config.logprobs is None
+
+
+def test_build_generation_config_extra_kwargs_none_with_overlapping_defaults():
+    from lmdeploy.serve.openai.responses.request import to_generation_config
+
+    defaults = {
+        'temperature': 0.6,
+        'stop_words': ['<|end|>'],
+        'random_seed': 123,
+        'response_format': {'type': 'text'},
+    }
+    request = ResponsesRequest(model='test', input='hello')
+    gen_config = to_generation_config(request, defaults)
+    assert gen_config.temperature == 0.6
+    assert gen_config.stop_words is None
+    assert gen_config.random_seed is None
+    assert gen_config.response_format is None
+
+
+@pytest.mark.parametrize('contents', ['[]', 'null', '"invalid"', '123'])
+def test_resolve_default_gen_config_non_object_json(tmp_path, contents):
+    (tmp_path / 'generation_config.json').write_text(contents)
+    assert resolve_default_gen_config('auto', str(tmp_path), False) == {}
