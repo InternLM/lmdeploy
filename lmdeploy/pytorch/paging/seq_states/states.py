@@ -43,6 +43,10 @@ class SequenceLifecycle:
             seq.pd_forward_id = self._pd_submitted
         return self._pd_submitted
 
+    def can_release_blocks(self, seq: SchedulerSequence) -> bool:
+        """Whether dropping this table releases its references immediately."""
+        return seq.pd_forward_id <= self._pd_completed
+
     def complete_pd_forward(self, forward_id: int) -> bool:
         """Retire an acknowledged forward and report released table
         references."""
@@ -118,7 +122,7 @@ class SequenceLifecycle:
             seq.cached_tokens = 0
         seq.kv_token_limit = None
         if seq.num_blocks > 0:
-            if seq.pd_forward_id > self._pd_completed:
+            if not self.can_release_blocks(seq):
                 # A prefetched row may still write the tail after FINISH or
                 # cancellation. Move the sequence's own references to its last
                 # forward so an asynchronous PD receive cannot take these pages.
@@ -180,6 +184,9 @@ class StateBase:
     def stop(self):
         """Stop the state."""
         self.to_state(StoppedState)
+
+    def can_release_blocks(self) -> bool:
+        return self.lifecycle.can_release_blocks(self.seq)
 
     def release_paging_resources(self):
         """Release blocks and state without changing sequence status."""

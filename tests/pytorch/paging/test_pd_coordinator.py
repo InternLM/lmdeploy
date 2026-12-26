@@ -520,8 +520,8 @@ def _spec_scheduler(blocks, role=EngineRole.Decode):
                      SequenceMeta(64, strategy=ARSpecSequenceStrategy()))
 
 
-def _enqueue_spec_receive(scheduler, key):
-    tokens = np.arange(1024) + key
+def _enqueue_spec_receive(scheduler, key, length=1024):
+    tokens = np.arange(length) + key
     prefill = _spec_scheduler(32, EngineRole.Prefill)
     source = prefill.add_session(key).add_sequence(tokens, preserve_cache=True)
     source.prepare_pd_prefill()
@@ -601,3 +601,76 @@ def test_deferred_receive_releases_and_rematches_cached_prefix():
     assert incoming.num_history_ids == 960
     np.testing.assert_array_equal(scheduler.block_manager.get_block_table(incoming)[:15], prefix)
     assert scheduler.pd_coordinator.external_prefix_cache_queries == 64
+
+
+def _busy_decode_with_cached_prefix(blocks):
+    scheduler = _spec_scheduler(blocks)
+    cache = scheduler.add_session(0).add_sequence(np.arange(129) + 3000)
+    scheduler.block_manager.allocate(cache)
+    scheduler.block_trie.allocate(cache, token_limit=128)
+    scheduler.end_session(0)
+    active = scheduler.add_session(1).add_sequence(np.arange(15 * 64 - 6))
+    scheduler.block_manager.allocate(active)
+    active.state.activate()
+    active.state.activate()
+    assert scheduler.block_manager.get_num_free_gpu_blocks() == blocks - 17
+    return scheduler
+
+
+@pytest.mark.parametrize('blocks,evictions', [(37, None), (38, 2), (39, 1)])
+def test_receive_only_evicts_if_growth_fits(blocks, evictions):
+    scheduler = _busy_decode_with_cached_prefix(blocks)
+    incoming = _enqueue_spec_receive(scheduler, 2, length=18 * 64)
+    trie = scheduler.block_trie
+    leaf, = trie.leaves
+    parent = leaf.parent
+    stats = trie.stats.snapshot()
+    # Need 19 destination blocks and four growth blocks. With 37 blocks
+    # even evicting both the leaf and its parent can only supply 22.
+    if evictions is None:
+        for _ in range(2):
+            assert scheduler.schedule_migration() == []
+            assert trie.num_evicted_blocks == 0
+            assert trie.leaves == {leaf} and leaf.is_attached() and parent.is_attached()
+            assert trie.stats.snapshot() == stats
+            assert incoming.num_history_ids == incoming.num_blocks == 0
+            assert scheduler.block_manager.get_num_free_gpu_blocks() == 20
+        scheduler.end_session(1)
+        assert scheduler.schedule_migration() == [incoming]
+        assert trie.leaves == {leaf}
+    else:
+        assert scheduler.schedule_migration() == [incoming]
+        assert incoming.num_blocks == 19
+        assert scheduler.block_manager.get_num_free_gpu_blocks() == 4
+        assert trie.num_evicted_blocks == evictions
+        assert trie.leaves == ({parent} if evictions == 1 else set())
+
+
+@pytest.mark.parametrize('hold', ['forward', 'shared', 'remote'])
+def test_receive_does_not_count_unavailable_hanging_blocks(hold, monkeypatch):
+    scheduler = _busy_decode_with_cached_prefix(38)
+    stopped = scheduler.add_session(3).add_sequence([5])
+    scheduler.block_manager.allocate(stopped)
+    stopped.state.stop()
+    blocks = stopped.logical_blocks.get_real_blocks().copy()
+    lifecycle = scheduler.sequence_lifecycle
+    if hold == 'forward':
+        forward = lifecycle.submit_pd_forward([stopped])
+    elif hold == 'shared':
+        scheduler.block_trie.allocator.add_ref_count(blocks, 1)
+    else:
+        monkeypatch.setattr(scheduler.kv_load_coordinator, 'is_remote_ready', lambda seq: seq is stopped)
+    incoming = _enqueue_spec_receive(scheduler, 2, length=18 * 64)
+    assert scheduler.schedule_migration() == []
+    assert scheduler.block_trie.num_evicted_blocks == 0
+    assert stopped.num_blocks == 1
+    assert scheduler.block_manager.get_num_free_gpu_blocks() == 20
+    if hold == 'forward':
+        assert not lifecycle.complete_pd_forward(forward)
+    elif hold == 'shared':
+        scheduler.block_trie.allocator.free(blocks)
+    else:
+        monkeypatch.undo()
+    assert scheduler.schedule_migration() == [incoming]
+    assert stopped.num_blocks == 0
+    assert scheduler.block_manager.get_num_free_gpu_blocks() == 4

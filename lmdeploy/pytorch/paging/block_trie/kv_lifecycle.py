@@ -101,6 +101,34 @@ class KVBlockLifecycle:
             access_time = self.allocator.get_access_time(parent.block_id)
             heapq.heappush(candidate_heap, (access_time, id(parent), parent))
 
+    def can_evict(self, num_blocks: int, projected_refs: dict[int, int]) -> bool:
+        """Count reclaimable leaves and ancestors without detaching them."""
+        # The order only matters when choosing victims. For feasibility, walk
+        # up from each leaf until a sibling, pin or external reference stops us.
+        remaining_children = {}
+        for leaf in self.leaves:
+            if not self._is_leaf_eviction_candidate(leaf):
+                continue
+            node = leaf
+            while not self.state_checkpoints.is_pinned(node):
+                block = node.block_id
+                refs = projected_refs.get(block)
+                if refs is None:
+                    refs = self.allocator.get_ref_count(block)
+                if refs != 1:
+                    break
+                if self.allocator.get_physical_blocks(block) < self.allocator.cpu_mem_offset():
+                    num_blocks -= 1
+                    if num_blocks <= 0:
+                        return True
+                node = node.parent
+                if node is None or not node.is_attached():
+                    break
+                remaining_children[node] = remaining_children.get(node, len(node.children)) - 1
+                if remaining_children[node]:
+                    break
+        return False
+
     def evict(self, max_num_blocks: int):
         """Evict least-recently-used trie-owned KV leaf blocks."""
         if len(self.leaves) == 0:

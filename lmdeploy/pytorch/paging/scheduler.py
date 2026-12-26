@@ -353,14 +353,19 @@ class Scheduler:
             # next growth of an active decode. Preempting it would force
             # the Decode worker to prefill its history again. Check room
             # for one growth per row, without assigning it to the transfer.
-            capacity_tokens = prealloc_size
             active = occupied + len(migration_ready)
-            if handoff is not None and active and self.cache_config.role == EngineRole.Decode:
-                width = len(handoff.draft_token_ids) + 1
-                growth = max(2, self.scheduler_config.prefill_interval) * width
-                block = self.cache_config.block_size * self.cache_config.dcp
-                capacity_tokens += (active + 1) * ((growth + block - 1) // block) * block
-            if not self.eviction_helper.try_make_capacity_for(seq, evictable, capacity_tokens):
+            if handoff is not None and self.cache_config.role == EngineRole.Decode:
+                capacity_tokens = prealloc_size
+                if active:
+                    width = len(handoff.draft_token_ids) + 1
+                    growth = max(2, self.scheduler_config.prefill_interval) * width
+                    block = self.cache_config.block_size * self.cache_config.dcp
+                    capacity_tokens += (active + 1) * ((growth + block - 1) // block) * block
+                admitted = self.eviction_helper.try_make_capacity_for(
+                    seq, evictable, capacity_tokens, require_all_blocks=True)
+            else:
+                admitted = self.eviction_helper.try_make_capacity_for(seq, evictable, prealloc_size)
+            if not admitted:
                 if prefix_match is not None:
                     prefix_match.rollback('migration capacity admission failed')
                 break
