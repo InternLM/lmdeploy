@@ -552,7 +552,11 @@ def test_v4_fp4_ep_forward_uses_global_decode_mode(monkeypatch):
         return FakeMoE()
 
     monkeypatch.setattr(model_inputs, 'get_step_ctx_manager', lambda: FakeStepContextManager())
-    monkeypatch.setattr(ep_utils, 'split_inputs_by_attn_tp', lambda hidden, weights, ids: (hidden, weights, ids, None))
+    monkeypatch.setattr(
+        ep_utils,
+        'split_inputs_by_attn_tp',
+        lambda hidden, weights, ids, mask_padding=False: (hidden, weights, ids, None),
+    )
     monkeypatch.setattr(ep_utils, 'gather_outputs_by_attn_tp', lambda out_states, split_size: out_states)
 
     impl = v4_fp4.TritonFusedMoEV4FP4EPImpl.__new__(v4_fp4.TritonFusedMoEV4FP4EPImpl)
