@@ -232,6 +232,14 @@ def quant_fp8_tma(A: Tensor,
     return _quant_fp8_launcher(A, group_size, out, scales, scale_fmt=scale_fmt, launch_pdl=launch_pdl)
 
 
+def _prune_gemm_fp8_configs(configs, named_args, **kwargs):
+    # Each tile loads one weight scale, so it cannot span two column groups.
+    group_bn = kwargs['group_bn']
+    if kwargs['N'] <= group_bn:
+        return configs
+    return [config for config in configs if group_bn % config.kwargs['BLOCK_N'] == 0]
+
+
 def _gemm_fp8_tma_pre_hook(nargs):
     BLOCK_M = nargs['BLOCK_M']
     BLOCK_N = nargs['BLOCK_N']
@@ -250,7 +258,8 @@ def _gemm_fp8_tma_pre_hook(nargs):
         'BLOCK_N': 64,
     }, num_stages=3, num_warps=4, pre_hook=_gemm_fp8_tma_pre_hook)
 ],
-                 key=['N', 'K'])
+                 key=['N', 'K', 'group_bn'],
+                 prune_configs_by=dict(early_config_prune=_prune_gemm_fp8_configs))
 @triton.jit
 def _gemm_fp8_tma_kernel(
     desc_a,
@@ -338,7 +347,8 @@ def _gemm_fp8_tma_kernel(
         'BLOCK_N': 64,
     }, num_stages=3, num_warps=4)
 ],
-                 key=['N', 'K'])
+                 key=['N', 'K', 'group_bn'],
+                 prune_configs_by=dict(early_config_prune=_prune_gemm_fp8_configs))
 @triton.jit
 def _gemm_fp8_kernel(
     A,
@@ -442,7 +452,11 @@ def blocked_gemm_fp8(A: Tensor,
 
     group_ak = triton.cdiv(K, A_scale.size(1))
     group_bk = triton.cdiv(K, B_scale.size(0))
-    group_bn = triton.cdiv(N, B_scale.size(1))
+    # LMDeploy stores square weight blocks. A partial last N block does not
+    # change the width of the preceding blocks.
+    group_bn = group_bk
+    if triton.cdiv(N, group_bn) != B_scale.size(1):
+        group_bn = triton.cdiv(N, B_scale.size(1))
 
     C = A.new_empty(M, N, dtype=out_dtype)
 
