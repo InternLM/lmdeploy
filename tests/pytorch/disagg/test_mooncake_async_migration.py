@@ -341,3 +341,66 @@ def test_scatter_ticket_drains_after_cancellation_without_blocking_other_transfe
         resources.engine.unregister_memory.assert_called_once_with(1000)
 
     asyncio.run(run())
+
+
+def _run_assignment():
+    from lmdeploy.pytorch.disagg.messages import EntryRuns, PoolRunAssignment
+    return PoolRunAssignment(mr_key=0, rows=3, local_entries=8, remote_entries=7, entry_bytes=4,
+                             runs=EntryRuns(ranges=((3, 6, 2), (0, 2, 1))))
+
+
+@pytest.mark.parametrize('transfer_engine', ['batch', 'scatter'], indirect=True)
+def test_packed_runs_preserve_native_arguments_and_order(backend, assignment, transfer_engine):
+    engine = transfer_engine.return_value
+    packed = _run_assignment()
+    assignment.batch = [packed, *assignment.batch]
+    # Even mixed batches keep the scalar request last for the same MR.
+    source = [24, 56, 88, 8, 40, 72, 10]
+    target = [12, 40, 68, 0, 28, 56, 20]
+    sizes = [8, 8, 8, 4, 4, 4, 30]
+    if backend.resources.has_drain_ticket:
+        ticket = Mock(drained=True)
+        ticket.status.name = 'COMPLETED'
+        engine.scatter_transfer_sync_read_with_ticket.return_value = ticket
+    replay = MigrationAssignment.model_validate_json(assignment.model_dump_json())
+    result = asyncio.run(backend.p2p_migrate(replay))
+    assert result.status == 'completed'
+    if backend.resources.has_drain_ticket:
+        engine.scatter_transfer_sync_read_with_ticket.assert_called_once_with(
+            'peer:1234', [1000], [100], [2000], [100], [source], [target], [sizes])
+    else:
+        engine.batch_transfer_sync_read.assert_called_once_with(
+            'peer:1234', [1000 + s for s in source], [2000 + t for t in target], sizes)
+
+
+@pytest.mark.parametrize('transfer_engine', ['batch', 'scatter'], indirect=True)
+@pytest.mark.parametrize('change', ['local', 'remote', 'negative', 'index', 'count', 'overflow', 'deadline'])
+def test_bad_packed_runs_skip_native_io(backend, assignment, transfer_engine, change, monkeypatch):
+    from lmdeploy.pytorch.disagg.messages import EntryRuns
+
+    peer, engine = backend.links['peer'], transfer_engine.return_value
+    packed = _run_assignment()
+    if change == 'local':
+        backend.resources.local_kv_table['0']['length'] = 95
+    elif change == 'remote':
+        peer.remote_kv_table['0']['length'] = 75
+    elif change == 'negative':
+        packed = packed.model_copy(update=dict(runs=EntryRuns(ranges=((-1, 0, 1),))))
+    elif change == 'index':
+        packed = packed.model_copy(update=dict(runs=EntryRuns(ranges=((0, 2**75, 1),))))
+    elif change == 'count':
+        packed = packed.model_copy(update=dict(runs=EntryRuns(ranges=((0, 0, 0),))))
+    elif change == 'overflow':
+        packed = packed.model_copy(update=dict(entry_bytes=2**62))
+    assignment.batch.append(packed)
+    if change == 'deadline':
+        assignment.deadline = 5.
+        monkeypatch.setattr(mooncake, 'time', Mock(side_effect=[4., 6.]))
+        result, ticket = peer._migrate(assignment)
+        assert result.status == 'failed_drained' and ticket is None
+    else:
+        with pytest.raises(ValueError, match='allocation'):
+            peer._migrate(assignment)
+    engine.batch_transfer_sync_read.assert_not_called()
+    if backend.resources.has_drain_ticket:
+        engine.scatter_transfer_sync_read_with_ticket.assert_not_called()

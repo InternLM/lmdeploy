@@ -80,8 +80,10 @@ class PDWorkerRuntime:
                     raise ValueError('PD handoff does not match the connected cache schema.')
                 compact = any(pool.group == 'state' for pool in self.pool_infos)
                 handoff.validate_state_layout(self.attn_tp, compact=compact)
-                pairs = [(src * self.pages_per_block + page, dst * self.pages_per_block + page)
-                         for src, dst in receive.block_pairs for page in range(self.pages_per_block)]
+                pairs = receive.block_pairs
+                if self.pages_per_block != 1:
+                    pairs = [(src * self.pages_per_block + page, dst * self.pages_per_block + page)
+                             for src, dst in pairs for page in range(self.pages_per_block)]
                 groups = dict(target=pairs, draft=pairs)
                 if receive.state_id is not None:
                     groups['state'] = [(handoff.state_ids[self.tp_rank], receive.state_id)]
@@ -92,7 +94,8 @@ class PDWorkerRuntime:
                 for pool in self.pool_infos:
                     if pool.group not in groups:
                         raise ValueError(f'PD handoff is missing {pool.group} destinations.')
-                plan = build_cache_pool_assignments(self.pool_infos, remote.cache_pools, (), group_pairs=groups)
+                plan = build_cache_pool_assignments(self.pool_infos, remote.cache_pools, (),
+                                                    group_pairs=groups, pack_runs=True)
             except (ValueError, RuntimeError) as error:
                 # No native I/O was submitted on this rank, so its destinations are safe to release.
                 results.append(PDTransferResult(transfer_id=handoff.transfer_id, status='failed_drained',
@@ -103,7 +106,7 @@ class PDWorkerRuntime:
                 protocol=batch.protocol, remote_engine_id=receive.remote_engine_id, batch=plan,
                 transfer_id=handoff.transfer_id, deadline=receive.deadline))
             logger.info('PD %s: %d segments, %d bytes, plan %.3f ms, transfer %.3f ms, %s',
-                         handoff.transfer_id, len(plan), sum(t.length for t in plan),
+                         handoff.transfer_id, sum(t.num_segments for t in plan), sum(t.length for t in plan),
                          (prepared - begin) * 1000, (perf_counter() - prepared) * 1000, result.status)
             results.append(result)
         if batch.requests:

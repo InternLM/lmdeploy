@@ -193,6 +193,24 @@ def test_literal_inside_tool_argument(vocabulary, tag, batch, complete):
 
 @pytest.mark.parametrize('complete', [False, True])
 @pytest.mark.parametrize('batch', [1, 10000])
+def test_no_tools_preserves_tool_markup_as_text(vocabulary, complete, batch):
+    """An implicit choice must not consume a whole text-only completion."""
+    class Parser(BaseResponseParser):
+        pass
+
+    v = vocabulary
+    Parser.set_parsers('default', 'glm47', v.hf)
+    request = ChatCompletionRequest(model='test', messages=[], stream=not complete)
+    ids = v.ctl('</think>') + v.ctl('<tool_call>') + v.enc('get_weather') + v.ctl('</tool_call>')
+    rows = native_chunks(v, ids, batch)
+    assert parsed(Parser(request), rows, complete) == ('<tool_call>get_weather</tool_call>', '', [])
+    # An explicit auto choice retains the normal rejection of undeclared tools.
+    explicit = request.model_copy(update={'tool_choice': 'auto'})
+    assert parsed(Parser(explicit), rows, complete) == ('', '', [])
+
+
+@pytest.mark.parametrize('complete', [False, True])
+@pytest.mark.parametrize('batch', [1, 10000])
 def test_literal_tool_call_is_content_even_with_declared_tool(vocabulary, complete, batch):
     text = '<tool_call>get_weather</tool_call>'
     parser = make_parser(vocabulary, thinking=False)

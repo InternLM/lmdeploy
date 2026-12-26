@@ -9,6 +9,17 @@ from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.backends.cuda.attention import flashinfer_sparse, sparse_mla
 
 
+def test_fa3_workspace_size():
+    from lmdeploy.pytorch.kernels.cuda.flashinfer_sparse_mla import _fa3_workspace_bytes
+
+    assert _fa3_workspace_bytes(132) == 17 * 1024 * 1024
+    for sms in (1, 64, 114, 131, 132, 144):
+        size = _fa3_workspace_bytes(sms)
+        for cluster in (1, 2):
+            rows = 2 * (sms // cluster) * cluster * 64
+            assert size >= rows * (512 * 2 + 4)
+
+
 def test_select_flashinfer(monkeypatch):
     backend = Mock()
     monkeypatch.setattr(envs, 'sparse_mla_backend', 'flashinfer')

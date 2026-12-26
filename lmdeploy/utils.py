@@ -662,8 +662,11 @@ def try_import_deeplink(device_type: str):
         from lmdeploy.pytorch.backends.ascend.runtime import initialize
         initialize()
         return
+    if device_type == 'maca':
+        from lmdeploy.pytorch.backends.maca.runtime import initialize
+        initialize()
+        return
     deeplink_device_type_list = [
-        'maca',
         'camb',
     ]
     if device_type in deeplink_device_type_list:

@@ -354,12 +354,12 @@ def kpool_select_groups_cuda(
         gather_ids = row_starts.to(torch.int64)[:, None] + columns[None]
         gather_ids = gather_ids.clamp(max=logits.size(1) - 1)
         score_window = logits.gather(1, gather_ids)
-    q_seqlens = torch.ones(
-        logits.size(0), dtype=torch.int32, device=logits.device)
+    # Each row already has its own length. The selector bounds it by
+    # score_window.size(1), including during CUDA graph replay.
     return sparse_index_topk(
         score_window,
-        q_seqlens,
-        lengths.clamp(max=max_group_length),
+        None,
+        lengths,
         group_topk,
         fill=-1,
         descending=True,

@@ -10,7 +10,7 @@ from transformers.configuration_utils import PretrainedConfig
 
 from lmdeploy.pytorch.backends.gated_delta_rule import GatedDeltaReplayState, build_gated_delta_replay_state
 from lmdeploy.pytorch.consts import GDN_REPLAY_CURSOR_CACHE_NAME
-from lmdeploy.pytorch.devices import is_ascend
+from lmdeploy.pytorch.devices import is_ascend, is_maca
 from lmdeploy.pytorch.distributed import get_tp_world_rank
 from lmdeploy.pytorch.engine.input_process import BaseModelInputProcessor
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
@@ -451,7 +451,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.allow_fused_prefill = bool(
             dtype == torch.bfloat16
             and device is not None and torch.device(device).type == 'cuda'
-            and torch.cuda.get_device_capability(device)[0] >= 8
+            and not is_maca()
+            and torch.version.cuda is not None
+            and (torch.cuda.get_device_capability(device) or (0, ))[0] >= 8
             and not get_build_model_context().enable_deterministic and self.conv1d.tp == 1
             and getattr(self.gated_delta.impl, 'indexed_state', False)
             and self.gated_delta.use_qk_l2norm_in_kernel and self.conv_kernel_size == 4
@@ -1167,7 +1169,7 @@ class Qwen3_5ForConditionalGeneration(nn.Module, DeployModelMixinV1, PiecewiseCu
         if replay_enabled:
             buffer_len = self.ctx_mgr.build_ctx.replayssm_buffer_len
             tmax = self.ctx_mgr.build_ctx.num_spec_tokens + 1
-        elif is_ascend():
+        elif is_ascend() or is_maca():
             n = len(context.state_caches) // 2
             state_caches = list(zip(context.state_caches[:n], context.state_caches[n:]))
         else:
