@@ -265,6 +265,8 @@ class FusedMoEBlockedF8BuildSpec(BuildSpec[FusedMoEBlockedF8Impl]):
 class FusedMoEV4FP4Impl(ABC):
     """DeepSeek-V4 FP4 fused MoE implementation API."""
 
+    prefers_int32_topk_ids: bool = False
+
     @abstractmethod
     def update_weights(
         self,
@@ -305,3 +307,4 @@ class FusedMoEV4FP4BuildSpec(BuildSpec[FusedMoEV4FP4Impl]):
     ep_size: int
     ep_group: dist.ProcessGroup | None
     num_max_dispatch_tokens_per_rank: int
+    enable_v41_mxfp4: bool = False

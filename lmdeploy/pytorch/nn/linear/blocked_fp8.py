@@ -32,6 +32,7 @@ class BlockedF8Linear(LinearBase):
         all_reduce: bool = True,
         dp_gather: bool = False,
         layer_type: str = 'attn',
+        block_size: int = 128,
     ):
         super().__init__(dtype=dtype,
                          device=device,
@@ -40,7 +41,7 @@ class BlockedF8Linear(LinearBase):
                          all_reduce=all_reduce,
                          dp_gather=dp_gather,
                          layer_type=layer_type)
-        self.block_size = 128
+        self.block_size = block_size
         self.fp8_dtype = fp8_dtype
         self.scale_fmt = scale_fmt
         if self.is_tp:
@@ -114,6 +115,8 @@ class BlockedF8Linear(LinearBase):
 
     def weight_loader(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor):
         """Weight loader."""
+        if loaded_weight.dtype == torch.float8_e8m0fnu and param.dtype == torch.float32:
+            loaded_weight = loaded_weight.float()
         if not self.is_tp:
             return default_weight_loader(param, loaded_weight)
 
@@ -156,6 +159,26 @@ class BlockedF8Linear(LinearBase):
         """Update weights."""
         weight, weight_scale_inv, bias = self.impl.update_weights(self.weight, self.weight_scale_inv, self.bias)
         self.register_all_parameters(weight, weight_scale_inv, bias)
+
+    def _apply(self, fn, recurse=True):
+        """Release cached derived weights when offloading off CUDA, and refresh on return."""
+        weight = self._parameters.get('weight')
+        was_cuda = weight is not None and weight.is_cuda
+        result = super()._apply(fn, recurse=recurse)
+        impl = getattr(self, 'impl', None)
+        if impl is None:
+            return result
+        weight = self._parameters.get('weight')
+        is_cuda = weight is not None and weight.is_cuda
+        if was_cuda and not is_cuda:
+            release = getattr(impl, 'release_weights', None)
+            if release is not None:
+                release()
+        elif not was_cuda and is_cuda:
+            cached = getattr(impl, '_bf16_weight', None)
+            if getattr(impl, '_needs_refresh', False) or (cached is not None and cached.device != weight.device):
+                impl.update_weights(weight, self._parameters.get('weight_scale_inv'), self._parameters.get('bias'))
+        return result
 
     def get_unquantized_weight(self, out_dtype: torch.dtype) -> torch.Tensor:
         """Return the local dequantized weight."""
@@ -202,11 +225,12 @@ class MergedBlockedF8Linear(BlockedF8Linear):
                  is_tp: bool = True,
                  out_names: list[int] | None = None,
                  dp_gather: bool = False,
-                 layer_type: str = 'attn'):
+                 layer_type: str = 'attn',
+                 block_size: int = 128):
         self.init_tp_args(is_tp, all_reduce=False, colwise=True, layer_type=layer_type)
         if replicate is None:
             replicate = tuple(False for _ in all_out_features)
-        self.block_size = 128
+        self.block_size = block_size
         self.split_section = all_out_features
         self.scale_split_section = [div_up(section, self.block_size) for section in self.split_section]
         all_out_features = self._update_all_out_features(all_out_features, replicate)
@@ -227,7 +251,8 @@ class MergedBlockedF8Linear(BlockedF8Linear):
                          colwise=True,
                          is_tp=is_tp,
                          dp_gather=dp_gather,
-                         layer_type=layer_type)
+                         layer_type=layer_type,
+                         block_size=block_size)
         self.setup_loaders()
 
     def setup_loaders(self):
@@ -311,8 +336,9 @@ class QKVBlockedF8Linear(MergedBlockedF8Linear, QKVMixin):
                  device: torch.device | None = None,
                  is_tp: bool = True,
                  dp_gather: bool = False,
-                 num_replicate_kv_heads: int = 1):
-        self.block_size = 128
+                 num_replicate_kv_heads: int = 1,
+                 block_size: int = 128):
+        self.block_size = block_size
         self.init_tp_args(is_tp, all_reduce=False, colwise=True, layer_type='attn')
         QKVMixin.__init__(self,
                           num_q_heads=num_q_heads,
@@ -336,7 +362,8 @@ class QKVBlockedF8Linear(MergedBlockedF8Linear, QKVMixin):
                          is_tp=is_tp,
                          out_names=out_names,
                          dp_gather=dp_gather,
-                         layer_type='attn')
+                         layer_type='attn',
+                         block_size=block_size)
 
     def _update_all_out_features(self, all_out_features: list[int], replicate: list[bool] | None):
         """Update all out features."""
