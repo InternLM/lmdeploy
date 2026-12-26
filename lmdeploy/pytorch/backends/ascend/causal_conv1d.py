@@ -10,9 +10,10 @@ from ..gated_delta_rule import GatedDeltaMeta
 class AscendCausalConv1dImpl(CausalConv1dImpl):
     """Wrap LMDeploy's Ascend Triton causal-convolution kernels."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, use_kda: bool = False) -> None:
         from lmdeploy.pytorch.kernels.ascend.triton_ops.causal_conv1d import causal_conv1d_fn, causal_conv1d_update_npu
 
+        self.use_kda = use_kda
         self.causal_conv1d_fn = causal_conv1d_fn
         self.causal_conv1d_update = causal_conv1d_update_npu
 
@@ -32,8 +33,19 @@ class AscendCausalConv1dImpl(CausalConv1dImpl):
         gated_delta_meta: GatedDeltaMeta,
         activation: str,
     ) -> torch.Tensor:
+        """Run causal convolution and update the linear or circular state for
+        each request."""
         weight = self._weight_2d(weight)
         x = x.squeeze(0)
+
+        is_ring = conv_state.size(1) > weight.size(1)
+        if (self.use_kda and gated_delta_meta.is_decoding
+                and not gated_delta_meta.is_multi_token_decoding and not is_ring):
+            from fla_npu.ops.ascendc import causal_conv1d_update
+            out = causal_conv1d_update(
+                x, conv_state, weight.t().contiguous().to(x.dtype), bias, activation=activation,
+                conv_state_indices=gated_delta_meta.conv_state_indices, null_block_id=-1)
+            return out.unsqueeze(0)
 
         if gated_delta_meta.is_decoding or gated_delta_meta.is_multi_token_decoding:
             out = self.update_fn(
@@ -43,7 +55,8 @@ class AscendCausalConv1dImpl(CausalConv1dImpl):
                 bias,
                 activation=activation,
                 conv_state_indices=gated_delta_meta.conv_state_indices,
-                cache_seqlens=(gated_delta_meta.cache_seqlens if gated_delta_meta.is_multi_token_decoding else None),
+                cache_seqlens=(gated_delta_meta.cache_seqlens
+                               if is_ring or gated_delta_meta.is_multi_token_decoding else None),
                 query_start_loc=(gated_delta_meta.cu_seqlens if gated_delta_meta.is_multi_token_decoding else None),
                 max_query_len=(gated_delta_meta.max_q_seq_len if gated_delta_meta.is_multi_token_decoding else -1),
                 validate_data=not gated_delta_meta.is_multi_token_decoding,
@@ -55,12 +68,27 @@ class AscendCausalConv1dImpl(CausalConv1dImpl):
         if gated_delta_meta.spec_conv_offsets is not None:
             read_conv_offsets, write_conv_offsets = gated_delta_meta.spec_conv_offsets
 
+        if (self.use_kda and x.device.type == 'npu'
+                and x.dtype == torch.bfloat16 and x.numel() and x.stride(-1) == 1
+                and weight.shape == (x.size(1), 4) and weight.dtype == torch.float32
+                and bias is None and activation in ('silu', 'swish')
+                and conv_state.ndim == 3 and conv_state.size(-1) == x.size(1) and conv_state.stride(-1) == 1
+                and gated_delta_meta.has_initial_state is not None and gated_delta_meta.cu_seqlens.numel() > 1):
+            from lmdeploy.pytorch.kernels.ascend.triton_ops.kda_prefill_conv import causal_conv1d_prefill
+
+            out = causal_conv1d_prefill(
+                x, weight.t().contiguous(), conv_state, gated_delta_meta.cu_seqlens,
+                gated_delta_meta.conv_state_indices, gated_delta_meta.has_initial_state,
+                read_conv_offsets, write_conv_offsets)
+            return out.unsqueeze(0)
+
         out = self.causal_conv1d_fn(
             x.t(),
             weight,
             bias,
             activation=activation,
             conv_states=conv_state.transpose(1, 2),
+            use_unfold=self.use_kda,
             has_initial_state=gated_delta_meta.has_initial_state,
             cache_indices=gated_delta_meta.conv_state_indices,
             query_start_loc=gated_delta_meta.cu_seqlens,
@@ -81,6 +109,7 @@ class AscendCausalConv1dImpl(CausalConv1dImpl):
     ):
         # This entry point is not used by Qwen3.5's cache-aware forward, but
         # implements the common CausalConv1dImpl contract for backend callers.
+        """Convolve a channel-first sequence with an optional initial state."""
         return self.causal_conv1d_fn(
             x,
             self._weight_2d(weight),
@@ -103,6 +132,8 @@ class AscendCausalConv1dImpl(CausalConv1dImpl):
         max_query_len: int = -1,
         validate_data: bool = False,
     ):
+        """Update the cached convolution window at the supplied sequence
+        positions."""
         return self.causal_conv1d_update(
             x,
             conv_state,

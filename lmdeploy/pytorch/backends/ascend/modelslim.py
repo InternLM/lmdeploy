@@ -3,6 +3,8 @@
 
 
 def get_modelslim_quant_method(self, prefix, module_kind):
+    """Resolve the common quantization method for all weights in a fused
+    module."""
     if not prefix or module_kind == 'norm':
         return None
 
@@ -10,18 +12,30 @@ def get_modelslim_quant_method(self, prefix, module_kind):
     if not description:
         raise ValueError('ModelSlim quantization requires quant_description metadata.')
 
-    proj_name = prefix.rsplit('.', 1)[-1]
-    if module_kind == 'moe':
-        suffixes = ('0.gate_proj.weight', '0.up_proj.weight', '0.down_proj.weight')
-        keys = [f"{prefix}.{suffix}" for suffix in suffixes]
-    elif proj_name == 'gate_up_proj':
-        parent = prefix.rsplit('.', 1)[0]
-        keys = [f"{parent}.gate_proj.weight", f"{parent}.up_proj.weight"]
+    parent, _, proj_name = prefix.rpartition('.')
+    if proj_name == 'gate_up_proj':
+        prefix = parent
+        suffixes = ('gate_proj.weight', 'up_proj.weight')
     else:
-        keys = [f"{prefix}.weight"]
+        suffixes = ('weight',)
 
-    missing = [key for key in keys if key not in description]
-    if missing:
+    # GLM multimodal exports retain the language tower prefix in the description.
+    prefixes = [prefix]
+    if prefix.startswith('model.') and not prefix.startswith(('model.language_model.', 'model.visual.')):
+        prefixes.append('model.language_model.' + prefix.removeprefix('model.'))
+    for candidate in prefixes:
+        if module_kind == 'moe':
+            # A fused MoE owns one weight format for all routed experts.
+            expert_prefix = candidate + '.'
+            keys = [name for name in description if name.startswith(expert_prefix)
+                    and name.endswith(('.gate_proj.weight', '.up_proj.weight', '.down_proj.weight'))]
+            if keys:
+                break
+            continue
+        keys = [f'{candidate}.{suffix}' for suffix in suffixes]
+        if all(key in description for key in keys):
+            break
+    else:
         return None
     quant_types = {description[key] for key in keys}
     if len(quant_types) != 1:
@@ -40,6 +54,7 @@ def get_modelslim_quant_method(self, prefix, module_kind):
 
 
 def map_modelslim_param_name(config, name, params_dict):
+    """Map a ModelSlim scale to its parameter and omit unused offsets."""
     quantization_config = getattr(config, 'quantization_config', None) or {}
     if quantization_config.get('quant_method') != 'modelslim':
         return name
@@ -52,6 +67,8 @@ def map_modelslim_param_name(config, name, params_dict):
 
 
 def convert_modelslim_weights(self, weights):
+    """Adapt ModelSlim projection scales before the model loads fused
+    weights."""
     quantization_config = getattr(self.config, 'quantization_config', None) or {}
     if quantization_config.get('quant_method') != 'modelslim':
         return weights

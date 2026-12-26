@@ -1542,7 +1542,7 @@ def test_glm_mtp_store_roundtrip_restores_joint_cache_without_raw_tails(tmp_path
                      mooncake_state_save_slots=1, prefill_save_alignment=64,
                      enable_replayssm=replay_len is not None, replayssm_buffer_len=replay_len or 16)
     states = StateCacheEngine(config, model_config)
-    indexer = SimpleNamespace(index_kpool=4, head_dim=8, cache_dtype=cache_dtype)
+    indexer = SimpleNamespace(index_kpool=4, head_dim=8, cache_dtype=cache_dtype, paged_bf16_cache=False)
     draft = SimpleNamespace(_TOKEN_CACHE=Glm5NextMTPAttention._TOKEN_CACHE, indexer=indexer)
     context = BlockCacheRequestContext(BlockCacheGeometry(64, 64))
     requests = (KPoolIndexer.get_block_cache_requests(indexer, context) * 2

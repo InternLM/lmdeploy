@@ -25,6 +25,7 @@ def causal_conv1d_ref(
     return_final_states: bool = False,
     final_states_out: torch.Tensor | None = None,
     activation: str | None = 'silu',
+    use_unfold: bool = False,
 ):
     """PyTorch reference implementation of causal conv1d.
 
@@ -42,12 +43,18 @@ def causal_conv1d_ref(
     seqlen = x.shape[-1]
     dim, width = weight.shape
 
-    if initial_states is None:
-        out = F.conv1d(x, weight.unsqueeze(1), bias, padding=width - 1, groups=dim)
-    else:
+    if initial_states is not None:
         x = torch.cat([initial_states, x], dim=-1)
-        out = F.conv1d(x, weight.unsqueeze(1), bias, padding=0, groups=dim)
-    out = out[..., :seqlen]
+    if use_unfold:
+        # Short KDA prefills can select unsupported depthwise Conv2D tilings on Ascend.
+        if initial_states is None:
+            x = F.pad(x, (width - 1, 0))
+        out = (x.unfold(-1, width, 1) * weight.unsqueeze(-2)).sum(-1)
+        if bias is not None:
+            out = out + bias.unsqueeze(-1)
+    else:
+        padding = width - 1 if initial_states is None else 0
+        out = F.conv1d(x, weight.unsqueeze(1), bias, padding=padding, groups=dim)[..., :seqlen]
 
     if return_final_states:
         final_states = F.pad(x, (width - 1 - x.shape[-1], 0)).to(dtype_in)
@@ -72,6 +79,7 @@ def causal_conv1d_fn(
     pad_slot_id: int = PAD_SLOT_ID,
     read_conv_offsets: torch.Tensor | None = None,
     write_conv_offsets: torch.Tensor | None = None,
+    use_unfold: bool = False,
 ):
     """Prefill-phase varlen causal conv1d using PyTorch reference
     implementation.
@@ -132,6 +140,7 @@ def causal_conv1d_fn(
             return_final_states=not is_ring,
             final_states_out=(None if is_ring else conv_states[cache_indices[i]][..., : (width - 1)].unsqueeze(0)),
             initial_states=init_state,
+            use_unfold=use_unfold,
         )
         out_chunks.append(out_ref_b[0])
 
@@ -287,73 +296,73 @@ def _causal_conv1d_update_kernel_npu_tiled(
         )
         prior_tokens = conv_states_base + conv_state_token_offset * stride_conv_state_tok
 
-        col0 = tl.zeros((BLOCK_N,), dtype=tl.float16)
-        col1 = tl.zeros((BLOCK_N,), dtype=tl.float16)
-        col2 = tl.zeros((BLOCK_N,), dtype=tl.float16)
-        col3 = tl.zeros((BLOCK_N,), dtype=tl.float16)
-        col4 = tl.zeros((BLOCK_N,), dtype=tl.float16)
+        col0 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        col1 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        col2 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        col3 = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        col4 = tl.zeros((BLOCK_N,), dtype=tl.float32)
         if IS_CIRCULAR_BUFFER:
             if KERNEL_WIDTH >= 2:
                 col0 = tl.load(
                     conv_states_base + cb_read_start * stride_conv_state_tok,
                     mask=lane_active & mask_w,
                     other=0.0,
-                ).to(tl.float16)
+                ).to(tl.float32)
             if KERNEL_WIDTH >= 3:
                 col1 = tl.load(
                     conv_states_base + ((cb_read_start + 1) % state_len) * stride_conv_state_tok,
                     mask=lane_active & mask_w,
                     other=0.0,
-                ).to(tl.float16)
+                ).to(tl.float32)
             if KERNEL_WIDTH >= 4:
                 col2 = tl.load(
                     conv_states_base + ((cb_read_start + 2) % state_len) * stride_conv_state_tok,
                     mask=lane_active & mask_w,
                     other=0.0,
-                ).to(tl.float16)
+                ).to(tl.float32)
             if KERNEL_WIDTH >= 5:
                 col3 = tl.load(
                     conv_states_base + ((cb_read_start + 3) % state_len) * stride_conv_state_tok,
                     mask=lane_active & mask_w,
                     other=0.0,
-                ).to(tl.float16)
+                ).to(tl.float32)
             if KERNEL_WIDTH >= 6:
                 col4 = tl.load(
                     conv_states_base + ((cb_read_start + 4) % state_len) * stride_conv_state_tok,
                     mask=lane_active & mask_w,
                     other=0.0,
-                ).to(tl.float16)
+                ).to(tl.float32)
         else:
             if KERNEL_WIDTH >= 2:
                 col0 = tl.load(
                     prior_tokens + 0 * stride_conv_state_tok,
                     mask=lane_active & mask_w,
                     other=0.0,
-                ).to(tl.float16)
+                ).to(tl.float32)
             if KERNEL_WIDTH >= 3:
                 col1 = tl.load(
                     prior_tokens + 1 * stride_conv_state_tok,
                     mask=lane_active & mask_w,
                     other=0.0,
-                ).to(tl.float16)
+                ).to(tl.float32)
             if KERNEL_WIDTH >= 4:
                 col2 = tl.load(
                     prior_tokens + 2 * stride_conv_state_tok,
                     mask=lane_active & mask_w,
                     other=0.0,
-                ).to(tl.float16)
+                ).to(tl.float32)
             if KERNEL_WIDTH >= 5:
                 col3 = tl.load(
                     prior_tokens + 3 * stride_conv_state_tok,
                     mask=lane_active & mask_w,
                     other=0.0,
-                ).to(tl.float16)
+                ).to(tl.float32)
             if KERNEL_WIDTH >= 6:
                 col4 = tl.load(
                     prior_tokens + 4 * stride_conv_state_tok,
                     mask=lane_active & mask_w,
                     other=0.0,
-                ).to(tl.float16)
+                ).to(tl.float32)
 
         if not IS_CIRCULAR_BUFFER:
             conv_states_offset = tl.load(
@@ -441,13 +450,13 @@ def _causal_conv1d_update_kernel_npu_tiled(
             for j in tl.static_range(KERNEL_WIDTH):
                 if KERNEL_WIDTH == 1:
                     x_ptrs_1d = x_base_1d + idx_token * stride_x_token
-                    matrix_x = tl.load(x_ptrs_1d, mask=lane_active & mask_w, other=0.0).to(tl.float16)
+                    matrix_x = tl.load(x_ptrs_1d, mask=lane_active & mask_w, other=0.0).to(tl.float32)
                     matrix_w = w_col0
                 elif KERNEL_WIDTH == 2:
                     if j == 1:
                         matrix_w = w_col1
                         x_ptrs_1d = x_base_1d + idx_token * stride_x_token
-                        matrix_x = tl.load(x_ptrs_1d, mask=lane_active & mask_w, other=0.0).to(tl.float16)
+                        matrix_x = tl.load(x_ptrs_1d, mask=lane_active & mask_w, other=0.0).to(tl.float32)
                 elif KERNEL_WIDTH == 3:
                     if j == 1:
                         matrix_w = w_col1
@@ -455,7 +464,7 @@ def _causal_conv1d_update_kernel_npu_tiled(
                     elif j == 2:
                         matrix_w = w_col2
                         x_ptrs_1d = x_base_1d + idx_token * stride_x_token
-                        matrix_x = tl.load(x_ptrs_1d, mask=lane_active & mask_w, other=0.0).to(tl.float16)
+                        matrix_x = tl.load(x_ptrs_1d, mask=lane_active & mask_w, other=0.0).to(tl.float32)
                 elif KERNEL_WIDTH == 4:
                     if j == 1:
                         matrix_w = w_col1
@@ -466,7 +475,7 @@ def _causal_conv1d_update_kernel_npu_tiled(
                     elif j == 3:
                         matrix_w = w_col3
                         x_ptrs_1d = x_base_1d + idx_token * stride_x_token
-                        matrix_x = tl.load(x_ptrs_1d, mask=lane_active & mask_w, other=0.0).to(tl.float16)
+                        matrix_x = tl.load(x_ptrs_1d, mask=lane_active & mask_w, other=0.0).to(tl.float32)
                 elif KERNEL_WIDTH == 5:
                     if j == 1:
                         matrix_w = w_col1
@@ -480,7 +489,7 @@ def _causal_conv1d_update_kernel_npu_tiled(
                     elif j == 4:
                         matrix_w = w_col4
                         x_ptrs_1d = x_base_1d + idx_token * stride_x_token
-                        matrix_x = tl.load(x_ptrs_1d, mask=lane_active & mask_w, other=0.0).to(tl.float16)
+                        matrix_x = tl.load(x_ptrs_1d, mask=lane_active & mask_w, other=0.0).to(tl.float32)
                 elif KERNEL_WIDTH == 6:
                     if j == 1:
                         matrix_w = w_col1
@@ -497,7 +506,7 @@ def _causal_conv1d_update_kernel_npu_tiled(
                     elif j == 5:
                         matrix_w = w_col5
                         x_ptrs_1d = x_base_1d + idx_token * stride_x_token
-                        matrix_x = tl.load(x_ptrs_1d, mask=lane_active & mask_w, other=0.0).to(tl.float16)
+                        matrix_x = tl.load(x_ptrs_1d, mask=lane_active & mask_w, other=0.0).to(tl.float32)
                 acc += matrix_x.to(tl.float32) * matrix_w
 
             if KERNEL_WIDTH == 2:

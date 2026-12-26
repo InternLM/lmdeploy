@@ -211,6 +211,9 @@ class CacheConfig:
     migration_backend: MigrationBackend = MigrationBackend.DLSlime
     kv_transfer_config: KVTransferConfig | None = None
     requires_single_prefill: bool = False
+    max_session_len: int | None = None
+    # Extra positions visible to decode kernels before stopping is checked.
+    decode_lookahead: int = 0
 
     def __post_init__(self):
         """Post init."""
@@ -1164,6 +1167,7 @@ class SpecDecodeConfig:
                                        kernel_block_size=target_cache_cfg.kernel_block_size,
                                        num_cpu_blocks=target_cache_cfg.num_cpu_blocks,
                                        num_gpu_blocks=target_cache_cfg.num_gpu_blocks,
+                                       max_session_len=target_cache_cfg.max_session_len,
                                        cache_max_entry_count=target_cache_cfg.cache_max_entry_count,
                                        max_prefill_token_num=target_cache_cfg.max_prefill_token_num,
                                        cudagraph_capture_batch_sizes=target_cache_cfg.cudagraph_capture_batch_sizes,

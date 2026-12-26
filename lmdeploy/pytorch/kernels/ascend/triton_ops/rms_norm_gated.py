@@ -14,6 +14,20 @@ import triton.language as tl
 MAX_CORES = 65535
 
 
+@triton.jit
+def _sigmoid_rms_norm_tile(x, gate, weight, out, stride_x, stride_gate, stride_out,
+                           num_rows, eps, ROWS: tl.constexpr, DIM: tl.constexpr):
+    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    cols = tl.arange(0, DIM)
+    mask = rows[:, None] < num_rows
+    values = tl.load(x + rows[:, None] * stride_x + cols[None, :], mask=mask, other=0.).to(tl.float32)
+    z = tl.load(gate + rows[:, None] * stride_gate + cols[None, :], mask=mask, other=0.).to(tl.float32)
+    w = tl.load(weight + cols).to(tl.float32)
+    rstd = 1.0 / tl.sqrt(tl.sum(values * values, axis=1) / DIM + eps)
+    y = values * rstd[:, None] * w[None, :] * tl.sigmoid(z)
+    tl.store(out + rows[:, None] * stride_out + cols[None, :], y, mask=mask)
+
+
 @triton.heuristics(
     {
         'HAS_WEIGHT': lambda args: args['W'] is not None,
@@ -53,10 +67,11 @@ def _rms_norm_fwd_kernel(
         n_iters = n_iters + 1
 
     for i in tl.range(n_iters):
-        X_base = X + (i * BLOCK_ROWS * stride_x_row) + row * stride_x_row + group * N
-        Y_base = Y + (i * BLOCK_ROWS * stride_y_row) + row * stride_y_row + group * N
+        offset = row.to(tl.int64) + i * BLOCK_ROWS
+        X_base = X + offset * stride_x_row + group * N
+        Y_base = Y + offset * stride_y_row + group * N
         if HAS_Z:
-            Z_base = Z + (i * BLOCK_ROWS * stride_z_row) + row * stride_z_row + group * N
+            Z_base = Z + offset * stride_z_row + group * N
         Rstd_base = Rstd + (i * BLOCK_ROWS) + group * M
         if HAS_WEIGHT:
             W_base = W + group * N
@@ -119,6 +134,17 @@ def rmsnorm_fn(x, weight, bias, z=None, eps=1e-6, group_size=None, norm_before_g
     ngroups = N // group_size
 
     out = torch.empty_like(x)
+    # GLM KDA normalizes one 128-channel head per row.
+    if (M >= 256 and N == group_size == 128
+            and x.dtype == torch.bfloat16 and activation == 'sigmoid' and norm_before_gate
+            and z is not None and weight is not None and bias is None):
+        rows = 16
+        with torch.npu.device(x.device.index):
+            _sigmoid_rms_norm_tile[(triton.cdiv(M, rows),)](
+                x, z, weight, out, x.stride(0), z.stride(0), out.stride(0), M, eps,
+                ROWS=rows, DIM=N, num_warps=1)
+        return out.reshape(x_shape_og)
+
     rstd = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
 
     MAX_FUSED_SIZE = 65536 // x.element_size()

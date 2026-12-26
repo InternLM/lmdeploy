@@ -89,6 +89,20 @@ class SocVersion:
         return 250 <= cls.soc_version() <= 255
 
 
+def _select_ep_dispatch(tokens, mc2_capacity, world_size, is_decoding):
+    """Choose a route that maps global expert IDs to the local EP shard."""
+    if SocVersion.is_A2():
+        use_mc2 = world_size >= 16
+    elif SocVersion.is_A3():
+        use_mc2 = is_decoding
+    else:
+        raise ValueError(f'Unsupported soc_version: {SocVersion.soc_version()}')
+    if use_mc2 and tokens <= mc2_capacity:
+        return AscendMoECommType.MC2
+    # ALLGATHER currently calls the local-only implementation.
+    return AscendMoECommType.ALLTOALL
+
+
 @dataclass
 class DistMeta:
     dp_size: int
@@ -169,6 +183,8 @@ class AscendOpsBackend(DefaultOpsBackend):
             GatedDeltaMetaBuildSpec,
             GatedDeltaRuleBuildSpec,
         )
+        from ..hc_prepost import HCPrePostBuildSpec
+        from ..kda import KdaBuildSpec
         from ..rejection_sampling import RejectionSamplingBuildSpec
 
         if isinstance(spec, RejectionSamplingBuildSpec):
@@ -208,11 +224,9 @@ class AscendOpsBackend(DefaultOpsBackend):
 
             return cast(ImplT, AscendSiluAndMulImpl())
         if isinstance(spec, ApplyRotaryEmbBuildSpec):
-            if spec.enable_fp32_compute:
-                raise NotImplementedError('Ascend ApplyRotaryEmb does not support enable_fp32_compute=True.')
             from .apply_rotary_emb import AscendApplyRotaryEmbImpl
 
-            return cast(ImplT, AscendApplyRotaryEmbImpl())
+            return cast(ImplT, AscendApplyRotaryEmbImpl(enable_fp32_compute=spec.enable_fp32_compute))
         if isinstance(spec, RMSNormBuildSpec):
             from .norm import AscendRMSNormImpl
 
@@ -307,6 +321,12 @@ class AscendOpsBackend(DefaultOpsBackend):
             from .nsa import _build_nsa_index_fp8
 
             return cast(ImplT, _build_nsa_index_fp8(spec))
+        if isinstance(spec, KdaBuildSpec):
+            from .kda import AscendKdaImpl
+            return AscendKdaImpl()
+        if isinstance(spec, HCPrePostBuildSpec):
+            from .hc_prepost import AscendHCPrePostImpl
+            return AscendHCPrePostImpl(spec.hc_mult, spec.sinkhorn_iters, spec.eps)
         return super().build_op(spec, enable_deterministic=enable_deterministic)
 
     @classmethod
@@ -514,18 +534,7 @@ class AscendOpsBackend(DefaultOpsBackend):
             is_graph = cls.enable_graph and global_is_decoding and (is_decoding or is_multi_token_decoding)
             if is_graph:
                 max_tokens_across_dp = math.ceil(max_tokens_across_dp / tp_size) * tp_size
-            if SocVersion.is_A2():
-                if max_tokens_across_dp <= mc2_token_capacity and dp_size * tp_size >= 16:
-                    return AscendMoECommType.MC2
-                else:
-                    return AscendMoECommType.ALLGATHER
-            elif SocVersion.is_A3():
-                if max_tokens_across_dp <= mc2_token_capacity and global_is_decoding:
-                    return AscendMoECommType.MC2
-                else:
-                    return AscendMoECommType.ALLTOALL
-            else:
-                raise ValueError(f'Unsupported soc_version: {SocVersion.soc_version()}')
+            return _select_ep_dispatch(max_tokens_across_dp, mc2_token_capacity, dp_size * tp_size, global_is_decoding)
 
         def get_pad_info(
             actual_tokens_current_rank, padded_tokens_current_rank, max_tokens_across_dp, tp_size, moe_comm_type
@@ -538,7 +547,8 @@ class AscendOpsBackend(DefaultOpsBackend):
                     actual_tokens_current_rank, dtype=torch.bool, device=torch.npu.current_device()
                 )
             elif moe_comm_type == AscendMoECommType.ALLTOALL:
-                pad_size = (-padded_tokens_current_rank) % tp_size
+                # ALLTOALL runs eagerly, so there is no graph bucket padding.
+                pad_size = (-actual_tokens_current_rank) % tp_size
             elif moe_comm_type == AscendMoECommType.ALLGATHER:
                 pad_size = max_tokens_across_dp - padded_tokens_current_rank
             else:
@@ -604,8 +614,8 @@ class AscendOpsBackend(DefaultOpsBackend):
             states_shapes = step_context.model_config.states_shapes
             if not is_decoding and not is_multi_token_decoding and len(states_shapes) > 0:
                 has_initial_state = ~(q_seqlens == kv_seqlens)
-                # # Conv ring buffer: conv_state_len = conv_kernel_size + num_spec_tokens.
-                conv_state_len = states_shapes[0][0][0]
+                # Ascend convolution states are [..., tokens, channels].
+                conv_state_len = states_shapes[0][0][-2]
                 conv_kernel_size = conv_state_len - num_spec_tokens
 
                 if num_spec_tokens > 0:

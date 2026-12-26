@@ -72,6 +72,20 @@ def test_proposer_reuses_topk_and_recycles_postnorm_hidden_states():
     assert all(meta['skip_topk'] for meta in model_metas)
 
 
+def test_proposer_uses_folded_draft_head_and_preserves_recurrent_input():
+    proposer = object.__new__(DeepseekMTP)
+    proposer.model = _DummyDraft()
+    proposer.model.draft_head = nn.Identity()
+    proposer.target_model = _DummyTarget()
+    proposer.guided_helper = _GuidedHelper()
+    hidden = torch.tensor([[[1., 3.], [4., 2.]]])
+    outputs = dict(hidden_states=hidden.clone(), model_metas=None)
+    ids, _, recurrent = asyncio.run(proposer.get_outputs(outputs, model_inputs=None))
+    assert ids.tolist() == [[1], [0]]
+    assert not hasattr(proposer.target_model, 'hidden_states')
+    torch.testing.assert_close(recurrent, hidden + 10)
+
+
 def test_proposer_binds_target_embedding_and_keeps_draft_topk_buffer(monkeypatch):
 
     class _Draft(nn.Module):

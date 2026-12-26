@@ -37,6 +37,12 @@ class AscendLinearW8A8Impl(LinearW8A8Impl):
             scale = scale.data.t().contiguous()
         return weight, scale, bias
 
+    def get_unquantized_weight(self, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+        """Recover the local weight without quantizing an identity matrix."""
+        if os.getenv('DLINFER_LINEAR_USE_NN_LAYOUT', '0') == '1':
+            weight, scale = weight.t(), scale.t()
+        return weight.float() * scale.float()
+
     def forward(
         self,
         x,

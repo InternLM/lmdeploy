@@ -294,6 +294,10 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
         text_config = hf_config.text_config
         if text_config.index_kpool != 4:
             raise ValueError('GLM-5.3 currently requires index_kpool=4 for its 64-token cache owner.')
+        ascend = kwargs.get('device_type') in ('ascend', 'npu')
+        if ascend:
+            from lmdeploy.pytorch.backends.ascend.model_config import load_modelslim_config
+            load_modelslim_config(hf_config, model_path)
         quant_config = getattr(hf_config, 'quantization_config', None)
         if (_envs.fp8_moe_only and quant_config is not None
                 and quant_config.get('quant_method') == 'fp8'
@@ -342,18 +346,22 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
         # DeepSeek-V3.2 token indexer selected by mla_index_topk.  Keeping this
         # unset avoids selecting the generic token indexer.
         config.mla_index_topk = None
-        config.supports_mla_fp8_cache = True
+        config.supports_mla_fp8_cache = not ascend
         config.reserve_dsa_score_workspace = True
         config.k_head_dim = text_config.kv_lora_rank
         # CUDA stores exact-boundary KDA units; KPool remains request-private.
         # Store resumes on 64-token boundaries, where the KPool tail is empty.
         config.state_cache_is_indexed = kwargs.get('device_type', 'cuda') in ('cuda', 'auto')
         ring_shape = ((num_spec_tokens + 1,) if num_spec_tokens else ()) if not config.state_cache_is_indexed else ()
+        conv_len = conv_kernel_size - 1 if config.state_cache_is_indexed else conv_kernel_size + num_spec_tokens
+        # Ascend updates token-major convolution rows and checkpoints each speculative tail.
+        conv_shape = (conv_len, conv_dim) if ascend else (conv_dim, conv_len)
+        tail_shape = ((*ring_shape, text_config.index_kpool) if ascend else
+                      (text_config.index_kpool + 1 + num_spec_tokens,))
         config.state_cache_specs = [
             StateCacheSpec(
                 GLM5_KDA_CONV_STATE,
-                (num_linear_layers, conv_dim,
-                 conv_kernel_size - 1 if config.state_cache_is_indexed else conv_kernel_size + num_spec_tokens),
+                (num_linear_layers, *conv_shape),
                 torch.bfloat16,
             ),
             StateCacheSpec(
@@ -363,8 +371,7 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
             ),
             StateCacheSpec(
                 GLM5_KPOOL_TAIL_K_STATE,
-                (num_full_layers, text_config.index_kpool + 1 + num_spec_tokens,
-                 text_config.index_head_dim),
+                (num_full_layers, *tail_shape, text_config.index_head_dim),
                 torch.bfloat16,
                 store_cacheable=False,
                 # Prefix checkpoints are 64-token aligned and index_kpool=4:
@@ -374,8 +381,7 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
             ),
             StateCacheSpec(
                 GLM5_KPOOL_TAIL_SCORE_STATE,
-                (num_full_layers, text_config.index_kpool + 1 + num_spec_tokens,
-                 text_config.index_head_dim),
+                (num_full_layers, *tail_shape, text_config.index_head_dim),
                 torch.bfloat16,
                 store_cacheable=False,
                 prefix_checkpoint=False,

@@ -38,7 +38,9 @@ class DeepseekMTP(BaseSpecProposer):
 
         if hasattr(draft_model, 'prepare_hidden_states_for_logits'):
             hidden_states = draft_model.prepare_hidden_states_for_logits(hidden_states)
-            logits = self.target_model.get_logits(hidden_states)
+            draft_head = getattr(draft_model, 'draft_head', None)
+            project = draft_head if draft_head is not None else self.target_model.get_logits
+            logits = project(hidden_states)
         else:
             logits = self.get_logits(hidden_states)
         target_hidden_states = hidden_states

@@ -81,6 +81,7 @@ def _grouped_mlp(
     down_weights: torch.Tensor,
     group_list: torch.Tensor,
     group_list_type: int,
+    act_func=None,
 ):
     # up sample
     up_proj = torch.ops.npu.npu_grouped_matmul(
@@ -93,7 +94,7 @@ def _grouped_mlp(
     )[0]
 
     # activation
-    gate_cache = torch.ops.npu.npu_swiglu(up_proj, -1)
+    gate_cache = torch.ops.npu.npu_swiglu(up_proj, -1) if act_func is None else act_func(up_proj)
 
     # down sample
     down_proj = torch.ops.npu.npu_grouped_matmul(
@@ -115,6 +116,7 @@ def _grouped_mlp_w8a8(
     down_scales: torch.Tensor,
     group_list: torch.Tensor,
     group_list_type: int,
+    act_func=None,
 ):
     """Public-op W8A8 MoE fallback: quant GMM1, SwiGLU, quant GMM2.
 
@@ -135,7 +137,7 @@ def _grouped_mlp_w8a8(
         output_dtype=hidden_states.dtype,
     )[0]
 
-    activated = torch.ops.npu.npu_swiglu(gate_up, -1)
+    activated = torch.ops.npu.npu_swiglu(gate_up, -1) if act_func is None else act_func(gate_up)
     activated_quant, activated_scale = torch.ops.npu.npu_dynamic_quant(activated, dst_type=torch.int8)
     return torch.ops.npu.npu_grouped_matmul(
         [activated_quant],
@@ -158,6 +160,7 @@ def apply_mlp_w8a8(
     down_scales: torch.Tensor,
     group_list: torch.Tensor,
     group_list_type: int,
+    act_func=None,
 ):
     """Apply GLM-5.2 W8A8 experts through the non-fused public-op path."""
     if gate_up_weights.size(0) > MAX_GROUP_LIST_SIZE:
@@ -170,6 +173,7 @@ def apply_mlp_w8a8(
         down_scales,
         group_list,
         group_list_type,
+        act_func=act_func,
     )
 
 
@@ -179,6 +183,7 @@ def _apply_mlp_chunked_eager(
     down_weights: torch.Tensor,
     token_counts: torch.Tensor,
     chunked_moe_layout: ChunkedMoeWeightLayout = None,
+    act_func=None,
 ):
     """Eager / prefill path for >1024 experts.
 
@@ -217,6 +222,7 @@ def _apply_mlp_chunked_eager(
                 down,
                 token_counts[start_expert:end_expert],
                 1,
+                act_func=act_func,
             )
         )
         start_expert = end_expert
@@ -231,6 +237,7 @@ def _apply_mlp_chunked_capturable(
     down_weights: torch.Tensor,
     token_counts: torch.Tensor,
     chunked_moe_layout: ChunkedMoeWeightLayout = None,
+    act_func=None,
 ):
     """NPU-graph-capturable path for >1024 experts.
 
@@ -278,7 +285,7 @@ def _apply_mlp_chunked_capturable(
         else:
             gate_up = torch.cat([zeros_up, gate_up_weights[start_expert:end_expert], zeros_up], dim=0)
             down = torch.cat([zeros_down, down_weights[start_expert:end_expert], zeros_down], dim=0)
-        chunk_out = _grouped_mlp(hidden_states, gate_up, down, group_list, 1)
+        chunk_out = _grouped_mlp(hidden_states, gate_up, down, group_list, 1, act_func=act_func)
         output = chunk_out if output is None else output + chunk_out
         start_expert = end_expert
         chunk_idx += 1
@@ -292,10 +299,11 @@ def apply_mlp(
     group_list: torch.Tensor,
     group_list_type: int = 1,
     chunked_moe_layout: ChunkedMoeWeightLayout = None,
+    act_func=None,
 ):
     num_experts = chunked_moe_layout.num_experts if chunked_moe_layout is not None else gate_up_weights.size(0)
     if num_experts <= MAX_GROUP_LIST_SIZE:
-        return _grouped_mlp(hidden_states, gate_up_weights, down_weights, group_list, group_list_type)
+        return _grouped_mlp(hidden_states, gate_up_weights, down_weights, group_list, group_list_type, act_func)
 
     # More experts than aclnnGroupedMatmulV5 supports: split into chunks of at
     # most MAX_GROUP_LIST_SIZE groups. Work in per-expert token counts
@@ -321,8 +329,11 @@ def apply_mlp(
             down_weights,
             token_counts,
             chunked_moe_layout,
+            act_func=act_func,
         )
-    return _apply_mlp_chunked_eager(hidden_states, gate_up_weights, down_weights, token_counts, chunked_moe_layout)
+    return _apply_mlp_chunked_eager(
+        hidden_states, gate_up_weights, down_weights, token_counts, chunked_moe_layout, act_func=act_func
+    )
 
 
 def moe_prepare(
@@ -405,6 +416,7 @@ def fused_moe_naive(
     chunked_moe_layout: ChunkedMoeWeightLayout = None,
     gate_up_scales: torch.Tensor = None,
     down_scales: torch.Tensor = None,
+    act_func=None,
 ):
     num_experts = chunked_moe_layout.num_experts if chunked_moe_layout is not None else gate_up_weights.size(0)
     active_num = hidden_states.size(0) * topk
@@ -437,6 +449,7 @@ def fused_moe_naive(
             expert_tokens,
             group_list_type,
             chunked_moe_layout,
+            act_func=act_func,
         )
     else:
         mlp_output = apply_mlp_w8a8(
@@ -447,6 +460,7 @@ def fused_moe_naive(
             down_scales,
             expert_tokens,
             group_list_type,
+            act_func=act_func,
         )
 
     # distribute combine
@@ -472,6 +486,7 @@ def fused_moe_mc2(
     chunked_moe_layout: ChunkedMoeWeightLayout = None,
     gate_up_scales: torch.Tensor = None,
     down_scales: torch.Tensor = None,
+    act_func=None,
 ):
     # do renormalize
     if renormalize:
@@ -533,6 +548,7 @@ def fused_moe_mc2(
             expert_tokens,
             group_list_type,
             chunked_moe_layout,
+            act_func=act_func,
         )
     else:
         mlp_output = apply_mlp_w8a8(
@@ -543,6 +559,7 @@ def fused_moe_mc2(
             down_scales,
             expert_tokens,
             group_list_type,
+            act_func=act_func,
         )
 
     # distribute combine
@@ -595,6 +612,7 @@ def fused_moe_all2all(
     chunked_moe_layout: ChunkedMoeWeightLayout = None,
     gate_up_scales: torch.Tensor = None,
     down_scales: torch.Tensor = None,
+    act_func=None,
 ):
     num_local_experts = chunked_moe_layout.num_experts if chunked_moe_layout is not None else gate_up_weights.size(0)
     num_experts = num_local_experts * ep_size
@@ -745,6 +763,7 @@ def fused_moe_all2all(
                 group_list,
                 dispatched_outputs['group_list_type'],
                 chunked_moe_layout,
+                act_func=act_func,
             )
         else:
             mlp_output = apply_mlp_w8a8(
@@ -755,6 +774,7 @@ def fused_moe_all2all(
                 down_scales,
                 group_list,
                 dispatched_outputs['group_list_type'],
+                act_func=act_func,
             )
 
         # distribute combine
