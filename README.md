@@ -302,3 +302,7 @@ We appreciate all contributions to LMDeploy. Please refer to [CONTRIBUTING.md](h
 # License
 
 This project is released under the [Apache 2.0 license](https://github.com/InternLM/lmdeploy/blob/main/LICENSE).
+
+## FAQ
+
+See the documentation for more information and examples.
