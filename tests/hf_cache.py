@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Resolve test models from the shared Hugging Face cache before going online."""
+"""Prefer cached Hugging Face snapshots for unit tests."""
 
 import os
 
@@ -25,7 +25,7 @@ def _snapshot(repo_id: str, **filters) -> str:
 
 
 def cached_metadata(repo_id: str) -> str:
-    """Fetch tokenizer, processor and configuration files without model weights."""
+    """Resolve tokenizer and processor files without model weights."""
     return _snapshot(repo_id, allow_patterns=_METADATA, ignore_patterns=['*.index.json'])
 
 
