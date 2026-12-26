@@ -52,6 +52,9 @@
     },
     {
       "pattern": "^https://wiki.python.org/moin/DebuggingWithGdb"
+    },
+    {
+      "pattern": "^https://gitcode\\.com/"
     }
   ]
 }
