@@ -372,7 +372,8 @@ def messages_from_input(request: ResponsesRequest) -> list[dict[str, Any]]:
             system_parts.append(content)
             assistant_turn = None
         elif (role == 'assistant' and assistant_turn is not None
-              and assistant_turn['content'] is None and 'reasoning_content' in assistant_turn):
+              and assistant_turn['content'] is None
+              and ('reasoning_content' in assistant_turn or 'tool_calls' in assistant_turn)):
             assistant_turn['content'] = content
         else:
             message = dict(role=role, content=content)
