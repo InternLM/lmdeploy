@@ -400,11 +400,16 @@ class StateCheckpointLifecycle:
         """Evict published checkpoints without removing trie nodes."""
         return self._evict_checkpoints(self._index.unique_nodes(), max_num_checkpoints)
 
+    def evictable_frozen_checkpoints(self) -> Iterable[Node]:
+        """Yield unpinned checkpoints that each own a frozen GPU block."""
+        if self._state_checkpoints_enabled:
+            for node in self._index.unique_nodes():
+                if self._is_evictable_checkpoint(node) and node.state_checkpoint.frozen_block_id >= 0:
+                    yield node
+
     def evict_frozen_checkpoints(self, max_num_blocks: int):
         """Evict checkpoints that each release one frozen KV block."""
-        nodes = (node for node in self._index.unique_nodes()
-                 if node.state_checkpoint is not None and node.state_checkpoint.frozen_block_id >= 0)
-        return self._evict_checkpoints(nodes, max_num_blocks)
+        return self._evict_checkpoints(self.evictable_frozen_checkpoints(), max_num_blocks)
 
     def discard_stale_index_entry(self, node: Node, key: StateCheckpointKey, reason: str):
         """Remove a stale index entry without releasing a valid checkpoint."""
