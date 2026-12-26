@@ -319,6 +319,12 @@ class XmlToolParser(ToolParser):
             else:
                 break
 
+        if final and state.phase == 'arg_value':
+            # Generation stopped inside a value (e.g. max_tokens); close it so the arguments stay valid JSON.
+            self._consume_arg_delta(payload[pos:], json_fragments)
+            self._finish_arg(json_fragments)
+            pos = payload_len
+            state.phase = 'done'
         if state.phase == 'done':
             self._payload_closed = True
         return pos

@@ -237,3 +237,14 @@ Johnson
         assert consumed == len(payload)
         assert parser.block_closed
         assert tool_arguments(deltas) == '{"a": "one"}'
+
+    def test_final_chunk_closes_truncated_string_argument(self):
+        parser = Qwen3CoderToolParser()
+        parser.begin_tool_block()
+        payload = '<function=get_weather><parameter=city>San'
+        deltas = []
+
+        parser.feed_tool_block(payload, deltas, final=True)
+
+        assert parser.block_closed
+        assert json.loads(tool_arguments(deltas)) == {'city': 'San'}
