@@ -1089,6 +1089,12 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
             raise RuntimeError('GLM-5.3 KPool requires raw key/score rings and stable state ids.')
         if not tail_state[0].is_cuda:
             raise RuntimeError('GLM-5.3 KPool cache updates require CUDA tensors.')
+        # Aux tails live in the pool's aux family: translated physical ids
+        # replace the cursor slot ids when the packet carries them.
+        ctx = get_step_ctx_manager().current_context()
+        aux_ids = getattr(ctx, 'aux_state_ids', None) if ctx is not None else None
+        if aux_ids is not None and aux_ids is not getattr(ctx, 'state_offsets', None):
+            state_ids = aux_ids
         if attn_metadata.is_decoding:
             key = self.indexer.project_key(hidden_states)[0]
             score = self.indexer.project_compress_score(hidden_states)[0]
