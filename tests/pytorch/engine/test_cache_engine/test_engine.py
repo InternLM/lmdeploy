@@ -449,10 +449,21 @@ def test_cache_engine_swap_expands_logical_blocks_for_each_pool_entry_axis(monke
         tensor_views=(),
     )
     cache_engine._build_swap_pairs()
-    cache_engine.cache_stream = object()
-    recorded_streams = []
-    cache_engine.swap_event = SimpleNamespace(record=lambda stream: recorded_streams.append(stream))
-    monkeypatch.setattr(torch.cuda, 'stream', lambda stream: nullcontext())
+    caller_stream = object()
+    stream_events = []
+    cache_engine.cache_stream = SimpleNamespace(
+        wait_stream=lambda other: stream_events.append(('wait', other))
+    )
+    cache_engine.swap_event = SimpleNamespace(
+        record=lambda stream: stream_events.append(('record', stream))
+    )
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda: caller_stream)
+
+    def fake_stream(stream):
+        stream_events.append(('enter', stream))
+        return nullcontext()
+
+    monkeypatch.setattr(torch.cuda, 'stream', fake_stream)
 
     cache_engine.swap_in({0: 2, 2: 1})
 
@@ -467,7 +478,59 @@ def test_cache_engine_swap_expands_logical_blocks_for_each_pool_entry_axis(monke
 
     assert torch.equal(cpu_first[2:4], gpu_first[6:8])
     assert torch.equal(cpu_second[:, 2:4], gpu_second[:, 6:8])
-    assert recorded_streams == [cache_engine.cache_stream, cache_engine.cache_stream]
+    assert stream_events == [
+        ('wait', caller_stream),
+        ('enter', cache_engine.cache_stream),
+        ('record', cache_engine.cache_stream),
+        ('wait', caller_stream),
+        ('enter', cache_engine.cache_stream),
+        ('record', cache_engine.cache_stream),
+    ]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+def test_cache_engine_swap_allocates_indices_on_cache_stream_cuda(monkeypatch):
+    cpu_pool = torch.arange(24, dtype=torch.float32).view(2, 6, 2)
+    caller_stream = torch.cuda.Stream()
+    with torch.cuda.stream(caller_stream):
+        gpu_pool = torch.zeros((2, 6, 2), dtype=torch.float32, device='cuda')
+
+    cache_engine = object.__new__(CacheEngine)
+    cache_engine.block_cache_plan = SimpleNamespace(kernel_blocks_per_logical_block=2)
+    cache_engine.cpu_allocation = CacheAllocation(
+        pools=(CachePool(cpu_pool, entry_axis=1), ),
+        tensor_views=(),
+    )
+    cache_engine.gpu_allocation = CacheAllocation(
+        pools=(CachePool(gpu_pool, entry_axis=1), ),
+        tensor_views=(),
+    )
+    cache_engine._build_swap_pairs()
+    cache_engine.cache_stream = torch.cuda.Stream()
+    cache_engine.swap_event = torch.cuda.Event()
+
+    idx_streams = []
+    orig_tensor = torch.tensor
+
+    def tracked_tensor(*args, **kwargs):
+        device = kwargs.get('device')
+        if device is not None and torch.device(device).type == 'cuda':
+            idx_streams.append(torch.cuda.current_stream())
+        return orig_tensor(*args, **kwargs)
+
+    monkeypatch.setattr(torch, 'tensor', tracked_tensor)
+
+    with torch.cuda.stream(caller_stream):
+        cache_engine.swap_in({0: 2})
+        cache_engine.swap_event.wait(caller_stream)
+        assert torch.equal(gpu_pool[:, 4:6].cpu(), cpu_pool[:, 0:2])
+
+        gpu_pool[:, 0:2].fill_(7.0)
+        cache_engine.swap_out({0: 1})
+        cache_engine.swap_event.wait(caller_stream)
+    caller_stream.synchronize()
+    assert torch.equal(cpu_pool[:, 2:4], torch.full((2, 2, 2), 7.0))
+    assert idx_streams == [cache_engine.cache_stream, cache_engine.cache_stream]
 
 
 def test_cache_engine_rejects_incompatible_swap_entry_axes():

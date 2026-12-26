@@ -264,12 +264,12 @@ class CacheEngine:
         dst_entries = [
             block * pages_per_block + page for block in dst_blocks for page in range(pages_per_block)
         ]
-        src_idx = torch.tensor(src_entries, device=cache_pairs[0][0].device)
-        dst_idx = torch.tensor(dst_entries, device=cache_pairs[0][1].device)
-
         entries_per_copy = LOGICAL_BLOCKS_PER_COPY * pages_per_block
-        num_entries = src_idx.numel()
+        num_entries = len(src_entries)
+        self.cache_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self.cache_stream):
+            src_idx = torch.tensor(src_entries, device=cache_pairs[0][0].device)
+            dst_idx = torch.tensor(dst_entries, device=cache_pairs[0][1].device)
             for scache, dcache, entry_axis in cache_pairs:
                 for idx in range(0, num_entries, entries_per_copy):
                     sidx = src_idx[idx:idx + entries_per_copy]
