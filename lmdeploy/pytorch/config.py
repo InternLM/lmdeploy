@@ -2,7 +2,7 @@
 import enum
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import gcd
 from typing import Any, Literal
 
@@ -72,6 +72,19 @@ def _matches_compressed_tensors_ignore(rule: str, prefix: str) -> bool:
     if rule.startswith('re:'):
         return re.match(rule[3:], prefix) is not None
     return rule == prefix
+
+
+def _matches_awq_ignore(rule: str, prefix: str) -> bool:
+    """Match an AWQ ``modules_to_not_convert`` entry on dot boundaries."""
+    normalized = rule.rstrip('.')
+    if not normalized:
+        return False
+    # Match exact module, any descendant of an ignored ancestor/segment, or a
+    # strict ancestor prefix of a full-FQN ignore rule (avoiding bare-name
+    # reverse matches like 'gate_proj' matching 'model.layers.10.mlp.gate_proj').
+    return (prefix == normalized or prefix.startswith(normalized + '.')
+            or f'.{normalized}.' in prefix or prefix.endswith('.' + normalized)
+            or normalized.startswith(prefix + '.'))
 
 
 def normalize_cudagraph_capture_batch_sizes(capture_sizes: list[int] | None, max_batches: int) -> list[int] | None:
@@ -876,6 +889,19 @@ class ModelConfig:
         # should after setting `hf_config` and `model_arch` attributes
         model_config = _update_torch_dtype(model_config, dtype, device_type=device_type)
 
+        if model_config.is_gated_delta and model_config.dtype in (torch.float16, torch.bfloat16):
+            stale_dtype = torch.bfloat16 if model_config.dtype == torch.float16 else torch.float16
+            if model_config.states_shapes:
+                model_config.states_shapes = [
+                    (shape, model_config.dtype if state_dtype == stale_dtype else state_dtype)
+                    for shape, state_dtype in model_config.states_shapes
+                ]
+            if model_config.state_cache_specs:
+                model_config.state_cache_specs = [
+                    replace(spec, dtype=model_config.dtype) if spec.dtype == stale_dtype else spec
+                    for spec in model_config.state_cache_specs
+                ]
+
         if spec_method in ('dflash', 'dspark'):
             model_config.model_paradigm = 'ar_spec'
 
@@ -1308,6 +1334,13 @@ class QuantizationConfig:
         if self.quant_method == 'fp8' and self.fp8_quant_scope == 'moe_only' and module_kind != 'moe':
             quant_method = None
             return quant_method
+        if self.quant_method == 'awq':
+            if module_kind == 'norm':
+                return None
+            if not prefix or not self.ignored_layers:
+                return self.quant_method
+            is_ignore = any(_matches_awq_ignore(rule, prefix) for rule in self.ignored_layers)
+            return None if is_ignore else self.quant_method
         if not prefix or not self.ignored_layers:
             quant_method = self.quant_method
             return quant_method
