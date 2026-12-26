@@ -61,7 +61,8 @@ def _fused_moe_w4a16_kernel(
     offs_sid = exp_start + pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     mask_m = offs_sid < exp_end
     sid = tl.load(SortedIdx + offs_sid, mask=mask_m, other=0)
-    offs_am = sid // top_k if reindex_a else offs_sid
+    # int64: `row * stride` passes 2**31 elements for large M.
+    offs_am = (sid // top_k if reindex_a else offs_sid).to(tl.int64)
     offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     mask_n = offs_n < N
 
@@ -109,7 +110,7 @@ def _fused_moe_w4a16_kernel(
         accumulator = tl.dot(a, tl.trans(b), acc=accumulator)
 
     output = accumulator.to(C.dtype.element_ty)
-    offs_cm = sid if reindex_c else offs_sid
+    offs_cm = (sid if reindex_c else offs_sid).to(tl.int64)
     c_ptrs = C + offs_cm[:, None] * stride_cm + offs_n[None, :] * stride_cn
     tl.store(c_ptrs, output, mask=mask_m[:, None] & mask_n[None, :])
 
@@ -161,7 +162,8 @@ def _fused_moe_w4a16_compact_kernel(
     offs_sid = block_sorted_start + tl.arange(0, BLOCK_SIZE_M)
     mask_m = offs_sid < exp_end
     sid = tl.load(SortedIdx + offs_sid, mask=mask_m, other=0)
-    offs_am = sid // top_k if reindex_a else offs_sid
+    # int64: `row * stride` passes 2**31 elements for large M.
+    offs_am = (sid // top_k if reindex_a else offs_sid).to(tl.int64)
     offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     mask_n = offs_n < N
 
@@ -206,7 +208,7 @@ def _fused_moe_w4a16_compact_kernel(
         accumulator = tl.dot(a, tl.trans(b), acc=accumulator)
 
     output = accumulator.to(C.dtype.element_ty)
-    offs_cm = sid if reindex_c else offs_sid
+    offs_cm = (sid if reindex_c else offs_sid).to(tl.int64)
     c_ptrs = C + offs_cm[:, None] * stride_cm + offs_n[None, :] * stride_cn
     tl.store(c_ptrs, output, mask=mask_m[:, None] & mask_n[None, :])
 
@@ -240,7 +242,8 @@ def _fused_moe_w4a16_route_kernel(
     NUM_EXPERTS: tl.constexpr,
 ):
     """Multiply one route without sorting or launching empty experts."""
-    route_id = tl.program_id(0)
+    # int64: `row * stride` passes 2**31 elements for large M.
+    route_id = tl.program_id(0).to(tl.int64)
     pid_n = tl.program_id(1)
     expert_id = tl.load(RouteExpertIds + route_id).to(tl.int64)
     valid_route = (expert_id >= 0) & (expert_id < NUM_EXPERTS)
