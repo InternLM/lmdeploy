@@ -50,9 +50,14 @@ class FlashMLAIndexMapper:
             block_offsets = block_offsets[:, None, :].expand(-1, query_len, -1).flatten(0, 1)
         block_ids = indices // block_size
         block_ids = block_ids.clamp_min(0)
-        block_ids = block_offsets.gather(1, block_ids)
+        block_ids = block_offsets.gather(1, block_ids.long())
         block_remain = indices % block_size
-        mapped_indices = (block_ids * block_stride + block_remain * token_stride) // index_stride
+        # Element offsets can exceed int32 even when the final cache indices fit.
+        if block_stride % index_stride == 0 and token_stride % index_stride == 0:
+            mapped_indices = block_ids * (block_stride // index_stride) + block_remain * (token_stride // index_stride)
+        else:
+            offsets = block_ids.long() * block_stride + block_remain.long() * token_stride
+            mapped_indices = (offsets // index_stride).to(torch.promote_types(block_ids.dtype, indices.dtype))
         mapped_indices[indices < 0] = -1
         return mapped_indices.unflatten(0, (batch_size, query_len))
 
