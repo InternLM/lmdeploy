@@ -7,6 +7,7 @@ from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.moe import FusedMoEBlockedF8BuildSpec
 from lmdeploy.pytorch.distributed import get_dist_manager, get_ep_world_rank, get_tp_world_rank
 from lmdeploy.pytorch.models.patch import get_build_model_context
+from lmdeploy.pytorch.weight_loader.model_weight_loader import record_loaded_weight
 
 from ..quant_utils import quant_blocked_fp8
 from ..utils import div_up
@@ -152,6 +153,7 @@ class LinearWeightsBlockedF8(LinearWeights):
                                                         scale_fmt=self.scale_fmt)
             self.weight._base_weight_loader(self.weight, quanted_weight, expert_id, shard_id)
             self.weight_scale_inv.weight_loader(self.weight_scale_inv, scaling, expert_id, shard_id)
+            record_loaded_weight(self.weight_scale_inv, expert_id=expert_id, shard_id=shard_id)
         else:
             return self.weight._base_weight_loader(param, loaded_weight, expert_id, shard_id)
 
