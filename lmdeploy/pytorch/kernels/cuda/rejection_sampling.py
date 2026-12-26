@@ -258,6 +258,16 @@ def greedy_rejection_sample(
     is_greedy: torch.Tensor | None,
 ):
     """Launch greedy longest-prefix verification."""
+    if (
+        output_token_ids.numel() == 0
+        or num_rejected_tokens.numel() == 0
+        or last_token_ids.numel() == 0
+        or draft_token_ids.numel() == 0
+        or target_token_ids.numel() == 0
+        or bonus_token_ids.numel() == 0
+        or (is_greedy is not None and is_greedy.numel() == 0)
+    ):
+        return
     batch_size, num_spec_tokens = draft_token_ids.shape
     greedy_stride = 0 if is_greedy is None else is_greedy.stride(0)
     _rejection_greedy_sample_kernel[(batch_size, )](
@@ -292,6 +302,19 @@ def random_rejection_sample(
     is_greedy: torch.Tensor | None,
 ):
     """Launch probabilistic rejection for non-greedy rows."""
+    if (
+        output_token_ids.numel() == 0
+        or num_rejected_tokens.numel() == 0
+        or last_token_ids.numel() == 0
+        or draft_token_ids.numel() == 0
+        or (draft_probs is not None and draft_probs.numel() == 0)
+        or target_probs.numel() == 0
+        or bonus_token_ids.numel() == 0
+        or random_seeds.numel() == 0
+        or random_offsets.numel() == 0
+        or (is_greedy is not None and is_greedy.numel() == 0)
+    ):
+        return
     batch_size, num_spec_tokens = draft_token_ids.shape
     vocab_size = target_probs.shape[-1]
     _rejection_random_sample_kernel[(batch_size, )](
@@ -325,6 +348,18 @@ def sample_recovered_tokens(
     is_greedy: torch.Tensor | None,
 ):
     """Fill the first rejected token after prefix verification."""
+    if (
+        output_token_ids.numel() == 0
+        or num_rejected_tokens.numel() == 0
+        or last_token_ids.numel() == 0
+        or draft_token_ids.numel() == 0
+        or (draft_probs is not None and draft_probs.numel() == 0)
+        or target_probs.numel() == 0
+        or random_seeds.numel() == 0
+        or random_offsets.numel() == 0
+        or (is_greedy is not None and is_greedy.numel() == 0)
+    ):
+        return
     batch_size, num_spec_tokens = draft_token_ids.shape
     vocab_size = target_probs.shape[-1]
     block_size = 1024

@@ -160,6 +160,20 @@ def apply_rotary_pos_emb(q: Tensor,
     Returns:
         tuple[Tensor, Tensor]: Embedded query and key.
     """
+    if q_embed is None:
+        q_embed = torch.empty_like(q)
+    if k_embed is None:
+        k_embed = torch.empty_like(k)
+    if (
+        q.numel() == 0
+        or k.numel() == 0
+        or cos.numel() == 0
+        or sin.numel() == 0
+        or q_embed.numel() == 0
+        or k_embed.numel() == 0
+    ):
+        return q_embed, k_embed
+
     if cos.device != q.device:
         cos = cos.to(device=q.device)
     if sin.device != q.device:
@@ -167,11 +181,6 @@ def apply_rotary_pos_emb(q: Tensor,
     # Kernel uses flat offset indexing, so cos/sin must be contiguous
     cos = cos.contiguous()
     sin = sin.contiguous()
-
-    if q_embed is None:
-        q_embed = torch.empty_like(q)
-    if k_embed is None:
-        k_embed = torch.empty_like(k)
 
     seq_len = cos.numel() // cos.size(-1)
 
