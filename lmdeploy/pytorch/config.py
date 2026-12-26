@@ -101,7 +101,7 @@ def _update_torch_dtype(config: 'ModelConfig', dtype: str, device_type: str = 'a
             `PyTorchEngineConfig.dtype` for detailed info
         device_type (str): The device type. Refer to `PyTorchEngineConfig.device_type` for detailed info
     """
-    quantization_config = getattr(config.hf_config, 'quantization_config', dict())
+    quantization_config = getattr(config.hf_config, 'quantization_config', None) or dict()
     quant_method = quantization_config.get('quant_method', None)
     if quant_method == 'awq':
         logger.debug('set torch_dtype to float16 for awq.')
@@ -198,6 +198,8 @@ class CacheConfig:
     # Model-owned checkpoint validity constraint, independent of prefill chunking.
     prefix_cache_block_aligned: bool = False
     prefix_cache_token_lookahead: int = 0
+    # Model-supported non-compact internal prefill checkpoint stride (0 keeps legacy cuts).
+    internal_prefill_checkpoint_stride: int = 0
     # Requested feature flag; validated before allocating model/cache resources.
     enable_replayssm: bool = False
     replayssm_buffer_len: int = 16
@@ -839,6 +841,7 @@ class ModelConfig:
             model_path,
             tp=tp,
             dcp=dist_config.dcp,
+            dist_config=dist_config,
             is_draft_model=is_draft_model,
             spec_method=spec_method,
             num_spec_tokens=num_spec_tokens,
@@ -1196,6 +1199,7 @@ class QuantizationConfig:
     ignored_layers: list[str] = field(default_factory=list)
     fp8_quant_scope: str | None = None
     hf_quant_config: dict[str, Any] = field(default_factory=dict)
+    expert_dtype: str | None = None
 
     def __post_init__(self):
         """Validate quantization scope."""
@@ -1239,6 +1243,7 @@ class QuantizationConfig:
         weight_block_size = quant_config.get('weight_block_size', None)
         activation_scheme = quant_config.get('activation_scheme', None)
         fp8_quant_scope = quant_config.get('fp8_quant_scope', None)
+        expert_dtype = quant_config.get('expert_dtype', None)
 
         bits = None
         group_size = None
@@ -1289,6 +1294,7 @@ class QuantizationConfig:
             ignored_layers=ignored_layers,
             fp8_quant_scope=fp8_quant_scope,
             hf_quant_config=quant_config,
+            expert_dtype=expert_dtype,
         )
 
     def get_quant_method(self, prefix: str = '', module_kind: str = 'linear'):

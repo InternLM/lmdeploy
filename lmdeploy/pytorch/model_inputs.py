@@ -22,6 +22,39 @@ if TYPE_CHECKING:
     from lmdeploy.pytorch.compact_state import SSMStateCursor
     from lmdeploy.pytorch.strategies.base import StrategyFactoryBase
 
+_DECODE_ONES_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+_DECODE_ARANGE_CACHE: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+
+def _is_cuda_capturing(device: torch.device) -> bool:
+    return device.type == 'cuda' and torch.cuda.is_current_stream_capturing()
+
+
+def _get_cached_ones(device: torch.device, dtype: torch.dtype, length: int) -> torch.Tensor:
+    """Return a read-only 1D ones tensor slice without per-step allocation."""
+    if _is_cuda_capturing(device):
+        return torch.ones(length, dtype=dtype, device=device)
+    key = (device, dtype)
+    buf = _DECODE_ONES_CACHE.get(key)
+    if buf is None or buf.numel() < length:
+        cap = max(256, 1 << (max(1, length) - 1).bit_length())
+        buf = torch.ones(cap, dtype=dtype, device=device)
+        _DECODE_ONES_CACHE[key] = buf
+    return buf[:length]
+
+
+def _get_cached_arange(device: torch.device, count: int, step: int = 1) -> torch.Tensor:
+    """Return a contiguous read-only ``int64`` arange slice without per-step allocation."""
+    if step <= 0 or step > 8 or count > 4096 or _is_cuda_capturing(device):
+        return torch.arange(0, count * step, step, dtype=torch.long, device=device)
+    key = (device, step)
+    buf = _DECODE_ARANGE_CACHE.get(key)
+    if buf is None or buf.numel() < count:
+        cap = max(256, 1 << (max(1, count) - 1).bit_length())
+        buf = torch.arange(0, cap * step, step, dtype=torch.long, device=device)
+        _DECODE_ARANGE_CACHE[key] = buf
+    return buf[:count]
+
 
 @dataclass
 class DPMeta:
@@ -243,6 +276,11 @@ class ModelInputs:
     is_dummy: bool = False
     # Runtime SSM state slot ids for each sequence in the batch.
     state_offsets: torch.Tensor | None = None
+    # Per-sequence internal prefill checkpoint target slot (-1 if none) and
+    # local save offset within this forward (0 < offset < q_len, else 0).
+    # Shape [B], dtype int64, contiguous.
+    state_save_dst_slots: torch.Tensor | None = None
+    state_save_offsets: torch.Tensor | None = None
     target_hidden_states: torch.Tensor | None = None
     target_position_ids: torch.Tensor | None = None
     target_inputs_embeds: torch.Tensor | None = None
@@ -305,6 +343,8 @@ class ModelInputs:
             ssm_state_meta=ssm_state_meta,
             ssm_prefill_meta=None,
             ssm_source_state_ids=None,
+            state_save_dst_slots=None,
+            state_save_offsets=None,
         )
 
     @torch.inference_mode()
@@ -392,6 +432,8 @@ class StepContext:
     # states for ssm
     state_caches: list | None = None
     state_offsets: torch.LongTensor | None = None
+    state_save_dst_slots: torch.LongTensor | None = None
+    state_save_offsets: torch.LongTensor | None = None
 
     # named views for operator-owned block caches and configured state caches
     block_caches: Mapping[str, torch.Tensor] | None = None
@@ -409,6 +451,8 @@ class StepContext:
     is_chunk: bool = False
     is_first_chunk: bool = False
     is_last_chunk: bool = False
+    require_all_logits: bool = False
+    has_logits_indices: bool = False
 
     ssm_state_meta: SSMStateMetadata | None = None
     ssm_prefill_meta: SSMPrefillMetadata | None = None
@@ -426,6 +470,7 @@ class StepContext:
         kv_caches: list | None = None,
         state_caches: list | None = None,
         kv_quant_policy: QuantPolicy = QuantPolicy.NONE,
+        require_all_logits: bool = False,
     ):
         """Build step context.
 
@@ -481,6 +526,8 @@ class StepContext:
             enable_microbatch=inputs.enable_microbatch,
             state_caches=state_caches,
             state_offsets=inputs.state_offsets,
+            state_save_dst_slots=inputs.state_save_dst_slots,
+            state_save_offsets=inputs.state_save_offsets,
             ssm_state_meta=inputs.ssm_state_meta,
             ssm_prefill_meta=inputs.ssm_prefill_meta,
             target_hidden_states=inputs.target_hidden_states,
@@ -491,6 +538,8 @@ class StepContext:
             is_chunk=inputs.is_chunk,
             is_first_chunk=inputs.is_first_chunk,
             is_last_chunk=inputs.is_last_chunk,
+            require_all_logits=require_all_logits,
+            has_logits_indices=inputs.logits_indices is not None,
         )
 
         ret = get_backend().update_step_context(ret)
@@ -508,14 +557,9 @@ class StepContext:
         q_seqlens = inputs.seq_length
         num_tokens = inputs.input_ids.numel()
         max_q_seqlen = inputs.max_q_seqlen
-        if max_q_seqlen * q_seqlens.numel() == num_tokens:
-            return torch.arange(
-                0,
-                num_tokens,
-                max_q_seqlen,
-                dtype=torch.long,
-                device=q_seqlens.device,
-            )
+        batch_size = q_seqlens.numel()
+        if max_q_seqlen * batch_size == num_tokens:
+            return _get_cached_arange(q_seqlens.device, batch_size, max_q_seqlen)
 
         return q_seqlens.cumsum(0) - q_seqlens
 
@@ -528,11 +572,11 @@ class StepContext:
         target_position_ids = inputs.target_position_ids
         # decoding
         if max_q_seqlen == 1:
-            attention_mask = torch.ones_like(q_seqlens)[:, None]
+            attention_mask = _get_cached_ones(q_seqlens.device, q_seqlens.dtype, q_seqlens.numel())[:, None]
             if target_position_ids is not None:
                 position_ids = target_position_ids
             else:
-                position_ids = history_seqlens.unsqueeze(0).clone()
+                position_ids = history_seqlens.unsqueeze(0)
             return attention_mask, position_ids
 
         num_tokens = inputs.input_ids.numel()
@@ -623,6 +667,7 @@ class StepContextManager(CtxMgrBase[StepContext]):
         kv_caches: list | None = None,
         state_caches: list | None = None,
         kv_quant_policy: QuantPolicy = QuantPolicy.NONE,
+        require_all_logits: bool = False,
     ):
         """Build context."""
         return StepContext.new(
@@ -632,6 +677,7 @@ class StepContextManager(CtxMgrBase[StepContext]):
             kv_caches,
             state_caches,
             kv_quant_policy,
+            require_all_logits=require_all_logits,
         )
 
 

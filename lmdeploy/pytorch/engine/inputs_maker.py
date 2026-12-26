@@ -145,6 +145,7 @@ class InputsMakerConfig:
     interleaved_prefill_tokens: int = 0
     requires_single_prefill: bool = False
     dp_prefill_period: int = 0
+    internal_prefill_checkpoint_stride: int = 0
 
     @staticmethod
     def from_engine(engine: 'Engine'):
@@ -177,6 +178,7 @@ class InputsMakerConfig:
             dp_prefill_period=max(0, _envs.dp_prefill_period),
             use_mrope=model_config.use_mrope,
             enable_replayssm=model_config.enable_replayssm,
+            internal_prefill_checkpoint_stride=int(getattr(cache_config, 'internal_prefill_checkpoint_stride', 0) or 0),
             **kwargs,
         )
 
@@ -461,10 +463,15 @@ class _ForwardInputsTask:
             if state_copies:
                 cache_inputs = result.cache_inputs or CacheCheckpointInputs()
                 src, dst = _make_state_checkpoint_copy_plan(state_copies)
+                end_offsets = cache_inputs.state_save_end_offsets
                 if cache_inputs.state_save_plan is not None:
                     prev_src, prev_dst = cache_inputs.state_save_plan
                     src, dst = prev_src + src, prev_dst + dst
-                result.cache_inputs = replace(cache_inputs, state_save_plan=(src, dst))
+                if end_offsets is not None:
+                    end_offsets = end_offsets + (0, ) * len(state_copies)
+                result.cache_inputs = replace(cache_inputs,
+                                              state_save_plan=(src, dst),
+                                              state_save_end_offsets=end_offsets)
         if result.is_empty():
             return None
         return self._build_payload()
@@ -700,7 +707,23 @@ class _ForwardInputsTask:
             'Non-final chunks must use exclusive chunk inputs, not full prefill')
         maker = self.maker
         inputs = maker.create_model_inputs(seqs, True)
-        cache_inputs = maker._prepare_prefill_cache_inputs(seqs)
+        has_internal_stride = (
+            getattr(maker, 'compact_state_manager', None) is None
+            and any(getattr(getattr(seq, '_seq_meta', None), 'internal_prefill_checkpoint_stride', 0) for seq in seqs)
+        )
+        if has_internal_stride:
+            planned_steps: list[int] = []
+            for seq in seqs:
+                if getattr(getattr(seq, '_seq_meta', None), 'internal_prefill_checkpoint_stride', 0):
+                    plan = plan_long_context_chunk(seq, seq.num_token_ids, include_multimodals=False)
+                    planned_steps.append(plan.checkpoint_step)
+                else:
+                    planned_steps.append(seq.num_valid_ids)
+            cache_inputs = maker._prepare_prefill_cache_inputs(
+                seqs, save_steps=tuple(planned_steps), model_inputs=inputs
+            )
+        else:
+            cache_inputs = maker._prepare_prefill_cache_inputs(seqs)
         delta, valid_seqs, _ = maker.create_model_inputs_delta_valid_only()
         maker.running_seqs = valid_seqs
         extra_inputs = maker.model_agent_strategy.make_extra_inputs(seqs, inputs)
@@ -712,8 +735,19 @@ class _ForwardInputsTask:
                             multimodals: 'MultiModalInputs|None'):
         maker = self.maker
         inputs = maker.create_model_inputs_long_context(running[0], chunk_size, multimodals)
-        save_step = running[0].num_history_ids + chunk_size
-        cache_inputs = maker._prepare_prefill_cache_inputs(running, save_steps=(save_step, ))
+        seq = running[0]
+        has_internal_stride = (
+            getattr(maker, 'compact_state_manager', None) is None
+            and bool(getattr(getattr(seq, '_seq_meta', None), 'internal_prefill_checkpoint_stride', 0))
+        )
+        if has_internal_stride:
+            plan = plan_long_context_chunk(seq, chunk_size, include_multimodals=False)
+            cache_inputs = maker._prepare_prefill_cache_inputs(
+                running, save_steps=(plan.checkpoint_step, ), model_inputs=inputs
+            )
+        else:
+            save_step = seq.num_history_ids + chunk_size
+            cache_inputs = maker._prepare_prefill_cache_inputs(running, save_steps=(save_step, ))
         extra_inputs = maker.model_agent_strategy.make_extra_inputs(running, inputs)
         return inputs, extra_inputs, cache_inputs
 
@@ -1288,7 +1322,8 @@ class InputsMakerAsync:
 
     def _prepare_prefill_cache_inputs(self,
                                       messages: 'SeqList',
-                                      save_steps: tuple[int, ...] | None = None):
+                                      save_steps: tuple[int, ...] | None = None,
+                                      model_inputs: ModelInputs | None = None):
         """Acquire and reserve one-forward prefill checkpoint operations."""
         if not self._ssm_prefix_cache_enabled():
             if (self.compact_state_manager is None
@@ -1318,13 +1353,54 @@ class InputsMakerAsync:
         kv_restore_plan, state_restore_plan = self._prepare_prefill_cache_restore(messages)
         kv_save_plan, state_save_plan = self._prepare_prefill_cache_save(messages, save_steps)
 
+        state_save_end_offsets: tuple[int, ...] | None = None
+        if (state_save_plan is not None and model_inputs is not None and any(
+                getattr(getattr(seq, '_seq_meta', None), 'internal_prefill_checkpoint_stride', 0)
+                for seq in messages)):
+            bsz = len(messages)
+            dst_slots = torch.full((bsz, ), -1, dtype=torch.int64)
+            save_offsets = torch.zeros((bsz, ), dtype=torch.int64)
+            end_offsets_list: list[int] = []
+            has_internal = False
+            q_lens = [int(v) for v in model_inputs.seq_length.tolist()]
+            hist_lens = [int(v) for v in model_inputs.history_lengths.tolist()]
+            for idx, seq in enumerate(messages):
+                pending = getattr(getattr(seq, 'prefix_cache', None), 'pending_save', None)
+                if pending is None or not pending.is_pending:
+                    continue
+                q_len = q_lens[idx]
+                hist_len = hist_lens[idx]
+                seq_end = hist_len + q_len
+                save_step = int(pending.step)
+                tail_delta = seq_end - save_step
+                if tail_delta < 0 or tail_delta >= q_len:
+                    raise ValueError(
+                        f'Invalid internal prefill checkpoint offset: save_step={save_step}, '
+                        f'history={hist_len}, q_len={q_len}.'
+                    )
+                end_offsets_list.append(tail_delta)
+                if tail_delta > 0:
+                    has_internal = True
+                    dst_slots[idx] = int(pending.slot)
+                    save_offsets[idx] = save_step - hist_len
+            if has_internal:
+                if len(end_offsets_list) != len(state_save_plan[0]):
+                    raise ValueError(
+                        'Internal prefill checkpoint plan length mismatch: '
+                        f'got {len(end_offsets_list)} pending saves for {len(state_save_plan[0])} planned entries.'
+                    )
+                state_save_end_offsets = tuple(end_offsets_list)
+                model_inputs.state_save_dst_slots = dst_slots
+                model_inputs.state_save_offsets = save_offsets
+
         if (kv_restore_plan is None and kv_save_plan is None and state_restore_plan is None
                 and state_save_plan is None):
             return None
         return CacheCheckpointInputs(kv_restore_plan=kv_restore_plan,
                                      kv_save_plan=kv_save_plan,
                                      state_restore_plan=state_restore_plan,
-                                     state_save_plan=state_save_plan)
+                                     state_save_plan=state_save_plan,
+                                     state_save_end_offsets=state_save_end_offsets)
 
     def _make_decode_cache_inputs(self, valid_seqs: 'SeqList', delta: ModelInputsDelta | None):
         """Keep direct compact outputs for the absolute-interval AR policy.
@@ -1678,6 +1754,30 @@ class InputsMakerAsync:
             return False
         if pending_last_chunk:
             return True
+
+        ssm_prefix_cache = (
+            bool(getattr(self.config, 'internal_prefill_checkpoint_stride', 0))
+            and getattr(self.config, 'enable_prefix_caching', False)
+        )
+        if ssm_prefix_cache:
+            eff_interval = (
+                max(2, self.config.prefill_interval // 4)
+                if getattr(self, 'spec_decoding', False)
+                else self.config.prefill_interval
+            )
+            if self._decode_count >= eff_interval:
+                return True
+            num_active = scheduler.num_ready() + scheduler.num_running()
+            max_batches = self.config.max_batches
+            num_waiting = len(scheduler.waiting)
+            if num_active < min(16, max_batches * 0.5) or num_waiting >= max(8, int(max_batches * 0.25)):
+                return True
+            # Steady-state decode protection: waiting seq.num_token_ids is a raw
+            # pre-trie-match length (often 30K-245K when >90% is cached), so wait
+            # until _decode_count reaches eff_interval to coalesce waiting turns.
+            if not self._interleaved_prefill_enabled():
+                self._decode_count += 1
+            return False
 
         # force prefill if too many consecutive decode rounds
         if self._decode_count >= self.config.prefill_interval:

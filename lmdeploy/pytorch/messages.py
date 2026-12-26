@@ -228,6 +228,10 @@ class SequenceMeta:
     # Zero uses checkpoint-cut scheduling; positive enables direct internal
     # exports at this relative chunk stride (final boundaries always work).
     compact_prefill_checkpoint_stride: int = 0
+    # Non-compact model-supported internal prefill checkpoint export stride (0 keeps legacy cuts).
+    internal_prefill_checkpoint_stride: int = 0
+    # Max unaligned tail length allowed past an internal prefill checkpoint boundary before cutting.
+    internal_prefill_checkpoint_max_tail: int = 128
     store_checkpoint_interval: int = 0
     prefix_cache_checkpoint_block_size: int = 0
     prefix_cache_token_lookahead: int = 0
