@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from itertools import accumulate
 from typing import Any, ClassVar, Literal
 
 from .tool_parser import ToolParserManager
@@ -31,9 +32,8 @@ class Qwen3CoderToolParser(XmlToolParser):
     param_prefix = '<parameter='
     param_suffix = '</parameter>'
     arg_value_close_tag = param_suffix
-    _param_close_start = '</'
-    _param_close_without_end = '</parameter'
-    arg_value_close_prefixes = (_param_close_without_end, _param_close_start)
+    # Text-mode streams can split the tag at any character, regardless of Qwen's usual tokenization.
+    arg_value_close_prefixes = tuple(accumulate(param_suffix[:-1]))[::-1]
 
     @classmethod
     def constrain_token_id_boundaries(cls, response_format: dict[str, Any],
@@ -89,16 +89,8 @@ class Qwen3CoderToolParser(XmlToolParser):
         return name_end + 1, payload[pos:name_end].strip()
 
     def _stable_arg_value_end(self, payload: str, start: int) -> int:
-        """Dispatch Qwen's two partial markers by their final character."""
-        end = len(payload)
-        if end <= start:
-            return end
-
-        last = payload[-1]
-        if last == '/' and payload.endswith(self._param_close_start, start):
-            # '/' means the last character of "</"
-            return end - len(self._param_close_start)
-        if last == 'r' and payload.endswith(self._param_close_without_end, start):
-            # 'r' means the last character of "</parameter"
-            return end - len(self._param_close_without_end)
-        return end
+        """Keep a possible closing tag buffered until it matches or diverges."""
+        if payload.endswith(self.arg_value_close_prefixes, start):
+            # Each prefix contains exactly one '<', at its start.
+            return payload.rindex('<', start)
+        return len(payload)
