@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Top-p filtering for large-vocabulary BF16 speculative verification."""
+import logging
 from functools import lru_cache
 
 import torch
@@ -8,16 +9,23 @@ import triton.language as tl
 from packaging.version import InvalidVersion, Version
 from triton.language.extra.cuda import libdevice
 
+logger = logging.getLogger(__name__)
+_VERIFIED_TORCH = ((2, 11), (2, 12), (2, 13), (2, 14))
+
 
 @lru_cache
 def _supports_scan() -> bool:
     # The grouping and rounding below match the innermost-dimension scan in
     # these releases of ATen/native/cuda/ScanUtils.cuh. Recheck before widening.
     try:
-        return (Version(torch.__version__).release[:2] in ((2, 11), (2, 12))
-                and Version(triton.__version__).release[:2] in ((3, 6), (3, 7)))
+        if (Version(torch.__version__).release[:2] in _VERIFIED_TORCH
+                and Version(triton.__version__).release[:2] in ((3, 6), (3, 7), (3, 8))):
+            return True
     except InvalidVersion:
-        return False
+        pass
+    logger.info('Using PyTorch for speculative top-p filtering (unverified torch=%s, triton=%s).',
+                torch.__version__, triton.__version__)
+    return False
 
 
 @triton.jit
@@ -123,10 +131,17 @@ def _supports_sort() -> bool:
     # ordering of BF16 zeros, infinities and NaN payloads before widening.
     from importlib.metadata import PackageNotFoundError, version
     try:
-        return (Version(torch.__version__).release[:2] == (2, 12)
-                and Version(version('tilelang')).release[:3] == (0, 1, 11))
-    except (PackageNotFoundError, InvalidVersion):
-        return False
+        tilelang_version = version('tilelang')
+        if (Version(torch.__version__).release[:2] in _VERIFIED_TORCH
+                and Version(tilelang_version).release[:3] == (0, 1, 11)):
+            return True
+    except PackageNotFoundError:
+        tilelang_version = 'not installed'
+    except InvalidVersion:
+        pass
+    logger.info('Using torch.sort for speculative top-p filtering (unverified torch=%s, tilelang=%s).',
+                torch.__version__, tilelang_version)
+    return False
 
 
 def try_spec_topp(logits: torch.Tensor, top_p: torch.Tensor):
@@ -139,7 +154,7 @@ def try_spec_topp(logits: torch.Tensor, top_p: torch.Tensor):
             and width > 1 and 1 < rows <= 128 and 65536 <= vocab <= 262144
             and top_p.shape == (rows,) and top_p.device == logits.device
             and top_p.dtype == torch.float32 and top_p.is_contiguous()
-            and _supports_scan() and torch.cuda.get_device_capability(logits.device)[0] == 9):
+            and torch.cuda.get_device_capability(logits.device)[0] == 9 and _supports_scan()):
         return None
 
     flat = logits.reshape(rows, vocab).contiguous()

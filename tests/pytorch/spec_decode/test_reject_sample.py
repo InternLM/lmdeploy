@@ -542,10 +542,14 @@ def test_bf16_spec_topp_matches_seeded_sampling_and_exact_mask(batch, width, voc
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
-@pytest.mark.parametrize('batch,top_k', [(1, 0), (4, 2048)])
+@pytest.mark.parametrize('batch,top_k,fallback', [(1, 0, None), (1, 0, 'sort'), (1, 0, 'scan'), (4, 2048, None)])
 @torch.inference_mode()
-def test_spec_bonus_uses_original_bf16_scan_shape(batch, top_k, monkeypatch):
+def test_spec_bonus_uses_original_bf16_scan_shape(batch, top_k, fallback, monkeypatch):
     """A single row uses CUB, and a short top-k changes ATen's scan tree."""
+    if fallback:
+        from lmdeploy.pytorch.kernels.cuda import spec_topp
+        monkeypatch.setattr(spec_topp, f'_supports_{fallback}', lambda: False)
+
     width, vocab = 6, 154880
     logits = torch.full((batch, width, vocab), -torch.inf, dtype=torch.bfloat16, device='cuda')
     logits[..., :2048] = torch.linspace(0, -.001, 2048, device='cuda')
