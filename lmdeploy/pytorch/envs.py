@@ -206,6 +206,8 @@ with set_envs():
 
     # model agent
     skip_warmup = env_to_bool('LMDEPLOY_SKIP_WARMUP', False)
+    adaptive_verification_profile_context_len = env_to_int(
+        'LMDEPLOY_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN', 8192)
 
     # kernel optimizations
     fused_mhc_decode = env_to_bool('LMDEPLOY_FUSED_MHC_DECODE', False)

@@ -1,4 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+from dataclasses import replace
+
+import torch
 from torch import LongTensor, Tensor, nn
 from torch.profiler import record_function
 
@@ -15,6 +18,14 @@ class RejectionSampler(nn.Module):
         backend = get_backend(backend_type)
         self._impl = backend.build_op(RejectionSamplingBuildSpec())
 
+    @staticmethod
+    def _anchors(drafts, bonus):
+        """Emit one direct target draw and mark every draft unverified."""
+        batch, width = drafts.shape
+        output = drafts.new_full((batch, width + 1), -1)
+        output[:, 0] = bonus
+        return output, drafts.new_full((batch,), width), bonus.to(drafts.dtype)
+
     @record_function('rejection_sample')
     def forward(
         self,
@@ -22,8 +33,14 @@ class RejectionSampler(nn.Module):
         draft_token_ids: LongTensor,
         expanded_sampling_inputs: SamplingInputs,
         draft_probs: Tensor | None = None,
+        *,
+        layout=None,
+        request_inputs: SamplingInputs | None = None,
     ):
         """Route processed draft-plus-bonus logits through verification."""
+        if layout is not None:
+            return self._forward_packed(target_logits, draft_token_ids, expanded_sampling_inputs, draft_probs,
+                                        layout, request_inputs)
         assert target_logits.ndim == 3
         assert draft_token_ids.ndim == 2
         batch_size, num_tokens = target_logits.shape[:2]
@@ -77,3 +94,69 @@ class RejectionSampler(nn.Module):
             random_offsets=expanded_sampling_inputs.random_offsets[::num_tokens],
             draft_probs=draft_probs,
         )
+
+    def _forward_packed(self, logits, draft_ids, sampling_inputs, draft_probs, layout, request_inputs):
+        """Process only live logits until the rejection backend needs a dense
+        buffer."""
+        batch, num_drafts = draft_ids.shape
+        assert layout.restore.shape == (batch, num_drafts + 1)
+        assert logits.ndim == 2 and logits.size(0) == layout.rows.numel()
+        if sampling_inputs.max_top_k == 1:
+            target = logits.argmax(dim=-1)
+            if layout.anchors_only:
+                return self._anchors(draft_ids, target)
+            # Force a mismatch at the first unverified column so its
+            # target prediction becomes the bonus, including for V=0.
+            steps = torch.arange(num_drafts, device=target.device)
+            valid_drafts = draft_ids.masked_fill(steps >= layout.verified[:, None], -1)
+            return self._impl.forward_greedy(target[layout.restore], valid_drafts)
+
+        assert request_inputs is not None and request_inputs.batch_size == batch
+        assert logits.size(0) == sampling_inputs.batch_size
+        if draft_probs is not None:
+            assert draft_probs.shape == (batch, num_drafts, logits.size(-1))
+
+        if layout.anchors_only:
+            # All V=0. Draw from each target row at the unmodified request offset.
+            return self._anchors(draft_ids, FusedLogitsProcessor(request_inputs).sampling(logits))
+
+        # The final real query supplies the independent bonus at offset V.
+        offsets = request_inputs.random_offsets
+        bonus_inputs = replace(request_inputs, random_offsets=offsets + layout.verified)
+        bonus_logits = logits.index_select(0, layout.offsets[1:] - 1)
+        bonus = FusedLogitsProcessor(bonus_inputs).sampling(bonus_logits)
+        filtered = FusedLogitsProcessor(sampling_inputs).filter_logits(logits)
+
+        is_greedy = None
+        if request_inputs.has_greedy:
+            assert request_inputs.top_k is not None
+            is_greedy = request_inputs.top_k == 1
+            # Keep argmax tie-breaking for greedy rows in a mixed batch.
+            filtered = logits.where(sampling_inputs.top_k[:, None] == 1, filtered)
+
+        indices = layout.restore[:, :-1].flatten()
+        draft_logits = filtered.index_select(0, indices).view(batch, num_drafts, -1)
+        result = self._impl.forward(
+            draft_logits,
+            draft_ids,
+            bonus,
+            is_greedy=is_greedy,
+            random_seeds=request_inputs.random_seeds,
+            random_offsets=offsets,
+            draft_probs=draft_probs,
+        )
+        return self._truncate(result, layout.verified, bonus)
+
+    @staticmethod
+    def _truncate(result, verified, bonus):
+        """Keep an earlier real rejection, or commit exactly V drafts and a
+        fresh bonus."""
+        output, rejected, last = result
+        accepted = output.size(1) - 1 - rejected
+        use_bonus = accepted >= verified
+        last = torch.where(use_bonus, bonus, last)
+        accepted = torch.minimum(accepted, verified)
+        positions = torch.arange(output.size(1), device=output.device)
+        output.masked_fill_(positions > accepted[:, None], -1)
+        output.scatter_(1, accepted[:, None], last[:, None])
+        return output, output.size(1) - 1 - accepted, last

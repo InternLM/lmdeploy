@@ -15,9 +15,10 @@ class DistGatherScalar:
         self.device = device
         self.group = group
 
-        self.all_vals = torch.tensor([val] * size, device=device)
+        send = torch.tensor([val], device=device)
+        self.all_vals = send.new_empty((size, *send.shape[1:]))
         self.worker = dist.all_gather_into_tensor(self.all_vals,
-                                                  self.all_vals.new_tensor([val]),
+                                                  send,
                                                   group=group,
                                                   async_op=True)
 

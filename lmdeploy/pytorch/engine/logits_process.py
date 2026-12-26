@@ -460,7 +460,7 @@ class FusedLogitsProcessor:
             await asyncio.to_thread(self._fill_guided_bitmask, guided_bitmask)
             self.guided_decoding_manager.apply_batched_bitmap(scores, guided_bitmask)
 
-        if apply_custom_processors and any(custom_logits_processors):
+        if apply_custom_processors and any(custom_logits_processors or ()):
             await self._wait_stream_once()
             scores = _apply_custom_logits_processors(custom_logits_processors, all_ids, scores)
 

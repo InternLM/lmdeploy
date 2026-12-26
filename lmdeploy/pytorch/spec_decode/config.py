@@ -36,6 +36,9 @@ def build_specdecode_config(target_model,
 
     specdecode_config = None
     if speculative_config is not None:
+        if speculative_config.enable_adaptive_verification:
+            from lmdeploy.pytorch.spec_decode.dflash_utils import validate_adaptive_verification_config
+            validate_adaptive_verification_config(engine_config, cache_config, dist_config)
         if speculative_config.method == 'dspark':
             if engine_config.empty_init:
                 raise ValueError('DSpark requires checkpoint-loaded draft weights; empty_init is not supported.')
@@ -86,7 +89,12 @@ def build_specdecode_config(target_model,
                 raise ValueError('DFlash-family DP/EP does not support KV transfer or PD.')
     if specdecode_config is not None and speculative_config.method == 'dflash':
         from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2
-        if is_dflash2(specdecode_config.model_config.hf_config):
+        draft_hf = specdecode_config.model_config.hf_config
+        adaptive = speculative_config.enable_adaptive_verification
+        if adaptive and not is_dflash2(draft_hf):
+            raise ValueError('Adaptive verification requires a DFlash2DraftModel checkpoint.')
+        if is_dflash2(draft_hf):
+            specdecode_config.enable_adaptive_verification = adaptive
             if engine_config.empty_init:
                 raise ValueError('DFlash2 does not support empty_init: live weight loading is not supported.')
             from lmdeploy.pytorch.backends.cuda.attention import _enable_fa3

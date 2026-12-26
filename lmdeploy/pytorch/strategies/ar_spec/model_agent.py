@@ -11,6 +11,7 @@ from lmdeploy.pytorch.distributed import DistContext
 from lmdeploy.pytorch.engine.logits_process import SamplingInputs
 from lmdeploy.pytorch.messages import SchedulerSequence
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta
+from lmdeploy.pytorch.spec_decode.packed_verification import DraftConfidence, VerificationLayout
 from lmdeploy.pytorch.spec_decode.proposal import CandidateProposal
 
 from ..ar.model_agent import ARStoppingCriteria
@@ -33,12 +34,19 @@ class ARSpecExtraInputs(ExtraInputs):
 
     # Owner-rank only; worker state, never a scheduler output.
     proposal: CandidateProposal | None = None
+    # The owner retains confidence with each proposal. The layout only
+    # describes this round, and must not survive a merge or reindex.
+    draft_features: torch.Tensor | None = None
+    draft_confidence: DraftConfidence | None = None
+    verification_layout: VerificationLayout | None = None
 
     # draft model outputs
     output_draft_token_ids: torch.Tensor = None
     num_rejected_tokens: torch.Tensor = None
     output_token_ids: torch.Tensor = None
     logprobs: Any = None
+    # Owner-only matchers resolved before the AV vote, consumed in this round.
+    verification_processors: dict | None = None
 
     def __repr__(self):
         return (f'ARSpecExtraInputs(next_token_ids={self.next_token_ids}, '
@@ -48,8 +56,11 @@ class ARSpecExtraInputs(ExtraInputs):
                 f'output_token_ids={self.output_token_ids})')
 
     def broadcast(self, src: int, group, async_op=False):
-        dist.broadcast(self.last_token_indices, src=src, group=group, async_op=async_op)
-        dist.broadcast(self.output_token_ids, src=src, group=group, async_op=async_op)
+        # Gloo does not guarantee that waiting for the final collective
+        # fences earlier work. CUDA broadcasts use one ordered NCCL stream.
+        ordered = async_op and self.output_token_ids.is_cuda
+        dist.broadcast(self.last_token_indices, src=src, group=group, async_op=ordered)
+        dist.broadcast(self.output_token_ids, src=src, group=group, async_op=ordered)
         handle = dist.broadcast(self.num_rejected_tokens, src=src, group=group, async_op=async_op)
         return handle
 
@@ -66,22 +77,31 @@ class ARSpecExtraInputs(ExtraInputs):
         if (self.proposal is None) != (other.proposal is None):
             raise RuntimeError('Cannot merge DFlash2 proposal state with missing q.')
         proposal = self.proposal.merge(other.proposal) if self.proposal is not None else None
-        self.output_draft_token_ids = torch.cat([self.output_draft_token_ids, other.output_draft_token_ids], dim=0)
-        self.num_rejected_tokens = torch.cat([self.num_rejected_tokens, other.num_rejected_tokens], dim=0)
-        return ARSpecExtraInputs(output_draft_token_ids=self.output_draft_token_ids,
-                                 num_rejected_tokens=self.num_rejected_tokens, proposal=proposal)
+        features = None
+        confidence = None
+        if self.draft_features is not None:
+            features = torch.cat([self.draft_features, other.draft_features])
+        if self.draft_confidence is not None:
+            confidence = self.draft_confidence.merge(other.draft_confidence)
+        return ARSpecExtraInputs(
+            output_draft_token_ids=torch.cat([self.output_draft_token_ids, other.output_draft_token_ids]),
+            num_rejected_tokens=torch.cat([self.num_rejected_tokens, other.num_rejected_tokens]),
+            proposal=proposal, draft_features=features, draft_confidence=confidence)
 
     def update(self, delta: 'ModelInputsDelta'):
-        """Update stopping criteria."""
-        indices = delta.indices
-        output_draft_token_ids = self.output_draft_token_ids[indices]
-        num_rejected_tokens = self.num_rejected_tokens[indices]
-        output_token_ids=self.output_token_ids[indices] if self.output_token_ids is not None else None
-        return ARSpecExtraInputs(output_draft_token_ids=output_draft_token_ids,
-                                 num_rejected_tokens=num_rejected_tokens,
-                                 output_token_ids=output_token_ids,
-                                 proposal=self.proposal.select(indices) if self.proposal is not None else None,
-                                 )
+        """Reindex retained predictions with their request and conditional
+        proposal."""
+        return self.select_rows(delta.indices, getattr(delta, 'indice_cpu', None))
+
+    def select_rows(self, indices, cpu_indices=None):
+        return ARSpecExtraInputs(
+            output_draft_token_ids=self.output_draft_token_ids[indices],
+            num_rejected_tokens=self.num_rejected_tokens[indices],
+            output_token_ids=self.output_token_ids[indices] if self.output_token_ids is not None else None,
+            proposal=self.proposal.select(indices) if self.proposal is not None else None,
+            draft_features=self.draft_features[indices] if self.draft_features is not None else None,
+            draft_confidence=(self.draft_confidence.select(indices, cpu_indices)
+                              if self.draft_confidence is not None else None))
 
 
 @dataclass
@@ -174,7 +194,11 @@ class ARSpecModelAgentStrategy(ModelAgentStrategy):
                            model_outputs: dict[str, torch.Tensor], **kwargs) -> ARSpecExtraInputs:
         """Slice outputs."""
         target_logits = model_outputs['logits'][0]
+        # AV reads the detached proposal without modifying its tensors.
+        # Keep the normal clone behavior on the fixed-width path.
+        overrides = dict(proposal=extra_inputs.proposal) if extra_inputs.draft_confidence is not None else {}
         return extra_inputs.clone(
+            **overrides,
             target_hidden_states=model_outputs.get('hidden_states'),
             target_position_ids=model_outputs.get('position_ids', None),
             target_inputs_embeds=model_outputs.get('target_inputs_embeds', None),
@@ -235,7 +259,7 @@ class ARSpecModelAgentStrategy(ModelAgentStrategy):
         """Broadcast next token ids and extra inputs."""
         tp_gpu_group = dist_ctx.attn_tp_group.gpu_group
         rank = dist.get_global_rank(tp_gpu_group, 0)
-        dist.broadcast(next_token_ids, src=rank, group=tp_gpu_group, async_op=True)
+        dist.broadcast(next_token_ids, src=rank, group=tp_gpu_group, async_op=next_token_ids.is_cuda)
         handle = extra_inputs.broadcast(src=rank, group=tp_gpu_group, async_op=True)
         yield
         handle.wait()

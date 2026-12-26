@@ -74,7 +74,7 @@ class CandidateSelector(nn.Module):
                                               requires_grad=False)
         self.hidden_projection = nn.Linear(config.hidden_size, rank, bias=False, dtype=dtype, device=device)
 
-    def select(self, hidden, logits, anchor_ids, temperature, is_greedy, seeds=None, offsets=None):
+    def select(self, hidden, logits, anchor_ids, temperature, is_greedy, seeds=None, offsets=None, *, adaptive=False):
         """Select a conditional token path and retain its exact proposal
         probabilities.
 
@@ -83,22 +83,28 @@ class CandidateSelector(nn.Module):
         path.
 
         Returns selected IDs (batch, steps), candidate IDs and conditional q (both batch, steps, top_k). Each step
-        conditions on the previous selection; greedy rows use point-mass q for verification.
+        conditions on the previous selection; greedy rows use point-mass q for verification. Adaptive verification also
+        receives the maximum-probability log odds before each draw, conditional on the preceding path.
         """
         # Sorted top-K gives a repeatable candidate-order tie rule. IDs are from
         # the global target logits API, not rank-local vocabulary shards.
         unary, candidates = logits.topk(self.top_k, dim=-1, sorted=True)
         if self.top_k == 1:
             # Conditional scores and RNG cannot change a singleton choice.
-            return candidates.squeeze(-1), candidates, torch.ones_like(unary, dtype=torch.float32)
+            result = candidates.squeeze(-1), candidates, torch.ones_like(unary, dtype=torch.float32)
+            if adaptive:
+                return (*result, self._confidence_feature(unary, temperature))
+            return result
         projected = self.hidden_projection(hidden)
         predecessor = anchor_ids
-        path, probabilities = [], []
+        path, probabilities, conditional = [], [], []
         for position in range(hidden.shape[1]):
             edge = torch.einsum('br,bkr->bk',
                                 F.embedding(predecessor, self.predecessor_codebook) * projected[:, position],
                                 F.embedding(candidates[:, position], self.successor_codebook))
             scores = unary[:, position] + edge
+            if adaptive:
+                conditional.append(scores)
             q = torch.softmax(scores.float() / temperature.clamp_min(1e-6)[:, None], dim=-1)
             greedy_index = scores.argmax(-1)
             if seeds is None:
@@ -106,7 +112,7 @@ class CandidateSelector(nn.Module):
                 sampled_index = (q / torch.empty_like(q).exponential_()).argmax(-1)
             else:
                 from lmdeploy.pytorch.nn.multinomial_sampling import multinomial_sampling
-                # Separate selector's random stream from target/bonus sampling.
+                # Keep the selector stream separate from target/bonus sampling.
                 sorted_q, order = q.sort(dim=-1, descending=True)
                 sampled_index = multinomial_sampling(sorted_q, seeds ^ 0xDFA52,
                                                        offsets * hidden.shape[1] + position, order)
@@ -116,7 +122,24 @@ class CandidateSelector(nn.Module):
             predecessor = candidates[:, position].gather(-1, index[:, None]).squeeze(-1)
             path.append(predecessor)
             probabilities.append(q)
-        return torch.stack(path, dim=1), candidates, torch.stack(probabilities, dim=1)
+        result = torch.stack(path, dim=1), candidates, torch.stack(probabilities, dim=1)
+        if adaptive:
+            return (*result, self._confidence_feature(torch.stack(conditional, dim=1), temperature))
+        return result
+
+    @staticmethod
+    def _confidence_feature(scores, temperature):
+        """Log odds of one maximum, retaining other ties in the denominator."""
+        # vLLM's acceptance estimator scales pre-sampling scores only for
+        # positive temperatures. The greedy point mass is never the feature.
+        scale = torch.where(temperature > 0, temperature, 1.)
+        scores = scores.float() / scale[:, None, None]
+        maximum, index = scores.max(dim=-1, keepdim=True)
+        # Never subtract from a rounded 1.0. For NaN, +inf and all -inf
+        # preserve an invalid marker so the fit can skip the observation.
+        other = (scores - maximum).exp().scatter_(-1, index, 0.).sum(dim=-1)
+        feature = -other.log().clamp(-40., 40.)
+        return feature.masked_fill(~maximum.squeeze(-1).isfinite(), float('nan'))
 
 
 class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
@@ -166,13 +189,15 @@ class DFlash2DraftModel(DFlashDraftModel):
         self.candidate_selector = CandidateSelector(config, dtype=dtype, device=device)
         self.selector_graphs = {}
 
-    def select_proposal(self, hidden, logits, anchor_ids, temperature, is_greedy, seeds=None, offsets=None):
+    def select_proposal(self, hidden, logits, anchor_ids, temperature, is_greedy, seeds=None, offsets=None,
+                        *, adaptive=False):
         """Use the smallest captured batch bucket that fits, or select
         eagerly."""
         for batch, graph in sorted(self.selector_graphs.items()):
-            if batch >= hidden.size(0) and graph.graph is not None:
+            if batch >= hidden.size(0) and graph.graph is not None and graph.adaptive == adaptive:
                 return graph.replay(hidden, logits, anchor_ids, temperature, is_greedy, seeds, offsets)
-        return self.candidate_selector.select(hidden, logits, anchor_ids, temperature, is_greedy, seeds, offsets)
+        return self.candidate_selector.select(hidden, logits, anchor_ids, temperature, is_greedy, seeds, offsets,
+                                              adaptive=adaptive)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         """Load one checkpoint shard, checking convolution and selector shapes.
@@ -228,9 +253,10 @@ class DFlash2SelectorGraph:
     """Shape-bucketed selector graph with replay inputs, not captured
     policies."""
 
-    def __init__(self, selector, batch, steps, hidden_size, vocab_size, dtype, logit_dtype, device):
+    def __init__(self, selector, batch, steps, hidden_size, vocab_size, dtype, logit_dtype, device, *, adaptive=False):
         """Allocate fixed-shape input and policy buffers for one selector graph
         bucket."""
+        self.adaptive = adaptive
         self.selector = selector
         self.hidden = torch.zeros(batch, steps, hidden_size, dtype=dtype, device=device)
         self.logits = torch.zeros(batch, steps, vocab_size, dtype=logit_dtype, device=device)
@@ -245,7 +271,7 @@ class DFlash2SelectorGraph:
         """Run selection using the graph-owned input and sampling-policy
         buffers."""
         return self.selector.select(self.hidden, self.logits, self.anchors, self.temperature, self.greedy,
-                                    self.seeds, self.offsets)
+                                    self.seeds, self.offsets, adaptive=self.adaptive)
 
     def capture(self):
         """Warm up selection on a side stream, then capture its CUDA graph."""
@@ -267,6 +293,8 @@ class DFlash2SelectorGraph:
         together; omitting them resets both RNG buffers to zero.
         """
         batch = hidden.size(0)
+        if hidden.size(1) != self.hidden.size(1) or logits.shape[:2] != hidden.shape[:2]:
+            raise ValueError('DFlash2 selector graph and proposal width differ.')
         self.hidden[:batch].copy_(hidden)
         self.logits[:batch].copy_(logits)
         self.anchors[:batch].copy_(anchors)

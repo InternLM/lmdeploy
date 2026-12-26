@@ -12,6 +12,7 @@ from ...model_inputs import ModelInputs, step_ctx_manager
 from ...strategies.ar_spec.model_agent import ARSpecExtraInputs
 from ..block_parallel import context_inputs as prepare_context_inputs
 from ..block_parallel import prepare_query
+from ..packed_verification import PackedVerification, median_latency
 from ..proposal import CandidateProposal
 from .base import (
     SPEC_PROPOSERS,
@@ -118,6 +119,11 @@ class DFlash(BaseSpecProposer):
             return None
         query_inputs = self._build_query_inputs(inputs, context_lengths, extra_inputs.next_token_ids,
                                                 query_start_positions=query_start_positions)
+        if self.specdecode_config.enable_adaptive_verification:
+            # Apply the history to the final query, before DP discards dummy
+            # rows. Its width already includes the anchor.
+            query_inputs = PackedVerification.profile_kv(query_inputs, cache_engine.cache_config,
+                                                         self.specdecode_config.model_config)
         return prepare_query(self, query_inputs, cache_engine)
 
     def _draft_model(self):
@@ -252,6 +258,24 @@ class DFlash(BaseSpecProposer):
         target_hidden = self._flatten_target_hidden(extra_inputs)
         context_lengths = self._context_lengths(model_inputs, extra_inputs)
         if model_inputs.is_decoding:
+            layout = getattr(extra_inputs, 'verification_layout', None)
+            if layout is not None:
+                # The target produced no hidden states for unverified
+                # suffixes. Materialize precisely the packed query ranges;
+                # rejected trial KV is hidden by the committed history.
+                context_inputs = model_inputs.clone(
+                    input_ids=(layout.context_ids if layout.context_ids is not None
+                               else layout.pack_tokens(model_inputs.input_ids)),
+                    seq_length=(layout.context_lengths if layout.context_lengths is not None else layout.verified + 1),
+                    is_decoding=False,
+                    target_hidden_states=None,
+                    target_inputs_embeds=None,
+                    state_offsets=None,
+                    ssm_state_meta=None,
+                    ssm_prefill_meta=None,
+                    ssm_source_state_ids=None)
+                starts = self._query_start_positions(model_inputs, context_lengths)
+                return context_inputs, target_hidden, context_lengths, starts
             # The decode verifier always provides a fixed speculative block.
             # Avoid compacting per-row accepted prefixes with boolean indexing:
             # that lowers to aten::nonzero and forces cudaStreamSynchronize.
@@ -303,6 +327,43 @@ class DFlash(BaseSpecProposer):
         context_inputs, target_hidden, _, _ = self._prepare_context_materialization(model_inputs, extra_inputs)
         self._materialize_context(context_inputs, target_hidden, cache_engine)
 
+    def _project_masks(self, hidden_states, batch, length):
+        """Project only the mask positions, excluding the anchor of each
+        block."""
+        width = hidden_states.size(-1)
+        masks = hidden_states.reshape(batch, length + 1, width)[:, 1:].reshape(1, batch * length, width)
+        with record_function('dflash_shared_head'):
+            logits = self.get_logits(masks)[0]
+        return masks.view(batch, length, width), logits.reshape(batch, length, -1)
+
+    def profile_head(self, hidden_states, batch, length):
+        """Time the shared head and owner-only selection outside the draft
+        graph."""
+        owner = get_tp_world_rank('attn')[1] == 0
+        anchors = hidden_states.new_zeros(batch, dtype=torch.long)
+        temperature = hidden_states.new_ones(batch, dtype=torch.float32)
+        greedy = hidden_states.new_ones(batch, dtype=torch.bool)
+
+        def project():
+            # The projection contains TP collectives even on non-owner ranks.
+            return self._project_masks(hidden_states, batch, length)
+
+        project()
+        projection = median_latency(project)
+        # Keep just one set of logits alive during selector profiling.
+        masks, logits = project()
+        if not owner:
+            return projection, 0.
+
+        # Selection runs after trimming the EP padding to the local batch.
+        def select():
+            self._draft_model().select_proposal(
+                masks, logits, anchors, temperature, greedy, anchors, anchors,
+                adaptive=self.specdecode_config.enable_adaptive_verification)
+
+        select()
+        return projection, median_latency(select)
+
     async def propose_block(
         self,
         model_inputs: ModelInputs,
@@ -330,30 +391,25 @@ class DFlash(BaseSpecProposer):
         query_inputs = prepare_query(self, query_inputs, cache_engine)
         with record_function('dflash_query_forward'):
             outputs = self._forward(query_inputs, cache_engine=cache_engine)
-        hidden_states = outputs['hidden_states']
-        if hidden_states.dim() == 3:
-            hidden_states = hidden_states[0]
-
         batch_size = query_inputs.seq_length.numel()
-        query_len = self.num_speculative_tokens + 1
-        hidden_size = hidden_states.size(-1)
-        mask_hidden_states = hidden_states.reshape(batch_size, query_len, hidden_size)[:, 1:].reshape(
-            1, batch_size * self.num_speculative_tokens, hidden_size)
-        with record_function('dflash_shared_head'):
-            logits = self.get_logits(mask_hidden_states)[0]
-        # All participants finish the shared head before discarding padding.
+        length = self.num_speculative_tokens
+        # Both policies project the same EP-padded rows before discarding padding.
+        mask_hidden_states, logits = self._project_masks(outputs['hidden_states'], batch_size, length)
         # Inactive ranks never consume sampling policies or publish q.
         if not active:
-            return extra_inputs.next_token_ids.new_zeros(local_batch, self.num_speculative_tokens)
-        mask_hidden_states = mask_hidden_states.reshape(
-            batch_size, self.num_speculative_tokens, hidden_size)[:local_batch]
-        logits = logits.reshape(batch_size, self.num_speculative_tokens, -1)[:local_batch]
+            return extra_inputs.next_token_ids.new_zeros(local_batch, length)
+        mask_hidden_states = mask_hidden_states[:local_batch]
+        logits = logits[:local_batch]
         batch_size = local_batch
         draft_model = self._draft_model()
         if hasattr(draft_model, 'select_proposal'):
             # get_logits above MUST run on all ranks for ParallelLMHead collectives.
             if get_tp_world_rank('attn')[1] != 0:
-                return extra_inputs.next_token_ids.new_zeros(batch_size, self.num_speculative_tokens)
+                if self.specdecode_config.enable_adaptive_verification:
+                    # Only the owner fits acceptance. Peers only need a
+                    # shape-compatible placeholder through merges/reindex.
+                    extra_inputs.draft_features = logits.new_zeros((batch_size, length), dtype=torch.float32)
+                return extra_inputs.next_token_ids.new_zeros(batch_size, length)
             if sampling_inputs is None:
                 raise RuntimeError('DFlash2 selector requires owner-rank sampling policy.')
             if sampling_inputs.sequence_ids is None:
@@ -368,18 +424,24 @@ class DFlash(BaseSpecProposer):
             else:
                 greedy = torch.zeros(batch_size, device=logits.device, dtype=torch.bool)
             with record_function('dflash2_selector'):
-                draft_token_ids, candidates, probs = draft_model.select_proposal(
-                    mask_hidden_states.reshape(batch_size, self.num_speculative_tokens, hidden_size),
-                    logits.reshape(batch_size, self.num_speculative_tokens, -1),
+                adaptive = self.specdecode_config.enable_adaptive_verification
+                selected = draft_model.select_proposal(
+                    mask_hidden_states, logits,
                     extra_inputs.next_token_ids, temperature, greedy,
-                    sampling_inputs.random_seeds, sampling_inputs.random_offsets)
+                    sampling_inputs.random_seeds, sampling_inputs.random_offsets, adaptive=adaptive)
+                draft_token_ids, candidates, probs = selected[:3]
+                if adaptive:
+                    # Like vLLM, score each conditional distribution before
+                    # that position's draw. Prefix allocation may use these
+                    # current scores; the host total uses only stale scores.
+                    extra_inputs.draft_features = selected[3]
             extra_inputs.proposal = CandidateProposal(
                 candidates, probs, draft_token_ids.clone(), extra_inputs.next_token_ids.clone(),
                 query_inputs.history_lengths[:local_batch].clone(),
                 torch.full((batch_size,), not model_inputs.is_dummy, device=logits.device, dtype=torch.bool),
                 sequence_ids=sampling_inputs.sequence_ids.clone())
             return draft_token_ids
-        draft_token_ids = logits.argmax(dim=-1).view(batch_size, self.num_speculative_tokens)
+        draft_token_ids = logits.argmax(dim=-1).view(batch_size, length)
         return draft_token_ids[:local_batch]
 
     async def propose(self,
@@ -393,10 +455,13 @@ class DFlash(BaseSpecProposer):
         orig_processors = self.guided_helper.get_processors(
             sampling_inputs.session_ctx if sampling_inputs else None,
             sampling_inputs.response_formats if sampling_inputs else None)
-        if orig_processors:
+        # AV reserves the guided rows on the target. Keep the draft's
+        # proposal distribution intact for rejection sampling.
+        if orig_processors and not self.specdecode_config.enable_adaptive_verification:
             raise NotImplementedError('DFlash guided decoding is not implemented yet.')
 
         extra_inputs.proposal = None
+        extra_inputs.draft_features = None
         plan = model_inputs.dp_meta.block_plan if model_inputs.dp_meta is not None else None
         skip_query = (not plan.run_query if plan is not None else
                       model_inputs.is_dummy or (model_inputs.is_chunk and not model_inputs.is_last_chunk))
@@ -410,6 +475,7 @@ class DFlash(BaseSpecProposer):
 
         return ARSpecExtraInputs(
             output_draft_token_ids=output_draft_ids,
+            draft_features=extra_inputs.draft_features,
             next_token_ids=extra_inputs.next_token_ids,
             num_rejected_tokens=extra_inputs.num_rejected_tokens,
             output_token_ids=extra_inputs.output_token_ids,

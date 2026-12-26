@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -26,6 +27,7 @@ from ..strategies.ar_spec.model_agent import ARSpecExtraInputs
 from ..strategies.base.model_agent import ExtraInputs
 from .base import BaseSpecModelAgent
 from .guided_spec_helper import GuidedSpecHelper
+from .packed_verification import PackedVerification
 from .proposers.base import (
     ProposalContext,
     ProposalMethod,
@@ -50,7 +52,7 @@ _GLOBAL_FIELDS = frozenset({
 })
 
 
-def _expand_sampling_inputs(sampling_inputs: SamplingInputs, num_tokens: int) -> SamplingInputs:
+def _expand_sampling_inputs(sampling_inputs: SamplingInputs, num_tokens: int, layout=None) -> SamplingInputs:
     """Expand per-batch SamplingInputs to per-token by repeating each batch
     element num_tokens times via repeat_interleave.
 
@@ -61,15 +63,26 @@ def _expand_sampling_inputs(sampling_inputs: SamplingInputs, num_tokens: int) ->
     Returns:
         New SamplingInputs with batch_size * num_tokens elements.
     """
-    if num_tokens == 1:
+    if num_tokens == 1 or (layout is not None and layout.anchors_only):
         return sampling_inputs
 
     from dataclasses import fields
+    # Only the internal processor fallback needs host row indices. Never
+    # synchronize on the device layout for ordinary AV requests.
+    host_rows = layout.rows.tolist() if layout is not None and layout.full_rows else None
     out_dict = {}
     for f in fields(sampling_inputs):
         k = f.name
         v = getattr(sampling_inputs, k)
         if isinstance(v, torch.Tensor):
+            if layout is not None:
+                v = v.index_select(0, layout.rows)
+                if k == 'random_offsets':
+                    v = v + layout.columns
+                elif k == 'num_ignore_eos':
+                    v = v - layout.columns
+                out_dict[k] = v
+                continue
             v = v.repeat_interleave(num_tokens, dim=0)
             if k == 'random_offsets':
                 # Each token position needs a different offset for
@@ -81,12 +94,15 @@ def _expand_sampling_inputs(sampling_inputs: SamplingInputs, num_tokens: int) ->
         elif k in _SCALAR_FIELDS or k in _GLOBAL_FIELDS:
             pass
         elif isinstance(v, np.ndarray) and v.ndim >= 1 and v.shape[0] == sampling_inputs.batch_size:
-            v = np.repeat(v, num_tokens, axis=0)
+            v = np.repeat(v, num_tokens, axis=0) if host_rows is None else v[host_rows]
         elif isinstance(v, (list, tuple)) and len(v) == sampling_inputs.batch_size:
-            v = type(v)(_item for elem in v for _item in [elem] * num_tokens)
+            if host_rows is None:
+                v = type(v)(_item for elem in v for _item in [elem] * num_tokens)
+            else:
+                v = type(v)(v[i] for i in host_rows)
         out_dict[k] = v
 
-    out_dict['batch_size'] = sampling_inputs.batch_size * num_tokens
+    out_dict['batch_size'] = layout.rows.numel() if layout is not None else sampling_inputs.batch_size * num_tokens
     return SamplingInputs(**out_dict)
 
 
@@ -117,6 +133,8 @@ class SpecModelAgent(BaseSpecModelAgent):
         self.rejection_sampler = RejectionSampler(backend_config.device_type)
         self.proposer = build_specdecode_proposer(specdecode_config, device=device)
         self.proposer.model_loader_extra_config = backend_config.model_loader_extra_config
+        if specdecode_config.enable_adaptive_verification:
+            self.packed_verification = PackedVerification(self.num_spec_tokens + 1)
         self.proposer.guided_helper = self.guided_helper
 
         # make dummy meta
@@ -198,7 +216,7 @@ class SpecModelAgent(BaseSpecModelAgent):
                                 draft.candidate_selector, batch, self.num_spec_tokens, self.model_config.hidden_size,
                                 self.model_config.vocab_size, self.model_config.dtype,
                                 target_model.lm_head.weight.dtype,
-                                self.device)
+                                self.device, adaptive=self.specdecode_config.enable_adaptive_verification)
 
     def build_graph_runner(self):
         """Build graph runner."""
@@ -317,6 +335,33 @@ class SpecModelAgent(BaseSpecModelAgent):
         )
         return new_model_inputs, new_extra_inputs
 
+    def _guided_processors(self, sampling_inputs):
+        self.guided_helper.cleanup_sessions(sampling_inputs.session_to_cleanup)
+        return self.guided_helper.get_processors(sampling_inputs.session_ctx, sampling_inputs.response_formats)
+
+    async def prepare_verification(self, target, inputs, extra, stopping, delta, sampling_inputs):
+        """Prepare a target call and retain its request layout through
+        feedback."""
+        # An aborted chunked prefill can leave a delta before any decode state exists.
+        if delta is not None and target.step_inputs.extra_inputs is not None:
+            confidence = target.step_inputs.extra_inputs.draft_confidence
+            if confidence is not None:
+                await confidence.wait_ready()
+        full_rows = ()
+        if target.need_output and inputs.is_decoding and not inputs.is_dummy and sampling_inputs is not None:
+            # Public DFlash2 admission rejects processors. Protect internal
+            # callers before voting, without disabling AV for other requests.
+            guided = extra.verification_processors = self._guided_processors(sampling_inputs)
+            processors = sampling_inputs.logits_processors or ()
+            if guided or any(processors):
+                rows = set(guided)
+                rows.update(i for i, custom in enumerate(processors) if custom)
+                full_rows = tuple(sorted(rows))
+        plan = self.packed_verification.prepare(target, inputs, extra, stopping, full_rows=full_rows)
+        if target.dist_config.dp == 1:
+            inputs = plan.pack(inputs, local=True)
+        return plan, inputs
+
     async def _rejection_sampling(self, model_inputs: ModelInputs, extra_inputs: ARSpecExtraInputs,
                                   sampling_inputs: SamplingInputs):
         """Do rejection sampling."""
@@ -360,12 +405,20 @@ class SpecModelAgent(BaseSpecModelAgent):
                 )
             return new_extra_inputs
 
-        num_expand_sampling = 1 if not model_inputs.is_decoding else self.num_spec_tokens + 1
-        expanded_sampling_inputs = _expand_sampling_inputs(sampling_inputs, num_expand_sampling)
+        num_expand_sampling = self.num_spec_tokens + 1 if model_inputs.is_decoding else 1
         guided_helper = self.guided_helper
-        guided_helper.cleanup_sessions(sampling_inputs.session_to_cleanup)
-        guided_processors = guided_helper.get_processors(
-            sampling_inputs.session_ctx, sampling_inputs.response_formats)
+        guided_processors = extra_inputs.verification_processors
+        if guided_processors is None:
+            guided_processors = self._guided_processors(sampling_inputs)
+        layout = extra_inputs.verification_layout
+        if layout is not None and layout.full:
+            layout = None
+        packed = layout is not None
+        if packed and (guided_processors or any(sampling_inputs.logits_processors or ())):
+            assert all(i in layout.full_rows for i in guided_processors)
+            assert all(not custom or i in layout.full_rows
+                       for i, custom in enumerate(sampling_inputs.logits_processors or ()))
+        expanded_sampling_inputs = _expand_sampling_inputs(sampling_inputs, num_expand_sampling, layout)
 
         if model_inputs.is_decoding:
             if guided_processors:
@@ -374,7 +427,7 @@ class SpecModelAgent(BaseSpecModelAgent):
                 processed_logits, raw_logprobs = await self._guided_spec_logits_process(
                     target_logits, expanded_sampling_inputs, guided_helper,
                     guided_processors, batch_size, num_expand_sampling,
-                    draft_token_ids=extra_inputs.output_draft_token_ids)
+                    draft_token_ids=extra_inputs.output_draft_token_ids, layout=layout)
             else:
                 logits_processor = FusedLogitsProcessor(
                     expanded_sampling_inputs,
@@ -382,13 +435,18 @@ class SpecModelAgent(BaseSpecModelAgent):
                 )
                 processed_logits, raw_logprobs = await logits_processor(target_logits)
 
-            processed_logits = processed_logits.view(batch_size, num_expand_sampling, -1)
             sampler_kwargs = {}
+            if not packed:
+                processed_logits = processed_logits.view(batch_size, num_expand_sampling, -1)
+            else:
+                sampler_kwargs.update(layout=layout, request_inputs=sampling_inputs)
+                if raw_logprobs is not None:
+                    raw_logprobs = raw_logprobs.index_select(0, layout.restore.flatten())
             if extra_inputs.proposal is not None:
                 extra_inputs.proposal.validate(extra_inputs.output_draft_token_ids,
                                               model_inputs.input_ids.reshape(batch_size, -1),
                                               model_inputs.history_lengths, sampling_inputs.sequence_ids)
-                if expanded_sampling_inputs.max_top_k != 1:
+                if expanded_sampling_inputs.max_top_k != 1 and not (packed and layout.anchors_only):
                     sampler_kwargs['draft_probs'] = extra_inputs.proposal.dense(
                         processed_logits.size(-1), getattr(self, '_draft_probs_scratch', None))
             else:
@@ -420,16 +478,21 @@ class SpecModelAgent(BaseSpecModelAgent):
             # the decode path) to keep accept_token in asyncio.to_thread and
             # avoid the double-accept bug that occurs when
             # FusedLogitsProcessor.sampling() also calls accept_token.
-            logits_processor = FusedLogitsProcessor(
-                expanded_sampling_inputs,
-                logprobs_mode=self.misc_config.logprobs_mode,
-            )
             if model_inputs.is_chunk and not model_inputs.is_last_chunk:
                 # dummy output, no need to sampling or compute logprobs for non-last chunk
                 next_token_ids = num_rejected_tokens
                 output_token_ids = num_rejected_tokens.unsqueeze(-1)
                 raw_logprobs = None
             else:
+                if sampling_inputs.random_seeds is not None and self.specdecode_config.enable_adaptive_verification:
+                    # Keep prefill distinct from the decode bonus and DFlash2
+                    # selector (0xDFA52). The proposer still needs the base key.
+                    expanded_sampling_inputs = replace(
+                        sampling_inputs, random_seeds=sampling_inputs.random_seeds ^ 0x505246)
+                logits_processor = FusedLogitsProcessor(
+                    expanded_sampling_inputs,
+                    logprobs_mode=self.misc_config.logprobs_mode,
+                )
                 bonus_logits, raw_logprobs = await logits_processor(target_logits)
                 # Apply guided bitmask (no fork needed — single position)
                 guided_bitmask = await guided_helper.prepare_bitmask(bonus_logits, guided_processors)
@@ -456,6 +519,7 @@ class SpecModelAgent(BaseSpecModelAgent):
             target_logits=None,  # clear for next step
             logprobs=logprobs,
             proposal=None,  # consumed; proposer must publish a fresh distribution
+            verification_processors=None,
         )
         return new_extra_inputs
 
@@ -468,6 +532,7 @@ class SpecModelAgent(BaseSpecModelAgent):
         batch_size: int,
         num_expand: int,
         draft_token_ids: torch.LongTensor,
+        layout=None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Apply position-serial grammar mask to target logits for spec decode.
 
@@ -486,11 +551,13 @@ class SpecModelAgent(BaseSpecModelAgent):
         if not guided_processors:
             return scores, raw_logprobs
 
-        scores_3d = scores.view(batch_size, num_expand, -1)
+        scores_3d = scores.view(batch_size, num_expand, -1) if layout is None else scores[layout.restore]
         await guided_helper.apply_serial_bitmask(
             scores_3d, guided_processors, draft_token_ids, self.num_spec_tokens)
 
         scores = scores_3d.view(batch_size * num_expand, -1)
+        if layout is not None:
+            scores = scores.index_select(0, layout.flat_indices)
         return scores, raw_logprobs
 
     def _forward_impl(self, inputs: ModelInputs):
@@ -644,6 +711,9 @@ class SpecModelAgent(BaseSpecModelAgent):
                 dist.barrier(group=self.draft_dist_ctx.cpu_group)
 
             capture_batch_sizes = self.proposer.model.get_capture_batch_sizes()
+            adaptive = self.specdecode_config.enable_adaptive_verification
+            if adaptive and not capture_batch_sizes:
+                capture_batch_sizes = {1, max_batches}
             capture_batch_sizes = sorted(capture_batch_sizes, reverse=True)
 
             def _make_dummy(batch_size: int,
@@ -679,6 +749,28 @@ class SpecModelAgent(BaseSpecModelAgent):
                     else:
                         execution = f'CUDA graph buckets {sorted(selector_graphs)}' if selector_graphs else 'eager'
                     logger.info('DFlash2 selector execution: %s', execution)
+                if adaptive:
+                    from .packed_verification import median_latency
+                    self.context_costs = {}
+                    self.projection_costs = {}
+                    self.selector_costs = {}
+                    self.profile_costs = {}
+                    self.mixed_profile_costs = {}
+                    hidden_size = self.proposer.get_target_hidden_size(target_model_config)
+                    width = self.num_spec_tokens + 1
+                    for batch in capture_batch_sizes:
+                        # Context KV writes are local and scale with the
+                        # verified rows, unlike the padded draft query.
+                        for length in (1, width):
+                            inputs = _make_dummy(batch, True, length, hidden_size)
+                            # Dummy page tables alias page zero on every row.
+                            inputs = PackedVerification.profile_kv(inputs, cache_engine.cache_config,
+                                                                   self.specdecode_config.model_config)
+                            extra = ARSpecExtraInputs(next_token_ids=inputs.input_ids.new_zeros(batch),
+                                                      target_hidden_states=inputs.target_hidden_states)
+                            fn = partial(self.proposer.materialize_context, inputs, extra, cache_engine)
+                            fn()
+                            self.context_costs[batch, length] = median_latency(fn)
                 for case in warmup_plan.cases:
                     inputs = _make_dummy(case.batch_size,
                                          is_decoding=case.is_decoding,
@@ -687,7 +779,21 @@ class SpecModelAgent(BaseSpecModelAgent):
                     self._build_warmup_dp_meta(inputs)
                     forward_inputs = self.proposer.prepare_warmup_forward(inputs, cache_engine)
                     if forward_inputs is not None:
-                        self._forward_impl(forward_inputs)
+                        out = self._forward_impl(forward_inputs)
+                        if adaptive and case.is_decoding:
+                            key = case.batch_size, case.max_q_seqlen
+                            self.profile_costs[key] = median_latency(partial(self._forward_impl, forward_inputs))
+                            self.projection_costs[key], self.selector_costs[key] = self.proposer.profile_head(
+                                out['hidden_states'], case.batch_size, case.max_q_seqlen - 1)
+                            if forward_inputs.dp_meta is not None:
+                                # A mixed round keeps the draft query local to
+                                # decode but bypasses global decode replay.
+                                meta = replace(forward_inputs.dp_meta, dp_is_decoding=False)
+                                mixed = forward_inputs.clone(dp_meta=meta)
+                                run_mixed = partial(self._forward_impl, mixed)
+                                run_mixed()
+                                self.mixed_profile_costs[key] = median_latency(run_mixed)
+                        del out
                     torch.cuda.synchronize()
                 return
 
@@ -724,6 +830,8 @@ class SpecModelAgent(BaseSpecModelAgent):
 
     def reset_graph_runner(self):
         """Reset graph runner."""
+        if self.packed_verification is not None:
+            self.packed_verification.reset()
         with self.draft_context():
             if hasattr(self.proposer, '_draft_model'):
                 for graph in getattr(self.proposer._draft_model(), 'selector_graphs', {}).values():

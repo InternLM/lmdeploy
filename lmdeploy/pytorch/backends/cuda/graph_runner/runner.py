@@ -137,6 +137,7 @@ class CUDAGraphRunner(GraphRunner):
 
         self._full_graph_pool_handle = torch.cuda.graph_pool_handle()
         self._full_graph_runners: dict[Any, CUDASingleGraphRunner] = {}
+        self._packed_block_offsets: torch.Tensor | None = None
 
         self._piecewise_graph_manager = _make_piecewise_graph_manager(model, model_config, cache_config,
                                                                       backend_config)
@@ -181,12 +182,17 @@ class CUDAGraphRunner(GraphRunner):
         meta = self.get_meta()
         enable_microbatch = get_step_ctx_manager().current_context().enable_microbatch
         query_len = input_ids.size(1) // batch_size
-        if meta.padding_batch_size is None:
+        packed = context.packed_q_lengths is not None
+        if packed:
+            state_batches, batch_size = context.packed_graph_shape
+        elif meta.padding_batch_size is None:
             batch_size = self._get_capture_tokens(batch_size)
         else:
             batch_size = self._get_capture_tokens(meta.padding_batch_size)
         graph_key = (batch_size, is_decoding, enable_microbatch, query_len)
         graph_key += self.model.get_cudagraph_extra_key(**kwargs)
+        if packed:
+            graph_key += ('packed', state_batches)
         return graph_key
 
     def _prepare_inputs(self, **kwargs):
@@ -266,6 +272,16 @@ class CUDAGraphRunner(GraphRunner):
             model_config=self.model_config,
             device=self.device,
         )
+        context = self.ctx_mgr.current_context()
+        if context.packed_q_lengths is not None:
+            runner.meta.packed_state_batches = graph_key[-1]
+            # Packed graphs share the forward stream. Each replay refills its entire
+            # block table, including padding, before any captured kernel reads it.
+            if self._packed_block_offsets is None:
+                rows = self.cache_config.max_batches * context.ssm_state_meta.output_state_ids.size(1)
+                self._packed_block_offsets = torch.zeros((rows, self.num_blocks), dtype=torch.int32,
+                                                         device=self.device)
+            runner.meta.packed_block_offsets = self._packed_block_offsets.narrow(0, 0, runner.meta.max_batchs)
         output = runner.capture(**kwargs)
         self._full_graph_runners[graph_key] = runner
         logger.info('CUDA graph capture end: model=%s rank=%d key=%s elapsed_ms=%.3f',
@@ -320,6 +336,7 @@ class CUDAGraphRunner(GraphRunner):
         """Remove all graphs to prevent hanging on exit."""
         super().reset()
         self._full_graph_runners.clear()
+        self._packed_block_offsets = None
         if self._piecewise_graph_manager is not None:
             self._piecewise_graph_manager.reset()
         _destroy_deepep_buffer()
@@ -335,7 +352,10 @@ class CUDAGraphRunner(GraphRunner):
             padding_batch_size = meta.padding_batch_size
             batch_size = inputs.seq_length.size(0)
             query_len = inputs.input_ids.numel() // batch_size
-            tp_size = self._get_capture_tokens(padding_batch_size) * query_len
+            if inputs.packed_q_lengths is not None:
+                _, tp_size = inputs.packed_graph_shape
+            else:
+                tp_size = self._get_capture_tokens(padding_batch_size) * query_len
             dp_meta.sync_tp_size(tp_size)
         return inputs
 

@@ -46,18 +46,19 @@ def test_get_proposal_method_without_rank_local_dependency(monkeypatch, method, 
     assert agent.get_proposal_method() == expected
 
 
-@pytest.mark.parametrize('policy', ['greedy', 'sampled', 'mixed'])
+@pytest.mark.parametrize('policy', ['greedy', 'sampled', 'mixed', 'unrestricted'])
 @pytest.mark.parametrize('proposal_mode', ['legacy', 'valid', 'missing', 'stale'])
-def test_rejection_sampling_delegates_complete_logits(monkeypatch, proposal_mode, policy):
+@pytest.mark.parametrize('adaptive', [False, True])
+def test_rejection_sampling_delegates_complete_logits(monkeypatch, proposal_mode, policy, adaptive):
     """The agent delegates routing and bonus sampling to RejectionSampler."""
-    batch_size = 2
+    batch_size = 4 if adaptive else 2
     num_spec_tokens = 2
     num_positions = num_spec_tokens + 1
     vocab_size = 16
     expected_target_ids = torch.tensor([
         [3, 4, 5],
         [6, 7, 8],
-    ])
+    ]).repeat(batch_size // 2, 1)
     target_logits = torch.full(
         (batch_size * num_positions, vocab_size),
         -100.0,
@@ -137,11 +138,14 @@ def test_rejection_sampling_delegates_complete_logits(monkeypatch, proposal_mode
     extra_inputs = ARSpecExtraInputs(
         target_logits=target_logits,
         output_draft_token_ids=draft_token_ids,
+        draft_confidence=SimpleNamespace() if adaptive else None,
     )
     sampling_inputs = SamplingInputs(max_top_k=1 if policy == 'greedy' else 4, batch_size=batch_size,
                                      top_k=torch.tensor([1 if policy != 'sampled' else 4,
-                                                         1 if policy == 'greedy' else 4]),
+                                                         1 if policy == 'greedy' else 4]).repeat(batch_size // 2),
                                      has_greedy=policy != 'sampled')
+    if policy == 'unrestricted':
+        sampling_inputs = SamplingInputs(max_top_k=0, batch_size=batch_size)
     if proposal_mode != 'legacy':
         from lmdeploy.pytorch.spec_decode.proposal import CandidateProposal
         agent.specdecode_config.model_config = SimpleNamespace(hf_config=SimpleNamespace(
@@ -795,6 +799,7 @@ def test_spec_model_agent_warmup_adds_dp_meta_for_draft_capture(monkeypatch):
 
     agent._forward_impl = forward_impl
 
+    agent.specdecode_config = SimpleNamespace(enable_adaptive_verification=False)
     agent.warmup(max_batches=4, target_model_config=SimpleNamespace())
 
     assert barrier_calls == [cpu_group]
@@ -900,6 +905,7 @@ def test_dflash_diffusion_warmup_materializes_context_and_captures_only_block_qu
     agent._forward_impl = lambda inputs: forward_graph_keys.append(
         (inputs.seq_length.numel(), inputs.max_q_seqlen, inputs.dp_meta)) or {}
 
+    agent.specdecode_config = SimpleNamespace(enable_adaptive_verification=False)
     agent.warmup(max_batches=4, target_model_config=SimpleNamespace(hidden_size=4))
 
     assert inputs_strategy.calls == [(1, False, 8, 8), (4, True, 4, 8), (2, True, 4, 8)]
@@ -931,7 +937,7 @@ def test_proposal_warmup_plan_is_immutable_and_shape_only():
 def _make_dflash_proposer():
     return DFlash(
         SimpleNamespace(
-            mask_token_id=99,
+            enable_adaptive_verification=False, mask_token_id=99,
             target_layer_ids=(1, 5),
             num_speculative_tokens=3,
             model_config=None,
@@ -962,6 +968,7 @@ def test_dflash_proposer_hook_materializes_non_last_chunk_without_drafting(monke
     extra_inputs.target_inputs_embeds = torch.randn(1, 2, 4)
 
     agent = object.__new__(SpecModelAgent)
+    agent.packed_verification = None
     agent.num_spec_tokens = 3
     agent.rank = 0
     agent.guided_helper = GuidedSpecHelper()

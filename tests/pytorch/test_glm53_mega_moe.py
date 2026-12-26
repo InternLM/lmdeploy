@@ -21,6 +21,86 @@ def test_sm90_mega_moe_backend_is_passed_to_the_model_builder(backend, size):
     assert ConfigBuilder.build_backend_config(cfg).moe_backend == backend
 
 
+def test_sm90_mega_moe_dp4_tp2_keeps_whole_routed_experts():
+    cfg = PytorchEngineConfig(dp=4, ep=8, tp=2, moe_backend='deepgemm_mega_moe')
+    dist = ConfigBuilder.build_dist_config(cfg)
+    assert (dist.dp, dist.attn_tp, dist.ep, dist.moe_tp) == (4, 2, 8, 1)
+    with pytest.raises(ValueError, match='moe_tp_size=1'):
+        PytorchEngineConfig(dp=4, ep=8, tp=2, moe_tp_size=2, moe_backend='deepgemm_mega_moe')
+
+
+@pytest.mark.parametrize('counts,expected', [
+    ((8192,) * 8, 4096),
+    ((3,) * 8, 2),
+    ((1, 1, 0, 0, 0, 0, 0, 0), 1),
+    ((8, 8, 3, 3, 1, 1, 0, 0), 2),
+])
+def test_mega_prefill_hint_uses_post_tp_row_counts(monkeypatch, counts, expected):
+    from lmdeploy.pytorch.backends.cuda.moe import mega_moe
+
+    ctx = SimpleNamespace(dp_meta=DPMeta(dp_token_counts=counts))
+    monkeypatch.setattr(mega_moe, 'get_step_ctx_manager',
+                        lambda: SimpleNamespace(current_context=lambda: ctx))
+    monkeypatch.setattr(mega_moe, 'get_dist_manager', lambda: SimpleNamespace(
+        current_context=lambda: SimpleNamespace(dist_config=SimpleNamespace(attn_tp=2))))
+    runner = object.__new__(Sm90MegaMoE)
+    runner.capacity = 8192
+    runner.adaptive_block_m = True
+    assert runner._token_hint() == expected
+
+
+@pytest.mark.parametrize('rows', [0, 1, 7, 8])
+@pytest.mark.parametrize('rank', [0, 1])
+def test_sm90_mega_moe_uses_ordinary_ep_token_partition(monkeypatch, rows, rank):
+    """Exercise TP row ownership with a CPU provider/collective oracle."""
+    from lmdeploy.pytorch.backends.cuda.moe import ep_utils
+
+    group = object()
+    context = SimpleNamespace(dist_config=SimpleNamespace(attn_tp=2),
+                              attn_tp_group=SimpleNamespace(rank=rank, gpu_group=group))
+    monkeypatch.setattr(ep_utils, 'get_dist_manager',
+                        lambda: SimpleNamespace(current_context=lambda: context))
+    valid = max(0, rows - 1)
+    monkeypatch.setattr(ep_utils, 'mask_invalid_tokens', lambda ids: ids[valid:].fill_(-1))
+    hidden = torch.arange(rows * 2, dtype=torch.float32).reshape(rows, 2)
+    ids = torch.zeros((rows, 1), dtype=torch.int64)
+    routing_weights = torch.ones((rows, 1))
+    sizes = None if rows < 2 else [rows // 2 + rows % 2, rows // 2]
+    staged = {}
+
+    def stage(local_hidden, local_weights, local_ids, block):
+        staged.update(hidden=local_hidden, weights=local_weights, ids=local_ids)
+
+    def launch(result, *args, **kwargs):
+        result[:staged['hidden'].shape[0]].copy_(staged['hidden'] + 10)
+
+    def gather(outputs, local, *, group):
+        assert group is context.attn_tp_group.gpu_group
+        assert local.shape[0] == sizes[rank]
+        for output, expected in zip(outputs, (hidden + 10).split(sizes, dim=0)):
+            output.copy_(expected)
+
+    monkeypatch.setattr(ep_utils.dist, 'all_gather', gather)
+    runner = object.__new__(Sm90MegaMoE)
+    runner.capacity = 16
+    runner.hidden_size = 2
+    runner.adaptive_block_m = False
+    runner.shared_block_m = 1
+    runner.swiglu_limit = None
+    runner.workspace = object()
+    runner._token_hint = lambda: 16
+    runner.stage_inputs = stage
+    runner._launch = launch
+    output = runner(hidden, routing_weights, ids, ((None, None), (None, None)), (None, None))
+    torch.testing.assert_close(output, hidden + 10)
+    expected = hidden if sizes is None else hidden.split(sizes, dim=0)[rank]
+    torch.testing.assert_close(staged['hidden'], expected)
+    if sizes is not None:
+        expected_ids = torch.zeros_like(ids)
+        expected_ids[valid:] = -1
+        assert torch.equal(staged['ids'], expected_ids.split(sizes, dim=0)[rank])
+
+
 @pytest.mark.parametrize('change', [
     dict(dp=1), dict(dp=4), dict(ep=4), dict(dp=2, ep=2), dict(tp=2), dict(dp=4, ep=4, tp=2), dict(device_type='maca'),
 ])
