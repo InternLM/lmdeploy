@@ -12,6 +12,7 @@ from lmdeploy.serve.utils.server_utils import validate_json_request
 
 from ..adapter import (
     count_input_tokens,
+    enabled_tools,
     get_model_list,
     render_count_tools,
     resolve_thinking,
@@ -51,7 +52,7 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
                 template_kwargs = dict(template_kwargs or {}, reasoning_effort=reasoning_effort)
             messages = to_lmdeploy_messages(request, merge_inline_system=merge_inline_system)
             tools = render_count_tools(getattr(server_context, 'response_parser_cls', None),
-                                       to_openai_tools(request.tools))
+                                       to_openai_tools(enabled_tools(request)))
             input_tokens = count_input_tokens(
                 server_context.async_engine,
                 messages,

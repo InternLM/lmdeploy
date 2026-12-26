@@ -636,6 +636,7 @@ def test_messages_count_tokens_combines_tools_and_thinking(hf_media_template):
     with_tools = count(tools=[SEARCH_TOOL], thinking={'type': 'enabled'})
     with_both = count(tools=[SEARCH_TOOL], thinking={'type': 'disabled'})
 
+    assert count(tools=[SEARCH_TOOL], tool_choice={'type': 'none'}, thinking={'type': 'enabled'}) == plain
     assert with_tools > plain
     assert no_thinking > plain  # a disabled think block is rendered, not dropped
     # each switch contributes the same amount whatever the other one is
@@ -778,6 +779,15 @@ def test_messages_tools_require_tool_parser():
 
     assert response.status_code == 400
     assert '--tool-call-parser' in response.json()['error']['message']
+
+
+@pytest.mark.parametrize('choice', ['none', {'type': 'none'}])
+def test_messages_disabled_tools_do_not_require_tool_parser(choice):
+    client, context = _make_client(return_context=True)
+    response = _post_messages(client, tools=[SEARCH_TOOL], tool_choice=choice)
+
+    assert response.status_code == 200
+    assert context.async_engine.preprocess_calls[-1][1]['tools'] is None
 
 
 @pytest.mark.parametrize('tool_choice', ['any', {'type': 'any'}])
@@ -1443,17 +1453,16 @@ def test_messages_image_data_preserves_input_ids_in_multimodal_content():
     assert kwargs['input_ids'] is None
 
 
-@pytest.mark.parametrize('stream', [False, True])
-@pytest.mark.parametrize('choice', [{'type': 'auto'}, {'type': 'tool', 'name': 'search'}])
-def test_messages_raw_tokens_preserve_tool_parsing(stream, choice):
+@pytest.fixture
+def search_tool_output():
     class Parser(BaseResponseParser):
         tool_parser_cls = Qwen3CoderToolParser
 
     context = _FakeServerContext(response_parser_cls=Parser)
+    fragments = ['<tool_call><function=search>', '<parameter=query>hi</parameter>',
+                 '</function></tool_call>']
 
     async def generate(*args, **kwargs):
-        fragments = ['<tool_call><function=search>', '<parameter=query>hi</parameter>',
-                     '</function></tool_call>']
         for index, fragment in enumerate(fragments):
             yield SimpleNamespace(
                 response=fragment, token_ids=[101 + index], input_token_len=3,
@@ -1463,9 +1472,38 @@ def test_messages_raw_tokens_preserve_tool_parsing(stream, choice):
             )
 
     context.async_engine.generate = generate
+    return context, ''.join(fragments)
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('options', [
+    {},
+    {'tools': []},
+    {'tools': [SEARCH_TOOL], 'tool_choice': {'type': 'none'}},
+])
+def test_messages_preserve_tool_markup_as_text(search_tool_output, stream, options):
+    context, markup = search_tool_output
+    response = _post_messages(_make_client(server_context=context), stream=stream, **options)
+    assert response.status_code == 200
+    assert context.async_engine.preprocess_calls[-1][1]['tools'] is None
+    if stream:
+        events = _sse_payloads('\n'.join(response.iter_lines()))
+        assert [e['content_block']['type'] for e in events if e['type'] == 'content_block_start'] == ['text']
+        assert ''.join(e['delta']['text'] for e in events if e['type'] == 'content_block_delta') == markup
+        assert next(e for e in events if e['type'] == 'message_delta')['delta']['stop_reason'] == 'end_turn'
+    else:
+        assert response.json()['content'] == [{'type': 'text', 'text': markup}]
+        assert response.json()['stop_reason'] == 'end_turn'
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('options', [{}, {'tool_choice': {'type': 'auto'}},
+                                     {'tool_choice': {'type': 'tool', 'name': 'search'}}])
+def test_messages_raw_tokens_preserve_tool_parsing(search_tool_output, stream, options):
+    context, _ = search_tool_output
     response = _post_messages(
         _make_client(server_context=context), messages=[], input_ids=[1, 2, 3],
-        tools=[SEARCH_TOOL], tool_choice=choice, stream=stream,
+        tools=[SEARCH_TOOL], stream=stream, **options,
     )
     assert response.status_code == 200
     args, kwargs = context.async_engine.preprocess_calls[-1]
