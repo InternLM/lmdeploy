@@ -2,9 +2,11 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+import pytest
 from fastapi import APIRouter
 
 from lmdeploy.serve.core.exceptions import ErrorCode, RequestError
+from lmdeploy.serve.managers.session_manager import SessionManager
 from lmdeploy.serve.openai.endpoints.completions import register
 from lmdeploy.serve.openai.protocol import CompletionRequest
 
@@ -94,3 +96,43 @@ def test_multi_prompt_preprocessing_is_concurrent_and_fails_as_one_request():
     assert body['code'] == 400
     assert context.async_engine.generate_calls == 0
     assert context.session_manager.removed == context.sessions
+
+
+def test_cancelling_multi_prompt_preprocessing_releases_finished_sessions():
+
+    async def _run():
+        manager = SessionManager()
+        unrelated = manager.get()
+        ready = asyncio.Event()
+        blocked = asyncio.Event()
+
+        async def preprocess(prompt, session, **kwargs):
+            if prompt == 'fast':
+                ready.set()
+                return SimpleNamespace(inputs={'input_ids': [1]}, input_token_len=1)
+            blocked.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                # The engine cleans up only the prompt it was still preparing.
+                manager.remove(session)
+                raise
+
+        context = SimpleNamespace(
+            async_engine=SimpleNamespace(model_name='fake-model', preprocess=preprocess),
+            engine_config=SimpleNamespace(logprobs_mode=None),
+            session_manager=manager,
+            create_session=manager.get,
+            default_gen_config={},
+        )
+        router = APIRouter()
+        register(router, context)
+        request = CompletionRequest(model='fake-model', prompt=['fast', 'slow'], max_tokens=1)
+        task = asyncio.create_task(router.routes[0].endpoint(request, _RawRequest()))
+        await asyncio.wait_for(asyncio.gather(ready.wait(), blocked.wait()), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert manager.sessions == {unrelated.session_id: unrelated}
+
+    asyncio.run(_run())
