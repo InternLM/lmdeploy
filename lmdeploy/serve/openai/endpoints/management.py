@@ -25,7 +25,32 @@ from lmdeploy.serve.openai.protocol import (
 from lmdeploy.serve.utils.server_utils import validate_json_request
 
 
+def register_health(router: APIRouter, server_context) -> None:
+    """Mount /health on the public inference port; it is not a management
+    endpoint and stays reachable without the management gate."""
+
+    @router.get('/health')
+    async def health() -> JSONResponse:
+        """Health check."""
+        monitor = server_context.health_monitor
+        if monitor is None:
+            data = dict(status='unhealthy',
+                        message='Engine health monitor is not initialized.')
+            return JSONResponse(jsonable_encoder(data),
+                                status_code=HTTPStatus.SERVICE_UNAVAILABLE)
+        data = monitor.snapshot()
+        if data['status'] == 'unhealthy':
+            data = await monitor.refresh_snapshot()
+        status_code = HTTPStatus.OK if data['status'] in (
+            'healthy', 'sleeping') else HTTPStatus.SERVICE_UNAVAILABLE
+        return JSONResponse(jsonable_encoder(data), status_code=status_code)
+
+
 def register(router: APIRouter, server_context) -> None:
+    """Register the management plane: weight updates, lifecycle control and
+    the PD control plane. Callers must place these endpoints behind
+    ``ManagementGuardMiddleware`` (auto mode: main port; separate-port mode:
+    the dedicated management app)."""
 
     lifecycle_lock = asyncio.Lock()
     inflight = set()  # Keep admitted operations alive even if their HTTP waiter leaves.

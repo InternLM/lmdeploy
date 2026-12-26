@@ -18,6 +18,9 @@ from utils.restful_return_check import (
 )
 
 JSON_HEADERS = {'Content-Type': 'application/json'}
+# /abort_request sits behind the management gate; the launcher exports the
+# hard-isolated management URL (falls back to the main port otherwise).
+MANAGEMENT_BASE_URL = os.environ.get('LMDEPLOY_MANAGEMENT_URL', BASE_URL)
 _REQUEST_TIMEOUT = 300
 _ABORT_TIMEOUT = 60
 _SESSION_RETRY = 25
@@ -62,7 +65,7 @@ def _emit_log(event: str, **kwargs) -> None:
 
 def _post_abort_request(payload: dict) -> requests.Response:
     resp = requests.post(
-        f'{BASE_URL}/abort_request',
+        f'{MANAGEMENT_BASE_URL}/abort_request',
         headers=JSON_HEADERS,
         json=payload,
         timeout=_ABORT_TIMEOUT,

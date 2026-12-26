@@ -5,6 +5,13 @@ LMDeploy支持在线权重更新，方便RL训练等场景下的使用。以下�
 checkpoint-engine Broadcast 和 Mooncake P2P 的使用方法请参考
 [使用 checkpoint-engine 更新 PyTorch 权重](./checkpoint_engine.md)。
 
+:::{note}
+权重更新与生命周期端点（`/sleep`、`/wakeup`、`/update_weights*`）属于管理端点。
+回环（127.0.0.1）调用无需任何配置即可访问；远程调用必须携带
+`--management-key` / `--api-keys` 的 Bearer token，否则会收到带修复指引的 `403`。
+详见[管理端点安全](../llm/api_server.md#管理端点安全)。
+:::
+
 ## 步骤 1: 启动服务
 
 For pytorch backend you have to add `--distributed-executor-backend ray`.

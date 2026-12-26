@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -15,7 +16,7 @@ from utils.config_utils import (
     get_restful_protocol_model_candidates,
     get_workerid,
 )
-from utils.constant import DEFAULT_PORT, PROXY_PORT
+from utils.constant import BASE_HTTP_URL, DEFAULT_PORT, PROXY_PORT
 from utils.proxy_distributed_utils import ApiServerPerTest, is_port_open
 from utils.ray_distributed_utils import ray_worker_node_wait
 from utils.run_restful_chat import start_openai_service, terminate_restful_api
@@ -27,6 +28,37 @@ _REPO_ROOT = _AUTOTEST_ROOT.parent
 # Matches historical daily/pr restful ``-n 20``; override via env.
 INTERFACE_SUITE_WORKERS_ENV = 'INTERFACE_SUITE_WORKERS'
 _DEFAULT_SUITE_WORKERS = 20
+
+# Management-plane suites run against a hard-isolated management listener:
+# the api_server starts with --management-api-mode separate-port and the
+# nested suites read LMDEPLOY_MANAGEMENT_URL.
+MANAGEMENT_SUITES = frozenset({'sleep_wakeup', 'abort_request'})
+MANAGEMENT_TEST_KEY = 'lmdeploy-autotest-mgmt'
+
+
+def _free_tcp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((BASE_HTTP_URL.removeprefix('http://'), 0))
+        return sock.getsockname()[1]
+
+
+def _apply_management_plane(phase_cfg: dict) -> str | None:
+    """For phases that contain management suites, start the api_server with a
+    separate management listener and export its URL for the nested suites.
+
+    Returns the exported ``LMDEPLOY_MANAGEMENT_URL`` (to pop in ``finally``),
+    or ``None`` when the phase has no management suites.
+    """
+    suites = set(phase_cfg.get('case_info') or [])
+    if not suites & MANAGEMENT_SUITES:
+        return None
+    extra = phase_cfg.setdefault('extra_params', {})
+    extra['management-api-mode'] = 'separate-port'
+    extra['management-api-port'] = str(_free_tcp_port())
+    extra['management-key'] = MANAGEMENT_TEST_KEY
+    management_url = f'{BASE_HTTP_URL}:{extra["management-api-port"]}'
+    os.environ['LMDEPLOY_MANAGEMENT_URL'] = management_url
+    return management_url
 
 
 def _suite_workers() -> int:
@@ -323,11 +355,14 @@ def run_interface_restful_test(config, run_config, worker_id) -> None:
             f'extra_keys={sorted((phase_cfg.get("extra_params") or {}).keys())}',
             flush=True,
         )
+        management_url = _apply_management_plane(phase_cfg)
         pid, content = start_openai_service(config, phase_cfg, worker_id)
         try:
             assert pid > 0, f'Failed to start RESTful API server (phase {phase_idx}): {content}'
             _run_interface_suites(config, phase_cfg, port)
         finally:
+            if management_url:
+                os.environ.pop('LMDEPLOY_MANAGEMENT_URL', None)
             if pid > 0:
                 terminate_restful_api(worker_id)
 
@@ -350,6 +385,13 @@ def run_interface_restful_ray_distributed_test(config, run_config, manager) -> N
                     f'extra_keys={sorted((phase_cfg.get("extra_params") or {}).keys())}',
                     flush=True,
                 )
+                if set(phase_cfg.get('case_info') or []) & MANAGEMENT_SUITES:
+                    # tp16 api_server lives on a worker node; suites reach it
+                    # through the master-side router, which counts as a
+                    # remote management client. Use the documented legacy
+                    # escape hatch instead of routing the key through the
+                    # old proxy module.
+                    phase_cfg.setdefault('extra_params', {})['allow-insecure-management'] = None
                 manager.start_lmdeploy_api_server(config=config, run_config=phase_cfg)
                 try:
                     _run_interface_suites(config, phase_cfg, PROXY_PORT)

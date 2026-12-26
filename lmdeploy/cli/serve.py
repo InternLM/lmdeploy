@@ -68,6 +68,34 @@ class SubCliServe:
                             default=None,
                             help='Optional dedicated port for /health and /metrics on a separate thread. '
                             'In PyTorch DP mode, each local rank uses this port plus its local rank index.')
+        parser.add_argument('--management-api-mode',
+                            choices=['auto', 'separate-port', 'off'],
+                            default='auto',
+                            help='Placement of management endpoints (weight updates, sleep/wakeup, terminate, '
+                            'distserve control plane). auto keeps them on the main port with the '
+                            'loopback-or-bearer gate; separate-port moves them to a dedicated listener '
+                            '(hard isolation); off does not mount them at all.')
+        parser.add_argument('--management-key',
+                            type=str,
+                            nargs='*',
+                            default=None,
+                            help='Bearer tokens for management endpoints, required for non-loopback clients '
+                            '(space or comma separated). --api-keys are also accepted.')
+        parser.add_argument('--management-api-host',
+                            type=str,
+                            default='127.0.0.1',
+                            help='Bind host of the management listener (separate-port mode only). '
+                            'Loopback default keeps same-host RL clients working; set an intranet IP for '
+                            'cross-node PD control plane.')
+        parser.add_argument('--management-api-port',
+                            type=int,
+                            default=None,
+                            help='Port of the management listener. Required for separate-port mode; '
+                            'must differ from server-port and monitoring-port.')
+        parser.add_argument('--allow-insecure-management',
+                            action='store_true',
+                            help='Restore legacy behavior: management endpoints reachable remotely without '
+                            'authentication. The server logs a warning at startup.')
         parser.add_argument('--allow-origins',
                             nargs='+',
                             type=str,
@@ -365,6 +393,11 @@ class SubCliServe:
                 server_name=args.server_name,
                 server_port=args.server_port if args.server_port is not None else 23333,
                 monitoring_port=args.monitoring_port,
+                management_api_mode=args.management_api_mode,
+                management_key=args.management_key,
+                management_api_host=args.management_api_host,
+                management_api_port=args.management_api_port,
+                allow_insecure_management=args.allow_insecure_management,
                 allow_origins=args.allow_origins,
                 allow_credentials=args.allow_credentials,
                 allow_methods=args.allow_methods,
@@ -402,6 +435,11 @@ class SubCliServe:
                 server_name=args.server_name,
                 server_port=args.server_port,
                 monitoring_port=args.monitoring_port,
+                management_api_mode=args.management_api_mode,
+                management_key=args.management_key,
+                management_api_host=args.management_api_host,
+                management_api_port=args.management_api_port,
+                allow_insecure_management=args.allow_insecure_management,
                 allow_origins=args.allow_origins,
                 allow_credentials=args.allow_credentials,
                 allow_methods=args.allow_methods,

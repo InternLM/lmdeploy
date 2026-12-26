@@ -1,3 +1,4 @@
+import os
 import time
 from pathlib import Path
 
@@ -25,6 +26,10 @@ from utils.sleep_utils import (
 JSON_HEADERS = {'Content-Type': 'application/json'}
 _REQUEST_TIMEOUT = 120
 _UPDATE_WEIGHTS_TIMEOUT = 600
+# Management endpoints live behind the management gate; the launcher exports
+# the hard-isolated management URL. Fall back to the main port for servers
+# started without the split (loopback callers stay allowed in auto mode).
+MANAGEMENT_BASE_URL = os.environ.get('LMDEPLOY_MANAGEMENT_URL', BASE_URL)
 
 
 def _assert_status_200(resp: requests.Response) -> None:
@@ -32,7 +37,7 @@ def _assert_status_200(resp: requests.Response) -> None:
 
 
 def _post_sleep(*, level: int | None = None) -> requests.Response:
-    url = f'{BASE_URL}/sleep'
+    url = f'{MANAGEMENT_BASE_URL}/sleep'
     if level is not None:
         url = f'{url}?level={level}'
     return requests.post(url, headers=JSON_HEADERS, json={}, timeout=_REQUEST_TIMEOUT)
@@ -40,7 +45,7 @@ def _post_sleep(*, level: int | None = None) -> requests.Response:
 
 def _post_sleep_level2() -> requests.Response:
     return requests.post(
-        f'{BASE_URL}/sleep',
+        f'{MANAGEMENT_BASE_URL}/sleep',
         headers=JSON_HEADERS,
         json={},
         params=[('tags', 'weights'), ('tags', 'kv_cache'), ('level', 2)],
@@ -50,14 +55,15 @@ def _post_sleep_level2() -> requests.Response:
 
 def _post_sleep_query_raw(query: str) -> requests.Response:
     q = query.lstrip('?')
-    url = f'{BASE_URL}/sleep?{q}' if q else f'{BASE_URL}/sleep'
+    url = (f'{MANAGEMENT_BASE_URL}/sleep?{q}'
+            if q else f'{MANAGEMENT_BASE_URL}/sleep')
     return requests.post(url, headers=JSON_HEADERS, json={}, timeout=_REQUEST_TIMEOUT)
 
 
 def _post_wakeup(*, tags: list[str] | None = None) -> requests.Response:
     params = [('tags', t) for t in tags] if tags else None
     return requests.post(
-        f'{BASE_URL}/wakeup',
+        f'{MANAGEMENT_BASE_URL}/wakeup',
         headers=JSON_HEADERS,
         json={},
         params=params,
@@ -69,7 +75,7 @@ def _post_update_weights_from_hf_dir(model_dir: Path) -> None:
     def _emit(serialized_data: object, finished: bool) -> None:
         data = level2_update_weights_request_dict(serialized_data, finished)
         r = requests.post(
-            f'{BASE_URL}/update_weights',
+            f'{MANAGEMENT_BASE_URL}/update_weights',
             headers=JSON_HEADERS,
             json=data,
             timeout=_UPDATE_WEIGHTS_TIMEOUT,
@@ -94,7 +100,7 @@ def _level2_reload_hf_weights(backend: str, config: dict, model_case: str) -> No
 
 
 def _fetch_is_sleeping() -> bool:
-    r = requests.get(f'{BASE_URL}/is_sleeping', timeout=30)
+    r = requests.get(f'{MANAGEMENT_BASE_URL}/is_sleeping', timeout=30)
     _assert_status_200(r)
     return bool(r.json().get('is_sleeping'))
 
@@ -107,7 +113,7 @@ def _ensure_awake(max_attempts: int = 8) -> None:
         time.sleep(0.25)
     raise AssertionError(
         f'engine still is_sleeping=true after {max_attempts} POST /wakeup attempts; '
-        f'BASE_URL={BASE_URL!r}')
+        f'MANAGEMENT_BASE_URL={MANAGEMENT_BASE_URL!r}')
 
 
 def _chat_completion_collect(client, model_name: str, **kwargs) -> dict:
@@ -281,7 +287,7 @@ class TestRestfulSleepWakeup:
             assert _fetch_is_sleeping() is True
 
             r = requests.post(
-                f'{BASE_URL}/wakeup',
+                f'{MANAGEMENT_BASE_URL}/wakeup',
                 headers=JSON_HEADERS,
                 json={},
                 params=[('tags', '')],
