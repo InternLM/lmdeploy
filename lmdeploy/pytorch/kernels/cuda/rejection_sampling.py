@@ -204,13 +204,20 @@ def _sample_recovered_tokens_kernel(
     vocab_mask = vocab_offset < vocab_size
     target_prob = tl.load(target_probs_ptr + token_idx * vocab_size + vocab_offset,
                           mask=vocab_mask, other=0.0)
+    # Check the inputs before masking or clipping can hide a NaN.
+    tl.device_assert((target_prob >= 0.0) & (target_prob <= 1.0),
+                     'invalid target probability during rejection recovery')
     if NO_DRAFT_PROBS:
         draft_token_id = tl.load(draft_token_ids_ptr + token_idx)
         prob = tl.where(vocab_offset == draft_token_id, 0.0, target_prob)
     else:
         draft_prob = tl.load(draft_probs_ptr + token_idx * vocab_size + vocab_offset,
                              mask=vocab_mask, other=0.0)
-        prob = tl.maximum(target_prob - draft_prob, 0.0)
+        tl.device_assert((draft_prob >= 0.0) & (draft_prob <= 1.0),
+                         'invalid draft probability during rejection recovery')
+        prob = target_prob - draft_prob
+    # Clip both paths before the reduction. A NaN can otherwise let a padded lane win.
+    prob = tl.maximum(prob, 0.0)
 
     uniform = _rejection_uniform(seed, position, vocab_offset, 2, tl.float32)
     score = tl.where(vocab_mask, prob * (-1.0 / libdevice.log1p(-uniform)), float('-inf'))
@@ -241,7 +248,9 @@ def _store_recovered_tokens_kernel(
     blocks = tl.arange(0, BLOCK_SIZE)
     scores = tl.load(partial_scores_ptr + req_idx * num_vocab_blocks + blocks,
                      mask=blocks < num_vocab_blocks, other=float('-inf'))
-    block_idx = tl.argmax(scores, axis=0)
+    # Only the winner across all vocabulary blocks needs a positive score.
+    max_score, block_idx = tl.max(scores, axis=0, return_indices=True)
+    tl.device_assert(max_score > 0.0, 'no positive rejection recovery score')
     token_id = tl.load(partial_tokens_ptr + req_idx * num_vocab_blocks + block_idx)
     pos = num_spec_tokens - num_rejected
     tl.store(output_token_ids_ptr + req_idx * (num_spec_tokens + 1) + pos, token_id)
@@ -324,7 +333,12 @@ def sample_recovered_tokens(
     random_offsets: torch.Tensor,
     is_greedy: torch.Tensor | None,
 ):
-    """Fill the first rejected token after prefix verification."""
+    """Fill the first rejected token after prefix verification.
+
+    A row with no usable mass can silently select token ID 0. To diagnose this, run with TRITON_DEBUG=1 in a separate
+    process. Device assertions check that probabilities are in [0, 1] and the winning score is positive at the first
+    rejection of each non-greedy row.
+    """
     batch_size, num_spec_tokens = draft_token_ids.shape
     vocab_size = target_probs.shape[-1]
     block_size = 1024
