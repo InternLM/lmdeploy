@@ -61,23 +61,35 @@ def default_weight_loader(param: torch.nn.Parameter, loaded_weight: torch.Tensor
         param.data.copy_(loaded_weight)
 
 
+def _safetensors_names(model_path: str, *, remote: bool = False):
+    """Resolve the file and its index together, using only metadata for S3."""
+    def exists(name):
+        return osp.isfile(osp.join(model_path, name))
+
+    quant = (QUANT_SAFE_WEIGHTS_NAME, QUANT_SAFE_WEIGHTS_INDEX_NAME)
+    standard = (SAFE_WEIGHTS_NAME, SAFE_WEIGHTS_INDEX_NAME)
+    modelslim = exists('quant_model_description.json')
+    if remote:
+        # Run:ai downloads JSON metadata, but never the unsharded weights.
+        if exists(quant[1]) and (modelslim or not exists(standard[1])):
+            return quant
+        if modelslim and not exists(standard[1]):
+            return quant
+        return standard
+    if any(map(exists, quant)) and (modelslim or not any(map(exists, standard))):
+        return quant
+    return standard
+
+
 def _get_weight_type(model_path: str, use_safetensors: bool = None):
     """Get weight type."""
-    weight_type = None
+    weight_name, index_name = _safetensors_names(model_path)
+    if use_safetensors is not False and osp.isfile(osp.join(model_path, weight_name)):
+        return 'safetensors', False
+    if use_safetensors is not False and osp.isfile(osp.join(model_path, index_name)):
+        return 'safetensors', True
     is_sharded = False
-    if use_safetensors is not False and osp.isfile(osp.join(model_path, SAFE_WEIGHTS_NAME)):
-        # Load from a safetensors checkpoint
-        weight_type = 'safetensors'
-    elif use_safetensors is not False and osp.isfile(osp.join(model_path, SAFE_WEIGHTS_INDEX_NAME)):
-        # Load from a sharded safetensors checkpoint
-        weight_type = 'safetensors'
-        is_sharded = True
-    elif use_safetensors is not False and osp.isfile(osp.join(model_path, QUANT_SAFE_WEIGHTS_NAME)):
-        weight_type = 'safetensors'
-    elif use_safetensors is not False and osp.isfile(osp.join(model_path, QUANT_SAFE_WEIGHTS_INDEX_NAME)):
-        weight_type = 'safetensors'
-        is_sharded = True
-    elif osp.isfile(osp.join(model_path, WEIGHTS_NAME)):
+    if osp.isfile(osp.join(model_path, WEIGHTS_NAME)):
         # Load from a PyTorch checkpoint
         weight_type = 'pytorch'
     elif osp.isfile(osp.join(model_path, WEIGHTS_INDEX_NAME)):
@@ -90,12 +102,10 @@ def _get_weight_type(model_path: str, use_safetensors: bool = None):
     return (weight_type, is_sharded)
 
 
-def _get_weight_map(model_path: str, weight_type: str):
+def _get_weight_map(model_path: str, weight_type: str, index_name: str | None = None):
     """Get weight index."""
     if weight_type == 'safetensors':
-        load_index = osp.join(model_path, SAFE_WEIGHTS_INDEX_NAME)
-        if not osp.isfile(load_index):
-            load_index = osp.join(model_path, QUANT_SAFE_WEIGHTS_INDEX_NAME)
+        load_index = osp.join(model_path, index_name or _safetensors_names(model_path)[1])
     elif weight_type == 'pytorch':
         load_index = osp.join(model_path, WEIGHTS_INDEX_NAME)
     else:
@@ -111,9 +121,7 @@ def _get_weight_map(model_path: str, weight_type: str):
 def _get_weight_path(model_path: str, weight_type: str):
     """Get weight path."""
     if weight_type == 'safetensors':
-        weight_name = SAFE_WEIGHTS_NAME
-        if not osp.isfile(osp.join(model_path, weight_name)):
-            weight_name = QUANT_SAFE_WEIGHTS_NAME
+        weight_name, _ = _safetensors_names(model_path)
     elif weight_type == 'pytorch':
         weight_name = WEIGHTS_NAME
     else:
@@ -155,7 +163,8 @@ class ModelWeightLoader:
         self._runai_uri = get_runai_model_uri(model_path)
         if self._runai_uri is not None:
             self._weight_type = 'safetensors'
-            self._is_sharded = osp.isfile(osp.join(model_path, SAFE_WEIGHTS_INDEX_NAME))
+            self._runai_weight, self._runai_index = _safetensors_names(model_path, remote=True)
+            self._is_sharded = osp.isfile(osp.join(model_path, self._runai_index))
             self._prefix = prefix
             self._shard_paths = ()
             return
@@ -249,7 +258,7 @@ class ModelWeightLoader:
 
         tensor_names = None
         if self._is_sharded:
-            weight_map = _get_weight_map(self.model_path, 'safetensors')
+            weight_map = _get_weight_map(self.model_path, 'safetensors', self._runai_index)
             if not isinstance(weight_map, dict) or not weight_map:
                 raise ValueError('Invalid safetensors index: weight_map is empty.')
             shard_names = weight_map.values()
@@ -268,7 +277,7 @@ class ModelWeightLoader:
             files = [f'{self._runai_uri.rstrip("/")}/{name}' for name in sorted(shard_names)]
         else:
             # Match the local single-file loader: ignore other files in the prefix.
-            files = [f'{self._runai_uri.rstrip("/")}/{SAFE_WEIGHTS_NAME}']
+            files = [f'{self._runai_uri.rstrip("/")}/{self._runai_weight}']
 
         runai_config = runai_config or {}
         distributed = runai_config.get('distributed', False)

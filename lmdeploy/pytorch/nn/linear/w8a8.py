@@ -186,7 +186,7 @@ class StaticW8A8Linear(W8A8Linear):
             'weight', torch.nn.Parameter(torch.empty((out_features, in_features), dtype=quant_dtype, device=device),
                                          requires_grad=False))
         self.register_parameter(
-            'input_scale', torch.nn.Parameter(torch.empty((1, ), dtype=self.dtype, device=device),
+            'input_scale', torch.nn.Parameter(torch.empty((1, ), dtype=torch.float32, device=device),
                                               requires_grad=False))
         self.register_parameter(
             'input_offset',

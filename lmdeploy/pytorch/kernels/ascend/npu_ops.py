@@ -110,10 +110,9 @@ def linear_w8a8_static(
     quant_bias: Optional[Tensor],
 ) -> Tensor:
     """ModelSlim static per-tensor activation / per-channel weight W8A8."""
-    out_dtype = torch.bfloat16 if out_dtype == torch.float16 else out_dtype
     input_size = hidden_states.shape[-1]
-    reciprocal_scale = input_scale.reciprocal().reshape(-1).expand(input_size)
-    offset = input_offset.to(input_scale.dtype).reshape(-1).expand(input_size)
+    reciprocal_scale = input_scale.reciprocal().to(hidden_states.dtype).reshape(-1).expand(input_size)
+    offset = input_offset.to(hidden_states.dtype).reshape(-1).expand(input_size)
     quantized = torch.ops.npu.npu_quantize(
         hidden_states,
         reciprocal_scale,

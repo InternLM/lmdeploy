@@ -134,9 +134,17 @@ def test_runai_s3_metadata_selects_pytorch_backend(tmp_path):
     available.assert_not_called()
 
 
-def test_runai_single_file_ignores_other_safetensors(tmp_path):
+@pytest.mark.parametrize('filename', [
+    'model.safetensors', 'quant_model_weights.safetensors', 'quant-shard.safetensors'
+])
+def test_runai_selects_safetensors(tmp_path, filename):
     model_uri = 's3://test-bucket/model'
     _write_cache_source(tmp_path, model_uri)
+    if filename.startswith('quant'):
+        (tmp_path / 'quant_model_description.json').write_text('{}')
+    if filename == 'quant-shard.safetensors':
+        index = dict(weight_map={'model.x': filename})
+        (tmp_path / 'quant_model_weights.safetensors.index.json').write_text(json.dumps(index))
     requested = []
 
     class FakeStreamer:
@@ -159,7 +167,7 @@ def test_runai_single_file_ignores_other_safetensors(tmp_path):
             'lmdeploy.pytorch.weight_loader.model_weight_loader.get_runai_s3_credentials', return_value=None):
         model = _Model()
         ModelWeightLoader(str(tmp_path)).load_model_weights(model)
-    assert requested == [model_uri + '/model.safetensors']
+    assert requested == [model_uri + '/' + filename]
     assert model.loaded['model.x'].tolist() == [1]
 
 

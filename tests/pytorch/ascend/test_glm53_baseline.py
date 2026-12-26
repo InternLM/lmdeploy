@@ -27,6 +27,9 @@ def test_modelslim_loader(tmp_path, sharded):
     standard = tmp_path / 'model.safetensors'
     standard.touch()
     assert ModelWeightLoader(str(tmp_path))._shard_paths == (str(standard),)
+    (tmp_path / 'quant_model_description.json').write_text('{}')
+    (tmp_path / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': {'w': 'other.safetensors'}}))
+    assert ModelWeightLoader(str(tmp_path))._shard_paths == (str(tmp_path / filename),)
 
 
 def test_mixed_language_tower(tmp_path):
@@ -41,6 +44,9 @@ def test_mixed_language_tower(tmp_path):
     load_modelslim_config(hf, tmp_path)
     cfg = QuantizationConfig.from_config(hf)
     assert cfg.get_quant_method('model.layers.3.mlp.experts', 'moe') == 'smooth_quant'
+    cfg.hf_quant_config['quant_description'][prefix + 'mlp.experts.1.up_proj.weight'] = 'FLOAT'
+    with pytest.raises(ValueError, match='mixes quant types'):
+        cfg.get_quant_method('model.layers.3.mlp.experts', 'moe')
     fused = 'model.layers.3.mlp.shared_experts.gate_up_proj'
     assert cfg.get_quant_method(fused) is None
     cfg.hf_quant_config['quant_description'][prefix + 'mlp.shared_experts.gate_proj.weight'] = 'W8A8_DYNAMIC'
@@ -293,7 +299,21 @@ def test_mtp_sharded_rotation_filter():
     assert not model.is_unused_checkpoint_weight('rot.weight')
     assert not model.is_unused_checkpoint_weight('model.language_model.layers.3.mlp.weight')
     assert model.is_unused_checkpoint_weight('model.language_model.layers.2.mlp.weight')
-    model.load_weights([('rot.weight', torch.eye(2))])
+    from lmdeploy.pytorch.spec_decode.base import BaseSpecModelAgent
+
+    agent = BaseSpecModelAgent.__new__(BaseSpecModelAgent)
+    agent.method = 'deepseek_mtp'
+    agent._enabled = True
+    agent.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type='glm5_next'), llm_config=model.config)
+    model.draft_head = torch.nn.Linear(2, 2, bias=False)
+    head_name = 'model.language_model.layers.3.shared_head.head.weight'
+    assert not model.is_unused_checkpoint_weight(head_name)
+    main, draft = agent.split_updated_weights([('rot.weight', torch.eye(2)), ('lm_head.weight', torch.ones(2, 2)),
+                                               (head_name, -torch.eye(2))])
+    assert [name for name, _ in main] == ['lm_head.weight']
+    model.load_weights(draft)
+    assert model._draft_head_loaded
+    torch.testing.assert_close(model.draft_head.weight, -torch.eye(2))
     assert model._rot_loaded
     torch.testing.assert_close(model.rot.weight, torch.eye(2))
     model.rot = None

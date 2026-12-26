@@ -2180,7 +2180,7 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
                     checkpoint_name = checkpoint_name.removesuffix('.weight_scale') + '.scale'
                 checkpoint_name = checkpoint_name.replace('.self_attn.forget_gate.', '.self_attn.')
                 checkpoint_name = re.sub(r'\.(attn|ffn)_hc\.(fn|base|scale)$', r'.hc_\1_\2', checkpoint_name)
-                if is_mtp and ('.shared_head.head.' in checkpoint_name or '.embed_tokens.' in checkpoint_name):
+                if is_mtp and '.embed_tokens.' in checkpoint_name:
                     continue
             is_visual_weight = checkpoint_name.startswith('model.visual.')
             if checkpoint_name.startswith('model.visual.'):
@@ -2409,6 +2409,12 @@ class Glm5NextMTPModel(GlmMoeDsaMTPModel):
                               bias=False, dtype=dtype, device=device)
                     if self.is_rot_used else None)
         self._rot_loaded = self.rot is None
+        # QuaRot folds distinct final norm weights into the target and draft
+        # projections. Only the embedding table is still shared.
+        self.draft_head = (ParallelLMHead(self.config.vocab_size, self.config.hidden_size,
+                                          bias=False, dtype=dtype, device=device)
+                           if self.is_rot_used else None)
+        self._draft_head_loaded = self.draft_head is None
         self._load_buffers = {}
 
     def forward(self, input_ids, position_ids, target_hidden_states, *args,
@@ -2417,6 +2423,8 @@ class Glm5NextMTPModel(GlmMoeDsaMTPModel):
             if not self._rot_loaded:
                 raise ValueError('GLM-5.3 MTP requires rot.weight when the '
                                  'quantization config sets is_rot_used.')
+            if not self._draft_head_loaded:
+                raise ValueError('GLM-5.3 QuaRot MTP requires shared_head.head.weight.')
             target_hidden_states = self.rot(target_hidden_states)
         kwargs.pop('moe_metadata', None)
         return super().forward(input_ids, position_ids, target_hidden_states,
@@ -2444,8 +2452,14 @@ class Glm5NextMTPModel(GlmMoeDsaMTPModel):
                         load_weight(self.rot.weight, weight)
                         self._rot_loaded = True
                     continue
-                if self._layer_idx(name) == self.config.num_hidden_layers:
-                    yield name, weight
+                if self._layer_idx(name) != self.config.num_hidden_layers:
+                    continue
+                if name.endswith('.shared_head.head.weight'):
+                    if self.draft_head is not None:
+                        load_weight(self.draft_head.weight, weight)
+                        self._draft_head_loaded = True
+                    continue
+                yield name, weight
 
         Glm5NextForConditionalGeneration.load_weights(self, _mtp_weights(),
                                                       is_mtp=True)

@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any
 
@@ -116,6 +116,10 @@ class BaseSpecProposer:
         if custom_module_map is not None:
             update_custom_module_map(custom_module_map)
         logger.debug('build draft model')
+        if (build_model_ctx is not None and getattr(model_config.hf_config, 'model_type', None) == 'glm5_next'
+                and self.specdecode_config.cache_config.device_type in ('ascend', 'npu')):
+            # An independent draft can have a different ModelSlim description.
+            build_model_ctx = replace(build_model_ctx, quant_config=model_config.quant_config)
         patched_model = build_patched_model(
             model_config,
             device=self.device,

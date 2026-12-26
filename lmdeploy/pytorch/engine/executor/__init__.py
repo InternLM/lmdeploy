@@ -151,6 +151,10 @@ def build_executor(
         # quant_policy=16 to CUDA's packed MLA cache layout.
         if model_config.dtype != torch.bfloat16:
             raise ValueError(f'GLM-5.3 recurrent KDA on Ascend requires bfloat16, got {model_config.dtype}.')
+        draft = getattr(specdecode_config, 'model_config', None)
+        if (draft is not None and getattr(draft.hf_config, 'model_type', None) == 'glm5_next'
+                and draft.dtype != torch.bfloat16):
+            raise ValueError(f'GLM-5.3 MTP on Ascend requires bfloat16, got {draft.dtype}.')
         if cache_config.quant_policy != QuantPolicy.NONE:
             raise ValueError(f'GLM-5.3 MLA on Ascend does not support quant_policy={int(cache_config.quant_policy)}. '
                              'Use quant_policy=0 for BF16 KV cache.')

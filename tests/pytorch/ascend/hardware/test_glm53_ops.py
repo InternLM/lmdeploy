@@ -230,7 +230,7 @@ def test_glm_modelslim_kv_b_absorption(method):
     elif method == 'W8A8_DYNAMIC':
         checkpoint = dict(weight=weight, weight_scale=scale)
     else:
-        checkpoint = dict(weight=weight, deq_scale=scale.flatten() * 0.375, input_scale=torch.tensor([0.375]),
+        checkpoint = dict(weight=weight, deq_scale=scale.flatten() * 0.371, input_scale=torch.tensor([0.371]),
                           input_offset=torch.zeros(1, dtype=torch.int8), quant_bias=torch.zeros(256, dtype=torch.int32))
     model.load_weights((prefix + name, value) for name, value in checkpoint.items())
     process_weights_after_loading(attn)

@@ -11,9 +11,7 @@ def get_modelslim_quant_method(self, prefix, module_kind):
         raise ValueError('ModelSlim quantization requires quant_description metadata.')
 
     parent, _, proj_name = prefix.rpartition('.')
-    if module_kind == 'moe':
-        suffixes = ('0.gate_proj.weight', '0.up_proj.weight', '0.down_proj.weight')
-    elif proj_name == 'gate_up_proj':
+    if proj_name == 'gate_up_proj':
         prefix = parent
         suffixes = ('gate_proj.weight', 'up_proj.weight')
     else:
@@ -24,6 +22,14 @@ def get_modelslim_quant_method(self, prefix, module_kind):
     if prefix.startswith('model.') and not prefix.startswith(('model.language_model.', 'model.visual.')):
         prefixes.append('model.language_model.' + prefix.removeprefix('model.'))
     for candidate in prefixes:
+        if module_kind == 'moe':
+            # A fused MoE owns one weight format for all routed experts.
+            expert_prefix = candidate + '.'
+            keys = [name for name in description if name.startswith(expert_prefix)
+                    and name.endswith(('.gate_proj.weight', '.up_proj.weight', '.down_proj.weight'))]
+            if keys:
+                break
+            continue
         keys = [f'{candidate}.{suffix}' for suffix in suffixes]
         if all(key in description for key in keys):
             break
