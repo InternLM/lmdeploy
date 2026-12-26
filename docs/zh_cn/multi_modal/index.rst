@@ -6,6 +6,7 @@
    :caption: 示例
 
    deepseek_vl2.md
+   glm5_3_flash.md
    llava.md
    internvl.md
    cogvlm.md
