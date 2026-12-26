@@ -42,6 +42,7 @@ from lmdeploy.messages import (
     SpeculativeConfig,
 )
 from lmdeploy.pytorch.backends.cuda.attention import use_fa3
+from tests.hf_cache import cached_model
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -103,7 +104,7 @@ pytestmark = pytest.mark.skipif(
 def pipe():
     """Shared pipeline instance for all tests in this module."""
     p = pipeline(
-        MTP_MODEL_ID,
+        cached_model(MTP_MODEL_ID),
         backend_config=_make_engine_config(),
         speculative_config=_make_spec_config(),
         log_level='INFO',

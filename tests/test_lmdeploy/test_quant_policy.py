@@ -12,6 +12,7 @@ import torch
 
 from lmdeploy import GenerationConfig, PytorchEngineConfig, pipeline
 from lmdeploy.messages import QuantPolicy, Response
+from tests.hf_cache import cached_model
 
 # Use smaller model to avoid OOM when running both quant_policy=QuantPolicy.NONE
 # and quant_policy=QuantPolicy.TURBO_QUANT
@@ -29,7 +30,7 @@ def _e4m3_fp8_unsupported_on_pre_sm90():
 @pytest.fixture(scope='session')
 def model_id():
     """Model ID for testing."""
-    return MODEL_ID
+    return cached_model(MODEL_ID)
 
 
 @pytest.fixture(scope='class')
@@ -88,14 +89,14 @@ class TestQuantPolicy42Basic:
     """
 
     @pytest.fixture(scope='class')
-    def pipe(self):
+    def pipe(self, model_id):
         """Create pipeline with quant_policy=QuantPolicy.TURBO_QUANT."""
         engine_config = PytorchEngineConfig(
             tp=1,
             cache_max_entry_count=0.1,
             quant_policy=QuantPolicy.TURBO_QUANT,
         )
-        pipe = pipeline(MODEL_ID, backend_config=engine_config, log_level='INFO')
+        pipe = pipeline(model_id, backend_config=engine_config, log_level='INFO')
         yield pipe
         pipe.close()
         del pipe
@@ -306,14 +307,14 @@ class TestQuantPolicyFP8Basic:
     """Basic functional tests for quant_policy=QuantPolicy.FP8."""
 
     @pytest.fixture(scope='class')
-    def pipe(self):
+    def pipe(self, model_id):
         """Create pipeline with quant_policy=QuantPolicy.FP8."""
         engine_config = PytorchEngineConfig(
             tp=1,
             cache_max_entry_count=0.1,
             quant_policy=QuantPolicy.FP8,
         )
-        pipe = pipeline(MODEL_ID, backend_config=engine_config, log_level='INFO')
+        pipe = pipeline(model_id, backend_config=engine_config, log_level='INFO')
         yield pipe
         pipe.close()
         del pipe
@@ -366,14 +367,14 @@ class TestQuantPolicyFP8Accuracy:
     """
 
     @pytest.fixture(scope='class')
-    def pipe_no_quant(self):
+    def pipe_no_quant(self, model_id):
         """Class-scoped baseline pipeline (no quantization)."""
         engine_config = PytorchEngineConfig(
             tp=1,
             cache_max_entry_count=0.05,
             quant_policy=QuantPolicy.NONE,
         )
-        pipe = pipeline(MODEL_ID, backend_config=engine_config, log_level='INFO')
+        pipe = pipeline(model_id, backend_config=engine_config, log_level='INFO')
         yield pipe
         pipe.close()
         del pipe
@@ -382,14 +383,14 @@ class TestQuantPolicyFP8Accuracy:
             torch.cuda.empty_cache()
 
     @pytest.fixture(scope='class')
-    def pipe_quant_fp8(self):
+    def pipe_quant_fp8(self, model_id):
         """Class-scoped FP8 pipeline."""
         engine_config = PytorchEngineConfig(
             tp=1,
             cache_max_entry_count=0.05,
             quant_policy=QuantPolicy.FP8,
         )
-        pipe = pipeline(MODEL_ID, backend_config=engine_config, log_level='INFO')
+        pipe = pipeline(model_id, backend_config=engine_config, log_level='INFO')
         yield pipe
         pipe.close()
         del pipe

@@ -1,6 +1,7 @@
 import pytest
 
 from lmdeploy.model import MODELS
+from tests.hf_cache import cached_metadata
 
 HF_MODELS_WITH_CHAT_TEMPLATES = [
     'Qwen/Qwen1.5-7B-Chat',
@@ -52,6 +53,7 @@ HF_MODELS_WITH_CHAT_TEMPLATES = [
 
 @pytest.mark.parametrize('model_path', HF_MODELS_WITH_CHAT_TEMPLATES)
 def test_HFChatTemplate_get_prompt(model_path):
+    model_path = cached_metadata(model_path)
     model = MODELS.get('hf')(model_path=model_path, trust_remote_code=True)
     prompt = 'How to apply chat template using transformers?'
     messages = [{'role': 'user', 'content': prompt}]
@@ -64,6 +66,7 @@ def test_HFChatTemplate_get_prompt(model_path):
 
 @pytest.mark.parametrize('model_path', HF_MODELS_WITH_CHAT_TEMPLATES)
 def test_HFChatTemplate_message2prompt(model_path):
+    model_path = cached_metadata(model_path)
     model = MODELS.get('hf')(model_path=model_path, trust_remote_code=True)
     prompt = 'How to apply chat template using transformers?'
     messages = [{'role': 'user', 'content': prompt}]
@@ -99,7 +102,7 @@ def test_vicuna():
 
 
 def test_prefix_response():
-    model = MODELS.get('hf')(model_path='Qwen/Qwen3-8B')
+    model = MODELS.get('hf')(model_path=cached_metadata('Qwen/Qwen3-8B'))
     messages = [dict(role='assistant', content='prefix test')]
     prompt = model.messages2prompt(messages)
     assert prompt[-len('prefix test'):] == 'prefix test'
@@ -177,6 +180,7 @@ def test_codellama_others():
 def test_qwen3(model_path, enable_thinking):
     from transformers import AutoTokenizer
 
+    model_path = cached_metadata(model_path)
     tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
     chat_template = MODELS.get('hf')(model_path)
 
@@ -208,7 +212,7 @@ def test_qwen3(model_path, enable_thinking):
 def test_qwen38_preserve_thinking(preserve_thinking):
     from transformers import AutoTokenizer
 
-    model_path = 'Qwen/Qwen3.8-27B'
+    model_path = cached_metadata('Qwen/Qwen3.8-27B')
     tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
     chat_template = MODELS.get('hf')(model_path)
     reasoning_sentinel = 'historical reasoning sentinel'
@@ -235,7 +239,7 @@ def test_qwen38_preserve_thinking(preserve_thinking):
 def test_qwen38_preserve_current_tool_turn_thinking():
     from transformers import AutoTokenizer
 
-    model_path = 'Qwen/Qwen3.8-27B'
+    model_path = cached_metadata('Qwen/Qwen3.8-27B')
     tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
     chat_template = MODELS.get('hf')(model_path)
     reasoning_sentinel = 'current tool reasoning sentinel'
@@ -312,6 +316,7 @@ def test_qwen38_preserve_current_tool_turn_thinking():
 
 @pytest.mark.parametrize('model_path', ['Qwen/Qwen3-VL-8B-Instruct', 'Qwen/Qwen3.5-35B-A3B'])
 def test_HFChatTemplate_Qwen3_VL_with_vision_id(model_path):
+    model_path = cached_metadata(model_path)
     model = MODELS.get('hf')(model_path=model_path)
 
     # testcase from https://github.com/QwenLM/Qwen3-VL

@@ -6,30 +6,28 @@ import pytest
 from lmdeploy.vl import load_image, load_video
 from lmdeploy.vl.constants import Modality
 from lmdeploy.vl.model.qwen3 import Qwen3VLModel
+from tests.hf_cache import cached_metadata
 
 QWEN3VL_MODELS = [
     'Qwen/Qwen3-VL-4B-Instruct',
 ]
 
-IMAGE_URL = 'https://raw.githubusercontent.com/open-mmlab/mmdeploy/main/tests/data/tiger.jpeg'
-VIDEO_URL = 'https://raw.githubusercontent.com/CUHKSZzxy/Online-Data/main/clip_3_removed.mp4'
-
 
 @pytest.fixture(scope='module', params=QWEN3VL_MODELS)
 def qwen3vl_model(request):
-    model = Qwen3VLModel(model_path=request.param)
+    model = Qwen3VLModel(model_path=cached_metadata(request.param))
     model.build_preprocessor()
     return model
 
 
 @pytest.fixture(scope='module')
-def pil_image():
-    return load_image(IMAGE_URL)
+def pil_image(tiger_image_path):
+    return load_image(tiger_image_path)
 
 
 @pytest.fixture(scope='module')
-def video_data():
-    return load_video(VIDEO_URL, num_frames=16)
+def video_data(video_clip_path):
+    return load_video(video_clip_path, num_frames=16)
 
 
 @pytest.fixture
