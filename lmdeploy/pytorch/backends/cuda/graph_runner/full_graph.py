@@ -95,6 +95,8 @@ def _make_graph_meta(
     if step_meta_plan is not None and not step_meta_plan.is_supported:
         step_meta_plan = None
 
+    from .. import attention as cuda_attention
+
     return CudaGraphMeta(
         max_batchs=max_batches,
         max_tokens=max_tokens,
@@ -107,7 +109,8 @@ def _make_graph_meta(
         use_mla_fp8_cache=model_config.use_mla_fp8_cache,
         use_flash_mla=model_config.use_flash_mla,
         mla_index_topk=model_config.mla_index_topk,
-        use_fa3_decoding=(model_config.model_paradigm == 'ar_spec' and not model_config.use_flash_mla),
+        use_fa3_decoding=(cuda_attention.use_fa3 and model_config.model_paradigm == 'ar_spec'
+                          and not model_config.use_flash_mla),
         is_ssm=bool(model_config.states_shapes),
         use_mrope=model_config.use_mrope,
         needs_replayssm_force_flush=(model_config.enable_replayssm and model_config.model_paradigm == 'ar'),
