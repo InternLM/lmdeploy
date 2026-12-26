@@ -25,6 +25,7 @@ import xgrammar as xgr
 from lmdeploy.pytorch.engine.guided_process import GuidedDecodingManager
 from lmdeploy.pytorch.engine.logits_process import SamplingInputs
 from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
+from tests.hf_cache import cached_metadata
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -36,7 +37,7 @@ _QWEN_MODEL = 'Qwen/Qwen2.5-7B-Instruct'
 @pytest.fixture(scope='module')
 def tokenizer():
     from transformers import AutoTokenizer
-    return AutoTokenizer.from_pretrained(_QWEN_MODEL, trust_remote_code=True)
+    return AutoTokenizer.from_pretrained(cached_metadata(_QWEN_MODEL), trust_remote_code=True)
 
 
 @pytest.fixture(scope='module')

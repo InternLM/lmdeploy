@@ -6,6 +6,7 @@ import pytest
 from lmdeploy.vl import load_image, load_video
 from lmdeploy.vl.constants import Modality
 from lmdeploy.vl.model.qwen3 import Qwen3VLModel
+from tests.hf_cache import cached_metadata
 
 QWEN3VL_MODELS = [
     'Qwen/Qwen3-VL-4B-Instruct',
@@ -14,7 +15,7 @@ QWEN3VL_MODELS = [
 
 @pytest.fixture(scope='module', params=QWEN3VL_MODELS)
 def qwen3vl_model(request):
-    model = Qwen3VLModel(model_path=request.param)
+    model = Qwen3VLModel(model_path=cached_metadata(request.param))
     model.build_preprocessor()
     return model
 

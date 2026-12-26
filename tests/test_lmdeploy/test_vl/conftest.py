@@ -14,10 +14,18 @@ from urllib3.util.retry import Retry
 def _cached_media(url: str, sha256: str) -> str:
     """Share verified samples across test sessions and concurrent runners."""
     directory = Path(HF_HOME) / 'lmdeploy-test-media' / sha256
-    directory.mkdir(parents=True, exist_ok=True)
     path = directory / url.rsplit('/', 1)[-1]
+
+    def valid_sample():
+        return path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == sha256
+
+    if valid_sample():
+        return str(path)
+
+    directory.mkdir(parents=True, exist_ok=True)
     with FileLock(str(path) + '.lock'):
-        if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == sha256:
+        # Another runner may have published the file while we waited.
+        if valid_sample():
             return str(path)
 
         retries = Retry(total=3, backoff_factor=1, status_forcelist=(429, 500, 502, 503, 504))
