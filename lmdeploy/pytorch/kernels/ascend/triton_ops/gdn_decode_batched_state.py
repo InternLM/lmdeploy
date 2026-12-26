@@ -110,10 +110,10 @@ def gdn_decode_batched_state_kernel(
     q1 = q1b.to(tl.float32)
     q2 = q2b.to(tl.float32)
     rq = tl.load(raw_row + q_off).to(tl.float32)
-    accq = ((q0 * tl.load(wt_ptr + q_off)
-             + q1 * tl.load(wt_ptr + C + q_off))
-            + q2 * tl.load(wt_ptr + 2 * C + q_off)) \
-        + rq * tl.load(wt_ptr + 3 * C + q_off)
+    # Pairwise accumulation matches torch `.sum(-1)` order for 4 taps
+    # (left-assoc differs by ~1 ulp and flips LeetCode ::32/::60 on long greedy decode).
+    accq = (q0 * tl.load(wt_ptr + q_off) + q1 * tl.load(wt_ptr + C + q_off)) \
+        + (q2 * tl.load(wt_ptr + 2 * C + q_off) + rq * tl.load(wt_ptr + 3 * C + q_off))
     cq = (accq * tl.sigmoid(accq)).to(tl.bfloat16).to(tl.float32)
     qo = (cq * tl.rsqrt(tl.sum(cq * cq, axis=0) + eps)).to(tl.bfloat16)
     qf = qo.to(tl.float32)
@@ -127,10 +127,8 @@ def gdn_decode_batched_state_kernel(
     k1 = k1b.to(tl.float32)
     k2 = k2b.to(tl.float32)
     rk = tl.load(raw_row + k_off).to(tl.float32)
-    acck = ((k0 * tl.load(wt_ptr + k_off)
-             + k1 * tl.load(wt_ptr + C + k_off))
-            + k2 * tl.load(wt_ptr + 2 * C + k_off)) \
-        + rk * tl.load(wt_ptr + 3 * C + k_off)
+    acck = (k0 * tl.load(wt_ptr + k_off) + k1 * tl.load(wt_ptr + C + k_off)) \
+        + (k2 * tl.load(wt_ptr + 2 * C + k_off) + rk * tl.load(wt_ptr + 3 * C + k_off))
     ck = (acck * tl.sigmoid(acck)).to(tl.bfloat16).to(tl.float32)
     ko = (ck * tl.rsqrt(tl.sum(ck * ck, axis=0) + eps)).to(tl.bfloat16)
     kf = ko.to(tl.float32)
@@ -165,10 +163,8 @@ def gdn_decode_batched_state_kernel(
             vh1 = tl.gather(vflat, idx0 + 1, axis=0).to(tl.float32)
             vh2 = tl.gather(vflat, idx0 + 2, axis=0).to(tl.float32)
             rv = tl.load(raw_row + v_ch + ar_k).to(tl.float32)
-            accv = ((vh0 * tl.load(wt_ptr + v_ch + ar_k)
-                     + vh1 * tl.load(wt_ptr + C + v_ch + ar_k))
-                    + vh2 * tl.load(wt_ptr + 2 * C + v_ch + ar_k)) \
-                + rv * tl.load(wt_ptr + 3 * C + v_ch + ar_k)
+            accv = (vh0 * tl.load(wt_ptr + v_ch + ar_k) + vh1 * tl.load(wt_ptr + C + v_ch + ar_k)) \
+                + (vh2 * tl.load(wt_ptr + 2 * C + v_ch + ar_k) + rv * tl.load(wt_ptr + 3 * C + v_ch + ar_k))
             vo = (accv * tl.sigmoid(accv)).to(tl.bfloat16).to(tl.float32)
             delta = vo * beta
             rn = kf[None, :] * delta[:, None]
@@ -203,10 +199,8 @@ def gdn_decode_batched_state_kernel(
                 vh1 = tl.gather(vflat, v_idx * 3 + 1, axis=0).to(tl.float32)
                 vh2 = tl.gather(vflat, v_idx * 3 + 2, axis=0).to(tl.float32)
                 rv = tl.load(raw_row + v_off).to(tl.float32)
-                accv = ((vh0 * tl.load(wt_ptr + v_off)
-                         + vh1 * tl.load(wt_ptr + C + v_off))
-                        + vh2 * tl.load(wt_ptr + 2 * C + v_off)) \
-                    + rv * tl.load(wt_ptr + 3 * C + v_off)
+                accv = (vh0 * tl.load(wt_ptr + v_off) + vh1 * tl.load(wt_ptr + C + v_off)) \
+                    + (vh2 * tl.load(wt_ptr + 2 * C + v_off) + rv * tl.load(wt_ptr + 3 * C + v_off))
                 vo = (accv * tl.sigmoid(accv)).to(tl.bfloat16).to(tl.float32)
                 # single-pass recurrent tile: [BV, K] state loaded once
                 rec = tl.load(
