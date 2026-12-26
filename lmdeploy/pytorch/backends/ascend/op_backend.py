@@ -43,9 +43,17 @@ def _get_device_kv_start_indices(
     block_offsets: torch.Tensor,
     block_size: int,
     num_tokens: int,
+    max_q_seqlen: int | None = None,
 ) -> torch.Tensor:
     """Map flattened query tokens to paged-cache slots on device."""
     num_reqs = q_seqlens.numel()
+    if max_q_seqlen is not None and num_tokens == num_reqs * max_q_seqlen:
+        # Uniform verification windows need no per-token request IDs.
+        offsets = torch.arange(-max_q_seqlen, 0, dtype=torch.int32, device=kv_seqlens.device)
+        positions = kv_seqlens[:, None] + offsets
+        blocks = block_offsets.gather(1, (positions // block_size).long())
+        return (blocks * block_size + positions.remainder(block_size)).flatten()
+
     request_ids = torch.repeat_interleave(
         torch.arange(num_reqs, device=q_seqlens.device),
         q_seqlens,
@@ -366,7 +374,13 @@ class AscendOpsBackend(DefaultOpsBackend):
             (1, 0),
         )
         is_sparse_attention = _is_sparse_attention(step_context.model_config)
-        if is_sparse_attention:
+        is_graph = cls.enable_graph and global_is_decoding and step_context.is_decoding
+        # GLM-5.3 owns KPool selection, so mla_index_topk stays unset. Its
+        # KDA and sparse decode kernels both read lengths on the device.
+        hf_config = getattr(step_context.model_config, 'hf_config', None)
+        glm_decode = step_context.is_decoding and getattr(hf_config, 'model_type', None) == 'glm5_next'
+        requires_cpu_seqlens = not (is_sparse_attention or glm_decode)
+        if is_graph or not requires_cpu_seqlens:
             cu_seqlens_q_cpu, kv_seqlens_cpu = None, None
         else:
             cu_seqlens_q_cpu, kv_seqlens_cpu = _get_cpu_attention_metadata(cu_seqlens_q, kv_seqlens)
@@ -461,7 +475,6 @@ class AscendOpsBackend(DefaultOpsBackend):
             if ep_size <= 1:
                 return 0, 0, 0
             # get padded_tokens_current_rank
-            is_graph = cls.enable_graph and global_is_decoding and (is_decoding or is_multi_token_decoding)
             if is_graph:
                 from lmdeploy.pytorch.backends.ascend.graph_runner import get_ascend_compatible_size
 
@@ -511,7 +524,6 @@ class AscendOpsBackend(DefaultOpsBackend):
             if ep_size <= 1:
                 return AscendMoECommType.ALLGATHER
             mc2_token_capacity = init_mc2_token_capacity(tp_size)
-            is_graph = cls.enable_graph and global_is_decoding and (is_decoding or is_multi_token_decoding)
             if is_graph:
                 max_tokens_across_dp = math.ceil(max_tokens_across_dp / tp_size) * tp_size
             if SocVersion.is_A2():
@@ -556,7 +568,8 @@ class AscendOpsBackend(DefaultOpsBackend):
 
         max_q_seqlen = step_context.max_q_seqlen
         max_kv_seq_len = step_context.max_kv_seqlen
-        if is_sparse_attention:
+        if is_sparse_attention or (is_multi_token_decoding and kv_seqlens_cpu is None):
+            # Build all verification slots on device without reading per-request lengths.
             kv_start_indices = _get_device_kv_start_indices(
                 step_context.q_seqlens,
                 step_context.kv_seqlens,
@@ -564,8 +577,9 @@ class AscendOpsBackend(DefaultOpsBackend):
                 step_context.block_offsets,
                 block_size,
                 step_context.input_ids.numel(),
+                max_q_seqlen=None if is_sparse_attention else max_q_seqlen,
             )
-            attention_mask = []
+            attention_mask = [get_fia_causal_mask()] if requires_cpu_seqlens else []
         else:
             q_seqlens_list, kv_seqlens_list = get_list_seqlens(
                 is_decoding, is_prefill_no_cache, cu_seqlens_q_cpu, kv_seqlens_cpu
@@ -645,6 +659,7 @@ class AscendOpsBackend(DefaultOpsBackend):
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_q_cpu=cu_seqlens_q_cpu,
             kv_seqlens_cpu=kv_seqlens_cpu,
+            requires_cpu_seqlens=requires_cpu_seqlens,
             kv_start_indices=kv_start_indices,
             block_size=block_size,
             attention_mask=attention_mask,

@@ -187,3 +187,42 @@ def test_fill_kv_cache_writes_split_mla_caches():
     flat_nope = actual_nope.flatten(0, 1)
     torch.testing.assert_close(flat_rope[slot_indices].cpu(), key[..., -64:].cpu())
     torch.testing.assert_close(flat_nope[slot_indices].cpu(), value.cpu())
+
+
+@pytest.mark.parametrize('width', [1, 4])
+def test_sparse_graph_replay_reads_device_lengths(width):
+    """Changing KV lengths must affect replay without a host graph update."""
+    torch.manual_seed(1234)
+    query = _randn((width, 8, 512))
+    cache = _randn((2, BLOCK_SIZE, 1, 512))
+    q_rope = query.new_zeros((width, 8, 64))
+    k_rope = cache.new_zeros((2, BLOCK_SIZE, 1, 64))
+    table = torch.tensor([[1, 0]], device=DEVICE, dtype=torch.int32)
+    cu = torch.tensor([width], device=DEVICE, dtype=torch.int32)
+    lengths = torch.tensor([BLOCK_SIZE + 4], device=DEVICE, dtype=torch.int32)
+    columns = torch.arange(TOPK, device=DEVICE, dtype=torch.int32)
+    offsets = torch.arange(1 - width, 1, device=DEVICE, dtype=torch.int32)
+
+    def run():
+        visible = lengths + offsets
+        indices = torch.where(columns[None, :] < visible[:, None], columns[None, :], -1)
+        return sparse_flash_attention(
+            query, cache, cache, indices[:, None, :], 512**-0.5,
+            block_table=table, actual_seq_lengths_query=cu, kv_seqlens=lengths,
+            query_rope=q_rope, key_rope=k_rope)
+
+    initial = run()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    try:
+        with torch.npu.graph(graph, auto_dispatch_capture=True, stream=torch.npu.Stream()):
+            actual = run()
+        for live in (BLOCK_SIZE - 3, BLOCK_SIZE + 2):
+            lengths.fill_(live)
+            graph.replay()
+            torch.npu.synchronize()
+            expected = run()
+            assert not torch.equal(initial, expected)
+            torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
+    finally:
+        graph.reset()
