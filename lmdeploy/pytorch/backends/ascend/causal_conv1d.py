@@ -33,6 +33,8 @@ class AscendCausalConv1dImpl(CausalConv1dImpl):
         gated_delta_meta: GatedDeltaMeta,
         activation: str,
     ) -> torch.Tensor:
+        """Run causal convolution and update the linear or circular state for
+        each request."""
         weight = self._weight_2d(weight)
         x = x.squeeze(0)
 
@@ -107,6 +109,7 @@ class AscendCausalConv1dImpl(CausalConv1dImpl):
     ):
         # This entry point is not used by Qwen3.5's cache-aware forward, but
         # implements the common CausalConv1dImpl contract for backend callers.
+        """Convolve a channel-first sequence with an optional initial state."""
         return self.causal_conv1d_fn(
             x,
             self._weight_2d(weight),
@@ -129,6 +132,8 @@ class AscendCausalConv1dImpl(CausalConv1dImpl):
         max_query_len: int = -1,
         validate_data: bool = False,
     ):
+        """Update the cached convolution window at the supplied sequence
+        positions."""
         return self.causal_conv1d_update(
             x,
             conv_state,

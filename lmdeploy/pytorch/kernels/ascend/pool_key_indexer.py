@@ -20,6 +20,8 @@ def _get_indexer():
 
 @dataclass(frozen=True)
 class PoolKeyMetadata:
+    """Describe the visible pools and causal tail for each query in a packed
+    batch."""
     query_ends: torch.Tensor
     pool_counts: torch.Tensor
     tails: torch.Tensor
@@ -30,6 +32,8 @@ class PoolKeyMetadata:
     def for_prefill(cls, meta, tokens, pool_size, topk):
         # TND requires queries and at least one complete pool per request.
         # Prefill runs outside graph capture. Inspect the ragged batch once.
+        """Build ragged prefill metadata or return None for the fallback
+        selector."""
         q_lens = meta.q_seqlens.tolist()
         kv_lens = meta.kv_seqlens.tolist()
         if (not q_lens or len(q_lens) != len(kv_lens) or sum(q_lens) != tokens or max(kv_lens) <= topk
@@ -47,6 +51,8 @@ class PoolKeyMetadata:
     def for_decode(cls, meta, width, pool_size):
         # Use the live device buffers on every replay. CANN needs a nonempty
         # pool even for dummy rows, but no dummy tokens may enter attention.
+        """Prepare fixed-width decode metadata with empty attention for padding
+        rows."""
         lengths = meta.kv_seqlens.long()
         safe = lengths.clamp_min(pool_size)
         table = meta.block_offsets.masked_fill(lengths[:, None] < pool_size, 0)

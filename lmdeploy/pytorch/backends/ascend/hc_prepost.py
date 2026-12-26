@@ -13,6 +13,7 @@ class AscendHCPrePostImpl(HCPrePostImpl):
         self.eps = eps
 
     def pre(self, x, mixes, hc_scale, hc_base, out_dtype, norm_weight=None, norm_eps=1e-6):
+        """Compute the layer input, output gates and residual mixing matrix."""
         pre, post, comb = mixes.float().split([self.hc_mult, self.hc_mult, self.hc_mult**2], dim=-1)
         pre = torch.sigmoid(pre * hc_scale[0] + hc_base[: self.hc_mult]) + self.eps
         post = 2 * torch.sigmoid(post * hc_scale[1] + hc_base[self.hc_mult : 2 * self.hc_mult])
@@ -35,9 +36,13 @@ class AscendHCPrePostImpl(HCPrePostImpl):
         return y, post, comb
 
     def pre_reduce(self, x, pre, out_dtype):
+        """Sum gated residual streams in FP32 before casting to the layer input
+        dtype."""
         return (x.float() * pre.float().unsqueeze(-1)).sum(-2).to(out_dtype)
 
     def post_expand(self, x, residual, post, comb):
         # comb[..., src, out] mixes the source residual streams.
+        """Mix the residual streams and add the gated layer output to each
+        stream."""
         mixed = torch.matmul(comb.float().transpose(-1, -2), residual.float())
         return (mixed + post.float().unsqueeze(-1) * x.float().unsqueeze(-2)).to(residual.dtype)

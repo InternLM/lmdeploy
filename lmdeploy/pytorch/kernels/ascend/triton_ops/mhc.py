@@ -32,6 +32,8 @@ def _sinkhorn_kernel(weights, output, rows, eps: tl.constexpr, iters: tl.constex
 
 
 def sinkhorn(weights: torch.Tensor, eps: float, iters: int) -> torch.Tensor:
+    """Normalize each four-stream mixing matrix with alternating column and row
+    reductions."""
     weights = weights.contiguous()
     out = torch.empty_like(weights)
     rows = weights.numel() // 16

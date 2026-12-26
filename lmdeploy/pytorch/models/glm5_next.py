@@ -2468,6 +2468,8 @@ class Glm5NextMTPModel(GlmMoeDsaMTPModel):
 
     def forward(self, input_ids, position_ids, target_hidden_states, *args,
                 **kwargs):
+        """Rotate target features when required by the checkpoint and run the
+        predictor."""
         if self.rot is not None:
             if not self._rot_loaded:
                 raise ValueError('GLM-5.3 MTP requires rot.weight when the '
@@ -2481,6 +2483,8 @@ class Glm5NextMTPModel(GlmMoeDsaMTPModel):
 
     def prepare_inputs_for_generation(self, past_key_values, inputs_embeds=None,
                                       context=None):
+        """Reuse target embeddings when the generation context provides
+        them."""
         if context.target_inputs_embeds is not None:
             inputs_embeds = context.target_inputs_embeds
         return super().prepare_inputs_for_generation(past_key_values, inputs_embeds, context)
@@ -2489,11 +2493,15 @@ class Glm5NextMTPModel(GlmMoeDsaMTPModel):
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         # Run:ai filters shards before load_weights sees the top-level rotation.
+        """Keep the top-level rotation and predictor weights needed for
+        streamed loading."""
         if name == 'rot.weight':
             return self.rot is None
         return super().is_unused_checkpoint_weight(name)
 
     def load_weights(self, weights):
+        """Load the predictor layer and any separate QuaRot projection and
+        rotation weights."""
         def _mtp_weights():
             for name, weight in weights:
                 if name == 'rot.weight':

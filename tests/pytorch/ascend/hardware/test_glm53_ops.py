@@ -225,7 +225,9 @@ def test_glm_modelslim_kv_b_absorption(method):
     model.model.layers = torch.nn.ModuleList([torch.nn.Module()])
     model.model.layers[0].self_attn = attn
     weight = torch.arange(256 * 64).reshape(256, 64).remainder(17).sub(8).to(torch.int8)
-    scale = torch.arange(1, 257).float().view(-1, 1) / 256
+    # An odd denominator avoids exact BF16 rounding ties after the FP32
+    # activation scale is folded and recovered on different devices.
+    scale = torch.arange(1, 257).float().view(-1, 1) / (257 if method == 'W8A8' else 256)
     expected = (weight * scale).bfloat16()
     if method == 'FLOAT':
         checkpoint = dict(weight=expected)
@@ -235,6 +237,8 @@ def test_glm_modelslim_kv_b_absorption(method):
         checkpoint = dict(weight=weight, deq_scale=scale.flatten() * 0.371, input_scale=torch.tensor([0.371]),
                           input_offset=torch.zeros(1, dtype=torch.int8), quant_bias=torch.zeros(256, dtype=torch.int32))
     model.load_weights((prefix + name, value) for name, value in checkpoint.items())
+    if method == 'W8A8':
+        torch.testing.assert_close(attn.kv_b_proj.input_scale.cpu(), checkpoint['input_scale'], rtol=0, atol=0)
     process_weights_after_loading(attn)
     kc, vc = expected.reshape(2, 128, 64).chunk(2, dim=1)
     torch.testing.assert_close(attn.kc.weight.cpu(), kc, rtol=0, atol=0)

@@ -3,6 +3,8 @@
 
 
 def get_modelslim_quant_method(self, prefix, module_kind):
+    """Resolve the common quantization method for all weights in a fused
+    module."""
     if not prefix or module_kind == 'norm':
         return None
 
@@ -52,6 +54,7 @@ def get_modelslim_quant_method(self, prefix, module_kind):
 
 
 def map_modelslim_param_name(config, name, params_dict):
+    """Map a ModelSlim scale to its parameter and omit unused offsets."""
     quantization_config = getattr(config, 'quantization_config', None) or {}
     if quantization_config.get('quant_method') != 'modelslim':
         return name
@@ -64,6 +67,8 @@ def map_modelslim_param_name(config, name, params_dict):
 
 
 def convert_modelslim_weights(self, weights):
+    """Adapt ModelSlim projection scales before the model loads fused
+    weights."""
     quantization_config = getattr(self.config, 'quantization_config', None) or {}
     if quantization_config.get('quant_method') != 'modelslim':
         return weights

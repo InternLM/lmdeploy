@@ -145,6 +145,8 @@ class AscendKdaImpl(KdaImpl):
         head_dim,
         lower_bound,
     ):
+        """Run KDA and save each speculative state so decoding can resume after
+        a rejection."""
         mixed_qkv = self.conv.forward(mixed_qkv, conv_weight, conv_bias, conv_state, metadata, activation='silu')
         q, k, v = mixed_qkv.split(num_heads * head_dim, dim=-1)
         q = self._heads(q, num_heads, head_dim)
