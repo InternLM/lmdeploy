@@ -277,10 +277,9 @@ class DistContext:
         if ep <= 1:
             return
 
-        dp_rank = context.dp_rank
         world_size = dist_config.world_size
         ep_rank = context.rank % ep
-        ep_group_id = dp_rank // ep
+        ep_group_id = context.rank // ep
         ranks = range(world_size)
         ep_gpu_groups = []
         for start in range(0, world_size, ep):

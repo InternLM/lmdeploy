@@ -24,6 +24,9 @@ class HcPrePost(nn.Module):
 
     def __init__(self, hc_mult: int, sinkhorn_iters: int = 20, eps: float = 1e-6, *, avoid_gemv: bool = False):
         super().__init__()
+        self.hc_mult = hc_mult
+        self.sinkhorn_iters = sinkhorn_iters
+        self.eps = eps
         self.avoid_gemv = avoid_gemv
         deterministic = get_build_model_context().enable_deterministic
         self.fused_decode = envs.fused_mhc_decode and not deterministic
@@ -95,6 +98,28 @@ class HcPrePost(nn.Module):
         mixes = scaled_mixes if scaled_mixes is not None else rms_scale(mixes, x, eps=norm_eps)
         return self.impl.pre(hidden_states, mixes, hc_scale, hc_base, dtype,
                              norm_weight=norm_weight, norm_eps=norm_eps)
+
+    def hc_mixes(
+        self,
+        x: torch.Tensor,
+        hc_fn: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+        norm_eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute shifted hyper-connection ``(pre, post, comb)`` mixes."""
+        from lmdeploy.pytorch.kernels.cuda.dsv4.hc_split_sinkhorn import hc_split_sinkhorn
+        from lmdeploy.pytorch.nn.norm import rms_scale
+
+        x_flat = x.flatten(2)
+        if x_flat.is_contiguous() and x_flat.size(0) * x_flat.size(1) >= 8192:
+            x_flat = _cast_fp32(x_flat)
+        else:
+            x_flat = x_flat.float()
+        mixes = F.linear(x_flat, hc_fn)
+        scaled_mixes = self.impl.try_scale_mixes(mixes, x_flat, norm_eps)
+        mixes = scaled_mixes if scaled_mixes is not None else rms_scale(mixes, x_flat, eps=norm_eps)
+        return hc_split_sinkhorn(mixes, hc_scale, hc_base, self.hc_mult, self.sinkhorn_iters, self.eps)
 
     def pre_reduce(self, x: torch.Tensor, pre: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
         return self.impl.pre_reduce(x, pre, out_dtype)

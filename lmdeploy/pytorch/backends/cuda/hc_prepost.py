@@ -103,3 +103,51 @@ class TritonHCPrePostImpl(HCPrePostImpl):
         fp32 = torch.empty((*x.shape[:-1], self.hc_mult, x.size(-1)), device=x.device, dtype=torch.float32)
         out = hc_post_expand(x, residual, post, comb, self.hc_mult, out_fp32=fp32)
         return out, fp32
+
+    def supports_shifted_mhc_5120(self, x: torch.Tensor, norm_weight: torch.Tensor) -> bool:
+        """Return whether fused TileLang shifted mHC-5120 applies to ``x``."""
+        from lmdeploy.pytorch.kernels.cuda.dsv4.hc_shifted_5120 import can_use_shifted_mhc_5120
+
+        if x.ndim < 3 or norm_weight.dtype != torch.bfloat16 or norm_weight.shape != (x.size(-1), ):
+            return False
+        hc_mult, dim = x.shape[-2:]
+        if hc_mult != self.hc_mult:
+            return False
+        num_tokens = x.numel() // (hc_mult * dim)
+        return can_use_shifted_mhc_5120(num_tokens, hc_mult, dim, self.sinkhorn_iters, x.dtype, x.device)
+
+    def shifted_post_proj_norm(
+        self,
+        out: torch.Tensor,
+        residual: torch.Tensor,
+        prev_pre: torch.Tensor,
+        prev_post: torch.Tensor,
+        prev_comb: torch.Tensor,
+        next_hc_fn: torch.Tensor,
+        next_hc_scale: torch.Tensor,
+        next_hc_base: torch.Tensor,
+        norm_weight: torch.Tensor,
+        rms_norm_eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run fused TileLang shifted mHC-5120 post+project+collapse+norm."""
+        from lmdeploy.pytorch.kernels.cuda.dsv4.hc_shifted_5120 import shifted_mhc_post_proj_norm
+
+        return shifted_mhc_post_proj_norm(
+            out,
+            residual,
+            prev_pre,
+            prev_post,
+            prev_comb,
+            next_hc_fn,
+            next_hc_scale,
+            next_hc_base,
+            norm_weight,
+            rms_norm_eps=rms_norm_eps,
+            hc_eps=self.eps,
+        )
+
+    def warmup_shifted_mhc_5120(self, device: torch.device | str, rms_norm_eps: float = 1e-20) -> None:
+        """Pre-compile shifted mHC-5120 TileLang kernels before graph capture."""
+        from lmdeploy.pytorch.kernels.cuda.dsv4.hc_shifted_5120 import warmup_shifted_mhc_5120
+
+        warmup_shifted_mhc_5120(device, rms_norm_eps=rms_norm_eps, hc_eps=self.eps)

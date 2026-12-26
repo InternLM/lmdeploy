@@ -10,7 +10,7 @@ from .utils import get_device_props, is_cuda
 PDL_MIN_PREFILL_TOKENS = 4096
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['kv_stride_s', 'score_stride_s', 'kvc_stride_n', 'scorec_stride_n'])
 def _fill_compress_state_kernel(
     kv_ptr,
     score_ptr,
@@ -109,7 +109,7 @@ def _fill_compress_state_kernel(
     tl.store(score_state_ptrs, score + ape)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['kv_stride_s', 'score_stride_s', 'kvc_stride_n', 'scorec_stride_n', 'ckv_stride_s'])
 def _score_kv_kernel(
     kv_ptr,
     score_ptr,
@@ -392,7 +392,7 @@ def _score_kv_kernel(
             tl.store(out_ptrs, compressed)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['kv_stride_s', 'score_stride_s', 'kvc_stride_n', 'scorec_stride_n', 'ckv_stride_s'])
 def _score_kv_tiled_decode_kernel(
     kv_ptr,
     score_ptr,
@@ -591,7 +591,7 @@ def _score_kv_tiled_decode_kernel(
             )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['kv_stride_s', 'score_stride_s', 'kvc_stride_n', 'scorec_stride_n', 'ckv_stride_s'])
 def _score_kv_tiled_prefill_kernel(
     kv_ptr,
     score_ptr,
@@ -1052,7 +1052,15 @@ def _fast_pow2(x):
     return tl.cast(bits_x, tl.float32, bitcast=True)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=[
+    'ckv_stride_s',
+    'kvc_stride_b',
+    'stride_boff0',
+    'fp8nr_stride_b',
+    'fp8rbf16_stride_b',
+    'fp8sc_stride_b',
+    'kvs_stride_b',
+])
 def _fill_compressed_kv_kernel(
     ckv_ptr,
     kv_cache_ptr,
@@ -1296,6 +1304,7 @@ def fill_compressed_kv(
     max_seqlen_q: int,
     fp8_cache: torch.Tensor | None = None,
     kv_scale_cache: torch.Tensor | None = None,
+    is_decoding: bool | None = None,
     ):
     """Write compressed KV entries from compressed_kv into paged caches.
 
@@ -1343,11 +1352,14 @@ def fill_compressed_kv(
         fp8_cache: optional [num_blocks, entries_per_block, packed_dim] FP8 cache.
         kv_scale_cache: optional [num_blocks, entries_per_block, 1] FP32 scale cache.
             Required when kv_cache is provided.
+        is_decoding: optional explicit decode flag. When ``None`` (default),
+            preserves the legacy ``compressed_kv.size(0) == B`` heuristic.
     """
     B = kv_seqlens.size(0)
     head_dim = compressed_kv.size(-1)
 
-    is_decoding = compressed_kv.size(0) == B
+    if is_decoding is None:
+        is_decoding = compressed_kv.size(0) == B
 
     GROUP_SIZE = 128
 
