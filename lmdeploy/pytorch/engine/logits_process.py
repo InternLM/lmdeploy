@@ -1,7 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
 from dataclasses import dataclass, fields
-from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -99,11 +98,6 @@ def _filter_minp_sorted_(scores: torch.Tensor, minp: torch.Tensor, filter_value:
     return scores
 
 
-@lru_cache
-def _ngram_one(dtype: torch.dtype, device: torch.device, fill: int = 1):
-    return torch.ones(fill, dtype=dtype, device=device)
-
-
 def ngram(
     token_ids: torch.Tensor,
     n: torch.Tensor | None,
@@ -113,13 +107,12 @@ def ngram(
 ):
     """Compute n-gram matches between sliding windows and a target sequence.
 
-    For each batch, performs cosine similarity checking between:
+    For each batch, compares token ids exactly between:
       - All sliding windows of length `max_n` from the full sequence
       - The last `max_n` tokens of the sequence (target window)
 
-    A match is counted when both:
-      1. Cosine similarity ≈ 1 (normalized vectors match)
-      2. Vector lengths match (preventing zero/normalization artifacts)
+    A window matches when its last `n` token ids equal the last `n` tokens of
+    the sequence.
 
     Parameters
     ----------
@@ -152,43 +145,21 @@ def ngram(
         matched_mask = torch.zeros((batch_size, 0), dtype=torch.bool, device=token_ids.device)
         found = torch.zeros((batch_size, ), dtype=torch.bool, device=token_ids.device)
         return matched_mask, found
-    # token_ids could be 0, so we add 2 to avoid div 0
-    token_ids = (token_ids + 2).to(torch.float32).log2()
-
     # Trim to max_window_size
     if seq_len >= max_window_size:
         token_ids = token_ids[:, -max_window_size:]
-    max_window_size = token_ids.size(1)
 
-    # normalize ids
+    # compare every window of length max_n with the latest max_n tokens exactly
+    windows = token_ids.unfold(1, max_n, 1)
+    target = token_ids[:, -max_n:]
+    matched = windows == target[:, None, :]
     # we would set n=None if n shared same value. Read lmdeploy/pytorch/strategies/ar/sampling.py for more details
-    same_n = n is None
-    norm = token_ids[:, -max_n:]
-    if not same_n:
-        # fill 0 for n < max_n
+    if n is not None:
+        # only the last n positions take part for n < max_n
         mask = torch.arange(max_n, device=token_ids.device).unsqueeze(0) >= (max_n - n.unsqueeze(1))
-        norm = norm * mask.to(torch.float32)
-    norm = norm.norm(2, dim=-1, keepdim=True)
-    normed_ids = token_ids / norm
-
-    # concate p1 and p2 so we can check distance and vector in one conv1d
-    normed_n_ids = normed_ids[:, -max_n:]
-    normed_ids_p2 = normed_ids * normed_ids
-    ones_ids = torch.ones_like(normed_n_ids)
-    if not same_n:
-        # fill 0 for n < max_n
-        normed_n_ids = normed_n_ids * mask.to(torch.float32)
-        ones_ids = ones_ids * mask.to(torch.float32)
-    normed_ids = torch.cat([normed_ids, normed_ids_p2], dim=0)
-    normed_n_ids = torch.cat([normed_n_ids, ones_ids], dim=0)
-
-    # check cos distance & check vector length
-    match_norm = torch.conv1d(normed_ids.unsqueeze(0), normed_n_ids.unsqueeze(1), groups=batch_size * 2)[0]
-    match_norm, match_ones = match_norm.chunk(2, dim=0)
-
-    # both match result should be close to 1
-    one_tensor = _ngram_one(dtype=match_norm.dtype, device=match_norm.device, fill=1)
-    matched_mask = match_norm.isclose(one_tensor) & match_ones.isclose(one_tensor)
+        matched = matched | ~mask[:, None, :]
+        matched = matched & (n > 0)[:, None, None]
+    matched_mask = matched.all(-1)
 
     # threshold
     count = matched_mask.sum(-1)
