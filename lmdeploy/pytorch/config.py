@@ -212,6 +212,8 @@ class CacheConfig:
     kv_transfer_config: KVTransferConfig | None = None
     requires_single_prefill: bool = False
     max_session_len: int | None = None
+    # Extra positions visible to decode kernels before stopping is checked.
+    decode_lookahead: int = 0
 
     def __post_init__(self):
         """Post init."""

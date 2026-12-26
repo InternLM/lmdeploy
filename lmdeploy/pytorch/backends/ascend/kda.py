@@ -6,6 +6,30 @@ import torch
 from lmdeploy.pytorch.backends.kda import KdaImpl
 
 
+def prepare_kda_decode(metadata, state_ids, kv_seqlens):
+    """Give padded rows zero recurrent work without changing the attention
+    bucket."""
+    valid = kv_seqlens > 0
+    metadata.state_ids = state_ids.masked_fill(~valid, -1)
+    metadata.conv_state_indices = metadata.state_ids.int()
+    metadata.cache_seqlens = (kv_seqlens - metadata.q_seqlens).clamp_min(0).int()
+    # AscendC accepts empty sequences, but a negative slot aborts the batch.
+    # Graph padding always follows the live requests.
+    cu = metadata.cu_seqlens
+    total = metadata.q_seqlens.masked_fill(~valid, 0).sum(dtype=cu.dtype)
+    metadata.cu_seqlens = torch.minimum(cu, total)
+
+
+def _store_ring(state, ids, slots, values):
+    if state.device.type == 'npu' and state[0, 0].is_contiguous():
+        from lmdeploy.pytorch.kernels.ascend.triton_ops.kda_state import store_slots
+
+        store_slots(state, ids, slots, values)
+    else:
+        valid = ids >= 0
+        state[ids[valid], slots[valid]] = values[valid]
+
+
 def _flat_state(state: torch.Tensor):
     """Expose [request, slot, H, V, K] as rows without copying neighboring
     layers."""
@@ -24,7 +48,8 @@ def _window_slots(ids, history, stride, ring, steps):
     rows = ids.clamp_min(0) * stride
     offset = torch.arange(1, steps + 1, device=ids.device)
     table = rows[:, None] + (history[:, None] + offset).remainder(ring)
-    return table, rows + history.remainder(ring), table[:, 0].contiguous()
+    dst = table[:, 0].masked_fill(ids < 0, -1)
+    return table, rows + history.remainder(ring), dst
 
 
 def _load_ops():
@@ -87,28 +112,22 @@ class AscendKdaImpl(KdaImpl):
         *,
         prefill: bool,
     ) -> None:
-        state_ids = state_ids.to(torch.int64).clamp_min(0)
+        state_ids = state_ids.to(torch.int64)
         final_state = final_state.to(recurrent_state.dtype)
         if ring is None:
-            recurrent_state.index_copy_(0, state_ids, final_state)
+            _store_ring(recurrent_state.unsqueeze(1), state_ids, torch.zeros_like(state_ids), final_state)
             return
         offsets = getattr(metadata, 'spec_state_offsets', None)
         history = getattr(metadata, 'cache_seqlens', None)
         if offsets is not None:
             write_slots = offsets[1].to(torch.int64)
-        elif history is not None:
-            write_slots = history.to(torch.int64) + (0 if prefill else 1)
         else:
-            write_slots = read_slots if read_slots is not None else torch.zeros_like(state_ids)
-        write_slots = write_slots.remainder(ring)
-        if recurrent_state.device.type == 'npu' and final_state.is_contiguous():
-            flat, stride = _flat_state(recurrent_state)
-            if flat is not None:
-                from lmdeploy.pytorch.kernels.ascend.triton_ops.kda_state import copy_state_rows
-
-                copy_state_rows(final_state, flat, dst_ids=state_ids * stride + write_slots)
-                return
-        recurrent_state[state_ids, write_slots] = final_state
+            start = history if history is not None else read_slots
+            if start is None:
+                start = torch.zeros_like(state_ids)
+            advance = metadata.q_seqlens if prefill else 1
+            write_slots = start.to(torch.int64) + advance
+        _store_ring(recurrent_state, state_ids, write_slots.remainder(ring), final_state)
 
     def forward(
         self,
@@ -138,7 +157,7 @@ class AscendKdaImpl(KdaImpl):
         decode = metadata.is_decoding or metadata.is_multi_token_decoding
         pool = None
         if metadata.is_decoding and recurrent_state.dim() == 4:
-            pool, indices = recurrent_state, metadata.conv_state_indices
+            pool, indices = recurrent_state, metadata.conv_state_indices.clamp_min(0)
         elif decode and recurrent_state.dim() == 5 and recurrent_state.device.type == 'npu':
             # The AscendC recurrent op supports a table of output slots, one
             # column per draft position. Stage the history one slot ahead to
@@ -186,7 +205,7 @@ class AscendKdaImpl(KdaImpl):
             and (metadata.is_decoding or metadata.is_multi_token_decoding)
         ):
             orig = q.shape
-            ids = state_ids
+            ids = state_ids.clamp_min(0)
             reqs = ids.numel()
             steps = orig[1] // reqs
             ring = recurrent_state.size(1)
@@ -197,7 +216,7 @@ class AscendKdaImpl(KdaImpl):
             # stack, not concatenated.
             window = torch.arange(1, reqs + 1, device=q.device, dtype=torch.int32)
             step_cu = torch.arange(reqs + 1, device=q.device, dtype=torch.int32)
-            history = metadata.cache_seqlens.to(torch.int64)
+            history = metadata.cache_seqlens.to(torch.int64).clamp_min(0)
             outs, padded = [], None
             for step in range(steps):
                 if padded is None:
@@ -227,7 +246,7 @@ class AscendKdaImpl(KdaImpl):
                 )
                 outs.append(out)
                 write = (history + step + 1).remainder(ring)
-                recurrent_state[ids, write] = padded[1:].to(recurrent_state.dtype)
+                _store_ring(recurrent_state, state_ids, write, padded[1:].to(recurrent_state.dtype))
             return torch.stack(outs, dim=2).reshape(orig)
 
         initial, ring, read_slots = self._select_state(recurrent_state, state_ids, metadata)

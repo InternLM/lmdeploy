@@ -36,7 +36,9 @@ class AscendCausalConv1dImpl(CausalConv1dImpl):
         weight = self._weight_2d(weight)
         x = x.squeeze(0)
 
-        if self.use_kda and gated_delta_meta.is_decoding and not gated_delta_meta.is_multi_token_decoding:
+        is_ring = conv_state.size(1) > weight.size(1)
+        if (self.use_kda and gated_delta_meta.is_decoding
+                and not gated_delta_meta.is_multi_token_decoding and not is_ring):
             from fla_npu.ops.ascendc import causal_conv1d_update
             out = causal_conv1d_update(
                 x, conv_state, weight.t().contiguous().to(x.dtype), bias, activation=activation,
@@ -51,7 +53,8 @@ class AscendCausalConv1dImpl(CausalConv1dImpl):
                 bias,
                 activation=activation,
                 conv_state_indices=gated_delta_meta.conv_state_indices,
-                cache_seqlens=(gated_delta_meta.cache_seqlens if gated_delta_meta.is_multi_token_decoding else None),
+                cache_seqlens=(gated_delta_meta.cache_seqlens
+                               if is_ring or gated_delta_meta.is_multi_token_decoding else None),
                 query_start_loc=(gated_delta_meta.cu_seqlens if gated_delta_meta.is_multi_token_decoding else None),
                 max_query_len=(gated_delta_meta.max_q_seq_len if gated_delta_meta.is_multi_token_decoding else -1),
                 validate_data=not gated_delta_meta.is_multi_token_decoding,

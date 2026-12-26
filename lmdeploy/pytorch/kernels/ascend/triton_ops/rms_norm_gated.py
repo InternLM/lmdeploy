@@ -17,7 +17,7 @@ MAX_CORES = 65535
 @triton.jit
 def _sigmoid_rms_norm_tile(x, gate, weight, out, stride_x, stride_gate, stride_out,
                            num_rows, eps, ROWS: tl.constexpr, DIM: tl.constexpr):
-    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
     cols = tl.arange(0, DIM)
     mask = rows[:, None] < num_rows
     values = tl.load(x + rows[:, None] * stride_x + cols[None, :], mask=mask, other=0.).to(tl.float32)
@@ -67,10 +67,11 @@ def _rms_norm_fwd_kernel(
         n_iters = n_iters + 1
 
     for i in tl.range(n_iters):
-        X_base = X + (i * BLOCK_ROWS * stride_x_row) + row * stride_x_row + group * N
-        Y_base = Y + (i * BLOCK_ROWS * stride_y_row) + row * stride_y_row + group * N
+        offset = row.to(tl.int64) + i * BLOCK_ROWS
+        X_base = X + offset * stride_x_row + group * N
+        Y_base = Y + offset * stride_y_row + group * N
         if HAS_Z:
-            Z_base = Z + (i * BLOCK_ROWS * stride_z_row) + row * stride_z_row + group * N
+            Z_base = Z + offset * stride_z_row + group * N
         Rstd_base = Rstd + (i * BLOCK_ROWS) + group * M
         if HAS_WEIGHT:
             W_base = W + group * N

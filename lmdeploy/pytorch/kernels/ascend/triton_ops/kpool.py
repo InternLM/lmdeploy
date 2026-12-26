@@ -10,7 +10,7 @@ import triton.language as tl
 def _kpool_update_kernel(keys, scores, tail_k, tail_s, ids, history, cache, table, ape,
                          state_stride, ring_stride, page_stride, table_stride,
                          RING: tl.constexpr, STEPS: tl.constexpr, ENTRIES: tl.constexpr, D: tl.constexpr):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     state = tl.load(ids + row)
     if state >= 0:
         start = tl.maximum(tl.load(history + row), 0)
@@ -63,7 +63,7 @@ def update_pools(key, score, tail_k, tail_s, ids, history, cache, table, ape, st
 
 @triton.jit
 def _expand_indices(groups, lengths, output, TOPK: tl.constexpr, POOL: tl.constexpr, BLOCK: tl.constexpr):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     width = TOPK + POOL - 1
     budget = TOPK // POOL
@@ -90,6 +90,8 @@ def expand_indices(groups: torch.Tensor | None, lengths: torch.Tensor, topk: int
     width = topk + pool_size - 1
     out = lengths.new_empty((lengths.numel(), width), dtype=torch.int32)
     block = 1024
+    if groups is not None:
+        groups = groups.contiguous()
     _expand_indices[(lengths.numel(), triton.cdiv(width, block))](
         groups, lengths.contiguous(), out, TOPK=topk, POOL=pool_size, BLOCK=block)
     return out
@@ -97,7 +99,7 @@ def expand_indices(groups: torch.Tensor | None, lengths: torch.Tensor, topk: int
 
 @triton.jit
 def _append_causal_tail(indices, visible, output, TOPK: tl.constexpr, POOL: tl.constexpr, TILE: tl.constexpr):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, TILE)
     length = tl.load(visible + row)
     tail_start = length // POOL * POOL
@@ -117,5 +119,6 @@ def append_causal_tail(indices, visible, topk, pool_size):
         raise ValueError('Unexpected PoolKeyIndexer output width.')
     output = indices.new_empty((visible.numel(), width), dtype=torch.int32)
     _append_causal_tail[(visible.numel(),)](
-        indices.contiguous(), visible, output, TOPK=topk, POOL=pool_size, TILE=triton.next_power_of_2(width))
+        indices.contiguous(), visible.contiguous(), output,
+        TOPK=topk, POOL=pool_size, TILE=triton.next_power_of_2(width))
     return output

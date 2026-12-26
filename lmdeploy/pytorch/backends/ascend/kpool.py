@@ -29,13 +29,22 @@ def _write_pools(cache, table, ids, keys):
     cache[pages, ids % entries, 0] = keys
 
 
+def _store_slots(cache, rows, slots, values, valid):
+    if cache.device.type == 'npu':
+        from lmdeploy.pytorch.kernels.ascend.triton_ops.kda_state import store_slots
+
+        store_slots(cache, rows.masked_fill(~valid, -1), slots, values)
+    else:
+        cache[rows[valid], slots[valid]] = values[valid]
+
+
 def _write_decode_pools(cache, table, ids, keys, valid):
     """Keep the existing value for rows that have not closed a pool."""
     entries = cache.size(1)
     columns = (ids.long() // entries).clamp(0, table.size(1) - 1)
     pages = table.long().gather(1, columns[:, None]).squeeze(1)
     slots = ids % entries
-    cache[pages, slots, 0] = torch.where(valid[:, None], keys, cache[pages, slots, 0])
+    _store_slots(cache[:, :, 0], pages, slots, keys, valid)
 
 
 def kpool_score_bf16(
@@ -80,11 +89,12 @@ def update_cache(indexer, projections, tail_state, state_ids, attn_metadata):
             f"{tuple(tail_k_state.shape)}."
         )
     ring = tail_k_state.size(1) if tail_k_state.ndim == 4 else 0
-    history_lengths = attn_metadata.kv_seqlens - attn_metadata.q_seqlens
+    history_lengths = (attn_metadata.kv_seqlens - attn_metadata.q_seqlens).clamp_min(0)
     indexer_k_cache = indexer.get_block_cache()
     key, score = projections
     is_decode = attn_metadata.is_decoding or bool(getattr(attn_metadata, 'is_multi_token_decoding', False))
     if is_decode:
+        state_ids = state_ids.masked_fill(attn_metadata.kv_seqlens <= 0, -1)
         batch_size = state_ids.numel()
         if not batch_size or key.size(0) % batch_size:
             raise RuntimeError('KPool decode rows must be divisible by request count.')
@@ -117,15 +127,12 @@ def update_cache(indexer, projections, tail_state, state_ids, attn_metadata):
             _write_decode_pools(indexer_k_cache, attn_metadata.block_offsets, update.group_ids, pooled, closed)
             if ring:
                 write_slots = torch.remainder(history_lengths + step + 1, ring)
-                tail_k_state[safe_state_ids, write_slots] = torch.where(
-                    valid[:, None, None], update.next_tail_keys, step_k
-                )
-                tail_score_state[safe_state_ids, write_slots] = torch.where(
-                    valid[:, None, None], update.next_tail_scores, step_score
-                )
+                _store_slots(tail_k_state, safe_state_ids, write_slots, update.next_tail_keys, valid)
+                _store_slots(tail_score_state, safe_state_ids, write_slots, update.next_tail_scores, valid)
             else:
-                tail_k_state.index_copy_(0, update.safe_state_ids, update.next_tail_keys)
-                tail_score_state.index_copy_(0, update.safe_state_ids, update.next_tail_scores)
+                slots = torch.zeros_like(safe_state_ids)
+                _store_slots(tail_k_state.unsqueeze(1), safe_state_ids, slots, update.next_tail_keys, valid)
+                _store_slots(tail_score_state.unsqueeze(1), safe_state_ids, slots, update.next_tail_scores, valid)
         return indexer_k_cache
 
     # Unlike decode, prefill has ragged lengths and runs outside graph capture.
@@ -202,9 +209,12 @@ def _select(query, gates, cache, table, lengths, pool_size, topk, num_groups, sc
         for start in range(0, num_groups, tile):
             ids = torch.arange(start, min(start + tile, num_groups), device=query.device)
             pages = table.index_select(-1, ids // cache.size(1))
+            invalid = ids[None] >= group_lengths[:, None]
+            # Padding columns in a replay table need not name allocated pages.
+            pages = pages.masked_fill(invalid, 0)
             keys = cache[pages.long(), ids % cache.size(1), 0]
             logits = kpool_score_bf16(query, gates, keys, scale)
-            scores.append(logits.masked_fill(ids[None] >= group_lengths[:, None], -torch.inf))
+            scores.append(logits.masked_fill(invalid, -torch.inf))
         best = torch.cat(scores, dim=-1).topk(budget, dim=-1, sorted=False).indices
     if query.device.type == 'npu' and rows and pool_size == 4 and topk == 2048:
         from lmdeploy.pytorch.kernels.ascend.triton_ops.kpool import expand_indices
@@ -238,10 +248,11 @@ def select_indices(indexer, hidden_states, q_lora, cache, meta, topk, selection=
         lengths = (meta.kv_seqlens.long()[:, None] - width + 1 + steps).flatten().clamp_min(0)
         # Bound only the fallback score tiles. The graph and cache writers
         # need the complete page table, including speculative reservations.
-        session_len = get_step_ctx_manager().current_context().cache_config.max_session_len
+        config = get_step_ctx_manager().current_context().cache_config
         num_groups = table.size(1) * cache.size(1)
-        if session_len:
-            num_groups = min(num_groups, (session_len + pool_size - 1) // pool_size)
+        if config.max_session_len:
+            limit = config.max_session_len + config.decode_lookahead
+            num_groups = min(num_groups, (limit + pool_size - 1) // pool_size)
             table = table[:, :(num_groups + cache.size(1) - 1) // cache.size(1)]
         if width > 1:
             table = table.repeat_interleave(width, dim=0)

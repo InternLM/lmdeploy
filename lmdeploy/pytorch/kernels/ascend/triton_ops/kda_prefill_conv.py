@@ -8,7 +8,7 @@ import triton.language as tl
 
 @triton.jit
 def _prefill_conv(x, weights, out, tokens, channels, x_stride, ROWS: tl.constexpr, FEATURES: tl.constexpr):
-    row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    row = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
     col = tl.program_id(1) * FEATURES + tl.arange(0, FEATURES)
     # The first three outputs of each request are replaced below. The
     # remaining rows need only the packed input and never read the cache.
@@ -30,8 +30,8 @@ def _repair_heads(x, weights, state, cu, state_ids, initials, read, out, channel
     req = tl.program_id(0)
     pos = tl.arange(0, 4)
     col = tl.program_id(1) * FEATURES + tl.arange(0, FEATURES)
-    start = tl.load(cu + req).to(tl.int32)
-    end = tl.load(cu + req + 1).to(tl.int32)
+    start = tl.load(cu + req).to(tl.int64)
+    end = tl.load(cu + req + 1).to(tl.int64)
     cache = tl.load(state_ids + req).to(tl.int64)
     has_initial = (tl.load(initials + req) != 0) & (cache >= 0)
     # Never borrow a token from an adjacent request, even for short chunks.
@@ -65,8 +65,8 @@ def _write_tail(x, state, cu, state_ids, initials, read, write, channels,
     req = tl.program_id(0)
     col = tl.program_id(1) * FEATURES + tl.arange(0, FEATURES)
     tail = tl.arange(0, 4)
-    start = tl.load(cu + req).to(tl.int32)
-    end = tl.load(cu + req + 1).to(tl.int32)
+    start = tl.load(cu + req).to(tl.int64)
+    end = tl.load(cu + req + 1).to(tl.int64)
     cache = tl.load(state_ids + req).to(tl.int64)
     has_initial = tl.load(initials + req) != 0
     pos = end - TAIL + tail

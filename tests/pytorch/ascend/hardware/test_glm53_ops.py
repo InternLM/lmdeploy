@@ -112,7 +112,9 @@ def test_glm_kpool_expand():
     picked = ranks.flip(1).contiguous() + 1
     selected = torch.where(lengths[:, None] // 4 > 512, picked, ranks)
     expected = kpool_expand_selected_groups(selected, lengths // 4, 4, 2048, seq_lens=lengths)
-    actual = expand_indices(picked.npu(), lengths.npu(), 2048, 4)
+    strided = picked.npu().t().contiguous().t()
+    assert not strided.is_contiguous()
+    actual = expand_indices(strided, lengths.npu(), 2048, 4)
     torch.testing.assert_close(actual.cpu(), expected)
     dense = expand_indices(None, lengths[:7].npu(), 2048, 4)
     torch.testing.assert_close(dense.cpu(), expected[:7])

@@ -1,16 +1,21 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-from functools import lru_cache
-
-import torch
 from torch import Tensor
 
 from . import ops as ext_ops
 
 
-@lru_cache(maxsize=1)
-def _zero_rope_cache(shape, dtype, device):
-    # Sparse MLA expects a 64-wide RoPE operand even on a NoPE model.
-    return torch.zeros((*shape, 64), dtype=dtype, device=device)
+def _zero_rope_cache(key_cache: Tensor) -> Tensor:
+    # NoPE layers share the KV allocation. Keep the graph operand alive for
+    # that allocation's lifetime, including when another engine is started.
+    storage = key_cache.untyped_storage()
+    shape = (*key_cache.shape[:-1], 64)
+    buffers = getattr(storage, '_lmdeploy_zero_rope', None)
+    if buffers is None:
+        buffers = storage._lmdeploy_zero_rope = {}
+    key = (shape, key_cache.dtype)
+    if key not in buffers:
+        buffers[key] = key_cache.new_zeros(shape)
+    return buffers[key]
 
 
 def sparse_attention_fwd(
@@ -36,7 +41,7 @@ def sparse_attention_fwd(
     q_nope = query[..., :value_head_size].contiguous()
     if query.size(-1) == value_head_size:
         q_rope = query.new_zeros((*query.shape[:-1], 64))
-        key_rope = _zero_rope_cache(key_cache.shape[:-1], key_cache.dtype, key_cache.device)
+        key_rope = _zero_rope_cache(key_cache)
     else:
         q_rope = query[..., value_head_size:].contiguous()
         key_rope = key_cache

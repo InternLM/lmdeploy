@@ -13,9 +13,9 @@ from .utils import SocVersion
 def _get_indexer():
     try:
         import cann_ops_transformer  # noqa: F401
-    except (ImportError, OSError):
+        return torch.ops.cann_ops_transformer.pool_key_indexer
+    except (ImportError, OSError, RuntimeError, AttributeError):
         return None
-    return getattr(torch.ops.cann_ops_transformer, 'pool_key_indexer', None)
 
 
 @dataclass(frozen=True)

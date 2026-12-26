@@ -272,7 +272,7 @@ def test_mtp_graph_preserves_lookahead_pages(monkeypatch):
 def test_kpool_fallback_limits_only_scores(monkeypatch, limit):
     from lmdeploy.pytorch.backends.ascend import kpool
 
-    ctx = SimpleNamespace(cache_config=SimpleNamespace(max_session_len=limit))
+    ctx = SimpleNamespace(cache_config=SimpleNamespace(max_session_len=limit, decode_lookahead=0))
     monkeypatch.setattr(kpool, 'get_step_ctx_manager', lambda: SimpleNamespace(current_context=lambda: ctx))
     # The first two pages contain all visible pools. A speculative reservation
     # beyond the session must not be accessed by the bounded score gather.
@@ -385,3 +385,157 @@ def test_float_moe_scales_only_routed_experts(monkeypatch):
     layer = SimpleNamespace(experts=experts, shared_experts=lambda hidden: hidden)
     output = DeepseekV2MoE._forward_experts(layer, x, torch.ones_like(x), torch.zeros_like(x).long())
     assert output.item() == 10 * 2.5 + 12
+
+
+@pytest.mark.parametrize('limit', [2048, 4096])
+def test_kpool_decode_scores_new_pools_in_reserved_pages(monkeypatch, limit):
+    from lmdeploy.pytorch.backends.ascend import kpool
+
+    cfg = SimpleNamespace(max_session_len=limit, decode_lookahead=256)
+    ctx = SimpleNamespace(cache_config=cfg)
+    monkeypatch.setattr(kpool, 'get_step_ctx_manager', lambda: SimpleNamespace(current_context=lambda: ctx))
+    # Scores increase with token position. The newest closed group must be selected.
+    pages = limit // 64 + 1
+    cache = torch.arange(pages * 16, dtype=torch.float).reshape(pages, 16, 1, 1)
+    table = torch.arange(pages + 5).unsqueeze(0)
+    query = torch.ones(4, 1, 1)
+    indexer = SimpleNamespace(index_kpool=4, softmax_scale=1.0, project_query=lambda _: (query,),
+                              project_head_gate=lambda _: (query.squeeze(-1),))
+    meta = SimpleNamespace(block_offsets=table, kv_seqlens=torch.tensor([limit + 4]), is_decoding=True)
+    indices = kpool.select_indices(indexer, None, None, cache, meta, 2048)
+    assert set(indices[-1].tolist()) == set(range(limit + 4 - 2048, limit + 4)) | {-1}
+
+
+@pytest.mark.parametrize('ring', [False, True])
+def test_kpool_decode_skips_padding(ring):
+    cache = torch.randn(2, 16, 1, 2, dtype=torch.bfloat16)
+    indexer = SimpleNamespace(index_kpool=4, index_kpool_compress_ape=torch.zeros(4, 2), get_block_cache=lambda: cache)
+    shape = (2, 4, 4, 2) if ring else (2, 4, 2)
+    states = [torch.randn(*shape, dtype=cache.dtype) for _ in range(2)]
+    saved = [x.clone() for x in (cache, *states)]
+    meta = SimpleNamespace(block_offsets=torch.tensor([[1], [0], [0]]), kv_seqlens=torch.tensor([4, 0, 0]),
+                           q_seqlens=torch.full((3,), 4), is_decoding=True)
+    projections = [torch.randn(12, 2, dtype=cache.dtype) for _ in range(2)]
+    update_cache(indexer, projections, states, torch.tensor([1, 0, 0]), meta)
+    for before, after in zip(saved, (cache, *states)):
+        assert torch.equal(before[0], after[0])
+    assert not torch.equal(cache[1], saved[0][1])
+
+
+def test_kda_padding_and_prefill_advancement():
+    from lmdeploy.pytorch.backends.ascend.kda import _window_slots, prepare_kda_decode
+
+    meta = SimpleNamespace(q_seqlens=torch.tensor([4, 4, 4]), cu_seqlens=torch.tensor([0, 4, 8, 12]))
+    prepare_kda_decode(meta, torch.tensor([2, 0, 0]), torch.tensor([13, 0, 0]))
+    assert meta.cu_seqlens.tolist() == [0, 4, 4, 4]
+    assert meta.conv_state_indices.tolist() == [2, -1, -1]
+    assert meta.cache_seqlens.tolist() == [9, 0, 0]
+    _, _, dst = _window_slots(meta.state_ids, meta.cache_seqlens, 4, 4, 4)
+    assert dst.tolist() == [10, -1, -1]
+
+    state = torch.zeros(3, 4, 1, 1, 1)
+    meta.q_seqlens = torch.tensor([2, 3])
+    meta.cache_seqlens = torch.tensor([3, 2])
+    AscendKdaImpl._write_state(state, torch.tensor([1, -1]), torch.ones(2, 1, 1, 1), meta, 4, None, prefill=True)
+    assert state[1, 1].item() == 1 and state.sum().item() == 1
+
+
+def test_kda_single_token_ring_uses_history():
+    from lmdeploy.pytorch.backends.ascend.causal_conv1d import AscendCausalConv1dImpl
+
+    op = AscendCausalConv1dImpl.__new__(AscendCausalConv1dImpl)
+    op.use_kda = True
+    meta = SimpleNamespace(is_decoding=True, is_multi_token_decoding=False,
+                           conv_state_indices=torch.tensor([1]), cache_seqlens=torch.tensor([9]))
+
+    def update(x, *args, **kwargs):
+        assert kwargs['cache_seqlens'] is meta.cache_seqlens
+        assert kwargs['query_start_loc'] is None
+        return x
+
+    op.update_fn = update
+    x = torch.ones(1, 1, 4)
+    assert torch.equal(op.forward(x, torch.ones(4, 4), None, torch.zeros(2, 7, 4), meta, 'silu'), x)
+
+
+def test_zero_rope_cache_follows_storage_lifetime():
+    import gc
+    import weakref
+
+    pytest.importorskip('torch_npu')
+    from lmdeploy.pytorch.kernels.ascend.sparse_attention import _zero_rope_cache
+
+    cache = torch.zeros(2, 5, 4, 1, 8)
+    other = torch.zeros(2, 6, 4, 1, 8)
+    operand = _zero_rope_cache(cache[0])
+    assert _zero_rope_cache(other[0]).shape == (6, 4, 1, 64)
+    assert _zero_rope_cache(cache[1]) is operand
+    ref = weakref.ref(operand)
+    del operand, cache
+    gc.collect()
+    assert ref() is None
+
+
+def test_kda_fallback_negative_state_id():
+    impl = AscendKdaImpl.__new__(AscendKdaImpl)
+    impl.conv = SimpleNamespace(forward=lambda x, *args, **kwargs: x)
+
+    def recurrent(q, k, v, gate, beta, pool, **kwargs):
+        pool[1:].add_(1)
+        return q, None
+
+    impl.recurrent_kda = recurrent
+    state = torch.zeros(3, 4, 1, 1, 1)
+    meta = SimpleNamespace(state_ids=torch.tensor([1, -1]), cache_seqlens=torch.tensor([0, 0]),
+                           is_decoding=False, is_multi_token_decoding=True, cu_seqlens=torch.tensor([0, 2, 4]))
+    x = torch.ones(1, 4, 1)
+    impl.forward(x.expand(-1, -1, 3), x, x, None, None, x, x, None, state, meta, 1, 1, None)
+    assert state[1, :, 0, 0, 0].tolist() == [0, 1, 2, 0]
+    assert not state[0].any() and not state[-1].any()
+
+
+@pytest.mark.parametrize('error', [RuntimeError, AttributeError])
+def test_cann_registration_failure_falls_back(monkeypatch, error):
+    import builtins
+
+    from lmdeploy.pytorch.kernels.ascend.pool_key_indexer import _get_indexer
+
+    original = builtins.__import__
+
+    def fail_registration(name, *args, **kwargs):
+        if name == 'cann_ops_transformer':
+            raise error('registration failed')
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, '__import__', fail_registration)
+    assert _get_indexer.__wrapped__() is None
+
+
+def test_static_scale_preserves_fp32_checkpoint(monkeypatch):
+    from lmdeploy.pytorch.nn.linear import w8a8
+
+    monkeypatch.setattr(w8a8, 'get_backend', lambda: SimpleNamespace(build_op=lambda *args, **kwargs: None))
+    monkeypatch.setattr(w8a8, 'get_build_model_context', lambda: SimpleNamespace(enable_deterministic=False))
+    linear = w8a8.StaticW8A8Linear(2, 2, bias=False, dtype=torch.bfloat16, device='cpu')
+    scale = torch.tensor([0.371])
+    weight = torch.tensor([[1, -2], [3, 4]], dtype=torch.int8)
+    linear.weight_loader(linear.weight, weight)
+    linear.weight_loader(linear.input_scale, scale)
+    linear.weight_loader(linear.deq_scale, scale * torch.tensor([0.5, 0.25]))
+    assert torch.equal(linear.input_scale, scale)
+    torch.testing.assert_close(linear.get_unquantized_weight(torch.float32),
+                               weight.float() * torch.tensor([[0.5], [0.25]]), rtol=0, atol=0)
+
+
+def test_ascend_glm_rejects_fp16_draft(monkeypatch):
+    from lmdeploy.pytorch.config import CacheConfig, DistConfig, MiscConfig, ModelConfig
+    from lmdeploy.pytorch.engine.executor import build_executor
+
+    hf = SimpleNamespace(model_type='glm5_next')
+    target = SimpleNamespace(dtype=torch.bfloat16, hf_config=hf)
+    draft = SimpleNamespace(dtype=torch.float16, hf_config=hf)
+    spec = SimpleNamespace(model_config=draft, method='deepseek_mtp', num_speculative_tokens=3)
+    monkeypatch.setattr(ModelConfig, 'from_pretrained', lambda *args, **kwargs: target)
+    cache = CacheConfig(max_batches=1, block_size=64, num_cpu_blocks=0, num_gpu_blocks=32, device_type='ascend')
+    with pytest.raises(ValueError, match='MTP on Ascend requires bfloat16'):
+        build_executor('glm', cache, None, DistConfig(), MiscConfig(), specdecode_config=spec, device_type='ascend')

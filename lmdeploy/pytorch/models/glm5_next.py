@@ -1710,6 +1710,10 @@ class Glm5NextModel(nn.Module):
         if hidden_states.device.type == 'npu':
             from lmdeploy.pytorch.kernels.ascend.pool_key_indexer import build_pool_key_metadata
 
+            if attn_metadata.is_decoding or attn_metadata.is_multi_token_decoding:
+                from lmdeploy.pytorch.backends.ascend.kda import prepare_kda_decode
+
+                prepare_kda_decode(kda_metadata, state_ids, attn_metadata.kv_seqlens)
             kpool_metadata = build_pool_key_metadata(
                 attn_metadata, hidden_states.size(1), self.config.index_kpool, self.config.index_topk)
         elif hidden_states.device.type == 'cuda' and (attn_metadata.is_decoding
@@ -2318,7 +2322,10 @@ class Glm5NextMTPAttention(Glm5NextSparseAttention):
             token_ids = torch.arange(total_tokens, device=history.device)
             positions = history[batch] + token_ids - attn_metadata.cu_seqlens_q[batch]
             blocks = block_offsets[batch, positions.div(block_size, rounding_mode='floor')]
-            cache[blocks, positions.remainder(block_size)] = torch.stack((key, score), dim=1)
+            from lmdeploy.pytorch.kernels.ascend.triton_ops.kda_state import store_slots
+
+            blocks = blocks.masked_fill(attn_metadata.kv_seqlens[batch] <= 0, -1)
+            store_slots(cache, blocks, positions.remainder(block_size), torch.stack((key, score), dim=1))
             return result
         if not cache.is_cuda:
             raise RuntimeError('GLM-5.3 KPool cache updates require CUDA tensors.')

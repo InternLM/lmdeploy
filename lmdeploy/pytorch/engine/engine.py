@@ -196,6 +196,17 @@ class Engine(EngineBase):
                                                                        )
         _validate_runai_speculative_loading(self.specdecode_config, dist_config, engine_config.empty_init)
 
+        if engine_config.device_type in ('ascend', 'npu'):
+            # Bound KPool scoring with the same reservation used by the scheduler.
+            cache_config.decode_lookahead = scheduler_config.prefill_interval
+            if self.specdecode_config is not None and self.specdecode_config.method == 'deepseek_mtp':
+                from lmdeploy.pytorch.strategies.ar_spec.engine import ARSpecEngineStrategy
+
+                strategy = ARSpecEngineStrategy(scheduler_config, cache_config,
+                                                self.specdecode_config.num_speculative_tokens)
+                cache_config.decode_lookahead = strategy.get_prealloc_size(True)
+                self.specdecode_config.cache_config.decode_lookahead = cache_config.decode_lookahead
+
         # build model agent
         self.executor = build_executor(
             model_path,
