@@ -68,6 +68,122 @@ def make_transfer(migrate, logprobs=None, *, admit=True):
     return loop, prefill, target, responses
 
 
+@pytest.mark.parametrize('store_first', [True, False])
+def test_receive_cannot_reuse_prefetched_decode_tail(store_first):
+    loop, _, incoming, _ = make_transfer(None, admit=False)
+    scheduler = loop.scheduler
+    pages = scheduler.block_manager
+    lifecycle = scheduler.sequence_lifecycle
+    old = scheduler.add_session(3).add_sequence(np.arange(10))
+    pages.allocate(old)
+    old.activate()
+    scheduler.activate_seqs([old])
+    physical = pages.get_block_table(old).copy()
+    current = lifecycle.submit_pd_forward([old])
+    ahead = lifecycle.submit_pd_forward([old])
+    with pytest.raises(RuntimeError, match='Out-of-order'):
+        lifecycle.complete_pd_forward(ahead)
+    assert not lifecycle.complete_pd_forward(current)
+    old.finish()
+    # A final Store save owns completed blocks only. The outstanding
+    # speculative forward can still write into the third, partial block.
+    saved = old.logical_blocks[:2].copy()
+    pages.pin_logical_blocks(saved)
+    scheduler.end_session(old.session_id)
+    assert not old.num_blocks and pages.get_num_free_gpu_blocks() == 5
+    receive = scheduler.pd_coordinator.receives[incoming.seq_id]
+    receive.lease_deadline = monotonic() + 300
+    assert scheduler.schedule_migration() == [incoming]
+    assert set(physical).isdisjoint(dst for _, dst in receive.request.block_pairs)
+    free = pages.get_num_free_gpu_blocks()
+    if store_first:
+        pages.release_logical_blocks(saved)
+        assert pages.get_num_free_gpu_blocks() == free
+    assert lifecycle.complete_pd_forward(ahead)
+    if not store_first:
+        assert pages.get_num_free_gpu_blocks() == free + 1
+        pages.release_logical_blocks(saved)
+    assert pages.get_num_free_gpu_blocks() == free + 3
+
+
+def test_recomputed_sequence_keeps_its_new_table_when_old_forward_completes():
+    loop, _, _, _ = make_transfer(None, admit=False)
+    scheduler = loop.scheduler
+    pages = scheduler.block_manager
+    lifecycle = scheduler.sequence_lifecycle
+    seq = scheduler.add_session(3).add_sequence(np.arange(6))
+    pages.allocate(seq)
+    old = pages.get_block_table(seq).copy()
+    first = lifecycle.submit_pd_forward([seq])
+    seq.state.release_paging_resources()
+    pages.allocate(seq)
+    new = pages.get_block_table(seq).copy()
+    assert len(old) == len(new) == 2 and set(old).isdisjoint(new)
+    second = lifecycle.submit_pd_forward([seq])
+    assert lifecycle.complete_pd_forward(first)
+    assert pages.get_num_free_gpu_blocks() == 6
+    np.testing.assert_array_equal(pages.get_block_table(seq), new)
+    assert not lifecycle.complete_pd_forward(second)
+    scheduler.end_session(seq.session_id)
+    assert pages.get_num_free_gpu_blocks() == 8
+
+
+@pytest.mark.parametrize('case', ['ok', 'missing', 'stale', 'dispatch_failure'])
+def test_end_during_dispatch_defers_pages_until_matching_output_or_worker_drain(case):
+    import torch
+
+    from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync
+    from lmdeploy.pytorch.engine.model_agent.agent import BatchedOutputs
+
+    loop, _, _, _ = make_transfer(None, admit=False)
+    scheduler = loop.scheduler
+    pages = scheduler.block_manager
+    old = scheduler.add_session(3).add_sequence(np.arange(6))
+    pages.allocate(old)
+    free = pages.get_num_free_gpu_blocks()
+    delta = SimpleNamespace(ssm_checkpoint_state_ids=None)
+
+    async def dispatch(payload):
+        assert payload['cache_inputs'].pd_forward_id == 1
+        scheduler.end_session(old.session_id)
+        assert not old.num_blocks and pages.get_num_free_gpu_blocks() == free
+        if case == 'dispatch_failure':
+            raise RuntimeError('dispatch failed')
+
+    async def output():
+        if case == 'missing':
+            return None
+        return BatchedOutputs(torch.tensor([7]), torch.tensor([False]), pd_forward_id=1 if case == 'ok' else 2)
+
+    maker = InputsMakerAsync.__new__(InputsMakerAsync)
+    maker.config = SimpleNamespace(role=EngineRole.Decode, enable_decode_checkpoints=False)
+    maker.scheduler = scheduler
+    maker.executor = SimpleNamespace(forward_async=dispatch, get_output_async=output)
+    maker.do_prefill = lambda: False
+    maker._make_forward_inputs = lambda *_: dict(running=[old], inputs=None, delta=delta, cache_inputs=None)
+    loop.executor = maker.executor
+    loop.inputs_maker = SimpleNamespace(update_running_seqs=lambda *_: None)
+    loop._sleep_requested = True
+    loop._finish_forward_output = lambda *_: None
+
+    async def run():
+        payload, rows = await maker.prefetch_next_inputs()
+        await loop._main_loop_get_outputs(rows, payload)
+
+    if case == 'ok':
+        asyncio.run(run())
+        assert loop.migration_event.is_set()
+    else:
+        with pytest.raises(RuntimeError, match='dispatch failed|PD completion'):
+            asyncio.run(run())
+        assert pages.get_num_free_gpu_blocks() == free
+        assert not loop.migration_event.is_set()
+        scheduler.finish_kv_transfers_after_worker_drain()
+    assert pages.get_num_free_gpu_blocks() == free + 2
+    scheduler.finish_kv_transfers_after_worker_drain()
+    assert pages.get_num_free_gpu_blocks() == free + 2
+
+
 @pytest.mark.parametrize('max_new_tokens', [1, 2])
 def test_received_first_token_logprobs_use_normal_response_assembly(max_new_tokens):
     async def run():

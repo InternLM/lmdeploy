@@ -42,12 +42,44 @@ class AssignmentInstruct(BaseModel):
     source_offset: int
     length: int
 
+    @property
+    def num_segments(self) -> int:
+        return 1
+
+
+class EntryRuns(BaseModel, frozen=True):
+    """Remote start, local start and entry count per coalesced run.
+
+    One immutable copy per cache group, shared by all its pool descriptors.
+    """
+
+    ranges: tuple[tuple[int, int, int], ...] = Field(min_length=1)
+
+
+class PoolRunAssignment(BaseModel, frozen=True):
+    """Runs repeated across the leading dimensions of one registered pool."""
+
+    mr_key: int
+    rows: int = Field(gt=0)
+    local_entries: int = Field(gt=0)
+    remote_entries: int = Field(gt=0)
+    entry_bytes: int = Field(gt=0)
+    runs: EntryRuns
+
+    @property
+    def num_segments(self) -> int:
+        return self.rows * len(self.runs.ranges)
+
+    @property
+    def length(self) -> int:
+        return self.rows * self.entry_bytes * sum(count for _, _, count in self.runs.ranges)
+
 
 class MigrationAssignment(BaseModel):
     """Migration Assignment."""
     protocol: MigrationProtocol
     remote_engine_id: str
-    batch: list[AssignmentInstruct]
+    batch: list[AssignmentInstruct | PoolRunAssignment]
     transfer_id: str = ''
     deadline: float = 0.0
 

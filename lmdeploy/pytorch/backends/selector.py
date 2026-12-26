@@ -18,7 +18,7 @@ def _get_backend() -> type[OpsBackend]:
         from .ascend import AscendOpsBackend
         return AscendOpsBackend
     if device_type == 'maca':
-        from .dlinfer.maca import MacaOpsBackend
+        from .maca import MacaOpsBackend
         return MacaOpsBackend
     if device_type == 'camb':
         from .dlinfer.camb import CambOpsBackend

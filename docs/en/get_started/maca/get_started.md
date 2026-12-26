@@ -1,89 +1,82 @@
-# MetaX-tech
+# MetaX MACA
 
-The usage of lmdeploy on a MetaX-tech device is almost the same as its usage on CUDA with PytorchEngine in lmdeploy.
+LMDeploy supports MetaX GPUs (e.g., MetaX C500 / C550) natively through the PyTorch engine (`device_type="maca"`), without requiring `dlinfer`.
 Please read the original [Get Started](../get_started.md) guide before reading this tutorial.
 
-Here is the [supported model list](../../supported_models/supported_models.md#pytorchengine-on-other-platforms).
+## Recommended Environment (`mc3.10.3.1` + PyTorch 2.13 + Python 3.12)
 
-> \[!IMPORTANT\]
-> We have uploaded a docker image to aliyun.
-> Please try to pull the image by following command:
->
-> `docker pull crpi-4crprmm5baj1v8iv.cn-hangzhou.personal.cr.aliyuncs.com/lmdeploy_dlinfer/maca:latest`
+Use a MetaX MACA `mc3.10.3.1+` container/driver stack with Python 3.12 and install the pinned MetaX wheel set:
+
+```bash
+pip install --extra-index-url https://repos.metax-tech.com/r/maca-pypi/simple \
+    -c requirements/maca_mc3_10_3_constraints.txt \
+    torch torchvision triton mcoplib flash_attn flash-linear-attention causal_conv1d
+LMDEPLOY_TARGET_DEVICE=maca pip install --no-build-isolation --no-deps -e .
+```
 
 ## Offline batch inference
 
-### LLM inference
+### LLM & Qwen3.5 inference
 
-Set `device_type="maca"` in the `PytorchEngineConfig`:
+Set `device_type="maca"` in `PytorchEngineConfig` (wrap scripts in `if __name__ == "__main__":` because LMDeploy's environment checker uses `spawn` to avoid holding a parent GPU context before multi-GPU TP initialization):
 
 ```python
-from lmdeploy import pipeline
-from lmdeploy import PytorchEngineConfig
-pipe = pipeline("internlm/internlm2_5-7b-chat",
-        backend_config=PytorchEngineConfig(tp=1, device_type="maca"))
-question = ["Shanghai is", "Please introduce China", "How are you?"]
-response = pipe(question)
-print(response)
+from lmdeploy import pipeline, PytorchEngineConfig
+
+if __name__ == "__main__":
+    pipe = pipeline(
+        "Qwen/Qwen3.5-4B",
+        backend_config=PytorchEngineConfig(tp=1, device_type="maca"),
+    )
+    response = pipe(["Shanghai is", "Please introduce China", "How are you?"])
+    print(response)
 ```
 
-### VLM inference
+For large MoE models such as `Qwen/Qwen3.5-35B-A3B`, set `tp=2` or `tp=4`:
 
-Set `device_type="maca"` in the `PytorchEngineConfig`:
+```python
+if __name__ == "__main__":
+    pipe = pipeline(
+        "Qwen/Qwen3.5-35B-A3B",
+        backend_config=PytorchEngineConfig(tp=2, device_type="maca"),
+    )
+```
+
+> **Note (External Ray Cluster):** For standalone single-node TP runs, LMDeploy starts a local Ray cluster automatically with detected MetaX GPUs. If connecting to an externally started Ray cluster (`RAY_ADDRESS=...`), start Ray with explicit GPU counts and device visibility preservation:
+> `RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1 ray start --head --num-gpus=8`
+
+### VLM inference
 
 ```python
 from lmdeploy import pipeline, PytorchEngineConfig
 from lmdeploy.vl import load_image
-pipe = pipeline('OpenGVLab/InternVL2-2B',
-        backend_config=PytorchEngineConfig(tp=1, device_type='maca'))
-image = load_image('https://raw.githubusercontent.com/open-mmlab/mmdeploy/main/tests/data/tiger.jpeg')
-response = pipe(('describe this image', image))
-print(response)
+
+if __name__ == "__main__":
+    pipe = pipeline(
+        "Qwen/Qwen3.5-4B",
+        backend_config=PytorchEngineConfig(tp=1, device_type="maca"),
+    )
+    image = load_image("https://raw.githubusercontent.com/open-mmlab/mmdeploy/main/tests/data/tiger.jpeg")
+    response = pipe(("describe this image", image))
+    print(response)
 ```
 
 ## Online serving
 
-### Serve a LLM model
-
-Add `--device maca` in the serve command.
+### Serve an LLM / VLM model
 
 ```bash
-lmdeploy serve api_server --backend pytorch --device maca internlm/internlm2_5-7b-chat
+lmdeploy serve api_server --backend pytorch --device maca Qwen/Qwen3.5-4B
 ```
 
-Run the following commands to launch docker container for lmdeploy LLM serving:
+### Serve Intern-Decision-1.5
 
 ```bash
-docker run -it --net=host crpi-4crprmm5baj1v8iv.cn-hangzhou.personal.cr.aliyuncs.com/lmdeploy_dlinfer/maca:latest \
-    bash -i -c "lmdeploy serve api_server --backend pytorch --device maca internlm/internlm2_5-7b-chat"
-```
-
-### Serve a VLM model
-
-Add `--device maca` in the serve command
-
-```bash
-lmdeploy serve api_server --backend pytorch --device maca OpenGVLab/InternVL2-2B
-```
-
-Run the following commands to launch docker container for lmdeploy VLM serving:
-
-```bash
-docker run -it --net=host crpi-4crprmm5baj1v8iv.cn-hangzhou.personal.cr.aliyuncs.com/lmdeploy_dlinfer/maca:latest \
-    bash -i -c "lmdeploy serve api_server --backend pytorch --device maca OpenGVLab/InternVL2-2B"
+lmdeploy serve api_server --backend pytorch --device maca --task intern-decision internlm/Sage-Decision-1.5-4B
 ```
 
 ## Inference with Command line Interface
 
-Add `--device maca` in the serve command.
-
 ```bash
-lmdeploy chat internlm/internlm2_5-7b-chat --backend pytorch --device maca
-```
-
-Run the following commands to launch lmdeploy chatting after starting container:
-
-```bash
-docker run -it crpi-4crprmm5baj1v8iv.cn-hangzhou.personal.cr.aliyuncs.com/lmdeploy_dlinfer/maca:latest \
-    bash -i -c "lmdeploy chat --backend pytorch --device maca internlm/internlm2_5-7b-chat"
+lmdeploy chat Qwen/Qwen3.5-4B --backend pytorch --device maca
 ```

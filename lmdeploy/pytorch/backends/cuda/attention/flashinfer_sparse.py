@@ -54,7 +54,7 @@ class FlashInferSparseMLAImpl(FlashMLASparseImpl):
         from lmdeploy.pytorch.kernels.cuda.flashinfer_sparse_mla import FlashInferSparsePlan
 
         # Bound residency across streams as well as shapes: each plan owns a
-        # mutable slot/work buffer and a 128 MiB floating workspace.
+        # mutable slot/work buffer and a private floating workspace.
         @lru_cache(maxsize=2)
         def get_plan(shape, stream):
             """Create a plan on the current stream for the given shape."""

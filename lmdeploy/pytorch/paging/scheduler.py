@@ -631,6 +631,7 @@ class Scheduler:
         # sequence removal closes banks, but their physical I/O holds survive
         # until connector retirement; only then may compact host reset run.
         self.kv_load_coordinator.finish_deferred_loads_after_worker_drain()
+        self.sequence_lifecycle.drain_pd_forwards()
         self.decode_checkpoints.clear()
         if isinstance(self.state_manager, SSMStateManager):
             if self.sessions:
