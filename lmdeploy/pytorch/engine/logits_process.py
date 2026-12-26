@@ -533,6 +533,13 @@ class FusedLogitsProcessor:
         if inputs.max_top_k <= 0 and inputs.top_k is None and inputs.top_p is None and inputs.min_p is None:
             return logits
         scores, indices = self._filter_sorted_logits(logits)
+        # Only full sorts yield a permutation. A positive top-k still uses
+        # the inexpensive sparse writeback, including when k == vocab.
+        if (inputs.max_top_k <= 0 and logits.device.type == 'npu' and envs.ascend_vocab_mask_sort
+                and logits.dtype == torch.float32 and logits.size(-1) <= 2**23):
+            from lmdeploy.pytorch.backends.ascend.logits import restore_vocab_mask
+
+            return restore_vocab_mask(logits, indices, scores)
         return torch.full_like(logits, -float('inf')).scatter_(1, indices, scores)
 
     @torch.inference_mode()

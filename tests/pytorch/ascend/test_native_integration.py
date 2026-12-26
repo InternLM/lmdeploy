@@ -396,6 +396,33 @@ def test_rejection_greedy_and_mixed_torch_path(monkeypatch):
     assert rejected.tolist() == [1, 0] and last.tolist() == [2, 4]
 
 
+def test_torch_recovery_uses_absolute_token_position(monkeypatch):
+    from lmdeploy.pytorch.kernels.ascend.triton_ops.reject_sample import rejection_sample
+
+    monkeypatch.setenv('DLINFER_ASCEND_REJECT_SAMPLE_USE_TRITON', '0')
+    batch, vocab = 8, 32
+    logits = torch.zeros(batch, 2, vocab)
+    logits[:, 0, 0] = 1000  # Always accept the first draft.
+    logits[:, 1, 0] = -1000  # Always reject the second.
+    drafts = torch.zeros(batch, 2, dtype=torch.long)
+    bonus = torch.zeros(batch, dtype=torch.long)
+    seeds = torch.arange(batch)
+
+    def sample(start):
+        inputs = SimpleNamespace(max_top_k=2, top_k=None, random_seeds=seeds,
+                                 random_offsets=torch.full_like(seeds, 2**32 + start))
+        return rejection_sample(logits[:, start:], drafts[:, start:], bonus, inputs)
+
+    # Removing the accepted prefix must preserve the recovery draw.
+    full, rejected, last = sample(0)
+    suffix, suffix_rejected, suffix_last = sample(1)
+    assert torch.all(rejected == 1)
+    assert torch.all(last > 0)
+    assert torch.equal(full[:, 1:], suffix)
+    assert torch.equal(rejected, suffix_rejected)
+    assert torch.equal(last, suffix_last)
+
+
 def test_ascend_cache_uses_contiguous_layout():
     assert get_backend('ascend').get_cache_backend() is AscendCacheBackend
     from lmdeploy.pytorch.engine.cache_engine.layout import ContiguousStateCacheLayout

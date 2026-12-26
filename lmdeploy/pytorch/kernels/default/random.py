@@ -11,6 +11,12 @@ def rejection_uniform(seeds: torch.Tensor, positions: torch.Tensor, lanes: torch
     sampling. Matches the CUDA sampler.
     """
     mask = 0xffffffff
+    if seeds.device.type == 'npu':
+        # Fused equivalent; returns None when the layout is not covered.
+        from lmdeploy.pytorch.kernels.ascend.triton_ops.philox import philox_uniform
+        fused = philox_uniform(seeds, positions, lanes, stream, dtype)
+        if fused is not None:
+            return fused
     c0, c1 = lanes, positions & mask
     c2, c3 = positions >> 32, torch.full_like(positions, stream)
     k0, k1 = seeds & mask, (seeds >> 32) & mask
