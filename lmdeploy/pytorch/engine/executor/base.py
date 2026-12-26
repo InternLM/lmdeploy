@@ -388,8 +388,44 @@ class ExecutorBase:
             kv_width=get_dcp_kv_width(model),
         )
 
+    def _will_capture_dflash2_piecewise(self) -> bool:
+        # Serving falls back to eager for missing plans and never captures.
+        return getattr(self.cache_config, 'dflash2_piecewise', False) and not _envs.skip_warmup
+
+    def _get_dflash2_piecewise_size(self, num_tokens: int) -> int:
+        """Estimate private graph pools retained by all target plans on one
+        rank."""
+        if not self._will_capture_dflash2_piecewise():
+            return 0
+        from lmdeploy.pytorch.spec_decode.dflash_utils import get_dflash2_piecewise_token_sizes
+
+        cap = min(num_tokens, self.backend_config.piecewise_cudagraph_max_tokens)
+        sizes = get_dflash2_piecewise_token_sizes(cap)
+        # Each bucket owns its pool even while another bucket is replayed.
+        # Budget BF16 residuals, their FP32 conversion and a second BF16
+        # stream set. Also count embeddings, projection, normalization,
+        # output and both the feature snapshots and their concatenation.
+        streams = self.model_config.hf_config.text_config.hc_mult
+        features = len(self.specdecode_config.target_layer_ids)
+        hidden_bytes = streams * (2 + 4 + 2) + 2 * (4 + 2 * features)
+        # Static input and position IDs are int64. Round each independent
+        # estimate to a CUDA large-allocation segment.
+        row_bytes = self.model_config.hidden_size * hidden_bytes + 2 * 8
+        segment = 2 << 20
+        # On H200 even the 96-row private pool uses 30 MiB. Allow for
+        # executable graphs (~20 MiB/plan) and allocator rounding across
+        # multiple segments in addition to the row-dependent storage.
+        min_pool = 32 << 20
+        overhead = 24 << 20
+        pools = sum(max(min_pool, (rows * row_bytes + segment - 1) // segment * segment) + overhead
+                    for rows in sizes)
+        # The supported GLM TP2 layout shares BF16 KDA, KPool and MoE
+        # bridges across plans, totalling three hidden widths at peak.
+        bridges = max(sizes, default=0) * self.model_config.hidden_size * 3 * 2
+        return pools + bridges
+
     def _get_dflash2_runtime_size(self, num_tokens):
-        """Estimate transient DFlash2 feature and selector memory in bytes.
+        """Estimate transient DFlash2 memory and retained graph pools in bytes.
 
         Resident weights and persistent proposal buffers are excluded because they are already reflected in free memory.
         """
@@ -404,7 +440,7 @@ class ExecutorBase:
         tokens = max(num_tokens, self.cache_config.max_batches * (spec.num_speculative_tokens + 1))
         aux = 2 * tokens * len(spec.target_layer_ids) * self.model_config.hidden_size * 2
         selection = self.cache_config.max_batches * spec.num_speculative_tokens * self.model_config.vocab_size * 8
-        return aux + selection
+        return aux + selection + self._get_dflash2_piecewise_size(num_tokens)
 
     def _get_runtime_size(self, free_mems: list[int], cache_block_sizes: list[_WorkerCachePlanSizes],
                           vocab_size: int) -> tuple[int, int]:
@@ -428,7 +464,12 @@ class ExecutorBase:
             available_mems = [int((free_mem - runtime_cache_size) * cache_max_entry_count) for free_mem in free_mems]
             # Keep at least a small number of KV blocks after runtime reserve.
             # If not possible, reduce the prefill token budget and try again.
-            if self._get_min_num_gpu_blocks(available_mems, rank_cache_block_sizes) >= 16:
+            # The initial private pools can exceed free memory. Let the
+            # prefill search retry before the block-count check would raise.
+            if self._will_capture_dflash2_piecewise():
+                if all(mem >= 16 * size for mem, size in zip(available_mems, rank_cache_block_sizes, strict=True)):
+                    break
+            elif self._get_min_num_gpu_blocks(available_mems, rank_cache_block_sizes) >= 16:
                 break
             max_prefill_token_num = max_prefill_token_num // 2
         return runtime_cache_size, max_prefill_token_num
@@ -635,6 +676,9 @@ class ExecutorBase:
                                                                     self.model_config.vocab_size)
         if self.cache_config.max_prefill_token_num != max_prefill_token_num:
             if self.cache_config.compact_state_capacity is not None:
+                if self._will_capture_dflash2_piecewise():
+                    raise RuntimeError('Compact state cannot preserve the configured prefill budget. '
+                                       'Reduce piecewise_cudagraph_max_tokens to retain the current state layout.')
                 raise RuntimeError('Compact state cannot preserve the configured prefill budget.')
             if max_prefill_token_num <= 0:
                 raise RuntimeError('No enough gpu memory for runtime.')
@@ -644,6 +688,9 @@ class ExecutorBase:
         if spec_cache_config is not None:
             spec_cache_config.max_prefill_token_num = max_prefill_token_num
 
+        piecewise_mem = self._get_dflash2_piecewise_size(max_prefill_token_num)
+        if piecewise_mem:
+            logger.info('Reserve %d MiB per rank for retained DFlash2 piecewise graphs.', piecewise_mem >> 20)
         free_mems = [free_mem - runtime_mem for free_mem in free_mems]
         logger.debug(f'estimated max runtime memory: {runtime_mem >> 20} mb')
         return free_mems
@@ -654,9 +701,12 @@ class ExecutorBase:
         if self.cache_config.num_gpu_blocks != 0:
             # User supplied an explicit block count. Do not resize it from the
             # current free-memory snapshot.
-            if self.cache_config.compact_state_capacity is not None:
+            piecewise = self._will_capture_dflash2_piecewise()
+            if self.cache_config.compact_state_capacity is not None or piecewise:
                 sizes = self._get_rank_cache_block_sizes(cache_block_sizes)
                 if any(free < size * self.cache_config.num_gpu_blocks for free, size in zip(free_mems, sizes)):
+                    if piecewise:
+                        raise RuntimeError('Explicit KV capacity exceeds the DFlash2 piecewise memory budget.')
                     raise RuntimeError('Compact state cannot preserve the explicit baseline KV capacity.')
             if spec_cache_config is not None:
                 spec_cache_config.num_gpu_blocks = self.cache_config.num_gpu_blocks

@@ -35,6 +35,8 @@ class DPMeta:
     block_plan: Any = None
     max_kv_seqlen: int | None = None
     dp_token_counts: tuple[int, ...] | None = None
+    # Diagnostics only. Idle replicas do not turn a prefill into a mixed step.
+    has_active_decode: bool = False
 
     @staticmethod
     def _gather_tp_sizes(tp: int, seqlen: int, num_tokens: list[int], dist_ctx: dist.DistContext, layer_type: str):

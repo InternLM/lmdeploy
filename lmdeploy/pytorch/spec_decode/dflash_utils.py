@@ -7,6 +7,23 @@ if TYPE_CHECKING:
     from ..config import DistConfig
 
 
+def get_dflash2_piecewise_token_sizes(cap: int) -> tuple[int, ...]:
+    """Keep common K=7 verification sizes, power-of-two chunks and the exact
+    cap.
+
+    GLM cannot pad these projections. Capturing every 512-token multiple retains a private pool for each rarely matched
+    prefill remainder.
+    """
+    if cap <= 0:
+        return ()
+    sizes = [size for size in (96, 112, 120, 128) if size < cap]
+    chunk = 512
+    while chunk < cap:
+        sizes.append(chunk)
+        chunk *= 2
+    return (*sizes, cap)
+
+
 def _parse_layer_ids(value: Any) -> tuple[int, ...] | None:
     """Parse target layer ids."""
     if value is None:
@@ -263,8 +280,9 @@ def validate_dflash2_dist_config(target_config: Any, draft_config: Any, dist_con
             or not target_config.is_gated_delta or not target_config.state_cache_is_indexed
             or target_config.enable_replayssm or draft_config.states_shapes):
         raise ValueError('DFlash2 DP/EP requires a compact GLM-5.3-Flash target and stateless DFlash2 draft.')
-    if (dist_config.dp, dist_config.ep, dist_config.attn_tp) not in ((2, 4, 2), (4, 4, 1)):
-        raise ValueError('DFlash2 DP/EP currently supports DP2/EP4/TP2 or DP4/EP4/TP1.')
+    topology = dist_config.dp, dist_config.ep, dist_config.attn_tp
+    if topology not in ((2, 4, 2), (4, 4, 1), (4, 8, 2)):
+        raise ValueError('DFlash2 DP/EP currently supports DP2/EP4/TP2, DP4/EP4/TP1 or DP4/EP8/TP2.')
     if dist_config.mlp_tp != dist_config.attn_tp:
         raise ValueError('DFlash2 DP/EP requires dense MLP TP equal to attention TP; set mlp_tp_size accordingly.')
     import torch

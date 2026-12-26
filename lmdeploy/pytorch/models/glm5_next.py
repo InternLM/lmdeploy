@@ -17,13 +17,13 @@ from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.backends.cuda.attention.sparse_mla import build_sparse_decode_impl
 from lmdeploy.pytorch.backends.cuda.kpool import (
     CudaKPoolAttention,
+    CudaKPoolMetadata,
     kpool_decode_metadata_cuda,
     kpool_decode_update_cuda,
     kpool_dense_indices_cuda,
     kpool_expand_groups_cuda,
     kpool_gather_token_tail_cuda,
     kpool_prefill_metadata,
-    kpool_prefill_metadata_cuda,
     kpool_prefill_update_cuda,
     kpool_raw_decode_update_cuda,
     kpool_rotate_query_cuda,
@@ -1603,6 +1603,8 @@ class Glm5NextDecoderLayer(nn.Module):
 class Glm5NextModel(nn.Module):
     """GLM-5.3 hybrid backbone shared by text and multimodal generation."""
 
+    kpool_meta_builder: CudaKPoolMetadata | None = None
+
     def __init__(self,
                  config: Any,
                  dtype: torch.dtype | None = None,
@@ -1628,6 +1630,10 @@ class Glm5NextModel(nn.Module):
             Glm5NextDecoderLayer(config, layer_idx, dtype=dtype, device=device, mega_moe=self.mega_moe)
             for layer_idx in range(config.num_hidden_layers)
         ])
+        first_full_layer = next((layer for layer in self.layers if not layer.is_linear_attention), None)
+        if first_full_layer is not None:
+            self.kpool_meta_builder = CudaKPoolMetadata(config.index_kpool, config.index_topk,
+                                                        first_full_layer.self_attn.indexer.get_block_cache)
         self.norm = RMSNorm(config.hidden_size,
                             config.rms_norm_eps,
                             quant_config=None,
@@ -1651,6 +1657,9 @@ class Glm5NextModel(nn.Module):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
+        kpool_metadata = None
+        if inputs_embeds.is_cuda and self.kpool_meta_builder is not None:
+            kpool_metadata = self.kpool_meta_builder.forward(attn_metadata, inputs_embeds.size(1), kpool_all_fit)
         hidden_states = inputs_embeds.unsqueeze(2).repeat(
             1, 1, self.config.hc_mult, 1)
         kda_metadata = self.gated_delta_meta_builder(hidden_states.size(1),
@@ -1660,21 +1669,6 @@ class Glm5NextModel(nn.Module):
             raise RuntimeError(
                 f'GLM-5.3 expects {len(self.layers)} layer caches, got {len(past_key_values)}.'
             )
-        kpool_metadata = None
-        if hidden_states.is_cuda and (attn_metadata.is_decoding
-                                      or attn_metadata.max_kv_seqlen > self.config.index_topk):
-            first_full_layer = next(layer for layer in self.layers if not layer.is_linear_attention)
-            page_size = first_full_layer.self_attn.indexer.get_block_cache().size(1)
-            if attn_metadata.is_decoding:
-                kpool_metadata = kpool_decode_metadata_cuda(
-                    attn_metadata, hidden_states.size(1), self.config.index_kpool,
-                    not kpool_all_fit and get_tp_world_rank('attn')[1] == 0, page_size=page_size,
-                    dense_topk=self.config.index_topk if kpool_all_fit else None)
-            else:
-                kpool_metadata = kpool_prefill_metadata_cuda(
-                    attn_metadata.q_seqlens, attn_metadata.kv_seqlens,
-                    attn_metadata.block_offsets, hidden_states.size(1),
-                    self.config.index_kpool, page_size=page_size)
         hc_state = None
         num_tokens = hidden_states.size(0) * hidden_states.size(1)
         small_cuda_batch = hidden_states.is_cuda and num_tokens <= 32

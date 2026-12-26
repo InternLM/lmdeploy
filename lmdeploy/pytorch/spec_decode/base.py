@@ -160,7 +160,7 @@ class BaseSpecModelAgent:
         """Sample target logits and run rejection sampling."""
         pass
 
-    def warmup(self, max_batches: int, target_model_config: ModelConfig):
+    def warmup(self, max_batches: int, target_model_config: ModelConfig, plan=None):
         """warmup."""
         pass
 

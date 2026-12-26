@@ -17,10 +17,11 @@ def pair():
     return target, draft
 
 
-@pytest.mark.parametrize('dp,tp', [(2, 2), (4, 1)])
-def test_flash_distributed_admission(dp, tp):
+@pytest.mark.parametrize('dp,ep,tp', [(2, 4, 2), (4, 4, 1), (4, 8, 2)])
+def test_flash_distributed_admission(dp, ep, tp):
     target, draft = pair()
-    dist = DistConfig(dp=dp, ep=4, tp=tp, mlp_tp=tp)
+    dist = DistConfig(dp=dp, ep=ep, tp=tp, mlp_tp=tp)
+    assert dist.world_size == ep == dp * dist.attn_tp
     validate_dflash2_dist_config(target, draft, dist)
 
 
@@ -50,6 +51,8 @@ def test_flash_distributed_rejects_unqualified_pair(object_name, field, value):
 @pytest.mark.parametrize('dist,message', [
     (DistConfig(dp=2, ep=4, tp=2, mlp_tp=4), 'dense MLP'),
     (DistConfig(dp=4, ep=4, tp=1, mlp_tp=4), 'dense MLP'),
+    (DistConfig(dp=4, ep=8, tp=2, mlp_tp=8), 'dense MLP'),
+    (DistConfig(dp=8, ep=8, tp=1), 'currently supports'),
     (DistConfig(dp=2, ep=2, tp=1), 'currently supports'),
     (DistConfig(dp=1, ep=4, tp=4), 'currently supports'),
 ])
