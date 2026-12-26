@@ -670,6 +670,153 @@ class DeepseekV4ChatTemplate(BaseChatTemplate):
         return None
 
 
+@MODELS.register_module(name=['deepseek-v41'])
+class DeepseekV41ChatTemplate(BaseChatTemplate):
+    """Chat template of DeepSeek-V4.1 models."""
+
+    preserves_content_parts = True
+
+    def __init__(self, eoa='<｜end▁of▁sentence｜>', stop_words=None, **kwargs):
+        if stop_words is None:
+            stop_words = ['<｜end▁of▁sentence｜>']
+        super().__init__(eoa=eoa, stop_words=stop_words, **kwargs)
+
+    def get_prompt(self, prompt, sequence_start=True, **kwargs):
+        messages = [{'role': 'user', 'content': prompt}]
+        return self.messages2prompt(messages, sequence_start, **kwargs)
+
+    @staticmethod
+    def _strip_heavy_image_data(blocks):
+        out = []
+        changed = False
+        for block in blocks:
+            if not isinstance(block, dict):
+                out.append(block)
+                continue
+            btype = block.get('type')
+            if btype == 'image' and 'data' in block and block['data'] and not isinstance(block['data'], str):
+                shallow = dict(block)
+                shallow['data'] = '#image'
+                out.append(shallow)
+                changed = True
+            elif btype == 'tool_result' and isinstance(block.get('content'), list):
+                nested, nested_changed = DeepseekV41ChatTemplate._strip_heavy_image_data(block['content'])
+                if nested_changed:
+                    shallow = dict(block)
+                    shallow['content'] = nested
+                    out.append(shallow)
+                    changed = True
+                else:
+                    out.append(block)
+            else:
+                out.append(block)
+        return (out if changed else blocks), changed
+
+    @classmethod
+    def _prepare_messages_for_encoding(cls, messages, *, strip_image_data: bool):
+        prepared = []
+        for msg in messages:
+            shallow = None
+            if msg.get('role') == 'developer':
+                shallow = dict(msg)
+                shallow['role'] = 'system'
+            if strip_image_data:
+                cur = shallow if shallow is not None else msg
+                if isinstance(cur.get('content'), list):
+                    stripped, changed = cls._strip_heavy_image_data(cur['content'])
+                    if changed:
+                        shallow = dict(cur) if shallow is None else shallow
+                        shallow['content'] = stripped
+                if isinstance(cur.get('content_blocks'), list):
+                    stripped, changed = cls._strip_heavy_image_data(cur['content_blocks'])
+                    if changed:
+                        shallow = dict(cur) if shallow is None else shallow
+                        shallow['content_blocks'] = stripped
+            prepared.append(shallow if shallow is not None else msg)
+        return prepared
+
+    def messages2prompt(self, messages, sequence_start=True, **kwargs):
+        from lmdeploy.deepseek_v41_encoding import REASONING_EFFORT_ALIASES, encode_messages
+
+        if isinstance(messages, str):
+            messages = [{'role': 'user', 'content': messages}]
+
+        return_multi_modal_data = kwargs.pop('return_multi_modal_data', False)
+        messages = self._prepare_messages_for_encoding(messages, strip_image_data=not return_multi_modal_data)
+
+        tools = DeepseekV4ChatTemplate._normalize_tools(kwargs.pop('tools', None))
+        if tools:
+            messages = self._with_tools(messages, tools)
+
+        # Auto-enable prefill continuation on a trailing assistant turn unless the caller set wo_eos explicitly.
+        if messages and messages[-1].get('role') == 'assistant' and 'wo_eos' not in messages[-1]:
+            messages[-1] = {**messages[-1], 'wo_eos': True}
+
+        reasoning_effort = kwargs.pop('reasoning_effort', None)
+        if isinstance(reasoning_effort, str) and reasoning_effort in REASONING_EFFORT_ALIASES:
+            reasoning_effort = REASONING_EFFORT_ALIASES[reasoning_effort]
+
+        thinking_mode = kwargs.pop('thinking_mode', None)
+        thinking = kwargs.pop('thinking', None)
+        enable_thinking = kwargs.pop('enable_thinking', None)
+        if thinking_mode is None:
+            if thinking is not None:
+                thinking_mode = 'thinking' if thinking else 'chat'
+            elif enable_thinking is not None:
+                thinking_mode = 'thinking' if enable_thinking else 'chat'
+            else:
+                thinking_mode = 'chat'
+
+        drop_thinking = kwargs.pop('drop_thinking', True)
+        context = kwargs.pop('context', None)
+        return encode_messages(
+            messages,
+            thinking_mode=thinking_mode,
+            context=context,
+            drop_thinking=drop_thinking,
+            add_default_bos_token=sequence_start,
+            reasoning_effort=reasoning_effort,
+            return_multi_modal_data=return_multi_modal_data,
+        )
+
+    @staticmethod
+    def tokenize_prompt(prompt, tokenizer):
+        """Tokenize an intact prompt produced by :meth:`messages2prompt` preserving control-token spans."""
+        from lmdeploy.deepseek_v41_encoding import tokenize_prompt
+
+        return tokenize_prompt(prompt, tokenizer)
+
+    @staticmethod
+    def _with_tools(messages, tools):
+        messages = [dict(message) for message in messages]
+        # Attach top-level tools to the leading system message only (never a mid-conversation system message).
+        if messages and messages[0].get('role') == 'system':
+            if not messages[0].get('tools'):
+                messages[0]['tools'] = tools
+            return messages
+        return [{'role': 'system', 'content': '', 'tools': tools}] + messages
+
+    @classmethod
+    def match(cls, model_path: str, trust_remote_code: bool = False, **kwargs) -> str | None:
+        try:
+            arch, cfg = get_model_arch(model_path, trust_remote_code=trust_remote_code)
+            cfg_dict = cfg.to_dict()
+        except Exception:
+            cfg_dict = {}
+            config_path = os.path.join(model_path, 'config.json')
+            if os.path.exists(config_path):
+                try:
+                    with open(config_path, encoding='utf-8') as f:
+                        cfg_dict = json.load(f)
+                except Exception:
+                    cfg_dict = {}
+            arch = (cfg_dict.get('architectures') or [None])[0]
+
+        if arch == 'DeepseekV41ForCausalLM' or cfg_dict.get('model_type') == 'deepseek_v41':
+            return 'deepseek-v41'
+        return None
+
+
 @MODELS.register_module(name=['deepseek-v32', 'deepseek-v3.2'])
 class DeepseekV32ChatTemplate(BaseChatTemplate):
     """Chat template of DeepSeek-V3.2 models."""

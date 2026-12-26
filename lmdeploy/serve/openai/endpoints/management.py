@@ -100,7 +100,23 @@ def register(router: APIRouter, server_context) -> None:
     async def update_params(request: UpdateParamsRequest,
                       raw_request: Request = None):
         """Update weights for the model."""
-        await run_in_threadpool(server_context.async_engine.engine.update_params, request)
+        async_engine = server_context.async_engine
+        weights_offloaded = (
+            getattr(async_engine, 'backend', None) == 'pytorch'
+            and 'weights' in getattr(async_engine, 'sleeping_tags', ())
+            and (
+                getattr(async_engine, '_sleep_request', None) is not None
+                or getattr(async_engine, '_initial_offload_pending', None) is False
+            )
+        )
+        if weights_offloaded:
+            return create_error_response(
+                HTTPStatus.BAD_REQUEST,
+                'Model weights are offloaded (sleeping). Call POST /wakeup?tags=weights before POST /update_weights.',
+            )
+        await run_in_threadpool(async_engine.engine.update_params, request)
+        if request.finished and hasattr(async_engine.engine, 'complete_weights_update'):
+            async_engine.complete_weights_update()
         return JSONResponse(content=None)
 
     def _check_pytorch_backend_for_disagg_weight_update():

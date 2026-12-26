@@ -1,0 +1,5214 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+from __future__ import annotations
+
+import importlib
+import os
+import re
+from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any, NamedTuple
+
+import torch
+import torch.distributed as torch_dist
+import torch.nn.functional as F
+from torch import nn
+
+from lmdeploy.pytorch import envs
+from lmdeploy.pytorch.backends.cuda.attention import v41 as _v41_attn_mod
+from lmdeploy.pytorch.backends.cuda.attention.v41 import V41AttentionMetadata, V41AttentionRunner
+from lmdeploy.pytorch.backends.cuda.v4_compressor import _get_v4_packed_index_cache_views
+from lmdeploy.pytorch.backends.rotary_embedding import RopeType, YarnParameters
+from lmdeploy.pytorch.config import TPMode
+from lmdeploy.pytorch.configurations.deepseek_v41 import (
+    get_v41_compress_ratios,
+    get_v41_index_source_layer_ids,
+    get_v41_kv_source_layer_ids,
+)
+from lmdeploy.pytorch.consts import (
+    V4_FLASHMLA_D_NOPE,
+    V4_FLASHMLA_D_ROPE,
+    V4_PACKED_TOKEN_DIM,
+    V41_BLOCK_SIZE,
+    V41_COMPRESS_STATE_R2_CACHE_NAME,
+    V41_COMPRESSED_KV_R1_CACHE_NAME,
+    V41_COMPRESSED_KV_R2_CACHE_NAME,
+    V41_ENGRAM_HISTORY_CACHE_NAME,
+    V41_INDEX_KV_R1_CACHE_NAME,
+    V41_INDEX_KV_R2_CACHE_NAME,
+    V41_WINDOW_KV_CACHE_NAME,
+    v4_packed_index_cache_shape,
+)
+from lmdeploy.pytorch.distributed import get_dcp_world_rank, get_dist_manager, get_ep_world_rank, get_tp_world_rank
+from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheBinding, BlockCacheRequest, BlockCacheRequestContext
+from lmdeploy.pytorch.engine.input_process import BaseModelInputProcessor, PreprocessInputResult
+from lmdeploy.pytorch.kernels.cuda import v41_indexer as _v41_indexer_mod
+from lmdeploy.pytorch.kernels.cuda import v41_router as _v41_router_mod
+from lmdeploy.pytorch.kernels.cuda.v4_compressor import fill_compressed_kv
+from lmdeploy.pytorch.kernels.cuda.v41_compressor import c2_compress_and_update_state
+from lmdeploy.pytorch.kernels.cuda.v41_indexer import V41IndexerRunner
+from lmdeploy.pytorch.kernels.cuda.v41_router import (
+    V41_ROUTER_MAX_EXPERTS,
+    V41_ROUTER_MAX_TOPK,
+    v41_fused_router,
+    v41_swiglu_clamp,
+)
+from lmdeploy.pytorch.model_inputs import DPMeta, StepContext, StepContextManager
+from lmdeploy.pytorch.models.deepseek_v4 import DeepseekV4BMM, V4Caches, _load_vector_shard, _v4_swiglu_impl
+from lmdeploy.pytorch.models.patch import get_build_model_context
+from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta, CudaGraphMixin
+from lmdeploy.pytorch.models.utils.model import DeployModelMixinV1, build_embedding
+from lmdeploy.pytorch.multimodal.data_type import MultiModalData
+from lmdeploy.pytorch.nn import ApplyRotaryEmb, HcPrePost, RMSNorm, SiluAndMul
+from lmdeploy.pytorch.nn.linear import (
+    build_colwise_linear,
+    build_merged_colwise_linear,
+    build_o_proj,
+    build_rowwise_linear,
+)
+from lmdeploy.pytorch.nn.moe import FusedMoEV4FP4
+from lmdeploy.pytorch.nn.moe.route import RouterGemm
+from lmdeploy.pytorch.nn.rotary_embedding import build_rotary_embedding
+from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
+from lmdeploy.utils import get_logger
+from lmdeploy.vl.constants import Modality
+
+from .engram import EngramHasher, EngramLayout, V41Engram
+from .engram_loader import (
+    check_intra_node_nvlink_p2p,
+    clear_persistent_engram_shm_cache,
+    get_local_host_cpu_group,
+    get_local_host_gpu_group,
+)
+from .image_processor import image_token_types, llm_grid
+from .vision import (
+    VL_DELIMITER_KEYS,
+    V41Aligner,
+    V41VisionArgs,
+    V41VisionModel,
+    build_image_span_embeddings,
+    expected_vl_weight_names,
+)
+
+try:
+    from lmdeploy.pytorch.kernels.cuda.dsv4 import hc_shifted_5120 as _hc_shifted_5120_mod
+    from lmdeploy.pytorch.kernels.cuda.dsv4.hc_shifted_5120 import (
+        SHIFTED_MHC_5120_MAX_TOKENS,
+        can_use_shifted_mhc_5120,
+        hc_mixes_prefill,
+        l0_hc_mixes,
+        presum_hc_fn,
+        shifted_mhc_post_proj_norm,
+        split_hc_fn_bf16x2,
+        warmup_shifted_mhc_5120,
+    )
+except ImportError:
+    _hc_shifted_5120_mod = None
+    SHIFTED_MHC_5120_MAX_TOKENS = 128
+
+    def can_use_shifted_mhc_5120(*_args: Any, **_kwargs: Any) -> bool:
+        return False
+
+    hc_mixes_prefill = None
+    l0_hc_mixes = None
+    presum_hc_fn = None
+    shifted_mhc_post_proj_norm = None
+    split_hc_fn_bf16x2 = None
+    warmup_shifted_mhc_5120 = None
+
+logger = get_logger('lmdeploy')
+
+_LAYER_PREFIX_RE = re.compile(r'^layers\.(\d+)\.')
+_EXPERT_PARAM_RE = re.compile(r'\.ffn\.experts\.(\d+)\.(w[123])\.(weight|scale)$')
+_IMAGE_EXACT_KEYS = frozenset(VL_DELIMITER_KEYS)
+_VISION_PREFIXES = ('vision.', 'aligner.')
+_UNUSED_PREFIXES = ('mtp.',)
+_STACKED_ATTN_MAPPING = (
+    ('.attn.wq_a_wkv.', '.attn.wq_a.', 0),
+    ('.attn.wq_a_wkv.', '.attn.wkv.', 1),
+)
+_STACKED_SHARED_EXPERT_MAPPING = (
+    ('.w13', '.w1', 0),
+    ('.w13', '.w3', 1),
+)
+# Minimum paged block-table bucket for decode CUDA graphs (256 * 64 = 16,384 tokens,
+# matching the default candidate window) so graphs never size index buffers to
+# num_gpu_blocks (~320K blocks on 4x H200 due to V4.1's 1,790 B/tok KV footprint).
+_V41_CUDAGRAPH_MIN_BLOCK_BUCKET = 256
+_DENSE_FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_V41_WO_A_FP8_DEFAULT_MAX_TOKENS = 24
+_V41_REPLAY_TAIL_GRAPH_MAX_ENTRIES = 16
+_V41_REPLAY_TAIL_GRAPH_MAX_KV_SEQLEN = 65536
+_V41_FLASHINFER_MAX_TOKEN_NUM = 2048
+_V41_WINDOW_VAL_BYTES = V4_FLASHMLA_D_NOPE + 2 * V4_FLASHMLA_D_ROPE  # 576 bytes/token
+_V41_WINDOW_SCALE_BYTES = V4_PACKED_TOKEN_DIM - _V41_WINDOW_VAL_BYTES  # 8 bytes/token
+
+try:
+    import triton
+    import triton.language as tl
+except ImportError:  # pragma: no cover
+    triton = None
+    tl = None
+
+if triton is not None:
+
+    @triton.jit(do_not_specialize=['stride_kv_t', 'stride_sc_t', 'stride_st_s'])
+    def _v41_c2_internal_save_kernel(
+        kv_ptr,
+        score_ptr,
+        state_ptr,
+        dst_slots_ptr,
+        save_offsets_ptr,
+        cu_q_seqlens_ptr,
+        start_pos_ptr,
+        stride_kv_t,
+        stride_kv_d: tl.constexpr,
+        stride_sc_t,
+        stride_sc_d: tl.constexpr,
+        stride_st_s,
+        stride_st_k: tl.constexpr,
+        stride_st_r: tl.constexpr,
+        stride_st_d: tl.constexpr,
+        D: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Export exact ratio-2 parity state at ``start_pos + save_off`` into ``dst_slot``."""
+        d_tile = tl.program_id(0)
+        b = tl.program_id(1)
+        dst = tl.load(dst_slots_ptr + b).to(tl.int64)
+        save_off = tl.load(save_offsets_ptr + b).to(tl.int64)
+        if dst < 0 or save_off <= 0:
+            return
+        seq_start = tl.load(cu_q_seqlens_ptr + b).to(tl.int64)
+        sp = tl.load(start_pos_ptr + b).to(tl.int64)
+        last_abs = sp + save_off - 1
+        if last_abs < 0:
+            return
+        offs_d = d_tile * BLOCK_D + tl.arange(0, BLOCK_D)
+        mask_d = offs_d < D
+        st_base = state_ptr + dst * stride_st_s + offs_d * stride_st_d
+        last_tok = seq_start + save_off - 1
+        last_slot = last_abs & 1
+        last_kv = tl.load(kv_ptr + last_tok * stride_kv_t + offs_d * stride_kv_d, mask=mask_d, other=0.0).to(
+            tl.float32
+        )
+        last_sc = tl.load(score_ptr + last_tok * stride_sc_t + offs_d * stride_sc_d, mask=mask_d, other=0.0).to(
+            tl.float32
+        )
+        tl.store(st_base + last_slot * stride_st_r, last_kv, mask=mask_d)
+        tl.store(st_base + stride_st_k + last_slot * stride_st_r, last_sc, mask=mask_d)
+        if save_off >= 2:
+            prev_tok = last_tok - 1
+            prev_slot = 1 - last_slot
+            prev_kv = tl.load(kv_ptr + prev_tok * stride_kv_t + offs_d * stride_kv_d, mask=mask_d, other=0.0).to(
+                tl.float32
+            )
+            prev_sc = tl.load(score_ptr + prev_tok * stride_sc_t + offs_d * stride_sc_d, mask=mask_d, other=0.0).to(
+                tl.float32
+            )
+            tl.store(st_base + prev_slot * stride_st_r, prev_kv, mask=mask_d)
+            tl.store(st_base + stride_st_k + prev_slot * stride_st_r, prev_sc, mask=mask_d)
+
+
+def _v41_c2_internal_save(
+    kv: torch.Tensor,
+    score: torch.Tensor,
+    state: torch.Tensor,
+    dst_slots: torch.Tensor,
+    save_offsets: torch.Tensor,
+    cu_q_seqlens: torch.Tensor,
+    start_pos: torch.Tensor,
+) -> None:
+    """Write ratio-2 compressor state at internal prefill boundary ``start_pos + save_offsets``."""
+    bsz = dst_slots.numel()
+    if bsz == 0 or kv.size(0) == 0:
+        return
+    dim = kv.size(1)
+    if kv.is_cuda and triton is not None:
+        block_d = 128
+        n_tiles = triton.cdiv(dim, block_d)
+        _v41_c2_internal_save_kernel[(n_tiles, bsz)](
+            kv,
+            score,
+            state,
+            dst_slots.contiguous(),
+            save_offsets.contiguous(),
+            cu_q_seqlens.contiguous(),
+            start_pos.contiguous(),
+            kv.stride(0),
+            kv.stride(1),
+            score.stride(0),
+            score.stride(1),
+            state.stride(0),
+            state.stride(1),
+            state.stride(2),
+            state.stride(3),
+            D=dim,
+            BLOCK_D=block_d,
+        )
+        return
+    for b in range(bsz):
+        dst = int(dst_slots[b].item())
+        save_off = int(save_offsets[b].item())
+        if dst < 0 or save_off <= 0:
+            continue
+        seq_start = int(cu_q_seqlens[b].item())
+        sp = int(start_pos[b].item())
+        last_abs = sp + save_off - 1
+        if last_abs < 0:
+            continue
+        last_tok = seq_start + save_off - 1
+        last_slot = last_abs & 1
+        state[dst, 0, last_slot].copy_(kv[last_tok].float())
+        state[dst, 1, last_slot].copy_(score[last_tok].float())
+        if save_off >= 2:
+            prev_slot = 1 - last_slot
+            state[dst, 0, prev_slot].copy_(kv[last_tok - 1].float())
+            state[dst, 1, prev_slot].copy_(score[last_tok - 1].float())
+
+
+def _build_internal_window_save(
+    v41_meta: V41AttentionMetadata,
+    save_dst_slots: torch.Tensor,
+    save_abs_steps: torch.Tensor,
+    window_size: int,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Precompute per-token ``(slot2, ring_pos2)`` for fused dual-destination window packing."""
+    ps = v41_meta.prefill_shared
+    if ps is None or ps.token_seq.numel() == 0:
+        return None
+    token_seq = ps.token_seq
+    token_pos = ps.token_pos
+    ring_cap = v41_meta.ring_storage_capacity or window_size
+    tok_dst = save_dst_slots.index_select(0, token_seq)
+    tok_save_step = save_abs_steps.index_select(0, token_seq)
+    tok_abs_pos = v41_meta.start_pos.index_select(0, token_seq) + token_pos
+    cutoff = (tok_save_step - window_size).clamp_min(0)
+    valid = (tok_dst >= 0) & (tok_save_step > 0) & (tok_abs_pos >= cutoff) & (tok_abs_pos < tok_save_step)
+    ring_pos2 = torch.where(valid, torch.remainder(tok_abs_pos, ring_cap), -1)
+    return tok_dst, ring_pos2
+
+
+@contextmanager
+def _set_default_dtype(dtype: torch.dtype):
+    prev = torch.get_default_dtype()
+    torch.set_default_dtype(dtype)
+    try:
+        yield
+    finally:
+        torch.set_default_dtype(prev)
+
+
+def _apply_rotary_single_inplace(
+    apply_rotary: ApplyRotaryEmb,
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> None:
+    """Apply complex RoPE in place without ``forward_single``'s copy-back."""
+    if x.numel() == 0:
+        return
+    if x.is_cuda:
+        x_3d: torch.Tensor | None = None
+        if x.dim() == 3:
+            x_3d = x
+        elif x.dim() == 4 and x.size(0) == 1:
+            x_3d = x[0]
+        elif x.dim() == 4 and x.stride(0) == x.size(1) * x.stride(1):
+            x_3d = x.view(x.size(0) * x.size(1), x.size(2), x.size(3))
+        if x_3d is not None:
+            dummy_k = x_3d.new_empty(x_3d.size(0), 0, x_3d.size(-1))
+            apply_rotary(x_3d, dummy_k, cos, sin, inplace=True, complex_mode=True)
+            return
+    apply_rotary.forward_single(x, cos, sin, inplace=True, complex_mode=True)
+
+
+def _can_fuse_shared_all_reduce(experts: FusedMoEV4FP4, attn_tp: int, dist_cfg: Any) -> bool:
+    """Return whether ``shared_experts`` partial output can piggyback on ``experts``'s single AR."""
+    if attn_tp <= 1 or not experts.needs_post_all_reduce or dist_cfg.dp != 1:
+        return False
+    attn_group = getattr(experts, 'attn_tp_group', None)
+    attn_gpu_group = None if attn_group is None else attn_group.gpu_group
+    if experts.ep_size > 1:
+        return experts.ep_size == attn_tp and attn_gpu_group is not None
+    return experts.tp == attn_tp and experts.tp_mode == TPMode.DEFAULT and experts.tp_group is attn_gpu_group
+
+
+def _decode_ue8m0_to_float32(scale: torch.Tensor) -> torch.Tensor:
+    """Decode OCP MX UE8M0 exponent bytes to exact IEEE-754 float32 powers of two."""
+    codes = scale.view(torch.uint8).to(torch.int32)
+    # E8M0: 0 -> 2^-127 (fp32 subnormal 0x00400000), 1..254 -> 2^(code-127), 255 -> NaN.
+    bits = torch.where(
+        codes == 255,
+        torch.full_like(codes, 0x7FC00000),
+        torch.where(codes == 0, torch.full_like(codes, 0x00400000), codes << 23),
+    )
+    return bits.view(torch.float32)
+
+
+def _dequantize_wo_a_shard(
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    world_size: int = 1,
+    rank: int = 0,
+) -> torch.Tensor:
+    """Dequantize block-FP8 ``wo_a`` weight+scale into BF16, inferring block size."""
+    if weight.ndim != 2 or scale.ndim != 2:
+        raise ValueError(f'Expected 2D wo_a weight and scale, got {tuple(weight.shape)} and {tuple(scale.shape)}.')
+    if weight.size(0) % scale.size(0) != 0 or weight.size(1) % scale.size(1) != 0:
+        raise ValueError(f'Incompatible wo_a weight {tuple(weight.shape)} and scale {tuple(scale.shape)} shapes.')
+    block_m = weight.size(0) // scale.size(0)
+    block_n = weight.size(1) // scale.size(1)
+    if world_size > 1:
+        weight = weight.chunk(world_size, dim=0)[rank].contiguous()
+        scale = scale.chunk(world_size, dim=0)[rank].contiguous()
+    e8m0_dtype = getattr(torch, 'float8_e8m0fnu', None)
+    if scale.dtype == torch.uint8 or (e8m0_dtype is not None and scale.dtype == e8m0_dtype):
+        scale_f32 = _decode_ue8m0_to_float32(scale)
+    else:
+        scale_f32 = scale.float()
+    dequant = weight.unflatten(0, (-1, block_m)).unflatten(-1, (-1, block_n)).float()
+    dequant = dequant * scale_f32[:, None, :, None]
+    return dequant.flatten(2, 3).flatten(0, 1).bfloat16()
+
+
+def _resolve_engram_placement(device: torch.device | str | None = None) -> str:
+    """Resolve Engram placement from ``LMDEPLOY_ENGRAM_PLACEMENT`` (auto|cpu|gpu)."""
+    raw = os.environ.get('LMDEPLOY_ENGRAM_PLACEMENT', envs.engram_placement).strip().lower()
+    if raw not in ('auto', 'cpu', 'gpu'):
+        raise ValueError(f'Invalid LMDEPLOY_ENGRAM_PLACEMENT={raw!r}; expected auto, cpu, or gpu.')
+    if raw == 'auto':
+        tp_world_size, _ = get_tp_world_rank('attn')
+        if tp_world_size >= 8:
+            return 'gpu'
+        peer_ok, local_ws = check_intra_node_nvlink_p2p(device=device)
+        if peer_ok and local_ws >= 8:
+            return 'gpu'
+        return 'cpu'
+    return raw
+
+
+def _has_tokenizer_json(model_path: str | None) -> bool:
+    if not model_path:
+        return False
+    return os.path.isfile(os.path.join(model_path, 'tokenizer.json'))
+
+
+def _map_v41_expert_param_name(name: str) -> tuple[str, int, str] | None:
+    """Map checkpoint ``layers.L.ffn.experts.E.w{1,2,3}.{weight,scale}`` to FusedMoEV4FP4."""
+    match = _EXPERT_PARAM_RE.search(name)
+    if match is None:
+        return None
+    expert_id = int(match.group(1))
+    proj = match.group(2)
+    suffix = match.group(3)
+    prefix = name[:match.start()]
+    if proj == 'w1':
+        return f'{prefix}.ffn.experts.gate_up.{suffix}', expert_id, 'gate'
+    if proj == 'w3':
+        return f'{prefix}.ffn.experts.gate_up.{suffix}', expert_id, 'up'
+    return f'{prefix}.ffn.experts.down.{suffix}', expert_id, 'down'
+
+
+@dataclass
+class V41Args:
+    dim: int
+    n_heads: int
+    vocab_size: int
+    moe_inter_dim: int
+    n_layers: int
+    n_routed_experts: int
+    n_shared_experts: int
+    n_activated_experts: int
+    score_func: str
+    norm_topk_prob: bool
+    route_scale: float
+    swiglu_limit: float
+    q_lora_rank: int
+    head_dim: int
+    rope_head_dim: int
+    norm_eps: float
+    o_groups: int
+    o_lora_rank: int
+    window_size: int
+    compress_ratios: tuple[int, ...]
+    kv_source_layer_ids: tuple[int, ...]
+    index_source_layer_ids: tuple[int, ...]
+    compress_rope_theta: float
+    original_seq_len: int
+    max_position_embeddings: int
+    rope_theta: float
+    rope_factor: float
+    beta_fast: int
+    beta_slow: int
+    index_n_heads: int
+    index_head_dim: int
+    index_topk: int
+    candidate_source_layer_id: int
+    candidate_topk_blocks: int
+    candidate_block_size: int
+    hc_mult: int
+    hc_sinkhorn_iters: int
+    hc_eps: float
+    attention_bias: bool
+    engram_compressed_vocab_size: int
+    engram_pad_token_id: int
+
+    @classmethod
+    def from_config(cls, config: Any) -> V41Args:
+        text_cfg = getattr(config, 'text_config', config)
+        rope_scaling = getattr(text_cfg, 'rope_scaling', None) or getattr(text_cfg, 'rope_parameters', None) or {}
+        if not isinstance(rope_scaling, Mapping):
+            rope_scaling = {}
+        original_seq_len = int(rope_scaling.get('original_max_position_embeddings', 0) or 0)
+        rope_factor = float(rope_scaling.get('factor', 1.0))
+        beta_fast = int(rope_scaling.get('beta_fast', 32))
+        beta_slow = int(rope_scaling.get('beta_slow', 1))
+        return cls(
+            dim=text_cfg.hidden_size,
+            n_heads=text_cfg.num_attention_heads,
+            vocab_size=text_cfg.vocab_size,
+            moe_inter_dim=text_cfg.moe_intermediate_size,
+            n_layers=text_cfg.num_hidden_layers,
+            n_routed_experts=text_cfg.n_routed_experts,
+            n_shared_experts=getattr(text_cfg, 'n_shared_experts', 1),
+            n_activated_experts=text_cfg.num_experts_per_tok,
+            score_func=getattr(text_cfg, 'scoring_func', 'sqrtsoftplus'),
+            norm_topk_prob=getattr(text_cfg, 'norm_topk_prob', True),
+            route_scale=float(getattr(text_cfg, 'routed_scaling_factor', 1.5)),
+            swiglu_limit=float(getattr(text_cfg, 'swiglu_limit', 10.0)),
+            q_lora_rank=text_cfg.q_lora_rank,
+            head_dim=text_cfg.head_dim,
+            rope_head_dim=text_cfg.qk_rope_head_dim,
+            norm_eps=float(getattr(text_cfg, 'rms_norm_eps', 1e-20)),
+            o_groups=text_cfg.o_groups,
+            o_lora_rank=text_cfg.o_lora_rank,
+            window_size=text_cfg.sliding_window,
+            compress_ratios=tuple(get_v41_compress_ratios(config)),
+            kv_source_layer_ids=tuple(get_v41_kv_source_layer_ids(config)),
+            index_source_layer_ids=tuple(get_v41_index_source_layer_ids(config)),
+            compress_rope_theta=float(getattr(text_cfg, 'compress_rope_theta', 160000.0)),
+            original_seq_len=original_seq_len,
+            max_position_embeddings=int(getattr(text_cfg, 'max_position_embeddings', 1048576)),
+            rope_theta=float(getattr(text_cfg, 'rope_theta', 10000.0)),
+            rope_factor=rope_factor,
+            beta_fast=beta_fast,
+            beta_slow=beta_slow,
+            index_n_heads=text_cfg.index_n_heads,
+            index_head_dim=text_cfg.index_head_dim,
+            index_topk=text_cfg.index_topk,
+            candidate_source_layer_id=int(getattr(text_cfg, 'candidate_source_layer_id', -1)),
+            candidate_topk_blocks=int(getattr(text_cfg, 'candidate_topk_blocks', 2048)),
+            candidate_block_size=int(getattr(text_cfg, 'candidate_block_size', 8)),
+            hc_mult=text_cfg.hc_mult,
+            hc_sinkhorn_iters=text_cfg.hc_sinkhorn_iters,
+            hc_eps=float(text_cfg.hc_eps),
+            attention_bias=bool(getattr(text_cfg, 'attention_bias', False)),
+            engram_compressed_vocab_size=int(getattr(text_cfg, 'engram_compressed_vocab_size', 99092)),
+            engram_pad_token_id=int(getattr(text_cfg, 'engram_pad_token_id', 2)),
+        )
+
+
+@dataclass
+class V41SharedStepState:
+    """Per-forward cross-layer attention sharing state (never persisted on ``self``)."""
+
+    main_kv: torch.Tensor | None = None
+    index_k: torch.Tensor | None = None
+    index_out: Any = None
+    candidate_blocks: torch.Tensor | None = None
+    internal_save_dst_slots: torch.Tensor | None = None
+    internal_save_offsets: torch.Tensor | None = None
+    internal_win_save: tuple[torch.Tensor, torch.Tensor] | None = None
+
+
+class V41CacheOwner(nn.Module):
+    """Block-cache owner attached solely to ``kv_source_layer_ids``."""
+
+    def __init__(self, compress_ratio: int, head_dim: int, index_head_dim: int):
+        super().__init__()
+        if compress_ratio not in (1, 2):
+            raise ValueError(f'V41CacheOwner requires compress_ratio in (1, 2), got {compress_ratio}.')
+        self.compress_ratio = compress_ratio
+        self.head_dim = head_dim
+        self.index_head_dim = index_head_dim
+        self.kv_cache_name = (
+            V41_COMPRESSED_KV_R1_CACHE_NAME if compress_ratio == 1 else V41_COMPRESSED_KV_R2_CACHE_NAME
+        )
+        self.index_cache_name = (
+            V41_INDEX_KV_R1_CACHE_NAME if compress_ratio == 1 else V41_INDEX_KV_R2_CACHE_NAME
+        )
+        self._bindings: dict[str, BlockCacheBinding] = {}
+
+    def get_block_cache_requests(self, context: BlockCacheRequestContext) -> tuple[BlockCacheRequest, ...]:
+        """Request one compressed-KV row and one packed index-K row."""
+        kernel_block_size = context.geometry.kernel_block_size
+        if kernel_block_size % self.compress_ratio != 0:
+            raise ValueError(
+                f'kernel_block_size={kernel_block_size} must be divisible by compress_ratio={self.compress_ratio}.'
+            )
+        entries_per_block = kernel_block_size // self.compress_ratio
+        return (
+            BlockCacheRequest(
+                name=self.kv_cache_name,
+                shape=(entries_per_block, V4_PACKED_TOKEN_DIM),
+                dtype=torch.float8_e4m3fn,
+                per_row_contiguous=True,
+            ),
+            BlockCacheRequest(
+                name=self.index_cache_name,
+                shape=v4_packed_index_cache_shape(entries_per_block, self.index_head_dim),
+                dtype=torch.uint8,
+                per_row_contiguous=True,
+            ),
+        )
+
+    def bind_block_cache(self, binding: BlockCacheBinding) -> None:
+        """Retain the consumer-row binding assigned by the cache collector."""
+        self._bindings[binding.cache_name] = binding
+
+    def resolve(self, block_caches: Mapping[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+        """Resolve owned compressed-KV and index-K physical tensors."""
+        if self.kv_cache_name not in self._bindings or self.index_cache_name not in self._bindings:
+            raise RuntimeError('V41CacheOwner block caches have not been bound.')
+        kv_binding = self._bindings[self.kv_cache_name]
+        idx_binding = self._bindings[self.index_cache_name]
+        get_row = getattr(block_caches, 'row', None)
+        if get_row is not None:
+            return (
+                get_row(kv_binding.cache_name, kv_binding.consumer_row),
+                get_row(idx_binding.cache_name, idx_binding.consumer_row),
+            )
+        return (
+            block_caches[kv_binding.cache_name][kv_binding.consumer_row],
+            block_caches[idx_binding.cache_name][idx_binding.consumer_row],
+        )
+
+
+class V41Compressor(nn.Module):
+    """DeepSeek-V4.1 ratio-1 or ratio-2 KV compressor returning pre-RoPE latents."""
+
+    def __init__(
+        self,
+        args: V41Args,
+        layer_id: int,
+        compress_ratio: int,
+        dtype: torch.dtype,
+        device: torch.device | str | None,
+    ):
+        super().__init__()
+        self.layer_id = layer_id
+        self.compress_ratio = compress_ratio
+        self.head_dim = args.head_dim
+        r2_sources = tuple(lid for lid in args.kv_source_layer_ids if args.compress_ratios[lid] == 2)
+        self._r2_layer_idx: int = r2_sources.index(layer_id) if layer_id in r2_sources else -1
+        self.enable_deterministic = get_build_model_context().enable_deterministic
+        self.norm = RMSNorm(args.head_dim, args.norm_eps, dtype=dtype, device=device)
+        self.register_buffer('_wkv_hi', None, persistent=False)
+        self.register_buffer('_wkv_lo', None, persistent=False)
+        self.register_buffer('_wgate_hi', None, persistent=False)
+        self.register_buffer('_wgate_lo', None, persistent=False)
+        self.router_gemm: RouterGemm | None = None
+        self._can_use_router_gemm = False
+        if compress_ratio == 1:
+            self.wkv = build_colwise_linear(args.dim, args.head_dim, False, dtype=dtype, device=device, is_tp=False)
+            self.wgate = None
+        elif compress_ratio == 2:
+            # Ratio-2 pair softmax pooling runs in FP32; cast pooled KV back to BF16 before RMSNorm.
+            self.wkv = build_colwise_linear(
+                args.dim, args.head_dim, False, dtype=torch.float32, device=device, is_tp=False
+            )
+            self.wgate = build_colwise_linear(
+                args.dim, args.head_dim, False, dtype=torch.float32, device=device, is_tp=False
+            )
+            self._ensure_router_gemm(device)
+        else:
+            raise ValueError(f'V41Compressor requires compress_ratio in (1, 2), got {compress_ratio}.')
+
+    def _ensure_router_gemm(self, device: torch.device | str | None) -> bool:
+        if self.compress_ratio != 2 or self.enable_deterministic:
+            return False
+        if self.router_gemm is None:
+            if not torch.cuda.is_available() or device is None or torch.device(device).type != 'cuda':
+                return False
+            self.router_gemm = RouterGemm(out_dtype=torch.float32)
+            self._can_use_router_gemm = bool(getattr(self.router_gemm.impl, 'allow_cublas_router_gemm', False))
+        return self._can_use_router_gemm
+
+    def update_weights(self) -> None:
+        """Cache BF16x2 splits of ratio-2 FP32 weights for Hopper/Blackwell BF16->FP32 GEMM."""
+        if (
+            self.compress_ratio != 2
+            or self.enable_deterministic
+            or split_hc_fn_bf16x2 is None
+            or self.wkv.weight.device.type != 'cuda'
+            or not self._ensure_router_gemm(self.wkv.weight.device)
+        ):
+            self._wkv_hi = self._wkv_lo = self._wgate_hi = self._wgate_lo = None
+            return
+        assert self.wgate is not None
+        wkv_hi, wkv_lo = split_hc_fn_bf16x2(self.wkv.weight.detach())
+        wgate_hi, wgate_lo = split_hc_fn_bf16x2(self.wgate.weight.detach())
+        self._wkv_hi = wkv_hi
+        self._wkv_lo = wkv_lo if bool(wkv_lo.any().item()) else None
+        self._wgate_hi = wgate_hi
+        self._wgate_lo = wgate_lo if bool(wgate_lo.any().item()) else None
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        slot: torch.Tensor,
+        caches: V4Caches,
+        v41_meta: V41AttentionMetadata,
+        *,
+        shared_state: V41SharedStepState | None = None,
+    ) -> torch.Tensor:
+        if self.compress_ratio == 1:
+            return self.norm(self.wkv(x)).view(-1, self.head_dim)
+
+        if (
+            not self.enable_deterministic
+            and self._wkv_hi is not None
+            and self._wgate_hi is not None
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.numel() > 0
+            and self._wkv_hi.device == x.device
+            and self._ensure_router_gemm(x.device)
+            and self.router_gemm is not None
+        ):
+            x_2d = x.reshape(-1, x.size(-1))
+            kv = self.router_gemm(x_2d, self._wkv_hi)
+            if self._wkv_lo is not None:
+                kv = kv + self.router_gemm(x_2d, self._wkv_lo)
+            score = self.router_gemm(x_2d, self._wgate_hi)
+            if self._wgate_lo is not None:
+                score = score + self.router_gemm(x_2d, self._wgate_lo)
+        else:
+            x_f32 = x.float()
+            kv = self.wkv(x_f32).view(-1, self.head_dim)
+            score = self.wgate(x_f32).view(-1, self.head_dim)
+        state = caches.state_cache(V41_COMPRESS_STATE_R2_CACHE_NAME, self.layer_id)
+        spec_tx = getattr(v41_meta, 'spec_tx', None)
+        rollback_cap = (
+            spec_tx.r2_layer_capture(self._r2_layer_idx)
+            if spec_tx is not None and self._r2_layer_idx >= 0 and hasattr(spec_tx, 'r2_layer_capture')
+            else None
+        )
+        if rollback_cap is not None:
+            pooled = c2_compress_and_update_state(kv, score, state, slot, v41_meta, rollback_capture=rollback_cap)
+        else:
+            pooled = c2_compress_and_update_state(kv, score, state, slot, v41_meta)
+        if (
+            shared_state is not None
+            and shared_state.internal_save_dst_slots is not None
+            and shared_state.internal_save_offsets is not None
+            and not v41_meta.is_decoding
+        ):
+            _v41_c2_internal_save(
+                kv,
+                score,
+                state,
+                shared_state.internal_save_dst_slots,
+                shared_state.internal_save_offsets,
+                v41_meta.cu_q_seqlens,
+                v41_meta.start_pos,
+            )
+        return self.norm(pooled.to(x.dtype))
+
+
+class V41Indexer(nn.Module):
+    """DeepSeek-V4.1 sparse indexer (no Hadamard transform, no separate compressor)."""
+
+    def __init__(
+        self,
+        config: Any,
+        args: V41Args,
+        layer_id: int,
+        compress_ratio: int,
+        owns_k: bool,
+        dtype: torch.dtype,
+        device: torch.device | str | None,
+    ):
+        super().__init__()
+        self.layer_id = layer_id
+        self.compress_ratio = compress_ratio
+        self.owns_k = owns_k
+        self.is_candidate_source = layer_id == args.candidate_source_layer_id
+        self.uses_candidates = 0 <= args.candidate_source_layer_id < layer_id
+        self.n_heads = args.index_n_heads
+        self.head_dim = args.index_head_dim
+        self.rope_head_dim = args.rope_head_dim
+
+        quant_config = getattr(config, 'quantization_config', None)
+        self.wq_b = build_colwise_linear(
+            args.q_lora_rank,
+            self.n_heads * self.head_dim,
+            bias=args.attention_bias,
+            dtype=dtype,
+            device=device,
+            is_tp=False,
+            quant_config=quant_config,
+            prefix=f'layers.{layer_id}.attn.indexer.wq_b',
+        )
+        self.weights_proj = build_colwise_linear(
+            args.dim,
+            self.n_heads,
+            bias=args.attention_bias,
+            dtype=dtype,
+            device=device,
+            is_tp=False,
+        )
+        if owns_k:
+            self.wk = build_colwise_linear(
+                args.head_dim,
+                self.head_dim,
+                bias=False,
+                dtype=dtype,
+                device=device,
+                is_tp=False,
+            )
+            self.k_norm = RMSNorm(self.head_dim, args.norm_eps, dtype=dtype, device=device)
+        else:
+            self.wk = None
+            self.k_norm = None
+
+        self.runner = V41IndexerRunner(
+            index_topk=args.index_topk,
+            compress_ratio=compress_ratio,
+            num_heads=self.n_heads,
+            head_dim=self.head_dim,
+            is_candidate_source=self.is_candidate_source,
+            uses_candidates=self.uses_candidates,
+            candidate_topk_blocks=args.candidate_topk_blocks,
+            candidate_block_size=args.candidate_block_size,
+            deterministic=get_build_model_context().enable_deterministic,
+        )
+        self.apply_rotary = ApplyRotaryEmb(enable_fp32_compute=True)
+
+    def write_k(
+        self,
+        latent: torch.Tensor,
+        index_k_cache: torch.Tensor,
+        v41_meta: V41AttentionMetadata,
+        compress_pos_emb: tuple[torch.Tensor, torch.Tensor],
+    ) -> None:
+        """Project, rotate, and scatter pre-RoPE latent keys into ``index_k_cache``."""
+        assert self.wk is not None and self.k_norm is not None
+        rd = self.rope_head_dim
+        cos_c, sin_c = compress_pos_emb
+        k = self.k_norm(self.wk(latent))
+        k_rope = k[..., -rd:].unsqueeze(1)
+        _apply_rotary_single_inplace(self.apply_rotary, k_rope, cos_c, sin_c)
+        k_values, k_scales = _get_v4_packed_index_cache_views(index_k_cache, self.head_dim)
+        fill_compressed_kv(
+            k,
+            k_values,
+            v41_meta.cu_q_seqlens,
+            v41_meta.kv_seqlens,
+            v41_meta.block_offsets,
+            self.compress_ratio,
+            v41_meta.block_size,
+            v41_meta.max_q_seqlen,
+            kv_scale_cache=k_scales,
+            is_decoding=getattr(v41_meta, 'is_single_decode', v41_meta.is_decoding),
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        qr: torch.Tensor,
+        latent: torch.Tensor | None,
+        index_k_cache: torch.Tensor,
+        v41_meta: V41AttentionMetadata,
+        rotary_pos_emb: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        compress_pos_emb: tuple[torch.Tensor, torch.Tensor],
+        shared_state: V41SharedStepState,
+        skip_k_write: bool = False,
+    ):
+        rd = self.rope_head_dim
+        if self.owns_k and not skip_k_write:
+            assert latent is not None
+            self.write_k(latent, index_k_cache, v41_meta, compress_pos_emb)
+
+        cos, sin, _ = rotary_pos_emb
+        q = self.wq_b(qr).unflatten(-1, (self.n_heads, self.head_dim))
+        _apply_rotary_single_inplace(self.apply_rotary, q[..., -rd:], cos, sin)
+        weights = self.weights_proj(x) * (self.head_dim**-0.5 * self.n_heads**-0.5)
+
+        candidates = shared_state.candidate_blocks if self.uses_candidates else None
+        index_out, new_candidates = self.runner(q, weights, index_k_cache, v41_meta, candidate_blocks=candidates)
+        if self.is_candidate_source:
+            shared_state.candidate_blocks = new_candidates
+        return index_out
+
+
+class V41GroupedWoA(DeepseekV4BMM):
+    """Grouped ``wo_a`` projection retaining canonical FP8+scale with pointer-stable packed refresh."""
+
+    def __init__(
+        self,
+        batch: int,
+        in_features: int,
+        out_features: int,
+        dtype: torch.dtype,
+        device: torch.device | str | None,
+    ):
+        super().__init__(batch, in_features, out_features, dtype=dtype, device=device)
+        self.enable_deterministic: bool = get_build_model_context().enable_deterministic
+        self.register_buffer('_fp8_weight', None, persistent=False)
+        self.register_buffer('_fp8_scale', None, persistent=False)
+        self._fp8_block_size: tuple[int, int] | None = None
+        self._packed_fp8_weight: torch.Tensor | None = None
+        self._packed_fp8_scale: torch.Tensor | None = None
+        self._packed_fp8_meta: Any = None
+        self._offloaded_fp8_weight: torch.Tensor | None = None
+        self._offloaded_fp8_scale: torch.Tensor | None = None
+        self._fp8_kernel_fn: Any = None
+        self._fp8_max_tokens: int = _V41_WO_A_FP8_DEFAULT_MAX_TOKENS
+
+    @staticmethod
+    def _copy_or_replace(
+        dst: torch.Tensor | None,
+        src: torch.Tensor,
+        target_device: torch.device,
+    ) -> torch.Tensor:
+        with torch.inference_mode(False), torch.no_grad():
+            src_dev = src if src.device == target_device else src.to(target_device)
+            if not src_dev.is_contiguous():
+                src_dev = src_dev.contiguous()
+            if (
+                dst is not None
+                and not dst.is_inference()
+                and dst.shape == src_dev.shape
+                and dst.dtype == src_dev.dtype
+                and dst.device == target_device
+            ):
+                e8m0_dtype = getattr(torch, 'float8_e8m0fnu', None)
+                if e8m0_dtype is not None and dst.dtype == e8m0_dtype:
+                    dst.view(torch.uint8).copy_(src_dev.view(torch.uint8))
+                else:
+                    dst.copy_(src_dev)
+                return dst
+            return src_dev.detach().clone()
+
+    @property
+    def has_canonical_fp8(self) -> bool:
+        return self._fp8_weight is not None and self._fp8_scale is not None
+
+    def set_canonical_fp8(
+        self,
+        weight_shard: torch.Tensor,
+        scale_shard: torch.Tensor,
+        *,
+        block_size: tuple[int, int],
+    ) -> None:
+        """Retain TP-sharded canonical E4M3 FP8 ``[local_groups, R, K]`` and scale ``[local_groups, R//bm, K//bn]``."""
+        target_device = self.weight.device
+        if target_device.type == 'meta':
+            return
+        if weight_shard.dtype != torch.float8_e4m3fn:
+            # CuTe MXFP8 GEMV expects E4M3; keep E5M2 or other formats on exact BF16 dequant path.
+            self.clear_canonical_fp8()
+            return
+        bm, bn = int(block_size[0]), int(block_size[1])
+        w_view = weight_shard.detach().reshape(self.batch, self.out_features, self.in_features)
+        s_view = scale_shard.detach().reshape(self.batch, self.out_features // bm, self.in_features // bn)
+        self._fp8_weight = self._copy_or_replace(self._fp8_weight, w_view, target_device)
+        self._fp8_scale = self._copy_or_replace(self._fp8_scale, s_view, target_device)
+        self._fp8_block_size = (bm, bn)
+        self._offloaded_fp8_weight = None
+        self._offloaded_fp8_scale = None
+
+    def clear_canonical_fp8(self) -> None:
+        """Drop canonical and packed FP8 state (e.g. when dense BF16 weights override FP8)."""
+        self._fp8_weight = None
+        self._fp8_scale = None
+        self._fp8_block_size = None
+        self._packed_fp8_weight = None
+        self._packed_fp8_scale = None
+        self._packed_fp8_meta = None
+        self._offloaded_fp8_weight = None
+        self._offloaded_fp8_scale = None
+        self._fp8_kernel_fn = None
+
+    def update_weights(self) -> None:
+        """Refresh pointer-stable packed FP8 ``wo_a`` buffers when ``v41_mxfp8_gemv`` is installed."""
+        if (
+            self.enable_deterministic
+            or self._fp8_weight is None
+            or self._fp8_scale is None
+            or self._fp8_weight.dtype != torch.float8_e4m3fn
+            or self._fp8_weight.device.type == 'meta'
+        ):
+            self._packed_fp8_weight = None
+            self._packed_fp8_scale = None
+            self._packed_fp8_meta = None
+            self._fp8_kernel_fn = None
+            return
+        try:
+            v41_mxfp8_gemv = importlib.import_module('lmdeploy.pytorch.kernels.cuda.v41_mxfp8_gemv')
+        except ImportError:
+            self._packed_fp8_weight = None
+            self._packed_fp8_scale = None
+            self._packed_fp8_meta = None
+            self._fp8_kernel_fn = None
+            return
+
+        bmm_fn = getattr(v41_mxfp8_gemv, 'v41_wo_a_fp8_bmm', None)
+        pack_fn = getattr(v41_mxfp8_gemv, 'pack_wo_a_mxfp8', None)
+        if bmm_fn is None:
+            self._packed_fp8_weight = None
+            self._packed_fp8_scale = None
+            self._packed_fp8_meta = None
+            self._fp8_kernel_fn = None
+            return
+        if self._fp8_weight.device.type != 'cuda' and not getattr(bmm_fn, '_allow_cpu', False):
+            self._packed_fp8_weight = None
+            self._packed_fp8_scale = None
+            self._packed_fp8_meta = None
+            self._fp8_kernel_fn = None
+            return
+
+        meta = None
+        if pack_fn is not None:
+            packed = pack_fn(self._fp8_weight, self._fp8_scale)
+            if packed is None:
+                self._packed_fp8_weight = None
+                self._packed_fp8_scale = None
+                self._packed_fp8_meta = None
+                self._fp8_kernel_fn = None
+                return
+            if len(packed) == 2:
+                pw, ps = packed
+            elif len(packed) == 3:
+                pw, ps, meta = packed
+            else:
+                raise ValueError(f'pack_wo_a_mxfp8 must return 2 or 3 items, got {len(packed)}.')
+        else:
+            pw, ps = self._fp8_weight, self._fp8_scale
+
+        target_dev = self._fp8_weight.device
+        self._packed_fp8_weight = self._copy_or_replace(self._packed_fp8_weight, pw, target_dev)
+        self._packed_fp8_scale = self._copy_or_replace(self._packed_fp8_scale, ps, target_dev)
+        self._packed_fp8_meta = meta
+        self._fp8_kernel_fn = bmm_fn
+        self._fp8_max_tokens = int(getattr(v41_mxfp8_gemv, 'V41_WO_A_FP8_MAX_TOKENS', _V41_WO_A_FP8_DEFAULT_MAX_TOKENS))
+
+    def on_sleep(self, level: int = 1) -> None:
+        self._packed_fp8_weight = None
+        self._packed_fp8_scale = None
+        self._packed_fp8_meta = None
+        self._fp8_kernel_fn = None
+        if level == 1:
+            if self._fp8_weight is not None and self._fp8_scale is not None and self._fp8_weight.is_cuda:
+                self._offloaded_fp8_weight = self._fp8_weight.to('cpu', copy=True)
+                self._offloaded_fp8_scale = self._fp8_scale.to('cpu', copy=True)
+                self._fp8_weight = None
+                self._fp8_scale = None
+        else:
+            self.clear_canonical_fp8()
+
+    def on_wakeup(self) -> None:
+        if self._offloaded_fp8_weight is not None and self._offloaded_fp8_scale is not None:
+            target_dev = self.weight.device
+            if target_dev.type != 'meta':
+                self._fp8_weight = self._offloaded_fp8_weight.to(target_dev)
+                self._fp8_scale = self._offloaded_fp8_scale.to(target_dev)
+            self._offloaded_fp8_weight = None
+            self._offloaded_fp8_scale = None
+        self.update_weights()
+
+    def on_release(self) -> None:
+        self.clear_canonical_fp8()
+
+    def forward(self, x: torch.Tensor, output: torch.Tensor):
+        if (
+            not self.enable_deterministic
+            and self._fp8_kernel_fn is not None
+            and self._packed_fp8_weight is not None
+            and self._packed_fp8_scale is not None
+            and x.dtype == torch.bfloat16
+            and 0 < x.size(0) <= self._fp8_max_tokens
+            and self._packed_fp8_weight.device == x.device
+            and (x.is_cuda or getattr(self._fp8_kernel_fn, '_allow_cpu', False))
+        ):
+            res = self._fp8_kernel_fn(x, self._packed_fp8_weight, self._packed_fp8_scale, output)
+            if res is not None:
+                if res is not output:
+                    output.copy_(res)
+                return
+        super().forward(x, output)
+
+
+@dataclass(frozen=True)
+class _V41DPReplayUpdates:
+    """Temporarily installed ``DPMeta`` token counts across layers ``cut..n_layers-1``."""
+
+    dp_meta: Any
+    tp_sizes: list[int] | None
+    moe_tp_sizes: list[int] | None
+    dp_token_counts: tuple[int, ...]
+    replay_max_tokens: int
+
+
+class _V41DecoderReplayPlan(NamedTuple):
+    """Per-rank decoder replay plan (3-prefix tuple-compatible with ``(cut, rows, replay_meta)``)."""
+
+    cut: int
+    rows: torch.Tensor | None
+    replay_meta: V41AttentionMetadata | None
+    dp_updates: _V41DPReplayUpdates | None = None
+
+
+@dataclass
+class _V41ReplayTailGraphEntry:
+    """Captured CUDA graph and static I/O buffers for layers ``cut..n_layers-1``."""
+
+    graph: torch.cuda.CUDAGraph
+    inputs: dict[str, torch.Tensor]
+    outputs: dict[str, torch.Tensor]
+    keepalive: tuple[Any, ...] = ()
+
+
+class V41Attention(nn.Module):
+    """DeepSeek-V4.1 latent attention with sliding window and shared compressed KV."""
+
+    def __init__(
+        self,
+        config: Any,
+        layer_id: int,
+        args: V41Args,
+        dtype: torch.dtype,
+        device: torch.device | str | None,
+    ):
+        super().__init__()
+        quant_config = getattr(config, 'quantization_config', None)
+        world_size, _ = get_tp_world_rank('attn')
+        if args.o_groups % world_size != 0:
+            raise ValueError(f'o_groups={args.o_groups} must be divisible by attn_tp={world_size}.')
+        if args.n_heads % world_size != 0:
+            raise ValueError(f'n_heads={args.n_heads} must be divisible by attn_tp={world_size}.')
+
+        self.layer_id = layer_id
+        self.n_heads = args.n_heads
+        self.n_local_heads = args.n_heads // world_size
+        self.head_dim = args.head_dim
+        self.q_lora_rank = args.q_lora_rank
+        self.rope_head_dim = args.rope_head_dim
+        self.n_groups = args.o_groups
+        self.n_local_groups = args.o_groups // world_size
+        self.o_lora_rank = args.o_lora_rank
+        self.window_size = args.window_size
+        self.compress_ratio = args.compress_ratios[layer_id]
+        self.softmax_scale = self.head_dim**-0.5
+        self.is_kv_source = layer_id in args.kv_source_layer_ids
+        self.is_index_source = layer_id in args.index_source_layer_ids
+
+        self.attn_sink = nn.Parameter(
+            torch.empty(self.n_local_heads, dtype=torch.float32, device=device), requires_grad=False
+        )
+        self.attn_sink.weight_loader = _load_vector_shard
+
+        self.wq_a_wkv = build_merged_colwise_linear(
+            args.dim,
+            [args.q_lora_rank, args.head_dim],
+            bias=args.attention_bias,
+            dtype=dtype,
+            device=device,
+            is_tp=False,
+            check_dist=False,
+            quant_config=quant_config,
+            layer_type='attn',
+            prefix=f'layers.{layer_id}.attn.wq_a_wkv',
+        )
+        block_size = getattr(self.wq_a_wkv, 'block_size', 1)
+        if block_size > 1 and args.q_lora_rank % block_size != 0:
+            raise ValueError(
+                f'q_lora_rank={args.q_lora_rank} must be divisible by block_size={block_size} for fused wq_a_wkv.'
+            )
+        self.q_norm = RMSNorm(args.q_lora_rank, args.norm_eps, dtype=dtype, device=device)
+        self.wq_b = build_colwise_linear(
+            args.q_lora_rank,
+            args.n_heads * args.head_dim,
+            bias=args.attention_bias,
+            dtype=dtype,
+            device=device,
+            is_tp=True,
+            quant_config=quant_config,
+            prefix=f'layers.{layer_id}.attn.wq_b',
+        )
+        self.kv_norm = RMSNorm(args.head_dim, args.norm_eps, dtype=dtype, device=device)
+        self.wo_a = V41GroupedWoA(
+            self.n_groups,
+            args.n_heads * args.head_dim // self.n_groups,
+            args.o_lora_rank,
+            dtype=dtype,
+            device=device,
+        )
+        self.wo_b = build_o_proj(
+            args.o_groups * args.o_lora_rank,
+            args.dim,
+            bias=args.attention_bias,
+            dtype=dtype,
+            device=device,
+            is_tp=True,
+            quant_config=quant_config,
+            prefix=f'layers.{layer_id}.attn.wo_b',
+        )
+
+        self.cache_owner: V41CacheOwner | None = None
+        self.compressor: V41Compressor | None = None
+        self.indexer: V41Indexer | None = None
+        if self.is_kv_source:
+            self.cache_owner = V41CacheOwner(self.compress_ratio, self.head_dim, args.index_head_dim)
+            self.compressor = V41Compressor(args, layer_id, self.compress_ratio, dtype=dtype, device=device)
+        if self.is_index_source:
+            self.indexer = V41Indexer(
+                config, args, layer_id, self.compress_ratio, owns_k=self.is_kv_source, dtype=dtype, device=device
+            )
+
+        self.attn_runner = V41AttentionRunner(
+            head_dim=self.head_dim,
+            scale=self.softmax_scale,
+            window_size=self.window_size,
+            compress_ratio=self.compress_ratio,
+        )
+        self.apply_rotary = ApplyRotaryEmb(enable_fp32_compute=True)
+
+    def forward_kv(
+        self,
+        x: torch.Tensor,
+        caches: V4Caches,
+        v41_meta: V41AttentionMetadata,
+        compress_pos_emb: tuple[torch.Tensor, torch.Tensor],
+        shared_state: V41SharedStepState,
+        slot: torch.Tensor | None = None,
+    ) -> None:
+        """Write full-sequence ratio-1 compressed KV and index K prior to decoder replay trim."""
+        if not self.is_kv_source or self.compress_ratio != 1:
+            raise ValueError(
+                f'forward_kv requires a ratio-1 KV source layer, got layer {self.layer_id} '
+                f'(is_kv_source={self.is_kv_source}, compress_ratio={self.compress_ratio}).'
+            )
+        assert self.cache_owner is not None and self.compressor is not None
+        main_kv_cache, index_k_cache = self.cache_owner.resolve(caches.block_caches)
+        shared_state.main_kv = main_kv_cache
+        shared_state.index_k = index_k_cache
+        latent = self.compressor(x, slot, caches, v41_meta)
+        if self.is_index_source and self.indexer is not None and self.indexer.owns_k:
+            self.indexer.write_k(latent, index_k_cache, v41_meta, compress_pos_emb)
+        rd = self.rope_head_dim
+        cos_c, sin_c = compress_pos_emb
+        latent_rope = latent[..., -rd:].unsqueeze(1)
+        _apply_rotary_single_inplace(self.apply_rotary, latent_rope, cos_c, sin_c)
+        fill_compressed_kv(
+            latent,
+            None,
+            v41_meta.cu_q_seqlens,
+            v41_meta.kv_seqlens,
+            v41_meta.block_offsets,
+            self.compress_ratio,
+            v41_meta.block_size,
+            v41_meta.max_q_seqlen,
+            fp8_cache=main_kv_cache,
+            is_decoding=getattr(v41_meta, 'is_single_decode', v41_meta.is_decoding),
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        v41_meta: V41AttentionMetadata,
+        slot: torch.Tensor,
+        caches: V4Caches,
+        shared_state: V41SharedStepState,
+        rotary_pos_emb: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        compress_pos_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
+        skip_kv_write: bool = False,
+    ) -> torch.Tensor:
+        rd = self.rope_head_dim
+        cos, sin, neg_sin = rotary_pos_emb
+
+        q_a, kv_in = self.wq_a_wkv(x).split((self.q_lora_rank, self.head_dim), dim=-1)
+        qr = self.q_norm(q_a)
+        q = self.wq_b(qr).unflatten(-1, (self.n_local_heads, self.head_dim))
+        kv = self.kv_norm(kv_in)
+
+        if q.numel() > 0:
+            if q.is_cuda and q.size(0) == 1:
+                self.apply_rotary(
+                    q[0, :, :, -rd:],
+                    kv[0, :, None, -rd:],
+                    cos,
+                    sin,
+                    inplace=True,
+                    complex_mode=True,
+                )
+            else:
+                q_rope = q[..., -rd:]
+                kv_rope = kv[..., -rd:]
+                n_tokens = q_rope.shape[0] * q_rope.shape[1]
+                q_rope_3d, kv_rope_3d = self.apply_rotary(
+                    q_rope.reshape(n_tokens, self.n_local_heads, rd),
+                    kv_rope.reshape(n_tokens, 1, rd),
+                    cos,
+                    sin,
+                    inplace=False,
+                    complex_mode=True,
+                )
+                q[..., -rd:] = q_rope_3d.reshape_as(q_rope)
+                kv[..., -rd:] = kv_rope_3d.reshape_as(kv_rope)
+
+        main_kv_cache = None
+        index_out = None
+        if self.compress_ratio > 0:
+            assert compress_pos_emb is not None
+            latent = None
+            if self.is_kv_source and not skip_kv_write:
+                assert self.cache_owner is not None and self.compressor is not None
+                main_kv_cache, index_k_cache = self.cache_owner.resolve(caches.block_caches)
+                shared_state.main_kv = main_kv_cache
+                shared_state.index_k = index_k_cache
+                latent = self.compressor(x, slot, caches, v41_meta, shared_state=shared_state)
+            else:
+                main_kv_cache = shared_state.main_kv
+                index_k_cache = shared_state.index_k
+
+            # Indexer must consume pre-RoPE latent before Attention rotates and writes main KV.
+            if self.is_index_source:
+                assert self.indexer is not None and index_k_cache is not None
+                index_out = self.indexer(
+                    x,
+                    qr,
+                    latent,
+                    index_k_cache,
+                    v41_meta,
+                    rotary_pos_emb,
+                    compress_pos_emb,
+                    shared_state,
+                    skip_k_write=skip_kv_write,
+                )
+                shared_state.index_out = index_out
+            else:
+                index_out = shared_state.index_out
+
+            if self.is_kv_source and not skip_kv_write and latent is not None:
+                cos_c, sin_c = compress_pos_emb
+                latent_rope = latent[..., -rd:].unsqueeze(1)
+                _apply_rotary_single_inplace(self.apply_rotary, latent_rope, cos_c, sin_c)
+                fill_compressed_kv(
+                    latent,
+                    None,
+                    v41_meta.cu_q_seqlens,
+                    v41_meta.kv_seqlens,
+                    v41_meta.block_offsets,
+                    self.compress_ratio,
+                    v41_meta.block_size,
+                    v41_meta.max_q_seqlen,
+                    fp8_cache=main_kv_cache,
+                    is_decoding=getattr(v41_meta, 'is_single_decode', v41_meta.is_decoding),
+                )
+
+        window_state_fp8 = caches.state_cache(V41_WINDOW_KV_CACHE_NAME, self.layer_id)
+        internal_win_save = shared_state.internal_win_save
+        if internal_win_save is not None and not v41_meta.is_decoding and kv.is_cuda:
+            out = self.attn_runner(
+                q,
+                kv,
+                self.attn_sink,
+                v41_meta,
+                window_state_fp8,
+                main_kv_cache,
+                slot,
+                index_out=index_out,
+                write_window=False,
+            )
+            prefill_window = v41_meta.prefill_window
+            if prefill_window is not None and kv.numel() > 0:
+                from lmdeploy.pytorch.kernels.cuda.v4_pack_window import pack_window_tokens_fp8
+
+                slot2, ring_pos2 = internal_win_save
+                pack_window_tokens_fp8(
+                    kv.reshape(-1, self.head_dim),
+                    window_state_fp8,
+                    prefill_window.slot,
+                    prefill_window.ring_pos,
+                    dst2_cache=window_state_fp8,
+                    slot2=slot2,
+                    positions2=ring_pos2,
+                )
+        else:
+            out = self.attn_runner(
+                q, kv, self.attn_sink, v41_meta, window_state_fp8, main_kv_cache, slot, index_out=index_out
+            )
+
+        # Inverse RoPE (conjugate) on the rotary tail prior to grouped wo_a BMM.
+        _apply_rotary_single_inplace(self.apply_rotary, out[..., -rd:], cos, neg_sin)
+        total_tokens = out.size(0) * out.size(1)
+        proj_in = out.view(total_tokens, self.n_local_groups, -1)
+        proj_out = proj_in.new_empty(*proj_in.shape[:-1], self.o_lora_rank)
+        self.wo_a(proj_in, proj_out)
+        return self.wo_b(proj_out.flatten(-2, -1).view(out.size(0), out.size(1), -1))
+
+
+class V41Gate(nn.Module):
+    """Ungrouped MoE router (``sqrtsoftplus`` + ``noaux_tc`` with text/VL bias)."""
+
+    def __init__(self, args: V41Args, dtype: torch.dtype, device: torch.device | str | None):
+        super().__init__()
+        self.topk = args.n_activated_experts
+        self.score_func = args.score_func
+        self.norm_topk_prob = args.norm_topk_prob
+        self.route_scale = args.route_scale
+        self.enable_deterministic = get_build_model_context().enable_deterministic
+        self.weight = nn.Parameter(
+            torch.empty(args.n_routed_experts, args.dim, dtype=dtype, device=device), requires_grad=False
+        )
+        self.bias = nn.Parameter(
+            torch.empty(args.n_routed_experts, dtype=torch.float32, device=device), requires_grad=False
+        )
+        # Always allocate bias_vl even in text-only mode for strict weight accounting.
+        self.bias_vl = nn.Parameter(
+            torch.empty(args.n_routed_experts, dtype=torch.float32, device=device), requires_grad=False
+        )
+        self.router_gemm: RouterGemm | None = None
+        self._can_use_router_gemm = False
+        self._ensure_router_gemm(device)
+        self.register_buffer('_weight_hi', None, persistent=False)
+        self.register_buffer('_weight_lo', None, persistent=False)
+
+    def _ensure_router_gemm(self, device: torch.device | str | None) -> bool:
+        if self.enable_deterministic:
+            return False
+        if self.router_gemm is None:
+            if not torch.cuda.is_available() or device is None or torch.device(device).type != 'cuda':
+                return False
+            self.router_gemm = RouterGemm(out_dtype=torch.float32)
+            self._can_use_router_gemm = bool(getattr(self.router_gemm.impl, 'allow_cublas_router_gemm', False))
+        return self._can_use_router_gemm
+
+    def update_weights(self) -> None:
+        """Cache BF16x2 split only when ``weight`` is non-BF16 (BF16 runs ``RouterGemm`` directly)."""
+        if not self.enable_deterministic and self.weight.device.type == 'cuda':
+            warmup_router = getattr(_v41_router_mod, 'warmup_v41_router_cuda', None)
+            if warmup_router is not None:
+                warmup_router(self.weight.device)
+        if (
+            self.enable_deterministic
+            or split_hc_fn_bf16x2 is None
+            or self.weight.device.type != 'cuda'
+            or not self._ensure_router_gemm(self.weight.device)
+            or self.weight.dtype == torch.bfloat16
+        ):
+            self._weight_hi = None
+            self._weight_lo = None
+            return
+        w_hi, w_lo = split_hc_fn_bf16x2(self.weight.detach())
+        self._weight_hi = w_hi
+        self._weight_lo = w_lo if bool(w_lo.any().item()) else None
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        image_mask: torch.Tensor | None = None,
+        out_routed_experts: torch.Tensor | None = None,
+        layer_id: int = 0,
+        ids_dtype: torch.dtype = torch.int64,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            not self.enable_deterministic
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and self.weight.dtype == torch.bfloat16
+            and x.dim() == 2
+            and 1 <= x.size(0) <= 8
+            and self.score_func == 'sqrtsoftplus'
+        ):
+            fused_gate = getattr(_v41_router_mod, 'try_v41_fused_gate_router', None)
+            if fused_gate is not None:
+                fused_out = fused_gate(
+                    x,
+                    self.weight,
+                    self.bias,
+                    topk=self.topk,
+                    routed_scaling_factor=self.route_scale,
+                    norm_topk_prob=self.norm_topk_prob,
+                    eps=1e-20,
+                    bias_vl=self.bias_vl,
+                    image_mask=image_mask,
+                    out_routed_experts=out_routed_experts,
+                    layer_id=layer_id,
+                    ids_dtype=ids_dtype,
+                )
+                if fused_out is not None:
+                    return fused_out
+        if (
+            not self.enable_deterministic
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.dim() == 2
+            and x.numel() > 0
+            and self._ensure_router_gemm(x.device)
+            and self.router_gemm is not None
+        ):
+            if self.weight.dtype == torch.bfloat16:
+                logits = self.router_gemm(x, self.weight)
+            elif self._weight_hi is not None and self._weight_hi.device == x.device:
+                logits = self.router_gemm(x, self._weight_hi)
+                if self._weight_lo is not None:
+                    logits = logits + self.router_gemm(x, self._weight_lo)
+            else:
+                logits = F.linear(x.float(), self.weight.float())
+        else:
+            logits = F.linear(x.float(), self.weight.float())
+
+        if (
+            logits.is_cuda
+            and logits.dim() == 2
+            and not self.enable_deterministic
+            and self.score_func == 'sqrtsoftplus'
+            and 1 <= logits.size(-1) <= V41_ROUTER_MAX_EXPERTS
+            and 1 <= self.topk <= V41_ROUTER_MAX_TOPK
+            and self.topk <= logits.size(-1)
+        ):
+            return v41_fused_router(
+                logits,
+                self.bias,
+                topk=self.topk,
+                routed_scaling_factor=self.route_scale,
+                norm_topk_prob=self.norm_topk_prob,
+                eps=1e-20,
+                bias_vl=self.bias_vl,
+                image_mask=image_mask,
+                out_routed_experts=out_routed_experts,
+                layer_id=layer_id,
+                ids_dtype=ids_dtype,
+            )
+
+        if self.score_func == 'sqrtsoftplus':
+            scores = F.softplus(logits).sqrt()
+        elif self.score_func == 'sigmoid':
+            scores = logits.sigmoid()
+        elif self.score_func == 'softmax':
+            scores = logits.softmax(dim=-1)
+        else:
+            raise ValueError(f'Unsupported DeepSeek-V4.1 scoring_func: {self.score_func!r}.')
+
+        bias = self.bias
+        if image_mask is not None:
+            bias = torch.where(image_mask.unsqueeze(-1), self.bias_vl, bias)
+        indices = (scores + bias).topk(self.topk, dim=-1).indices
+        weights = scores.gather(1, indices)
+        if self.norm_topk_prob and self.topk > 1:
+            weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
+        weights = weights * self.route_scale
+        if out_routed_experts is not None and x.size(0) > 0:
+            # Record logical expert ids before EP dispatch.
+            out_routed_experts[: x.size(0), layer_id, :] = indices.to(out_routed_experts.dtype)
+        if indices.dtype != ids_dtype:
+            indices = indices.to(ids_dtype)
+        return weights, indices
+
+
+class V41SharedExpert(nn.Module):
+    """DeepSeek-V4.1 shared SwiGLU expert sharded across ``attn_tp``."""
+
+    def __init__(
+        self,
+        config: Any,
+        layer_id: int,
+        dim: int,
+        inter_dim: int,
+        swiglu_limit: float | None = None,
+        all_reduce: bool = True,
+        dtype: torch.dtype | None = None,
+        device: torch.device | str | None = None,
+    ):
+        super().__init__()
+        attn_tp, _ = get_tp_world_rank('attn')
+        is_tp = attn_tp > 1
+        if is_tp and inter_dim % attn_tp != 0:
+            raise ValueError(f'shared_experts inter_dim={inter_dim} must be divisible by attn_tp={attn_tp}.')
+        quant_config = getattr(config, 'quantization_config', None)
+        self.is_tp = is_tp
+        self.swiglu_limit = swiglu_limit
+        self.enable_deterministic = get_build_model_context().enable_deterministic
+        self.w13 = build_merged_colwise_linear(
+            dim,
+            [inter_dim, inter_dim],
+            bias=False,
+            dtype=dtype,
+            device=device,
+            quant_config=quant_config,
+            is_tp=is_tp,
+            dp_gather=False,
+            check_dist=False,
+            layer_type='attn',
+            prefix=f'layers.{layer_id}.ffn.shared_experts.w13',
+        )
+        block_size = getattr(self.w13, 'block_size', 1)
+        if is_tp and block_size > 1 and (inter_dim // attn_tp) % block_size != 0:
+            raise ValueError(
+                f'shared_experts inter_dim={inter_dim} must be divisible by attn_tp * block_size '
+                f'({attn_tp} * {block_size}).'
+            )
+        self.w2 = build_rowwise_linear(
+            inter_dim,
+            dim,
+            bias=False,
+            dtype=dtype,
+            device=device,
+            is_tp=is_tp,
+            quant_config=quant_config,
+            all_reduce=all_reduce and is_tp,
+            check_dist=False,
+            layer_type='attn',
+            prefix=f'layers.{layer_id}.ffn.shared_experts.w2',
+        )
+        self.act_fn = SiluAndMul(inplace=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate_up = self.w13(x)
+        if self.swiglu_limit is not None:
+            if self.swiglu_limit > 0 and gate_up.is_cuda and not self.enable_deterministic:
+                x = v41_swiglu_clamp(gate_up, limit=self.swiglu_limit)
+            else:
+                x = _v4_swiglu_impl(gate_up, self.swiglu_limit)
+        else:
+            x = self.act_fn(gate_up)
+        return self.w2(x)
+
+
+class V41MoE(nn.Module):
+    """DeepSeek-V4.1 MoE with MXFP4 routed experts, shared expert, and R3 capture."""
+
+    def __init__(
+        self,
+        config: Any,
+        layer_id: int,
+        args: V41Args,
+        dtype: torch.dtype,
+        device: torch.device | str | None,
+    ):
+        super().__init__()
+        self.layer_id = layer_id
+        self.dim = args.dim
+        self.gate = V41Gate(args, dtype=dtype, device=device)
+        self.experts = FusedMoEV4FP4(
+            args.dim,
+            args.moe_inter_dim,
+            args.n_routed_experts,
+            args.n_activated_experts,
+            swiglu_limit=args.swiglu_limit,
+            enable_v41_mxfp4=True,
+            device=device,
+        )
+        dist_cfg = get_dist_manager().current_config()
+        attn_tp, _ = get_tp_world_rank('attn')
+        self._fuse_shared_ar = _can_fuse_shared_all_reduce(self.experts, attn_tp, dist_cfg)
+        self._gate_ids_dtype = (
+            torch.int32 if getattr(getattr(self.experts, 'impl', None), 'prefers_int32_topk_ids', False)
+            else torch.int64
+        )
+        self.shared_experts = V41SharedExpert(
+            config,
+            layer_id,
+            args.dim,
+            args.moe_inter_dim,
+            swiglu_limit=args.swiglu_limit,
+            all_reduce=not self._fuse_shared_ar,
+            dtype=dtype,
+            device=device,
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        image_mask: torch.Tensor | None = None,
+        all_routed_experts: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        shape = x.shape
+        x_flat = x.view(-1, self.dim)
+        flat_image_mask = None if image_mask is None else image_mask.flatten()
+        weights, indices = self.gate(
+            x_flat,
+            flat_image_mask,
+            out_routed_experts=all_routed_experts,
+            layer_id=self.layer_id,
+            ids_dtype=self._gate_ids_dtype,
+        )
+        if self._fuse_shared_ar:
+            shared_out = self.shared_experts(x_flat)
+            y = self.experts(x_flat, weights, indices, shared_out=shared_out)
+        else:
+            y = self.experts(x_flat, weights, indices)
+            y = y + self.shared_experts(x_flat)
+        return y.view(shape)
+
+
+class V41Block(nn.Module):
+    """DeepSeek-V4.1 transformer block with shifted mHC and optional Engram."""
+
+    def __init__(
+        self,
+        config: Any,
+        layer_id: int,
+        args: V41Args,
+        engram_layout: EngramLayout | None,
+        engram_placement: str,
+        dtype: torch.dtype,
+        device: torch.device | str | None,
+    ):
+        super().__init__()
+        self.layer_id = layer_id
+        self.norm_eps = args.norm_eps
+        self.hc_mult = args.hc_mult
+        self.hc_eps = args.hc_eps
+        self.hc_sinkhorn_iters = args.hc_sinkhorn_iters
+        self.enable_deterministic = get_build_model_context().enable_deterministic
+        self.attn = V41Attention(config, layer_id, args, dtype=dtype, device=device)
+        self.ffn = V41MoE(config, layer_id, args, dtype=dtype, device=device)
+        self.engram: V41Engram | None = None
+        if engram_layout is not None and layer_id in engram_layout.layer_ids:
+            self.engram = V41Engram(
+                layer_id=layer_id,
+                layer_hash_index=engram_layout.layer_ids.index(layer_id),
+                layout=engram_layout,
+                hidden_size=args.dim,
+                hc_mult=args.hc_mult,
+                norm_eps=args.norm_eps,
+                quant_config=getattr(config, 'quantization_config', None),
+                dtype=dtype,
+                device=device,
+                placement=engram_placement,
+            )
+
+        self.attn_norm = RMSNorm(args.dim, args.norm_eps, dtype=dtype, device=device)
+        self.ffn_norm = RMSNorm(args.dim, args.norm_eps, dtype=dtype, device=device)
+        self.hc_prepost = HcPrePost(args.hc_mult, args.hc_sinkhorn_iters, args.hc_eps)
+
+        mix_hc = (2 + args.hc_mult) * args.hc_mult
+        hc_dim = args.hc_mult * args.dim
+        with _set_default_dtype(torch.float32):
+            self.hc_attn_fn = nn.Parameter(torch.empty(mix_hc, hc_dim, device=device), requires_grad=False)
+            self.hc_ffn_fn = nn.Parameter(torch.empty(mix_hc, hc_dim, device=device), requires_grad=False)
+            self.hc_attn_base = nn.Parameter(torch.empty(mix_hc, device=device), requires_grad=False)
+            self.hc_ffn_base = nn.Parameter(torch.empty(mix_hc, device=device), requires_grad=False)
+            self.hc_attn_scale = nn.Parameter(torch.empty(3, device=device), requires_grad=False)
+            self.hc_ffn_scale = nn.Parameter(torch.empty(3, device=device), requires_grad=False)
+        self.register_buffer('_hc_attn_fn_hi', None, persistent=False)
+        self.register_buffer('_hc_attn_fn_lo', None, persistent=False)
+        self.register_buffer('_hc_ffn_fn_hi', None, persistent=False)
+        self.register_buffer('_hc_ffn_fn_lo', None, persistent=False)
+        self._updated_since_load = False
+
+    def update_weights(self) -> None:
+        """Cache BF16x2 splits of ``hc_{attn,ffn}_fn`` for fast prefill mHC (``M > 128``)."""
+        self._updated_since_load = True
+        if self.enable_deterministic or split_hc_fn_bf16x2 is None or self.hc_attn_fn.device.type != 'cuda':
+            self._hc_attn_fn_hi = self._hc_attn_fn_lo = None
+            self._hc_ffn_fn_hi = self._hc_ffn_fn_lo = None
+            return
+        self._hc_attn_fn_hi, self._hc_attn_fn_lo = split_hc_fn_bf16x2(self.hc_attn_fn.detach())
+        self._hc_ffn_fn_hi, self._hc_ffn_fn_lo = split_hc_fn_bf16x2(self.hc_ffn_fn.detach())
+
+    def compute_hc_mixes(
+        self,
+        x: torch.Tensor,
+        fn: torch.Tensor,
+        fn_hi: torch.Tensor | None,
+        fn_lo: torch.Tensor | None,
+        scale: torch.Tensor,
+        base: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute shifted mHC mixes, using BF16x2 ``hc_mixes_prefill`` for ``M > 128``."""
+        num_tokens = x.numel() // (x.size(-2) * x.size(-1))
+        if (
+            not self.enable_deterministic
+            and hc_mixes_prefill is not None
+            and fn_hi is not None
+            and fn_lo is not None
+            and num_tokens > SHIFTED_MHC_5120_MAX_TOKENS
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and fn_hi.device == x.device
+        ):
+            return hc_mixes_prefill(
+                x,
+                fn_hi,
+                fn_lo,
+                scale,
+                base,
+                rms_norm_eps=self.norm_eps,
+                hc_eps=self.hc_eps,
+                hc_mult=self.hc_mult,
+                sinkhorn_iters=self.hc_sinkhorn_iters,
+            )
+        return self.hc_prepost.hc_mixes(x, fn, scale, base, self.norm_eps)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        v41_meta: V41AttentionMetadata,
+        slot: torch.Tensor,
+        caches: V4Caches,
+        shared_state: V41SharedStepState,
+        pre_mix: torch.Tensor,
+        rotary_pos_emb: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        compress_pos_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
+        image_mask: torch.Tensor | None = None,
+        all_routed_experts: torch.Tensor | None = None,
+        skip_kv_write: bool = False,
+        pre_attn_in: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        residual = x
+        attn_pre, attn_post, attn_comb = self.compute_hc_mixes(
+            x, self.hc_attn_fn, self._hc_attn_fn_hi, self._hc_attn_fn_lo, self.hc_attn_scale, self.hc_attn_base
+        )
+        attn_in = pre_attn_in if pre_attn_in is not None else self.attn_norm(
+            self.hc_prepost.pre_reduce(x, pre_mix, x.dtype)
+        )
+        x = self.attn(
+            attn_in,
+            v41_meta,
+            slot,
+            caches,
+            shared_state,
+            rotary_pos_emb=rotary_pos_emb,
+            compress_pos_emb=compress_pos_emb,
+            skip_kv_write=skip_kv_write,
+        )
+        x = self.hc_prepost.post_expand(x, residual, attn_post, attn_comb)
+
+        residual = x
+        ffn_pre, ffn_post, ffn_comb = self.compute_hc_mixes(
+            x, self.hc_ffn_fn, self._hc_ffn_fn_hi, self._hc_ffn_fn_lo, self.hc_ffn_scale, self.hc_ffn_base
+        )
+        x = self.hc_prepost.pre_reduce(x, attn_pre, x.dtype)
+        x = self.ffn_norm(x)
+        x = self.ffn(x, image_mask=image_mask, all_routed_experts=all_routed_experts)
+        x = self.hc_prepost.post_expand(x, residual, ffn_post, ffn_comb)
+        return x, ffn_pre
+
+
+@dataclass(frozen=True)
+class _V41VisionSpan:
+    """One image (or mid-image chunk slice) overlapping the current packed prefill batch."""
+
+    pixel_values: torch.Tensor
+    n_h: int
+    n_w: int
+    token_types: torch.Tensor
+    span_lo: int
+    span_hi: int
+    dst_lo: int
+    dst_hi: int
+
+
+class V41InputProcessor(BaseModelInputProcessor):
+    """Validate DeepSeek-V4.1 image payloads and wrap each image into ``MultiModalData``."""
+
+    def __init__(self, config: Any, dtype: torch.dtype | None = None):
+        self.image_token_id = int(getattr(config, 'image_token_id', 129264))
+        vcfg = getattr(config, 'vision_config', None)
+        if isinstance(vcfg, Mapping):
+            self.downsample_ratio = int(vcfg.get('downsample_ratio', 3))
+        else:
+            self.downsample_ratio = int(getattr(vcfg, 'downsample_ratio', 3))
+        self.dtype = dtype
+
+    @staticmethod
+    def _normalize_offset(offset: Any, image_tokens: int) -> tuple[int, int]:
+        if isinstance(offset, torch.Tensor):
+            offset = offset.tolist()
+        if isinstance(offset, (tuple, list)):
+            if len(offset) != 2:
+                raise ValueError(f'DeepSeek-V4.1 image offset must be a (start, end) pair, got {offset!r}.')
+            start, end = int(offset[0]), int(offset[1])
+        else:
+            start = int(offset)
+            end = start + image_tokens
+        if start < 0 or end < start:
+            raise ValueError(f'Invalid DeepSeek-V4.1 image token span: ({start}, {end}).')
+        return start, end
+
+    def preprocess_input(
+        self,
+        input_ids: list[int],
+        input_multimodals: list[dict[str, Any]] | None = None,
+        **kwargs,
+    ) -> PreprocessInputResult:
+        del kwargs
+        if not input_multimodals:
+            return PreprocessInputResult(input_ids=input_ids, input_multimodals=input_multimodals)
+
+        image_inputs: list[MultiModalData] = []
+        ids_tensor = torch.as_tensor(input_ids, dtype=torch.long)
+        previous_end = 0
+        for idx, input_mm in enumerate(input_multimodals):
+            modality = input_mm.get('modality', Modality.IMAGE)
+            if modality not in (Modality.IMAGE, Modality.IMAGE.value):
+                raise NotImplementedError(
+                    f'DeepSeek-V4.1 supports static images only, got modality {modality!r} at index {idx}.'
+                )
+            try:
+                pixel_values = input_mm['pixel_values']
+                grid_raw = input_mm['image_grid_thw']
+                image_token_id = int(input_mm['image_token_id'])
+                offset = input_mm['offset']
+            except KeyError as exc:
+                raise ValueError(
+                    f'Missing DeepSeek-V4.1 image field {exc.args[0]!r} at index {idx}.'
+                ) from exc
+
+            if image_token_id != self.image_token_id:
+                raise ValueError(
+                    f'DeepSeek-V4.1 image token id {image_token_id} does not match '
+                    f'config image_token_id={self.image_token_id}.'
+                )
+            if not isinstance(pixel_values, torch.Tensor) or pixel_values.ndim != 4 or pixel_values.shape[1] != 3:
+                raise ValueError(
+                    f'DeepSeek-V4.1 pixel_values must have shape [patches, 3, P, P], '
+                    f'got {getattr(pixel_values, "shape", None)}.'
+                )
+            grid_thw = torch.as_tensor(grid_raw, dtype=torch.int64)
+            if grid_thw.numel() != 3:
+                raise ValueError(
+                    f'Each DeepSeek-V4.1 image requires one [t, h, w] grid, got {tuple(grid_thw.shape)}.'
+                )
+            grid_thw = grid_thw.reshape(1, 3)
+            t, n_h, n_w = (int(v) for v in grid_thw[0].tolist())
+            if t != 1 or n_h <= 0 or n_w <= 0:
+                raise ValueError(f'Invalid DeepSeek-V4.1 image grid {(t, n_h, n_w)}.')
+            if pixel_values.shape[0] != n_h * n_w:
+                raise ValueError(
+                    f'DeepSeek-V4.1 pixel patch count mismatch: grid {(n_h, n_w)} expects {n_h * n_w}, '
+                    f'got {pixel_values.shape[0]}.'
+                )
+
+            raw_types = input_mm.get('token_types')
+            if raw_types is None:
+                n_llm_h, n_llm_w = llm_grid(n_h, n_w, 1, self.downsample_ratio)
+                token_types = image_token_types(n_llm_h, n_llm_w).to(dtype=torch.int64)
+            else:
+                token_types = torch.as_tensor(raw_types, dtype=torch.int64).reshape(-1)
+
+            raw_count = input_mm.get('image_tokens', token_types.numel())
+            image_tokens = int(raw_count.item() if isinstance(raw_count, torch.Tensor) else raw_count)
+            if token_types.numel() != image_tokens:
+                raise ValueError(
+                    f'DeepSeek-V4.1 token_types length {token_types.numel()} != image_tokens={image_tokens}.'
+                )
+            start, end = self._normalize_offset(offset, image_tokens)
+            if start < previous_end:
+                raise ValueError(
+                    f'DeepSeek-V4.1 image spans must be non-overlapping and ordered; '
+                    f'image {idx} starts at {start} before {previous_end}.'
+                )
+            if end - start != image_tokens:
+                raise ValueError(
+                    f'DeepSeek-V4.1 image span length {end - start} != image_tokens={image_tokens}.'
+                )
+            if end > ids_tensor.numel():
+                raise ValueError(
+                    f'DeepSeek-V4.1 image span ({start}, {end}) exceeds {ids_tensor.numel()} input tokens.'
+                )
+            if not torch.all(ids_tensor[start:end] == image_token_id):
+                raise ValueError(
+                    f'DeepSeek-V4.1 image span ({start}, {end}) must contain only image token id {image_token_id}.'
+                )
+            previous_end = end
+
+            if self.dtype is not None and pixel_values.is_floating_point():
+                pixel_values = pixel_values.to(dtype=self.dtype)
+            image_inputs.append(
+                MultiModalData(
+                    data=pixel_values,
+                    start=start,
+                    end=end,
+                    content_hash=input_mm.get('content_hash'),
+                    meta={
+                        'image_grid_thw': grid_thw,
+                        'token_types': token_types,
+                        'image_token_id': image_token_id,
+                    },
+                )
+            )
+        return PreprocessInputResult(input_ids=input_ids, input_multimodals={'image': image_inputs})
+
+
+class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
+    """DeepSeek-V4.1-Flash causal language model."""
+
+    prefer_pageable_cpu_offload: bool = True
+
+    def __init__(
+        self,
+        config: Any,
+        ctx_mgr: StepContextManager,
+        dtype: torch.dtype | None = None,
+        device: torch.device | str | None = None,
+    ):
+        super().__init__()
+        self.config = config
+        self.ctx_mgr = ctx_mgr
+        self.dtype = dtype or torch.bfloat16
+        if isinstance(device, str):
+            device = torch.device(device)
+        self.device = device
+        self.args = V41Args.from_config(config)
+        args = self.args
+
+        build_ctx = get_build_model_context()
+        self.language_model_only = bool(build_ctx.language_model_only)
+        self.image_token_id = int(getattr(config, 'image_token_id', 129264))
+        self.routed_experts_shape = (args.n_layers, args.n_activated_experts)
+        self.enable_return_routed_experts = build_ctx.enable_return_routed_experts
+        self.enable_deterministic = build_ctx.enable_deterministic
+        aux_layers = tuple(int(lid) for lid in build_ctx.spec_model_ctx.target_aux_hidden_state_layers)
+        if any(lid < 0 or lid >= args.n_layers for lid in aux_layers):
+            raise ValueError(
+                f'target_aux_hidden_state_layers={aux_layers} out of range for n_layers={args.n_layers}.'
+            )
+        self.target_aux_hidden_state_layers: tuple[int, ...] = aux_layers
+        self._has_target_aux_hidden_states: bool = bool(aux_layers)
+        self._decoder_replay_cut: int | None = max(args.kv_source_layer_ids) if args.kv_source_layer_ids else None
+
+        raw_vcfg = getattr(config, 'vision_config', None)
+        self.vision_args: V41VisionArgs | None = None
+        if not self.language_model_only and raw_vcfg is not None:
+            vargs = V41VisionArgs.from_config(config, text_hidden_size=args.dim)
+            if vargs.vision_enabled:
+                self.vision_args = vargs
+        self.has_vision: bool = self.vision_args is not None
+
+        text_cfg = getattr(config, 'text_config', config)
+        engram_layout = EngramLayout.from_config(text_cfg)
+        if engram_layout is not None and not any(lid < args.n_layers for lid in engram_layout.layer_ids):
+            engram_layout = None
+        self.engram_layout = engram_layout
+        self.engram_placement = _resolve_engram_placement(device=self.device)
+        self._engram_embed_names: frozenset[str] = frozenset(
+            name
+            for lid in (self.engram_layout.layer_ids if self.engram_layout is not None else ())
+            if lid < args.n_layers
+            for name in V41Engram.embed_tensor_names(lid)
+        )
+        self.engram_hasher: EngramHasher | None = None
+        if self.engram_layout is not None and (self.device is None or self.device.type != 'meta'):
+            model_path = self._resolve_model_path()
+            if _has_tokenizer_json(model_path):
+                self._init_engram_hasher(model_path)
+
+        # Plain RoPE for cr == 0 (no YaRN scaling).
+        self.rotary_emb_plain = build_rotary_embedding(
+            dim=args.rope_head_dim,
+            max_position_embeddings=args.max_position_embeddings,
+            base=args.rope_theta,
+            emb_type=RopeType.Default,
+            device=self.device,
+        )
+        # Compressed RoPE for cr > 0 (YaRN with attention_factor=1.0, no mscale).
+        if args.original_seq_len > 0:
+            yarn_params = YarnParameters(
+                beta_fast=args.beta_fast,
+                beta_slow=args.beta_slow,
+                attention_factor=1.0,
+                truncate=True,
+            )
+            self.rotary_emb_compress = build_rotary_embedding(
+                dim=args.rope_head_dim,
+                max_position_embeddings=args.original_seq_len,
+                base=args.compress_rope_theta,
+                scaling_factor=args.rope_factor,
+                emb_type=RopeType.Yarn,
+                yarn_params=yarn_params,
+                device=self.device,
+            )
+        else:
+            self.rotary_emb_compress = build_rotary_embedding(
+                dim=args.rope_head_dim,
+                max_position_embeddings=args.max_position_embeddings,
+                base=args.compress_rope_theta,
+                emb_type=RopeType.Default,
+                device=self.device,
+            )
+
+        tie_word_embeddings = bool(getattr(self.config, 'tie_word_embeddings', False))
+        self.embed = build_embedding(
+            args.vocab_size,
+            args.dim,
+            None,
+            device=self.device,
+            dtype=self.dtype,
+            is_tp=tie_word_embeddings,
+        )
+        self.layers = nn.ModuleList([
+            V41Block(
+                config,
+                layer_idx,
+                args,
+                engram_layout=self.engram_layout,
+                engram_placement=self.engram_placement,
+                dtype=self.dtype,
+                device=self.device,
+            )
+            for layer_idx in range(args.n_layers)
+        ])
+        self.norm = RMSNorm(args.dim, args.norm_eps, dtype=self.dtype, device=self.device)
+        fp32_head_env = (
+            envs.env_to_bool('LMDEPLOY_V41_FP32_LM_HEAD', False)
+            if 'LMDEPLOY_V41_FP32_LM_HEAD' in os.environ
+            else envs.v41_fp32_lm_head
+        )
+        use_fp32_lm_head = bool(
+            getattr(build_ctx, 'fp32_lm_head', False)
+            or getattr(config, 'fp32_lm_head', False)
+            or getattr(getattr(config, 'text_config', config), 'fp32_lm_head', False)
+            or fp32_head_env
+        )
+        head_dtype = torch.float32 if use_fp32_lm_head else self.dtype
+        self.head = self.build_lm_head(
+            args.dim,
+            args.vocab_size,
+            bias=False,
+            dtype=head_dtype,
+            device=self.device,
+        )
+        if self.has_vision:
+            assert self.vision_args is not None
+            self.vision: V41VisionModel | None = V41VisionModel(
+                self.vision_args, dtype=self.dtype, device=self.device
+            )
+            self.aligner: V41Aligner | None = V41Aligner(
+                self.vision_args, text_hidden_size=args.dim, dtype=self.dtype, device=self.device
+            )
+            self.image_start: nn.Parameter | None = nn.Parameter(
+                torch.empty(args.dim, dtype=self.dtype, device=self.device), requires_grad=False
+            )
+            self.image_end: nn.Parameter | None = nn.Parameter(
+                torch.empty(args.dim, dtype=self.dtype, device=self.device), requires_grad=False
+            )
+            self.image_newline: nn.Parameter | None = nn.Parameter(
+                torch.empty(args.dim, dtype=self.dtype, device=self.device), requires_grad=False
+            )
+        else:
+            self.vision = None
+            self.aligner = None
+            self.image_start = None
+            self.image_end = None
+            self.image_newline = None
+        self.input_processor = V41InputProcessor(config, dtype=self.dtype)
+
+        self._has_r2_layers = any(r == 2 for r in args.compress_ratios)
+        self._load_buffers: dict[str, torch.Tensor] = {}
+        self._loaded_checkpoint_keys: set[str] = set()
+        self._auto_quantized_scale_keys: set[str] = set()
+        self._loaded_external_keys: set[str] = set()
+        self._has_completed_initial_load: bool = False
+        self._weights_materialized: bool = False
+        self._initial_load_completed_this_update: bool = False
+        self._in_online_weight_update: bool = False
+        self._external_weights_ctx: dict[str, Any] | None = None
+        self._cache_config: Any = None
+        self._session_len: int | None = None
+        self._replay_tail_graphs: dict[tuple[Any, ...], _V41ReplayTailGraphEntry] = {}
+        self._replay_tail_graph_seen: set[tuple[Any, ...]] = set()
+        self._replay_tail_graph_blacklist: set[tuple[Any, ...]] = set()
+        self._replay_tail_graph_warmup: int = 1
+        self._replay_tail_graph_pool: Any = None
+        self._replay_tail_cache_ptrs: tuple[int, ...] | None = None
+        self._pending_spec_tx: Any = None
+        self._pending_spec_verify_input_ids: torch.Tensor | None = None
+        self._graph_spec_txs: dict[int, tuple[Any, torch.Tensor | None]] = {}
+        self._any_rank_return_routed_experts: bool = bool(self.enable_return_routed_experts)
+        self.register_buffer('_l0_hc_attn_fn_sum', None, persistent=False)
+        self._shifted_mhc_warmed = False
+        self._engram_stream: torch.cuda.Stream | None = None
+        self._engram_stream_device: torch.device | None = None
+        self._engram_fork_ev: torch.cuda.Event | None = None
+        self._engram_done_events: dict[int, torch.cuda.Event] = {}
+
+    @property
+    def enable_deterministic(self) -> bool:
+        return self._enable_deterministic
+
+    @enable_deterministic.setter
+    def enable_deterministic(self, value: bool) -> None:
+        flag = bool(value)
+        self._enable_deterministic = flag
+        layers = self._modules.get('layers')
+        if layers is None:
+            return
+        for layer in layers:
+            layer.enable_deterministic = flag
+            layer.attn.wo_a.enable_deterministic = flag
+            layer.ffn.gate.enable_deterministic = flag
+            layer.ffn.shared_experts.enable_deterministic = flag
+            if layer.attn.compressor is not None:
+                layer.attn.compressor.enable_deterministic = flag
+            if layer.attn.indexer is not None:
+                layer.attn.indexer.runner.deterministic = flag
+
+    def set_external_weights_context(self, ctx: dict[str, Any] | None) -> None:
+        """Store external checkpoint source metadata (used for ``empty_init`` / level-2 Engram loads)."""
+        self._external_weights_ctx = dict(ctx) if ctx is not None else None
+        if ctx and ctx.get('model_path') and not getattr(self.config, '_model_path', None):
+            self.config._model_path = ctx['model_path']
+
+    def set_global_return_routed_experts(self, enabled: bool) -> None:
+        """Record whether ANY TP/EP rank collects routed experts (keeps replay collective-consistent)."""
+        self._any_rank_return_routed_experts = bool(enabled) or bool(self.enable_return_routed_experts)
+
+    def set_cache_config(self, cache_config: Any) -> None:
+        """Store active cache configuration so warmup variants see ``num_gpu_blocks`` before ``StepContext``."""
+        self._cache_config = cache_config
+
+    def set_session_len(self, session_len: int | None) -> None:
+        """Store active session length cap for decode CUDA graph bucket generation."""
+        self._session_len = int(session_len) if session_len is not None and int(session_len) > 0 else None
+
+    def _clear_replay_tail_graphs(self) -> None:
+        if self._replay_tail_graphs and torch.cuda.is_available():
+            torch.cuda.synchronize()
+        self._replay_tail_graphs.clear()
+        self._replay_tail_graph_seen.clear()
+        self._replay_tail_graph_blacklist.clear()
+        self._replay_tail_graph_pool = None
+        self._replay_tail_cache_ptrs = None
+        self._pending_spec_tx = None
+        self._pending_spec_verify_input_ids = None
+        self._graph_spec_txs.clear()
+
+    def _iter_unique_moe_workspace_owners(self):
+        """Yield deduplicated MegaMoE runners/impls owning shared symmetric workspaces."""
+        seen: set[int] = set()
+        for layer in self.layers:
+            impl = getattr(layer.ffn.experts, 'impl', None)
+            if impl is None:
+                continue
+            owner = getattr(impl, 'runner', None)
+            target = owner if owner is not None else impl
+            tid = id(target)
+            if tid not in seen:
+                seen.add(tid)
+                yield target
+
+    def _are_weights_materialized(self) -> bool:
+        """Return whether model weights are materialized on a non-meta device and repacked."""
+        if not self._weights_materialized:
+            return False
+        for layer in self.layers:
+            if layer.hc_attn_fn.device.type == 'meta':
+                return False
+            experts = getattr(getattr(layer, 'ffn', None), 'experts', None)
+            impl = getattr(experts, 'impl', None)
+            gate_up_w = getattr(getattr(experts, 'gate_up', None), 'weight', None)
+            down_w = getattr(getattr(experts, 'down', None), 'weight', None)
+            expert_on_cuda = (
+                (gate_up_w is not None and gate_up_w.device.type == 'cuda')
+                or (down_w is not None and down_w.device.type == 'cuda')
+            )
+            if (
+                expert_on_cuda
+                and bool(getattr(impl, 'requires_weight_repack', False))
+                and not bool(getattr(impl, '_repacked', False))
+            ):
+                return False
+        return True
+
+    def warmup_kernels(self, device: torch.device | str | None = None) -> None:
+        """Pre-warm optional V4.1 CUDA/Triton/CuTe kernels ahead of serving."""
+        if self.enable_deterministic:
+            return
+        dev = torch.device(device) if device is not None else self.device
+        if dev.type != 'cuda' or not torch.cuda.is_available():
+            return
+        local_heads = self.layers[0].attn.n_local_heads if len(self.layers) > 0 else self.args.n_heads
+        for mod in (_v41_attn_mod, _v41_indexer_mod):
+            warmup_attn = getattr(mod, 'warmup_v41_attn_kernels', None)
+            if callable(warmup_attn):
+                try:
+                    warmup_attn(dev, heads=(local_heads,), window_size=self.args.window_size, block_size=V41_BLOCK_SIZE)
+                except TypeError:
+                    warmup_attn(dev)
+                break
+        warmup_router = getattr(_v41_router_mod, 'warmup_v41_router_cuda', None)
+        if callable(warmup_router):
+            warmup_router(dev)
+        if self._has_r2_layers and triton is not None:
+            _kv = torch.zeros((2, self.args.head_dim), dtype=torch.float32, device=dev)
+            _st = torch.zeros((1, 2, 2, self.args.head_dim), dtype=torch.float32, device=dev)
+            _v41_c2_internal_save(
+                _kv,
+                _kv,
+                _st,
+                torch.tensor([-1], dtype=torch.int64, device=dev),
+                torch.tensor([0], dtype=torch.int64, device=dev),
+                torch.tensor([0, 2], dtype=torch.int32, device=dev),
+                torch.tensor([0], dtype=torch.int64, device=dev),
+            )
+
+    def get_extra_prefill_warmup_shapes(self, cache_config: Any = None) -> tuple[tuple[int, int], ...]:
+        """Return ``(batch_size, max_q_seqlen)`` dummy prefill shapes to eliminate cold-start JIT."""
+        cap = self.args.max_position_embeddings
+        if cache_config is not None:
+            max_pf = int(getattr(cache_config, 'max_prefill_token_num', 0) or 0)
+            if max_pf > 0:
+                cap = min(cap, max_pf)
+        shapes: list[tuple[int, int]] = []
+        # 1536 (>512 even after r=2 compression) warms sparse topk/MQA/FlashMLA/Humming/BF16 GEMM;
+        # 32/24/16/8/4 warm CuTe MXFP8 GEMV, Humming small-M tiles, router/r=2 compressor/engram
+        # across unaligned tail chunks (e.g. T=4 on 8K/32K prompts, T=8..32 on multi-turn prefill).
+        for target_len in (1536, 32, 24, 16, 8, 4):
+            q_len = min(target_len, cap)
+            if q_len > 1 and (1, q_len) not in shapes:
+                shapes.append((1, q_len))
+        return tuple(shapes)
+
+    def begin_weight_update(self) -> None:
+        """Enter online weight-update mode (idempotent across buckets until finalized)."""
+        if not self._in_online_weight_update:
+            self._in_online_weight_update = True
+            self._initial_load_completed_this_update = False
+            self._load_buffers.clear()
+            if not self._has_completed_initial_load:
+                self._loaded_checkpoint_keys.clear()
+                self._auto_quantized_scale_keys.clear()
+
+    def abort_weight_update(self) -> None:
+        """Discard in-flight online weight-update state after a mid-bucket, finalize, or vote failure."""
+        self._clear_replay_tail_graphs()
+        self._in_online_weight_update = False
+        self._weights_materialized = False
+        self._load_buffers.clear()
+        if self._initial_load_completed_this_update:
+            self._has_completed_initial_load = False
+            self._initial_load_completed_this_update = False
+        if not self._has_completed_initial_load:
+            self._loaded_checkpoint_keys.clear()
+            self._auto_quantized_scale_keys.clear()
+        for layer in self.layers:
+            abort_fn = getattr(layer.ffn.experts, 'abort_weight_update', None)
+            if callable(abort_fn):
+                abort_fn()
+
+    def _resolve_model_path(self, model_path: str | None = None) -> str | None:
+        if model_path:
+            return model_path
+        cfg_path = getattr(self.config, '_model_path', None)
+        if cfg_path:
+            return cfg_path
+        name_or_path = getattr(self.config, '_name_or_path', None)
+        return name_or_path or None
+
+    def _init_engram_hasher(self, model_path: str, device: torch.device | str | None = None) -> None:
+        if self.engram_layout is None:
+            return
+        target_device = device if device is not None else self.device
+        if target_device is not None and torch.device(target_device).type == 'meta':
+            return
+        self.engram_hasher = EngramHasher(
+            layout=self.engram_layout,
+            model_path=model_path,
+            compressed_vocab_size=self.args.engram_compressed_vocab_size,
+            pad_token_id=self.args.engram_pad_token_id,
+            device=target_device,
+        )
+
+    def get_input_embeddings(self):
+        return self.embed
+
+    def get_input_processor(self) -> BaseModelInputProcessor:
+        return self.input_processor
+
+    def get_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        hidden_states = self.norm(hidden_states)
+        head_dtype = self.head.weight.dtype
+        if hidden_states.dtype != head_dtype:
+            hidden_states = hidden_states.to(dtype=head_dtype)
+        return self.head(hidden_states)
+
+    def _refresh_l0_hc_presum(self) -> None:
+        """Cache ``presum_hc_fn(layers[0].hc_attn_fn)`` for identical L0 input streams."""
+        if (
+            self.enable_deterministic
+            or presum_hc_fn is None
+            or l0_hc_mixes is None
+            or len(self.layers) == 0
+            or self.layers[0].engram is not None
+        ):
+            self._l0_hc_attn_fn_sum = None
+            return
+        hc_fn = self.layers[0].hc_attn_fn
+        if hc_fn.device.type == 'meta':
+            self._l0_hc_attn_fn_sum = None
+            return
+        self._l0_hc_attn_fn_sum = presum_hc_fn(hc_fn.detach(), self.args.hc_mult)
+
+    def _ensure_engram_stream(self, device: torch.device) -> None:
+        """Lazily allocate per-device side stream and reusable fork/join events."""
+        if device.type != 'cuda':
+            return
+        dev_idx = torch.cuda.current_device() if device.index is None else device.index
+        norm_device = torch.device('cuda', dev_idx)
+        if self._engram_stream is not None and self._engram_stream_device == norm_device:
+            return
+        self._engram_stream = torch.cuda.Stream(device=norm_device)
+        self._engram_fork_ev = torch.cuda.Event()
+        self._engram_done_events = {
+            layer.layer_id: torch.cuda.Event()
+            for layer in self.layers
+            if layer.engram is not None
+        }
+        # Sentinel event used only if a forked stream produces zero prefetches.
+        self._engram_done_events[-1] = torch.cuda.Event()
+        self._engram_stream_device = norm_device
+
+    @staticmethod
+    def _can_prefetch_engram(layer: V41Block, num_tokens: int, is_decoding: bool, is_capturing: bool) -> bool:
+        del num_tokens, is_decoding, is_capturing
+        engram = layer.engram
+        if engram is None or not engram.store.is_loaded:
+            return False
+        # Prefetch on the side stream for all T whenever GPU placement or CPU UVA is active,
+        # avoiding synchronous D2H + CPU index_select + main-stream queue drain on long prefills.
+        return engram.store.placement == 'gpu' or bool(engram.store.has_uva)
+
+    def _launch_engram_prefetch(
+        self,
+        engram_hashes: torch.Tensor,
+        out_dtype: torch.dtype,
+        num_tokens: int,
+        is_decoding: bool,
+    ) -> dict[int, tuple[torch.Tensor, torch.cuda.Event]]:
+        """Fork side stream for async local Engram gather+dequant (no NCCL collectives)."""
+        device = engram_hashes.device
+        if self.enable_deterministic or device.type != 'cuda' or num_tokens == 0:
+            return {}
+        is_capturing = torch.cuda.is_current_stream_capturing()
+        eligible = [
+            layer
+            for layer in self.layers
+            if self._can_prefetch_engram(layer, num_tokens, is_decoding, is_capturing)
+        ]
+        if not eligible:
+            return {}
+        if self._engram_stream is None or self._engram_stream_device != device:
+            if is_capturing:
+                return {}
+            self._ensure_engram_stream(device)
+
+        side = self._engram_stream
+        fork_ev = self._engram_fork_ev
+        assert side is not None and fork_ev is not None
+        main = torch.cuda.current_stream(device)
+        fork_ev.record(main)
+        side.wait_event(fork_ev)
+
+        prefetched: dict[int, tuple[torch.Tensor, torch.cuda.Event]] = {}
+        for layer in eligible:
+            engram = layer.engram
+            assert engram is not None
+            pf = engram.prefetch_local(
+                engram_hashes[:, engram.layer_hash_index, :],
+                side,
+                out_dtype=out_dtype,
+            )
+            if pf is not None:
+                done_ev = self._engram_done_events.get(layer.layer_id)
+                if done_ev is None:
+                    done_ev = torch.cuda.Event()
+                    self._engram_done_events[layer.layer_id] = done_ev
+                done_ev.record(side)
+                prefetched[layer.layer_id] = (pf, done_ev)
+
+        if not prefetched:
+            # Keep every forked side stream joined back to main for CUDA graph capture.
+            join_ev = self._engram_done_events.get(-1)
+            if join_ev is None:
+                join_ev = torch.cuda.Event()
+                self._engram_done_events[-1] = join_ev
+            join_ev.record(side)
+            main.wait_event(join_ev)
+        return prefetched
+
+    def _cudagraph_block_bucket(
+        self,
+        context: StepContext | None,
+        *,
+        attn_metadata: Any = None,
+        max_gpu_blocks: int | None = None,
+        block_size: int | None = None,
+        cudagraph_block_bucket: int | None = None,
+    ) -> int:
+        """Compute a power-of-two paged block-table width bucket for decode CUDA graphs."""
+        cache_cfg = (None if context is None else getattr(context, 'cache_config', None)) or self._cache_config
+        bs = block_size if block_size is not None else getattr(cache_cfg, 'block_size', None)
+        bs = int(bs) if bs is not None and int(bs) > 0 else V41_BLOCK_SIZE
+
+        max_pos_blocks = max(1, (self.args.max_position_embeddings + bs - 1) // bs)
+        model_cfg = None if context is None else getattr(context, 'model_config', None)
+        session_len = (
+            getattr(cache_cfg, 'session_len', None)
+            or getattr(cache_cfg, 'max_session_len', None)
+            or getattr(model_cfg, 'session_len', None)
+            or self._session_len
+        )
+        if session_len is not None and int(session_len) > 0:
+            max_pos_blocks = min(max_pos_blocks, max(1, (int(session_len) + bs - 1) // bs))
+        gpu_blocks = max_gpu_blocks if max_gpu_blocks is not None else getattr(cache_cfg, 'num_gpu_blocks', None)
+        cap = min(max_pos_blocks, int(gpu_blocks)) if gpu_blocks is not None and int(gpu_blocks) > 0 else max_pos_blocks
+
+        if cudagraph_block_bucket is not None:
+            cur_blocks = max(1, int(cudagraph_block_bucket))
+            target = max(_V41_CUDAGRAPH_MIN_BLOCK_BUCKET, cur_blocks)
+            bucket = 1 << (target - 1).bit_length()
+            return max(1, min(bucket, cap))
+
+        dp_meta = None if context is None else getattr(context, 'dp_meta', None)
+        if dp_meta is not None:
+            # All DP ranks must select the same graph key (including dummy ranks).
+            # Warmup leaves dp_meta.max_kv_seqlen unset -> default to the base bucket instead of full cap.
+            dp_max_kv = getattr(dp_meta, 'max_kv_seqlen', None)
+            cur_blocks = (
+                (int(dp_max_kv) + bs - 1) // bs
+                if dp_max_kv is not None and int(dp_max_kv) > 0
+                else _V41_CUDAGRAPH_MIN_BLOCK_BUCKET
+            )
+        else:
+            bo = getattr(attn_metadata, 'block_offsets', None)
+            if bo is None and context is not None:
+                bo = getattr(context, 'block_offsets', None)
+                if bo is None:
+                    bo = getattr(getattr(context, 'attn_metadata', None), 'block_offsets', None)
+            cur_blocks = int(bo.size(1)) if bo is not None and bo.ndim >= 2 else 1
+
+        cur_blocks = max(1, cur_blocks)
+        target = max(_V41_CUDAGRAPH_MIN_BLOCK_BUCKET, cur_blocks)
+        bucket = 1 << (target - 1).bit_length()
+        return max(cur_blocks, min(bucket, cap))
+
+    def get_decode_warmup_variants(self) -> tuple[dict[str, int], ...]:
+        """Pre-capture decode CUDA graph block-table buckets up to ``v41_cudagraph_warmup_max_len``."""
+        context = self.ctx_mgr.current_context()
+        cache_cfg = (None if context is None else getattr(context, 'cache_config', None)) or self._cache_config
+        bs_raw = getattr(cache_cfg, 'block_size', None)
+        bs = int(bs_raw) if bs_raw is not None and int(bs_raw) > 0 else V41_BLOCK_SIZE
+        warmup_max_len = (
+            max(0, envs.env_to_int('LMDEPLOY_V41_CUDAGRAPH_WARMUP_MAX_LEN', 262144))
+            if 'LMDEPLOY_V41_CUDAGRAPH_WARMUP_MAX_LEN' in os.environ
+            else int(envs.v41_cudagraph_warmup_max_len)
+        )
+        max_pos_blocks = max(1, (self.args.max_position_embeddings + bs - 1) // bs)
+        model_cfg = None if context is None else getattr(context, 'model_config', None)
+        session_len = (
+            getattr(cache_cfg, 'session_len', None)
+            or getattr(cache_cfg, 'max_session_len', None)
+            or getattr(model_cfg, 'session_len', None)
+            or self._session_len
+        )
+        if session_len is not None and int(session_len) > 0:
+            max_pos_blocks = min(max_pos_blocks, max(1, (int(session_len) + bs - 1) // bs))
+        if cache_cfg is not None:
+            gpu_blocks = getattr(cache_cfg, 'num_gpu_blocks', None)
+            if gpu_blocks is not None and int(gpu_blocks) > 0:
+                max_pos_blocks = min(max_pos_blocks, int(gpu_blocks))
+        if warmup_max_len <= 0:
+            return ({},)
+        target_cap = min(max_pos_blocks, max(1, (warmup_max_len + bs - 1) // bs))
+        min_bucket = min(_V41_CUDAGRAPH_MIN_BLOCK_BUCKET, max_pos_blocks)
+        buckets: list[int] = [min_bucket]
+        cur = _V41_CUDAGRAPH_MIN_BLOCK_BUCKET
+        while cur < target_cap:
+            cur *= 2
+            b = min(cur, max_pos_blocks)
+            if b > buckets[-1]:
+                buckets.append(b)
+        return tuple({'cudagraph_block_bucket': b} for b in buckets)
+
+    def support_cuda_graph(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        past_key_values: list[list[torch.Tensor]],
+        attn_metadata: Any = None,
+        inputs_embeds: torch.Tensor | None = None,
+        **kwargs,
+    ) -> bool:
+        """Disable CUDA graphs outside text-only decode, before weight materialization, or without CPU Engram UVA."""
+        if not self._are_weights_materialized():
+            return False
+        if (
+            inputs_embeds is not None
+            or kwargs.get('vision_items') is not None
+            or kwargs.get('image_mask') is not None
+        ):
+            return False
+        context = self.ctx_mgr.current_context()
+        if context is None or not context.global_is_decoding():
+            return False
+        for layer in self.layers:
+            engram = layer.engram
+            if (
+                engram is not None
+                and engram.store.is_loaded
+                and engram.store.placement == 'cpu'
+                and not engram.store.has_uva
+            ):
+                return False
+        return True
+
+    def get_cudagraph_extra_key(self, **kwargs) -> tuple:
+        """Key decode CUDA graphs by paged block-table bucket width."""
+        context = self.ctx_mgr.current_context()
+        return (
+            self._cudagraph_block_bucket(
+                context,
+                attn_metadata=kwargs.get('attn_metadata'),
+                cudagraph_block_bucket=kwargs.get('cudagraph_block_bucket'),
+            ),
+        )
+
+    def make_buffers_cudagraph(
+        self,
+        graph_meta: CudaGraphMeta,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        past_key_values: list[list[torch.Tensor]],
+        attn_metadata: Any,
+        inputs_embeds: torch.Tensor | None = None,
+        **kwargs,
+    ):
+        """Cap ``graph_meta.num_blocks`` to the active bucket before allocating graph buffers."""
+        context = self.ctx_mgr.current_context()
+        bucket = self._cudagraph_block_bucket(
+            context,
+            attn_metadata=attn_metadata,
+            max_gpu_blocks=graph_meta.num_blocks,
+            block_size=graph_meta.block_size,
+            cudagraph_block_bucket=kwargs.get('cudagraph_block_bucket'),
+        )
+        if bucket < graph_meta.num_blocks:
+            graph_meta.num_blocks = bucket
+        dev = torch.device(graph_meta.device)
+        if self.engram_layout is not None and dev.type == 'cuda':
+            self._ensure_engram_stream(dev)
+        return super().make_buffers_cudagraph(
+            graph_meta,
+            input_ids,
+            position_ids,
+            past_key_values,
+            attn_metadata,
+            inputs_embeds=inputs_embeds,
+            **kwargs,
+        )
+
+    def fill_buffers_cudagraph(
+        self,
+        graph_meta: CudaGraphMeta,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        past_key_values: list[list[torch.Tensor]],
+        attn_metadata: Any,
+        inputs_embeds: torch.Tensor,
+        **kwargs,
+    ) -> dict[str, torch.Tensor]:
+        """Fill decode CUDA graph buffers, guarding trailing DP padding columns."""
+        graph_cols = graph_meta.input_buffers['block_offsets'].size(1)
+        bo = attn_metadata.block_offsets
+        if bo.size(1) > graph_cols:
+            context = self.ctx_mgr.current_context()
+            dp_meta = None if context is None else getattr(context, 'dp_meta', None)
+            dp_max_kv = None if dp_meta is None else getattr(dp_meta, 'max_kv_seqlen', None)
+            if dp_max_kv is not None and int(dp_max_kv) <= graph_cols * graph_meta.block_size:
+                attn_metadata.block_offsets = bo[:, :graph_cols]
+            else:
+                raise ValueError(
+                    f'block_offsets width {bo.size(1)} exceeds CUDA graph bucket capacity {graph_cols}.'
+                )
+        new_inputs = super().fill_buffers_cudagraph(
+            graph_meta, input_ids, position_ids, past_key_values, attn_metadata, inputs_embeds, **kwargs
+        )
+        if self._graph_spec_txs:
+            in_ids_buf = new_inputs.get('input_ids')
+            if in_ids_buf is not None:
+                saved_tx = self._graph_spec_txs.get(int(in_ids_buf.data_ptr()))
+                if saved_tx is not None:
+                    self._pending_spec_tx, self._pending_spec_verify_input_ids = saved_tx
+        return new_inputs
+
+    def get_outputs_cudagraph(
+        self,
+        output_buffers: dict[str, torch.Tensor],
+        input_ids: torch.Tensor,
+        **kwargs,
+    ) -> dict[str, torch.Tensor]:
+        """Slice live ``hidden_states``, ``all_routed_experts``, and ``aux_hidden_states`` from graph buffers."""
+        outputs = super().get_outputs_cudagraph(output_buffers, input_ids, **kwargs)
+        aux = output_buffers.get('aux_hidden_states')
+        if aux is not None:
+            outputs['aux_hidden_states'] = aux[:, : input_ids.size(-1)]
+        return outputs
+
+    def _get_target_aux_layers(self) -> tuple[int, ...]:
+        raw = getattr(self, 'target_aux_hidden_state_layers', ())
+        return tuple(int(lid) for lid in raw) if raw else ()
+
+    def _has_early_aux_hidden_states(self, cut: int) -> bool:
+        """Return True if aux hidden states are needed before ``cut`` (or unknown layers are requested)."""
+        aux_layers = self._get_target_aux_layers()
+        if aux_layers:
+            return any(lid < cut for lid in aux_layers)
+        return bool(self._has_target_aux_hidden_states)
+
+    @staticmethod
+    def _resolve_dp_replay_group() -> tuple[Any, int, int]:
+        if not torch_dist.is_initialized():
+            return None, 1, 0
+        global_ws = torch_dist.get_world_size()
+        if global_ws <= 1:
+            return None, 1, 0
+        try:
+            dist_ctx = get_dist_manager().current_context()
+            cpu_pg = getattr(dist_ctx, 'cpu_group', None)
+            if cpu_pg is not None and torch_dist.get_world_size(group=cpu_pg) == global_ws:
+                return cpu_pg, global_ws, torch_dist.get_rank(group=cpu_pg)
+        except Exception:
+            pass
+        return torch_dist.group.WORLD, global_ws, torch_dist.get_rank()
+
+    @staticmethod
+    def _build_dp_replay_updates(
+        dp_meta: Any,
+        local_kept: int,
+        all_kept: list[int],
+    ) -> _V41DPReplayUpdates:
+        replay_max = max(all_kept) if all_kept else local_kept
+        new_tp_sizes: list[int] | None = None
+        new_moe_tp_sizes: list[int] | None = None
+        try:
+            dist_ctx = get_dist_manager().current_context()
+            dist_cfg = getattr(dist_ctx, 'dist_config', None)
+            if dist_cfg is not None and torch_dist.is_initialized() and len(all_kept) == torch_dist.get_world_size():
+                mlp_tp = dist_cfg.mlp_tp
+                moe_tp = dist_cfg.moe_tp
+                new_tp_sizes = DPMeta._gather_tp_sizes(mlp_tp, local_kept, all_kept, dist_ctx, layer_type='mlp')
+                if moe_tp == mlp_tp:
+                    new_moe_tp_sizes = list(new_tp_sizes)
+                else:
+                    new_moe_tp_sizes = DPMeta._gather_tp_sizes(
+                        moe_tp, local_kept, all_kept, dist_ctx, layer_type='moe'
+                    )
+            else:
+                if getattr(dp_meta, 'tp_sizes', None) is not None:
+                    new_tp_sizes = [local_kept]
+                if getattr(dp_meta, 'moe_tp_sizes', None) is not None:
+                    new_moe_tp_sizes = [local_kept]
+        except Exception:
+            if getattr(dp_meta, 'tp_sizes', None) is not None:
+                new_tp_sizes = [local_kept]
+            if getattr(dp_meta, 'moe_tp_sizes', None) is not None:
+                new_moe_tp_sizes = [local_kept]
+        return _V41DPReplayUpdates(
+            dp_meta=dp_meta,
+            tp_sizes=new_tp_sizes,
+            moe_tp_sizes=new_moe_tp_sizes,
+            dp_token_counts=tuple(all_kept),
+            replay_max_tokens=replay_max,
+        )
+
+    @staticmethod
+    def _apply_dp_replay_updates(updates: _V41DPReplayUpdates) -> dict[str, Any]:
+        dp_meta = updates.dp_meta
+        sentinel = object()
+        saved = {
+            'tp_sizes': getattr(dp_meta, 'tp_sizes', sentinel),
+            'moe_tp_sizes': getattr(dp_meta, 'moe_tp_sizes', sentinel),
+            'dp_token_counts': getattr(dp_meta, 'dp_token_counts', sentinel),
+            'replay_max_tokens': getattr(dp_meta, 'replay_max_tokens', sentinel),
+        }
+        if updates.tp_sizes is not None:
+            dp_meta.tp_sizes = list(updates.tp_sizes)
+        if updates.moe_tp_sizes is not None:
+            dp_meta.moe_tp_sizes = list(updates.moe_tp_sizes)
+        dp_meta.dp_token_counts = updates.dp_token_counts
+        dp_meta.replay_max_tokens = updates.replay_max_tokens
+        return saved
+
+    @staticmethod
+    def _restore_dp_replay_updates(updates: _V41DPReplayUpdates, saved: dict[str, Any]) -> None:
+        dp_meta = updates.dp_meta
+        for key, val in saved.items():
+            if val is not None and type(val) is object:
+                if hasattr(dp_meta, key):
+                    delattr(dp_meta, key)
+            else:
+                setattr(dp_meta, key, val)
+
+    def _can_use_decoder_replay(self) -> bool:
+        """Return whether the model's static architecture allows SWA bounded replay at ``cut``."""
+        cut = self._decoder_replay_cut
+        if cut is None or cut <= 0 or self.args.n_layers <= cut + 1 or len(self.layers) != self.args.n_layers:
+            return False
+        if self.args.window_size <= 0:
+            return False
+        if self.engram_layout is not None and any(lid >= cut for lid in self.engram_layout.layer_ids):
+            return False
+        return all(
+            self.layers[lid].attn.compress_ratio == 1 and self.layers[lid].engram is None
+            for lid in range(cut, self.args.n_layers)
+        )
+
+    def _can_capture_replay_tail_cudagraph(
+        self,
+        *,
+        num_tokens: int | None = None,
+        hidden_dim: int | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> bool:
+        """Allow replay-tail CG on TP1 or when FlashInferAllReduce handles ``num_tokens`` without NCCL fallback."""
+        if not envs.v41_decoder_replay_cudagraph:
+            return False
+        attn_tp_ws, _ = get_tp_world_rank('attn')
+        if attn_tp_ws <= 1:
+            return True
+        ep_ws, _ = get_ep_world_rank()
+        if ep_ws > 1:
+            return False
+        dist_ctx = get_dist_manager().current_context()
+        if dist_ctx is None:
+            return False
+        check_dim = int(hidden_dim if hidden_dim is not None else self.args.dim)
+        check_dtype = dtype if dtype is not None else self.dtype
+        elem_bytes = check_dtype.itemsize if isinstance(check_dtype, torch.dtype) else 2
+        row_bytes = max(check_dim * elem_bytes, 1)
+        for grp in (dist_ctx.attn_tp_group, dist_ctx.mlp_tp_group, dist_ctx.moe_tp_group):
+            if grp is None or getattr(grp, 'world_size', 1) <= 1:
+                continue
+            comm = getattr(grp, 'communicator', None)
+            if comm is None or not comm.supports_fused_all_reduce_residual_rms_norm():
+                return False
+            fi = getattr(comm, '_flashinfer', None)
+            if fi is not None:
+                if getattr(fi, '_disabled', False):
+                    return False
+                supports_dtype = getattr(fi, 'supports', None)
+                if callable(supports_dtype) and not supports_dtype(check_dtype):
+                    return False
+                if getattr(fi, '_workspace', None) is not None:
+                    ws_dim = getattr(fi, '_hidden_dim', check_dim)
+                    ws_dtype = getattr(fi, '_dtype', check_dtype)
+                    if ws_dim != check_dim or ws_dtype != check_dtype:
+                        return False
+                if num_tokens is not None:
+                    max_size = getattr(fi, '_max_size', None)
+                    if max_size is not None:
+                        if max_size <= 0 or num_tokens > min(_V41_FLASHINFER_MAX_TOKEN_NUM, int(max_size) // row_bytes):
+                            return False
+                    supports_input = getattr(fi, '_supports_input', None)
+                    if callable(supports_input) and not supports_input(
+                        torch.empty((num_tokens, check_dim), dtype=check_dtype, device='meta')
+                    ):
+                        return False
+        return True
+
+    def _build_local_decoder_replay(
+        self,
+        context: StepContext,
+        v41_meta: V41AttentionMetadata,
+        safe_state_ids: torch.Tensor,
+        batch_dim: int,
+        *,
+        num_tokens: int | None = None,
+        save_offsets: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, V41AttentionMetadata, int] | None:
+        """Compute local ``(rows, replay_meta, total_kept)`` for bounded 128-token SWA tail replay.
+
+        Keeps the final ``window_size`` (128) prompt tokens at ``cut=20`` so every decoder layer
+        populates its SWA ring buffer without running full-prompt prefill on L20..39. Because 20
+        stacked SWA layers have a theoretical multi-layer receptive field of up to
+        ``1 + 20 * 127 = 2541`` tokens, callers requiring strict full-receptive-field prefill
+        equivalence (e.g. RL logprob evaluation) should disable replay via
+        ``LMDEPLOY_V41_DECODER_REPLAY=0`` or ``enable_deterministic=True``.
+        """
+        if v41_meta.is_decoding or batch_dim != 1:
+            return None
+        if getattr(context, 'is_dummy', False):
+            return None
+        if (
+            getattr(context, 'require_all_logits', False)
+            or getattr(context, 'has_logits_indices', False)
+            or getattr(context, 'return_ce_loss', False)
+        ):
+            return None
+
+        window_size = self.args.window_size
+        max_q = int(v41_meta.max_q_seqlen or 0)
+        if max_q <= window_size:
+            return None
+
+        bsz = int(v41_meta.q_seqlens.numel())
+        if bsz <= 0:
+            return None
+        device = v41_meta.q_seqlens.device
+
+        # Fast uniform path (bsz == 1 or every sequence has length max_q, no internal save):
+        # avoids D2H .tolist() & H2D syncs. Since 0 <= q_seqlens[i] <= max_q for all i,
+        # sum(q_seqlens) == bsz * max_q implies q_seqlens[i] == max_q.
+        sum_q = num_tokens if num_tokens is not None else v41_meta.sum_q_seqlen
+        is_uniform = (
+            save_offsets is None
+            and ((sum_q is not None and int(sum_q) == bsz * max_q) or (bsz == 1 and sum_q is None))
+        )
+        if is_uniform:
+            kept_len = min(max_q, window_size)
+            total_dropped = bsz * (max_q - kept_len)
+            total_kept = bsz * kept_len
+            if total_dropped <= 0 or total_dropped < envs.v41_decoder_replay_min_dropped or total_kept == 0:
+                return None
+            if bsz == 1:
+                rows = torch.arange(max_q - kept_len, max_q, dtype=torch.long, device=device)
+            else:
+                seq_starts = torch.arange(bsz, dtype=torch.long, device=device) * max_q + (max_q - kept_len)
+                rows = (
+                    seq_starts[:, None] + torch.arange(kept_len, dtype=torch.long, device=device)[None, :]
+                ).reshape(-1)
+            kept_q_seqlens = v41_meta.q_seqlens.new_full((bsz,), kept_len)
+            kept_q_l = kept_q_seqlens.to(torch.long)
+            kept_start = v41_meta.kv_seqlens.to(torch.long) - kept_q_l
+            kv_floor = torch.where(
+                kept_q_l < v41_meta.q_seqlens.to(torch.long), kept_start, torch.zeros_like(kept_start)
+            )
+            replay_meta = V41AttentionMetadata.build_replay(
+                v41_meta,
+                kept_q_seqlens,
+                kv_floor,
+                safe_state_ids,
+                window_size=window_size,
+                max_q_seqlen=kept_len,
+                sum_uncompressed_kv=total_kept,
+            )
+            return rows, replay_meta, total_kept
+
+        q_lens_host = [int(x) for x in v41_meta.q_seqlens.tolist()]
+        if save_offsets is not None:
+            save_offs_host = [int(x) for x in save_offsets.tolist()]
+            kept_lens_host = [
+                min(q, window_size + (q - so)) if 0 < so < q else min(q, window_size)
+                for q, so in zip(q_lens_host, save_offs_host)
+            ]
+        else:
+            kept_lens_host = [min(q, window_size) for q in q_lens_host]
+        total_dropped = sum(q - k for q, k in zip(q_lens_host, kept_lens_host))
+        total_kept = sum(kept_lens_host)
+        if total_dropped <= 0 or total_dropped < envs.v41_decoder_replay_min_dropped or total_kept == 0:
+            return None
+
+        row_chunks: list[torch.Tensor] = []
+        offset = 0
+        for q, k in zip(q_lens_host, kept_lens_host):
+            if k > 0:
+                row_chunks.append(torch.arange(offset + (q - k), offset + q, dtype=torch.long, device=device))
+            offset += q
+        rows = torch.cat(row_chunks, dim=0)
+        kept_q_seqlens = torch.tensor(kept_lens_host, dtype=v41_meta.q_seqlens.dtype, device=device)
+        kept_q_l = kept_q_seqlens.to(torch.long)
+        kept_start = v41_meta.kv_seqlens.to(torch.long) - kept_q_l
+        kv_floor = torch.where(kept_q_l < v41_meta.q_seqlens.to(torch.long), kept_start, torch.zeros_like(kept_start))
+        untrimmed_seqs = sum(1 for q, k in zip(q_lens_host, kept_lens_host) if q == k and k > 0)
+        replay_meta = V41AttentionMetadata.build_replay(
+            v41_meta,
+            kept_q_seqlens,
+            kv_floor,
+            safe_state_ids,
+            window_size=window_size,
+            max_q_seqlen=max(kept_lens_host),
+            sum_uncompressed_kv=total_kept + untrimmed_seqs * window_size,
+        )
+        return rows, replay_meta, total_kept
+
+    def _build_decoder_replay_plan(
+        self,
+        context: StepContext,
+        v41_meta: V41AttentionMetadata,
+        safe_state_ids: torch.Tensor,
+        batch_dim: int,
+        *,
+        num_tokens: int | None = None,
+        save_offsets: torch.Tensor | None = None,
+        return_ce_loss: bool = False,
+    ) -> _V41DecoderReplayPlan | None:
+        """Build ``_V41DecoderReplayPlan(cut, kept_rows, replay_meta, dp_updates)`` or ``None``."""
+        if not envs.v41_decoder_replay:
+            return None
+        if return_ce_loss or getattr(context, 'return_ce_loss', False):
+            return None
+        if v41_meta.q_seqlens.is_cuda and torch.cuda.is_current_stream_capturing():
+            return None
+        if self.enable_return_routed_experts or self._any_rank_return_routed_experts or self.enable_deterministic:
+            return None
+        if getattr(context, 'enable_microbatch', False):
+            return None
+        if get_dcp_world_rank()[0] > 1:
+            return None
+        if not self._can_use_decoder_replay():
+            return None
+        cut = self._decoder_replay_cut
+        assert cut is not None
+        if self._has_early_aux_hidden_states(cut):
+            return None
+        cache_cfg = getattr(context, 'cache_config', None)
+        kv_transfer = getattr(cache_cfg, 'kv_transfer_config', None)
+        if kv_transfer is not None and getattr(kv_transfer, 'kv_connector', None) == 'MooncakeStoreConnector':
+            return None
+
+        dp_meta = getattr(context, 'dp_meta', None)
+        if dp_meta is None:
+            local = self._build_local_decoder_replay(
+                context, v41_meta, safe_state_ids, batch_dim, num_tokens=num_tokens, save_offsets=save_offsets
+            )
+            if local is None:
+                return None
+            rows, replay_meta, _ = local
+            return _V41DecoderReplayPlan(cut=cut, rows=rows, replay_meta=replay_meta, dp_updates=None)
+
+        # Global decode guard (collective-safe: identical on all DP ranks, zero overhead on decode).
+        global_decoding = (
+            context.global_is_decoding()
+            if hasattr(context, 'global_is_decoding')
+            else bool(getattr(dp_meta, 'dp_is_decoding', v41_meta.is_decoding))
+        )
+        if global_decoding:
+            return None
+
+        if num_tokens is not None:
+            local_full = int(num_tokens)
+        elif v41_meta.sum_q_seqlen is not None:
+            local_full = int(v41_meta.sum_q_seqlen)
+        else:
+            local_full = int(v41_meta.q_seqlens.sum().item())
+
+        local = self._build_local_decoder_replay(
+            context, v41_meta, safe_state_ids, batch_dim, num_tokens=num_tokens, save_offsets=save_offsets
+        )
+        if local is not None:
+            rows, replay_meta, local_kept = local
+            local_wants = True
+        else:
+            rows = None
+            replay_meta = None
+            local_wants = False
+            local_kept = local_full
+
+        cpu_pg, global_ws, my_rank = self._resolve_dp_replay_group()
+        if cpu_pg is not None and global_ws > 1:
+            attn_tp_ws, _ = get_tp_world_rank('attn')
+            my_tp_ranks: tuple[int, ...] = ()
+            if attn_tp_ws > 1:
+                try:
+                    attn_grp = get_dist_manager().current_context().attn_tp_group.gpu_group
+                    my_tp_ranks = tuple(torch_dist.get_process_group_ranks(attn_grp))
+                except Exception:
+                    my_tp_ranks = ()
+            gathered: list[tuple[Any, ...]] = [(False, 0, 0, ())] * global_ws
+            torch_dist.all_gather_object(gathered, (local_wants, local_kept, local_full, my_tp_ranks), group=cpu_pg)
+            # Within any attn_tp subgroup, all TP peers must agree before trimming; update every
+            # rank in each disagreeing subgroup so DP token counts and any(...) stay consistent.
+            if attn_tp_ws > 1:
+                subgroups: list[tuple[int, ...]] = []
+                seen_groups: set[tuple[int, ...]] = set()
+                for entry in gathered:
+                    if len(entry) >= 4 and entry[3]:
+                        grp_key = tuple(entry[3])
+                        if grp_key not in seen_groups:
+                            seen_groups.add(grp_key)
+                            subgroups.append(grp_key)
+                if not subgroups and my_tp_ranks:
+                    subgroups.append(my_tp_ranks)
+                for tp_ranks in subgroups:
+                    if not all(gathered[r][0] for r in tp_ranks):
+                        if my_rank in tp_ranks:
+                            local_wants = False
+                            rows = None
+                            replay_meta = None
+                            local_kept = local_full
+                        for r in tp_ranks:
+                            r_full = int(gathered[r][2]) if len(gathered[r]) >= 3 else local_full
+                            gathered[r] = (False, r_full, r_full, tp_ranks)
+            if not any(entry[0] for entry in gathered):
+                return None
+            all_kept = [int(entry[1]) for entry in gathered]
+        else:
+            if not local_wants:
+                return None
+            all_kept = [local_kept]
+
+        dp_updates = self._build_dp_replay_updates(dp_meta, local_kept, all_kept)
+        return _V41DecoderReplayPlan(cut=cut, rows=rows, replay_meta=replay_meta, dp_updates=dp_updates)
+
+    def _refresh_derived_weights(self, *, skip_children: bool = False) -> None:
+        """Refresh cached derived buffers after initial load or online RL updates."""
+        self._refresh_l0_hc_presum()
+        if skip_children:
+            return
+        for layer in self.layers:
+            layer.update_weights()
+            layer.ffn.gate.update_weights()
+            projs: list[Any] = [
+                layer.attn.wq_a_wkv,
+                layer.attn.wq_b,
+                layer.attn.wo_a,
+                layer.attn.wo_b,
+                layer.ffn.shared_experts.w13,
+                layer.ffn.shared_experts.w2,
+            ]
+            if layer.attn.indexer is not None:
+                projs.append(layer.attn.indexer.wq_b)
+            if layer.engram is not None:
+                projs.append(layer.engram.wkv)
+            for proj in projs:
+                updater = getattr(proj, 'update_weights', None)
+                if updater is not None:
+                    updater()
+            if layer.ffn.experts.gate_up.weight.device.type != 'meta':
+                layer.ffn.experts.update_weights()
+            if layer.attn.compressor is not None:
+                layer.attn.compressor.update_weights()
+
+    def update_weights(self):
+        if getattr(self.config, 'tie_word_embeddings', False):
+            self.head.weight = self.embed.weight
+        # Child modules are visited individually by model_weight_loader.process_weights_after_loading;
+        # avoid re-running their update_weights() here (standalone process_weights_after_loading()
+        # still refreshes all children when _updated_since_load is False).
+        self._refresh_l0_hc_presum()
+        pending_initial_check = bool(self._loaded_checkpoint_keys) and not self._has_completed_initial_load
+        if (
+            not self._in_online_weight_update
+            and not self._load_buffers
+            and not pending_initial_check
+            and (len(self.layers) == 0 or self.layers[0].hc_attn_fn.device.type != 'meta')
+        ):
+            self._weights_materialized = True
+
+    def on_sleep(self, level: int = 1) -> None:
+        self._clear_replay_tail_graphs()
+        if level >= 2:
+            if any(p.device.type == 'meta' for p in self.parameters()):
+                self._weights_materialized = False
+            self._load_buffers.clear()
+            self._auto_quantized_scale_keys.clear()
+            self._in_online_weight_update = False
+            self._initial_load_completed_this_update = False
+        if self.vision is not None:
+            self.vision.clear_cache()
+        for layer in self.layers:
+            if isinstance(layer.attn.wo_a, V41GroupedWoA):
+                layer.attn.wo_a.on_sleep(level)
+            if layer.engram is not None:
+                layer.engram.on_sleep(level)
+        if level >= 1:
+            for owner in self._iter_unique_moe_workspace_owners():
+                release_ws = getattr(owner, 'release_workspaces', None)
+                if callable(release_ws):
+                    release_ws()
+
+    def on_wakeup(self) -> None:
+        self._clear_replay_tail_graphs()
+        for layer in self.layers:
+            if isinstance(layer.attn.wo_a, V41GroupedWoA):
+                layer.attn.wo_a.on_wakeup()
+            if layer.engram is not None:
+                layer.engram.on_wakeup()
+        for owner in self._iter_unique_moe_workspace_owners():
+            restore_ws = getattr(owner, 'restore_workspaces', None)
+            if callable(restore_ws):
+                restore_ws()
+
+    def on_release(self) -> None:
+        """Hard-release model resources including persistent CPU /dev/shm Engram mappings."""
+        self._clear_replay_tail_graphs()
+        self._weights_materialized = False
+        self._load_buffers.clear()
+        self._auto_quantized_scale_keys.clear()
+        self._in_online_weight_update = False
+        self._initial_load_completed_this_update = False
+        if self.vision is not None:
+            self.vision.clear_cache()
+        for layer in self.layers:
+            if isinstance(layer.attn.wo_a, V41GroupedWoA):
+                layer.attn.wo_a.on_release()
+            if layer.engram is not None:
+                on_rel = getattr(layer.engram, 'on_release', None)
+                if on_rel is not None:
+                    on_rel()
+                else:
+                    layer.engram.on_sleep(2)
+        for owner in self._iter_unique_moe_workspace_owners():
+            release_ws = getattr(owner, 'release_workspaces', None)
+            if callable(release_ws):
+                release_ws()
+        clear_persistent_engram_shm_cache()
+
+    @staticmethod
+    def _has_multimodal_values(input_multimodals: Any) -> bool:
+        return bool(input_multimodals) and any(
+            bool(v)
+            for item in input_multimodals
+            if item
+            for v in (item.values() if isinstance(item, dict) else (item,))
+        )
+
+    @staticmethod
+    def _reject_image_inputs(
+        context: StepContext,
+        kwargs: Mapping[str, Any],
+        vision_items: Any = None,
+        image_mask: torch.Tensor | None = None,
+    ) -> None:
+        if vision_items is not None or image_mask is not None:
+            raise NotImplementedError('DeepSeek-V4.1 vision/image inputs are not supported in text-only mode.')
+        for key in ('pixel_values', 'images', 'vision_groups', 'grid_thw', 'image_grid_thw'):
+            val = kwargs.get(key)
+            if val is not None and (not isinstance(val, (list, tuple)) or len(val) > 0):
+                raise NotImplementedError('DeepSeek-V4.1 vision/image inputs are not supported in text-only mode.')
+        if context is None:
+            return
+        if getattr(context, 'is_chunk_multimodal', False):
+            raise NotImplementedError('DeepSeek-V4.1 vision/image inputs are not supported in text-only mode.')
+        if DeepseekV41ForCausalLM._has_multimodal_values(getattr(context, 'input_multimodals', None)):
+            raise NotImplementedError('DeepSeek-V4.1 vision/image inputs are not supported in text-only mode.')
+        vis = getattr(context, 'vision_inputs', None)
+        if vis is not None:
+            if DeepseekV41ForCausalLM._has_multimodal_values(vis.input_multimodals) or (
+                vis.input_embeddings and any(bool(item) for item in vis.input_embeddings)
+            ):
+                raise NotImplementedError('DeepSeek-V4.1 vision/image inputs are not supported in text-only mode.')
+
+    @staticmethod
+    def _extract_vision_items(
+        context: StepContext | None,
+        q_seqlens: torch.Tensor | None,
+        start_pos: torch.Tensor | None,
+    ) -> list[_V41VisionSpan] | None:
+        """Resolve per-chunk overlapping image slices (supports mid-image chunked prefill)."""
+        if context is None:
+            return None
+        input_multimodals = getattr(context, 'input_multimodals', None)
+        if not DeepseekV41ForCausalLM._has_multimodal_values(input_multimodals):
+            return None
+        if q_seqlens is None or start_pos is None:
+            raise ValueError('DeepSeek-V4.1 multimodal prefill requires q_seqlens and start_pos.')
+
+        q_lens = [int(v) for v in q_seqlens.reshape(-1).tolist()]
+        starts = [int(v) for v in start_pos.reshape(-1).tolist()]
+        spans: list[_V41VisionSpan] = []
+        cursor = 0
+        for req_mm, q_len, hist_len in zip(input_multimodals, q_lens, starts):
+            if req_mm:
+                unsupported = [k for k, v in req_mm.items() if k != 'image' and v]
+                if unsupported:
+                    raise NotImplementedError(
+                        f'DeepSeek-V4.1 only supports image inputs, got {sorted(unsupported)}.'
+                    )
+                req_end = hist_len + q_len
+                for mm in req_mm.get('image', ()):
+                    mm_end = mm.start if mm.end is None else mm.end
+                    ov_start = max(int(mm.start), hist_len)
+                    ov_end = min(int(mm_end), req_end)
+                    if ov_start >= ov_end:
+                        continue
+                    meta = mm.meta or {}
+                    grid_thw = meta['image_grid_thw'].reshape(-1).tolist()
+                    n_h, n_w = int(grid_thw[1]), int(grid_thw[2])
+                    spans.append(
+                        _V41VisionSpan(
+                            pixel_values=mm.data,
+                            n_h=n_h,
+                            n_w=n_w,
+                            token_types=meta['token_types'],
+                            span_lo=ov_start - int(mm.start),
+                            span_hi=ov_end - int(mm.start),
+                            dst_lo=cursor + (ov_start - hist_len),
+                            dst_hi=cursor + (ov_end - hist_len),
+                        )
+                    )
+            cursor += q_len
+        return spans or None
+
+    @staticmethod
+    def _build_image_mask(
+        total_tokens: int,
+        vision_items: list[_V41VisionSpan],
+        device: torch.device,
+    ) -> torch.Tensor:
+        mask = torch.zeros((1, total_tokens), dtype=torch.bool, device=device)
+        for item in vision_items:
+            types_slice = item.token_types[item.span_lo:item.span_hi].to(device=device)
+            mask[0, item.dst_lo:item.dst_hi] = types_slice >= 0
+        return mask
+
+    def _apply_vision_embeddings(
+        self,
+        h_emb: torch.Tensor,
+        vision_items: list[_V41VisionSpan],
+    ) -> torch.Tensor:
+        if h_emb.size(0) != 1:
+            raise ValueError(f'DeepSeek-V4.1 multimodal prefill expects packed batch dim 1, got {tuple(h_emb.shape)}.')
+        assert (
+            self.vision is not None
+            and self.aligner is not None
+            and self.image_start is not None
+            and self.image_end is not None
+            and self.image_newline is not None
+        )
+        device = h_emb.device
+        dtype = h_emb.dtype
+        align_dtype = self.aligner.w1.weight.dtype
+        for item in vision_items:
+            feats = self.vision(item.pixel_values.to(device=device), item.n_h, item.n_w)
+            if feats.dtype != align_dtype:
+                feats = feats.to(dtype=align_dtype)
+            aligned = self.aligner(feats, item.n_h, item.n_w)
+            span = build_image_span_embeddings(
+                aligned,
+                item.token_types,
+                self.image_start,
+                self.image_end,
+                self.image_newline,
+                out_dtype=dtype,
+            )
+            h_emb[0, item.dst_lo:item.dst_hi] = span[item.span_lo:item.span_hi]
+        return h_emb
+
+    def _compute_rotary_pair(
+        self,
+        rotary_emb: nn.Module,
+        rope_ref: torch.Tensor,
+        position_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        half = self.args.rope_head_dim // 2
+        cos, sin = rotary_emb(rope_ref, position_ids)
+        return cos[0, :, :half].contiguous(), sin[0, :, :half].contiguous()
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        position_ids: torch.Tensor,
+        past_key_values: list | None = None,
+        attn_metadata: Any = None,
+        inputs_embeds: torch.Tensor | None = None,
+        state_ids: torch.Tensor | None = None,
+        **kwargs,
+    ) -> torch.Tensor | dict[str, torch.Tensor]:
+        if state_ids is None:
+            raise RuntimeError('DeepSeek-V4.1 requires state_ids to provide stable cache slots.')
+
+        context = self.ctx_mgr.current_context()
+        kwargs.pop('cudagraph_block_bucket', None)
+        return_ce_loss = bool(kwargs.pop('return_ce_loss', False))
+        vision_items: list[_V41VisionSpan] | None = kwargs.pop('vision_items', None)
+        image_mask: torch.Tensor | None = kwargs.pop('image_mask', None)
+        if not self.has_vision:
+            self._reject_image_inputs(context, kwargs, vision_items=vision_items, image_mask=image_mask)
+        else:
+            for key in ('pixel_values', 'images', 'vision_groups', 'grid_thw', 'image_grid_thw'):
+                val = kwargs.get(key)
+                if val is not None and (not isinstance(val, (list, tuple)) or len(val) > 0):
+                    raise NotImplementedError(
+                        f'DeepSeek-V4.1 expects multimodal payloads via StepContext.input_multimodals, not {key!r}.'
+                    )
+
+        safe_state_ids = state_ids.to(torch.long)
+        saved_ctx_input_ids = None
+        if (
+            context is not None
+            and input_ids is not None
+            and getattr(context, 'input_ids', None) is not None
+            and context.input_ids.numel() != input_ids.numel()
+        ):
+            saved_ctx_input_ids = context.input_ids
+            context.input_ids = input_ids
+        try:
+            v41_meta = V41AttentionMetadata.from_step_context(
+                attn_metadata, context, window_size=self.args.window_size, slot=safe_state_ids
+            )
+        finally:
+            if saved_ctx_input_ids is not None:
+                context.input_ids = saved_ctx_input_ids
+        cache_cfg = None if context is None else getattr(context, 'cache_config', None)
+        num_tokens_chk = (
+            input_ids.numel()
+            if input_ids is not None
+            else (inputs_embeds.size(0) * inputs_embeds.size(1) if inputs_embeds is not None else 0)
+        )
+        if (
+            self._has_r2_layers
+            and not v41_meta.is_decoding
+            and cache_cfg is not None
+            and getattr(cache_cfg, 'enable_prefix_caching', False)
+            and getattr(context, 'is_first_chunk', False)
+            and not getattr(context, 'is_dummy', False)
+            and not (v41_meta.start_pos.is_cuda and torch.cuda.is_current_stream_capturing())
+        ):
+            sum_q = v41_meta.sum_q_seqlen if v41_meta.sum_q_seqlen is not None else num_tokens_chk
+            sum_kv = v41_meta.sum_kv_seqlen
+            if sum_kv is not None and sum_q > 0 and sum_kv == sum_q:
+                # Zero prefix hits (every start_pos == 0): avoid D2H sync.
+                pass
+            elif (
+                v41_meta.start_pos.numel() == 1
+                and sum_kv is not None
+                and sum_q > 0
+                and v41_meta.max_kv_seqlen == sum_kv
+                and v41_meta.max_q_seqlen == sum_q
+            ):
+                sp0 = max(0, int(sum_kv) - int(sum_q))
+                if sp0 > 0 and (sp0 & 1) != 0:
+                    raise ValueError(
+                        f'DeepSeek-V4.1 prefix-cache hits require even start_pos for ratio-2 compression; '
+                        f'got odd start_pos={[sp0]}.'
+                    )
+            else:
+                odd_hits = (v41_meta.start_pos > 0) & ((v41_meta.start_pos & 1) != 0)
+                if bool(odd_hits.any().item()):
+                    bad = v41_meta.start_pos[odd_hits].tolist()
+                    raise ValueError(
+                        f'DeepSeek-V4.1 prefix-cache hits require even start_pos for ratio-2 compression; '
+                        f'got odd start_pos={bad}.'
+                    )
+        if not self._are_weights_materialized() and not (context is not None and getattr(context, 'is_dummy', False)):
+            raise RuntimeError(
+                'DeepSeek-V4.1 weights are not materialized/finalized; complete weight loading '
+                'and call process_weights_after_loading() before non-dummy forward().'
+            )
+
+        caches = V4Caches(
+            named_state_caches=context.named_state_caches,
+            block_caches=context.block_caches,
+        )
+
+        # Auto-snapshot mutable V4.1 states before multi-token speculative decode verify
+        # so ModelAgent._commit_model_spec_state(named_state_caches, state_offsets, ...)
+        # can roll back rejected suffix rows atomically (eager or CUDA-graph captured).
+        if (
+            v41_meta.is_decoding
+            and (v41_meta.max_q_seqlen or 1) > 1
+            and context is not None
+            and context.named_state_caches is not None
+        ):
+            is_cap = safe_state_ids.is_cuda and torch.cuda.is_current_stream_capturing()
+            spec_tx = self.snapshot_spec_state(
+                context.named_state_caches,
+                safe_state_ids,
+                history_lengths=v41_meta.start_pos,
+                seq_length=v41_meta.q_seqlens,
+                max_q_seqlen=int(v41_meta.max_q_seqlen),
+                cu_q_seqlens=v41_meta.cu_q_seqlens,
+                total_tokens=(
+                    input_ids.numel() if input_ids is not None else inputs_embeds.size(0) * inputs_embeds.size(1)
+                ),
+            )
+            v41_meta.spec_tx = spec_tx
+            if is_cap:
+                if input_ids is not None:
+                    self._graph_spec_txs[int(input_ids.data_ptr())] = (spec_tx, input_ids)
+            else:
+                self._pending_spec_tx = spec_tx
+                self._pending_spec_verify_input_ids = input_ids
+
+        if (
+            self.has_vision
+            and vision_items is None
+            and context is not None
+            and self._has_multimodal_values(context.input_multimodals)
+        ):
+            vision_items = self._extract_vision_items(context, context.q_seqlens, v41_meta.start_pos)
+
+        ext_embeddings = None
+        if self.has_vision and context is not None:
+            cand_emb = getattr(context, 'input_embeddings', None)
+            if cand_emb is not None and len(cand_emb) > 0:
+                if vision_items is not None:
+                    raise ValueError('DeepSeek-V4.1 image payloads cannot be mixed with external input_embeddings.')
+                ext_embeddings = cand_emb
+
+        if vision_items is not None:
+            if v41_meta.is_decoding:
+                raise ValueError('DeepSeek-V4.1 image payloads must not be replayed during decode.')
+            if inputs_embeds is not None:
+                raise ValueError('DeepSeek-V4.1 image inputs cannot be combined with precomputed inputs_embeds.')
+            if input_ids is None:
+                raise ValueError('DeepSeek-V4.1 image inputs require input_ids.')
+            image_mask = self._build_image_mask(
+                input_ids.size(0) * input_ids.size(1), vision_items, input_ids.device
+            )
+        elif ext_embeddings is not None:
+            emb_idx = context.input_embedding_indexing
+            if emb_idx is None:
+                raise ValueError('DeepSeek-V4.1 external input_embeddings require input_embedding_indexing.')
+            if image_mask is None:
+                ref_shape = inputs_embeds.shape[:2] if inputs_embeds is not None else input_ids.shape[:2]
+                image_mask = torch.zeros(ref_shape, dtype=torch.bool, device=position_ids.device)
+                image_mask[:, emb_idx] = True
+        elif image_mask is not None:
+            image_mask = image_mask.to(device=position_ids.device, dtype=torch.bool)
+
+        save_dst_slots: torch.Tensor | None = None
+        save_offsets: torch.Tensor | None = None
+        save_abs_steps: torch.Tensor | None = None
+        if (
+            context is not None
+            and not v41_meta.is_decoding
+            and not getattr(context, 'is_dummy', False)
+            and getattr(context, 'state_save_dst_slots', None) is not None
+            and getattr(context, 'state_save_offsets', None) is not None
+        ):
+            save_dst_slots = context.state_save_dst_slots.to(device=safe_state_ids.device, dtype=torch.long)
+            save_offsets = context.state_save_offsets.to(device=safe_state_ids.device, dtype=torch.long)
+            save_abs_steps = torch.where(
+                (save_dst_slots >= 0) & (save_offsets > 0),
+                v41_meta.start_pos + save_offsets,
+                torch.zeros_like(save_offsets),
+            )
+
+        engram_hashes = None
+        engram_prefetched: dict[int, tuple[torch.Tensor, torch.cuda.Event]] = {}
+        if self.engram_layout is not None:
+            if self.engram_hasher is None:
+                model_path = self._resolve_model_path()
+                if not _has_tokenizer_json(model_path):
+                    raise RuntimeError(
+                        'DeepSeek-V4.1 Engram requires tokenizer.json via config._model_path or load_external_weights.'
+                    )
+                self._init_engram_hasher(model_path, device=position_ids.device)
+            if input_ids is None:
+                raise ValueError('DeepSeek-V4.1 with Engram requires input_ids alongside inputs_embeds.')
+            history_cache = caches.state_cache(V41_ENGRAM_HISTORY_CACHE_NAME, 0)
+            history_lengths = v41_meta.start_pos
+            engram_hashes = self.engram_hasher(
+                input_ids,
+                context.q_seqlens,
+                history_lengths,
+                safe_state_ids,
+                history_cache,
+                image_mask=image_mask,
+            )
+            if save_dst_slots is not None and save_offsets is not None and self.engram_hasher.hist_width > 0:
+                ids_1d = input_ids.reshape(-1)
+                if ids_1d.numel() > 0:
+                    token_map = (
+                        self.engram_hasher.token_map
+                        if self.engram_hasher.token_map.device == ids_1d.device
+                        else self.engram_hasher.token_map.to(ids_1d.device)
+                    )
+                    safe_ids = ids_1d.to(torch.long).clamp(0, self.engram_hasher.vocab_size - 1)
+                    compressed = token_map.index_select(0, safe_ids)
+                    if image_mask is not None:
+                        compressed = torch.where(
+                            image_mask.reshape(ids_1d.numel()).bool(), self.engram_hasher.DEAD, compressed
+                        )
+                    save_cu_ends = v41_meta.cu_q_seqlens[:-1].to(torch.long) + save_offsets
+                    self.engram_hasher._update_history_cache(
+                        history_cache,
+                        compressed,
+                        save_offsets,
+                        history_lengths,
+                        save_cu_ends,
+                        save_dst_slots,
+                    )
+            prefetch_dtype = inputs_embeds.dtype if inputs_embeds is not None else self.embed.weight.dtype
+            engram_prefetched = self._launch_engram_prefetch(
+                engram_hashes,
+                out_dtype=prefetch_dtype,
+                num_tokens=engram_hashes.size(0),
+                is_decoding=v41_meta.is_decoding,
+            )
+
+        if inputs_embeds is not None:
+            h_emb = inputs_embeds
+        else:
+            if input_ids is None:
+                raise ValueError('Either input_ids or inputs_embeds must be provided.')
+            h_emb = self.embed(input_ids)
+        if vision_items is not None:
+            h_emb = self._apply_vision_embeddings(h_emb, vision_items)
+        elif ext_embeddings is not None:
+            h_emb[:, context.input_embedding_indexing, :] = ext_embeddings.to(device=h_emb.device, dtype=h_emb.dtype)
+
+        num_tokens = h_emb.size(0) * h_emb.size(1)
+        rope_ref = torch.empty(0, dtype=torch.float32, device=h_emb.device)
+        cos_plain, sin_plain = self._compute_rotary_pair(self.rotary_emb_plain, rope_ref, position_ids)
+        rotary_pos_emb_plain = (cos_plain, sin_plain, -sin_plain)
+
+        cos_comp, sin_comp = self._compute_rotary_pair(self.rotary_emb_compress, rope_ref, position_ids)
+        rotary_pos_emb_compress = (cos_comp, sin_comp, -sin_comp)
+
+        compress_pos_emb: dict[int, tuple[torch.Tensor, torch.Tensor]] = {1: (cos_comp, sin_comp)}
+        if self._has_r2_layers:
+            cidx_r2 = (position_ids // 2) * 2
+            compress_pos_emb[2] = self._compute_rotary_pair(self.rotary_emb_compress, rope_ref, cidx_r2)
+
+        all_routed_experts = None
+        if self.enable_return_routed_experts:
+            all_routed_experts = position_ids.new_full(
+                (num_tokens, self.args.n_layers, self.args.n_activated_experts),
+                torch.iinfo(torch.uint16).max,
+                dtype=torch.uint16,
+            )
+
+        args = self.args
+        use_fused_mhc = (
+            not self.enable_deterministic
+            and self.dtype == torch.bfloat16
+            and can_use_shifted_mhc_5120(
+                num_tokens, args.hc_mult, args.dim, args.hc_sinkhorn_iters, h_emb.dtype, h_emb.device
+            )
+        )
+        l0_fn_sum = self._l0_hc_attn_fn_sum
+        use_l0_presum = (
+            not self.enable_deterministic
+            and l0_hc_mixes is not None
+            and num_tokens > 0
+            and l0_fn_sum is not None
+            and len(self.layers) > 0
+            and self.layers[0].engram is None
+            and h_emb.is_cuda
+            and l0_fn_sum.device == h_emb.device
+        )
+
+        h = h_emb.unsqueeze(2).repeat(1, 1, args.hc_mult, 1)
+        l0_attn_mixes: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        l0_attn_in: torch.Tensor | None = None
+        pre_mix: torch.Tensor | None = None
+        if use_l0_presum:
+            assert l0_fn_sum is not None
+            l0 = self.layers[0]
+            l0_attn_mixes = l0_hc_mixes(
+                h_emb,
+                l0_fn_sum,
+                l0.hc_attn_scale,
+                l0.hc_attn_base,
+                rms_norm_eps=args.norm_eps,
+                hc_eps=args.hc_eps,
+                hc_mult=args.hc_mult,
+                sinkhorn_iters=args.hc_sinkhorn_iters,
+            )
+            l0_attn_in = l0.attn_norm(h_emb)
+        else:
+            pre_mix = h.new_zeros(h.size(0), h.size(1), args.hc_mult, dtype=torch.float32)
+            pre_mix[..., 0] = 1.0
+
+        replay_plan = self._build_decoder_replay_plan(
+            context,
+            v41_meta,
+            safe_state_ids,
+            h_emb.size(0),
+            num_tokens=num_tokens,
+            save_offsets=save_offsets,
+            return_ce_loss=return_ce_loss,
+        )
+        replay_cut: int | None = None
+        replay_rows: torch.Tensor | None = None
+        replay_meta: V41AttentionMetadata | None = None
+        replay_dp_updates: _V41DPReplayUpdates | None = None
+        if replay_plan is not None:
+            replay_cut, replay_rows, replay_meta, replay_dp_updates = replay_plan
+
+        aux_layers = self._get_target_aux_layers()
+        aux_layer_set = frozenset(aux_layers)
+        aux_hidden_by_layer: dict[int, torch.Tensor] = {}
+
+        # Deferred (sublayer_out, residual, prev_pre, prev_post, prev_comb) fused into
+        # the next interior boundary when shifted_mhc_post_proj_norm is active.
+        pending_post: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        shared_state = V41SharedStepState(
+            internal_save_dst_slots=save_dst_slots,
+            internal_save_offsets=save_offsets,
+            internal_win_save=(
+                _build_internal_window_save(v41_meta, save_dst_slots, save_abs_steps, args.window_size)
+                if save_dst_slots is not None and save_abs_steps is not None
+                else None
+            ),
+        )
+        saved_dp_meta: dict[str, Any] | None = None
+        tail_completed_by_graph = False
+        aux_cat_from_graph: torch.Tensor | None = None
+        try:
+            for lid, layer in enumerate(self.layers):
+                if layer.engram is not None:
+                    assert engram_hashes is not None
+                    if pending_post is not None:
+                        sub_out, prev_res, prev_pre, prev_post, prev_comb = pending_post
+                        h = layer.hc_prepost.post_expand(sub_out, prev_res, prev_post, prev_comb)
+                        pre_mix = prev_pre
+                        pending_post = None
+                    pf_entry = engram_prefetched.pop(layer.layer_id, None)
+                    pf_tensor = None
+                    if pf_entry is not None:
+                        pf_tensor, done_ev = pf_entry
+                        torch.cuda.current_stream(h.device).wait_event(done_ev)
+                    h = layer.engram(
+                        h,
+                        engram_hashes[:, layer.engram.layer_hash_index, :],
+                        image_mask=image_mask,
+                        prefetched=pf_tensor,
+                    )
+
+                skip_kv_write = False
+                pre_attn_in: torch.Tensor | None = None
+                if replay_cut is not None and lid == replay_cut:
+                    if replay_dp_updates is not None:
+                        saved_dp_meta = self._apply_dp_replay_updates(replay_dp_updates)
+                    if replay_rows is not None:
+                        assert replay_meta is not None
+                        if pending_post is not None:
+                            sub_out, prev_res, prev_pre, prev_post, prev_comb = pending_post
+                            h = layer.hc_prepost.post_expand(sub_out, prev_res, prev_post, prev_comb)
+                            pre_mix = prev_pre
+                            pending_post = None
+                        assert pre_mix is not None
+                        attn_in_full = layer.attn_norm(layer.hc_prepost.pre_reduce(h, pre_mix, h.dtype))
+                        layer.attn.forward_kv(
+                            attn_in_full, caches, v41_meta, compress_pos_emb[1], shared_state, safe_state_ids
+                        )
+                        pre_attn_in = attn_in_full.index_select(1, replay_rows).contiguous()
+                        h = h.index_select(1, replay_rows).contiguous()
+                        pre_mix = pre_mix.index_select(1, replay_rows).contiguous()
+                        if image_mask is not None:
+                            image_mask = image_mask.index_select(1, replay_rows).contiguous()
+                        cos_p, sin_p, neg_sin_p = rotary_pos_emb_plain
+                        rotary_pos_emb_plain = (
+                            cos_p.index_select(0, replay_rows).contiguous(),
+                            sin_p.index_select(0, replay_rows).contiguous(),
+                            neg_sin_p.index_select(0, replay_rows).contiguous(),
+                        )
+                        cos_c, sin_c, neg_sin_c = rotary_pos_emb_compress
+                        cos_c = cos_c.index_select(0, replay_rows).contiguous()
+                        sin_c = sin_c.index_select(0, replay_rows).contiguous()
+                        neg_sin_c = neg_sin_c.index_select(0, replay_rows).contiguous()
+                        rotary_pos_emb_compress = (cos_c, sin_c, neg_sin_c)
+                        compress_pos_emb[1] = (cos_c, sin_c)
+                        v41_meta = replay_meta
+                        if save_dst_slots is not None and save_abs_steps is not None:
+                            shared_state.internal_win_save = _build_internal_window_save(
+                                replay_meta, save_dst_slots, save_abs_steps, args.window_size
+                            )
+                        skip_kv_write = True
+                        kept_tokens = replay_rows.numel()
+                        use_fused_mhc = (
+                            not self.enable_deterministic
+                            and self.dtype == torch.bfloat16
+                            and can_use_shifted_mhc_5120(
+                                kept_tokens, args.hc_mult, args.dim, args.hc_sinkhorn_iters, h.dtype, h.device
+                            )
+                        )
+                        cg_max_kept = (
+                            min(2 * args.window_size - 1, args.window_size + 64)
+                            if save_dst_slots is not None
+                            else args.window_size
+                        )
+                        if (
+                            self._can_capture_replay_tail_cudagraph(
+                                num_tokens=kept_tokens,
+                                hidden_dim=args.dim,
+                                dtype=h.dtype,
+                            )
+                            and not self.enable_deterministic
+                            and replay_dp_updates is None
+                            and getattr(context, 'dp_meta', None) is None
+                            and image_mask is None
+                            and all_routed_experts is None
+                            and h.is_cuda
+                            and not torch.cuda.is_current_stream_capturing()
+                            and kept_tokens <= cg_max_kept
+                        ):
+                            cg_out = self._maybe_run_replay_tail_cudagraph(
+                                cut=replay_cut,
+                                h=h,
+                                pre_mix=pre_mix,
+                                pre_attn_in=pre_attn_in,
+                                v41_meta=v41_meta,
+                                safe_state_ids=safe_state_ids,
+                                caches=caches,
+                                shared_state=shared_state,
+                                rotary_pos_emb_plain=rotary_pos_emb_plain,
+                                rotary_pos_emb_compress=rotary_pos_emb_compress,
+                                aux_layers=aux_layers,
+                                use_fused_mhc=use_fused_mhc,
+                            )
+                            if cg_out is not None:
+                                h, aux_cat_from_graph = cg_out
+                                tail_completed_by_graph = True
+                                pending_post = None
+                                break
+
+                if lid in aux_layer_set:
+                    if pending_post is not None:
+                        sub_out, prev_res, prev_pre, prev_post, prev_comb = pending_post
+                        fused_post_norm = getattr(_hc_shifted_5120_mod, 'hc_post_expand_rms_norm', None)
+                        fused_post_aux = getattr(_hc_shifted_5120_mod, 'hc_post_expand_aux_mean', None)
+                        if (
+                            fused_post_norm is not None
+                            and not self.enable_deterministic
+                            and h.is_cuda
+                            and pre_attn_in is None
+                        ):
+                            h, pre_attn_in, aux_mean = fused_post_norm(
+                                sub_out,
+                                prev_res,
+                                prev_post,
+                                prev_comb,
+                                prev_pre,
+                                layer.attn_norm.weight,
+                                rms_norm_eps=args.norm_eps,
+                                hc_mult=args.hc_mult,
+                                return_aux_mean=True,
+                            )
+                            pre_mix = prev_pre
+                            pending_post = None
+                            aux_hidden_by_layer[lid] = aux_mean
+                        elif fused_post_aux is not None and not self.enable_deterministic and h.is_cuda:
+                            h, aux_mean = fused_post_aux(
+                                sub_out, prev_res, prev_post, prev_comb, hc_mult=args.hc_mult
+                            )
+                            pre_mix = prev_pre
+                            pending_post = None
+                            aux_hidden_by_layer[lid] = aux_mean
+                        else:
+                            h = layer.hc_prepost.post_expand(sub_out, prev_res, prev_post, prev_comb)
+                            pre_mix = prev_pre
+                            pending_post = None
+                            aux_hidden_by_layer[lid] = h.mean(dim=2)
+                    else:
+                        aux_hidden_by_layer[lid] = h.mean(dim=2)
+
+                ratio = layer.attn.compress_ratio
+                if ratio > 0:
+                    rot_emb = rotary_pos_emb_compress
+                    comp_emb = compress_pos_emb[ratio]
+                else:
+                    rot_emb = rotary_pos_emb_plain
+                    comp_emb = None
+
+                if not use_fused_mhc and not (lid == 0 and l0_attn_mixes is not None):
+                    assert pre_mix is not None
+                    h, pre_mix = layer(
+                        h,
+                        v41_meta,
+                        safe_state_ids,
+                        caches,
+                        shared_state,
+                        pre_mix,
+                        rotary_pos_emb=rot_emb,
+                        compress_pos_emb=comp_emb,
+                        image_mask=image_mask,
+                        all_routed_experts=all_routed_experts,
+                        skip_kv_write=skip_kv_write,
+                        pre_attn_in=pre_attn_in,
+                    )
+                    continue
+
+                if lid == 0 and l0_attn_mixes is not None:
+                    assert l0_attn_in is not None
+                    attn_in = l0_attn_in
+                    attn_pre, attn_post, attn_comb = l0_attn_mixes
+                elif pending_post is not None:
+                    sub_out, prev_res, prev_pre, prev_post, prev_comb = pending_post
+                    h, attn_in, attn_pre, attn_post, attn_comb = shifted_mhc_post_proj_norm(
+                        sub_out,
+                        prev_res,
+                        prev_pre,
+                        prev_post,
+                        prev_comb,
+                        layer.hc_attn_fn,
+                        layer.hc_attn_scale,
+                        layer.hc_attn_base,
+                        layer.attn_norm.weight,
+                        rms_norm_eps=args.norm_eps,
+                        hc_eps=args.hc_eps,
+                    )
+                    pending_post = None
+                else:
+                    assert pre_mix is not None
+                    attn_pre, attn_post, attn_comb = layer.compute_hc_mixes(
+                        h,
+                        layer.hc_attn_fn,
+                        layer._hc_attn_fn_hi,
+                        layer._hc_attn_fn_lo,
+                        layer.hc_attn_scale,
+                        layer.hc_attn_base,
+                    )
+                    attn_in = (
+                        pre_attn_in
+                        if pre_attn_in is not None
+                        else layer.attn_norm(layer.hc_prepost.pre_reduce(h, pre_mix, h.dtype))
+                    )
+
+                attn_out = layer.attn(
+                    attn_in,
+                    v41_meta,
+                    safe_state_ids,
+                    caches,
+                    shared_state,
+                    rotary_pos_emb=rot_emb,
+                    compress_pos_emb=comp_emb,
+                    skip_kv_write=skip_kv_write,
+                )
+
+                if use_fused_mhc:
+                    h, ffn_in, ffn_pre, ffn_post, ffn_comb = shifted_mhc_post_proj_norm(
+                        attn_out,
+                        h,
+                        attn_pre,
+                        attn_post,
+                        attn_comb,
+                        layer.hc_ffn_fn,
+                        layer.hc_ffn_scale,
+                        layer.hc_ffn_base,
+                        layer.ffn_norm.weight,
+                        rms_norm_eps=args.norm_eps,
+                        hc_eps=args.hc_eps,
+                    )
+                    ffn_out = layer.ffn(ffn_in, image_mask=image_mask, all_routed_experts=all_routed_experts)
+                    pending_post = (ffn_out, h, ffn_pre, ffn_post, ffn_comb)
+                else:
+                    h = layer.hc_prepost.post_expand(attn_out, h, attn_post, attn_comb)
+                    ffn_pre, ffn_post, ffn_comb = layer.compute_hc_mixes(
+                        h,
+                        layer.hc_ffn_fn,
+                        layer._hc_ffn_fn_hi,
+                        layer._hc_ffn_fn_lo,
+                        layer.hc_ffn_scale,
+                        layer.hc_ffn_base,
+                    )
+                    ffn_in = layer.ffn_norm(layer.hc_prepost.pre_reduce(h, attn_pre, h.dtype))
+                    ffn_out = layer.ffn(ffn_in, image_mask=image_mask, all_routed_experts=all_routed_experts)
+                    h = layer.hc_prepost.post_expand(ffn_out, h, ffn_post, ffn_comb)
+                    pre_mix = ffn_pre
+        finally:
+            if saved_dp_meta is not None and replay_dp_updates is not None:
+                self._restore_dp_replay_updates(replay_dp_updates, saved_dp_meta)
+
+        if not tail_completed_by_graph:
+            if pending_post is not None:
+                sub_out, prev_res, prev_pre, prev_post, prev_comb = pending_post
+                h = self.layers[-1].hc_prepost.post_expand(sub_out, prev_res, prev_post, prev_comb)
+                pre_mix = prev_pre
+            assert pre_mix is not None
+            h = self.layers[-1].hc_prepost.pre_reduce(h, pre_mix, h.dtype)
+        if replay_rows is not None:
+            h_full = h.new_zeros((1, num_tokens, args.dim))
+            h_full[0].index_copy_(0, replay_rows, h[0])
+            h = h_full
+
+        aux_hidden_states: torch.Tensor | None = None
+        if aux_layers:
+            aux_cat = (
+                aux_cat_from_graph
+                if tail_completed_by_graph
+                else torch.cat([aux_hidden_by_layer[lid] for lid in aux_layers], dim=-1)
+            )
+            assert aux_cat is not None
+            if replay_rows is not None:
+                aux_full = aux_cat.new_zeros((1, num_tokens, aux_cat.size(-1)))
+                aux_full[0].index_copy_(0, replay_rows, aux_cat[0])
+                aux_hidden_states = aux_full
+            else:
+                aux_hidden_states = aux_cat
+
+        if all_routed_experts is not None or aux_hidden_states is not None:
+            out_dict: dict[str, torch.Tensor] = dict(hidden_states=h)
+            if all_routed_experts is not None:
+                out_dict['all_routed_experts'] = all_routed_experts
+            if aux_hidden_states is not None:
+                out_dict['aux_hidden_states'] = aux_hidden_states
+            return out_dict
+        return h
+
+    def _run_replay_tail_eager(
+        self,
+        *,
+        cut: int,
+        h: torch.Tensor,
+        pre_mix: torch.Tensor,
+        pre_attn_in: torch.Tensor,
+        v41_meta: V41AttentionMetadata,
+        safe_state_ids: torch.Tensor,
+        caches: V4Caches,
+        shared_state: V41SharedStepState,
+        rotary_pos_emb_compress: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        aux_layers: tuple[int, ...],
+        use_fused_mhc: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        args = self.args
+        aux_set = frozenset(aux_layers)
+        aux_by_layer: dict[int, torch.Tensor] = {}
+        cos_c, sin_c, _ = rotary_pos_emb_compress
+        comp_emb = (cos_c, sin_c)
+        pending_post: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        cur_pre_mix: torch.Tensor | None = pre_mix
+        for lid in range(cut, len(self.layers)):
+            layer = self.layers[lid]
+            skip_kv = lid == cut
+            layer_pre_attn = pre_attn_in if lid == cut else None
+            if lid in aux_set:
+                if pending_post is not None:
+                    sub_out, prev_res, prev_pre, prev_post, prev_comb = pending_post
+                    h = layer.hc_prepost.post_expand(sub_out, prev_res, prev_post, prev_comb)
+                    cur_pre_mix = prev_pre
+                    pending_post = None
+                aux_by_layer[lid] = h.mean(dim=2)
+            if not use_fused_mhc:
+                assert cur_pre_mix is not None
+                h, cur_pre_mix = layer(
+                    h,
+                    v41_meta,
+                    safe_state_ids,
+                    caches,
+                    shared_state,
+                    cur_pre_mix,
+                    rotary_pos_emb=rotary_pos_emb_compress,
+                    compress_pos_emb=comp_emb,
+                    skip_kv_write=skip_kv,
+                    pre_attn_in=layer_pre_attn,
+                )
+                continue
+            if pending_post is not None:
+                sub_out, prev_res, prev_pre, prev_post, prev_comb = pending_post
+                h, attn_in, attn_pre, attn_post, attn_comb = shifted_mhc_post_proj_norm(
+                    sub_out,
+                    prev_res,
+                    prev_pre,
+                    prev_post,
+                    prev_comb,
+                    layer.hc_attn_fn,
+                    layer.hc_attn_scale,
+                    layer.hc_attn_base,
+                    layer.attn_norm.weight,
+                    rms_norm_eps=args.norm_eps,
+                    hc_eps=args.hc_eps,
+                )
+                pending_post = None
+            else:
+                assert cur_pre_mix is not None
+                attn_pre, attn_post, attn_comb = layer.compute_hc_mixes(
+                    h,
+                    layer.hc_attn_fn,
+                    layer._hc_attn_fn_hi,
+                    layer._hc_attn_fn_lo,
+                    layer.hc_attn_scale,
+                    layer.hc_attn_base,
+                )
+                attn_in = (
+                    layer_pre_attn
+                    if layer_pre_attn is not None
+                    else layer.attn_norm(layer.hc_prepost.pre_reduce(h, cur_pre_mix, h.dtype))
+                )
+            attn_out = layer.attn(
+                attn_in,
+                v41_meta,
+                safe_state_ids,
+                caches,
+                shared_state,
+                rotary_pos_emb=rotary_pos_emb_compress,
+                compress_pos_emb=comp_emb,
+                skip_kv_write=skip_kv,
+            )
+            h, ffn_in, ffn_pre, ffn_post, ffn_comb = shifted_mhc_post_proj_norm(
+                attn_out,
+                h,
+                attn_pre,
+                attn_post,
+                attn_comb,
+                layer.hc_ffn_fn,
+                layer.hc_ffn_scale,
+                layer.hc_ffn_base,
+                layer.ffn_norm.weight,
+                rms_norm_eps=args.norm_eps,
+                hc_eps=args.hc_eps,
+            )
+            ffn_out = layer.ffn(ffn_in)
+            pending_post = (ffn_out, h, ffn_pre, ffn_post, ffn_comb)
+        if pending_post is not None:
+            sub_out, prev_res, prev_pre, prev_post, prev_comb = pending_post
+            h = self.layers[-1].hc_prepost.post_expand(sub_out, prev_res, prev_post, prev_comb)
+            cur_pre_mix = prev_pre
+        assert cur_pre_mix is not None
+        h_out = self.layers[-1].hc_prepost.pre_reduce(h, cur_pre_mix, h.dtype)
+        aux_cat = torch.cat([aux_by_layer[lid] for lid in aux_layers], dim=-1) if aux_layers else None
+        return h_out, aux_cat
+
+    @staticmethod
+    def _build_replay_tail_graph_key(
+        *,
+        cut: int,
+        h: torch.Tensor,
+        v41_meta: V41AttentionMetadata,
+        shared_state: V41SharedStepState,
+        aux_layers: tuple[int, ...],
+        use_fused_mhc: bool,
+    ) -> tuple[Any, ...] | None:
+        """Build a strictly TP-rank-invariant cache key (no ``data_ptr()`` values)."""
+        r1_meta = v41_meta.get_ratio_meta(1)
+        prefill_r1 = r1_meta.prefill
+        pw = v41_meta.prefill_window
+        ps = v41_meta.prefill_shared
+        if (
+            prefill_r1 is None
+            or pw is None
+            or ps is None
+            or shared_state.main_kv is None
+            or shared_state.index_k is None
+            or v41_meta.window_snapshot_fn is not None
+        ):
+            return None
+        idx_meta = r1_meta.index_score_meta
+        idx_sig = None
+        if idx_meta is not None:
+            chunk_sig = None
+            if idx_meta.chunk_schedule_metadata is not None:
+                if not all(isinstance(t, torch.Tensor) for t in idx_meta.chunk_schedule_metadata):
+                    return None
+                chunk_sig = tuple((tuple(t.shape), str(t.dtype)) for t in idx_meta.chunk_schedule_metadata)
+            sched_sig = None
+            if idx_meta.schedule_metadata is not None:
+                if not isinstance(idx_meta.schedule_metadata, torch.Tensor):
+                    return None
+                sched_sig = (tuple(idx_meta.schedule_metadata.shape), str(idx_meta.schedule_metadata.dtype))
+            idx_sig = (
+                tuple(idx_meta.context_lens.shape),
+                tuple(idx_meta.topk_seqlens.shape),
+                tuple(idx_meta.block_offsets.shape),
+                sched_sig,
+                chunk_sig,
+                int(idx_meta.max_k_seqlen or 0),
+                int(idx_meta.entries_per_block or 0),
+                idx_meta.chunk_size,
+            )
+        cand = shared_state.candidate_blocks
+        cand_sig = None if cand is None else (tuple(cand.shape), str(cand.dtype))
+        return (
+            cut,
+            tuple(h.shape),
+            str(h.dtype),
+            tuple(shared_state.main_kv.shape),
+            str(shared_state.main_kv.dtype),
+            tuple(shared_state.index_k.shape),
+            str(shared_state.index_k.dtype),
+            int(v41_meta.kv_seqlens.numel()),
+            int(v41_meta.max_q_seqlen or 0),
+            int(v41_meta.max_kv_seqlen or 0),
+            int(v41_meta.sum_q_seqlen or 0),
+            int(v41_meta.sum_kv_seqlen or 0),
+            int(pw.slot.numel()),
+            int(ps.token_seq.numel()),
+            int(prefill_r1.total_flat_kv_tokens),
+            int(prefill_r1.max_flat_kv_len),
+            int(prefill_r1.compress_width),
+            int(v41_meta.block_offsets.size(1)),
+            aux_layers,
+            bool(use_fused_mhc),
+            cand_sig,
+            idx_sig,
+            v41_meta.cu_seqlens_k is not None,
+            v41_meta.kv_floor is not None,
+            v41_meta.ring_storage_capacity,
+            shared_state.internal_win_save is not None,
+        )
+
+    @staticmethod
+    def _vote_replay_tail_capture_ok(local_ok: bool, device: torch.device) -> bool:
+        """Collectively vote on replay-tail CUDA graph capture success across ``attn_tp`` peers."""
+        attn_tp_ws, _ = get_tp_world_rank('attn')
+        if attn_tp_ws <= 1 or not torch_dist.is_initialized():
+            return bool(local_ok)
+        dist_ctx = get_dist_manager().current_context()
+        attn_grp = None if dist_ctx is None else getattr(dist_ctx, 'attn_tp_group', None)
+        if attn_grp is None:
+            return bool(local_ok)
+        cpu_pg = getattr(attn_grp, 'cpu_group', None)
+        if cpu_pg is not None:
+            vote = torch.tensor([1 if local_ok else 0], dtype=torch.int32, device='cpu')
+            torch_dist.all_reduce(vote, op=torch_dist.ReduceOp.MIN, group=cpu_pg)
+            return bool(int(vote.item()) == 1)
+        gpu_pg = getattr(attn_grp, 'gpu_group', None)
+        if gpu_pg is None:
+            return bool(local_ok)
+        use_cpu = device.type != 'cuda'
+        if not use_cpu:
+            try:
+                use_cpu = torch_dist.get_backend(gpu_pg) == 'gloo'
+            except Exception:
+                use_cpu = False
+        vote = torch.tensor([1 if local_ok else 0], dtype=torch.int32, device='cpu' if use_cpu else device)
+        torch_dist.all_reduce(vote, op=torch_dist.ReduceOp.MIN, group=gpu_pg)
+        return bool(int(vote.item()) == 1)
+
+    def _maybe_run_replay_tail_cudagraph(
+        self,
+        *,
+        cut: int,
+        h: torch.Tensor,
+        pre_mix: torch.Tensor,
+        pre_attn_in: torch.Tensor,
+        v41_meta: V41AttentionMetadata,
+        safe_state_ids: torch.Tensor,
+        caches: V4Caches,
+        shared_state: V41SharedStepState,
+        rotary_pos_emb_plain: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        rotary_pos_emb_compress: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        aux_layers: tuple[int, ...],
+        use_fused_mhc: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+        del rotary_pos_emb_plain
+        if not self._can_capture_replay_tail_cudagraph(
+            num_tokens=h.size(1),
+            hidden_dim=h.size(-1),
+            dtype=h.dtype,
+        ):
+            return None
+        if int(v41_meta.max_kv_seqlen or 0) > _V41_REPLAY_TAIL_GRAPH_MAX_KV_SEQLEN:
+            return None
+        key = self._build_replay_tail_graph_key(
+            cut=cut,
+            h=h,
+            v41_meta=v41_meta,
+            shared_state=shared_state,
+            aux_layers=aux_layers,
+            use_fused_mhc=use_fused_mhc,
+        )
+        if key is None or key in self._replay_tail_graph_blacklist:
+            return None
+        r1_meta = v41_meta.get_ratio_meta(1)
+        prefill_r1 = r1_meta.prefill
+        pw = v41_meta.prefill_window
+        ps = v41_meta.prefill_shared
+        idx_meta = r1_meta.index_score_meta
+        cand = shared_state.candidate_blocks
+        assert prefill_r1 is not None and pw is not None and ps is not None
+        assert shared_state.main_kv is not None and shared_state.index_k is not None
+
+        # Track persistent KV/state cache base pointers outside `key` so `key` stays
+        # strictly TP-rank-invariant while sleep/wakeup cache reallocations still
+        # invalidate the whole private pool cleanly.
+        r1_kv_buf = caches.block_caches.get(V41_COMPRESSED_KV_R1_CACHE_NAME)
+        r1_idx_buf = caches.block_caches.get(V41_INDEX_KV_R1_CACHE_NAME)
+        cache_ptrs = (
+            int(caches.state_cache(V41_WINDOW_KV_CACHE_NAME, cut).data_ptr()),
+            int(shared_state.main_kv.data_ptr()),
+            int(shared_state.index_k.data_ptr()),
+            int(r1_kv_buf.data_ptr()) if isinstance(r1_kv_buf, torch.Tensor) else 0,
+            int(r1_idx_buf.data_ptr()) if isinstance(r1_idx_buf, torch.Tensor) else 0,
+        )
+        if self._replay_tail_cache_ptrs is not None and self._replay_tail_cache_ptrs != cache_ptrs:
+            self._clear_replay_tail_graphs()
+        self._replay_tail_cache_ptrs = cache_ptrs
+
+        live_inputs: dict[str, torch.Tensor] = {
+            'h': h,
+            'pre_mix': pre_mix,
+            'pre_attn_in': pre_attn_in,
+            'cos_c': rotary_pos_emb_compress[0],
+            'sin_c': rotary_pos_emb_compress[1],
+            'neg_sin_c': rotary_pos_emb_compress[2],
+            'safe_state_ids': safe_state_ids,
+            'block_offsets': v41_meta.block_offsets,
+            'cu_q_seqlens': v41_meta.cu_q_seqlens,
+            'kv_seqlens': v41_meta.kv_seqlens,
+            'q_seqlens': v41_meta.q_seqlens,
+            'start_pos': v41_meta.start_pos,
+            'pw_slot': pw.slot,
+            'pw_ring_pos': pw.ring_pos,
+            'ps_token_seq': ps.token_seq,
+            'ps_token_pos': ps.token_pos,
+            'ps_uncomp_lens': ps.uncompressed_kv_lens,
+            'r1_cu_k': prefill_r1.cu_seqlens_k,
+            'r1_flat_lens': prefill_r1.flat_kv_lens,
+        }
+        if v41_meta.cu_seqlens_k is not None:
+            live_inputs['cu_seqlens_k'] = v41_meta.cu_seqlens_k
+        if v41_meta.kv_floor is not None:
+            live_inputs['kv_floor'] = v41_meta.kv_floor
+        if cand is not None:
+            live_inputs['candidate_blocks'] = cand
+        if shared_state.internal_win_save is not None:
+            live_inputs['int_save_slot'] = shared_state.internal_win_save[0]
+            live_inputs['int_save_pos'] = shared_state.internal_win_save[1]
+        if idx_meta is not None:
+            live_inputs['r1_idx_context_lens'] = idx_meta.context_lens
+            live_inputs['r1_idx_topk_seqlens'] = idx_meta.topk_seqlens
+            live_inputs['r1_idx_block_offsets'] = idx_meta.block_offsets
+            if idx_meta.schedule_metadata is not None:
+                live_inputs['r1_idx_schedule_metadata'] = idx_meta.schedule_metadata
+            if idx_meta.chunk_schedule_metadata is not None:
+                for ci, ct in enumerate(idx_meta.chunk_schedule_metadata):
+                    live_inputs[f'r1_idx_chunk_{ci}'] = ct
+
+        entry = self._replay_tail_graphs.get(key)
+        if entry is not None:
+            for k, src in live_inputs.items():
+                entry.inputs[k].copy_(src)
+            entry.graph.replay()
+            h_res = entry.outputs['h'].clone()
+            aux_res = entry.outputs['aux'].clone() if 'aux' in entry.outputs else None
+            return h_res, aux_res
+
+        # Never evict individual graphs from a live shared graph_pool_handle():
+        # freeing one graph while sibling graphs share the private pool lets
+        # torch.cuda.graph's empty_cache / next capture invalidate pool segments
+        # still referenced by remaining graphs on TP8. Once full, stay eager for
+        # overflow shapes while continuing to replay already-captured hot shapes.
+        if len(self._replay_tail_graphs) >= _V41_REPLAY_TAIL_GRAPH_MAX_ENTRIES:
+            return None
+
+        if self._replay_tail_graph_warmup > 0 and key not in self._replay_tail_graph_seen:
+            self._replay_tail_graph_seen.add(key)
+            return None
+
+        with torch.inference_mode(False), torch.no_grad():
+            static_inputs = {k: v.detach().clone() for k, v in live_inputs.items()}
+        from copy import copy as shallow_copy
+
+        g_pw = shallow_copy(pw)
+        g_pw.slot = static_inputs['pw_slot']
+        g_pw.ring_pos = static_inputs['pw_ring_pos']
+        g_ps = shallow_copy(ps)
+        g_ps.token_seq = static_inputs['ps_token_seq']
+        g_ps.token_pos = static_inputs['ps_token_pos']
+        g_ps.uncompressed_kv_lens = static_inputs['ps_uncomp_lens']
+        g_r1_prefill = shallow_copy(prefill_r1)
+        g_r1_prefill.cu_seqlens_k = static_inputs['r1_cu_k']
+        g_r1_prefill.flat_kv_lens = static_inputs['r1_flat_lens']
+        g_r1_meta = shallow_copy(r1_meta)
+        g_r1_meta.decode = None
+        g_r1_meta.flash_mla_sched_meta = None
+        g_r1_meta.prefill = g_r1_prefill
+        if idx_meta is not None:
+            g_idx_meta = shallow_copy(idx_meta)
+            g_idx_meta.context_lens = static_inputs['r1_idx_context_lens']
+            g_idx_meta.topk_seqlens = static_inputs['r1_idx_topk_seqlens']
+            g_idx_meta.block_offsets = static_inputs['r1_idx_block_offsets']
+            g_idx_meta.schedule_metadata = static_inputs.get('r1_idx_schedule_metadata')
+            if idx_meta.chunk_schedule_metadata is not None:
+                g_idx_meta.chunk_schedule_metadata = [
+                    static_inputs[f'r1_idx_chunk_{ci}'] for ci in range(len(idx_meta.chunk_schedule_metadata))
+                ]
+            g_r1_meta.index_score_meta = g_idx_meta
+        g_meta = V41AttentionMetadata(
+            is_decoding=False,
+            block_offsets=static_inputs['block_offsets'],
+            cu_q_seqlens=static_inputs['cu_q_seqlens'],
+            kv_seqlens=static_inputs['kv_seqlens'],
+            q_seqlens=static_inputs['q_seqlens'],
+            max_kv_seqlen=v41_meta.max_kv_seqlen,
+            max_q_seqlen=v41_meta.max_q_seqlen,
+            block_size=v41_meta.block_size,
+            sum_kv_seqlen=v41_meta.sum_kv_seqlen,
+            sum_q_seqlen=v41_meta.sum_q_seqlen,
+            cu_seqlens_k=static_inputs.get('cu_seqlens_k'),
+            start_pos=static_inputs['start_pos'],
+            prefill_window=g_pw,
+            prefill_shared=g_ps,
+            ratio_meta={1: g_r1_meta},
+            kv_floor=static_inputs.get('kv_floor'),
+            ring_storage_capacity=v41_meta.ring_storage_capacity,
+        )
+        g_shared = V41SharedStepState(
+            main_kv=shared_state.main_kv,
+            index_k=shared_state.index_k,
+            candidate_blocks=static_inputs.get('candidate_blocks'),
+            internal_win_save=(
+                (static_inputs['int_save_slot'], static_inputs['int_save_pos'])
+                if 'int_save_slot' in static_inputs
+                else None
+            ),
+        )
+        g_rot = (static_inputs['cos_c'], static_inputs['sin_c'], static_inputs['neg_sin_c'])
+        if self._replay_tail_graph_pool is None:
+            self._replay_tail_graph_pool = torch.cuda.graph_pool_handle()
+        torch.cuda.synchronize(h.device)
+        cur_stream = torch.cuda.current_stream(h.device)
+        cap_stream = cur_stream if cur_stream != torch.cuda.default_stream(h.device) else None
+        graph = torch.cuda.CUDAGraph()
+        capture_ok = True
+        out_h: torch.Tensor | None = None
+        out_aux: torch.Tensor | None = None
+        try:
+            with torch.cuda.graph(
+                graph,
+                pool=self._replay_tail_graph_pool,
+                stream=cap_stream,
+                capture_error_mode='thread_local',
+            ):
+                out_h, out_aux = self._run_replay_tail_eager(
+                    cut=cut,
+                    h=static_inputs['h'],
+                    pre_mix=static_inputs['pre_mix'],
+                    pre_attn_in=static_inputs['pre_attn_in'],
+                    v41_meta=g_meta,
+                    safe_state_ids=static_inputs['safe_state_ids'],
+                    caches=caches,
+                    shared_state=g_shared,
+                    rotary_pos_emb_compress=g_rot,
+                    aux_layers=aux_layers,
+                    use_fused_mhc=use_fused_mhc,
+                )
+        except RuntimeError as exc:
+            logger.warning('V4.1 replay tail CUDA graph capture skipped (%s); continuing eagerly.', exc)
+            capture_ok = False
+
+        if not self._vote_replay_tail_capture_ok(capture_ok, h.device):
+            del graph
+            self._replay_tail_graph_blacklist.add(key)
+            return None
+        assert out_h is not None
+
+        outputs: dict[str, torch.Tensor] = {'h': out_h}
+        if out_aux is not None:
+            outputs['aux'] = out_aux
+        self._replay_tail_graphs[key] = _V41ReplayTailGraphEntry(
+            graph=graph,
+            inputs=static_inputs,
+            outputs=outputs,
+            keepalive=(g_meta, g_shared),
+        )
+        graph.replay()
+        return out_h.clone(), (out_aux.clone() if out_aux is not None else None)
+
+    def prepare_inputs_for_generation(
+        self,
+        past_key_values: list[list[torch.Tensor]],
+        inputs_embeds: torch.Tensor | None = None,
+        context: StepContext = None,
+    ):
+        model_inputs = dict(
+            input_ids=context.input_ids,
+            position_ids=context.position_ids,
+            past_key_values=past_key_values,
+            attn_metadata=context.attn_metadata,
+            inputs_embeds=inputs_embeds,
+            state_ids=context.state_offsets,
+        )
+        if not self.has_vision:
+            return model_inputs
+        if self._has_multimodal_values(getattr(context, 'input_multimodals', None)):
+            is_decoding = getattr(context, 'is_decoding', getattr(context.attn_metadata, 'is_decoding', False))
+            if is_decoding:
+                raise ValueError('DeepSeek-V4.1 image payloads must not be replayed during decode.')
+            q_seqlens = context.q_seqlens
+            start_pos = context.kv_seqlens - q_seqlens
+            vision_items = self._extract_vision_items(context, q_seqlens, start_pos)
+            if vision_items is not None:
+                model_inputs['vision_items'] = vision_items
+        return model_inputs
+
+    @staticmethod
+    def _resolve_state_cache_layers(
+        state_caches: Any,
+        cache_name: str,
+        layer_ids: Iterable[int],
+        *,
+        per_layer_ndim: int,
+    ) -> list[torch.Tensor] | None:
+        lids = [int(lid) for lid in layer_ids]
+        if not lids or state_caches is None:
+            return None
+        if hasattr(state_caches, 'layer'):
+            try:
+                return [state_caches.layer(cache_name, lid) for lid in lids]
+            except (KeyError, IndexError):
+                return None
+        if isinstance(state_caches, Mapping):
+            val = state_caches.get(cache_name)
+            if val is None:
+                return None
+            if isinstance(val, Mapping):
+                return [val[lid] for lid in lids]
+            if isinstance(val, (list, tuple)):
+                return list(val) if len(val) == len(lids) else [val[lid] for lid in lids]
+            if isinstance(val, torch.Tensor):
+                if val.ndim == per_layer_ndim:
+                    return [val] if len(lids) == 1 else None
+                if val.ndim == per_layer_ndim + 1:
+                    if val.size(0) == len(lids):
+                        return [val[i] for i in range(len(lids))]
+                    return [val[lid] for lid in lids]
+        return None
+
+    def _r2_source_layer_ids(self) -> tuple[int, ...]:
+        return tuple(
+            lid for lid in self.args.kv_source_layer_ids if self.args.compress_ratios[lid] == 2
+        )
+
+    @staticmethod
+    def _resolve_stacked_state_cache(
+        state_caches: Any,
+        cache_name: str,
+        *,
+        expected_ndim: int,
+    ) -> torch.Tensor | None:
+        if state_caches is None:
+            return None
+        raw = None
+        if isinstance(state_caches, Mapping):
+            raw = state_caches.get(cache_name)
+        elif hasattr(state_caches, 'get'):
+            try:
+                raw = state_caches.get(cache_name)
+            except Exception:
+                raw = None
+        elif hasattr(state_caches, '_tensors') and isinstance(state_caches._tensors, Mapping):
+            raw = state_caches._tensors.get(cache_name)
+        if isinstance(raw, torch.Tensor):
+            if raw.ndim == expected_ndim:
+                return raw
+            if expected_ndim == 2 and raw.ndim == 3 and raw.size(0) == 1:
+                return raw[0]
+        return None
+
+    def snapshot_spec_state(
+        self,
+        state_caches: Any,
+        state_offsets: torch.Tensor,
+        *,
+        history_lengths: torch.Tensor | None = None,
+        seq_length: torch.Tensor | None = None,
+        max_q_seqlen: int | None = None,
+        cu_q_seqlens: torch.Tensor | None = None,
+        total_tokens: int | None = None,
+        **tx_buf_kwargs: Any,
+    ) -> Any:
+        """Snapshot mutable V4.1 window, ratio-2, and Engram state slots before speculative verify.
+
+        Uses zero-sync ``begin_v41_spec_transaction`` from ``v41_spec_rollback`` when installed
+        and ``history_lengths`` + ``max_q_seqlen`` are supplied; otherwise captures a PyTorch dict.
+        """
+        if history_lengths is not None and max_q_seqlen is not None:
+            try:
+                from lmdeploy.pytorch.kernels.cuda.v41_spec_rollback import begin_v41_spec_transaction
+            except ImportError:
+                begin_v41_spec_transaction = None
+            if begin_v41_spec_transaction is not None and (
+                state_offsets.is_cuda or getattr(begin_v41_spec_transaction, '_allow_cpu', False)
+            ):
+                win_t = self._resolve_stacked_state_cache(state_caches, V41_WINDOW_KV_CACHE_NAME, expected_ndim=4)
+                r2_t = self._resolve_stacked_state_cache(
+                    state_caches, V41_COMPRESS_STATE_R2_CACHE_NAME, expected_ndim=5
+                )
+                eng_t = self._resolve_stacked_state_cache(
+                    state_caches, V41_ENGRAM_HISTORY_CACHE_NAME, expected_ndim=2
+                )
+                if win_t is not None or r2_t is not None or eng_t is not None:
+                    return begin_v41_spec_transaction(
+                        state_offsets,
+                        history_lengths,
+                        int(max_q_seqlen),
+                        cu_q_seqlens=cu_q_seqlens,
+                        q_seqlens=seq_length,
+                        total_tokens=total_tokens,
+                        window_state_fp8=win_t,
+                        r2_state=r2_t,
+                        engram_history=eng_t,
+                        **tx_buf_kwargs,
+                    )
+
+        slots = state_offsets.reshape(-1).to(torch.long)
+        safe_slots = slots.clamp_min(0)
+        snap: dict[str, Any] = {'state_offsets': slots.clone()}
+
+        win_layers = self._resolve_state_cache_layers(
+            state_caches, V41_WINDOW_KV_CACHE_NAME, range(self.args.n_layers), per_layer_ndim=3
+        )
+        if win_layers is not None:
+            snap['window'] = [cache.index_select(0, safe_slots).clone() for cache in win_layers]
+
+        r2_lids = self._r2_source_layer_ids()
+        r2_layers = self._resolve_state_cache_layers(
+            state_caches, V41_COMPRESS_STATE_R2_CACHE_NAME, r2_lids, per_layer_ndim=4
+        )
+        if r2_layers is not None:
+            snap['r2'] = {lid: cache.index_select(0, safe_slots).clone() for lid, cache in zip(r2_lids, r2_layers)}
+
+        eng_layers = self._resolve_state_cache_layers(
+            state_caches, V41_ENGRAM_HISTORY_CACHE_NAME, (0,), per_layer_ndim=2
+        )
+        if eng_layers is not None:
+            snap['engram'] = eng_layers[0].index_select(0, safe_slots).clone()
+        return snap
+
+    def _map_verify_compressed_ids(
+        self,
+        verify_input_ids: torch.Tensor | None,
+        verify_compressed_ids: torch.Tensor | None,
+        verify_image_mask: torch.Tensor | None,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor | None:
+        if verify_compressed_ids is not None:
+            return verify_compressed_ids.reshape(-1).to(device=device, dtype=dtype)
+        if verify_input_ids is not None and self.engram_hasher is not None:
+            flat_ids = verify_input_ids.reshape(-1).to(device=device, dtype=torch.long)
+            tmap = self.engram_hasher.token_map
+            if tmap.device != device:
+                tmap = tmap.to(device)
+            comp = tmap.index_select(0, flat_ids.clamp(0, tmap.numel() - 1)).to(dtype)
+            if verify_image_mask is not None:
+                comp = torch.where(
+                    verify_image_mask.reshape(-1).to(device=device, dtype=torch.bool),
+                    comp.new_full((), EngramHasher.DEAD),
+                    comp,
+                )
+            return comp
+        return None
+
+    def commit_spec_state(
+        self,
+        state_caches: Any,
+        state_offsets: torch.Tensor,
+        history_lengths: torch.Tensor,
+        seq_length: torch.Tensor,
+        accepted_lengths: torch.Tensor,
+        *,
+        snapshot: Any = None,
+        verify_input_ids: torch.Tensor | None = None,
+        verify_compressed_ids: torch.Tensor | None = None,
+        verify_image_mask: torch.Tensor | None = None,
+        verify_r2_states: Mapping[int, tuple[torch.Tensor, torch.Tensor]] | None = None,
+    ) -> None:
+        """Commit accepted verify positions and roll back rejected V4.1 mutable state slots.
+
+        Delegates to zero-sync ``commit_v41_spec_state(accepted_lengths, tx, ...)`` when
+        ``snapshot`` is a ``V41SpecTransaction``; otherwise runs an exact PyTorch rollback
+        handling split ``[window_size * 576 | window_size * 8]`` FP8 ring wrap-around,
+        ``r2`` parity, ``engram_history``, and negative padded ``state_offsets``.
+        """
+        if snapshot is None:
+            snapshot = self._pending_spec_tx
+            self._pending_spec_tx = None
+            if verify_input_ids is None and verify_compressed_ids is None:
+                verify_input_ids = self._pending_spec_verify_input_ids
+            self._pending_spec_verify_input_ids = None
+            if snapshot is None:
+                return
+
+        if not isinstance(snapshot, Mapping):
+            from lmdeploy.pytorch.kernels.cuda.v41_spec_rollback import commit_v41_spec_state
+
+            win_t = self._resolve_stacked_state_cache(state_caches, V41_WINDOW_KV_CACHE_NAME, expected_ndim=4)
+            r2_t = self._resolve_stacked_state_cache(state_caches, V41_COMPRESS_STATE_R2_CACHE_NAME, expected_ndim=5)
+            eng_t = self._resolve_stacked_state_cache(state_caches, V41_ENGRAM_HISTORY_CACHE_NAME, expected_ndim=2)
+            comp_ids = (
+                self._map_verify_compressed_ids(
+                    verify_input_ids, verify_compressed_ids, verify_image_mask, eng_t.device, eng_t.dtype
+                )
+                if eng_t is not None
+                else None
+            )
+            commit_v41_spec_state(
+                accepted_lengths,
+                snapshot,
+                window_state_fp8=win_t,
+                r2_state=r2_t,
+                engram_history=eng_t,
+                verify_compressed_ids=comp_ids,
+                dead_token_id=EngramHasher.DEAD,
+            )
+            return
+
+        slots_host = [int(x) for x in state_offsets.reshape(-1).tolist()]
+        hist_host = [int(x) for x in history_lengths.reshape(-1).tolist()]
+        q_host = [int(x) for x in seq_length.reshape(-1).tolist()]
+        acc_host = [int(x) for x in accepted_lengths.reshape(-1).tolist()]
+        bsz = len(slots_host)
+        cu_q_host = [0] * (bsz + 1)
+        for b, q in enumerate(q_host):
+            cu_q_host[b + 1] = cu_q_host[b] + max(0, q)
+
+        # 1. Window ring buffer rollback with split [W * 576 | W * 8] byte layout.
+        win_layers = self._resolve_state_cache_layers(
+            state_caches, V41_WINDOW_KV_CACHE_NAME, range(self.args.n_layers), per_layer_ndim=3
+        )
+        win_snaps = snapshot.get('window')
+        if win_layers is not None and win_snaps is not None:
+            for cache, snap_layer in zip(win_layers, win_snaps):
+                num_slots, win_size, packed_dim = cache.shape
+                if packed_dim != V4_PACKED_TOKEN_DIM:
+                    raise ValueError(
+                        f'Expected window packed dim {V4_PACKED_TOKEN_DIM}, got {packed_dim}.'
+                    )
+                cache_u8 = cache.view(torch.uint8).reshape(num_slots, win_size * packed_dim)
+                val_end = win_size * _V41_WINDOW_VAL_BYTES
+                cache_vals = cache_u8[:, :val_end].view(num_slots, win_size, _V41_WINDOW_VAL_BYTES)
+                cache_scales = cache_u8[:, val_end:].view(num_slots, win_size, _V41_WINDOW_SCALE_BYTES)
+
+                snap_dev = snap_layer if snap_layer.device == cache.device else snap_layer.to(cache.device)
+                snap_u8 = snap_dev.view(torch.uint8).reshape(bsz, win_size * packed_dim)
+                snap_vals = snap_u8[:, :val_end].view(bsz, win_size, _V41_WINDOW_VAL_BYTES)
+                snap_scales = snap_u8[:, val_end:].view(bsz, win_size, _V41_WINDOW_SCALE_BYTES)
+
+                for b in range(bsz):
+                    slot = slots_host[b]
+                    q = q_host[b]
+                    if slot < 0 or q <= 0:
+                        continue
+                    h = hist_host[b]
+                    a = max(0, min(acc_host[b], q))
+                    if a >= q:
+                        continue
+                    accepted_ring = {(h + i) % win_size for i in range(a)}
+                    rej_ring: list[int] = []
+                    seen_rej: set[int] = set()
+                    for i in range(a, q):
+                        rp = (h + i) % win_size
+                        if rp not in accepted_ring and rp not in seen_rej:
+                            seen_rej.add(rp)
+                            rej_ring.append(rp)
+                    if rej_ring:
+                        idx_t = torch.tensor(rej_ring, dtype=torch.long, device=cache.device)
+                        cache_vals[slot, idx_t] = snap_vals[b, idx_t]
+                        cache_scales[slot, idx_t] = snap_scales[b, idx_t]
+
+        # 2. Ratio-2 compressor state rollback (even/odd parity slots).
+        r2_lids = self._r2_source_layer_ids()
+        r2_layers = self._resolve_state_cache_layers(
+            state_caches, V41_COMPRESS_STATE_R2_CACHE_NAME, r2_lids, per_layer_ndim=4
+        )
+        r2_snaps = snapshot.get('r2')
+        if r2_layers is not None and r2_snaps is not None:
+            for lid, cache in zip(r2_lids, r2_layers):
+                snap_layer = r2_snaps[lid]
+                snap_dev = snap_layer if snap_layer.device == cache.device else snap_layer.to(cache.device)
+                for b in range(bsz):
+                    slot = slots_host[b]
+                    q = q_host[b]
+                    if slot < 0 or q <= 0:
+                        continue
+                    h = hist_host[b]
+                    a = max(0, min(acc_host[b], q))
+                    if a >= q:
+                        continue
+                    if a == 0:
+                        cache[slot].copy_(snap_dev[b])
+                        continue
+                    new_end = h + a
+                    last_even = ((new_end - 1) // 2) * 2 if new_end > 0 else -1
+                    last_odd = (((new_end - 1) - 1) // 2) * 2 + 1 if new_end >= 2 else -1
+                    written_even = ((h + q - 1) // 2) * 2 if h + q > 0 else -1
+                    written_odd = (((h + q - 1) - 1) // 2) * 2 + 1 if h + q >= 2 else -1
+                    if last_even < h:
+                        cache[slot, :, 0, :].copy_(snap_dev[b, :, 0, :])
+                    elif last_even != written_even and verify_r2_states is not None and lid in verify_r2_states:
+                        kv_all, sc_all = verify_r2_states[lid]
+                        tok_idx = cu_q_host[b] + (last_even - h)
+                        cache[slot, 0, 0, :].copy_(kv_all[tok_idx].to(device=cache.device, dtype=cache.dtype))
+                        cache[slot, 1, 0, :].copy_(sc_all[tok_idx].to(device=cache.device, dtype=cache.dtype))
+                    if last_odd < h:
+                        cache[slot, :, 1, :].copy_(snap_dev[b, :, 1, :])
+                    elif last_odd != written_odd and verify_r2_states is not None and lid in verify_r2_states:
+                        kv_all, sc_all = verify_r2_states[lid]
+                        tok_idx = cu_q_host[b] + (last_odd - h)
+                        cache[slot, 0, 1, :].copy_(kv_all[tok_idx].to(device=cache.device, dtype=cache.dtype))
+                        cache[slot, 1, 1, :].copy_(sc_all[tok_idx].to(device=cache.device, dtype=cache.dtype))
+
+        # 3. Engram rolling history rollback: tail of concat(pre_snap, accepted_compressed).
+        eng_layers = self._resolve_state_cache_layers(
+            state_caches, V41_ENGRAM_HISTORY_CACHE_NAME, (0,), per_layer_ndim=2
+        )
+        eng_snap = snapshot.get('engram')
+        if eng_layers is not None and eng_snap is not None:
+            eng_cache = eng_layers[0]
+            eng_snap_dev = eng_snap if eng_snap.device == eng_cache.device else eng_snap.to(eng_cache.device)
+            comp_ids = self._map_verify_compressed_ids(
+                verify_input_ids, verify_compressed_ids, verify_image_mask, eng_cache.device, eng_cache.dtype
+            )
+            hist_w = eng_cache.size(-1)
+            for b in range(bsz):
+                slot = slots_host[b]
+                q = q_host[b]
+                if slot < 0 or q <= 0:
+                    continue
+                a = max(0, min(acc_host[b], q))
+                if a >= q:
+                    continue
+                if a == 0:
+                    eng_cache[slot].copy_(eng_snap_dev[b])
+                elif comp_ids is not None:
+                    accepted_comp = comp_ids[cu_q_host[b] : cu_q_host[b] + a]
+                    combined = torch.cat((eng_snap_dev[b], accepted_comp), dim=0)
+                    eng_cache[slot].copy_(combined[-hist_w:])
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        """Return whether ``name`` is excluded from Pass-1 streaming (symmetric across ranks)."""
+        if name in self._engram_embed_names:
+            return True
+        if name.startswith(_UNUSED_PREFIXES):
+            return True
+        if not self.has_vision and (name in _IMAGE_EXACT_KEYS or name.startswith(_VISION_PREFIXES)):
+            return True
+        match = _LAYER_PREFIX_RE.match(name)
+        if match is not None and int(match.group(1)) >= self.args.n_layers:
+            return True
+        return False
+
+    def load_external_weights(
+        self,
+        model_path: str,
+        runai_uri: str | None = None,
+        device: torch.device | str | None = None,
+        runai_config: dict | None = None,
+    ) -> None:
+        """Pass-2 loader for huge Engram embedding tables excluded from Pass-1 streaming."""
+        if model_path:
+            self.config._model_path = model_path
+        if self.engram_layout is None:
+            return
+
+        resolved_path = self._resolve_model_path(model_path)
+        if not resolved_path:
+            raise RuntimeError('DeepSeek-V4.1 load_external_weights requires a valid local metadata model_path.')
+        if self.engram_hasher is None:
+            if not _has_tokenizer_json(resolved_path):
+                raise FileNotFoundError(
+                    f'DeepSeek-V4.1 Engram requires tokenizer.json in {resolved_path!r}.'
+                )
+            self._init_engram_hasher(resolved_path, device=device)
+
+        dist_ctx = get_dist_manager().current_context()
+        tp_world_size, _ = get_tp_world_rank('attn')
+        tp_group = dist_ctx.tp_group if tp_world_size > 1 else None
+        target_dev = (
+            torch.device(device)
+            if device is not None
+            else (self.layers[0].hc_attn_fn.device if len(self.layers) > 0 else torch.device('cpu'))
+        )
+        peer_group = None
+        peer_cpu_group = None
+        if getattr(self, 'engram_placement', 'cpu') == 'gpu' and target_dev.type == 'cuda':
+            peer_ok, local_ws = check_intra_node_nvlink_p2p(device=target_dev)
+            if peer_ok and local_ws > 1:
+                peer_group = get_local_host_gpu_group()
+                peer_cpu_group = get_local_host_cpu_group()
+        for layer in self.layers:
+            if layer.engram is None:
+                continue
+            weight_name, scale_name = V41Engram.embed_tensor_names(layer.layer_id)
+            prefix = f'layers.{layer.layer_id}.engram.embed'
+            layer.engram.load_embed_from_source(
+                model_path=resolved_path,
+                runai_uri=runai_uri,
+                tensor_name_prefix=prefix,
+                tp_group=tp_group,
+                peer_group=peer_group,
+                peer_cpu_group=peer_cpu_group,
+                device=device,
+                runai_config=runai_config,
+            )
+            if not layer.engram.store.is_loaded:
+                raise RuntimeError(f'Failed to load external Engram weights for layer {layer.layer_id}.')
+            self._loaded_external_keys.add(weight_name)
+            self._loaded_external_keys.add(scale_name)
+
+        missing_external = self._engram_embed_names - self._loaded_external_keys
+        if missing_external:
+            raise RuntimeError(f'Missing external Engram weights: {sorted(missing_external)}.')
+
+    def _is_quantized(self) -> bool:
+        return getattr(self.config, 'quantization_config', None) is not None
+
+    def expected_checkpoint_weight_names(self, include_external: bool = False) -> set[str]:
+        """Return the exact set of checkpoint tensor names owned by this model."""
+        args = self.args
+        quantized = self._is_quantized()
+        kv_sources = set(args.kv_source_layer_ids)
+        idx_sources = set(args.index_source_layer_ids)
+        engram_layers = set(self.engram_layout.layer_ids) if self.engram_layout is not None else set()
+
+        expected = {'embed.weight', 'norm.weight', 'head.weight'}
+        if self.has_vision:
+            assert self.vision_args is not None
+            expected.update(expected_vl_weight_names(self.vision_args))
+        for lid in range(args.n_layers):
+            prefix = f'layers.{lid}'
+            expected.update((
+                f'{prefix}.attn_norm.weight',
+                f'{prefix}.ffn_norm.weight',
+                f'{prefix}.hc_attn_base',
+                f'{prefix}.hc_attn_fn',
+                f'{prefix}.hc_attn_scale',
+                f'{prefix}.hc_ffn_base',
+                f'{prefix}.hc_ffn_fn',
+                f'{prefix}.hc_ffn_scale',
+                f'{prefix}.attn.attn_sink',
+                f'{prefix}.attn.q_norm.weight',
+                f'{prefix}.attn.kv_norm.weight',
+                f'{prefix}.ffn.gate.weight',
+                f'{prefix}.ffn.gate.bias',
+                f'{prefix}.ffn.gate.bias_vl',
+            ))
+            for proj in ('wq_a', 'wq_b', 'wkv', 'wo_a', 'wo_b'):
+                expected.add(f'{prefix}.attn.{proj}.weight')
+                if quantized:
+                    expected.add(f'{prefix}.attn.{proj}.scale')
+            if lid in kv_sources:
+                expected.add(f'{prefix}.attn.compressor.norm.weight')
+                expected.add(f'{prefix}.attn.compressor.wkv.weight')
+                if args.compress_ratios[lid] > 1:
+                    expected.add(f'{prefix}.attn.compressor.wgate.weight')
+            if lid in idx_sources:
+                expected.add(f'{prefix}.attn.indexer.wq_b.weight')
+                if quantized:
+                    expected.add(f'{prefix}.attn.indexer.wq_b.scale')
+                expected.add(f'{prefix}.attn.indexer.weights_proj.weight')
+                if lid in kv_sources:
+                    expected.add(f'{prefix}.attn.indexer.wk.weight')
+                    expected.add(f'{prefix}.attn.indexer.k_norm.weight')
+            if lid in engram_layers:
+                expected.add(f'{prefix}.engram.wkv.weight')
+                if quantized:
+                    expected.add(f'{prefix}.engram.wkv.scale')
+                expected.add(f'{prefix}.engram.q_weight')
+                expected.add(f'{prefix}.engram.k_weight')
+                if include_external:
+                    expected.update(V41Engram.embed_tensor_names(lid))
+            for proj in ('w1', 'w2', 'w3'):
+                expected.add(f'{prefix}.ffn.shared_experts.{proj}.weight')
+                if quantized:
+                    expected.add(f'{prefix}.ffn.shared_experts.{proj}.scale')
+            for eid in range(args.n_routed_experts):
+                for proj in ('w1', 'w2', 'w3'):
+                    expected.add(f'{prefix}.ffn.experts.{eid}.{proj}.weight')
+                    expected.add(f'{prefix}.ffn.experts.{eid}.{proj}.scale')
+        return expected
+
+    def get_missing_checkpoint_weights(self, include_external: bool = False) -> set[str]:
+        """Return expected checkpoint keys that have not yet been loaded."""
+        expected = self.expected_checkpoint_weight_names(include_external=include_external)
+        loaded = self._loaded_checkpoint_keys
+        if include_external:
+            loaded = loaded | self._loaded_external_keys
+        return expected - loaded
+
+    @staticmethod
+    def _has_external_engram_source(model_path: str | None, runai_uri: str | None) -> bool:
+        if runai_uri:
+            return True
+        if not model_path or not os.path.isdir(model_path):
+            return False
+        if os.path.isfile(os.path.join(model_path, 'model.safetensors.index.json')):
+            return True
+        if os.path.isfile(os.path.join(model_path, 'model.safetensors')):
+            return True
+        return any(name.endswith('.safetensors') for name in os.listdir(model_path))
+
+    def _maybe_autoload_engram(self) -> None:
+        """Single-rank fallback to auto-load frozen external Engram tables during finalization.
+
+        Multi-rank engines must load external weights at build/wakeup time (outside
+        ``process_weights_after_loading``) so no distributed collective can race a peer's
+        manifest/finalization failure.
+        """
+        if self.engram_layout is None or len(self.layers) == 0:
+            return
+        if not any(layer.engram is not None and not layer.engram.store.is_loaded for layer in self.layers):
+            return
+        if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+            return
+        allow_autoload = (
+            envs.env_to_bool('LMDEPLOY_ENGRAM_LOAD_ON_EMPTY_INIT', True)
+            if 'LMDEPLOY_ENGRAM_LOAD_ON_EMPTY_INIT' in os.environ
+            else bool(envs.engram_load_on_empty_init)
+        )
+        if not allow_autoload:
+            return
+        dev = self.layers[0].hc_attn_fn.device
+        if dev.type == 'meta':
+            return
+        ext_ctx = self._external_weights_ctx or {}
+        model_path = ext_ctx.get('model_path') or self._resolve_model_path()
+        runai_uri = ext_ctx.get('runai_uri')
+        runai_config = ext_ctx.get('runai_config')
+        if not model_path or not self._has_external_engram_source(model_path, runai_uri):
+            return
+        if self.engram_hasher is None and not _has_tokenizer_json(model_path):
+            return
+        self.load_external_weights(model_path, runai_uri=runai_uri, device=dev, runai_config=runai_config)
+
+    def validate_external_weights_ready(self) -> None:
+        """Verify Engram hasher and external embedding stores are loaded before serving."""
+        if self.engram_layout is None or len(self.layers) == 0:
+            return
+        if self.layers[0].hc_attn_fn.device.type == 'meta':
+            return
+        missing_layers = [
+            layer.layer_id
+            for layer in self.layers
+            if layer.engram is not None and not layer.engram.store.is_loaded
+        ]
+        if missing_layers:
+            raise RuntimeError(
+                f'DeepSeek-V4.1 external Engram weights are not loaded for layer(s) {missing_layers}; '
+                'ensure load_external_weights() ran before finalizing weights.'
+            )
+        if self.engram_hasher is None:
+            model_path = self._resolve_model_path()
+            if _has_tokenizer_json(model_path):
+                self._init_engram_hasher(model_path, device=self.layers[0].hc_attn_fn.device)
+            else:
+                raise RuntimeError(
+                    'DeepSeek-V4.1 Engram hasher is not initialized; '
+                    'tokenizer.json is required via config._model_path or load_external_weights().'
+                )
+
+    def process_weights_after_loading(self) -> None:
+        """Verify weight pairing/completeness and prepare shifted mHC + Engram stream."""
+        self._clear_replay_tail_graphs()
+        try:
+            if self._load_buffers:
+                raise RuntimeError(f'Unpaired wo_a weight/scale buffers remaining: {sorted(self._load_buffers)}.')
+            validating_initial = not self._has_completed_initial_load and (
+                bool(self._loaded_checkpoint_keys) or self._in_online_weight_update
+            )
+            if validating_initial:
+                missing = self.get_missing_checkpoint_weights(include_external=False)
+                if missing:
+                    sample = sorted(missing)[:10]
+                    raise RuntimeError(
+                        f'Missing {len(missing)} DeepSeek-V4.1 checkpoint weights (first {len(sample)}: {sample}).'
+                    )
+            children_updated = bool(self.layers) and all(layer._updated_since_load for layer in self.layers)
+            self._refresh_derived_weights(skip_children=children_updated)
+            for layer in self.layers:
+                layer._updated_since_load = False
+            if validating_initial:
+                self._maybe_autoload_engram()
+                self.validate_external_weights_ready()
+                self._has_completed_initial_load = True
+                if self._in_online_weight_update:
+                    self._initial_load_completed_this_update = True
+                self._auto_quantized_scale_keys.clear()
+            elif self._in_online_weight_update:
+                self.validate_external_weights_ready()
+            if len(self.layers) == 0:
+                self._weights_materialized = True
+                return
+            dev = self.layers[0].hc_attn_fn.device
+            if dev.type != 'meta':
+                self._weights_materialized = True
+            if dev.type != 'cuda':
+                return
+            args = self.args
+            if (
+                not self.enable_deterministic
+                and warmup_shifted_mhc_5120 is not None
+                and not self._shifted_mhc_warmed
+                and can_use_shifted_mhc_5120(1, args.hc_mult, args.dim, args.hc_sinkhorn_iters, self.dtype, dev)
+            ):
+                warmup_shifted_mhc_5120(dev, rms_norm_eps=args.norm_eps, hc_eps=args.hc_eps)
+                self._shifted_mhc_warmed = True
+            if self.engram_layout is not None:
+                self._ensure_engram_stream(dev)
+        finally:
+            self._in_online_weight_update = False
+
+    def _maybe_mark_auto_quantized_scale(self, name: str, weight: torch.Tensor, param: nn.Parameter) -> None:
+        """Track synthesized ``.scale`` keys for BF16 auto-quant and invalidate them if overwritten by raw FP8."""
+        if not self._is_quantized() or not name.endswith('.weight') or weight.device.type == 'meta':
+            return
+        if param.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2):
+            return
+        scale_name = name[:-7] + '.scale'
+        if weight.dtype in _DENSE_FLOAT_DTYPES:
+            self._loaded_checkpoint_keys.add(scale_name)
+            self._auto_quantized_scale_keys.add(scale_name)
+        elif weight.dtype in (torch.float8_e4m3fn, torch.float8_e5m2) and scale_name in self._auto_quantized_scale_keys:
+            self._auto_quantized_scale_keys.discard(scale_name)
+            self._loaded_checkpoint_keys.discard(scale_name)
+
+    def _load_wo_a(self, name: str, weight: torch.Tensor, params_dict: dict[str, nn.Parameter]) -> None:
+        o_groups = self.args.o_groups
+        direct_dense = (
+            not self._is_quantized()
+            or (
+                name.endswith('.weight')
+                and weight.dtype in _DENSE_FLOAT_DTYPES
+                and weight.device.type != 'meta'
+                and weight.ndim == 2
+            )
+        )
+        if direct_dense:
+            if not name.endswith('.weight') or name not in params_dict:
+                raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+            param = params_dict[name]
+            expected_shape = (o_groups * param.size(2), param.size(1))
+            if weight.device.type != 'meta' and tuple(weight.shape) != expected_shape:
+                raise ValueError(
+                    f'Invalid dense wo_a weight shape for {name}: '
+                    f'expected {expected_shape}, got {tuple(weight.shape)}.'
+                )
+            if self._is_quantized():
+                scale_name = name[:-7] + '.scale'
+                if scale_name in self._load_buffers:
+                    raise ValueError(
+                        f'Conflicting dense wo_a weight {name} received after pending scale {scale_name}.'
+                    )
+                self._loaded_checkpoint_keys.add(scale_name)
+                self._auto_quantized_scale_keys.add(scale_name)
+            grouped = weight.view(o_groups, param.size(2), param.size(1)).transpose(-1, -2)
+            load_weight(param, grouped)
+            layer_match = _LAYER_PREFIX_RE.match(name)
+            if layer_match is not None:
+                wo_a_mod = self.layers[int(layer_match.group(1))].attn.wo_a
+                if isinstance(wo_a_mod, V41GroupedWoA) and param is wo_a_mod.weight:
+                    wo_a_mod.clear_canonical_fp8()
+            return
+
+        if name.endswith('.weight'):
+            if weight.device.type != 'meta' and weight.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2):
+                raise ValueError(f'Unsupported quantized wo_a weight dtype {weight.dtype} for {name}.')
+            weight_name = name
+            scale_name = name[:-7] + '.scale'
+            if scale_name in self._auto_quantized_scale_keys:
+                self._auto_quantized_scale_keys.discard(scale_name)
+                self._loaded_checkpoint_keys.discard(scale_name)
+        elif name.endswith('.scale'):
+            scale_name = name
+            weight_name = name[:-6] + '.weight'
+        else:
+            raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+
+        if weight_name not in params_dict:
+            raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+
+        partner_name = scale_name if name == weight_name else weight_name
+        if partner_name not in self._load_buffers:
+            # Clone so a cross-bucket slice never pins an entire FlattenedTensorBucket.
+            self._load_buffers[name] = weight.clone()
+            return
+        partner = self._load_buffers.pop(partner_name)
+        w_tensor, s_tensor = (weight, partner) if name == weight_name else (partner, weight)
+        world_size, rank = get_tp_world_rank('attn')
+        dequantized = _dequantize_wo_a_shard(w_tensor, s_tensor, world_size=world_size, rank=rank)
+        local_groups = o_groups // world_size
+        grouped = dequantized.view(local_groups, -1, dequantized.size(-1)).transpose(-1, -2)
+        if world_size == 1:
+            load_weight(params_dict[weight_name], grouped)
+        else:
+            params_dict[weight_name].data.copy_(grouped)
+        layer_match = _LAYER_PREFIX_RE.match(weight_name)
+        if layer_match is not None and w_tensor.device.type != 'meta':
+            wo_a_mod = self.layers[int(layer_match.group(1))].attn.wo_a
+            if (
+                isinstance(wo_a_mod, V41GroupedWoA)
+                and params_dict[weight_name] is wo_a_mod.weight
+                and local_groups == wo_a_mod.batch
+            ):
+                if w_tensor.dtype == torch.float8_e4m3fn:
+                    block_m = w_tensor.size(0) // s_tensor.size(0)
+                    block_n = w_tensor.size(1) // s_tensor.size(1)
+                    if world_size > 1:
+                        w_shard = w_tensor.chunk(world_size, dim=0)[rank].contiguous()
+                        s_shard = s_tensor.chunk(world_size, dim=0)[rank].contiguous()
+                    else:
+                        w_shard = w_tensor
+                        s_shard = s_tensor
+                    wo_a_mod.set_canonical_fp8(w_shard, s_shard, block_size=(block_m, block_n))
+                else:
+                    wo_a_mod.clear_canonical_fp8()
+
+    def _load_weights_attn(self, name: str, weight: torch.Tensor, params_dict: dict[str, nn.Parameter]) -> None:
+        if '.wo_a.' in name:
+            self._load_wo_a(name, weight, params_dict)
+            return
+        target_name = name[:-6] + '.weight_scale_inv' if name.endswith('.scale') else name
+        for param_name, shard_name, shard_id in _STACKED_ATTN_MAPPING:
+            if shard_name in target_name:
+                mapped = target_name.replace(shard_name, param_name)
+                if mapped not in params_dict:
+                    raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+                param = params_dict[mapped]
+                load_weight(param, weight, shard_id=shard_id)
+                self._maybe_mark_auto_quantized_scale(name, weight, param)
+                return
+        if target_name not in params_dict:
+            raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+        param = params_dict[target_name]
+        load_weight(param, weight)
+        self._maybe_mark_auto_quantized_scale(name, weight, param)
+
+    def _load_weights_ffn(self, name: str, weight: torch.Tensor, params_dict: dict[str, nn.Parameter]) -> None:
+        if '.shared_experts.' in name:
+            target_name = name[:-6] + '.weight_scale_inv' if name.endswith('.scale') else name
+            for param_name, shard_name, shard_id in _STACKED_SHARED_EXPERT_MAPPING:
+                if shard_name in target_name:
+                    mapped = target_name.replace(shard_name, param_name)
+                    if mapped not in params_dict:
+                        raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+                    param = params_dict[mapped]
+                    load_weight(param, weight, shard_id=shard_id)
+                    self._maybe_mark_auto_quantized_scale(name, weight, param)
+                    return
+            if target_name not in params_dict:
+                raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+            param = params_dict[target_name]
+            load_weight(param, weight)
+            self._maybe_mark_auto_quantized_scale(name, weight, param)
+            return
+
+        mapped_expert = _map_v41_expert_param_name(name)
+        if mapped_expert is not None:
+            param_name, expert_id, shard_id = mapped_expert
+            if not (0 <= expert_id < self.args.n_routed_experts) or param_name not in params_dict:
+                raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+            load_weight(params_dict[param_name], weight, expert_id=expert_id, shard_id=shard_id)
+            return
+
+        if name not in params_dict:
+            raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+        load_weight(params_dict[name], weight)
+
+    def _load_weights_engram(self, name: str, weight: torch.Tensor, params_dict: dict[str, nn.Parameter]) -> None:
+        target_name = name[:-6] + '.weight_scale_inv' if name.endswith('.scale') else name
+        if target_name not in params_dict:
+            raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+        param = params_dict[target_name]
+        load_weight(param, weight)
+        self._maybe_mark_auto_quantized_scale(name, weight, param)
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+        """Strictly load Pass-1 checkpoint weights (no ``model.`` prefix)."""
+        for layer in self.layers:
+            layer._updated_since_load = False
+        params_dict = dict(self.named_parameters())
+        for name, loaded_weight in weights:
+            if name in self._engram_embed_names:
+                if not self._in_online_weight_update:
+                    continue
+                match = _LAYER_PREFIX_RE.match(name)
+                if match is None:
+                    raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+                layer = self.layers[int(match.group(1))]
+                if layer.engram is None:
+                    raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+                layer.engram.load_online_embed_tensor(name, loaded_weight)
+                self._loaded_external_keys.add(name)
+                continue
+            if self.is_unused_checkpoint_weight(name):
+                continue
+            if name.startswith(_VISION_PREFIXES) or name in _IMAGE_EXACT_KEYS:
+                if name not in params_dict:
+                    raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+                load_weight(params_dict[name], loaded_weight)
+            elif '.ffn.' in name:
+                self._load_weights_ffn(name, loaded_weight, params_dict)
+            elif '.attn.' in name:
+                self._load_weights_attn(name, loaded_weight, params_dict)
+            elif '.engram.' in name:
+                self._load_weights_engram(name, loaded_weight, params_dict)
+            else:
+                if name not in params_dict:
+                    raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+                load_weight(params_dict[name], loaded_weight)
+            self._loaded_checkpoint_keys.add(name)
+            self._auto_quantized_scale_keys.discard(name)

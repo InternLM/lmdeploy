@@ -111,10 +111,12 @@ def _get_weight_path(model_path: str, weight_type: str):
     return weight_path, weight_name
 
 
-def _get_safetensors_weights_iterator(file: str, prefix: str):
+def _get_safetensors_weights_iterator(file: str, prefix: str, is_unused=None):
     """Get safeternsors weights iterator."""
     with safe_open(file, framework='pt') as f:
         for name in f.keys():
+            if is_unused is not None and is_unused(name):
+                continue
             param = f.get_tensor(name)
             if prefix is not None:
                 name = f'{prefix}{name}'
@@ -166,10 +168,10 @@ class ModelWeightLoader:
             path, _ = _get_weight_path(model_path, weight_type)
             return (path, )
 
-    def _get_weights_iterator(self, path: str):
+    def _get_weights_iterator(self, path: str, is_unused=None):
         """Get weights iterator."""
         if self._weight_type == 'safetensors':
-            weights_iterator = _get_safetensors_weights_iterator(path, self._prefix)
+            weights_iterator = _get_safetensors_weights_iterator(path, self._prefix, is_unused=is_unused)
         else:
             weights_iterator = _get_pt_weights_iterator(path, self._prefix)
         return weights_iterator
@@ -213,15 +215,24 @@ class ModelWeightLoader:
             if getattr(mod, '_is_dummy_mod', False):
                 dummy_prefix.append(f'{name}.')
 
+        is_unused = getattr(model, 'is_unused_checkpoint_weight', None)
+        if is_unused is not None and self._is_sharded and self._weight_type == 'safetensors':
+            weight_map = _get_weight_map(self.model_path, 'safetensors')
+            used_shards = {weight_map[name] for name in weight_map if not is_unused(name)}
+            paths = tuple(f'{self.model_path}/{name}' for name in used_shards)
+
         paths = sorted(paths)
         if _envs.random_load_weight:
             np.random.shuffle(paths)
         for path in tqdm(paths, desc='Loading weights from safetensors', disable=disable_tqdm):
-            weights_iterator = self._get_weights_iterator(path)
+            weights_iterator = self._get_weights_iterator(path, is_unused=is_unused)
             weights_iterator = self._rename_weights_iterator(weights_iterator, model)
             if len(dummy_prefix) > 0:
                 weights_iterator = self._skip_dummy_iterator(weights_iterator, dummy_prefix)
             model.load_weights(weights_iterator)
+        load_ext = getattr(model, 'load_external_weights', None)
+        if load_ext is not None:
+            load_ext(self.model_path, runai_uri=self._runai_uri, device=device, runai_config=runai_config)
         if device is not None:
             model.to(device)
 
@@ -295,6 +306,9 @@ class ModelWeightLoader:
                     detail = f'expected {files[0]} to exist and contain the model weights'
                 raise RuntimeError(f'Failed to load S3 safetensors for {self._runai_uri}; {detail}.') from exc
             logger.info('Run:ai processed %d checkpoint bytes from %d files.', streamer.total_size, len(files))
+        load_ext = getattr(model, 'load_external_weights', None)
+        if load_ext is not None:
+            load_ext(self.model_path, runai_uri=self._runai_uri, device=device, runai_config=runai_config)
         if device is not None:
             model.to(device)
 

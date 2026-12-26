@@ -235,7 +235,14 @@ class HuggingFaceTokenizer:
         Returns:
             list[int]: token ids.
         """
-        encoded = self.model.encode(s, add_special_tokens=add_special_tokens, **kwargs)
+        if hasattr(s, 'special_spans'):
+            from lmdeploy.deepseek_v41_encoding import _Prompt, tokenize_prompt
+            if isinstance(s, _Prompt):
+                encoded = tokenize_prompt(s, self.model)
+            else:
+                encoded = self.model.encode(s, add_special_tokens=add_special_tokens, **kwargs)
+        else:
+            encoded = self.model.encode(s, add_special_tokens=add_special_tokens, **kwargs)
         if not add_bos:
             # in the middle of a session
             if len(encoded) and encoded[0] == self.bos_token_id:

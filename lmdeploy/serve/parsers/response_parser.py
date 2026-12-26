@@ -368,7 +368,7 @@ class BaseResponseParser(ResponseParser):
             else:
                 logger.warning(
                     '`enable_thinking` in `chat_template_kwargs` will override the value in request.')
-        if request.reasoning_effort in ('high', 'max'):
+        if request.reasoning_effort is not None:
             chat_template_kwargs.setdefault('reasoning_effort', request.reasoning_effort)
         return chat_template_kwargs
 
@@ -392,12 +392,19 @@ class BaseResponseParser(ResponseParser):
             template_kwargs['enable_thinking'] = False
             if 'thinking' in template_kwargs:
                 template_kwargs['thinking'] = False
+            if 'thinking_mode' in template_kwargs:
+                template_kwargs['thinking_mode'] = 'chat'
             request = request.model_copy(update={'chat_template_kwargs': template_kwargs})
         self._kwargs = type(self).chat_template_kwargs_from_request(request)
         self.enable_thinking: bool | None = self._kwargs.get(
             'enable_thinking', self._kwargs.get('thinking', None))
         if self._kwargs.get('thinking') is True:
             self.enable_thinking = True
+        thinking_mode = self._kwargs.get('thinking_mode')
+        if thinking_mode == 'thinking':
+            self.enable_thinking = True
+        elif thinking_mode == 'chat':
+            self.enable_thinking = False
         self.reasoning_parser: ReasoningParser | None = rcls(**self._kwargs) if rcls else None
         self.tool_parser: ToolParser | None = tcls() if tcls else None
         self.reasoning_enabled = bool(
