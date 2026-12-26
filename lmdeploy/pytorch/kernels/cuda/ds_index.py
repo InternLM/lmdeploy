@@ -160,11 +160,31 @@ def fp8_index(q: torch.Tensor,
     use_raw_causal_seqlen = raw_k_seqlens is not None
     if use_raw_causal_seqlen:
         assert raw_k_seqlens.dim() == 1
-        assert raw_k_seqlens.numel() == batch_size
     is_decoding = batch_size == cum_seqlen
     if max_k_seqlen is None:
         max_num_blocks = k_cache.size(0)
         max_k_seqlen = max_num_blocks * block_size
+
+    if (
+        cum_seqlen == 0
+        or batch_size == 0
+        or max_k_seqlen == 0
+        or q.numel() == 0
+        or q_s.numel() == 0
+        or k_cache.numel() == 0
+        or k_s_cache.numel() == 0
+        or cu_seqlen_q.numel() <= batch_size
+        or block_offset.numel() == 0
+        or (use_raw_causal_seqlen and raw_k_seqlens.numel() == 0)
+    ):
+        out = q.new_zeros((cum_seqlen, max_k_seqlen), dtype=torch.float32)
+        if return_row_k_seqlens:
+            row_k_seqlens = torch.zeros((cum_seqlen, ), dtype=torch.int32, device=q.device)
+            return out, row_k_seqlens
+        return out
+
+    if use_raw_causal_seqlen:
+        assert raw_k_seqlens.numel() == batch_size
 
     # max q seqlen
     if is_decoding:
