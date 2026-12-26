@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Sequence
-from functools import partial
+from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -710,6 +710,12 @@ class Glm5NextQKVConv1d(nn.Module):
                                       dtype=target.dtype))
 
 
+@lru_cache
+def _gate_projection_stream(device: torch.device):
+    """Share a capture stream across GLM layers on the same CUDA device."""
+    return torch.cuda.Stream(device=device)
+
+
 class Glm5NextLinearAttention(nn.Module):
     """GLM-5.3 Kimi Delta Attention projections and backend dispatch."""
 
@@ -847,19 +853,48 @@ class Glm5NextLinearAttention(nn.Module):
             torch.cat(weights, out=self._beta_fg_weight)
 
     def _project_beta_gates(self, x: torch.Tensor, is_decoding: bool):
+        # Include all 16 requests x 6 verification positions on SM90.
         if (is_decoding and self._beta_fg_weight is not None and x.dtype == torch.bfloat16
-                and 0 < x.numel() // self.hidden_size <= 32
+                and 0 < x.numel() // self.hidden_size <= 96
                 and not self.b_proj.lora_adapters and not self.fg_a_proj.lora_adapters):
             merged = F.linear(x, self._beta_fg_weight)
             return merged.split((self.local_num_heads, 2 * self.head_dim), dim=-1)
         return self.b_proj(x), self.fg_a_proj(x)
 
+    def _project_inputs(self, x: torch.Tensor, is_decoding: bool):
+        # The packed weight already restricts this to non-deterministic SM90
+        # BF16. Keep stream management out of eager execution and TP collectives.
+        if (is_decoding and self._beta_fg_weight is not None and x.is_cuda
+                and x.dtype == torch.bfloat16 and torch.cuda.is_current_stream_capturing()
+                and self.num_heads == self.local_num_heads == 64 and self.head_dim == 128
+                and self.hidden_size == 4096 and 0 < x.numel() // self.hidden_size <= 96
+                and not any(p.lora_adapters for p in (self.qkv_proj, self.b_proj, self.fg_a_proj,
+                                                      self.f_b_proj, self.g_b_proj))):
+            main = torch.cuda.current_stream(x.device)
+            gates = _gate_projection_stream(x.device)
+            gates.wait_stream(main)
+            x.record_stream(gates)
+            # Queue the small projections first. Launching QKV first can
+            # leave the gate kernels waiting for the large GEMM to finish.
+            with torch.cuda.stream(gates):
+                beta, fg = self._project_beta_gates(x, True)
+                raw, norm = self.fg_b_proj(fg)
+                beta = beta.contiguous()
+            qkv = self.qkv_proj(x)
+            main.wait_stream(gates)
+            for value in (beta, raw, norm):
+                value.record_stream(main)
+            return qkv, beta, raw, norm
+
+        qkv = self.qkv_proj(x)
+        beta, fg = self._project_beta_gates(x, is_decoding)
+        raw, norm = self.fg_b_proj(fg)
+        return qkv, beta, raw, norm
+
     def forward(self, hidden_states: torch.Tensor,
                 past_key_value: Sequence[torch.Tensor],
                 kda_metadata: GatedDeltaMeta) -> torch.Tensor:
-        mixed_qkv = self.qkv_proj(hidden_states)
-        raw_beta, fg_a = self._project_beta_gates(hidden_states, kda_metadata.is_decoding)
-        raw_gate, norm_gate = self.fg_b_proj(fg_a)
+        mixed_qkv, raw_beta, raw_gate, norm_gate = self._project_inputs(hidden_states, kda_metadata.is_decoding)
 
         if isinstance(past_key_value, GatedDeltaReplayState):
             conv_state, recurrent_state = None, past_key_value
