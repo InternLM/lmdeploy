@@ -148,6 +148,8 @@ def register(router: APIRouter, server_context) -> None:
             prompt = [dict(role='user', content=[text_input] + image_input)]
             input_ids = None
 
+        if isinstance(request.stop, str):
+            request.stop = [request.stop]
         gen_logprobs = (request.top_logprobs_num or 1) if request.return_logprob else None
         gen_config = build_serving_generation_config(
             request,
