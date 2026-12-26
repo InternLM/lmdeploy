@@ -64,7 +64,7 @@ class FunctionDispatcher:
         self.func_name = func_name
         self.dispatched_func = self.load_and_call
         self.device_manager.register_context_callback(self.device_callback)
-        self.device_map = {'cuda': 'cuda', 'ascend': 'ascend', 'maca': 'dlinfer', 'camb': 'dlinfer'}
+        self.device_map = {'cuda': 'cuda', 'ascend': 'ascend', 'maca': 'maca', 'camb': 'dlinfer'}
 
     def device_callback(self, context: DeviceContext):
         """Device context callback."""

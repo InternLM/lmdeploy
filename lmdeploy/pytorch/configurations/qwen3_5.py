@@ -91,6 +91,9 @@ class Qwen3_5ModelConfigBuilder(AutoModelConfigBuilder):
         if device_type == 'ascend':
             from lmdeploy.pytorch.backends.ascend.model_config import configure_qwen3_5_states
             configure_qwen3_5_states(cfg, text_config, tp, num_spec_tokens, dtype)
+        elif device_type == 'maca':
+            from lmdeploy.pytorch.backends.maca.model_config import configure_qwen3_5_states
+            configure_qwen3_5_states(cfg, text_config, tp, num_spec_tokens, dtype)
         cfg.is_gated_delta = True
         cfg.check_env_func = _check_env_qwen3_next
         configure_gdn_replayssm(
@@ -109,6 +112,8 @@ class Qwen3_5ModelConfigBuilder(AutoModelConfigBuilder):
         # for spec
         if device_type == 'ascend' and spec_method is not None:
             assert spec_method == 'qwen3_5_mtp', 'Ascend Qwen3.5 supports qwen3_5_mtp.'
+        if device_type == 'maca' and spec_method is not None:
+            raise NotImplementedError('MACA Qwen3.5 speculative decoding is not supported yet.')
         if spec_method is not None:
             assert spec_method in ['qwen3_5_mtp', 'dflash', 'dspark']
             cfg.model_paradigm = 'ar_spec'

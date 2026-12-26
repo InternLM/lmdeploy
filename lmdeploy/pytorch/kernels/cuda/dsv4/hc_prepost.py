@@ -193,6 +193,8 @@ def hc_post_expand(
     comb: torch.Tensor,
     hc_mult: int,
     out_fp32: torch.Tensor | None = None,
+    *,
+    block_d: int | None = None,
 ) -> torch.Tensor:
     """Expand DeepSeek-V4 HC states from ``[..., dim]`` to ``[..., hc,
     dim]``."""
@@ -210,11 +212,11 @@ def hc_post_expand(
     comb = comb.reshape(-1, hc_mult, hc_mult)
     out = out.reshape(-1, hc_mult, dim)
     n_rows = x.size(0)
-    block_d = _get_block_d(dim)
-    # Large prefills have enough independent rows; use wider memory tiles to
-    # reduce CTA count while retaining the same per-element accumulation.
-    if hc_mult == 4 and n_rows >= 128:
-        block_d = min(triton.next_power_of_2(dim), 1024)
+    if block_d is None:
+        block_d = _get_block_d(dim)
+        # Large prefills have enough independent rows to use wider tiles.
+        if hc_mult == 4 and n_rows >= 128:
+            block_d = min(triton.next_power_of_2(dim), 1024)
     grid = (n_rows * hc_mult, triton.cdiv(dim, block_d))
     _hc_post_expand_kernel[grid](
         x,

@@ -163,6 +163,7 @@ class BatchedOutputs:
     ssm_state_access_id: int | None = None
     pd_state_ids: torch.Tensor | None = None
     dp_schedule_round: int | None = None
+    pd_forward_id: int | None = None
 
     @classmethod
     def connector_only(cls, output: KVConnectorOutput | None) -> 'BatchedOutputs':
@@ -1001,9 +1002,10 @@ class BaseModelAgent:
     ):
         """Prepare prefill inputs."""
 
-        if delta is not None:
-            # update decoding inputs with delta
-            # for second round chat
+        # delta shrinks the retained decoding state of the previous turn; skip
+        # when no state exists (a chunked prefill can be aborted before the
+        # first merge_prefill, leaving a delta but nothing to reindex).
+        if delta is not None and self.step_inputs.model_inputs is not None:
             self.step_inputs.reindex(delta)
 
         if inputs.is_first_chunk:
@@ -1206,6 +1208,7 @@ class BaseModelAgent:
         dp = dist_config.dp
         need_update_inputs = False
         ssm_state_access_id = cache_inputs.ssm_state_access_id if cache_inputs is not None else None
+        pd_forward_id = cache_inputs.pd_forward_id if cache_inputs is not None else None
         if ssm_state_access_id is not None and inputs is None and delta is None:
             raise ValueError('Compact access completion requires model work, not a connector-only step.')
         # Connector metadata can describe either work for this forward or a
@@ -1335,9 +1338,11 @@ class BaseModelAgent:
                 output.all_routed_experts = all_routed_experts
             else:
                 output = BatchedOutputs(next_token_ids=None, stopped=None)
-            if self.need_output or connector_output is not None or ssm_state_access_id is not None:
+            if (self.need_output or connector_output is not None or ssm_state_access_id is not None
+                    or pd_forward_id is not None):
                 output.kv_connector_output = connector_output
                 output.ssm_state_access_id = ssm_state_access_id
+                output.pd_forward_id = pd_forward_id
                 self._push_output(output)
             if inputs.is_chunk and not inputs.is_last_chunk:
                 self._prev_chunk_output = {'model_metas': model_metas}
@@ -1416,11 +1421,13 @@ class BaseModelAgent:
         # envelope so the executor can wait for all-rank completion.
         connector_output = finish_kv_connector_step(self.kv_connector, connector_step)
         pd_export = cache_inputs is not None and cache_inputs.pd_export
-        if batched_output is None and (connector_output is not None or ssm_state_access_id is not None or pd_export):
+        if batched_output is None and (connector_output is not None or ssm_state_access_id is not None or pd_export
+                                       or pd_forward_id is not None):
             batched_output = BatchedOutputs(next_token_ids=None, stopped=None)
         if batched_output is not None:
             batched_output.kv_connector_output = connector_output
             batched_output.ssm_state_access_id = ssm_state_access_id
+            batched_output.pd_forward_id = pd_forward_id
             if pd_export:
                 ids = (inputs.ssm_state_meta.output_state_ids[:, 0] if inputs.ssm_state_meta is not None
                        else torch.empty(0, dtype=torch.long, device=self.device))
@@ -2331,10 +2338,11 @@ class BaseModelAgent:
                     self._update_params_ipc_event.record()
 
             if request.finished:
-                for m in filter(None, [model, spec_model]):
-                    process_weights_after_loading(m)
-
-                    torch.cuda.synchronize()
+                try:
+                    for m in filter(None, [model, spec_model]):
+                        process_weights_after_loading(m)
+                        torch.cuda.synchronize()
+                finally:
                     self._update_params_ipc_event = None
                     self._update_params_ipc_tensor = None
 
@@ -2479,7 +2487,6 @@ class BaseModelAgent:
         extra = self.cache_config.kv_transfer_config.kv_connector_extra_config
         return bool(weight_version) and extra.get('weight_version') == weight_version
 
-    @torch.inference_mode()
     async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
         if self.memdecode_agent is not None:
@@ -2493,39 +2500,41 @@ class BaseModelAgent:
         self.state.is_sleeping = True
         if self.dist_config.dp > 1:
             await self.state.to_sleep.wait()
-        device = 'cpu' if level == 1 else 'meta'
-        # Stop producers of GPU work and wait for queued work before closing the
-        # connector threads that still reference registered cache addresses.
-        self.shutdown_kv_connector()
-        self._close_pd_runtime()
-        if weight_version is None:
-            self._advance_rl_store_weight_version(reason='sleep')
-        self.cache_engine = None
-        self.pd_runtime = None
-        self.state_cache_engine = None
-        self.reset_graph_runner()
-        model = self.patched_model.get_model()
-        spec_model = self.spec_agent.get_model()
-        # Nonblocking D2H uses pinned host allocations. Their power-of-two
-        # rounding can exceed host capacity for the full GLM DFlash2 pair even
-        # when exact parameter bytes fit. This delivery uses pageable offload;
-        # the existing path for other models and level-2 meta moves is unchanged.
-        non_blocking = not (level == 1 and getattr(spec_model, 'prefer_pageable_cpu_offload', False))
-        model.to(device=device, non_blocking=non_blocking)
-        if spec_model is not None:
-            self.spec_agent.cache_engine = None
-            spec_model.to(device=device, non_blocking=non_blocking)
+        # Inference mode is thread-local, so enter it only after the last await.
+        with torch.inference_mode():
+            device = 'cpu' if level == 1 else 'meta'
+            # Stop producers of GPU work and wait for queued work before closing the
+            # connector threads that still reference registered cache addresses.
+            self.shutdown_kv_connector()
+            self._close_pd_runtime()
+            if weight_version is None:
+                self._advance_rl_store_weight_version(reason='sleep')
+            self.cache_engine = None
+            self.pd_runtime = None
+            self.state_cache_engine = None
+            self.reset_graph_runner()
+            model = self.patched_model.get_model()
+            spec_model = self.spec_agent.get_model()
+            # Nonblocking D2H uses pinned host allocations. Their power-of-two
+            # rounding can exceed host capacity for the full GLM DFlash2 pair even
+            # when exact parameter bytes fit. This delivery uses pageable offload;
+            # the existing path for other models and level-2 meta moves is unchanged.
+            non_blocking = not (level == 1 and getattr(spec_model, 'prefer_pageable_cpu_offload', False))
+            model.to(device=device, non_blocking=non_blocking)
+            if spec_model is not None:
+                self.spec_agent.cache_engine = None
+                spec_model.to(device=device, non_blocking=non_blocking)
 
-        torch.cuda.synchronize()
-        mega_moe = getattr(model, 'mega_moe', None)
-        if mega_moe is not None:
-            mega_moe.release_workspaces()
-        self.reset_runtime_state()
-        # force clean _update_params_ipc tensor and event after all gpu jobs done
-        self._update_params_ipc_tensor = None
-        self._update_params_ipc_event = None
-        torch.cuda.empty_cache()
-        self.state.to_sleep.clear()
+            torch.cuda.synchronize()
+            mega_moe = getattr(model, 'mega_moe', None)
+            if mega_moe is not None:
+                mega_moe.release_workspaces()
+            self.reset_runtime_state()
+            # force clean _update_params_ipc tensor and event after all gpu jobs done
+            self._update_params_ipc_tensor = None
+            self._update_params_ipc_event = None
+            torch.cuda.empty_cache()
+            self.state.to_sleep.clear()
 
     def _rebuild_models_after_level2_sleep(self):
         """Rebuild models, cache bindings, and graph runners in that order."""

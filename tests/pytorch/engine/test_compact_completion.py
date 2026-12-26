@@ -82,6 +82,21 @@ def test_ray_returns_compact_identity_only_after_every_worker(ray_class, connect
         assert result.kv_connector_output is None
 
 
+@pytest.mark.parametrize('other', [None, 5, 6])
+def test_pd_forward_requires_matching_rank_events_without_compact_state(ray_class, other):
+    packet = CacheCheckpointInputs(pd_forward_id=5)
+    assert packet.to_device('meta').pd_forward_id == 5
+    outputs = [BatchedOutputs(torch.tensor([1]), torch.tensor([False]), pd_forward_id=5),
+               BatchedOutputs(None, None, pd_forward_id=other)]
+    executor = _executor(ray_class, outputs, connector=True, access_id=None)
+    if other == 5:
+        assert asyncio.run(executor.get_output_async()).pd_forward_id == 5
+    else:
+        with pytest.raises(RuntimeError, match='PD forward completion'):
+            asyncio.run(executor.get_output_async())
+    assert [worker.calls for worker in executor.workers] == [1, 1]
+
+
 @pytest.mark.parametrize('second', [None, 6, 8, 'failure'])
 def test_ray_rejects_missing_stale_future_or_failed_worker_completion(ray_class, second):
     output = (RuntimeError('worker failed') if second == 'failure'
@@ -136,7 +151,8 @@ def test_legacy_mp_dispatch_uses_constructor_validated_mode():
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason='requires two allowed GPUs')
 @pytest.mark.parametrize('slow_rank', [0, 1])
-def test_real_two_gpu_events_prevent_owner_recycling_before_all_shards(ray_class, slow_rank):
+@pytest.mark.parametrize('pd_id', [None, 19])
+def test_real_two_gpu_events_prevent_owner_recycling_before_all_shards(ray_class, slow_rank, pd_id):
     from lmdeploy.pytorch.config import SSMStateCapacity
     from lmdeploy.pytorch.paging.compact_state import SSMStateManager
 
@@ -159,7 +175,7 @@ def test_real_two_gpu_events_prevent_owner_recycling_before_all_shards(ray_class
             pools.append(pool)
             streams.append(stream)
     executor = ray_class.__new__(ray_class)
-    executor._output_steps = deque([(False, access.access_id)])
+    executor._output_steps = deque([(pd_id is not None, access.access_id)])
     executor._kv_output_aggregator = KVConnectorOutputAggregator(2)
 
     async def run():
@@ -170,7 +186,8 @@ def test_real_two_gpu_events_prevent_owner_recycling_before_all_shards(ray_class
                 if rank == slow_rank:
                     torch.cuda._sleep(1_000_000_000)
                 pool[bank.unit_ids[0]].fill_(rank + 1)
-                agent._push_output(BatchedOutputs(None, None, ssm_state_access_id=access.access_id))
+                output = BatchedOutputs(None, None, ssm_state_access_id=access.access_id, pd_forward_id=pd_id)
+                agent._push_output(output)
                 completion_events.append(agent._out_que._queue[0][1])
 
         async def get_rank(rank):
@@ -186,6 +203,8 @@ def test_real_two_gpu_events_prevent_owner_recycling_before_all_shards(ray_class
         from lmdeploy.pytorch.engine.engine_loop import EngineLoop
         loop = EngineLoop.__new__(EngineLoop)
         loop.compact_state_manager = owner
+        retired = []
+        loop.scheduler = SimpleNamespace(sequence_lifecycle=SimpleNamespace(complete_pd_forward=retired.append))
         loop.executor = executor
         loop.inputs_maker = SimpleNamespace(update_running_seqs=lambda *_: None)
         loop.state_checkpoints = object()  # Legacy dispatch/unpin must not run.
@@ -198,17 +217,19 @@ def test_real_two_gpu_events_prevent_owner_recycling_before_all_shards(ray_class
 
         loop._prefetch_next_inputs = prefetch
         packet = dict(inputs=SimpleNamespace(ssm_prefill_meta=None), delta=None,
-                      cache_inputs=CacheCheckpointInputs(ssm_state_access_id=access.access_id))
+                      cache_inputs=CacheCheckpointInputs(ssm_state_access_id=access.access_id, pd_forward_id=pd_id))
         task = asyncio.create_task(loop._main_loop_get_outputs([], packet))
         await asyncio.wait_for(fast_done.wait(), timeout=10)
         assert not completion_events[slow_rank].query(), 'GPU delay must cover the fast rank completion'
         assert not task.done()
         assert not access.finished
+        assert not retired
         assert owner.get_num_free() == 0
         with pytest.raises(RuntimeError, match='complete state bank'):
             owner.allocate_bank()
         assert await asyncio.wait_for(task, timeout=10) == (None, None)
         assert delivered[0].ssm_state_access_id == access.access_id
+        assert retired == ([] if pd_id is None else [pd_id])
         assert all(event.query() for event in completion_events)
         assert access.finished  # Real engine-loop acknowledgment released it.
 
@@ -267,7 +288,7 @@ def test_engine_loop_matches_exact_access_and_preserves_prefetched_holds(result)
     assert owner.get_num_free() == owner.capacity.num_units - 1
 
 
-@pytest.mark.parametrize('connector', [False, True])
+@pytest.mark.parametrize('connector', [False, True, 'pd'])
 @pytest.mark.parametrize('access_id', [None, 7])
 def test_ray_dispatch_records_one_combined_completion_marker(monkeypatch, ray_class, connector, access_id):
     import lmdeploy.pytorch.engine.executor.ray_executor as module
@@ -286,12 +307,13 @@ def test_ray_dispatch_records_one_combined_completion_marker(monkeypatch, ray_cl
             return future
 
         executor.workers = [SimpleNamespace(forward_async=SimpleNamespace(remote=forward)) for _ in range(2)]
-        packet = dict(cache_inputs=CacheCheckpointInputs(ssm_state_access_id=access_id),
-                      kv_connector_metadata=object() if connector else None)
+        packet = dict(cache_inputs=CacheCheckpointInputs(ssm_state_access_id=access_id,
+                                                        pd_forward_id=1 if connector == 'pd' else None),
+                      kv_connector_metadata=object() if connector is True else None)
         await executor.forward_async(packet)
         await asyncio.gather(*executor._prev_out)
         assert sent == [packet, packet]
-        assert list(executor._output_steps) == [(connector, access_id)]
+        assert list(executor._output_steps) == [(bool(connector), access_id)]
 
     asyncio.run(run())
 

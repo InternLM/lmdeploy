@@ -677,8 +677,9 @@ class RayExecutor(ExecutorBase):
         ]
         cache_inputs = inputs.get('cache_inputs')
         access_id = cache_inputs.ssm_state_access_id if cache_inputs is not None else None
-        collect_ranks = inputs.get('kv_connector_metadata') is not None or (cache_inputs is not None
-                                                                            and cache_inputs.pd_export)
+        collect_ranks = (inputs.get('kv_connector_metadata') is not None
+                         or (cache_inputs is not None and (cache_inputs.pd_export
+                                                           or cache_inputs.pd_forward_id is not None)))
         self._output_steps.append((collect_ranks, access_id))
 
     async def get_output_async(self):
@@ -701,6 +702,8 @@ class RayExecutor(ExecutorBase):
         # owner identity only after every shard completes; dispatch RPCs and
         # leader-only D2H do not establish this condition.
         output = outputs[0]
+        if any(rank.pd_forward_id != output.pd_forward_id for rank in outputs):
+            raise RuntimeError('PD forward completion identity mismatch across workers.')
         if output.pd_state_ids is not None:
             output.pd_state_ids = torch.cat([rank.pd_state_ids for rank in outputs], dim=0)
         if connector_step:
@@ -825,9 +828,9 @@ class RayExecutor(ExecutorBase):
             if device_str == 'GPU':
                 runtime_env = dict()
                 runtime_env = _update_runtime_envs(runtime_env, include_runai=include_runai)
-                if self._needs_symm_mem_device_setup:
-                    # Symmetric-memory IPC needs peer GPUs to stay visible.
-                    # Keep the inherited visibility and bind each actor below.
+                if self._needs_symm_mem_device_setup or worker_kwargs.get('device_type') == 'maca':
+                    # Symmetric-memory IPC and MetaX MACA keep peer GPUs visible
+                    # and bind each actor to its Ray-assigned GPU below.
                     runtime_env['env_vars']['RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES'] = '1'
                 if self._cuda_peer_devices is not None:
                     runtime_env['env_vars'][WORKER_CUDA_PEERS] = self._cuda_peer_devices
@@ -874,7 +877,20 @@ class RayExecutor(ExecutorBase):
 
         elif device_str == 'ascend':
             self._init_ascend_distributed_environment(driver_ip)
-        elif device_str in ['camb', 'maca']:
+        elif device_str == 'maca':
+            self.workers = self._sort_workers(driver_ip, self.workers)
+            bindings = ray.get([
+                worker.set_assigned_cuda_device.remote()
+                for worker in self.workers
+            ])
+            device_keys = {
+                (binding['node_ip'], binding['current_device'])
+                for binding in bindings
+            }
+            if len(device_keys) != len(bindings):
+                raise RuntimeError('Ray MACA workers must bind unique GPU '
+                                   f'devices on each node, got: {bindings}')
+        elif device_str == 'camb':
             self.workers = self._sort_workers(driver_ip, self.workers)
             ray.get([worker.set_device.remote(idx) for idx, worker in enumerate(self.workers)])
         else:

@@ -9,6 +9,8 @@ from concurrent.futures import ThreadPoolExecutor
 from time import time
 from typing import TYPE_CHECKING
 
+import numpy as np
+
 from lmdeploy.pytorch.disagg.backend.backend import MIGRATION_BACKENDS
 from lmdeploy.pytorch.disagg.backend.base import MigrationBackendImpl
 from lmdeploy.pytorch.disagg.config import MigrationBackend, MooncakeEngineConfig
@@ -17,7 +19,12 @@ from lmdeploy.pytorch.disagg.conn.protocol import (
     DistServeKVTransferEndpointInfo,
     MigrationProtocol,
 )
-from lmdeploy.pytorch.disagg.messages import DistServeRegisterMRMessage, MigrationAssignment, PDTransferResult
+from lmdeploy.pytorch.disagg.messages import (
+    DistServeRegisterMRMessage,
+    MigrationAssignment,
+    PDTransferResult,
+    PoolRunAssignment,
+)
 from lmdeploy.utils import get_logger
 
 if TYPE_CHECKING:
@@ -173,6 +180,28 @@ class MooncakeTransferResources:
         self.local_kv_table.clear()
 
 
+def _expand_runs(task: PoolRunAssignment, local_size: int, remote_size: int):
+    """Build Mooncake offset arrays in run-major, then row-major order."""
+    # Check in Python integers before doing signed int64 byte arithmetic.
+    size = task.entry_bytes
+    limit = np.iinfo(np.int64).max
+    if (task.rows * task.local_entries * size > min(local_size, limit)
+            or task.rows * task.remote_entries * size > min(remote_size, limit)):
+        raise ValueError('PD transfer exceeds its registered allocation.')
+    try:
+        remote, local, count = np.asarray(task.runs.ranges, dtype=np.int64).T
+    except OverflowError as error:
+        raise ValueError('PD transfer exceeds its registered allocation.') from error
+    if (np.any(count <= 0) or np.any(local < 0) or np.any(remote < 0)
+            or np.any(local > task.local_entries - count) or np.any(remote > task.remote_entries - count)):
+        raise ValueError('PD transfer exceeds its registered allocation.')
+    row = np.arange(task.rows, dtype=np.int64)
+    local_offsets = (local[:, None] + row * task.local_entries) * size
+    remote_offsets = (remote[:, None] + row * task.remote_entries) * size
+    lengths = np.repeat(count * size, task.rows)
+    return local_offsets.ravel().tolist(), remote_offsets.ravel().tolist(), lengths.tolist()
+
+
 class MooncakeMigrationManagement:
     """Manage one peer connection using the worker's local resources."""
 
@@ -272,17 +301,28 @@ class MooncakeMigrationManagement:
         for task in assignment.batch:
             key = str(task.mr_key)
             local, remote = resources.local_kv_table[key], self.remote_kv_table[key]
-            if (task.source_offset < 0 or task.target_offset < 0 or task.length <= 0
-                    or task.source_offset + task.length > local['length']
-                    or task.target_offset + task.length > remote['length']):
-                raise ValueError('PD transfer exceeds its registered allocation.')
-            if not resources.has_drain_ticket:
-                local_addresses.append(local['addr'] + task.source_offset)
-                remote_addresses.append(remote['addr'] + task.target_offset)
-                lengths.append(task.length)
-            fragments.setdefault(key, []).append(task)
+            if isinstance(task, PoolRunAssignment):
+                src, dst, sizes = _expand_runs(task, local['length'], remote['length'])
+            else:
+                if (task.source_offset < 0 or task.target_offset < 0 or task.length <= 0
+                        or task.source_offset + task.length > local['length']
+                        or task.target_offset + task.length > remote['length']):
+                    raise ValueError('PD transfer exceeds its registered allocation.')
+                src, dst, sizes = [task.source_offset], [task.target_offset], [task.length]
+            if resources.has_drain_ticket:
+                if key in fragments:
+                    sources, targets, lengths_for_key = fragments[key]
+                    sources.extend(src)
+                    targets.extend(dst)
+                    lengths_for_key.extend(sizes)
+                else:
+                    fragments[key] = src, dst, sizes
+            else:
+                local_addresses.extend(local['addr'] + offset for offset in src)
+                remote_addresses.extend(remote['addr'] + offset for offset in dst)
+                lengths.extend(sizes)
         result = PDTransferResult(transfer_id=assignment.transfer_id, status='completed')
-        if not fragments:
+        if not assignment.batch:
             return result, None
         if assignment.deadline and time() >= assignment.deadline:
             return PDTransferResult(transfer_id=assignment.transfer_id, status='failed_drained',
@@ -298,9 +338,9 @@ class MooncakeMigrationManagement:
                     [resources.local_kv_table[k]['length'] for k in keys],
                     [self.remote_kv_table[k]['addr'] for k in keys],
                     [self.remote_kv_table[k]['length'] for k in keys],
-                    [[t.source_offset for t in fragments[k]] for k in keys],
-                    [[t.target_offset for t in fragments[k]] for k in keys],
-                    [[t.length for t in fragments[k]] for k in keys])
+                    [fragments[k][0] for k in keys],
+                    [fragments[k][1] for k in keys],
+                    [fragments[k][2] for k in keys])
                 resources.pending_tickets.add(ticket)
                 status = ticket.status.name.lower()
                 result.status = (status if status in ('completed', 'failed_drained') and ticket.drained

@@ -1,0 +1,16 @@
+causal_conv1d==1.5.4+metax3.10.3.3torch2.13
+flash-linear-attention==0.5.0+metax3.10.3.3torch2.13
+flash_attn==2.6.3+metax3.10.3.3torch2.13
+flash_attn_3==3.0.0+metax3.10.3.3torch2.13
+flash_mla==1.0.1+metax3.10.3.3torch2.13
+flashinfer==0.2.6+metax3.10.3.3torch2.13
+mcoplib==0.4.16+g5610668.maca3.10.0.27.torch2.13
+mctlassEx==0.1.1+metax3.10.3.3torch2.13
+rotary_emb==0.1+metax3.10.3.3torch2.13
+# Verified MetaX MACA mc3.10.3.1 + PyTorch 2.13 (Python 3.12) wheel constraints.
+# Install with:
+#   pip install --extra-index-url https://repos.metax-tech.com/r/maca-pypi/simple \
+#       -c requirements/maca_mc3_10_3_constraints.txt ...
+torch==2.13.0+metax3.10.3.3
+torchvision==0.25.0+metax3.10.3.3torch2.13
+triton==3.6.0+metax3.10.3.3torch2.13
