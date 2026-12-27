@@ -25,6 +25,8 @@ class PDWorkerRuntime:
         groups = dict(target=target.gpu_allocation.pools)
         plans = [target.block_cache_plan]
         if draft is not None:
+            if draft.block_cache_plan.kernel_blocks_per_logical_block != self.pages_per_block:
+                raise ValueError('PD target and draft need the same number of pages per logical block.')
             groups['draft'] = draft.gpu_allocation.pools
             plans.append(draft.block_cache_plan)
         if state.compact_plan is not None:
@@ -75,16 +77,14 @@ class PDWorkerRuntime:
             handoff = receive.handoff
             begin = perf_counter()
             try:
-                remote = self.remote_endpoints[receive.remote_engine_id]
+                remote = self.remote_endpoints.get(receive.remote_engine_id)
+                if remote is None:
+                    raise ValueError('PD peer is not connected.')
                 if handoff.cache_schema != self.schema or handoff.block_size != self.cache_config.block_size:
                     raise ValueError('PD handoff does not match the connected cache schema.')
                 compact = any(pool.group == 'state' for pool in self.pool_infos)
                 handoff.validate_state_layout(self.attn_tp, compact=compact)
-                pairs = receive.block_pairs
-                if self.pages_per_block != 1:
-                    pairs = [(src * self.pages_per_block + page, dst * self.pages_per_block + page)
-                             for src, dst in pairs for page in range(self.pages_per_block)]
-                groups = dict(target=pairs, draft=pairs)
+                groups = dict(target=receive.block_pairs, draft=receive.block_pairs)
                 if receive.state_id is not None:
                     groups['state'] = [(handoff.state_ids[self.tp_rank], receive.state_id)]
                 if receive.auxiliary_id is not None:
@@ -94,8 +94,8 @@ class PDWorkerRuntime:
                 for pool in self.pool_infos:
                     if pool.group not in groups:
                         raise ValueError(f'PD handoff is missing {pool.group} destinations.')
-                plan = build_cache_pool_assignments(self.pool_infos, remote.cache_pools, (),
-                                                    group_pairs=groups, pack_runs=True)
+                plan = build_cache_pool_assignments(self.pool_infos, remote.cache_pools, (), group_pairs=groups,
+                                                    kv_pages_per_block=self.pages_per_block, pack_runs=True)
             except (ValueError, RuntimeError) as error:
                 # No native I/O was submitted on this rank, so its destinations are safe to release.
                 results.append(PDTransferResult(transfer_id=handoff.transfer_id, status='failed_drained',

@@ -70,9 +70,10 @@ def build_cache_pool_assignments(
         local_pools: Sequence[DistServeCachePoolInfo], remote_pools: Sequence[DistServeCachePoolInfo],
         block_pairs: Sequence[tuple[int, int]], *,
         group_pairs: Mapping[str, Sequence[tuple[int, int]]] | None = None,
-        pack_runs: bool = False) -> list[AssignmentInstruct | PoolRunAssignment]:
+        kv_pages_per_block: int = 1, pack_runs: bool = False) -> list[AssignmentInstruct | PoolRunAssignment]:
     """Map source and target block entries into contiguous byte assignments.
 
+    Only target and draft runs are scaled by kv_pages_per_block.
     Without explicit group_pairs, both endpoints must contain only target cache pools. With pack_runs, fragmented pools
     are expanded in the transfer worker.
     """
@@ -83,6 +84,8 @@ def build_cache_pool_assignments(
         raise RuntimeError('PD non-target cache pools require explicit group_pairs.')
 
     pairs_by_group = group_pairs if group_pairs is not None else dict(target=block_pairs)
+    if kv_pages_per_block < 1:
+        raise ValueError('PD needs at least one page per KV block.')
     # A full handoff maps target and draft pools with the very same
     # sequence of admitted blocks. Share runs but check each distinct shape.
     shared_kv = pairs_by_group.get('draft') is pairs_by_group.get('target')
@@ -93,7 +96,8 @@ def build_cache_pool_assignments(
     for pool_id, (local, remote) in enumerate(zip(local_pools, remote_pools)):
         group = 'target' if shared_kv and local.group == 'draft' else local.group
         if group not in runs_by_group:
-            runs_by_group[group] = _paired_runs(pairs_by_group.get(group, ()))
+            scale = kv_pages_per_block if group in ('target', 'draft') else 1
+            runs_by_group[group] = _paired_runs(pairs_by_group.get(group, ()), scale)
         runs = runs_by_group[group]
         if not runs:
             continue
@@ -133,15 +137,19 @@ def build_cache_pool_assignments(
     return assignments
 
 
-def _paired_runs(pairs: Sequence[tuple[int, int]]) -> list[tuple[int, int, int]]:
-    """Coalesce indices before expanding layers or allocating descriptors."""
+def _paired_runs(pairs: Sequence[tuple[int, int]], scale: int) -> list[tuple[int, int, int]]:
+    """Coalesce runs contiguous at both ends, then convert their units."""
     runs = []
+    start_remote = start_local = count = 0
     for remote, local in pairs:
-        if runs and remote == runs[-1][0] + runs[-1][2] and local == runs[-1][1] + runs[-1][2]:
-            start_remote, start_local, count = runs[-1]
-            runs[-1] = (start_remote, start_local, count + 1)
-        else:
-            runs.append((int(remote), int(local), 1))
+        if count and remote == start_remote + count and local == start_local + count:
+            count += 1
+            continue
+        if count:
+            runs.append((start_remote * scale, start_local * scale, count * scale))
+        start_remote, start_local, count = int(remote), int(local), 1
+    if count:
+        runs.append((start_remote * scale, start_local * scale, count * scale))
     return runs
 
 

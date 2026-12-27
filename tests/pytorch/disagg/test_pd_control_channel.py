@@ -291,3 +291,44 @@ def test_cancelled_control_drops_pending_item_and_ignores_late_ack():
             await asyncio.wait_for(left.control('right', request('current')), 1)
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('local_tp,remote_tp', [(1, 2), (2, 1)])
+def test_pd_rejects_cross_tp_before_changing_peer(monkeypatch, local_tp, remote_tp):
+    monkeypatch.setattr(engine_conn.zmq.asyncio, 'Context', lambda *_: pytest.fail('opened a socket context'))
+    engine = SimpleNamespace(dist_config=SimpleNamespace(attn_tp=local_tp),
+                             scheduler=SimpleNamespace(pd_coordinator=SimpleNamespace(epoch='current')))
+    conn = EngineP2PConnection(engine)
+    request = SimpleNamespace(local_engine_id='here', remote_engine_id='there',
+                              local_engine_config=SimpleNamespace(engine_epoch='current', tp_size=local_tp),
+                              remote_engine_config=SimpleNamespace(engine_epoch='remote', tp_size=remote_tp))
+    with pytest.raises(ValueError, match='attention TP'):
+        conn.p2p_initialize(request)
+    assert not conn.p2p_conn_ctx and not conn.local_engine_id
+
+
+@pytest.mark.parametrize('tp,count', [(1, 2), (2, 1), (2, 0)])
+def test_pd_checks_endpoint_count_before_replacing_a_connection(tp, count):
+    conn = EngineP2PConnection(SimpleNamespace(dist_config=SimpleNamespace(attn_tp=tp)))
+    conn.cache_schema = 'schema'
+    conn._connected_addresses['peer'] = 'existing'
+    request = SimpleNamespace(remote_engine_id='peer', remote_engine_endpoint_info=SimpleNamespace(zmq_address='new'),
+                              remote_kvtransfer_endpoint_info=[None] * count)
+    with pytest.raises(ValueError, match='endpoint'):
+        conn.p2p_connect(request)
+    assert conn._connected_addresses['peer'] == 'existing'
+
+
+@pytest.mark.parametrize('version,schema', [(1, 'fixed'), (2, 'adaptive')])
+def test_pd_rejects_incompatible_second_tp_rank_before_reuse(version, schema):
+    conn = EngineP2PConnection(SimpleNamespace(dist_config=SimpleNamespace(attn_tp=2)))
+    conn.cache_schema = 'fixed'
+    conn._connected_addresses['peer'] = 'existing'
+    endpoints = [SimpleNamespace(version=2, cache_schema='fixed'),
+                 SimpleNamespace(version=version, cache_schema=schema)]
+    address = SimpleNamespace(zmq_address='existing')
+    request = SimpleNamespace(remote_engine_id='peer', remote_engine_endpoint_info=address,
+                              remote_kvtransfer_endpoint_info=endpoints)
+    with pytest.raises(ValueError, match='schema mismatch'):
+        conn.p2p_connect(request)
+    assert conn._connected_addresses['peer'] == 'existing'

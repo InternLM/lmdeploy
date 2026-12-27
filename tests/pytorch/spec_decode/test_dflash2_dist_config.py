@@ -213,28 +213,37 @@ def test_av_rejects_only_active_kv_transfer(monkeypatch, tmp_path, kv_config):
 def test_dflash2_pd_roles(monkeypatch, tmp_path, dp, tp, adaptive):
     from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig
     from lmdeploy.pytorch.backends.cuda import attention
-    from lmdeploy.pytorch.config import CacheConfig
+    from lmdeploy.pytorch.config import ModelConfig
     from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
-    from lmdeploy.pytorch.spec_decode import config as module
+    from lmdeploy.pytorch.engine.config_builder import ConfigBuilder
 
+    # Stub only checkpoint reads and the hardware capability query. Exercise
+    # production role propagation, topology resolution and DFlash2 validation.
     target, draft = pair()
-    draft.hf_config.head_dim = 128
-
-    def load(**kwargs):
-        validate_dflash2_dist_config(target, draft, kwargs['dist_config'])
-        return SimpleNamespace(model_config=draft, dist_config=kwargs['dist_config'])
-
-    monkeypatch.setattr(module.SpecDecodeConfig, 'from_config', load)
+    target.num_layers = 11
+    target.llm_config = SimpleNamespace(num_hidden_layers=45, hidden_size=4096, vocab_size=154880)
+    draft.hf_config = SimpleNamespace(
+        architectures=['DFlash2DraftModel'], head_dim=128, hidden_size=4096, vocab_size=154880, num_target_layers=45,
+        num_hidden_layers=5, layer_types=['sliding_attention'] * 5, sliding_window=1024, is_causal=False,
+        dflash_config=dict(block_size=8, target_layer_ids=[5, 14, 24, 33, 42], mask_token_id=154856,
+                           conv_kernel_size=2, conv_group_size=2, selector_rank=3, selector_top_k=8))
+    monkeypatch.setattr(ModelConfig, 'from_pretrained',
+                        lambda path, **kw: draft if kw['is_draft_model'] else target)
     monkeypatch.setattr(attention, '_enable_fa3', lambda *args: True)
     spec = SpeculativeConfig(method='dflash', model=str(tmp_path), num_speculative_tokens=7,
                              enable_adaptive_verification=adaptive)
-    dist = DistConfig(dp=dp, ep=8, tp=tp, mlp_tp=tp)
     for role in (EngineRole.Prefill, EngineRole.Decode):
-        engine = PytorchEngineConfig(dp=dp, ep=8, tp=tp, role=role, distributed_executor_backend='ray')
-        cache = CacheConfig(16, 64, 0, 8, role=role, migration_backend=MigrationBackend.Mooncake)
-        result = module.build_specdecode_config('target', spec, engine, cache, dist)
+        engine = PytorchEngineConfig(dp=dp, ep=8, tp=tp, dp_rank=dp - 1, role=role, distributed_executor_backend='ray',
+                                     moe_backend='deepgemm_mega_moe', migration_backend=MigrationBackend.Mooncake,
+                                     max_batch_size=16, enable_prefix_caching=True, prefix_cache_state_budget=16,
+                                     prefill_save_alignment=1024)
+        dist = ConfigBuilder.build_dist_config(engine)
+        cache = ConfigBuilder.build_cache_config(engine)
+        result = ConfigBuilder.build_specdecode_config('target', spec, engine, cache, dist)
         assert result.enable_adaptive_verification == adaptive
-        assert result.dist_config.attn_tp == tp
+        assert result.cache_config.role == role
+        assert result.dist_config == dist and dist.attn_tp == dist.mlp_tp == tp
+        assert dist.world_size == 8 and dist.dp_rank == dp - 1 and dist.moe_tp == 1
         cache.migration_backend = None
         with pytest.raises(ValueError, match='Mooncake TE'):
-            module.build_specdecode_config('target', spec, engine, cache, dist)
+            ConfigBuilder.build_specdecode_config('target', spec, engine, cache, dist)

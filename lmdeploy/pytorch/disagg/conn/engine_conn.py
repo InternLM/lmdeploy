@@ -78,6 +78,11 @@ class EngineP2PConnection:
 
         if init_request.local_engine_config.engine_epoch != self.engine.scheduler.pd_coordinator.epoch:
             raise ValueError('PD local engine incarnation has changed; refresh engine_info.')
+        local_tp = self.engine.dist_config.attn_tp
+        remote_tp = init_request.remote_engine_config.tp_size
+        if init_request.local_engine_config.tp_size != local_tp or remote_tp != local_tp:
+            raise ValueError(f'PD requires matching attention TP before connecting (local={local_tp}, '
+                             f'advertised={init_request.local_engine_config.tp_size}, remote={remote_tp}).')
         self.local_engine_id = init_request.local_engine_id
         peer = init_request.remote_engine_id
         identity = (peer, init_request.remote_engine_config.engine_epoch)
@@ -113,6 +118,15 @@ class EngineP2PConnection:
         return response
 
     def p2p_connect(self, conn_request: DistServeConnectionRequest):
+        # A v2 endpoint list describes one replica, independent of the DP rank.
+        # Reject a partial TP group before disconnecting a healthy peer.
+        endpoints = conn_request.remote_kvtransfer_endpoint_info
+        if self.cache_schema:
+            if len(endpoints) != self.engine.dist_config.attn_tp:
+                raise ValueError(f'PD expected {self.engine.dist_config.attn_tp} attention TP endpoints, '
+                                 f'got {len(endpoints)}.')
+            if any(ep.version != 2 or ep.cache_schema != self.cache_schema for ep in endpoints):
+                raise ValueError('PD endpoint version or cache schema mismatch across attention TP ranks.')
         peer = conn_request.remote_engine_id
         address = conn_request.remote_engine_endpoint_info.zmq_address
         if self._connected_addresses.get(peer) == address:
@@ -121,9 +135,8 @@ class EngineP2PConnection:
         if previous_address is not None:
             self.p2p_receiver[peer].disconnect(previous_address)
             self._receiver_tasks.pop(peer).cancel()
-        self.p2p_receiver[conn_request.remote_engine_id].connect(conn_request.remote_engine_endpoint_info.zmq_address)
-        self.engine.executor.p2p_connect(remote_engine_id=conn_request.remote_engine_id,
-                                         conn_request=conn_request.remote_kvtransfer_endpoint_info)
+        self.p2p_receiver[peer].connect(address)
+        self.engine.executor.p2p_connect(remote_engine_id=peer, conn_request=endpoints)
         event_loop = asyncio.get_event_loop()
         self._receiver_tasks[peer] = event_loop.create_task(self.handle_zmq_recv(peer))
         self._connected_addresses[peer] = address

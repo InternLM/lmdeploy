@@ -117,3 +117,15 @@ def test_packed_plan_shares_target_and_draft_only_when_identical():
     groups['draft'] = [(i, i) for i in range(16)]
     plan = build_cache_pool_assignments(pools, pools, (), group_pairs=groups, pack_runs=True)
     assert [task.num_segments for task in plan] == [32, 1, 1]
+
+
+def test_split_pages_preserve_independent_draft_mapping_and_check_limits():
+    pools = [DistServeCachePoolInfo(shape=(8, 4), dtype='torch.uint8', element_size=1, entry_axis=0, group=group)
+             for group in ('target', 'draft')]
+    pairs = dict(draft=[(0, 3)], target=[(2, 1)])
+    plan = build_cache_pool_assignments(pools, pools, (), group_pairs=pairs, kv_pages_per_block=2)
+    assert [(t.target_offset, t.source_offset, t.length) for t in plan] == [(16, 8, 8), (0, 24, 8)]
+    with pytest.raises(ValueError, match='page'):
+        build_cache_pool_assignments(pools, pools, (), group_pairs=pairs, kv_pages_per_block=0)
+    with pytest.raises(RuntimeError, match='outside'):
+        build_cache_pool_assignments(pools, pools, (), group_pairs=pairs, kv_pages_per_block=3)
