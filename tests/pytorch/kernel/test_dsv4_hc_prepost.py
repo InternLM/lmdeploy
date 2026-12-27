@@ -92,3 +92,49 @@ class TestHcPrePost:
         assert out.shape == (*lead_shape, hc_mult, dim)
         assert out.dtype == torch.bfloat16
         torch.testing.assert_close(out.float(), ref.float(), atol=2e-2, rtol=2e-2)
+
+
+class TestHcPreReduceValidation:
+
+    @pytest.mark.parametrize('x_shape, pre_shape, hc_mult', [
+        ((8, 16), (2, 4), 4),
+        ((4, 16), (4,), 4),
+        ((0, 16), (0,), 4),
+        ((16,), (1,), 4),
+        ((), (), 4),
+        ((2, 3, 16), (2, 3), 4),
+        ((2, 4, 16), (2, 3), 4),
+        ((2, 4, 16), (8,), 4),
+        ((2, 4, 16), (1, 2, 4), 4),
+        ((2, 4, 16), (2, 4), 0),
+        ((2, 4, 16), (2, 4), -4),
+    ])
+    def test_hc_pre_reduce_invalid_inputs(self, x_shape, pre_shape, hc_mult):
+        pytest.importorskip('triton')
+        from lmdeploy.pytorch.kernels.cuda.dsv4.hc_prepost import hc_pre_reduce, hc_pre_reduce_norm
+
+        x = torch.empty(x_shape, dtype=torch.float32)
+        pre = torch.empty(pre_shape, dtype=torch.float32)
+        dim = x_shape[-1] if x_shape else 16
+        weight = torch.ones(dim, dtype=torch.float32)
+
+        with pytest.raises(ValueError):
+            hc_pre_reduce(x, pre, hc_mult)
+        with pytest.raises(ValueError):
+            hc_pre_reduce_norm(x, pre, hc_mult, weight, 1e-6, torch.float32)
+
+    def test_hc_pre_reduce_valid_empty_rank3(self):
+        pytest.importorskip('triton')
+        from lmdeploy.pytorch.kernels.cuda.dsv4.hc_prepost import hc_pre_reduce, hc_pre_reduce_norm
+
+        x = torch.empty((0, 4, 16), dtype=torch.float32)
+        pre = torch.empty((0, 4), dtype=torch.float32)
+        weight = torch.ones(16, dtype=torch.float32)
+
+        out = hc_pre_reduce(x, pre, 4, out_dtype=torch.bfloat16)
+        assert out.shape == (0, 16)
+        assert out.dtype == torch.bfloat16
+
+        out_norm = hc_pre_reduce_norm(x, pre, 4, weight, 1e-6, torch.bfloat16)
+        assert out_norm.shape == (0, 16)
+        assert out_norm.dtype == torch.bfloat16
