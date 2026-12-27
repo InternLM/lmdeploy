@@ -63,6 +63,7 @@ class _Prompt(str):
     """Keep template control-token boundaries without changing the prompt text."""
 
     special_spans: tuple[tuple[int, int], ...]
+    recipe = False
 
     def __new__(
         cls,
@@ -147,7 +148,8 @@ def _strip_input_spans(value: Any) -> Any:
 
 
 @lru_cache(maxsize=8)
-def _literal_tokenizer(backend: Any, _model_vocab_size: int, _added_token_count: int) -> tuple[Any, dict[str, int]]:
+def _literal_tokenizer(backend: Any, _model_vocab_size: int, _added_token_count: int,
+                       tokenizer_cls=None) -> tuple[Any, dict[str, int]]:
     # Both counts are part of the cache key, so vocabulary additions invalidate the snapshot.
     # Keep up to eight backend copies (engine, VL, adapter tokenizers); never mutate caller-owned tokenizers.
     data = json.loads(backend.to_str())
@@ -156,10 +158,10 @@ def _literal_tokenizer(backend: Any, _model_vocab_size: int, _added_token_count:
     # HF batch encoding can leave these enabled. Never pad/truncate individual slices.
     data['padding'] = None
     data['truncation'] = None
-    return type(backend).from_str(json.dumps(data, ensure_ascii=False)), special_ids
+    return (tokenizer_cls or type(backend)).from_str(json.dumps(data, ensure_ascii=False)), special_ids
 
 
-def tokenize_prompt(prompt: str, tokenizer: Any) -> list[int]:
+def tokenize_prompt(prompt: str, tokenizer: Any, *, add_bos: bool = True) -> list[int]:
     """Tokenize an intact encode_messages/encode_case result with a fast tokenizer.
 
     Template markers retain their IDs; same-named text in user input and tool results is encoded as ordinary text.
@@ -177,23 +179,37 @@ def tokenize_prompt(prompt: str, tokenizer: Any) -> list[int]:
         raise TypeError('tokenize_prompt requires a Hugging Face fast tokenizer')
     # Including added tokens in get_vocab_size merges the entire vocabulary on every call.
     # Model size and the small added-token table provide the same invalidation without that scan.
+    # Recipe's Tokenizer.encode includes added vocabulary. Use the same
+    # unpadded, literal-only snapshot for each plain segment of a rendered
+    # prompt. Control spans go directly to IDs, without a second BPE pass.
+    tokenizer_cls = None
+    if prompt.recipe and hasattr(backend, 'token_to_id'):
+        from lmdeploy.deepseek_recipe_adapter import recipe, recipe_enabled
+        if recipe_enabled():
+            tokenizer_cls = recipe.Tokenizer
     plain, special_ids = _literal_tokenizer(
         backend,
         backend.get_vocab_size(with_added_tokens=False),
         len(backend.get_added_tokens_decoder()),
+        tokenizer_cls,
     )
+
+    def encode(text):
+        return plain.encode(text) if tokenizer_cls else plain.encode(text, add_special_tokens=False).ids
+
     token_ids: list[int] = []
     cursor = 0
     for start, end in prompt.special_spans:
         if start > cursor:
-            token_ids.extend(plain.encode(prompt[cursor:start], add_special_tokens=False).ids)
+            token_ids.extend(encode(prompt[cursor:start]))
         token = prompt[start:end]
         if token not in special_ids:
             raise ValueError(f'Tokenizer does not define control token {token!r}')
-        token_ids.append(special_ids[token])
+        if add_bos or start or token != bos_token:
+            token_ids.append(special_ids[token])
         cursor = end
     if cursor < len(prompt):
-        token_ids.extend(plain.encode(prompt[cursor:], add_special_tokens=False).ids)
+        token_ids.extend(encode(prompt[cursor:]))
     return token_ids
 
 

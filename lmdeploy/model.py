@@ -600,10 +600,16 @@ class DeepseekV4ChatTemplate(BaseChatTemplate):
         return self.messages2prompt(messages, sequence_start, **kwargs)
 
     def messages2prompt(self, messages, sequence_start=True, **kwargs):
+        from lmdeploy.deepseek_recipe_adapter import render_prompt
         from lmdeploy.deepseek_v4_encoding import encode_messages
 
         if isinstance(messages, str):
             messages = [{'role': 'user', 'content': messages}]
+
+        sequence_start = sequence_start and kwargs.pop('add_bos', True)
+        prompt = render_prompt('dsv4', messages, sequence_start, kwargs)
+        if prompt is not None:
+            return prompt
 
         tools = self._normalize_tools(kwargs.pop('tools', None))
         messages = self._with_tools(messages, tools) if tools else list(messages)
@@ -622,6 +628,15 @@ class DeepseekV4ChatTemplate(BaseChatTemplate):
                                drop_thinking=drop_thinking,
                                add_default_bos_token=sequence_start,
                                reasoning_effort=reasoning_effort)
+
+    @staticmethod
+    def tokenize_prompt(prompt, tokenizer, add_bos=True):
+        from lmdeploy.deepseek_v41_encoding import _Prompt, tokenize_prompt
+
+        if isinstance(prompt, _Prompt):
+            return tokenize_prompt(prompt, tokenizer, add_bos=add_bos)
+        ids = tokenizer.encode(prompt, add_special_tokens=False)
+        return ids[1:] if not add_bos and ids and ids[0] == tokenizer.bos_token_id else ids
 
     @staticmethod
     def _normalize_tools(tools):
@@ -736,10 +751,16 @@ class DeepseekV41ChatTemplate(BaseChatTemplate):
         return prepared
 
     def messages2prompt(self, messages, sequence_start=True, **kwargs):
+        from lmdeploy.deepseek_recipe_adapter import render_prompt, resolve_effort
         from lmdeploy.deepseek_v41_encoding import REASONING_EFFORT_ALIASES, encode_messages
 
         if isinstance(messages, str):
             messages = [{'role': 'user', 'content': messages}]
+
+        sequence_start = sequence_start and kwargs.pop('add_bos', True)
+        prompt = render_prompt('dsv41', messages, sequence_start, kwargs)
+        if prompt is not None:
+            return prompt
 
         return_multi_modal_data = kwargs.pop('return_multi_modal_data', False)
         messages = self._prepare_messages_for_encoding(messages, strip_image_data=not return_multi_modal_data)
@@ -748,13 +769,13 @@ class DeepseekV41ChatTemplate(BaseChatTemplate):
         if tools:
             messages = self._with_tools(messages, tools)
 
-        # Auto-enable prefill continuation on a trailing assistant turn unless the caller set wo_eos explicitly.
-        if messages and messages[-1].get('role') == 'assistant' and 'wo_eos' not in messages[-1]:
+        # Respect explicit continuation settings on the Python path too.
+        if (messages and messages[-1].get('role') == 'assistant' and 'wo_eos' not in messages[-1]
+                and kwargs.get('continue_final_message') is not False):
             messages[-1] = {**messages[-1], 'wo_eos': True}
 
-        reasoning_effort = kwargs.pop('reasoning_effort', None)
-        if isinstance(reasoning_effort, str) and reasoning_effort in REASONING_EFFORT_ALIASES:
-            reasoning_effort = REASONING_EFFORT_ALIASES[reasoning_effort]
+        tier, budget = resolve_effort('dsv41', kwargs.pop('reasoning_effort', None))
+        reasoning_effort = budget or REASONING_EFFORT_ALIASES.get(tier, tier)
 
         thinking_mode = kwargs.pop('thinking_mode', None)
         thinking = kwargs.pop('thinking', None)
@@ -780,11 +801,11 @@ class DeepseekV41ChatTemplate(BaseChatTemplate):
         )
 
     @staticmethod
-    def tokenize_prompt(prompt, tokenizer):
+    def tokenize_prompt(prompt, tokenizer, add_bos=True):
         """Tokenize an intact prompt produced by :meth:`messages2prompt` preserving control-token spans."""
         from lmdeploy.deepseek_v41_encoding import tokenize_prompt
 
-        return tokenize_prompt(prompt, tokenizer)
+        return tokenize_prompt(prompt, tokenizer, add_bos=add_bos)
 
     @staticmethod
     def _with_tools(messages, tools):

@@ -114,6 +114,12 @@ class Tool(BaseModel):
     """Function wrapper."""
     type: str = Field(default='function', examples=['function'])
     function: Function
+    # Read the recipe extension without changing other models' serialized tool schemas.
+    defer_loading: bool = Field(
+        default=False,
+        exclude=True,
+        validation_alias=AliasChoices('defer_loading', AliasPath('function', 'defer_loading')),
+    )
 
 
 class ToolChoiceFuncName(BaseModel):

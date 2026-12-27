@@ -21,7 +21,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from lmdeploy._logging import configure_uvicorn_logging
-from lmdeploy.archs import get_task
+from lmdeploy.archs import get_model_arch, get_task
 from lmdeploy.messages import (
     PytorchEngineConfig,
     SpeculativeConfig,
@@ -201,6 +201,9 @@ class ConcurrencyLimitMiddleware(BaseHTTPMiddleware):
             return response
 
 
+_DEEPSEEK_PARSERS = {'DeepseekV41ForCausalLM': 'deepseek-v41', 'DeepseekV4ForCausalLM': 'deepseek-v4'}
+
+
 def set_parsers(context: ServerContext,
                 reasoning_parser_name: str | None = None,
                 tool_parser_name: str | None = None,
@@ -210,15 +213,29 @@ def set_parsers(context: ServerContext,
     arch = context.async_engine.arch
     if arch == 'GptOssForCausalLM':
         name = 'gpt-oss'
+    elif arch in _DEEPSEEK_PARSERS:
+        from lmdeploy.serve.parsers.deepseek_recipe_response_parser import get_recipe_parser
+        compatible = (None, 'default', 'deepseek-v41', 'deepseek-v4')
+        if reasoning_parser_name in compatible and tool_parser_name in compatible and get_recipe_parser() is not None:
+            name = 'deepseek-recipe'
+        else:
+            if reasoning_parser_name == 'default':
+                reasoning_parser_name = _DEEPSEEK_PARSERS[arch]
+            if tool_parser_name == 'default':
+                tool_parser_name = _DEEPSEEK_PARSERS[arch]
     cls = ResponseParserManager.get(name)
     if cls is None:
         raise ValueError(
             f'The response parser {name} is not in the parser list: '
             f'{ResponseParserManager.module_dict.keys()}')
+    if arch in _DEEPSEEK_PARSERS:
+        # Parser configuration lives on the class. Keep it local to this server.
+        cls = type(cls.__name__, (cls,), {})
     tokenizer = context.async_engine.tokenizer.model.model
     cls.set_parsers(reasoning_parser_name=reasoning_parser_name,
                     tool_parser_name=tool_parser_name,
-                    tokenizer=tokenizer)
+                    tokenizer=tokenizer,
+                    **({'model_arch': arch} if name == 'deepseek-recipe' else {}))
     context.response_parser_cls = cls
 
 
@@ -411,8 +428,15 @@ def serve(model_path: str,
     server_context.allow_terminate_by_client = allow_terminate_by_client
     server_context.enable_abort_handling = enable_abort_handling
     from lmdeploy.serve.parsers import validate_parser_names
-    reasoning_parser, tool_call_parser = validate_parser_names(
-        reasoning_parser, tool_call_parser)
+    # Only DeepSeek supports the model-dependent 'default' tool parser.
+    if tool_call_parser == 'default':
+        # Resolve config only. get_model_arch accepts local checkpoints and HF IDs.
+        try:
+            arch, _ = get_model_arch(model_path, trust_remote_code=trust_remote_code)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ValueError(f'Cannot resolve the default tool parser for {model_path!r}: {exc}') from exc
+        tool_call_parser = _DEEPSEEK_PARSERS.get(arch, tool_call_parser)
+    reasoning_parser, tool_call_parser = validate_parser_names(reasoning_parser, tool_call_parser)
 
     server_context.default_gen_config = resolve_default_gen_config(
         generation_config,
