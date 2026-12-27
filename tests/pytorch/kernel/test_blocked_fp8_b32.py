@@ -1131,11 +1131,13 @@ def test_cute_mxfp8_gemv_parity_subnormals_rl_and_code135_fallback():
 
 @pytest.mark.skipif(not _has_sm90_plus(), reason='Requires CUDA SM90+')
 @torch.inference_mode()
-def test_cute_wo_a_grouped_fp8_bmm_parity_and_cudagraph():
+def test_cute_wo_a_grouped_fp8_bmm_parity_and_cudagraph(monkeypatch):
+    monkeypatch.delenv('LMDEPLOY_V41_MXFP8_GEMV_MAX_M', raising=False)
     from lmdeploy.pytorch.kernels.cuda.v41_mxfp8_gemv import (
         V41_WO_A_FP8_MAX_TOKENS,
         WO_A_DEFAULT_MAX_M,
         alloc_wo_a_counters,
+        get_wo_a_fp8_max_tokens,
         is_cute_mxfp8_gemv_available,
         pack_wo_a_mxfp8,
         v41_wo_a_fp8_bmm,
@@ -1144,8 +1146,8 @@ def test_cute_wo_a_grouped_fp8_bmm_parity_and_cudagraph():
     if not is_cute_mxfp8_gemv_available('cuda'):
         pytest.skip('CuTe DSL MXFP8 GEMV unavailable in this environment')
 
-    assert WO_A_DEFAULT_MAX_M == 32
-    assert V41_WO_A_FP8_MAX_TOKENS == 32
+    assert WO_A_DEFAULT_MAX_M == 48
+    assert V41_WO_A_FP8_MAX_TOKENS == 48
     torch.manual_seed(88)
     for g_cnt in (1, 2, 8):
         r, k = 256, 1024
@@ -1169,7 +1171,8 @@ def test_cute_wo_a_grouped_fp8_bmm_parity_and_cudagraph():
         y0 = v41_wo_a_fp8_bmm(x0, pw, ps, ctrs)
         assert y0 is not None and y0.shape == (0, g_cnt, r)
 
-        for t in (1, 4, 8, 16, 32):
+        limit = get_wo_a_fp8_max_tokens(g_cnt)
+        for t in (1, 4, 8, 16, limit):
             x = torch.randn((t, g_cnt, k), device='cuda', dtype=torch.bfloat16) * 0.25
             y = v41_wo_a_fp8_bmm(x, pw, ps, ctrs)
             assert y is not None and y.shape == (t, g_cnt, r)
@@ -1182,8 +1185,8 @@ def test_cute_wo_a_grouped_fp8_bmm_parity_and_cudagraph():
             assert y_pos is out_buf
             assert torch.equal(out_buf, y)
 
-        # Above default WO_A_DEFAULT_MAX_M returns None so caller falls back to BF16 BMM.
-        x_big = torch.randn((WO_A_DEFAULT_MAX_M + 1, g_cnt, k), device='cuda', dtype=torch.bfloat16)
+        # Above the group-specific cutoff returns None so caller falls back to BF16 BMM.
+        x_big = torch.randn((limit + 1, g_cnt, k), device='cuda', dtype=torch.bfloat16)
         assert v41_wo_a_fp8_bmm(x_big, pw, ps, ctrs) is None
 
         # CUDA graph capture + replay with sync_debug_mode='error'.
@@ -1218,3 +1221,29 @@ def test_experimental_b32_eager_vs_capture(monkeypatch):
     assert torch.equal(captured, torch.nn.functional.linear(x, dense.bfloat16()))
     assert not torch.equal(eager, captured)
     assert (eager.float() - captured.float()).norm() / captured.float().norm() < .05
+
+
+def test_cute_mxfp8_gemv_shape_and_group_limits(monkeypatch):
+    from lmdeploy.pytorch.kernels.cuda import v41_mxfp8_gemv as gemv
+
+    monkeypatch.delenv('LMDEPLOY_V41_MXFP8_GEMV_MAX_M', raising=False)
+    assert [gemv.get_wo_a_fp8_max_tokens(g) for g in (1, 2, 3, 8)] == [48, 48, 32, 32]
+    for elements, limit in ((3_500_000, 48), (3_500_001, 32), (19_999_999, 32), (20_000_000, 16)):
+        assert gemv.get_dense_mxfp8_gemv_max_m(1, elements) == limit
+    monkeypatch.setenv('LMDEPLOY_V41_MXFP8_GEMV_MAX_M', '24')
+    assert gemv.get_wo_a_fp8_max_tokens(8) == 24
+    assert gemv.get_dense_mxfp8_gemv_max_m(4096, 5120) == 24
+
+
+def test_cute_mxfp8_gemv_warmup_covers_all_row_tiles(monkeypatch):
+    from lmdeploy.pytorch.kernels.cuda import v41_mxfp8_gemv as gemv
+
+    monkeypatch.delenv('LMDEPLOY_V41_MXFP8_GEMV_MAX_M', raising=False)
+    monkeypatch.setattr(gemv, 'is_cute_mxfp8_gemv_enabled', lambda: True)
+    monkeypatch.setattr(gemv, 'is_cute_mxfp8_gemv_available', lambda device: True)
+    monkeypatch.setattr(gemv, 'default_config', lambda n, k, rows, device, **kw: int(rows == 48))
+    monkeypatch.setattr(gemv, '_shared_counters', lambda *args: None)
+    compiled = []
+    monkeypatch.setattr(gemv, '_compiled_kernel', lambda dev, n, k, xt, cfg, **kw: compiled.append((xt, cfg)))
+    assert gemv.warmup_cute_mxfp8_gemv(576, 5120, 'cuda:0', default_max_m=48)
+    assert compiled == [(tile, 0) for tile in range(1, 7)] + [(6, 1)]

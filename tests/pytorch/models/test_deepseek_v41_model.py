@@ -1543,9 +1543,9 @@ class TestDeepseekV41C8cPerfAndCudaGraph:
             # 4 layers with Engram on L1: 4 attn->ffn + 3 ffn->attn - 1 (L0->L1 Engram) = 6 interior boundaries.
             _compare_run([7], is_decoding=True, expected_fused=6)  # tile_n=2
             _compare_run(list(range(1, 17)), is_decoding=False, expected_fused=6)  # tile_n=6
-            # The shifted kernel also covers internal checkpoint tails above 128 rows.
+            # Longer tails use the BF16x2 projection path.
             toks_129 = [i % 200 + 3 for i in range(129)]
-            _compare_run(toks_129, is_decoding=False, expected_fused=6, min_cos=0.995, max_abs_tol=0.05)
+            _compare_run(toks_129, is_decoding=False, expected_fused=0, min_cos=0.995, max_abs_tol=0.05)
             # Without l0_hc_mixes or hc_mixes_prefill splits, M > 128 mHC matches deterministic 7-kernel bitwise.
             saved_l0_sum = model._l0_hc_attn_fn_sum
             saved_hc_splits = [(ly._hc_attn_fn_hi, ly._hc_ffn_fn_hi) for ly in model.layers]
@@ -2318,20 +2318,22 @@ class TestDeepseekV41C12aDecoderReplay:
             cfg_5120, device, enable_return_routed_experts=False, weight_std=0.01, expert_scale_exp=116
         )
         st5, bc5 = self._allocate_caches(m5120, cfg_5120, device, num_blocks=8, num_slots=2)
-        orig_fused = v41_model_mod.shifted_mhc_post_proj_norm
+        mhc = v41_model_mod._hc_shifted_5120_mod
+        orig_fused = mhc.hc_post_expand_rms_norm
         fused_tokens: list[int] = []
 
         def _spy_fused(out, *a, **k):
-            fused_tokens.append(out.shape[1])
+            if k.get('return_inv_rms'):
+                fused_tokens.append(out.shape[1])
             return orig_fused(out, *a, **k)
 
-        monkeypatch.setattr(v41_model_mod, 'shifted_mhc_post_proj_norm', _spy_fused)
+        monkeypatch.setattr(mhc, 'hc_post_expand_rms_norm', _spy_fused)
         monkeypatch.setattr(envs, 'v41_decoder_replay', True)
         h5, _ = self._run_step(m5120, cm5120, st5, bc5, all_toks[:200], 0, 0, [1, 2, 3, 4], is_decoding=False)
         assert (h5[:, :72] == 0).all()
         assert torch.isfinite(h5[:, 72:]).all()
-        # T=200 > 128 on L0..L1 (0 fused); trimmed T_kept=128 on L2..L3 (L2 attn->ffn, L2->L3 attn, L3 attn->ffn = 3).
-        assert fused_tokens == [128, 128, 128]
+        # Three shifted boundaries run at the trimmed replay size with cached inverse RMS.
+        assert [n for n in fused_tokens if n == 128] == [128, 128, 128]
 
 
 @pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
@@ -6724,6 +6726,14 @@ def test_hc_hilo_deferred_cpu_update_wakeup():
     model.on_wakeup()
     assert block._hc_attn_fn_hilo is not None and not block._hc_hilo_needs_refresh
     assert block._hc_attn_fn_hi.data_ptr() == block._hc_attn_fn_hilo.data_ptr()
+    attn, ffn = block._hc_attn_fn_hilo, block._hc_ffn_fn_hilo
+    with torch.inference_mode():
+        block.hc_attn_fn.fill_(.5)
+        block.hc_ffn_fn.fill_(.25)
+        block.update_weights()
+    assert block._hc_attn_fn_hilo is attn and block._hc_ffn_fn_hilo is ffn
+    assert not attn.is_inference() and not ffn.is_inference()
+    assert block._hc_attn_fn_hi.eq(.5).all() and block._hc_ffn_fn_hi.eq(.25).all()
 
 
 @pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
@@ -6782,6 +6792,7 @@ def test_decoder_floor_poisoned_ring_end_to_end(monkeypatch, chunks, replay_last
 
 def test_tp_rebind_eager_preserves_peer_graph_collective_width(monkeypatch):
     from lmdeploy.pytorch.backends.cuda.attention.v41 import V41AttentionMetadata
+    from lmdeploy.pytorch.models.deepseek_v41 import model as model_mod
     from lmdeploy.pytorch.models.deepseek_v41.model import V41SharedStepState
 
     model = _gate2_cpu_model()
@@ -6795,14 +6806,191 @@ def test_tp_rebind_eager_preserves_peer_graph_collective_width(monkeypatch):
     h = torch.randn(1, 132, 4, 16)
     x = h[:, :, 0, :]
 
+    checked = []
+
+    def can_use(tokens, *args):
+        checked.append(tokens)
+        return tokens <= 48
+
     def eager(**kwargs):
+        assert kwargs['use_fused_mhc'] is False
         assert kwargs['h'].shape == (1, 192, 4, 16)
         assert kwargs['safe_state_ids'].tolist() == [3, -1]
         assert kwargs['v41_meta'].q_seqlens.tolist() == [132, 60]
         assert all((v[132:] == -1).all() for v in kwargs['shared_state'].internal_win_save)
         return kwargs['pre_attn_in'], kwargs['h'][:, :, 1]
 
+    monkeypatch.setattr(model_mod, 'can_use_shifted_mhc_5120', can_use)
     monkeypatch.setattr(model, '_run_replay_tail_eager', eager)
     out, aux = model._run_padded_tail_fallback(
-        2, h, torch.ones(1, 132, 4), x, meta, slots, None, shared, (x[0],) * 3, (3,), False)
+        2, h, torch.ones(1, 132, 4), x, meta, slots, None, shared, (x[0],) * 3, (3,), True)
+    assert checked == [192]
     assert torch.equal(out, x) and torch.equal(aux, h[:, :, 1])
+
+
+def test_l0_hilo_refresh_preserves_graph_storage():
+    model = _gate2_cpu_model()
+    model.enable_deterministic = False
+    model.layers[0].hc_attn_fn.data.fill_(.125)
+    with torch.inference_mode():
+        model._refresh_l0_hc_presum()
+        fn_sum, hilo = model._l0_hc_attn_fn_sum, model._l0_hc_attn_fn_sum_hilo
+        model.layers[0].hc_attn_fn.fill_(.375)
+        model._refresh_l0_hc_presum()
+    assert model._l0_hc_attn_fn_sum is fn_sum
+    assert model._l0_hc_attn_fn_sum_hilo is hilo
+    assert not fn_sum.is_inference() and not hilo.is_inference()
+    assert torch.all(fn_sum == 1.5)
+    assert torch.all(hilo[:24] == 1.5) and torch.count_nonzero(hilo[24:]) == 0
+
+
+def test_replay_tail_prefill_aux_reuses_inverse_rms(monkeypatch):
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.models.deepseek_v41 import model as mod
+
+    model = _gate2_cpu_model()
+    h = torch.randn(1, 64, 4, model.args.dim, dtype=torch.bfloat16)
+    pre_attn = h[:, :, 0].contiguous()
+    pre = torch.full((1, 64, 4), .25)
+    post = torch.ones_like(pre)
+    comb = torch.eye(4).expand(1, 64, 4, 4)
+    norms, mixes, attn_args = [], [], []
+
+    def fused(out, residual, *args, return_aux_mean=False, return_inv_rms=False, **kw):
+        norms.append((return_aux_mean, return_inv_rms))
+        inv = out.new_full((64, 1), len(norms))
+        updated = residual + out.unsqueeze(2)
+        return (updated, out, updated.mean(dim=2), inv) if return_aux_mean else (updated, out, inv)
+
+    def compute(*args, inv_rms):
+        mixes.append(None if inv_rms is None else inv_rms[0, 0].item())
+        return pre, post, comb
+
+    def attention(x, *args, skip_kv_write, **kwargs):
+        attn_args.append((x, skip_kv_write))
+        return torch.ones_like(x)
+
+    monkeypatch.setattr(mod._hc_shifted_5120_mod, 'hc_post_expand_rms_norm', fused)
+    for layer in model.layers[2:]:
+        monkeypatch.setattr(layer, 'use_prefill_fusion', lambda h, meta: True)
+        monkeypatch.setattr(layer, 'compute_hc_mixes', compute)
+        monkeypatch.setattr(layer.attn, 'forward', attention)
+        monkeypatch.setattr(layer.ffn, 'forward', torch.zeros_like)
+        monkeypatch.setattr(layer.hc_prepost, 'post_expand', lambda x, residual, *args: residual)
+        monkeypatch.setattr(layer.hc_prepost, 'pre_reduce', lambda residual, *args: residual.mean(dim=2))
+
+    out, aux = model._run_replay_tail_eager(
+        cut=2, h=h, pre_mix=pre, pre_attn_in=pre_attn, v41_meta=SimpleNamespace(is_decoding=False),
+        safe_state_ids=torch.tensor([0]), caches=None, shared_state=None, rotary_pos_emb_compress=(pre_attn[0],) * 3,
+        aux_layers=(3,), use_fused_mhc=False,
+    )
+    assert attn_args[0][0] is pre_attn and [skip for _, skip in attn_args] == [True, False]
+    assert norms == [(False, True), (True, True), (False, True)]
+    assert mixes == [None, 1, 2, 3]
+    torch.testing.assert_close(aux, (h + 1).mean(dim=2), atol=0, rtol=0)
+    torch.testing.assert_close(out, ((h + 1) + 1).mean(dim=2), atol=0, rtol=0)
+
+
+def test_grouped_wo_a_reuses_explicit_counters(monkeypatch):
+    from types import SimpleNamespace
+
+    wo_a = _gate2_cpu_model().layers[0].attn.wo_a
+    wo_a.enable_deterministic = False
+    g, r, k = wo_a.batch, wo_a.out_features, wo_a.in_features
+    canonical = torch.zeros((g, r, k), dtype=torch.float8_e4m3fn)
+    scale = torch.ones(g, r // 32, k // 32)
+    wo_a.set_canonical_fp8(canonical, scale, block_size=(32, 32))
+    packed_w = torch.zeros((g, r // 16, k // 32, 512), dtype=torch.uint8)
+    packed_s = torch.zeros_like(scale, dtype=torch.int32)
+
+    allocations, groups, dispatched = [], [], []
+
+    def alloc(w):
+        assert not torch.is_inference_mode_enabled()
+        counters = torch.zeros(w.size(0) * w.size(1), dtype=torch.int32)
+        allocations.append(counters)
+        return counters
+
+    def bmm(x, w, s, out, *, counters):
+        dispatched.append(counters)
+        return out.zero_()
+
+    def max_tokens(num_groups):
+        groups.append(num_groups)
+        return 48
+
+    bmm._allow_cpu = True
+    bmm._supports_counters_kwarg = True
+    fake = SimpleNamespace(pack_wo_a_mxfp8=lambda w, s: (packed_w, packed_s), v41_wo_a_fp8_bmm=bmm,
+                           alloc_wo_a_counters=alloc, get_wo_a_fp8_max_tokens=max_tokens)
+    monkeypatch.setitem(sys.modules, 'lmdeploy.pytorch.kernels.cuda.v41_mxfp8_gemv', fake)
+    # Emulate a CUDA packed buffer to exercise counters without initializing CUDA.
+    monkeypatch.setattr(torch.Tensor, 'is_cuda', property(lambda ten: ten.ndim == 4 and ten.dtype == torch.uint8))
+    with torch.inference_mode():
+        wo_a.update_weights()
+        counters = wo_a._fp8_counters
+        counters.fill_(3)
+        wo_a.update_weights()
+        x, out = torch.ones(48, g, k, dtype=torch.bfloat16), torch.empty(48, g, r, dtype=torch.bfloat16)
+        wo_a(x, out)
+    assert len(allocations) == 1 and groups == [g, g]
+    assert wo_a._fp8_counters is counters and dispatched[0] is counters
+    assert not counters.is_inference() and torch.count_nonzero(counters) == 0
+    assert torch.count_nonzero(out) == 0
+    wo_a.on_sleep()
+    assert wo_a._fp8_counters is None
+
+
+def test_prefill_mhc_fusion_includes_verify_above_shifted_cutoff():
+    from types import SimpleNamespace
+
+    layer = _gate2_cpu_model().layers[0]
+    layer.enable_deterministic = False
+    layer._hc_attn_fn_hi = layer._hc_ffn_fn_hi = torch.empty(0, dtype=torch.bfloat16)
+
+    def h(tokens):
+        return SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, size=lambda d: tokens if d == 1 else 5120)
+
+    for decoding in (False, True):
+        meta = SimpleNamespace(is_decoding=decoding)
+        assert not layer.use_prefill_fusion(h(48), meta)
+        assert layer.use_prefill_fusion(h(49), meta)
+
+
+def test_replay_startup_selects_mhc_for_each_q_bucket(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda.attention.v41 import V41AttentionMetadata
+    from lmdeploy.pytorch.models.deepseek_v41 import model as mod
+
+    model = _gate2_cpu_model()
+    model.enable_deterministic = False
+    model.args.index_topk = 512
+    model.args.candidate_topk_blocks = 2048
+    model.args.max_position_embeddings = 8704
+
+    slots = torch.tensor([0])
+    raw = _gate2_replay_meta([256], [1280])
+    meta = V41AttentionMetadata.build_replay(
+        raw, torch.tensor([128]), torch.tensor([1408]), slots, max_q_seqlen=128, sum_uncompressed_kv=128)
+    h = torch.zeros((1, 128, 4, 16), dtype=torch.bfloat16)
+    pre_attn = h[:, :, 0].contiguous()
+    calls = set()
+
+    def capture(**step):
+        q = step['v41_meta'].max_q_seqlen
+        assert step['h'].size(1) == q
+        assert (step['shared_state'].internal_win_save is not None) == (q == 132)
+        assert step['allow_capture']
+        calls.add((q, step['warmup_kv'], step['use_fused_mhc'], step['write_window']))
+        return pre_attn, None
+
+    monkeypatch.setattr(mod, 'can_use_shifted_mhc_5120', lambda tokens, *args: tokens <= 48)
+    monkeypatch.setattr(model, '_maybe_run_replay_tail_cudagraph', capture)
+    model._warmup_replay_tail(
+        cut=2, h=h, pre_mix=h[:, :, :, 0], pre_attn_in=pre_attn, v41_meta=meta, safe_state_ids=slots,
+        caches=None, shared_state=mod.V41SharedStepState(), rotary_pos_emb_compress=(pre_attn[0],) * 3,
+        aux_layers=(), use_fused_mhc=False,
+    )
+    assert calls == {(q, kv, False, True) for q in (128, 132) for kv in (2048, 4096, 8704)} | {
+        (1, 8704, True, False),
+    }

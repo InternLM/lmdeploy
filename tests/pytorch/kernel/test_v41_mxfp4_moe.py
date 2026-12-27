@@ -2740,3 +2740,35 @@ def test_humming_multilayer_host_staging_raw_bytes(monkeypatch, source):
         assert torch.equal(ss[0, 320:608].view(torch.uint8), s[864:1152].view(torch.uint8).cpu())
         pair.clear_dirty()
         assert not pair._staged_w and not pair._staged_s
+
+
+def test_humming_w13_adaptive_block_m_intervals(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda.moe.v41_mxfp4 import (
+        HummingIndexedV41MXFP4MoEImpl,
+        _tune_humming_indexed_w13_intervals,
+    )
+
+    name = 'LMDEPLOY_V41_HUMMING_W13_BM16_MIN_M'
+    monkeypatch.delenv(name, raising=False)
+    tuning = [[0, 2592, {'block_shape': [8, 128, 128]}],
+              [2592, 4096, {'block_shape': [16, 128, 128]}],
+              [4096, 8192, {'block_shape': [32, 128, 128]}]]
+
+    def tune(experts=384, gate_up=True, intervals=tuning):
+        return _tune_humming_indexed_w13_intervals(intervals, num_experts=experts, is_gate_up=gate_up)
+
+    adjusted = tune()
+    select = HummingIndexedV41MXFP4MoEImpl._select_block_m
+    assert [(lo, hi) for lo, hi, _ in adjusted] == [(0, 1024), (1024, 4096), (4096, 8192)]
+    assert [select(adjusted, m) for m in (1024, 1026, 4096, 4097)] == [8, 16, 16, 32]
+    assert tuning[0][1] == tuning[1][0] == 2592
+    assert adjusted[0][2] is tuning[0][2] and adjusted[2] is tuning[2]
+    assert tune(experts=255) is tuning and tune(gate_up=False) is tuning
+    malformed = [tuning[0], [2593, 4096, tuning[1][2]]]
+    assert tune(intervals=malformed) is malformed
+    monkeypatch.setenv(name, '0')
+    assert tune() is tuning
+    monkeypatch.setenv(name, 'invalid')
+    assert tune() == adjusted
+    monkeypatch.setenv(name, '1536')
+    assert select(tune(), 1536) == 8 and select(tune(), 1537) == 16

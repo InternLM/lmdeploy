@@ -200,7 +200,10 @@ class Block32BF16DequantLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
                             self._packed_w = new_w
                             self._packed_s = new_s
                             self._gemv_counters = cute_mod.alloc_gemv_counters(new_w)
-                        cute_mod.warmup_cute_mxfp8_gemv(weight.size(0), weight.size(1), weight.device)
+                        n, k = weight.shape
+                        cute_mod.warmup_cute_mxfp8_gemv(
+                            n, k, weight.device, default_max_m=cute_mod.get_dense_mxfp8_gemv_max_m(n, k),
+                        )
                         if scale.dtype == torch.float32:
                             self._get_gemv_module().warmup_fp8_b32_gemv(weight.device)
                     else:
@@ -228,8 +231,8 @@ class Block32BF16DequantLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
                 xq, xs = quant_fp8(x, 32, dtype=weight.dtype, trans_scale=True, scale_fmt='ue8m0')
                 return blocked_gemm_fp8(xq, xs, weight.t(), scale.t(), out_dtype=x.dtype)
             gemv_mod = self._get_gemv_module()
-            # Empirically on SM90 H200: C++ CUDA fp8_b32_gemv wins at M=1 (15-23% faster than CuTe),
-            # while CuTe BF16-MMA wins M=2..32 (1.09x-1.58x vs cuBLAS); BF16 cuBLAS wins M>32.
+            # On H200, CUDA fp8_b32_gemv wins at M=1 (15-23% faster than CuTe).
+            # The CuTe-to-cuBLAS crossover depends on the local weight size.
             if rows == 1:
                 gemv_out = gemv_mod.try_fp8_b32_gemv(x, weight, scale)
                 if gemv_out is not None:
@@ -237,7 +240,8 @@ class Block32BF16DequantLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
             if self._packed_w is not None and self._packed_s is not None:
                 cute_mod = self._get_cute_gemv_module()
                 gemv_out = cute_mod.try_cute_mxfp8_gemv(
-                    x, self._packed_w, self._packed_s, counters=self._gemv_counters
+                    x, self._packed_w, self._packed_s, counters=self._gemv_counters,
+                    max_m=cute_mod.get_dense_mxfp8_gemv_max_m(*weight.shape),
                 )
                 if gemv_out is not None:
                     return gemv_out

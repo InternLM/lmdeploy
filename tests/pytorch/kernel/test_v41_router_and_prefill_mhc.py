@@ -805,23 +805,37 @@ def test_block32_opt_in_large_m_matches_quantized_reference(monkeypatch):
 
 
 @pytest.mark.parametrize('aux', [False, True])
-def test_prefill_inverse_rms_reuses_rounded_hc(monkeypatch, aux):
+@pytest.mark.parametrize('tokens', [32, 33, 49, 192, 511, 512])
+def test_prefill_inverse_rms_reuses_rounded_hc(monkeypatch, aux, tokens):
     if torch.cuda.get_device_capability() != (9, 0):
         pytest.skip('SM90 BF16x2 path')
     from lmdeploy.pytorch.kernels.cuda.dsv4 import hc_shifted_5120 as mhc
 
     monkeypatch.setenv('LMDEPLOY_V41_MHC_PREFILL_BACKEND', 'auto')
-    x = torch.randn(1, 257, 5120, device='cuda', dtype=torch.bfloat16)
-    res = torch.randn(1, 257, 4, 5120, device='cuda', dtype=x.dtype)
-    pre, post = torch.rand(2, 1, 257, 4, device='cuda')
-    comb = torch.rand(1, 257, 4, 4, device='cuda')
+    x = torch.randn(1, tokens, 5120, device='cuda', dtype=torch.bfloat16)
+    res = torch.randn(1, tokens, 4, 5120, device='cuda', dtype=x.dtype)
+    pre, post = torch.rand(2, 1, tokens, 4, device='cuda')
+    comb = torch.rand(1, tokens, 4, 4, device='cuda')
+    kernel = mhc._hc_post_expand_rms_norm_kernel
+    launches = []
+
+    class LaunchSpy:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launches.append((kwargs['BLOCK_D'], kwargs['num_warps']))
+                return kernel[grid](*args, **kwargs)
+
+            return launch
+
+    monkeypatch.setattr(mhc, '_hc_post_expand_rms_norm_kernel', LaunchSpy())
     result = mhc.hc_post_expand_rms_norm(x, res, post, comb, pre, torch.ones_like(x[0, 0]),
                                          return_aux_mean=aux, return_inv_rms=True)
     h, normed = result[:2]
     inv = result[-1]
     assert len(result) == 3 + int(aux)
+    assert launches == ([(2048, 8)] if 32 < tokens < 512 else [(1024, 4)])
     assert normed.isfinite().all()
-    ref = torch.rsqrt(h.float().reshape(257, -1).square().mean(-1, keepdim=True) + 1e-20)
+    ref = torch.rsqrt(h.float().reshape(tokens, -1).square().mean(-1, keepdim=True) + 1e-20)
     torch.testing.assert_close(inv, ref, atol=1e-6, rtol=1e-6)
     w = torch.randn((24, 20480), device='cuda') * .01
     hilo = torch.cat(mhc.split_hc_fn_bf16x2(w))
@@ -832,9 +846,20 @@ def test_prefill_inverse_rms_reuses_rounded_hc(monkeypatch, aux):
     def fail(*args, **kwargs):
         raise AssertionError('Cached BF16x2 projection should not concatenate or reread h')
 
+    projection = mhc._prefill_projection
+    calls = []
+
+    def project(*args):
+        result = projection(*args)
+        assert result is not None
+        calls.append(result)
+        return result
+
+    monkeypatch.setattr(mhc, '_prefill_projection', project)
     monkeypatch.setattr(mhc, 'fused_bf16_rms_scale', fail)
     monkeypatch.setattr(torch, 'cat', fail)
     got = mhc.hc_mixes_prefill(h, *hilo.chunk(2), scale, base, hc_fn_hilo=hilo, inv_rms=inv)
+    assert len(calls) == int(tokens > 32)
     for a, b in zip(got, reference):
         torch.testing.assert_close(a, b, atol=5e-6, rtol=5e-6)
 

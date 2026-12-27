@@ -1069,12 +1069,12 @@ def test_indexer_runner_decode_zero_sync_and_cuda_graph():
 
 @requires_sm90
 def test_can_use_shifted_mhc_5120():
-    assert SHIFTED_MHC_5120_MAX_TOKENS == 192
+    assert SHIFTED_MHC_5120_MAX_TOKENS == 48
     assert can_use_shifted_mhc_5120(1, 4, 5120, 20, torch.bfloat16, 'cuda')
-    assert can_use_shifted_mhc_5120(128, 4, 5120, 20, torch.bfloat16, torch.device('cuda:0'))
+    assert can_use_shifted_mhc_5120(48, 4, 5120, 20, torch.bfloat16, torch.device('cuda:0'))
     assert not can_use_shifted_mhc_5120(0, 4, 5120, 20, torch.bfloat16, 'cuda')
-    assert can_use_shifted_mhc_5120(192, 4, 5120, 20, torch.bfloat16, 'cuda')
-    assert not can_use_shifted_mhc_5120(193, 4, 5120, 20, torch.bfloat16, 'cuda')
+    for m in (49, 128, 192):
+        assert not can_use_shifted_mhc_5120(m, 4, 5120, 20, torch.bfloat16, 'cuda')
     assert not can_use_shifted_mhc_5120(4, 2, 5120, 20, torch.bfloat16, 'cuda')
     assert not can_use_shifted_mhc_5120(4, 4, 4096, 20, torch.bfloat16, 'cuda')
     assert not can_use_shifted_mhc_5120(4, 4, 5120, 10, torch.bfloat16, 'cuda')
@@ -1084,7 +1084,7 @@ def test_can_use_shifted_mhc_5120():
 
 
 @requires_sm90
-@pytest.mark.parametrize('num_tokens', [1, 4, 8, 15, 16, 32, 64, 128, 132, 192])
+@pytest.mark.parametrize('num_tokens', [1, 4, 8, 15, 16, 32, 48])
 def test_shifted_mhc_5120_parity(num_tokens: int):
     inputs = _make_mhc_inputs((1, num_tokens), seed=2000 + num_tokens)
     out, res, prev_pre, prev_post, prev_comb, fn, hc_scale, hc_base, nw = inputs
@@ -1189,7 +1189,7 @@ def test_warmup_and_tilelang_cache_bounded(monkeypatch: pytest.MonkeyPatch):
     cuda_cache_before = len(hc5120_mod._CUDA_EXT_CACHE)
     assert cuda_cache_before >= 1
 
-    m_values = (1, 2, 4, 7, 15, 16, 32, 64, 128, 132, 192)
+    m_values = (1, 2, 4, 7, 15, 16, 32, 48)
     for layer_idx in range(80):
         m = m_values[layer_idx % len(m_values)]
         inputs = _make_mhc_inputs((1, m), seed=2300 + layer_idx)
@@ -1200,11 +1200,14 @@ def test_warmup_and_tilelang_cache_bounded(monkeypatch: pytest.MonkeyPatch):
     # 2. TileLang fallback path stays bounded when CUDA path is disabled.
     with monkeypatch.context() as mp:
         mp.setenv('LMDEPLOY_V41_MHC_CUDA', '0')
-        warmup_shifted_mhc_5120('cuda', rms_norm_eps=1e-20, hc_eps=1e-6)
-        torch.cuda.synchronize()
-
         proj_cache = hc5120_mod._tl_shifted_post_proj_reduce._kernel_cache
         fin_cache = hc5120_mod._tl_shifted_finalize_kernel._kernel_cache
+        before = len(proj_cache), len(fin_cache)
+        warmup_shifted_mhc_5120('cuda', rms_norm_eps=1e-20, hc_eps=1e-6)
+        assert (len(proj_cache), len(fin_cache)) == before
+        for m in (1, 4, 16, 48):
+            shifted_mhc_post_proj_norm(*_make_mhc_inputs((1, m), seed=2340 + m))
+        torch.cuda.synchronize()
         n_proj_before = len(proj_cache)
         n_fin_before = len(fin_cache)
         assert 2 <= n_proj_before <= 4
@@ -1258,7 +1261,7 @@ def test_shifted_mhc_5120_backend_wrapper():
     assert not impl.supports_shifted_mhc_5120(res, nw.float())  # wrong dtype
     assert not impl.supports_shifted_mhc_5120(res, nw[:4096])  # wrong shape
     assert not impl.supports_shifted_mhc_5120(
-        torch.empty((1, 193, 4, 5120), dtype=torch.bfloat16, device='cuda'), nw)
+        torch.empty((1, 49, 4, 5120), dtype=torch.bfloat16, device='cuda'), nw)
     assert not impl.supports_shifted_mhc_5120(
         torch.empty((1, 8, 4, 4096), dtype=torch.bfloat16, device='cuda'),
         torch.ones(4096, dtype=torch.bfloat16, device='cuda'))
@@ -1272,7 +1275,7 @@ def test_shifted_mhc_5120_backend_wrapper():
 
 
 @requires_sm90
-@pytest.mark.parametrize('num_tokens', [4, 32, 132, 192])
+@pytest.mark.parametrize('num_tokens', [4, 32, 48])
 def test_shifted_mhc_5120_cuda_graph_zero_sync(num_tokens: int):
     warmup_shifted_mhc_5120('cuda', rms_norm_eps=1e-20, hc_eps=1e-6)
     out, res, prev_pre, prev_post, prev_comb, fn, hc_scale, hc_base, nw = _make_mhc_inputs(
@@ -1529,3 +1532,88 @@ def test_r2_mqa_zero_pages_writes_neginf_cpu():
     assert (out[0, 10:] == 99.0).all()
     assert torch.isneginf(out[1, :40]).all()
     assert (out[1, 40:] == 99.0).all()
+
+
+def test_mhc_prefill_startup_variants_once_per_device(monkeypatch):
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(torch.cuda, 'device', lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: (9, 0))
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
+    monkeypatch.setattr(hc5120_mod, '_HAS_TRITON', True)
+    monkeypatch.setattr(hc5120_mod, '_PREFILL_WARMED', set())
+    monkeypatch.setenv('LMDEPLOY_V41_MHC_PREFILL_BACKEND', 'auto')
+    for name in ('zeros', 'ones'):
+        factory = getattr(torch, name)
+        monkeypatch.setattr(torch, name, lambda *a, _fn=factory, device=None, **k: _fn(*a, device='cpu', **k))
+    norms = []
+    projections = []
+    deepgemm = []
+
+    def norm(x, *args, return_aux_mean, return_inv_rms):
+        norms.append((x.size(1), return_aux_mean, return_inv_rms))
+
+    def projection(x, *args, hilo, backend):
+        projections.append((tuple(x.shape), tuple(hilo.shape), backend))
+
+    monkeypatch.setattr(hc5120_mod, 'hc_post_expand_rms_norm', norm)
+    monkeypatch.setattr(hc5120_mod, '_prefill_projection', projection)
+    monkeypatch.setattr(hc5120_mod, '_warmup_deepgemm_prenorm', deepgemm.append)
+    dev = torch.device('cuda:0')
+    hc5120_mod.warmup_mhc_prefill(dev)
+    hc5120_mod.warmup_mhc_prefill(dev)
+    assert norms == [(rows, aux, True) for rows in (64, 512) for aux in (False, True)]
+    assert projections == [((64, dim), (48, dim), 'router_gemm') for dim in (20480, 5120)]
+    assert not deepgemm
+
+    monkeypatch.setenv('LMDEPLOY_V41_MHC_PREFILL_BACKEND', 'deepgemm')
+    hc5120_mod.warmup_mhc_prefill(dev)
+    assert deepgemm == [dev]
+    assert len(norms) == 4 and len(projections) == 2
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: True)
+    hc5120_mod.warmup_mhc_prefill(torch.device('cuda:1'))
+    assert hc5120_mod._PREFILL_WARMED == {dev}
+
+
+def test_l0_hc_mixes_validates_cached_hilo():
+    h = torch.randn(1, 2, 16, dtype=torch.bfloat16)
+    fn = torch.randn(24, 16)
+    scale, base = torch.ones(3), torch.zeros(24)
+    hilo = torch.cat(hc5120_mod.split_hc_fn_bf16x2(fn))
+    for invalid in (hilo[:24], hilo.float(), hilo.to('meta')):
+        with pytest.raises(ValueError, match='hc_fn_sum_hilo'):
+            l0_hc_mixes(h, fn, scale, base, hc_fn_sum_hilo=invalid)
+    ref = l0_hc_mixes(h, fn, scale, base)
+    got = l0_hc_mixes(h, fn, scale, base, hc_fn_sum_hilo=hilo)
+    for x, y in zip(ref, got):
+        assert torch.equal(x, y)
+
+
+@requires_sm90
+def test_l0_hc_mixes_reuses_cached_split_above_cutoff(monkeypatch):
+    monkeypatch.setenv('LMDEPLOY_V41_MHC_PREFILL_BACKEND', 'router_gemm')
+    h = torch.randn(1, 49, 5120, dtype=torch.bfloat16, device='cuda')
+    fn = torch.randn(24, 5120, device='cuda') * 0.01
+    scale, base = torch.ones(3, device='cuda'), torch.zeros(24, device='cuda')
+    hilo = torch.cat(hc5120_mod.split_hc_fn_bf16x2(fn))
+    ref = l0_hc_mixes(h, fn, scale, base)
+
+    projection = hc5120_mod._prefill_projection
+    calls = []
+
+    def project(*args, **kwargs):
+        assert kwargs['hilo'] is hilo
+        result = projection(*args, **kwargs)
+        assert result is not None
+        calls.append(result)
+        return result
+
+    def fail(*args):
+        pytest.fail('Cached L0 weights must be used above the shifted mHC cutoff')
+
+    monkeypatch.setattr(hc5120_mod, '_prefill_projection', project)
+    monkeypatch.setattr(hc5120_mod, 'split_hc_fn_bf16x2', fail)
+    got = l0_hc_mixes(h, fn, scale, base, hc_fn_sum_hilo=hilo)
+    assert len(calls) == 1
+    for x, y in zip(ref, got):
+        torch.testing.assert_close(x, y, atol=1e-6, rtol=1e-6)

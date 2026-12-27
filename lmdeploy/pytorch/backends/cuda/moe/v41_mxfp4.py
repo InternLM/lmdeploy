@@ -1168,6 +1168,35 @@ def should_use_v41_humming_indexed(
     return False, None, None
 
 
+def _tune_humming_indexed_w13_intervals(
+    tuning: list[Any] | None, *, num_experts: int, is_gate_up: bool,
+) -> list[Any] | None:
+    """Bring forward the W13 block-M=16 tile on large-expert models."""
+    if not is_gate_up or num_experts < 256 or not isinstance(tuning, list) or len(tuning) < 2:
+        return tuning
+    raw = os.getenv('LMDEPLOY_V41_HUMMING_W13_BM16_MIN_M', '1024')
+    try:
+        min_m_bm16 = int(raw)
+    except ValueError:
+        logger.warning('Invalid LMDEPLOY_V41_HUMMING_W13_BM16_MIN_M=%r. Using 1024.', raw)
+        min_m_bm16 = 1024
+    if min_m_bm16 <= 0:
+        return tuning
+
+    first, second = tuning[:2]
+    for interval, block_m in ((first, 8), (second, 16)):
+        if not isinstance(interval, (list, tuple)) or len(interval) != 3 or not isinstance(interval[2], dict):
+            return tuning
+        if not all(isinstance(bound, (int, float)) for bound in interval[:2]):
+            return tuning
+        shape = interval[2].get('block_shape')
+        if not isinstance(shape, (list, tuple)) or not shape or shape[0] != block_m:
+            return tuning
+    if not (first[0] < min_m_bm16 < first[1] == second[0] < second[1]):
+        return tuning
+    return [[first[0], min_m_bm16, first[2]], [min_m_bm16, second[1], second[2]], *tuning[2:]]
+
+
 class HummingIndexedV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
     """TP-only (EP=1) SM90 Humming ``INDEXED`` MXFP4 MoE with N128/K128 packing & fused routing.
 
@@ -1448,6 +1477,7 @@ class HummingIndexedV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
         tuning = None
         if weight.size(0) == self.num_experts:
             tuning = get_heuristics_config(layer_config=cfg, gemm_type='indexed', device=weight.device)
+            tuning = _tune_humming_indexed_w13_intervals(tuning, num_experts=self.num_experts, is_gate_up=is_gate_up)
         return cfg, transformed['weight'], transformed['weight_scale'], transformed.get('weight_scale_2'), tuning
 
     @staticmethod

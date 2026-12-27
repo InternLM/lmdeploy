@@ -64,7 +64,7 @@ logger = logging.getLogger(__name__)
 SHIFTED_MHC_5120_DIM = 5120
 SHIFTED_MHC_5120_HC = 4
 SHIFTED_MHC_5120_SINKHORN = 20
-SHIFTED_MHC_5120_MAX_TOKENS = 192
+SHIFTED_MHC_5120_MAX_TOKENS = 48
 _SPLITS = 8  # 5120 // 8 == 640 == 5 * 128 threads
 
 _CUDA_MHC_ENV = 'LMDEPLOY_V41_MHC_CUDA'
@@ -639,7 +639,7 @@ def can_use_shifted_mhc_5120(
     dtype: torch.dtype,
     device: torch.device | str,
 ) -> bool:
-    """Return whether the fused TileLang shifted mHC-5120 path is supported."""
+    """Return whether the small-M shifted mHC-5120 path is supported."""
     if not _HAS_TILELANG or not torch.cuda.is_available():
         return False
     if not (1 <= num_tokens <= SHIFTED_MHC_5120_MAX_TOKENS):
@@ -1017,6 +1017,8 @@ def l0_hc_mixes(
     hc_eps: float = 1e-6,
     hc_mult: int = SHIFTED_MHC_5120_HC,
     sinkhorn_iters: int = SHIFTED_MHC_5120_SINKHORN,
+    *,
+    hc_fn_sum_hilo: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute L0 attention ``(pre, post, comb)`` directly from single-stream embeddings.
 
@@ -1028,9 +1030,15 @@ def l0_hc_mixes(
 
     squeezed = h_emb.dim() == 2
     x = h_emb.unsqueeze(0) if squeezed else h_emb
-    if x.is_cuda and x.dtype == torch.bfloat16 and x.numel() // x.size(-1) > 128 and hc_mult == 4:
-        fast = _prefill_projection(x.reshape(-1, x.size(-1)), hc_fn_sum, None, None,
-                                   hc_scale, hc_base, rms_norm_eps, hc_eps, sinkhorn_iters)
+    dim = x.size(-1)
+    channels = (2 + hc_mult) * hc_mult
+    if hc_fn_sum_hilo is not None and (hc_fn_sum_hilo.shape != (2 * channels, dim)
+                                      or hc_fn_sum_hilo.dtype != torch.bfloat16 or hc_fn_sum_hilo.device != x.device):
+        raise ValueError('hc_fn_sum_hilo must match the L0 projection shape, BF16 dtype, and input device')
+    if (x.is_cuda and x.dtype == torch.bfloat16 and hc_mult == 4
+            and x.numel() // dim > SHIFTED_MHC_5120_MAX_TOKENS):
+        fast = _prefill_projection(x.reshape(-1, dim), hc_fn_sum, None, None,
+                                   hc_scale, hc_base, rms_norm_eps, hc_eps, sinkhorn_iters, hilo=hc_fn_sum_hilo)
         if fast is not None:
             pre, post, comb = fast
             lead = h_emb.shape[:-1]
@@ -1053,19 +1061,20 @@ def warmup_shifted_mhc_5120(
     rms_norm_eps: float = 1e-20,
     hc_eps: float = 1e-6,
 ) -> None:
-    """Pre-compile both ``tile_n=2`` and ``tile_n=6`` TileLang kernels before graph capture."""
+    """Warm the four small-M CUDA dispatch ranges before graph capture."""
     dev = torch.device(device) if isinstance(device, str) else device
     if not can_use_shifted_mhc_5120(1, SHIFTED_MHC_5120_HC, SHIFTED_MHC_5120_DIM,
                                     SHIFTED_MHC_5120_SINKHORN, torch.bfloat16, dev):
         return
     with torch.cuda.device(dev):
-        _load_shifted_mhc_cuda_ext(dev)
+        if _load_shifted_mhc_cuda_ext(dev) is None:
+            return
         _get_cuda_mhc_scratch(dev)
         fn = torch.zeros((24, 20480), dtype=torch.float32, device=dev)
         scale = torch.zeros((3, ), dtype=torch.float32, device=dev)
         base = torch.zeros((24, ), dtype=torch.float32, device=dev)
         nw = torch.ones((SHIFTED_MHC_5120_DIM, ), dtype=torch.bfloat16, device=dev)
-        for m in (1, 4, 16, 64, 128, 192):
+        for m in (1, 4, 16, 48):
             out = torch.zeros((1, m, SHIFTED_MHC_5120_DIM), dtype=torch.bfloat16, device=dev)
             res = torch.zeros((1, m, SHIFTED_MHC_5120_HC, SHIFTED_MHC_5120_DIM), dtype=torch.bfloat16, device=dev)
             pre = torch.full((1, m, SHIFTED_MHC_5120_HC), 0.25, dtype=torch.float32, device=dev)
@@ -1222,7 +1231,7 @@ if _HAS_TRITON:
         tl.store(out_ptr + row * CHANNELS + offs_c, tl.sum(vals, axis=0) * inv_r, mask=mask_c)
 
 
-    @triton.jit
+    @triton.jit(do_not_specialize=['rows'])
     def _prenorm_sinkhorn_kernel(Mix, Norm, Scale, Base, Pre, Post, Comb, rows, norm_eps, eps,
                                   DIM: tl.constexpr, ITERS: tl.constexpr, SPLIT: tl.constexpr,
                                   BLOCK: tl.constexpr):
@@ -1284,18 +1293,58 @@ def _validated_prenorm(device: torch.device, dim: int):
 
 
 _PRENORM_OPS = {}
+_PREFILL_WARMED: set[torch.device] = set()
 
 
-def warmup_mhc_prefill(device: torch.device):
-    if (os.environ.get('LMDEPLOY_V41_MHC_PREFILL_BACKEND', 'auto').strip().lower() == 'deepgemm'
-            and torch.cuda.get_device_capability(device) == (9, 0)):
+def _warmup_deepgemm_prenorm(device: torch.device) -> None:
+    for dim in (5120, 20480):
+        if (device, dim) not in _PRENORM_OPS:
+            _PRENORM_OPS[device, dim] = _validated_prenorm(device, dim)
+
+
+@torch.no_grad()
+def warmup_mhc_prefill(device: torch.device) -> None:
+    """Warm the SM90 projection and both boundary layouts before graph capture."""
+    if device.type != 'cuda':
+        return
+    with torch.cuda.device(device):
         dev = torch.device('cuda', torch.cuda.current_device()) if device.index is None else device
-        for dim in (5120, 20480):
-            _PRENORM_OPS[dev, dim] = _validated_prenorm(dev, dim)
+        if torch.cuda.get_device_capability(dev) != (9, 0) or torch.cuda.is_current_stream_capturing():
+            return
+        if os.environ.get('LMDEPLOY_V41_MHC_PREFILL_BACKEND', 'auto').strip().lower() == 'deepgemm':
+            _warmup_deepgemm_prenorm(dev)
+        if not _HAS_TRITON or dev in _PREFILL_WARMED:
+            return
+
+        hidden, hc = SHIFTED_MHC_5120_DIM, SHIFTED_MHC_5120_HC
+        channels = hc * (2 + hc)
+        scale = torch.ones(3, dtype=torch.float32, device=dev)
+        base = torch.zeros(channels, dtype=torch.float32, device=dev)
+        norm_eps, eps = 1e-20, 1e-6
+        for rows in (64, 512):
+            x = torch.zeros((1, rows, hidden), dtype=torch.bfloat16, device=dev)
+            residual = x.new_zeros((1, rows, hc, hidden))
+            pre = base.new_full((1, rows, hc), 1 / hc)
+            post = torch.ones_like(pre)
+            comb = base.new_zeros((1, rows, hc, hc))
+            norm_weight = x.new_ones(hidden)
+            for aux in (False, True):
+                hc_post_expand_rms_norm(
+                    x, residual, post, comb, pre, norm_weight, norm_eps, hc,
+                    return_aux_mean=aux, return_inv_rms=True,
+                )
+
+        for dim in (hc * hidden, hidden):
+            x = torch.zeros((64, dim), dtype=torch.bfloat16, device=dev)
+            hilo = x.new_zeros((2 * channels, dim))
+            _prefill_projection(x, None, None, None, scale, base, norm_eps, eps, SHIFTED_MHC_5120_SINKHORN,
+                                hilo=hilo, backend='router_gemm')
+        _PREFILL_WARMED.add(dev)
 
 
-def _prefill_projection(x, fn, hi, lo, scale, base, norm_eps, eps, iters, hilo=None, inv_rms=None):
-    backend = os.environ.get('LMDEPLOY_V41_MHC_PREFILL_BACKEND', 'auto').strip().lower()
+def _prefill_projection(x, fn, hi, lo, scale, base, norm_eps, eps, iters, hilo=None, inv_rms=None, *, backend=None):
+    if backend is None:
+        backend = os.environ.get('LMDEPLOY_V41_MHC_PREFILL_BACKEND', 'auto').strip().lower()
     if backend not in ('auto', 'deepgemm', 'router_gemm', 'triton'):
         raise ValueError(f'Invalid LMDEPLOY_V41_MHC_PREFILL_BACKEND={backend}')
     rows, dim = x.shape
@@ -1304,7 +1353,7 @@ def _prefill_projection(x, fn, hi, lo, scale, base, norm_eps, eps, iters, hilo=N
         return None
     op = _PRENORM_OPS.get((x.device, dim)) if backend == 'deepgemm' else None
     if backend == 'deepgemm' and (x.device, dim) not in _PRENORM_OPS and not torch.cuda.is_current_stream_capturing():
-        warmup_mhc_prefill(x.device)
+        _warmup_deepgemm_prenorm(x.device)
         op = _PRENORM_OPS.get((x.device, dim))
     if op is not None and fn is not None and fn.dtype == torch.float32 and x.is_contiguous():
         mix = fn.new_empty((rows, 24))
@@ -1349,7 +1398,7 @@ def hc_mixes_prefill(
     hc_fn_hilo: torch.Tensor | None = None,
     inv_rms: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Fast prefill ``(pre, post, comb)`` for ``M > 128`` without ``x.float()``.
+    """Compute ``(pre, post, comb)`` from a BF16 input and a BF16x2 projection.
 
     On SM90 use a single BF16x2 cuBLAS projection with FP32 output.
     DeepGEMM TF32 prenorm is opt-in. Both fuse rescaling into Sinkhorn.
@@ -1388,7 +1437,7 @@ def hc_mixes_prefill(
     if hc_fn_hilo is not None and (hc_fn_hilo.shape != (2 * channels, flat_dim)
                                    or hc_fn_hilo.device != device or hc_fn_hilo.dtype != torch.bfloat16):
         raise ValueError('invalid cached mHC BF16x2 projection')
-    if hc == 4 and x_2d.is_cuda and x_2d.dtype == torch.bfloat16 and num_tokens > 128:
+    if hc == 4 and x_2d.is_cuda and x_2d.dtype == torch.bfloat16 and num_tokens > 32:
         result = _prefill_projection(x_2d, hc_fn_f32, hi_2d, lo_2d, hc_scale, hc_base,
                                      rms_norm_eps, hc_eps, sinkhorn_iters, hc_fn_hilo, inv_rms)
         if result is not None:
@@ -1676,7 +1725,7 @@ def hc_post_expand_rms_norm(
 
     Preserves exact flush-before-Engram (L1/L14) and flush-before-``aux_hidden_states``
     (L37/38/39) ordering while collapsing 3 separate kernels into 1 Triton launch
-    for arbitrary token counts (both decode and ``T > 128`` verify/prefill).
+    for arbitrary token counts, including decode, verify and prefill.
 
     Returns:
         ``(updated, normed)`` when ``return_aux_mean=False``, or
@@ -1724,8 +1773,8 @@ def hc_post_expand_rms_norm(
     aux_2d = aux_mean.view(tokens, dim)
 
     inv_h = out.new_empty((tokens, 1), dtype=torch.float32) if return_inv_rms else normed
-    # 256 threads x 8 BF16 values per vector. The last half tile is masked.
-    wide = dim == 5120 and tokens > 128
+    # The wide tile uses 256 threads x 8 BF16 values. Mask the last half tile.
+    wide = dim == SHIFTED_MHC_5120_DIM and 32 < tokens < 512
     block_d = 2048 if wide else min(1024, triton.next_power_of_2(max(dim, 16)))
     _hc_post_expand_rms_norm_kernel[(tokens, )](
         x_2d,

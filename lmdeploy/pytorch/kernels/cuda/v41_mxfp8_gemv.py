@@ -42,8 +42,14 @@ LANE_BYTES = BLOCK_BYTES // 32  # 16 bytes per warp lane
 X_TILE = 8  # Input rows per MMA tile (its N)
 MAX_ROWS = 48  # Maximum M supported by the CuTe kernel (6 x 8 tiles)
 DEFAULT_MAX_M = 32  # Dense GEMV dispatch ceiling (H200 cold-L2 CG crossover vs BF16 cuBLAS)
-WO_A_DEFAULT_MAX_M = 32  # Grouped wo_a BMM dispatch ceiling (wins across T=1..32 for G=1,2,8)
-V41_WO_A_FP8_MAX_TOKENS = WO_A_DEFAULT_MAX_M  # Alias consumed by V41GroupedWoA in model.py
+WO_A_SMALL_G_MAX_M = 48  # TP8 (G=1) and TP4 (G=2)
+WO_A_LARGE_G_MAX_M = 32  # DP8 (G=8)
+WO_A_DEFAULT_MAX_M = WO_A_SMALL_G_MAX_M
+V41_WO_A_FP8_MAX_TOKENS = WO_A_SMALL_G_MAX_M
+DENSE_SMALL_SHAPE_MAX_ELEMS = 3_500_000
+DENSE_SMALL_SHAPE_MAX_M = 48
+DENSE_LARGE_SHAPE_MIN_ELEMS = 20_000_000
+DENSE_LARGE_SHAPE_MAX_M = 16
 # Largest UE8M0 byte whose combined BF16 factor 2^(s - 7) stays finite normal.
 MAX_SCALE_CODE = 134
 COUNTERS = 4096
@@ -90,6 +96,24 @@ def get_cute_mxfp8_gemv_max_m(default: int = DEFAULT_MAX_M) -> int:
         except ValueError:
             pass
     return default
+
+
+def get_wo_a_fp8_max_tokens(num_groups: int = 1) -> int:
+    """Resolve the grouped crossover with the common GEMV override."""
+    default = WO_A_SMALL_G_MAX_M if int(num_groups) <= 2 else WO_A_LARGE_G_MAX_M
+    return get_cute_mxfp8_gemv_max_m(default)
+
+
+def get_dense_mxfp8_gemv_max_m(n: int, k: int) -> int:
+    """Resolve the dense crossover from the local weight size."""
+    elems = int(n) * int(k)
+    if elems <= DENSE_SMALL_SHAPE_MAX_ELEMS:
+        default = DENSE_SMALL_SHAPE_MAX_M
+    elif elems >= DENSE_LARGE_SHAPE_MIN_ELEMS:
+        default = DENSE_LARGE_SHAPE_MAX_M
+    else:
+        default = DEFAULT_MAX_M
+    return get_cute_mxfp8_gemv_max_m(default)
 
 
 def _ensure_cute_runtime() -> dict[str, Any] | None:
@@ -889,7 +913,7 @@ def warmup_cute_mxfp8_gemv(
     device: torch.device | str | int | None = None,
     *,
     num_groups: int = 1,
-    rows_buckets: tuple[int, ...] = (1, 9, 17, 25),
+    rows_buckets: tuple[int, ...] | None = None,
     default_max_m: int = DEFAULT_MAX_M,
 ) -> bool:
     """Pre-compile CuTe MXFP8 GEMV kernels before CUDA graph capture."""
@@ -902,16 +926,22 @@ def warmup_cute_mxfp8_gemv(
         return False
     dev = torch.device(device) if device is not None else torch.device('cuda', torch.cuda.current_device())
     dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
-    seen_tiles: set[int] = set()
+    # Split-K tuning depends on the exact row count as well as x_tiles.
+    # Warm each distinct configuration reachable inside the default buckets.
+    if rows_buckets is None:
+        rows_buckets = tuple(range(1, max_m + 1, X_TILE))
+        rows_to_warm = (r for start in rows_buckets for r in range(start, min(start + X_TILE, max_m + 1)))
+    else:
+        rows_to_warm = (min(max(1, r), max_m) for r in rows_buckets)
+    seen: set[tuple[int, GemvConfig]] = set()
     try:
-        for r in rows_buckets:
-            r_eff = min(max(1, r), max_m)
-            xt = (r_eff + X_TILE - 1) // X_TILE
-            if xt in seen_tiles:
-                continue
-            seen_tiles.add(xt)
-            cfg = default_config(n, k, r_eff, dev_idx, num_groups=num_groups)
-            _compiled_kernel(dev_idx, n, k, xt, cfg, num_groups=num_groups)
+        for rows in rows_to_warm:
+            xt = (rows + X_TILE - 1) // X_TILE
+            cfg = default_config(n, k, rows, dev_idx, num_groups=num_groups)
+            key = (xt, cfg)
+            if key not in seen:
+                _compiled_kernel(dev_idx, n, k, xt, cfg, num_groups=num_groups)
+                seen.add(key)
         _shared_counters(dev_idx, max(COUNTERS, (n // TILE_ROWS) * num_groups))
         return True
     except Exception as exc:
@@ -921,7 +951,7 @@ def warmup_cute_mxfp8_gemv(
 
 def warmup_wo_a_fp8_bmm(
     packed_w: torch.Tensor,
-    rows_buckets: tuple[int, ...] = (1, 9, 17, 25),
+    rows_buckets: tuple[int, ...] | None = None,
 ) -> bool:
     """Pre-compile grouped ``wo_a`` CuTe GEMV kernels before CUDA graph capture."""
     if packed_w.ndim != 4 or not packed_w.is_cuda:
@@ -933,7 +963,7 @@ def warmup_wo_a_fp8_bmm(
         packed_w.device,
         num_groups=g,
         rows_buckets=rows_buckets,
-        default_max_m=WO_A_DEFAULT_MAX_M,
+        default_max_m=get_wo_a_fp8_max_tokens(g),
     )
 
 
@@ -1153,7 +1183,7 @@ def v41_wo_a_fp8_bmm(
         out: Optional preallocated ``[T, G, R]`` (or ``[T, R]``) BF16 output.
         counters: Optional ``[G * (R//16)]`` (or ``[G, R//16]``) zeroed int32
             per-layer ticket counters (recommended for multi-stream/graph safety).
-        max_rows: Optional override for max ``T`` (default ``V41_WO_A_FP8_MAX_TOKENS``).
+        max_rows: Optional override for max ``T`` (default :func:`get_wo_a_fp8_max_tokens`).
 
     Returns:
         Output tensor of shape ``[T, G, R]`` (matching ``x`` rank), or ``None``
@@ -1193,7 +1223,7 @@ def v41_wo_a_fp8_bmm(
         shape = (0, r) if squeeze_2d else (0, g, r)
         return x.new_empty(shape, dtype=torch.bfloat16)
 
-    limit = get_cute_mxfp8_gemv_max_m(WO_A_DEFAULT_MAX_M) if max_rows is None else min(MAX_ROWS, int(max_rows))
+    limit = get_wo_a_fp8_max_tokens(g) if max_rows is None else min(MAX_ROWS, int(max_rows))
     if rows > limit:
         return None
     if not x_3d.is_cuda or x_3d.dtype != torch.bfloat16:
@@ -1278,3 +1308,6 @@ def v41_wo_a_fp8_bmm(
         _current_cu_stream(dev_idx),
     )
     return out_ret
+
+
+v41_wo_a_fp8_bmm._supports_counters_kwarg = True
