@@ -12,6 +12,8 @@ PLACEHOLDER_TOKEN_ID = -1
 class RejectionSamplingImpl(ABC):
     """Backend implementation of speculative rejection sampling."""
 
+    supports_target_row_map = False
+
     @abstractmethod
     def forward_greedy(
         self,

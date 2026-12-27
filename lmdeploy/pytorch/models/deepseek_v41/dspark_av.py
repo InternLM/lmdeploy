@@ -1195,47 +1195,53 @@ def packed_rejection_sample(
         bonus = FusedLogitsProcessor(request_inputs).sampling(logits)
         return _anchors(bonus)
 
-    # Independent bonus draw at the final verified position (offset + layout.verified).
-    bonus_kwargs: dict[str, Any] = {
-        'random_offsets': request_inputs.random_offsets + layout.verified.to(request_inputs.random_offsets.dtype),
-    }
-    if request_inputs.num_ignore_eos is not None:
-        bonus_kwargs['num_ignore_eos'] = request_inputs.num_ignore_eos - layout.verified.to(
-            request_inputs.num_ignore_eos.dtype
-        )
-    if request_inputs.generated_ids is not None or request_inputs.all_ids is not None:
-        bonus_rows = torch.arange(batch_size, device=layout.verified.device, dtype=torch.long)
-        if request_inputs.generated_ids is not None:
-            bonus_kwargs['generated_ids'] = _append_draft_prefix_to_ids(
-                request_inputs.generated_ids, draft_ids, bonus_rows, layout.verified
+    is_greedy = request_inputs.top_k == 1 if request_inputs.has_greedy else None
+    kwargs = {}
+    if getattr(impl, 'supports_target_row_map', False):
+        # Prefix histories, EOS suppression and temperature were applied to the
+        # expanded rows before verification. Their last offsets are base + verified.
+        bonus, probs = FusedLogitsProcessor(expanded_sampling_inputs).sample_bonus_and_probs(
+            logits, layout.offsets[1:] - 1)
+        kwargs.update(target_probs_precomputed=probs, target_row_map=layout.restore[:, :-1])
+        target = logits  # preserve original argmax ties for mixed greedy rows
+    else:
+        # Legacy backends only accept rectangular logits.
+        # Independent bonus draw at the final verified position (offset + layout.verified).
+        bonus_kwargs: dict[str, Any] = {
+            'random_offsets': request_inputs.random_offsets + layout.verified.to(request_inputs.random_offsets.dtype),
+        }
+        if request_inputs.num_ignore_eos is not None:
+            bonus_kwargs['num_ignore_eos'] = request_inputs.num_ignore_eos - layout.verified.to(
+                request_inputs.num_ignore_eos.dtype
             )
-        if request_inputs.all_ids is not None:
-            bonus_kwargs['all_ids'] = _append_draft_prefix_to_ids(
-                request_inputs.all_ids, draft_ids, bonus_rows, layout.verified
-            )
-    bonus_inputs = replace(request_inputs, **bonus_kwargs)
-    bonus_logits = logits.index_select(0, layout.offsets[1:] - 1)
-    bonus = FusedLogitsProcessor(bonus_inputs).sampling(bonus_logits)
+        if request_inputs.generated_ids is not None or request_inputs.all_ids is not None:
+            bonus_rows = torch.arange(batch_size, device=layout.verified.device, dtype=torch.long)
+            if request_inputs.generated_ids is not None:
+                bonus_kwargs['generated_ids'] = _append_draft_prefix_to_ids(
+                    request_inputs.generated_ids, draft_ids, bonus_rows, layout.verified
+                )
+            if request_inputs.all_ids is not None:
+                bonus_kwargs['all_ids'] = _append_draft_prefix_to_ids(
+                    request_inputs.all_ids, draft_ids, bonus_rows, layout.verified
+                )
+        bonus_inputs = replace(request_inputs, **bonus_kwargs)
+        bonus_logits = logits.index_select(0, layout.offsets[1:] - 1)
+        bonus = FusedLogitsProcessor(bonus_inputs).sampling(bonus_logits)
 
-    filtered = FusedLogitsProcessor(expanded_sampling_inputs).filter_logits(logits)
-    is_greedy = None
-    if request_inputs.has_greedy:
-        assert request_inputs.top_k is not None
-        is_greedy = request_inputs.top_k == 1
-        filtered = logits.where(expanded_sampling_inputs.top_k[:, None] == 1, filtered)
+        filtered = FusedLogitsProcessor(expanded_sampling_inputs).filter_logits(logits)
+        if is_greedy is not None:
+            filtered = logits.where(expanded_sampling_inputs.top_k[:, None] == 1, filtered)
+        target = filtered.index_select(0, layout.restore[:, :-1].flatten()).view(batch_size, num_drafts, -1)
 
-    # Keep all draft token IDs strictly in-bounds [0, vocab_size - 1] for Triton
-    # random_rejection_sample, then truncate rows whose verified prefix all passed.
-    safe_draft_ids = draft_ids.clamp(0, logits.size(-1) - 1)
-    draft_logits = filtered.index_select(0, layout.restore[:, :-1].flatten()).view(batch_size, num_drafts, -1)
     output_ids, num_rejected, last_token_ids = impl.forward(
-        draft_logits.contiguous(),
-        safe_draft_ids,
+        target,
+        draft_ids.clamp(0, logits.size(-1) - 1),
         bonus,
         is_greedy=is_greedy,
         random_seeds=request_inputs.random_seeds,
         random_offsets=request_inputs.random_offsets,
         draft_probs=draft_probs,
+        **kwargs,
     )
 
     # Exact iff condition: num_accepted_raw > verified[b] <=> all verified drafts

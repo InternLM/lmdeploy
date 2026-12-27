@@ -266,6 +266,8 @@ class SamplingInputs:
     has_random_top_k: bool | None = None
 
     def __post_init__(self):
+        if self.has_random_top_k is None and self.top_k is not None and self.top_k.device.type == 'cpu':
+            self.has_random_top_k = any(k > 1 or (k == 1 and not self.has_greedy) for k in self.top_k.tolist())
         if self.min_top_p is None:
             # Direct callers may omit the summary. Be conservative on device.
             self.min_top_p = 1.0 if self.top_p is None else 0.0
@@ -276,13 +278,7 @@ class SamplingInputs:
         """Whether random rows can sample directly in vocabulary order."""
         if self.max_top_k > 0 or self.min_p is not None or (self.top_p is not None and self.min_top_p < 1):
             return False
-        if self.top_k is None:
-            return True
-        if self.has_random_top_k is not None:
-            return not self.has_random_top_k
-        # Hand-built policies without host summaries must never read device data.
-        return self.top_k.device.type == 'cpu' and not any(
-            k > 1 or (k == 1 and not self.has_greedy) for k in self.top_k.tolist())
+        return self.top_k is None or self.has_random_top_k is False
 
     def is_pure_greedy(self) -> bool:
         """Return True when sampling reduces to unconstrained argmax."""
@@ -608,6 +604,29 @@ class FusedLogitsProcessor:
             # topk/sort need not retain the lowest vocabulary ID first.
             output = torch.where(sampling_inputs.top_k == 1, logits.argmax(-1), output)
         return output
+
+    @torch.inference_mode()
+    def sample_bonus_and_probs(self, logits: torch.Tensor, rows: torch.Tensor):
+        """Normalize once and sample selected rows with the same CDF order as sampling()."""
+        inputs = self.sampling_inputs
+        indices = None
+        if inputs.is_unfiltered():
+            probs = logits.softmax(-1, dtype=torch.float32)
+            bonus_probs = probs.index_select(0, rows)
+        else:
+            scores, order = self._filter_sorted_logits(logits)
+            # Normalize in vocabulary order like dense rejection. Restore
+            # the filtered CDF order only for the selected bonus rows.
+            filtered = torch.full_like(logits, -float('inf')).scatter_(1, order, scores)
+            probs = filtered.softmax(-1, dtype=torch.float32)
+            indices = order.index_select(0, rows)
+            bonus_probs = probs[rows[:, None], indices]
+        bonus = _multinomial_sampling(bonus_probs, inputs.random_seeds.index_select(0, rows),
+                                       inputs.random_offsets.index_select(0, rows), indices)
+        if inputs.has_greedy:
+            greedy = inputs.top_k.index_select(0, rows) == 1
+            bonus = torch.where(greedy, logits.index_select(0, rows).argmax(-1), bonus)
+        return bonus, probs
 
     @torch.inference_mode()
     def compute_logprobs(self, raw_logprobs: torch.Tensor, token_ids: torch.LongTensor):

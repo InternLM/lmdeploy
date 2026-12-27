@@ -188,7 +188,14 @@ def test_target_logprobs_match_ar_and_bonus_offsets(monkeypatch, mode, kind, mix
         calls.append((proc.sampling_inputs.random_offsets.clone(), scores.clone()))
         return original(proc, scores)
 
+    original_packed = FusedLogitsProcessor.sample_bonus_and_probs
+
+    def capture_packed(proc, scores, rows):
+        calls.append((proc.sampling_inputs.random_offsets[rows], scores[rows]))
+        return original_packed(proc, scores, rows)
+
     monkeypatch.setattr(FusedLogitsProcessor, 'sampling', capture)
+    monkeypatch.setattr(FusedLogitsProcessor, 'sample_bonus_and_probs', capture_packed)
     torch.manual_seed(0)
     with forbid_cuda_sync(guard_all_tensors=True):
         result = asyncio.run(spec._rejection_sampling(inputs, extra, policy))
