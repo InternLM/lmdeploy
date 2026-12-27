@@ -8,10 +8,9 @@ views (never numeric ``.copy_()`` on ``float8_e8m0fnu``).
 
 Supports two placements:
 - ``gpu``: row-sharded directly into HBM via bounded per-worker CPU staging buffers.
-- ``cpu``: single shared ``/dev/shm`` file mapped across all intra-node ranks sharing the
-  same ``(boot_id, shm_dir.st_dev)`` namespace, populated in parallel ``1 / N_local`` row
-  slices and unlinked immediately after all local ranks have ``mmap``'d it (auto-reclaimed
-  by the OS even on ``SIGKILL``), with a process-level cache across ``sleep(2)`` rebuilds.
+- ``cpu``: one shared table per host, backed by CUDA HOST_NUMA VMM, hugetlbfs, or
+  an unlinked shm mapping. Each rank reads its own row range and parks the
+  mapping across ``sleep(2)`` rebuilds if the table hasn't been modified.
 """
 
 from __future__ import annotations
@@ -22,6 +21,7 @@ import ctypes.util
 import gc
 import hashlib
 import json
+import math
 import mmap
 import os
 import os.path as osp
@@ -32,6 +32,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -192,7 +193,9 @@ class TensorLocation:
 class ShmTableHandle:
     """Owns the ``mmap`` (and optional CUDA UVA registration) backing a ``/dev/shm`` table."""
 
-    def __init__(self, mm: mmap.mmap, path: str, unlinked: bool = True):
+    backend = 'shm'
+
+    def __init__(self, mm: mmap.mmap | None, path: str, unlinked: bool = True):
         self._mm: mmap.mmap | None = mm
         self.path = path
         self.unlinked = unlinked
@@ -204,12 +207,22 @@ class ShmTableHandle:
         self.uva_scale: torch.Tensor | None = None
         self._cache_key: tuple[str, str, int, int] | None = None
         self._in_use: bool = False
+        self._requested_backend = 'auto'
+        self._shm_dir = '/dev/shm'
+        self._scale_cols = 0
         self._weight_bytes: int = 0
         self._scale_offset: int = 0
         self._total_bytes: int = 0
         self._shm_pg: Any = None
         self._shm_rank: int = 0
         self._shm_world_size: int = 1
+
+    @property
+    def is_alive(self) -> bool:
+        return self._mm is not None and not self._mm.closed
+
+    def cpu_buffer(self):
+        return torch.frombuffer(self._mm, dtype=torch.uint8)
 
     @property
     def has_uva(self) -> bool:
@@ -405,12 +418,277 @@ class ShmTableHandle:
             pass
 
 
+_HUGE_PAGE = 2 * 1024**2
+_NUMA_STRIPE = 2 * 1024**3
+_FD_BATCH = 64
+_HOST_NUMA = 3
+_POSIX_FD = 1
+
+
+def _align_up(value: int, alignment: int) -> int:
+    return (value + alignment - 1) // alignment * alignment
+
+
+def _online_numa_nodes() -> list[int]:
+    try:
+        with open('/sys/devices/system/node/online') as f:
+            groups = f.read().strip().split(',')
+        nodes = []
+        for group in groups:
+            lo, _, hi = group.partition('-')
+            nodes.extend(range(int(lo), int(hi or lo) + 1))
+        return nodes or [0]
+    except (OSError, ValueError):
+        return [0]
+
+
+class _Location(ctypes.Structure):
+    _fields_ = [('type', ctypes.c_int), ('id', ctypes.c_int)]
+
+
+class _AllocationProp(ctypes.Structure):
+    # CUmemAllocationProp_v1, including zeroed win32HandleMetaData and allocFlags.
+    _fields_ = [('type', ctypes.c_int), ('requestedHandleTypes', ctypes.c_int), ('location', _Location),
+                ('win32HandleMetaData', ctypes.c_void_p), ('allocFlags', ctypes.c_ubyte * 8)]
+
+
+class _AccessDesc(ctypes.Structure):
+    _fields_ = [('location', _Location), ('flags', ctypes.c_int)]
+
+
+class _CuMemDriver:
+    """CUDA driver VMM subset. Explicit signatures prevent 32-bit VA/size truncation."""
+
+    def __init__(self):
+        lib = ctypes.CDLL('libcuda.so.1')
+        addr = ctypes.c_uint64
+        size = ctypes.c_size_t
+        ptr = ctypes.c_void_p
+        integer = ctypes.c_int
+        for name, args in {
+            'cuMemGetAllocationGranularity': (ptr, ptr, integer),
+            'cuMemCreate': (ptr, size, ptr, addr),
+            'cuMemExportToShareableHandle': (ptr, addr, integer, addr),
+            'cuMemImportFromShareableHandle': (ptr, ptr, integer),
+            'cuMemAddressReserve': (ptr, size, size, addr, addr),
+            'cuMemMap': (addr, size, size, addr, addr),
+            'cuMemSetAccess': (addr, size, ptr, size),
+            'cuMemUnmap': (addr, size),
+            'cuMemAddressFree': (addr, size),
+            'cuMemRelease': (addr,),
+        }.items():
+            fn = getattr(lib, name)
+            fn.argtypes = args
+            fn.restype = integer
+            fn.errcheck = self._check
+            setattr(self, name, fn)
+
+    @staticmethod
+    def _check(rc, fn, args):
+        if rc:
+            raise RuntimeError(f'{fn.__name__} failed with CUresult={rc}')
+        return rc
+
+
+def _send_fds(conn: socket.socket, fds: list[int]):
+    for start in range(0, len(fds), _FD_BATCH):
+        batch = fds[start:start + _FD_BATCH]
+        if socket.send_fds(conn, [bytes([len(batch)])], batch) != 1:
+            raise OSError('short Engram FD transfer')
+
+
+def _recv_fds(conn: socket.socket, count: int, resources: ExitStack) -> list[int]:
+    received = []
+    while len(received) < count:
+        expected = min(count - len(received), _FD_BATCH)
+        msg, fds, flags, _ = socket.recv_fds(conn, 1, expected)
+        for fd in fds:
+            resources.callback(os.close, fd)
+        if flags & socket.MSG_CTRUNC or msg != bytes([expected]) or len(fds) != expected:
+            raise OSError('incomplete Engram FD transfer')
+        received.extend(fds)
+    return received
+
+
+class CuMemHostNumaHandle(ShmTableHandle):
+    """A single CPU/GPU VA backed by striped, shareable HOST_NUMA allocations."""
+
+    backend = 'cumem_numa'
+
+    def __init__(self, driver, device, weight_bytes, scale_bytes):
+        super().__init__(None, 'cuMem HOST_NUMA')
+        self._driver = driver
+        self._uva_device = device
+        self._handles: list[int] = []
+        self._mapped: list[tuple[int, int]] = []
+        self._base_ptr = 0
+        self._host_buffer = None
+        self.weight_u8 = self.scale_u8 = None
+        self._weight_bytes = weight_bytes
+        nodes = _online_numa_nodes()
+        granularity = ctypes.c_size_t()
+        prop = _AllocationProp(1, _POSIX_FD, _Location(_HOST_NUMA, nodes[0]))
+        driver.cuMemGetAllocationGranularity(ctypes.byref(granularity), ctypes.byref(prop), 0)
+        self.granularity = max(granularity.value, _HUGE_PAGE)
+        self._scale_offset = _align_up(weight_bytes, self.granularity)
+        self._total_bytes = _align_up(self._scale_offset + scale_bytes, self.granularity)
+        stripe = _align_up(_NUMA_STRIPE, self.granularity)
+        self._chunks = [(offset, min(stripe, self._total_bytes - offset), nodes[i % len(nodes)])
+                        for i, offset in enumerate(range(0, self._total_bytes, stripe))]
+
+    @property
+    def is_alive(self):
+        return self._base_ptr != 0 and self._host_buffer is not None
+
+    def cpu_buffer(self):
+        return torch.frombuffer(self._host_buffer, dtype=torch.uint8)
+
+    def create(self, export: bool, resources: ExitStack) -> list[int]:
+        fds = []
+        for _, size, node in self._chunks:
+            prop = _AllocationProp(1, _POSIX_FD, _Location(_HOST_NUMA, node))
+            h = ctypes.c_uint64()
+            self._driver.cuMemCreate(ctypes.byref(h), size, ctypes.byref(prop), 0)
+            self._handles.append(h.value)
+            if export:
+                fd = ctypes.c_int(-1)
+                self._driver.cuMemExportToShareableHandle(ctypes.byref(fd), h.value, _POSIX_FD, 0)
+                resources.callback(os.close, fd.value)
+                fds.append(fd.value)
+        return fds
+
+    def import_fds(self, fds):
+        for fd in fds:
+            h = ctypes.c_uint64()
+            self._driver.cuMemImportFromShareableHandle(ctypes.byref(h), ctypes.c_void_p(fd), _POSIX_FD)
+            self._handles.append(h.value)
+
+    def map_views(self, weight_shape, scale_shape):
+        if len(self._handles) != len(self._chunks):
+            raise RuntimeError('Inconsistent number of Engram NUMA chunks')
+        base = ctypes.c_uint64()
+        self._driver.cuMemAddressReserve(ctypes.byref(base), self._total_bytes, self.granularity, 0, 0)
+        self._base_ptr = base.value
+        for (offset, size, node), h in zip(self._chunks, self._handles):
+            addr = self._base_ptr + offset
+            self._driver.cuMemMap(addr, size, 0, h, 0)
+            self._mapped.append((addr, size))
+            # Local GPU read only, host read/write (checkpoint streaming and online updates).
+            access = (_AccessDesc * 2)(_AccessDesc(_Location(1, self._uva_device.index), 1),
+                                       _AccessDesc(_Location(_HOST_NUMA, node), 3))
+            self._driver.cuMemSetAccess(addr, size, access, len(access))
+        self._host_buffer = (ctypes.c_uint8 * self._total_bytes).from_address(self._base_ptr)
+        buf = self.cpu_buffer()
+        self.weight_u8 = buf[:self._weight_bytes].view(weight_shape)
+        end = self._scale_offset + scale_shape[0] * scale_shape[1]
+        self.scale_u8 = buf[self._scale_offset:end].view(scale_shape)
+        self.uva_weight = torch.as_tensor(_CudaArrayView(self._base_ptr, weight_shape), device=self._uva_device)
+        self.uva_scale = torch.as_tensor(_CudaArrayView(self._base_ptr + self._scale_offset, scale_shape),
+                                         device=self._uva_device)
+        if (self.uva_weight.data_ptr() != self._base_ptr
+                or self.uva_scale.data_ptr() != self._base_ptr + self._scale_offset):
+            raise RuntimeError('cuMem Engram views must alias host storage')
+
+    def unregister_uva(self):
+        # VMM access is revoked by cuMemUnmap, never by cudaHostUnregister.
+        return True
+
+    def close(self):
+        if not hasattr(self, '_handles'):
+            return
+        evict_persistent_cpu_shm_handle(self._cache_key, self)
+        self._in_use = False
+        if self._mapped and not sys.is_finalizing() and torch.cuda.is_initialized():
+            try:
+                torch.cuda.synchronize(self._uva_device)
+            except RuntimeError as exc:
+                logger.warning('Engram VMM synchronization during close failed (%s)', exc)
+        self.uva_weight = self.uva_scale = self.weight_u8 = self.scale_u8 = self._host_buffer = None
+        # Attempt every release even if an earlier call failed. Retain failures for retry.
+        def release(fn, *args):
+            try:
+                fn(*args)
+                return True
+            except Exception as exc:
+                logger.warning('Engram VMM cleanup failed (%s)', exc)
+                return False
+
+        drv = self._driver
+        self._mapped = [item for item in self._mapped if not release(drv.cuMemUnmap, *item)]
+        if not self._mapped and self._base_ptr and release(drv.cuMemAddressFree, self._base_ptr, self._total_bytes):
+            self._base_ptr = 0
+        self._handles = [h for h in self._handles if not release(drv.cuMemRelease, h)]
+
+
+def _try_cumem_numa(device, weight_shape, scale_shape, pg, rank, world_size, run_id):
+    """Vote at each phase before starting any interdependent socket/driver work."""
+    handle = None
+    success = False
+    # Linux abstract sockets vanish on close, including on exception or process exit.
+    address = f'\0lmdeploy-engram-{os.getuid()}-{run_id}'
+    try:
+        with ExitStack() as resources:
+            try:
+                dev = torch.device(device or 'cuda')
+                with torch.cuda.device(dev):
+                    torch.cuda.init()
+                    dev = torch.device('cuda', torch.cuda.current_device())
+                    handle = CuMemHostNumaHandle(_CuMemDriver(), dev, math.prod(weight_shape), math.prod(scale_shape))
+                    if rank == 0:
+                        fds = handle.create(world_size > 1, resources)
+                if world_size > 1:
+                    sock = resources.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET))
+                    sock.settimeout(10)
+                    if rank == 0:
+                        sock.bind(address)
+                        sock.listen(world_size)
+                ready = True
+            except Exception as exc:
+                logger.warning('Engram cuMem setup failed on rank %d (%s)', rank, exc)
+                ready = False
+            if not _gather_bool_consensus(ready, pg, world_size):
+                return None
+
+            try:
+                if world_size > 1 and rank != 0:
+                    sock.connect(address)
+                connected = True
+            except OSError as exc:
+                logger.warning('Engram FD connection failed on rank %d (%s)', rank, exc)
+                connected = False
+            if not _gather_bool_consensus(connected, pg, world_size):
+                return None
+
+            try:
+                if world_size > 1 and rank == 0:
+                    for _ in range(world_size - 1):
+                        with sock.accept()[0] as peer:
+                            peer.settimeout(10)
+                            cred = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                            if struct.unpack('3i', cred)[1] != os.getuid():
+                                raise PermissionError('Engram FD peer UID mismatch')
+                            _send_fds(peer, fds)
+                with torch.cuda.device(dev):
+                    if rank != 0:
+                        handle.import_fds(_recv_fds(sock, len(handle._chunks), resources))
+                    handle.map_views(weight_shape, scale_shape)
+                mapped = True
+            except Exception as exc:
+                logger.warning('Engram cuMem mapping failed on rank %d (%s)', rank, exc)
+                mapped = False
+            success = _gather_bool_consensus(mapped, pg, world_size)
+            return handle if success else None
+    finally:
+        if not success and handle is not None:
+            handle.close()
+
+
 def park_persistent_cpu_shm_handle(handle: ShmTableHandle) -> None:
     """Mark a cached frozen CPU ``ShmTableHandle`` as parked/reusable across ``sleep(2)``."""
     with _PERSISTENT_CACHE_LOCK:
         handle._in_use = False
         key = handle._cache_key
-        if key is not None and handle._mm is not None and not getattr(handle._mm, 'closed', False):
+        if key is not None and handle.is_alive:
             if key not in _PERSISTENT_CPU_SHM_CACHE:
                 _PERSISTENT_CPU_SHM_CACHE[key] = (
                     handle,
@@ -1415,21 +1693,34 @@ def _open_shared_shm(
     pg,
     rank: int,
     world_size: int,
+    *,
+    huge: bool = False,
 ) -> ShmTableHandle:
-    os.makedirs(shm_dir, exist_ok=True)
     shm_path = osp.join(shm_dir, shm_name)
     created = False
     unlinked = False
     fd = -1
     try:
+        mm = None
         rank0_exc: BaseException | None = None
         rank0_err: str | None = None
         if rank == 0:
             try:
+                if huge:
+                    # Fail before mmap on an ordinary directory or exhausted hugepage pool.
+                    stats = ctypes.create_string_buffer(256)
+                    if (ctypes.CDLL(None).statfs(os.fsencode(shm_dir), stats) != 0
+                            or ctypes.c_long.from_buffer(stats).value != 0x958458f6
+                            or os.statvfs(shm_dir).f_bsize != _HUGE_PAGE):
+                        raise OSError(f'{shm_dir} is not a 2 MiB hugetlbfs mount')
+                else:
+                    os.makedirs(shm_dir, exist_ok=True)
                 _check_shm_free_space(shm_dir, shm_name, total_bytes)
                 fd = os.open(shm_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
                 created = True
                 os.ftruncate(fd, total_bytes)
+                if huge:
+                    os.posix_fallocate(fd, 0, total_bytes)
             except BaseException as exc:
                 if pg is not None and world_size > 1:
                     rank0_exc = exc
@@ -1444,23 +1735,37 @@ def _open_shared_shm(
                 if rank0_exc is not None:
                     raise rank0_exc
                 raise RuntimeError(f'Rank 0 failed to allocate Engram shm {shm_path}: {status[0]}')
-        if rank != 0:
-            fd = os.open(shm_path, os.O_RDWR)
-        mm = mmap.mmap(fd, total_bytes, access=mmap.ACCESS_WRITE)
-        os.close(fd)
-        fd = -1
+        try:
+            if rank != 0:
+                fd = os.open(shm_path, os.O_RDWR)
+            mm = mmap.mmap(fd, total_bytes, access=mmap.ACCESS_WRITE)
+            if not huge and hasattr(mmap, 'MADV_HUGEPAGE'):
+                try:
+                    mm.madvise(mmap.MADV_HUGEPAGE)
+                except OSError:
+                    pass
+            os.close(fd)
+            fd = -1
+            error = None
+        except OSError as exc:
+            error = exc
         if pg is not None and world_size > 1:
-            dist.barrier(group=pg)
+            errors = [None] * world_size
+            dist.all_gather_object(errors, str(error) if error else None, group=pg)
+            if any(errors):
+                raise OSError(f'Engram peer mmap failed: {errors}')
+        elif error is not None:
+            raise error
         if rank == 0:
             os.unlink(shm_path)
-            unlinked = True
-        else:
-            # Rank 0 unlinks for the group; mark unlinked so non-zero ranks never double-unlink.
-            unlinked = True
-        if pg is not None and world_size > 1:
-            dist.barrier(group=pg)
-        return ShmTableHandle(mm, shm_path, unlinked=unlinked)
+        unlinked = True
+        handle = ShmTableHandle(mm, shm_path, unlinked=True)
+        if huge:
+            handle.backend = 'hugetlbfs'
+        return handle
     except BaseException:
+        if mm is not None:
+            mm.close()
         if fd >= 0:
             os.close(fd)
         if created and not unlinked:
@@ -1485,6 +1790,18 @@ def _gather_bool_consensus(flag: bool, pg, world_size: int) -> bool:
         dist.all_gather_object(global_gathered, agreed, group=global_pg)
         agreed = all(global_gathered)
     return agreed
+
+
+@contextmanager
+def _collective_load_phase(pg, world_size, phase):
+    """Propagate local I/O failures before any rank enters the next phase."""
+    try:
+        yield
+    except Exception:
+        _gather_bool_consensus(False, pg, world_size)
+        raise
+    if not _gather_bool_consensus(True, pg, world_size):
+        raise RuntimeError(f'Engram {phase} failed on another rank')
 
 
 def _uva_device_matches(handle: ShmTableHandle, device: torch.device | str | None) -> bool:
@@ -1780,11 +2097,23 @@ def load_engram_weights(
     local_group = get_local_host_cpu_group(shm_dir=shm_dir, fallback_group=tp_group)
     pg, world_size, rank = unwrap_dist_group(local_group, prefer_cpu=True)
 
+    backend = os.environ.get('LMDEPLOY_ENGRAM_CPU_BACKEND', 'auto').strip().lower()
+    if backend not in ('auto', 'cumem_numa', 'hugetlbfs', 'shm'):
+        raise ValueError(f'Invalid LMDEPLOY_ENGRAM_CPU_BACKEND={backend}')
+    # A custom namespace is part of the caller's storage contract. Resolve
+    # before the cache lookup so a parked auto/cuMem mapping cannot win here.
+    if backend == 'auto' and osp.normpath(shm_dir) != '/dev/shm':
+        backend = 'shm'
+    huge_dir = os.environ.get('LMDEPLOY_ENGRAM_HUGETLBFS_DIR', '')
     page_size = os.sysconf('SC_PAGE_SIZE')
     weight_bytes = num_embeddings * head_dim
     scale_bytes = num_embeddings * scale_cols
-    scale_offset = ((weight_bytes + page_size - 1) // page_size) * page_size
-    total_bytes = max(page_size, scale_offset + scale_bytes)
+    if weight_bytes + scale_bytes >= _HUGE_PAGE:
+        page_size = _HUGE_PAGE
+    scale_offset = _align_up(weight_bytes, page_size)
+    total_bytes = max(page_size, _align_up(scale_offset + scale_bytes, page_size))
+    want_cumem = (backend in ('auto', 'cumem_numa') and _cpu_uva_enabled()
+                  and (device is None or torch.device(device).type == 'cuda') and torch.cuda.is_available())
 
     source_id = runai_uri.rstrip('/') if runai_uri is not None else osp.realpath(model_path)
     cache_key = (source_id, weight_name, num_embeddings, head_dim)
@@ -1795,21 +2124,21 @@ def load_engram_weights(
         entry = _PERSISTENT_CPU_SHM_CACHE.get(cache_key)
         if entry is not None:
             c_handle, c_w_bytes, c_s_off, c_total = entry
-            if (c_handle._mm is not None and not getattr(c_handle._mm, 'closed', False) and not c_handle._in_use
-                    and c_w_bytes == weight_bytes and c_s_off == scale_offset and c_total == total_bytes):
+            if (c_handle.is_alive and not c_handle._in_use and c_w_bytes == weight_bytes
+                    and c_total >= c_s_off + scale_bytes and c_handle._scale_cols == scale_cols
+                    and c_handle._requested_backend == backend
+                    and c_handle._shm_dir == osp.realpath(shm_dir)
+                    and (not isinstance(c_handle, CuMemHostNumaHandle)
+                         or (want_cumem and _uva_device_matches(c_handle, device)))):
                 c_handle._in_use = True
                 cached_handle = c_handle
 
-    if pg is not None and world_size > 1:
-        cache_hits: list[bool] = [False] * world_size
-        dist.all_gather_object(cache_hits, cached_handle is not None, group=pg)
-        if not all(cache_hits):
-            if cached_handle is not None:
-                release_persistent_cpu_shm_handle(cache_key, cached_handle)
-                cached_handle = None
+    if not _gather_bool_consensus(cached_handle is not None, pg, world_size) and cached_handle is not None:
+        release_persistent_cpu_shm_handle(cache_key, cached_handle)
+        cached_handle = None
 
     if cached_handle is not None:
-        assert cached_handle._mm is not None
+        scale_offset, total_bytes = cached_handle._scale_offset, cached_handle._total_bytes
         cached_handle._shm_pg = pg
         cached_handle._shm_rank = rank
         cached_handle._shm_world_size = world_size
@@ -1817,7 +2146,7 @@ def load_engram_weights(
         weight_u8: torch.Tensor | None = None
         scale_u8: torch.Tensor | None = None
         try:
-            full_u8 = torch.frombuffer(cached_handle._mm, dtype=torch.uint8)
+            full_u8 = cached_handle.cpu_buffer()
             weight_u8 = full_u8[:weight_bytes].view(num_embeddings, head_dim)
             scale_u8 = full_u8[scale_offset:scale_offset + scale_bytes].view(num_embeddings, scale_cols)
             uva_ok, uva_reg_s, uva_total_s = _register_uva_with_consensus(
@@ -1840,9 +2169,10 @@ def load_engram_weights(
             raise
         if rank == 0:
             logger.info(
-                'Reused cached Engram layer %d (cpu shm, %.2f GiB, %d rank(s)) in %.2fs '
+                'Reused cached Engram layer %d (cpu %s, %.2f GiB, %d rank(s)) in %.2fs '
                 '(UVA=%s, rank0_reg=%.2fs, all_reg=%.2fs).',
                 layer_id,
+                cached_handle.backend,
                 (weight_bytes + scale_bytes) / (1024**3),
                 world_size,
                 time.perf_counter() - t_load0,
@@ -1852,15 +2182,15 @@ def load_engram_weights(
             )
         return weight_u8, scale_u8, 0, num_embeddings, cached_handle
 
-    workers = _resolve_max_workers(max_workers, runai_config, is_s3=runai_uri is not None)
-    chunk_sz = _resolve_chunk_bytes(chunk_bytes)
-    client = s3_client if (s3_client is not None or runai_uri is None) else build_engram_s3_client(workers)
-    locs = resolve_engram_tensor_locs(model_path, (weight_name, scale_name), runai_uri=runai_uri, s3_client=client)
-    w_loc = locs[weight_name]
-    s_loc = locs[scale_name]
-    _validate_tensor_loc(w_loc, weight_name, 'F8_E4M3', (num_embeddings, head_dim))
-    _validate_tensor_loc(s_loc, scale_name, 'F8_E8M0', (num_embeddings, scale_cols))
-
+    with _collective_load_phase(pg, world_size, 'checkpoint metadata'):
+        workers = _resolve_max_workers(max_workers, runai_config, is_s3=runai_uri is not None)
+        chunk_sz = _resolve_chunk_bytes(chunk_bytes)
+        client = s3_client if (s3_client is not None or runai_uri is None) else build_engram_s3_client(workers)
+        locs = resolve_engram_tensor_locs(model_path, (weight_name, scale_name), runai_uri=runai_uri, s3_client=client)
+        w_loc = locs[weight_name]
+        s_loc = locs[scale_name]
+        _validate_tensor_loc(w_loc, weight_name, 'F8_E4M3', (num_embeddings, head_dim))
+        _validate_tensor_loc(s_loc, scale_name, 'F8_E8M0', (num_embeddings, scale_cols))
     part = (num_embeddings + world_size - 1) // world_size
     row_start = rank * part
     row_end = min(row_start + part, num_embeddings)
@@ -1868,8 +2198,32 @@ def load_engram_weights(
     ckpt_hash = hashlib.sha256(f'{source_id}\0{weight_name}'.encode()).hexdigest()[:12]
     run_id = _broadcast_run_id(pg, rank, world_size)
     shm_name = f'lmdeploy_v41_engram_{ckpt_hash}_L{layer_id}_{run_id}.bin'
-    handle = _open_shared_shm(shm_dir, shm_name, total_bytes, pg, rank, world_size)
-    assert handle._mm is not None
+    handle = None
+    if _gather_bool_consensus(want_cumem, pg, world_size):
+        handle = _try_cumem_numa(device, (num_embeddings, head_dim), (num_embeddings, scale_cols),
+                                 pg, rank, world_size, run_id)
+    if handle is not None:
+        scale_offset, total_bytes = handle._scale_offset, handle._total_bytes
+    else:
+        use_huge = backend == 'hugetlbfs' or (backend != 'shm' and bool(huge_dir))
+        if _gather_bool_consensus(use_huge, pg, world_size):
+            huge_offset = _align_up(weight_bytes, _HUGE_PAGE)
+            huge_total = _align_up(huge_offset + scale_bytes, _HUGE_PAGE)
+            try:
+                handle = _open_shared_shm(huge_dir or '/dev/hugepages', shm_name, huge_total, pg, rank,
+                                          world_size, huge=True)
+            except (OSError, RuntimeError) as exc:
+                logger.warning('Engram hugetlbfs allocation failed (%s), using shm', exc)
+            if _gather_bool_consensus(handle is not None, pg, world_size):
+                scale_offset, total_bytes = huge_offset, huge_total
+            elif handle is not None:
+                handle.close()
+                handle = None
+        if handle is None:
+            handle = _open_shared_shm(shm_dir, shm_name, total_bytes, pg, rank, world_size)
+    handle._requested_backend = backend
+    handle._shm_dir = osp.realpath(shm_dir)
+    handle._scale_cols = scale_cols
     handle._shm_pg = pg
     handle._shm_rank = rank
     handle._shm_world_size = world_size
@@ -1878,25 +2232,23 @@ def load_engram_weights(
     weight_u8 = None
     scale_u8 = None
     try:
-        if hasattr(mmap, 'MADV_SEQUENTIAL'):
+        if handle._mm is not None and hasattr(mmap, 'MADV_SEQUENTIAL'):
             try:
                 handle._mm.madvise(mmap.MADV_SEQUENTIAL)
             except OSError:
                 pass
-        full_u8 = torch.frombuffer(handle._mm, dtype=torch.uint8)
-        weight_u8 = full_u8[:weight_bytes].view(num_embeddings, head_dim)
-        scale_u8 = full_u8[scale_offset:scale_offset + scale_bytes].view(num_embeddings, scale_cols)
+        with _collective_load_phase(pg, world_size, 'checkpoint read'):
+            full_u8 = handle.cpu_buffer()
+            weight_u8 = full_u8[:weight_bytes].view(num_embeddings, head_dim)
+            scale_u8 = full_u8[scale_offset:scale_offset + scale_bytes].view(num_embeddings, scale_cols)
 
-        w_tasks = _make_range_tasks(w_loc, row_start, row_end, head_dim, chunk_sz)
-        s_tasks = _make_range_tasks(s_loc, row_start, row_end, scale_cols, chunk_sz)
-        _stream_ranges_into_cpu(model_path, w_loc.shard_name, w_tasks, full_u8, row_start * head_dim, runai_uri, client,
-                                workers)
-        _stream_ranges_into_cpu(model_path, s_loc.shard_name, s_tasks, full_u8, scale_offset + row_start * scale_cols,
-                                runai_uri, client, workers)
-
-        if pg is not None and world_size > 1:
-            dist.barrier(group=pg)
-        if hasattr(mmap, 'MADV_RANDOM'):
+            w_tasks = _make_range_tasks(w_loc, row_start, row_end, head_dim, chunk_sz)
+            s_tasks = _make_range_tasks(s_loc, row_start, row_end, scale_cols, chunk_sz)
+            _stream_ranges_into_cpu(model_path, w_loc.shard_name, w_tasks, full_u8, row_start * head_dim,
+                                    runai_uri, client, workers)
+            _stream_ranges_into_cpu(model_path, s_loc.shard_name, s_tasks, full_u8,
+                                    scale_offset + row_start * scale_cols, runai_uri, client, workers)
+        if handle._mm is not None and hasattr(mmap, 'MADV_RANDOM'):
             try:
                 handle._mm.madvise(mmap.MADV_RANDOM)
             except OSError:
@@ -1930,7 +2282,7 @@ def load_engram_weights(
     with _PERSISTENT_CACHE_LOCK:
         handle._in_use = True
         existing = _PERSISTENT_CPU_SHM_CACHE.get(cache_key)
-        if existing is None or existing[0]._mm is None or getattr(existing[0]._mm, 'closed', False):
+        if existing is None or not existing[0].is_alive:
             handle._cache_key = cache_key
             _PERSISTENT_CPU_SHM_CACHE[cache_key] = (handle, weight_bytes, scale_offset, total_bytes)
         elif not existing[0]._in_use:
@@ -1943,8 +2295,9 @@ def load_engram_weights(
 
     if rank == 0:
         logger.info(
-            'Loaded Engram layer %d (cpu shm, %.2f GiB, %d rank(s)) in %.2fs (UVA=%s, rank0_reg=%.2fs, all_reg=%.2fs).',
+            'Loaded Engram layer %d (cpu %s, %.2f GiB, %d rank(s)) in %.2fs (UVA=%s, rank0_reg=%.2fs, all_reg=%.2fs).',
             layer_id,
+            handle.backend,
             (weight_bytes + scale_bytes) / (1024**3),
             world_size,
             time.perf_counter() - t_load0,

@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import os
 import os.path as osp
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Any
 
@@ -47,6 +48,8 @@ logger = get_logger('lmdeploy')
 
 _ENGRAM_BLOCK_SIZE = 32
 _ENGRAM_UVA_MAX_TOKENS = 1024
+_DMA_WORKERS = 8
+_DMA_POOL = ThreadPoolExecutor(max_workers=_DMA_WORKERS, thread_name_prefix='engram-gather')
 _ENGRAM_GATE_CHUNK_SIZE = 2048
 _MILLER_RABIN_BASES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
 _EXPECTED_TOKEN_MAP_SHA256 = 'c60a86322ec17b4142bfef3c57a8d81fb428550cdf487f88a4320cb59fe46481'
@@ -243,6 +246,82 @@ def compute_hash_multipliers(
 
 if triton is not None:
 
+    @triton.jit
+    def _fused_engram_post_wkv_kernel(
+        X, KV, QW, KW, Mask, Out, eps, clamp, inv_sqrt_d,
+        HC: tl.constexpr, D: tl.constexpr, HAS_MASK: tl.constexpr, BLOCK: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        tok = row // HC
+        stream = row % HC
+        offs = tl.arange(0, BLOCK)
+        valid = offs < D
+        h = tl.load(X + row * D + offs, valid, 0.).to(tl.float32)
+        k = tl.load(KV + (tok * (HC + 1) + stream) * D + offs, valid, 0.).to(tl.float32)
+        qw = tl.load(QW + stream * D + offs, valid, 0.).to(tl.float32)
+        kw = tl.load(KW + stream * D + offs, valid, 0.).to(tl.float32)
+        inv = tl.rsqrt(tl.sum(h * h, 0) / D + eps) * tl.rsqrt(tl.sum(k * k, 0) / D + eps)
+        dot = tl.sum(h * (qw * kw) * k, 0) * inv * inv_sqrt_d
+        root = tl.sqrt(tl.maximum(tl.abs(dot), clamp))
+        gate = tl.sigmoid(tl.where(dot.to(tl.int32, bitcast=True) < 0, -root, root))
+        if HAS_MASK:
+            gate = tl.where(tl.load(Mask + tok) != 0, 0., gate)
+        v = tl.load(KV + (tok * (HC + 1) + HC) * D + offs, valid, 0.).to(tl.float32)
+        tl.store(Out + row * D + offs, h + gate * v, valid)
+
+    @triton.jit
+    def _engram_hash_kernel(
+        Ids, Lens, HistLens, Slots, Cache, Image, Map, Mult, Primes, Offsets, Out, Next,
+        stride_cs, stride_ch, vocab, pad,
+        WIDTH: tl.constexpr, LAYERS: tl.constexpr, HEADS: tl.constexpr, HAS_MASK: tl.constexpr,
+        BLOCK_B: tl.constexpr, BLOCK: tl.constexpr,
+    ):
+        b = tl.program_id(1)
+        seq = tl.arange(0, BLOCK_B)
+        start = tl.sum(tl.load(Lens + seq, seq < b, 0).to(tl.int64), 0)
+        length = tl.load(Lens + b).to(tl.int64)
+        hist = tl.load(HistLens + b).to(tl.int64)
+        slot = tl.load(Slots + b).to(tl.int64)
+        cache = Cache + tl.maximum(slot, 0) * stride_cs
+        # All tiles read the old cache. Only the first tile stages the next
+        # history, committed after a kernel boundary to avoid cross-CTA races.
+        if tl.program_id(0) == 0:
+            for j in tl.static_range(WIDTH):
+                pos = length + j - WIDTH
+                idx = tl.load(Ids + start + pos, pos >= 0, 0).to(tl.int64)
+                val = tl.load(Map + tl.minimum(tl.maximum(idx, 0), vocab - 1))
+                if HAS_MASK:
+                    val = tl.where(tl.load(Image + start + pos, pos >= 0, 0) != 0, -1, val)
+                old = tl.load(cache + (pos + WIDTH) * stride_ch,
+                              (pos < 0) & (hist + pos >= 0) & (slot >= 0), -1)
+                tl.store(Next + b * WIDTH + j, tl.where(pos >= 0, val, old))
+        for base in range(tl.program_id(0) * BLOCK, length, tl.num_programs(0) * BLOCK):
+            pos = base + tl.arange(0, BLOCK)
+            valid = pos < length
+            blocked = pos < 0
+            tokens = ()
+            for j in tl.static_range(WIDTH + 1):
+                here = valid & (pos >= j)
+                idx = tl.load(Ids + start + pos - j, here, 0).to(tl.int64)
+                val = tl.load(Map + tl.minimum(tl.maximum(idx, 0), vocab - 1))
+                if HAS_MASK:
+                    val = tl.where(tl.load(Image + start + pos - j, here, 0) != 0, -1, val)
+                if j > 0:
+                    old = tl.load(cache + (pos + WIDTH - j) * stride_ch,
+                                  valid & (pos < j) & (slot >= 0), -1)
+                    val = tl.where(here, val, old)
+                blocked = blocked | (hist + pos < j) | (val == -1)
+                tokens += (tl.where(blocked, pad, val),)
+            for layer in tl.static_range(LAYERS):
+                m = Mult + layer * (WIDTH + 1)
+                rolling = tokens[0] * tl.load(m)
+                for j in tl.static_range(1, WIDTH + 1):
+                    rolling = rolling ^ (tokens[j] * tl.load(m + j))
+                    for head in tl.static_range(HEADS):
+                        col = (layer * WIDTH + j - 1) * HEADS + head
+                        value = rolling % tl.load(Primes + col) + tl.load(Offsets + col)
+                        tl.store(Out + (start + pos) * (LAYERS * WIDTH * HEADS) + col, value, valid)
+
     @triton.jit(do_not_specialize=['stride_cs', 'stride_ch', 'stride_nb', 'stride_nh'])
     def _update_engram_history_kernel(
         cache_ptr,
@@ -324,6 +403,35 @@ if triton is not None:
         scale = _e8m0_u8_to_fp32(s_u8)
         val = tl.where(in_bounds, w * scale, 0.0).to(out_ptr.dtype.element_ty)
         tl.store(out_ptr + row * stride_om + offs_d.to(tl.int64), val, mask=mask_d)
+
+    @triton.jit(do_not_specialize=['n'])
+    def _compact_engram_ids_kernel(sorted_ids, order, ranks, unique, inverse, n, BLOCK: tl.constexpr):
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        live = i < n
+        rank = tl.load(ranks + i, live, 0)
+        prev = tl.load(ranks + i - 1, live & (i > 0), 0)
+        ids = tl.load(sorted_ids + i, live, 0)
+        dst = tl.load(order + i, live, 0)
+        tl.store(unique + rank - 1, ids, live & (rank != prev))
+        tl.store(inverse + dst, rank - 1, live)
+
+    @triton.jit(do_not_specialize=['num_embeddings'])
+    def _engram_persistent_gather_dequant_fp8_kernel(
+        ids, count, weight, scales, out, num_embeddings: tl.int64,
+        D: tl.constexpr, GROUP_SIZE: tl.constexpr, ROWS: tl.constexpr, BLOCK_D: tl.constexpr,
+    ):
+        n = tl.load(count)
+        d = tl.arange(0, BLOCK_D)
+        for start in range(tl.program_id(0) * ROWS, n, tl.num_programs(0) * ROWS):
+            rows = start + tl.arange(0, ROWS)
+            idx = tl.load(ids + rows, rows < n, -1).to(tl.int64)
+            valid = (idx >= 0) & (idx < num_embeddings)
+            idx = tl.where(valid, idx, 0)
+            mask = valid[:, None] & (d[None, :] < D)
+            w = tl.load(weight + idx[:, None] * D + d[None, :], mask, 0.).to(tl.float32)
+            s = tl.load(scales + idx[:, None] * (D // GROUP_SIZE) + d[None, :] // GROUP_SIZE, mask, 127)
+            tl.store(out + rows[:, None] * D + d[None, :], w * _e8m0_u8_to_fp32(s),
+                     (rows[:, None] < n) & (d[None, :] < D))
 
     @triton.jit(do_not_specialize=['num_embeddings', 'stride_wm', 'stride_sm', 'stride_om'])
     def _engram_gather_dequant_peer_fp8_kernel(
@@ -424,6 +532,7 @@ class EngramHasher(nn.Module):
         state_ids: torch.Tensor,
         history_state_cache: torch.Tensor,
         image_mask: torch.Tensor | None = None,
+        deterministic: bool | None = None,
     ) -> torch.Tensor:
         """Compute ``[T, n_layers, n_hash_cols]`` ``int64`` hash IDs and update history cache.
 
@@ -442,6 +551,30 @@ class EngramHasher(nn.Module):
         primes = self.primes if self.primes.device == dev else self.primes.to(dev)
         offsets = self.offsets if self.offsets.device == dev else self.offsets.to(dev)
         multipliers = self.multipliers if self.multipliers.device == dev else self.multipliers.to(dev)
+
+        batch = seq_length.numel()
+        if deterministic is None:
+            deterministic = getattr(self, 'enable_deterministic', False)
+        if (ids_1d.is_cuda and triton is not None and 0 < batch <= 1024 and 0 < self.hist_width <= 4
+                and not deterministic):
+            lens, hist, slots = (t.to(dev).reshape(-1).contiguous() for t in
+                                 (seq_length, history_lengths, state_ids))
+            out = torch.empty((total_tokens, n_layers, n_cols), dtype=torch.int64, device=dev)
+            new_hist = history_state_cache.new_empty((batch, self.hist_width))
+            mask = image_mask.reshape(-1).contiguous() if image_mask is not None else ids_1d
+            block = 64
+            grid = (triton.cdiv(total_tokens, block * batch), batch)
+            _engram_hash_kernel[grid](
+                ids_1d.contiguous(), lens, hist, slots, history_state_cache, mask, token_map, multipliers,
+                primes, offsets, out, new_hist, *history_state_cache.stride(), self.vocab_size, self.pad_id,
+                WIDTH=self.hist_width, LAYERS=n_layers, HEADS=self.layout.n_heads, HAS_MASK=image_mask is not None,
+                BLOCK_B=triton.next_power_of_2(batch), BLOCK=block, num_warps=2,
+            )
+            _update_engram_history_kernel[(batch,)](
+                history_state_cache, new_hist, slots, lens, *history_state_cache.stride(), *new_hist.stride(),
+                HIST_WIDTH=self.hist_width,
+            )
+            return out
 
         safe_ids = ids_1d.to(torch.long).clamp(0, self.vocab_size - 1)
         compressed = token_map.index_select(0, safe_ids)  # [T] int64
@@ -586,6 +719,39 @@ def _dequant_fp8_e8m0_cpu(w_u8: torch.Tensor, s_u8: torch.Tensor, block_size: in
     return (vals * scales).flatten(-2).to(out_dtype)
 
 
+def _dedup_uva_ids(flat_ids):
+    """Fixed-capacity unique + inverse. Keep the dynamic row count on the GPU."""
+    keys, order = flat_ids.sort()
+    starts = torch.empty_like(keys, dtype=torch.bool)
+    starts[:1].fill_(True)
+    torch.ne(keys[1:], keys[:-1], out=starts[1:])
+    ranks = starts.cumsum(0, dtype=torch.int32)
+    unique = torch.empty_like(keys)
+    inverse = torch.empty_like(order)
+    n = keys.numel()
+    _compact_engram_ids_kernel[(triton.cdiv(n, 256),)](keys, order, ranks, unique, inverse, n, BLOCK=256)
+    return unique, inverse, ranks[-1:]
+
+
+def _gather_pinned_rows(weight, scale, idx, out_w, out_s):
+    """Partition independent contiguous destinations across the reusable host worker pool."""
+    @torch.inference_mode()
+    def gather(start, end):
+        torch.index_select(weight, 0, idx[start:end], out=out_w[start:end])
+        torch.index_select(scale, 0, idx[start:end], out=out_s[start:end])
+
+    n = idx.numel()
+    if n < 4096:
+        gather(0, n)
+        return
+    step = (n + _DMA_WORKERS - 1) // _DMA_WORKERS
+    jobs = [_DMA_POOL.submit(gather, i, min(n, i + step)) for i in range(0, n, step)]
+    # Finish every write before scratch can be reused, including on an index error.
+    wait(jobs)
+    for job in jobs:
+        job.result()
+
+
 class EngramTableStore:
     """Non-``nn.Module`` holder for raw ``uint8`` Engram weight/scale tensors.
 
@@ -624,6 +790,7 @@ class EngramTableStore:
         self._shm_pg: Any = None
         self._shm_rank: int = 0
         self._shm_world_size: int = 1
+        self._dma_done: torch.cuda.Event | None = None
         self._pin_idx: torch.Tensor | None = None
         self._pin_w: torch.Tensor | None = None
         self._pin_s: torch.Tensor | None = None
@@ -717,6 +884,9 @@ class EngramTableStore:
         )
 
     def clear_scratch(self) -> None:
+        if self._dma_done is not None:
+            self._dma_done.synchronize()
+            self._dma_done = None
         self._pin_idx = None
         self._pin_w = None
         self._pin_s = None
@@ -733,6 +903,52 @@ class EngramTableStore:
             **kwargs,
         )
         self.set_tables(weight_u8, scale_u8, v_start, v_end, handle)
+
+    def prefill_mode(self, force_uva: bool) -> str:
+        mode = os.environ.get('LMDEPLOY_ENGRAM_PREFILL_MODE', 'auto').strip().lower()
+        if mode not in ('auto', 'uva_dedup', 'dma_dedup', 'uva_raw'):
+            raise ValueError(f'Invalid LMDEPLOY_ENGRAM_PREFILL_MODE={mode}')
+        if not self.has_uva:
+            return 'dma_dedup'
+        if mode == 'auto':
+            # Standalone synchronous lookup retains its 1025-token pinned crossover.
+            return 'uva_dedup' if force_uva else 'dma_dedup'
+        return mode
+
+    def _lookup_uva_dedup(self, flat_ids, dtype):
+        unique, inv, count = _dedup_uva_ids(flat_ids)
+        ctas = max(1, int(os.environ.get('LMDEPLOY_ENGRAM_UVA_PERSISTENT_CTAS', '32')))
+        out = torch.empty((flat_ids.numel(), self.head_dim), dtype=dtype, device=flat_ids.device)
+        block_d = triton.next_power_of_2(self.head_dim)
+        rows = max(1, 2048 // block_d)
+        _engram_persistent_gather_dequant_fp8_kernel[(min(ctas, triton.cdiv(flat_ids.numel(), rows)),)](
+            unique, count, self.uva_weight_fp8, self.uva_scale, out, self.num_embeddings,
+            D=self.head_dim, GROUP_SIZE=self.block_size, ROWS=rows, BLOCK_D=block_d, num_warps=4)
+        return out.index_select(0, inv)
+
+    def _lookup_dma_dedup(self, flat_ids, dtype):
+        # The model dispatches this blocking D2H on its prefetch worker, ahead of L0.
+        unique, inv = torch.unique(flat_ids, sorted=True, return_inverse=True)
+        n = unique.numel()
+        dev = flat_ids.device
+        if self._dma_done is not None:
+            torch.cuda.current_stream(dev).wait_event(self._dma_done)
+        buffers = self._ensure_pin_scratch(flat_ids.numel(), dev)
+        idx, pin_w, pin_s, w, s = (buf[:n] for buf in buffers)
+        idx.copy_(unique, non_blocking=False)
+        _gather_pinned_rows(self.weight, self.scale, idx, pin_w, pin_s)
+        if self._dma_done is None:
+            self._dma_done = torch.cuda.Event()
+        try:
+            w.copy_(pin_w, non_blocking=True)
+            s.copy_(pin_s, non_blocking=True)
+            out = torch.empty((n, self.head_dim), dtype=dtype, device=dev)
+            _engram_dequant_fp8_kernel[(n,)](
+                w.view(torch.float8_e4m3fn), s, out, w.stride(0), s.stride(0), out.stride(0),
+                D=self.head_dim, GROUP_SIZE=self.block_size, BLOCK_D=triton.next_power_of_2(self.head_dim))
+        finally:
+            self._dma_done.record()
+        return out.index_select(0, inv)
 
     def lookup_local(
         self,
@@ -756,9 +972,16 @@ class EngramTableStore:
             is_capturing = dev.type == 'cuda' and torch.cuda.is_current_stream_capturing()
             if is_capturing and not self.has_uva:
                 raise RuntimeError('CPU Engram requires UVA (LMDEPLOY_ENGRAM_CPU_UVA=1) during CUDA graph capture.')
-            use_uva = (self.has_uva and dev.type == 'cuda' and triton is not None
-                       and (force_uva or is_capturing or num_tokens <= _ENGRAM_UVA_MAX_TOKENS))
-            if use_uva:
+            if dev.type == 'cuda' and triton is not None and not is_capturing:
+                if num_tokens > _ENGRAM_UVA_MAX_TOKENS:
+                    mode = self.prefill_mode(force_uva)
+                    if mode == 'uva_dedup':
+                        return self._lookup_uva_dedup(flat_ids, out_dtype).view(out_shape)
+                    if mode == 'dma_dedup':
+                        return self._lookup_dma_dedup(flat_ids, out_dtype).view(out_shape)
+                elif force_uva and self.has_uva and num_tokens >= 256 and self.prefill_mode(True) == 'uva_dedup':
+                    return self._lookup_uva_dedup(flat_ids, out_dtype).view(out_shape)
+            if self.has_uva and dev.type == 'cuda' and triton is not None:
                 assert self.uva_weight_fp8 is not None and self.uva_scale is not None
                 out = torch.empty((total_rows, self.head_dim), dtype=out_dtype, device=dev)
                 block_d = triton.next_power_of_2(self.head_dim)
@@ -772,28 +995,6 @@ class EngramTableStore:
                     int(self.uva_weight_fp8.stride(0)),
                     int(self.uva_scale.stride(0)),
                     int(out.stride(0)),
-                    D=self.head_dim,
-                    GROUP_SIZE=self.block_size,
-                    BLOCK_D=block_d,
-                )
-                return out.view(out_shape)
-
-            if dev.type == 'cuda' and triton is not None and num_tokens > _ENGRAM_UVA_MAX_TOKENS:
-                pin_idx, pin_w, pin_s, dev_w, dev_s = self._ensure_pin_scratch(total_rows, dev)
-                pin_idx.copy_(flat_ids, non_blocking=False)
-                torch.index_select(self.weight, 0, pin_idx, out=pin_w)
-                torch.index_select(self.scale, 0, pin_idx, out=pin_s)
-                dev_w.copy_(pin_w, non_blocking=True)
-                dev_s.copy_(pin_s, non_blocking=True)
-                out = torch.empty((total_rows, self.head_dim), dtype=out_dtype, device=dev)
-                block_d = triton.next_power_of_2(self.head_dim)
-                _engram_dequant_fp8_kernel[(total_rows, )](
-                    dev_w.view(torch.float8_e4m3fn),
-                    dev_s,
-                    out,
-                    dev_w.stride(0),
-                    dev_s.stride(0),
-                    out.stride(0),
                     D=self.head_dim,
                     GROUP_SIZE=self.block_size,
                     BLOCK_D=block_d,
@@ -913,8 +1114,7 @@ class EngramTableStore:
                 self._shm_rank = 0
                 self._shm_world_size = 1
                 if handle is not None:
-                    if (not mutated and handle._cache_key is not None and handle._mm is not None
-                            and not getattr(handle._mm, 'closed', False)):
+                    if not mutated and handle._cache_key is not None and handle.is_alive:
                         # Keep handle's CUDA UVA registration ALIVE while parked for 0.0s RL wakeup!
                         self._persistent_cache_key = handle._cache_key
                         park_persistent_cpu_shm_handle(handle)
@@ -1494,22 +1694,29 @@ class V41Engram(nn.Module):
         hash_ids: torch.Tensor,
         stream: torch.cuda.Stream,
         out_dtype: torch.dtype | None = None,
+        *,
+        include_wkv: bool = False,
     ) -> torch.Tensor | None:
-        """Launch local gather+dequant on ``stream`` without NCCL ``all_reduce``.
+        """Launch local gather+dequant and optionally the projection on ``stream`` without NCCL ``all_reduce``.
 
         CUDA-graph safe when the caller forks/joins ``stream`` via CUDA events around this
-        call. Returns ``None`` if the table cannot be gathered asynchronously (e.g. CPU mode
-        without UVA or non-CUDA device), in which case ``forward`` computes inline.
+        call. Non-UVA DMA runs on the model's worker only for long eager prefills.
+        A ``None`` result asks ``forward`` to compute inline.
         """
         if not self.store.is_loaded or hash_ids.device.type != 'cuda':
             return None
         if self.placement == 'cpu' and not self.store.has_uva:
-            return None
+            if hash_ids.size(0) <= _ENGRAM_UVA_MAX_TOKENS or torch.cuda.is_current_stream_capturing():
+                return None
+        if include_wkv and self.placement != 'cpu' and not self.store.has_peer:
+            raise ValueError('GPU sharded Engram needs an all-reduce before projection')
         caller_stream = torch.cuda.current_stream(hash_ids.device)
         hash_2d = hash_ids.reshape(-1, self.layout.n_hash_cols)
         target_dtype = out_dtype if out_dtype is not None else self.q_weight.dtype
         with torch.cuda.stream(stream):
             emb = self.store.lookup_local(hash_2d, out_dtype=target_dtype, force_uva=self.store.has_uva)
+            if include_wkv:
+                emb = self.wkv(emb.flatten(-2))
         if not torch.cuda.is_current_stream_capturing():
             hash_2d.record_stream(stream)
             emb.record_stream(caller_stream)
@@ -1521,12 +1728,20 @@ class V41Engram(nn.Module):
         hash_ids: torch.Tensor,
         image_mask: torch.Tensor | None = None,
         prefetched: torch.Tensor | None = None,
+        prefetched_kv: torch.Tensor | None = None,
+        deterministic: bool | None = None,
     ) -> torch.Tensor:
         """Inject gated Engram lookup into residual stream ``x`` (``[1, T, hc_mult, D]``)."""
         orig_shape = x.shape
         x_3d = x.reshape(-1, self.hc_mult, self.hidden_size)
         total_tokens = x_3d.shape[0]
-        if prefetched is not None:
+        if deterministic is None:
+            deterministic = getattr(self, 'enable_deterministic', False)
+        if prefetched_kv is not None:
+            if prefetched_kv.shape != (total_tokens, (self.hc_mult + 1) * self.hidden_size):
+                raise ValueError('Invalid prefetched Engram projection shape')
+            kv = prefetched_kv
+        elif prefetched is not None:
             emb = prefetched
             if self.placement == 'gpu' and not self.store.has_peer and emb.numel() > 0:
                 pg, world_size, _ = unwrap_dist_group(self._tp_group, prefer_cpu=False)
@@ -1534,12 +1749,22 @@ class V41Engram(nn.Module):
                     dist.all_reduce(emb, group=pg)
             if emb.dtype != x.dtype:
                 emb = emb.to(x.dtype)
-            emb_flat = emb.reshape(total_tokens, self.layout.n_hash_cols * self.layout.head_dim)
+            kv = self.wkv(emb.reshape(total_tokens, self.layout.n_hash_cols * self.layout.head_dim))
         else:
             hash_2d = hash_ids.reshape(total_tokens, self.layout.n_hash_cols)
             emb_flat = self.store.lookup(hash_2d, tp_group=self._tp_group, out_dtype=x.dtype).flatten(-2)
-
-        kv = self.wkv(emb_flat)
+            kv = self.wkv(emb_flat)
+        if (triton is not None and x.is_cuda and total_tokens > 0 and self.hidden_size <= 8192
+                and x.dtype == torch.bfloat16 and not deterministic):
+            out = torch.empty(orig_shape, device=x.device, dtype=x.dtype)
+            mask = image_mask.reshape(-1).contiguous() if image_mask is not None else x
+            _fused_engram_post_wkv_kernel[(total_tokens * self.hc_mult,)](
+                x_3d.contiguous(), kv.contiguous(), self.q_weight.contiguous(), self.k_weight.contiguous(), mask, out,
+                self.norm_eps, self.clamp_value, self.hidden_size**-0.5,
+                HC=self.hc_mult, D=self.hidden_size, HAS_MASK=image_mask is not None,
+                BLOCK=triton.next_power_of_2(self.hidden_size), num_warps=8,
+            )
+            return out
         key_all, value_all = kv.split([self.hc_mult * self.hidden_size, self.hidden_size], dim=-1)
         weight = self.q_weight.float() * self.k_weight.float()
         eps = self.norm_eps

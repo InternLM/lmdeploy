@@ -280,7 +280,11 @@ def _write_synthetic_ckpt(tmp_path, num_rows: int = 128, head_dim: int = 64, lay
 
 
 @pytest.mark.parametrize('use_s3', [False, True])
-def test_range_loader_cpu_shm_and_gpu_and_e8m0_exact(tmp_path, use_s3):
+def test_range_loader_cpu_shm_and_gpu_and_e8m0_exact(tmp_path, use_s3, monkeypatch):
+    monkeypatch.delenv('LMDEPLOY_ENGRAM_CPU_BACKEND', raising=False)
+    before = set(_PERSISTENT_CPU_SHM_CACHE)
+    monkeypatch.setattr('lmdeploy.pytorch.models.deepseek_v41.engram_loader._try_cumem_numa',
+                        lambda *args: pytest.fail('auto must respect an explicit shm_dir'))
     w_u8, s_u8, shard0, shard1, _ = _write_synthetic_ckpt(tmp_path, num_rows=128, head_dim=64, layer_id=1)
     w_name, s_name = V41Engram.embed_tensor_names(1)
     shm_dir = tmp_path / 'shm'
@@ -312,16 +316,20 @@ def test_range_loader_cpu_shm_and_gpu_and_e8m0_exact(tmp_path, use_s3):
         shm_dir=str(shm_dir),
         s3_client=client,
     )
-    assert handle is not None and handle.unlinked
-    assert list(shm_dir.iterdir()) == [], 'shm file must be unlinked immediately after mmap'
-    assert (vs, ve) == (0, 128)
-    assert lw.dtype == torch.uint8 and ls.dtype == torch.uint8
-    assert torch.equal(lw, w_u8)
-    assert torch.equal(ls, s_u8)
-    if use_s3:
-        assert len(calls) > 4
-    del lw, ls
-    handle.close()
+    try:
+        assert handle is not None and handle.backend == 'shm' and handle.unlinked
+        assert list(shm_dir.iterdir()) == [], 'shm file must be unlinked immediately after mmap'
+        assert (vs, ve) == (0, 128)
+        assert lw.dtype == torch.uint8 and ls.dtype == torch.uint8
+        assert torch.equal(lw, w_u8)
+        assert torch.equal(ls, s_u8)
+        if use_s3:
+            assert len(calls) > 4
+    finally:
+        del lw, ls
+        if handle is not None:
+            handle.close()
+    assert set(_PERSISTENT_CPU_SHM_CACHE) == before
 
     # GPU placement (on CUDA if available, else CPU device)
     dev = torch.device('cuda:0') if torch.cuda.is_available() else torch.device('cpu')
@@ -750,6 +758,7 @@ def _make_tiny_wordlevel_tokenizer(vocab_size: int = 64):
 
 
 def test_cpu_uva_parity_vs_cpu_sync_and_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_BACKEND', 'shm')
     if not torch.cuda.is_available():
         pytest.skip('CUDA unavailable')
     num_rows, head_dim = 512, 64
@@ -821,6 +830,7 @@ def test_cpu_uva_parity_vs_cpu_sync_and_fallback(tmp_path, monkeypatch):
 
 
 def test_cpu_uva_pinned_crossover_at_1025(tmp_path, monkeypatch):
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_PREFILL_MODE', 'auto')
     if not torch.cuda.is_available():
         pytest.skip('CUDA unavailable')
     num_rows, head_dim = 128, 64
@@ -983,6 +993,7 @@ def test_cuda_graph_engram_and_prefetch_fork_join(tmp_path, monkeypatch, placeme
 
 
 def test_shm_handle_close_sleep_wakeup_unregister_order(tmp_path, monkeypatch):
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_BACKEND', 'shm')
     if not torch.cuda.is_available():
         pytest.skip('CUDA unavailable')
     monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '1')
@@ -1065,16 +1076,23 @@ def test_shm_handle_close_sleep_wakeup_unregister_order(tmp_path, monkeypatch):
     assert list(shm_dir.iterdir()) == []
 
 
-def _two_rank_engram_worker(rank: int, port: int, ckpt_dir: str, shm_dir: str, out_q):
+def _two_rank_engram_worker(rank: int, rendezvous: str, ckpt_dir: str, shm_dir: str, mode: str, out_q):
     import os
 
     import torch.distributed as dist
 
-    os.environ['MASTER_ADDR'] = '127.0.0.1'
-    os.environ['MASTER_PORT'] = str(port)
+    from lmdeploy.pytorch.models.deepseek_v41 import engram_loader as loader
+
     os.environ['LMDEPLOY_ENGRAM_CPU_UVA'] = '1'
+    os.environ['LMDEPLOY_ENGRAM_CPU_BACKEND'] = 'cumem_numa' if mode != 'shm' else 'shm'
+    os.environ.pop('LMDEPLOY_ENGRAM_HUGETLBFS_DIR', None)
+    if mode == 'reject_peer' and rank == 1:
+        def reject(self, fds):
+            raise RuntimeError('simulate cuMemImport failure')
+
+        loader.CuMemHostNumaHandle.import_fds = reject
     try:
-        dist.init_process_group('gloo', rank=rank, world_size=2)
+        dist.init_process_group('gloo', init_method=rendezvous, rank=rank, world_size=2)
         torch.cuda.set_device(0)
         w_name, s_name = V41Engram.embed_tensor_names(1)
         dg = DistGroup(rank=rank, cpu_group=dist.group.WORLD, gpu_group=None)
@@ -1094,6 +1112,7 @@ def _two_rank_engram_worker(rank: int, port: int, ckpt_dir: str, shm_dir: str, o
             shm_dir=shm_dir,
         )
         assert handle is not None and handle.has_uva and handle.uva_weight is not None
+        backend = handle.backend
         # Both ranks see the complete table (each loaded half) and shm file is already unlinked.
         shm_entries = os.listdir(shm_dir)
         from safetensors.torch import load_file
@@ -1125,6 +1144,7 @@ def _two_rank_engram_worker(rank: int, port: int, ckpt_dir: str, shm_dir: str, o
             'uva_ok': uva_ok,
             'shm_entries': shm_entries,
             'uva_sha': uva_sha,
+            'backend': backend,
         })
     except Exception as exc:
         import traceback
@@ -1134,19 +1154,18 @@ def _two_rank_engram_worker(rank: int, port: int, ckpt_dir: str, shm_dir: str, o
             dist.destroy_process_group()
 
 
-def test_two_rank_shared_unlinked_shm_uva(tmp_path):
+@pytest.mark.parametrize('mode', ['shm', 'cumem_numa', 'reject_peer'])
+def test_two_rank_shared_unlinked_shm_uva(tmp_path, mode):
     if not torch.cuda.is_available() or not torch.distributed.is_gloo_available():
         pytest.skip('Requires CUDA and gloo')
     _write_synthetic_ckpt(tmp_path, num_rows=128, head_dim=64, layer_id=1)
     shm_dir = tmp_path / 'shm_2r'
     shm_dir.mkdir()
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(('127.0.0.1', 0))
-        port = s.getsockname()[1]
+    rendezvous = (tmp_path / 'gloo-init').as_uri()
     ctx = mp.get_context('spawn')
     q = ctx.Queue()
     procs = [
-        ctx.Process(target=_two_rank_engram_worker, args=(r, port, str(tmp_path), str(shm_dir), q))
+        ctx.Process(target=_two_rank_engram_worker, args=(r, rendezvous, str(tmp_path), str(shm_dir), mode, q))
         for r in range(2)
     ]
     for p in procs:
@@ -1157,6 +1176,11 @@ def test_two_rank_shared_unlinked_shm_uva(tmp_path):
         assert p.exitcode == 0
     assert all(r['ok'] for r in res), res
     assert res[0]['uva_sha'] == res[1]['uva_sha']
+    assert res[0]['backend'] == res[1]['backend']
+    if mode == 'cumem_numa' and res[0]['backend'] != mode:
+        pytest.skip('HOST_NUMA FD sharing unavailable')
+    if mode == 'reject_peer':
+        assert res[0]['backend'] == 'shm'
     assert list(shm_dir.iterdir()) == []
 
 
@@ -1220,7 +1244,8 @@ def test_get_local_host_cpu_group_grouping_and_cache(tmp_path):
     clear_local_host_cpu_group_cache()
 
 
-def test_shm_free_space_check_and_gpu_mem_check(tmp_path):
+def test_shm_free_space_check_and_gpu_mem_check(tmp_path, monkeypatch):
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_BACKEND', 'shm')
     _write_synthetic_ckpt(tmp_path, num_rows=128, head_dim=64, layer_id=1)
     w_name, s_name = V41Engram.embed_tensor_names(1)
     shm_dir = tmp_path / 'shm_space'
@@ -1469,6 +1494,7 @@ def test_persistent_cpu_shm_sleep2_zero_byte_reload_and_release(tmp_path):
 
 
 def test_engram_online_update_frozen_and_trainable(tmp_path, monkeypatch):
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_BACKEND', 'shm')
     clear_persistent_engram_shm_cache()
     num_rows, head_dim = 256, 64
     orig_w_u8, orig_s_u8, _, _, _ = _write_synthetic_ckpt(tmp_path, num_rows=num_rows, head_dim=head_dim, layer_id=1)
@@ -1638,18 +1664,17 @@ def test_engram_online_update_frozen_and_trainable(tmp_path, monkeypatch):
             mod_gpu.load_online_embed_tensor(w_name, upd_w.view(torch.float8_e4m3fn))
 
 
-def _two_rank_dp_and_consensus_worker(rank: int, port: int, ckpt_dir: str, shm_dir: str, mode: str, out_q):
+def _two_rank_dp_and_consensus_worker(rank: int, rendezvous: str, ckpt_dir: str, shm_dir: str, mode: str, out_q):
     import os
     from types import SimpleNamespace
     from unittest.mock import patch
 
     import torch.distributed as dist
 
-    os.environ['MASTER_ADDR'] = '127.0.0.1'
-    os.environ['MASTER_PORT'] = str(port)
     os.environ['LMDEPLOY_ENGRAM_CPU_UVA'] = '1'
+    os.environ['LMDEPLOY_ENGRAM_CPU_BACKEND'] = 'shm'
     try:
-        dist.init_process_group('gloo', rank=rank, world_size=2)
+        dist.init_process_group('gloo', init_method=rendezvous, rank=rank, world_size=2)
         clear_local_host_cpu_group_cache()
         clear_persistent_engram_shm_cache()
         use_cuda = torch.cuda.is_available()
@@ -1975,13 +2000,12 @@ def test_two_rank_dp_shared_shm_and_uva_consensus(tmp_path, mode: str):
     _write_synthetic_ckpt(tmp_path, num_rows=128, head_dim=64, layer_id=1)
     shm_dir = tmp_path / f'shm_{mode}'
     shm_dir.mkdir()
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(('127.0.0.1', 0))
-        port = s.getsockname()[1]
+    rendezvous = (tmp_path / 'gloo-init').as_uri()
     ctx = mp.get_context('spawn')
     q = ctx.Queue()
     procs = [
-        ctx.Process(target=_two_rank_dp_and_consensus_worker, args=(r, port, str(tmp_path), str(shm_dir), mode, q))
+        ctx.Process(target=_two_rank_dp_and_consensus_worker,
+                    args=(r, rendezvous, str(tmp_path), str(shm_dir), mode, q))
         for r in range(2)
     ]
     for p in procs:
@@ -2175,6 +2199,13 @@ def _two_gpu_nvlink_peer_engram_worker(rank: int, port: int, ckpt_dir: str, out_
         main_s.wait_event(ev_done)
         y_pf = mod(x_in, ids_gpu, prefetched=pf)
         _assert_bit_exact(y_pf, y_inline, f'rank {rank} prefetch')
+        ev_fork.record(main_s)
+        side.wait_event(ev_fork)
+        projected = mod.prefetch_local(ids_gpu, side, out_dtype=torch.bfloat16, include_wkv=True)
+        ev_done.record(side)
+        main_s.wait_event(ev_done)
+        y_proj = mod(x_in, ids_gpu, prefetched_kv=projected)
+        _assert_bit_exact(y_proj, y_inline, f'rank {rank} projected peer prefetch')
 
         # 3. CUDA Graph capture + replay with mutated input hash IDs (and latency measurement).
         cg_t = 128
@@ -2295,3 +2326,336 @@ def test_two_gpu_nvlink_peer_engram_e2e(tmp_path):
         p.join(timeout=30)
         assert p.exitcode == 0
     assert all(r['ok'] for r in res), res
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+@torch.inference_mode()
+def test_fused_hasher_jagged_history_and_image_spans(monkeypatch):
+    from lmdeploy.pytorch.models.deepseek_v41 import engram as mod
+
+    monkeypatch.setattr(mod, 'build_compressed_token_map', lambda _: (list(range(251)), 251))
+    layout = EngramLayout.from_config(dict(engram_layer_ids=[1, 14], engram_max_ngram_size=4, engram_n_heads=8,
+                                           engram_vocab_size=1024, engram_head_dim=32))
+    hasher = EngramHasher(layout, None, compressed_vocab_size=251)
+    cpu = torch.full((4, 3), -1, dtype=torch.int32)
+    gpu = cpu.cuda()
+    history = torch.zeros(5, dtype=torch.int64)
+    slots = torch.tensor([0, 3, -1, 2, -1])
+    for sizes in ([128, 1, 0, 3, 2], [1, 0, 13, 2, 3], [2, 3, 4, 245, 6]):
+        lengths = torch.tensor(sizes)
+        ids = torch.randint(-10, 270, (sum(sizes),))
+        mask = torch.rand(ids.shape) < .05
+        mask[sizes[0] - 1] = True
+        ref = hasher(ids, lengths, history, slots, cpu, mask)
+        result = hasher(ids.cuda(), lengths.cuda(), history.cuda(), slots.cuda(), gpu, mask.cuda())
+        assert torch.equal(result.cpu(), ref)
+        assert torch.equal(gpu.cpu(), cpu)
+        history += lengths
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+@torch.inference_mode()
+def test_engram_fused_post_wkv_matches_deterministic():
+    mod = V41Engram.__new__(V41Engram)
+    torch.nn.Module.__init__(mod)
+    mod.hc_mult, mod.hidden_size = 4, 5120
+    mod.norm_eps, mod.clamp_value = 1e-20, 1e-6
+    mod.layout = SimpleNamespace(n_hash_cols=1, head_dim=1)
+    mod.placement = 'cpu'
+    mod.q_weight = torch.randn((4, 5120), dtype=torch.bfloat16, device='cuda')
+    mod.k_weight = torch.randn_like(mod.q_weight)
+    tokens = 2051
+    x = torch.randn((1, tokens, 4, 5120), dtype=torch.bfloat16, device='cuda')
+    kv = torch.randn((tokens, 5 * 5120), dtype=torch.bfloat16, device='cuda')
+    mod.wkv = lambda emb: kv
+    mask = torch.arange(tokens, device='cuda') % 17 == 1
+    emb = x.new_zeros(tokens, 1)
+    mod.enable_deterministic = True
+    ref = mod(x, None, mask, prefetched=emb)
+    mod.enable_deterministic = False
+    got = mod(x, None, mask, prefetched=emb)
+    assert torch.equal(got[:, mask], x[:, mask])
+    assert (got.float() - ref.float()).norm() / ref.float().norm() < 1e-3
+
+
+def test_fd_transfer_batches_and_truncated_cleanup():
+    import os
+    from contextlib import ExitStack
+
+    from lmdeploy.pytorch.models.deepseek_v41 import engram_loader as loader
+
+    with ExitStack() as resources:
+        tx, rx = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        resources.callback(tx.close)
+        resources.callback(rx.close)
+        fd = os.open(os.devnull, os.O_RDONLY)
+        resources.callback(os.close, fd)
+        loader._send_fds(tx, [fd] * 131)
+        with ExitStack() as received:
+            handles = loader._recv_fds(rx, 131, received)
+            assert len(set(handles)) == 131
+            assert all(os.fstat(h).st_ino == os.fstat(fd).st_ino for h in handles)
+        for h in handles:
+            with pytest.raises(OSError):
+                os.fstat(h)
+        loader._send_fds(tx, [fd] * 2)
+        with ExitStack() as received, pytest.raises(OSError, match='incomplete'):
+            loader._recv_fds(rx, 3, received)
+
+
+class _TestVmm:
+    """Exercise real ctypes views, alignment and cleanup with host RAM and no CUDA runtime."""
+
+    def __init__(self):
+        self.created = []
+        self.access = []
+        self.released = []
+        self.unmapped = []
+        self.freed = []
+        self.fail_at = None
+
+    def cuMemGetAllocationGranularity(self, result, prop, option):
+        assert option == 0 and prop._obj.location.type == 3
+        result._obj.value = 2**21
+
+    def cuMemCreate(self, result, size, prop, flags):
+        assert prop._obj.type == prop._obj.requestedHandleTypes == 1
+        self.created.append((size, prop._obj.location.id))
+        result._obj.value = len(self.created)
+
+    def cuMemAddressReserve(self, result, size, align, addr, flags):
+        import ctypes
+        self.buffer = ctypes.create_string_buffer(size + align)
+        self.base = (ctypes.addressof(self.buffer) + align - 1) // align * align
+        result._obj.value = self.base
+
+    def cuMemMap(self, addr, size, offset, h, flags):
+        if self.fail_at == h:
+            raise RuntimeError('simulated cuMemMap error')
+        assert addr == self.base + sum(n for n, _ in self.created[:h - 1])
+
+    def cuMemSetAccess(self, addr, size, desc, count):
+        assert count == 2
+        self.access.append([(d.location.type, d.location.id, d.flags) for d in desc])
+
+    def cuMemUnmap(self, addr, size):
+        self.unmapped.append((addr, size))
+
+    def cuMemAddressFree(self, addr, size):
+        self.freed.append((addr, size))
+
+    def cuMemRelease(self, h):
+        self.released.append(h)
+
+
+@pytest.mark.parametrize('failure', [None, 'map', 'vote'])
+def test_vmm_cleanup_and_peer_consensus_cpu(monkeypatch, failure):
+    import ctypes
+    from contextlib import nullcontext
+
+    from lmdeploy.pytorch.models.deepseek_v41 import engram_loader as loader
+
+    drv = _TestVmm()
+    drv.fail_at = 2 if failure == 'map' else None
+    monkeypatch.setattr(loader, '_CuMemDriver', lambda: drv)
+    monkeypatch.setattr(loader, '_online_numa_nodes', lambda: [2, 5])
+    monkeypatch.setattr(loader, '_NUMA_STRIPE', 2**21)
+    monkeypatch.setattr(torch.cuda, 'device', lambda *_: nullcontext())
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
+    monkeypatch.setattr(torch.cuda, 'init', lambda: None)
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda *_: None)
+
+    def as_cuda_view(view, device):
+        interface = view.__cuda_array_interface__
+        shape = interface['shape']
+        buf = (ctypes.c_uint8 * (shape[0] * shape[1])).from_address(interface['data'][0])
+        return torch.frombuffer(buf, dtype=torch.uint8).view(shape)
+
+    monkeypatch.setattr(torch, 'as_tensor', as_cuda_view)
+    if failure == 'vote':
+        votes = iter([True, True, False])
+        monkeypatch.setattr(loader, '_gather_bool_consensus', lambda *args: next(votes))
+    handle = loader._try_cumem_numa('cuda:0', (40000, 64), (40000, 2), None, 0, 1, 'test')
+    assert drv.created == [(2**21, 2), (2**21, 5), (2**21, 2)]
+    if failure:
+        assert handle is None
+    else:
+        assert handle.is_alive and handle.has_uva
+        assert drv.access == [[(1, 0, 1), (3, node, 3)] for node in [2, 5, 2]]
+        assert handle.scale_u8.data_ptr() - handle.weight_u8.data_ptr() == 2 * 2**21
+        handle.weight_u8.fill_(23)
+        assert handle.uva_weight[-1, -1] == 23
+        handle.close()
+        handle.close()
+        assert not handle.is_alive and not handle.has_uva
+    assert len(drv.unmapped) == (1 if failure == 'map' else 3)
+    assert drv.released == [1, 2, 3]
+    assert drv.freed == [(drv.base, 3 * 2**21)]
+
+
+@pytest.mark.parametrize('backend,rows,alignment', [('shm', 128, 4096), ('hugetlbfs', 32769, 2**21),
+                                                    ('cumem_numa', 128, 4096)])
+def test_cpu_backend_alignment_and_fallback(tmp_path, monkeypatch, backend, rows, alignment):
+    from lmdeploy.pytorch.models.deepseek_v41 import engram_loader as loader
+
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_BACKEND', backend)
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_HUGETLBFS_DIR', str(tmp_path / 'missing'))
+    w, s, *_ = _write_synthetic_ckpt(tmp_path, num_rows=rows, head_dim=64)
+    w_name, s_name = V41Engram.embed_tensor_names(1)
+    a, b, _, _, handle = loader.load_engram_weights(
+        str(tmp_path), w_name, s_name, rows, 64, device='cpu', shm_dir=str(tmp_path / 'tables'))
+    assert handle.backend == 'shm' and handle.is_alive
+    assert handle._total_bytes % alignment == handle._scale_offset % alignment == 0
+    assert torch.equal(a, w) and torch.equal(b, s)
+    del a, b
+    handle.close()
+    assert not handle.is_alive
+
+
+def test_parallel_dma_gather_preserves_bytes():
+    from lmdeploy.pytorch.models.deepseek_v41.engram import _gather_pinned_rows
+
+    idx = torch.randint(0, 4096, (8193,))
+    w = torch.randint(0, 256, (4096, 128), dtype=torch.uint8)
+    s = torch.randint(0, 256, (4096, 4), dtype=torch.uint8)
+    with torch.inference_mode():
+        ow, os = w.new_empty((8193, 128)), s.new_empty((8193, 4))
+        _gather_pinned_rows(w, s, idx, ow, os)
+        assert torch.equal(ow, w[idx]) and torch.equal(os, s[idx])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+@torch.inference_mode()
+def test_cumem_parking_dma_uva_and_online_update(tmp_path, monkeypatch):
+    from lmdeploy.pytorch.models.deepseek_v41 import engram_loader as loader
+
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_BACKEND', 'cumem_numa')
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '1')
+    monkeypatch.setenv('LMDEPLOY_V41_ENGRAM_FROZEN', '1')
+    w, s, *_ = _write_synthetic_ckpt(tmp_path, num_rows=8192, head_dim=64)
+    names = V41Engram.embed_tensor_names(1)
+    layout = EngramLayout(3, (1,), (8192,), (((2048, 2048), (2048, 2048)),), 2, 64)
+    mod = V41Engram(1, 0, layout, 64, 4, dtype=torch.bfloat16, device='cuda:0', placement='cpu')
+    mod.load_embed_from_source(str(tmp_path), device='cuda:0', shm_dir=str(tmp_path / 'tables'))
+    handle = mod.store._shm_handle
+    try:
+        if not isinstance(handle, loader.CuMemHostNumaHandle):
+            pytest.skip('HOST_NUMA VMM unavailable')
+        assert handle.is_alive and handle.has_uva and handle.granularity >= 2**21
+        assert torch.equal(mod.store.weight, w) and torch.equal(mod.store.scale, s)
+        ptr = handle.uva_weight.data_ptr()
+        ids = torch.randint(0, 8192, (4097, 4), device='cuda')
+        for mode in ('uva_raw', 'uva_dedup', 'dma_dedup', 'auto'):
+            monkeypatch.setenv('LMDEPLOY_ENGRAM_PREFILL_MODE', mode)
+            monkeypatch.setenv('LMDEPLOY_ENGRAM_UVA_PERSISTENT_CTAS', '3')
+            got = mod.store.lookup_local(ids, force_uva=True)
+            if mode == 'uva_raw':
+                ref = got
+            else:
+                assert torch.equal(ref.view(torch.uint16), got.view(torch.uint16))
+        with pytest.raises(RuntimeError, match='frozen'):
+            mod.load_online_embed_tensor(names[0], w)
+        mod.on_sleep(2)
+        assert handle.is_alive and not handle._in_use and not mod.store.is_loaded
+        assert mod.store._pin_w is None and mod.store._dev_w is None
+        with patch.object(loader, 'resolve_engram_tensor_locs', side_effect=AssertionError('unexpected I/O')):
+            mod.on_wakeup()
+        assert mod.store._shm_handle is handle and handle.uva_weight.data_ptr() == ptr
+        monkeypatch.setenv('LMDEPLOY_V41_ENGRAM_FROZEN', '0')
+        mod.load_online_embed_tensor(names[0], torch.full_like(w, 0x38))
+        mod.load_online_embed_tensor(names[1], torch.full_like(s, 127))
+        assert handle._cache_key is None and handle.uva_weight.data_ptr() == ptr
+        assert (mod.store.lookup_local(ids, force_uva=True) == 1).all()
+        mod.on_sleep(2)
+        assert not handle.is_alive
+    finally:
+        mod.on_release()
+    assert not handle.is_alive
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+@pytest.mark.parametrize('use_uva', [True, False])
+@torch.inference_mode()
+def test_side_stream_wkv_prefetch_and_graph_reload(tmp_path, monkeypatch, use_uva):
+    from lmdeploy.pytorch.models.deepseek_v41.model import DeepseekV41ForCausalLM as Model
+    from lmdeploy.pytorch.nn.linear.blocked_fp8 import BlockedF8Linear
+
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', str(int(use_uva)))
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_PREFILL_MODE', 'auto')
+    monkeypatch.setenv('LMDEPLOY_V41_ENGRAM_FROZEN', '1')
+    device = torch.device('cuda:0')
+    _write_synthetic_ckpt(tmp_path, num_rows=256, head_dim=64)
+    layout = EngramLayout(3, (1, 14), (256, 256), (((64, 64), (64, 64)),) * 2, 2, 64)
+    layers = []
+    for i, lid in enumerate(layout.layer_ids):
+        eng = V41Engram(lid, i, layout, 128, 4, dtype=torch.bfloat16, device=device, placement='cpu')
+        eng.wkv = BlockedF8Linear(256, 640, False, torch.bfloat16, device, block_size=32, scale_fmt='ue8m0')
+        eng.load_embed_from_source(str(tmp_path), tensor_name_prefix='layers.1.engram.embed', device=device,
+                                   shm_dir=str(tmp_path / 'tables'))
+        # Keep synthetic WKV inputs finite and bounded.
+        eng.store.scale.fill_(119)
+        layers.append(SimpleNamespace(layer_id=lid, engram=eng))
+    ctx = SimpleNamespace(layers=layers, _engram_stream=None, _engram_stream_device=None, enable_deterministic=False,
+                          _can_prefetch_engram=Model._can_prefetch_engram,
+                          _maybe_mark_auto_quantized_scale=lambda *a: None)
+    Model._ensure_engram_stream(ctx, device)
+
+    def update(sign):
+        for layer in layers:
+            eng = layer.engram
+            prefix = f'layers.{layer.layer_id}.engram.'
+            params = dict(eng.named_parameters(prefix=prefix[:-1]))
+            for name, val in (
+                ('q_weight', torch.full_like(eng.q_weight, sign * 0.25)),
+                ('k_weight', torch.full_like(eng.k_weight, 1.0 + 0.25 * sign)),
+                ('wkv.weight', torch.full_like(eng.wkv.weight, sign, dtype=torch.float32).to(torch.float8_e4m3fn)),
+                ('wkv.scale', torch.full_like(eng.wkv.weight_scale_inv, 0.125 if sign > 0 else 0.0625)),
+            ):
+                Model._load_weights_engram(ctx, prefix + name, val, params)
+            eng.wkv.update_weights()
+
+    def pointers():
+        return [t.data_ptr() for layer in layers for name in ('_bf16_weight', '_packed_w', '_packed_s')
+                if (t := getattr(layer.engram.wkv.impl, name, None)) is not None]
+
+    try:
+        update(1)
+        if use_uva and not all(layer.engram.store.has_uva for layer in layers):
+            pytest.skip('UVA unavailable')
+        t = 16 if use_uva else 1025
+        ids = torch.randint(0, 256, (t, 2, 4), device=device)
+        x = torch.randn(1, t, 4, 128, device=device, dtype=torch.bfloat16)
+
+        def run():
+            pending = Model._launch_engram_prefetch(ctx, ids, x.dtype, t, is_decoding=False)
+            assert list(pending) == [1, 14]
+            outputs = []
+            for i, layer in enumerate(layers):
+                entry = pending[layer.layer_id]
+                assert entry.is_kv
+                kv = entry.consume(torch.cuda.current_stream(device))
+                outputs.append(layer.engram(x, ids[:, i], prefetched_kv=kv))
+            return outputs
+
+        before = run()
+        ptrs = pointers()
+        for i, layer in enumerate(layers):
+            assert torch.equal(before[i], layer.engram(x, ids[:, i]))
+        if use_uva:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                live = run()
+            graph.replay()
+            torch.cuda.synchronize()
+        update(-1)
+        assert ptrs == pointers()
+        if use_uva:
+            graph.replay()
+        else:
+            live = run()
+        for i, layer in enumerate(layers):
+            assert not torch.equal(before[i], live[i])
+            assert torch.equal(live[i], layer.engram(x, ids[:, i]))
+    finally:
+        for layer in layers:
+            layer.engram.on_release()
