@@ -160,6 +160,7 @@ class ARSamplingStrategy(SamplingStrategy):
 
         has_greedy = 1 in top_k
         max_top_k = max(top_k)
+        has_random_top_k = max_top_k > 1
         if min(top_k) <= 0:
             max_top_k = 0
         if max_top_k == 1:
@@ -226,6 +227,7 @@ class ARSamplingStrategy(SamplingStrategy):
             response_formats=tuple(response_formats),
             max_top_k=max_top_k,
             has_greedy=has_greedy,
+            has_random_top_k=has_random_top_k,
             min_top_p=min_top_p,
             logits_processors=logits_processors,
             max_num_logprobs=max_num_logprobs,

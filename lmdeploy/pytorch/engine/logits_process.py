@@ -234,7 +234,7 @@ class SamplingInputs:
     # Host-side summaries used to route sampling without reading device data.
     max_top_k: int = 1
     has_greedy: bool = False
-    min_top_p: float = 1.0
+    min_top_p: float | None = None
     response_formats: list[str, ...] = ()
     logits_processors: list[list[LogitsProcessor]] = None
     max_num_logprobs: None | int = None
@@ -260,6 +260,29 @@ class SamplingInputs:
     max_ignore_eos: int | None = None
     reuse_static: bool = False
     static_cache_epoch: int = 0
+
+    # max_top_k is zero if ANY row is unbounded. Keep the distinction
+    # between [0, 1] (greedy override only) and [0, k>1] across expansion.
+    has_random_top_k: bool | None = None
+
+    def __post_init__(self):
+        if self.min_top_p is None:
+            # Direct callers may omit the summary. Be conservative on device.
+            self.min_top_p = 1.0 if self.top_p is None else 0.0
+            if self.top_p is not None and self.top_p.device.type == 'cpu' and self.top_p.numel():
+                self.min_top_p = float(self.top_p.min())
+
+    def is_unfiltered(self) -> bool:
+        """Whether random rows can sample directly in vocabulary order."""
+        if self.max_top_k > 0 or self.min_p is not None or (self.top_p is not None and self.min_top_p < 1):
+            return False
+        if self.top_k is None:
+            return True
+        if self.has_random_top_k is not None:
+            return not self.has_random_top_k
+        # Hand-built policies without host summaries must never read device data.
+        return self.top_k.device.type == 'cpu' and not any(
+            k > 1 or (k == 1 and not self.has_greedy) for k in self.top_k.tolist())
 
     def is_pure_greedy(self) -> bool:
         """Return True when sampling reduces to unconstrained argmax."""
@@ -301,6 +324,8 @@ class SamplingInputs:
             random_seeds=select(self.random_seeds),
             random_offsets=select(self.random_offsets),
             max_top_k=self.max_top_k,
+            min_top_p=self.min_top_p,
+            has_random_top_k=self.has_random_top_k,
             has_greedy=self.has_greedy,
             batch_size=batch_size,
             max_ignore_eos=self.max_ignore_eos,
@@ -560,7 +585,7 @@ class FusedLogitsProcessor:
         sampled token IDs.
         """
         inputs = self.sampling_inputs
-        if inputs.max_top_k <= 0 and inputs.top_k is None and inputs.top_p is None and inputs.min_p is None:
+        if inputs.is_unfiltered():
             return logits
         scores, indices = self._filter_sorted_logits(logits)
         return torch.full_like(logits, -float('inf')).scatter_(1, indices, scores)
@@ -571,7 +596,10 @@ class FusedLogitsProcessor:
         sampling_inputs = self.sampling_inputs
         if sampling_inputs.max_top_k == 1:
             return logits.argmax(-1)
-        scores, indices = self._filter_sorted_logits(logits)
+        if sampling_inputs.is_unfiltered():
+            scores, indices = logits, None
+        else:
+            scores, indices = self._filter_sorted_logits(logits)
         # Use the same precision as the rejection sampler's target p.
         output = _multinomial_sampling(scores.softmax(1, dtype=torch.float32), sampling_inputs.random_seeds,
                                        sampling_inputs.random_offsets, indices)
