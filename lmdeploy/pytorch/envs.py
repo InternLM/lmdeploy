@@ -286,6 +286,8 @@ with set_envs():
     # Hybrid-engine latency control: bound prefill service while decode is runnable.
     interleaved_prefill_tokens = env_to_int('LMDEPLOY_INTERLEAVED_PREFILL_TOKENS', 0)
     dp_prefill_period = env_to_int('LMDEPLOY_DP_PREFILL_PERIOD', 0)
+    # Negotiated once across all ranks of each DP CPU group.
+    dp_shm_gather = env_to_bool('LMDEPLOY_DP_SHM_GATHER', True)
 
     # opt-ttft
     opt_ttft_policy = env_to_choice('LMDEPLOY_PT_TTFT_POLICY', 'size', {'fifo', 'size'})

@@ -4,10 +4,13 @@ import contextlib
 from dataclasses import dataclass
 from typing import ClassVar
 
+import numpy as np
 import torch
 import torch.distributed as dist
 
 from lmdeploy.utils import get_logger
+
+from .shm_dist_gather import MAX_FIELDS, get_channel
 
 logger = get_logger('lmdeploy')
 
@@ -149,23 +152,99 @@ async def wait_dist_work(work, timeout: float = 0.001) -> None:
     work.wait()
 
 
+def _gloo_row(val, device):
+    if isinstance(val, torch.Tensor) and torch.device(device).type != 'cpu':
+        return val.detach().to(device=device, copy=True, memory_format=torch.contiguous_format).unsqueeze(0)
+    try:
+        return torch.tensor([val], device=device)
+    except TypeError:
+        # NumPy 2.5 disallows indexing with np.bool_. Preserve boolean type
+        # promotion when PyTorch constructs a mixed integer sequence.
+        if not isinstance(val, (list, tuple)) or not any(isinstance(v, np.bool_) for v in val):
+            raise
+        val = [bool(v) if isinstance(v, np.bool_) else v for v in val]
+        return torch.tensor([val], device=device)
+
+
+def _int64_fields(val):
+    """Return (width, scalar, values) only for the exact CPU int64 schema."""
+    if type(val) is int:
+        return (1, True, (val,)) if -(1 << 63) <= val < 1 << 63 else None
+    if isinstance(val, (list, tuple)):
+        if not 1 <= len(val) <= MAX_FIELDS:
+            return None
+        # DPForwardMeta.values() consists of Python ints. Keep this path
+        # free of tensor allocations and sequence copies.
+        for item in val:
+            if type(item) is not int:
+                break
+            if not -(1 << 63) <= item < 1 << 63:
+                return None
+        else:
+            return len(val), False, val
+    # Match the target row used by Gloo. Wrapping before conversion matters:
+    # a single-element tensor, for example, is coerced to a scalar here.
+    try:
+        t = _gloo_row(val, 'cpu')
+    except (TypeError, ValueError, RuntimeError, NotImplementedError, OverflowError):
+        return None
+    if t.dtype != torch.int64:
+        return None
+    if t.ndim == 1:
+        return 1, True, (int(t[0].item()),)
+    if t.ndim == 2 and 1 <= t.shape[1] <= MAX_FIELDS:
+        return t.shape[1], False, tuple(t[0].tolist())
+    return None
+
+
 class DistGatherScalar:
     """Distribute value gather."""
 
     def __init__(self, val, size: int, device: str = 'cpu', group: dist.ProcessGroup = None):
         self.val = val
         self.device = device
-        self.group = group
+        initialized = dist.is_initialized()
+        pg = dist.group.WORLD if initialized and group is None else group
+        self.group = pg
+        self._channel = None
 
-        self.all_vals = torch.tensor([val] * size, device=device)
-        self.worker = dist.all_gather_into_tensor(self.all_vals,
-                                                  self.all_vals.new_tensor([val]),
-                                                  group=group,
-                                                  async_op=True)
+        if (size > 1 and initialized and isinstance(pg, dist.ProcessGroup)
+                and (device == 'cpu' or torch.device(device).type == 'cpu')):
+            fields = _int64_fields(val)
+            if fields is not None:
+                channel = get_channel(pg, size)
+                if channel is not None:
+                    nfields, is_scalar, values = fields
+                    self.all_vals = channel.publish(values, nfields, is_scalar)
+                    self._channel = channel
+                    self._wait = channel.wait(self.all_vals, nfields)
+                    self.worker = None
+                    return
 
-    async def async_wait(self, timeout: float = 0.001):
-        await wait_dist_work(self.worker, timeout=timeout)
+        local = _gloo_row(val, device)
+        self.all_vals = local.expand(size, *local.shape[1:]).clone(memory_format=torch.contiguous_format)
+        output = self.all_vals
+        if local.device.type == 'cpu' and local.dtype == torch.int16:
+            # Gloo lacks a signed 16-bit collective on some PyTorch versions.
+            # All-gather moves bytes verbatim, so retain the public int16 storage.
+            output = output.view(torch.uint8)
+            local = local.view(torch.uint8)
+        self.worker = dist.all_gather_into_tensor(output, local, group=pg, async_op=True)
+
+    def async_wait(self, timeout: float = 0.001):
+        if self._channel is not None and not self._wait.done:
+            return self._wait
+        return self._result(timeout)
+
+    async def _result(self, timeout):
+        if self.worker is not None:
+            await wait_dist_work(self.worker, timeout=timeout)
         return self.all_vals
+
+    def close(self):
+        """Abort an outstanding publication without affecting later rounds."""
+        if self._channel is not None and not self._wait.done:
+            self._channel.close()
 
 
 @dataclass
