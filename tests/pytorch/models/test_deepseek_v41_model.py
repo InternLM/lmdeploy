@@ -7144,18 +7144,34 @@ def test_p1_s1_3_engram_abort_invalidates_store_and_blocks_mixed_reload(tmp_path
     expected_regular = model.expected_checkpoint_weight_names(include_external=False)
 
     # 1. Bucket 1 writes embed.weight only -> scale is invalidated immediately so mixed (B, A) cannot finalize.
+    # Also verify non-Engram empty bucket skips _check_engram_manifest collective when unfrozen (P1-S1-B).
     model.begin_weight_update()
+    with monkeypatch.context() as mp:
+        mp.setattr(model, '_check_engram_manifest', lambda _e: pytest.fail('unexpected empty-embeds collective'))
+        model.load_weights([])
     model.load_weights([(w_name, new_w)])
     assert eng.store._weight_populated is True
     assert eng.store._scale_populated is False
     assert eng.store.is_loaded is False
 
-    # 2. Bucket 2 fails -> abort_weight_update clears both halves and removes external keys.
+    # 1b. P1-S1-A: sleep(1) during open online update aborts it, and wakeup() MUST NOT reload stale disk ckpt A.
+    model.on_sleep(1)
+    assert model._in_online_weight_update is False and model._online_update_aborted is True
+    assert eng.store._weight_populated is False and eng.store._scale_populated is False
+    model.on_wakeup()
+    assert eng.store.is_loaded is False and eng.store._mutated_online is True
+
+    # 2. Explicit abort_weight_update after partial write clears both halves and removes external keys.
+    model.begin_weight_update()
+    model.load_weights([(w_name, new_w)])
     model.abort_weight_update()
     assert eng.store._weight_populated is False
     assert eng.store._scale_populated is False
     assert eng.store.is_loaded is False
     assert w_name not in model._loaded_external_keys and s_name not in model._loaded_external_keys
+    model.on_sleep(1)
+    model.on_wakeup()
+    assert eng.store.is_loaded is False and eng.store._mutated_online is True
 
     # 3. Regular-only reload MUST fail validate_external_weights_ready (and must NOT autoload stale disk ckpt).
     model.begin_weight_update()

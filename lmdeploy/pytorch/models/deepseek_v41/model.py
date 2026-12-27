@@ -3980,6 +3980,8 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         if level >= 1:
             self._l0_hc_attn_fn_sum = self._l0_hc_attn_fn_sum_hilo = None
             self._reset_decoder_floors()
+            if self._in_online_weight_update or self._load_buffers:
+                self.abort_weight_update()
         if level >= 2:
             self._reset_online_update()
             if any(p.device.type == 'meta' for p in self.parameters()):
@@ -6404,7 +6406,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             self._load_regular_weights(regular)
         except Exception as exc:
             error = exc
-        if not engram_frozen:
+        if not engram_frozen and embeds:
             self._check_engram_manifest(embeds)
             for name, tensor in embeds:
                 self._online_weights_mutated = True

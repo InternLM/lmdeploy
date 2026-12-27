@@ -3765,3 +3765,140 @@ def test_p1_s1_2_two_group_load_failure_votes_before_tp_finalize_and_commits(tmp
         args=((tmp_path / 'gloo_p1_s1_2').as_uri(),),
         nprocs=2,
     )
+
+
+def _exercise_non_store_graph_refresh_failure_skips_commit(rank, rendezvous):
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_mod
+
+    dist.init_process_group('gloo', init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=20))
+    try:
+        agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+        agent.kv_connector = None
+        agent.dist_config = SimpleNamespace(world_size=2)
+        agent.dist_ctx = SimpleNamespace(rank=rank, cpu_group=dist.group.WORLD, tp_group=SimpleNamespace(rank=rank))
+        agent.all_context = nullcontext
+        agent.state = SimpleNamespace(is_sleeping=True)
+        aborts = 0
+        commits = 0
+
+        class _Model(torch.nn.Module):
+            def abort_weight_update(self):
+                nonlocal aborts
+                aborts += 1
+
+            def commit_weight_update(self):
+                nonlocal commits
+                commits += 1
+
+        model = _Model()
+        agent.patched_model = SimpleNamespace(get_model=lambda: model)
+        agent.spec_agent = SimpleNamespace(get_model=lambda: None)
+
+        def _fail_refresh_rank1():
+            if rank == 1:
+                raise RuntimeError('rank 1 graph reset boom')
+
+        agent.reset_graph_runner = _fail_refresh_rank1
+        with (
+            patch.object(torch.cuda, 'synchronize'),
+            patch.object(agent_mod, 'process_weights_after_loading', lambda _t: None),
+        ):
+            with pytest.raises(RuntimeError, match='rank 1 graph reset boom'):
+                agent._finalize_updated_weights()
+        assert commits == 0 and aborts == 1
+    finally:
+        dist.destroy_process_group()
+
+
+def test_p1_s1_b_non_store_graph_refresh_failure_skips_commit_on_all_ranks(tmp_path):
+    """P1-S1-B: unversioned multi-rank graph-refresh error must abort all ranks and never commit peers."""
+    import torch.distributed as dist
+    import torch.multiprocessing as mp
+
+    if not dist.is_gloo_available():
+        pytest.skip('requires Gloo')
+    mp.spawn(
+        _exercise_non_store_graph_refresh_failure_skips_commit,
+        args=((tmp_path / 'gloo_p1_s1_b').as_uri(),),
+        nprocs=2,
+    )
+
+
+def test_p1_s1_dp_sleep_does_not_deadlock_on_step_idle():
+    """P1-S1-DP-SLEEP: DP>1 sleep() must not circular-deadlock waiting for _step_idle while parked on to_wakeup."""
+    from unittest.mock import patch
+
+    from lmdeploy.pytorch.config import DistConfig
+    from lmdeploy.pytorch.distributed import get_dist_manager
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_mod
+
+    async def _run():
+        agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.rank = 0
+        agent.dist_config = DistConfig(dp=2, ep=2)
+        agent.dist_ctx = SimpleNamespace(rank=0, cpu_group=None, dist_config=agent.dist_config)
+        agent.state = SimpleNamespace(
+            is_sleeping=False,
+            to_sleep=asyncio.Event(),
+            to_wakeup=asyncio.Event(),
+        )
+        agent._step_idle = asyncio.Event()
+        agent._step_idle.set()
+        agent._postprocess_task = None
+        agent.memdecode_agent = None
+        agent.kv_connector = None
+        agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+        agent.cache_engine = None
+        agent.pd_runtime = None
+        agent.state_cache_engine = None
+        agent.shutdown_kv_connector = lambda: None
+        agent._close_pd_runtime = lambda: None
+        agent._advance_rl_store_weight_version = lambda **kw: None
+        agent.reset_graph_runner = lambda: None
+        agent.reset_runtime_state = lambda: None
+        agent._pending_weight_group = None
+        model = SimpleNamespace(
+            to=lambda **k: None,
+            on_sleep=lambda level: None,
+        )
+        agent.patched_model = SimpleNamespace(get_model=lambda: model)
+        agent.spec_agent = SimpleNamespace(get_model=lambda: None, on_sleep=lambda level: None)
+        agent.all_context = nullcontext
+
+        async def _prepare_dp_v1(_inputs):
+            while not agent.state.is_sleeping:
+                await asyncio.sleep(0.005)
+            return None, True
+
+        agent._prepare_dp_v1 = _prepare_dp_v1
+        dummy_inputs = SimpleNamespace(is_dummy=True, is_decoding=True, ssm_state_meta=None)
+
+        async def _step_loop():
+            agent._step_idle.clear()
+            try:
+                await agent._async_step(inputs=dummy_inputs)
+            finally:
+                agent._step_idle.set()
+
+        with (
+            get_dist_manager().context(agent.dist_ctx),
+            patch.object(agent_mod, 'start_kv_connector_save', lambda *a, **k: None),
+            patch.object(agent_mod, 'finish_kv_connector_step', lambda *a, **k: None),
+            patch.object(torch.cuda, 'synchronize'),
+            patch.object(torch.cuda, 'empty_cache'),
+            patch.object(agent_mod.dist, 'barrier', lambda *a, **k: None),
+        ):
+            loop_task = asyncio.create_task(_step_loop())
+            await asyncio.sleep(0.01)
+            await asyncio.wait_for(agent.sleep(level=1), timeout=5.0)
+            assert not agent.state.to_sleep.is_set() and agent._step_idle.is_set()
+            agent.state.to_wakeup.set()
+            await asyncio.wait_for(loop_task, timeout=5.0)
+
+    asyncio.run(_run())

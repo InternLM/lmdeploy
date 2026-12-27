@@ -1267,7 +1267,7 @@ class EngramTableStore:
             self._offloaded_weight = None
             self._offloaded_scale = None
             return
-        if not self.is_loaded and self._last_load_kwargs is not None:
+        if not self.is_loaded and not self._mutated_online and self._last_load_kwargs is not None:
             self.load_from_source(**self._last_load_kwargs)
 
     def close(self, *, barrier: bool = False) -> None:

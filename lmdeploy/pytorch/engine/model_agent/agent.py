@@ -1455,6 +1455,8 @@ class BaseModelAgent:
                 if connector_output is not None:
                     self._push_output(BatchedOutputs.connector_only(connector_output))
                 if is_all_sleeping:
+                    if (step_idle := getattr(self, '_step_idle', None)) is not None:
+                        step_idle.set()
                     self.state.to_sleep.set()
                     await self.state.to_wakeup.wait()
                     self.state.to_wakeup.clear()
@@ -2473,11 +2475,14 @@ class BaseModelAgent:
             try:
                 self._refresh_updated_graphs()
             except Exception as exc:
-                if not versioned:
+                if not (versioned or can_vote):
                     if abort_on_error:
                         self._abort_updated_models()
                     raise
+                local_exc = exc
                 local_error = f'{type(exc).__name__}: {exc}'
+            if not versioned:
+                peer_error = self._gather_first_rank_error(local_error)
 
         if versioned:
             try:
