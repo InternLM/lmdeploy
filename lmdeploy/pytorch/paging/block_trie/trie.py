@@ -783,6 +783,21 @@ class BlockTrie:
         self._roots.clear()
         self._kv_lifecycle.leaves.clear()
 
+    def can_evict(self, num_blocks: int, projected_refs: dict[int, int]) -> bool:
+        """Check GPU capacity after candidate releases without changing
+        ownership."""
+        if num_blocks <= 0:
+            return True
+        if not self.enabled:
+            return False
+        for node in self._state_checkpoints.evictable_frozen_checkpoints():
+            block = node.state_checkpoint.frozen_block_id
+            if self.allocator.get_ref_count(block) == 1:
+                num_blocks -= 1
+                if num_blocks <= 0:
+                    return True
+        return self._kv_lifecycle.can_evict(num_blocks, projected_refs)
+
     def evict(self, max_num_blocks: int):
         """Evict checkpoint-frozen and trie-owned KV blocks.
 
