@@ -92,7 +92,7 @@ def test_payload_clone_merge_permute_dense_reuse_and_stale():
     clone = extra.clone()
     assert clone.proposal.candidate_probs.data_ptr() != probs.data_ptr()
     rows = torch.tensor([1, 0])
-    reordered = clone.update(SimpleNamespace(indices=rows))
+    reordered = clone.update(SimpleNamespace(indices=rows, is_identity=False))
     reordered.proposal.validate(reordered.output_draft_token_ids,
                                torch.tensor([[2, 3, 2], [1, 0, 1]]), torch.tensor([9, 5]))
     merged = reordered.merge(extra)
