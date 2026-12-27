@@ -135,6 +135,48 @@ def test_ssm_same_batch_duplicate_checkpoint_save_has_unique_dst_offsets():
     assert len(save_dst_offsets) == len(set(save_dst_offsets))
 
 
+def test_ssm_preempted_decode_is_recomputed_instead_of_resuming_retained_state():
+    """Prefetch can preempt a row whose queued decode already updated its
+    legacy state slot in place; replaying the dropped input on that slot would
+    apply it twice."""
+    from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
+    block_size = 4
+    cache_config = CacheConfig(max_batches=2,
+                               block_size=block_size,
+                               num_cpu_blocks=0,
+                               num_gpu_blocks=3,
+                               num_state_caches=3,
+                               states_shapes=[((1, ), torch.float32)])
+    scheduler_config = SchedulerConfig(max_batches=2,
+                                       max_session_len=64,
+                                       max_request_output_len=64,
+                                       eviction_type='recompute')
+    scheduler = Scheduler(scheduler_config=scheduler_config,
+                          cache_config=cache_config,
+                          seq_meta=SequenceMeta(block_size, strategy=ARSequenceStrategy()))
+    preempted = scheduler.add_session(100).add_sequence([1] * block_size)
+    other = scheduler.add_session(101).add_sequence([2] * block_size * 2)
+
+    assert scheduler.schedule(is_prefill=True).running == [preempted, other]
+    scheduler.activate_seqs([preempted, other])
+    preempted.update_token_ids([3], mode=UpdateTokenMode.PREFILL)
+    other.update_token_ids([4], mode=UpdateTokenMode.PREFILL)
+    assert scheduler.block_manager.get_num_free_gpu_blocks() == 0
+
+    # The decode forward for token 3 is in flight; the next step cannot grow.
+    assert scheduler.schedule_running([preempted], num_required_tokens=1, prealloc_size=1) == [False]
+
+    assert preempted.status == MessageStatus.WAITING
+    assert preempted.logical_state == -1
+    assert preempted.num_blocks == 0
+    assert preempted.num_history_ids == 0
+
+    scheduler.end_session(other.session_id)
+    assert scheduler.schedule(is_prefill=True).running == [preempted]
+    assert preempted.num_history_ids == 0
+    assert preempted.num_token_ids == block_size + 1
+
+
 def test_ssm_end_session_discards_pending_checkpoint_reservation():
     scheduler = _make_ssm_scheduler(max_batch_size=1, prefix_cache_state_budget=1)
     block_size = scheduler.seq_meta.block_size
