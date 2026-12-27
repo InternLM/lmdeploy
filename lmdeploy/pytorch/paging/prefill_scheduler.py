@@ -706,10 +706,16 @@ class _PrefillAdmissionAttempt:
         A block beyond ``history // block_size`` occupies the logical range
         that another shared match would append, misaligning table positions.
         Block-granular external load reuses the boundary block as its first
-        destination.
+        destination. A match also appends from the trie cursor, which lags the
+        table when completed blocks were never attached, e.g. a decode row
+        preempted because the growth that would attach them failed.
         """
         seq = self.seq
-        return seq.num_blocks > int(seq.num_history_ids) // seq.block_size
+        if seq.num_blocks > int(seq.num_history_ids) // seq.block_size:
+            return True
+        cursor = seq.prefix_cache.trie_cursor
+        return (cursor is not None
+                and seq.num_blocks > cursor.prefix_len // self.prefill_scheduler.block_trie.block_size)
 
     def _token_budget_rejection(self):
         if self.turn_policy.allows_nonfinal_long_prefill:
