@@ -76,7 +76,7 @@ from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMixin
 before = dict(CudaGraphMixin.__dict__)
 compile_before = torch.compile
 from lmdeploy.pytorch.backends import get_backend
-from lmdeploy.pytorch.backends.ascend import graph_runner, model_config, modelslim
+from lmdeploy.pytorch.backends.ascend import graph_runner, model_config, modelslim, moe, qmodules
 assert get_backend('ascend').__module__ == 'lmdeploy.pytorch.backends.ascend.op_backend'
 assert get_backend('cuda').__module__ == 'lmdeploy.pytorch.backends.cuda.op_backend'
 assert dict(CudaGraphMixin.__dict__) == before
