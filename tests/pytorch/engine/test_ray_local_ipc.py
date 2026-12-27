@@ -463,3 +463,86 @@ def test_local_ipc_prepare_listen_handles_long_tmpdir(monkeypatch):
         assert os.path.exists(sock_path)
     finally:
         server.close()
+
+
+def test_fast_dumps_loads_uint_and_fp8_dtypes():
+    """Cover uint16/32/64 (e.g. R3 routed_experts), bfloat16 scalars, and FP8/FP4 dtypes."""
+    payload = {
+        'bf16_scalar': torch.tensor(1.5, dtype=torch.bfloat16),
+        'bf16_noncontig': torch.arange(12, dtype=torch.bfloat16).reshape(3, 4).t(),
+        'bf16_empty_2d': torch.empty((0, 4), dtype=torch.bfloat16),
+    }
+    for name in ('uint16', 'uint32', 'uint64'):
+        dt = getattr(torch, name, None)
+        if dt is None:
+            continue
+        base = torch.arange(24, dtype=torch.int64).to(dt).reshape(4, 6)
+        payload[f'{name}_contig'] = base
+        payload[f'{name}_noncontig'] = base.t()
+        payload[f'{name}_view'] = base[1:3, :]
+        payload[f'{name}_scalar'] = torch.tensor(7, dtype=torch.int64).to(dt)
+        payload[f'{name}_empty'] = torch.empty((0, 6), dtype=dt)
+        payload[f'{name}_expanded'] = base[:1, :].expand(3, 6)
+
+    for name in ('float8_e4m3fn', 'float8_e5m2', 'float8_e8m0fnu', 'float4_e2m1fn_x2'):
+        dt = getattr(torch, name, None)
+        if dt is None:
+            continue
+        raw = torch.arange(12, dtype=torch.uint8).view(dt).reshape(3, 4)
+        payload[f'{name}_contig'] = raw
+        payload[f'{name}_noncontig'] = raw.t()
+        payload[f'{name}_scalar'] = torch.tensor([5], dtype=torch.uint8).view(dt).reshape(())
+        payload[f'{name}_empty'] = torch.empty((0, 4), dtype=dt)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        restored = fast_loads(fast_dumps(payload))
+    assert not [w for w in caught if 'not writable' in str(w.message)]
+
+    for key, expected in payload.items():
+        actual = restored[key]
+        assert isinstance(actual, torch.Tensor), key
+        assert actual.dtype == expected.dtype, key
+        assert actual.shape == expected.shape, key
+        exp_bytes = expected.contiguous().reshape(-1).view(torch.uint8)
+        act_bytes = actual.contiguous().reshape(-1).view(torch.uint8)
+        assert torch.equal(act_bytes, exp_bytes), key
+
+
+@pytest.mark.skipif(not is_local_ipc_supported(), reason='Linux AF_UNIX SOCK_SEQPACKET + /dev/shm required')
+def test_local_ipc_routed_experts_uint16_inline_and_shm():
+    """Verify BatchedOutputs-like uint16 routed_experts over both inline and SHM frames."""
+    if not hasattr(torch, 'uint16'):
+        pytest.skip('torch.uint16 not supported')
+    ctx = mp.get_context('spawn')
+    server = LocalIPCServer(1)
+    sock_path, token = server.prepare_listen()
+    ready_q = ctx.Queue()
+    p = ctx.Process(target=_echo_worker_proc, args=(sock_path, 0, token, server.epoch, ready_q))
+    p.start()
+    try:
+        server.accept_all(token, lambda: ready_q.get(timeout=10), timeout=10.0)
+
+        async def _run():
+            # Inline uint16 routed_experts (<= 64 KiB)
+            small_re = torch.arange(4 * 8 * 8, dtype=torch.int64).to(torch.uint16).reshape(4, 8, 8)
+            server.send_all({'seq': 1, 'tensor': small_re})
+            out1 = await asyncio.wait_for(server.get(0), timeout=5.0)
+            assert out1['tensor'].dtype == torch.uint16
+            assert torch.equal(out1['tensor'].view(torch.uint8), small_re.view(torch.uint8))
+
+            # Large uint16 routed_experts (> 64 KiB -> SCM_RIGHTS SHM frame)
+            big_re = (torch.arange(256 * 40 * 8, dtype=torch.int64) % 384).to(torch.uint16).reshape(256, 40, 8)
+            server.send_all({'seq': 2, 'tensor': big_re})
+            out2 = await asyncio.wait_for(server.get(0), timeout=5.0)
+            assert out2['tensor'].dtype == torch.uint16
+            assert out2['tensor'].shape == big_re.shape
+            assert torch.equal(out2['tensor'].view(torch.uint8), big_re.view(torch.uint8))
+
+        asyncio.run(_run())
+    finally:
+        server.close()
+        p.join(timeout=5)
+        if p.is_alive():
+            p.kill()
+            p.join(timeout=2)

@@ -15,9 +15,12 @@ Plasma/gRPC via connection-oriented, message-boundary-preserving ``AF_UNIX``
   even on ``SIGKILL``.
 - Workers proactively push completed outputs as soon as ``get_output_async``
   finishes, eliminating the per-step pull RPC round-trip.
-- Contiguous CPU tensors are serialized through NumPy (with a ``uint16`` view
-  for ``bfloat16``) to avoid ``torch.Tensor`` pickle overhead, falling back to
-  ``cloudpickle`` for objects such as user-defined callables.
+- Contiguous CPU tensors are serialized through NumPy (with a raw ``uint8``
+  byte view + dtype/shape metadata for non-NumPy dtypes such as ``bfloat16``
+  and ``float8_*``, and contiguous raw fallback for non-contiguous unsigned/FP8
+  tensors whose PyTorch ``UntypedStorage`` cannot be unpickled directly) to
+  avoid ``torch.Tensor`` pickle overhead, falling back to ``cloudpickle`` for
+  objects such as user-defined callables.
 """
 import asyncio
 import contextlib
@@ -64,7 +67,7 @@ _ERR_SENTINEL = object()
 
 _FAST_SKIP_TYPES = frozenset({int, float, str, bytes, bool, type(None), list, dict, tuple, set})
 _BF16_DTYPE = torch.bfloat16
-_NUMPY_SUPPORTED_DTYPES = frozenset({
+_BASE_NUMPY_DTYPES = (
     torch.float16,
     torch.float32,
     torch.float64,
@@ -76,7 +79,27 @@ _NUMPY_SUPPORTED_DTYPES = frozenset({
     torch.bool,
     torch.complex64,
     torch.complex128,
-})
+)
+# Dtypes backed by legacy TypedStorage subclasses that stdlib pickle can still
+# reconstruct directly when non-contiguous.
+_LEGACY_TYPED_DTYPES = frozenset((*_BASE_NUMPY_DTYPES, _BF16_DTYPE))
+
+
+def _probe_numpy_supported_dtypes() -> frozenset[torch.dtype]:
+    dtypes = set(_BASE_NUMPY_DTYPES)
+    for name in ('uint16', 'uint32', 'uint64'):
+        dt = getattr(torch, name, None)
+        if dt is None:
+            continue
+        try:
+            if torch.from_numpy(torch.empty(0, dtype=dt).numpy()).dtype == dt:
+                dtypes.add(dt)
+        except Exception:
+            pass
+    return frozenset(dtypes)
+
+
+_NUMPY_SUPPORTED_DTYPES = _probe_numpy_supported_dtypes()
 
 
 def is_local_ipc_supported() -> bool:
@@ -95,6 +118,13 @@ def _rebuild_tensor_from_numpy(arr: np.ndarray, is_bf16: bool = False) -> torch.
     return tensor
 
 
+def _rebuild_tensor_from_raw(arr: np.ndarray, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+    """Reconstruct a writable CPU torch.Tensor from a pickled uint8 byte array."""
+    if not arr.flags.writeable:
+        arr = arr.copy()
+    return torch.from_numpy(arr).view(dtype).reshape(shape)
+
+
 def _configure_socket_buffers(sock: socket.socket) -> int:
     """Request comfortable socket buffers and return a safe inline payload cap."""
     target = max(_RECV_BUF_SIZE * 4, 262144)
@@ -109,18 +139,24 @@ def _configure_socket_buffers(sock: socket.socket) -> int:
 
 
 class _FastPickler(pickle.Pickler):
-    """Pickle contiguous CPU tensors via NumPy for lower decode serialization overhead."""
+    """Pickle strided CPU tensors via NumPy or raw uint8 bytes for fast, safe IPC."""
 
     def reducer_override(self, obj: Any):
         obj_type = type(obj)
         if obj_type is torch.Tensor:
-            if (obj.device.type == 'cpu' and obj.layout == torch.strided
-                    and not obj.requires_grad and not obj.is_conj() and not obj.is_neg() and obj.is_contiguous()):
+            if (obj.device.type == 'cpu' and obj.layout == torch.strided and not obj.is_quantized
+                    and not obj.requires_grad and not obj.is_conj() and not obj.is_neg()):
                 dtype = obj.dtype
-                if dtype in _NUMPY_SUPPORTED_DTYPES:
-                    return _rebuild_tensor_from_numpy, (obj.numpy(), False)
-                if dtype == _BF16_DTYPE:
-                    return _rebuild_tensor_from_numpy, (obj.view(torch.uint16).numpy(), True)
+                if obj.is_contiguous():
+                    if dtype in _NUMPY_SUPPORTED_DTYPES:
+                        return _rebuild_tensor_from_numpy, (obj.numpy(), False)
+                    raw = obj.reshape(-1).view(torch.uint8).numpy()
+                    return _rebuild_tensor_from_raw, (raw, tuple(obj.shape), dtype)
+                # Newer dtypes (uint16/uint32/uint64/float8_*/float4_*) lack TypedStorage
+                # and fail stdlib pickle.loads() with UntypedStorage.dtype AttributeError.
+                if dtype not in _LEGACY_TYPED_DTYPES:
+                    raw = obj.contiguous().reshape(-1).view(torch.uint8).numpy()
+                    return _rebuild_tensor_from_raw, (raw, tuple(obj.shape), dtype)
             return NotImplemented
         if obj_type in _FAST_SKIP_TYPES:
             return NotImplemented
