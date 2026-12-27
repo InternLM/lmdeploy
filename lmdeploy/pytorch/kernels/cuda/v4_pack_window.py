@@ -29,6 +29,21 @@ from lmdeploy.pytorch.consts import (
 )
 from lmdeploy.pytorch.kernels.cuda.v41_spec_rollback import _split_window_views_i32
 
+SWA_PAGE_SIZE = 64
+
+
+@triton.jit
+def _quantize_window_nope(nope_vals):
+    """Quantize per 64-element tile for both the persistent ring and paged prefill."""
+    amax = tl.max(tl.abs(nope_vals.to(tl.float32)), axis=1)
+    scale_inv = tl.maximum(amax / 448.0, 1e-4)
+    ceil_log2 = tl.ceil(tl.log2(scale_inv))
+    scale_inv = tl.exp2(ceil_log2)
+    scale_bytes = (ceil_log2.to(tl.int32) + 127).to(tl.uint8)
+
+    quantized = (nope_vals.to(tl.float32) / scale_inv[:, None]).to(tl.float8e4nv)
+    return quantized, scale_bytes
+
 
 @triton.jit(do_not_specialize=[
     'stride_kv_n',
@@ -123,13 +138,7 @@ def _pack_window_tokens_fp8_kernel(
         other=0.0,
     )
 
-    amax = tl.max(tl.abs(nope_vals.to(tl.float32)), axis=1)
-    scale_inv = tl.maximum(amax / 448.0, 1e-4)
-    ceil_log2 = tl.ceil(tl.log2(scale_inv))
-    scale_inv = tl.exp2(ceil_log2)
-    scale_bytes = (ceil_log2.to(tl.int32) + 127).to(tl.uint8)
-
-    quantized = (nope_vals.to(tl.float32) / scale_inv[:, None]).to(tl.float8e4nv)
+    quantized, scale_bytes = _quantize_window_nope(nope_vals)
 
     if valid1:
         rope_base = rope_ptr + cur_slot * stride_rope_slot + cur_pos * stride_rope_pos
@@ -454,3 +463,121 @@ def restore_replica_to_ring_fp8(
     """Scatter both canonical replica partitions into live rows at absolute position modulo R."""
     _transfer_replica(window_state_fp8, replica_buf, src_slot, dst_slot, attach_pos, None,
                       num_layers, window_size, restore=True)
+
+
+@triton.jit(do_not_specialize=['stride_kv_n', 'stride_kv_d', 'stride_src_slot', 'stride_dst_page', 'num_slots'])
+def _pack_prefill_swa_fp8_kernel(
+    raw_kv, src_nope, src_rope, src_scales, dst_nope, dst_rope, dst_scales,
+    slot, start_pos, cu_q, cu_swa, swa_lens, kv_floor,
+    stride_kv_n, stride_kv_d, stride_src_slot, stride_dst_page, num_slots,
+    WINDOW_SIZE: tl.constexpr, RING_CAP: tl.constexpr, PAGE_SIZE: tl.constexpr,
+    D_NOPE: tl.constexpr, D_ROPE: tl.constexpr, TILE_SIZE: tl.constexpr, NUM_TILES: tl.constexpr,
+    HAS_KV_FLOOR: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    b = tl.program_id(1).to(tl.int64)
+    if token >= tl.load(swa_lens + b).to(tl.int64):
+        return
+
+    start = tl.load(start_pos + b).to(tl.int64)
+    floor = 0
+    if HAS_KV_FLOOR:
+        floor = tl.maximum(tl.load(kv_floor + b).to(tl.int64), 0)
+    window_start = tl.minimum(tl.maximum(start - WINDOW_SIZE, floor), start)
+    prev_len = tl.maximum(start - window_start, 0)
+
+    row = tl.load(cu_swa + b).to(tl.int64) + token
+    page = row // PAGE_SIZE
+    pos = row % PAGE_SIZE
+    # Both sides use split pages. The RoPE view has BF16 (two-byte) strides.
+    PAYLOAD: tl.constexpr = D_NOPE + 2 * D_ROPE
+    SCALE_BYTES: tl.constexpr = NUM_TILES + 1
+    dst = page * stride_dst_page + pos * PAYLOAD
+    dst_sc = page * stride_dst_page + pos * SCALE_BYTES
+    tiles = tl.arange(0, 8)
+    valid_tile = tiles < NUM_TILES
+    cols = tiles[:, None] * TILE_SIZE + tl.arange(0, TILE_SIZE)[None, :]
+    rope_cols = tl.arange(0, D_ROPE)
+    if token < prev_len:
+        sid = tl.load(slot + b).to(tl.int64)
+        valid = (sid >= 0) & (sid < num_slots)
+        ring_pos = (window_start + token) % RING_CAP
+        src = sid * stride_src_slot + ring_pos * PAYLOAD
+        src_sc = sid * stride_src_slot + ring_pos * SCALE_BYTES
+        # Copy existing FP8 payloads as bytes, preserving even noncanonical encodings.
+        nope = tl.load(src_nope + src + cols, mask=valid & valid_tile[:, None], other=0)
+        rope = tl.load(src_rope + src // 2 + rope_cols, mask=valid, other=0.)
+        scales = tl.load(src_scales + src_sc + tiles, mask=valid & valid_tile, other=0)
+    else:
+        raw_row = tl.load(cu_q + b).to(tl.int64) + token - prev_len
+        kv = raw_kv + raw_row * stride_kv_n
+        rope = tl.load(kv + (D_NOPE + rope_cols) * stride_kv_d).to(tl.bfloat16)
+        values = tl.load(kv + cols * stride_kv_d, mask=valid_tile[:, None], other=0.)
+        quantized, scales = _quantize_window_nope(values)
+        nope = quantized.to(tl.uint8, bitcast=True)
+    tl.store(dst_nope + dst + cols, nope, mask=valid_tile[:, None])
+    tl.store(dst_rope + dst // 2 + rope_cols, rope)
+    tl.store(dst_scales + dst_sc + tiles, tl.where(valid_tile, scales, 0))
+
+
+def pack_prefill_swa_fp8(
+    window_state_fp8: torch.Tensor,
+    raw_kv: torch.Tensor,
+    slot: torch.Tensor,
+    start_pos: torch.Tensor,
+    cu_q_seqlens: torch.Tensor,
+    cu_swa: torch.Tensor,
+    swa_lens: torch.Tensor,
+    window_size: int,
+    total_swa_tokens: int,
+    max_swa_len: int,
+    *,
+    kv_floor: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Pack each sequence's prior ring window followed by its raw query rows.
+
+    ``swa_lens`` counts both regions and ``cu_swa`` is its exclusive prefix sum.
+    Allocation and launch bounds are host-side upper bounds, including during
+    replay. Sequences can share a page, with all payloads preceding all scales.
+    """
+    device = raw_kv.device
+    if raw_kv.ndim != 2 or raw_kv.size(1) != V4_FLASHMLA_D_NOPE + V4_FLASHMLA_D_ROPE:
+        raise ValueError('raw_kv must have shape [T, 512].')
+    if window_state_fp8.device != device:
+        raise ValueError('window_state_fp8 and raw_kv must be on the same device.')
+    bsz = start_pos.numel()
+    slot = _validate_pack_index(slot, 'slot', bsz, device)
+    start_pos = _validate_pack_index(start_pos, 'start_pos', bsz, device)
+    cu_q_seqlens = _validate_pack_index(cu_q_seqlens, 'cu_q_seqlens', bsz + 1, device)
+    cu_swa = _validate_pack_index(cu_swa, 'cu_swa', bsz + 1, device)
+    swa_lens = _validate_pack_index(swa_lens, 'swa_lens', bsz, device)
+    if kv_floor is not None:
+        kv_floor = _validate_pack_index(kv_floor, 'kv_floor', bsz, device)
+
+    pages = triton.cdiv(total_swa_tokens, SWA_PAGE_SIZE)
+    shape = (SWA_PAGE_SIZE, 1, V4_PACKED_TOKEN_DIM)
+    if out is None:
+        out = torch.empty((pages, *shape), device=device, dtype=torch.float8_e4m3fn)
+    elif (out.device != device or out.dtype != torch.float8_e4m3fn or out.shape[1:] != shape
+          or out.size(0) < pages):
+        raise ValueError(f'Expected FP8 out with shape [>= {pages}, 64, 1, 584] on {device}.')
+    elif out.size(0) > pages:
+        out = out[:pages]
+
+    dims = (V4_FLASHMLA_D_NOPE, V4_FLASHMLA_D_ROPE, V4_FLASHMLA_NUM_TILES)
+    src_nope, src_rope, src_scales, ring_cap = _split_pack_window_views(window_state_fp8, *dims)
+    dst_nope, dst_rope, dst_scales, page_size = _split_pack_window_views(out.squeeze(2), *dims)
+    if not bsz or not max_swa_len or not pages:
+        return out
+    if ring_cap < window_size or window_size <= 0:
+        raise ValueError('Expected a positive window_size no larger than the physical ring.')
+    _pack_prefill_swa_fp8_kernel[(max_swa_len, bsz)](
+        raw_kv, src_nope.view(torch.uint8), src_rope, src_scales, dst_nope.view(torch.uint8), dst_rope, dst_scales,
+        slot, start_pos, cu_q_seqlens, cu_swa, swa_lens, kv_floor,
+        raw_kv.stride(0), raw_kv.stride(1), src_nope.stride(0), dst_nope.stride(0), window_state_fp8.size(0),
+        WINDOW_SIZE=window_size, RING_CAP=ring_cap, PAGE_SIZE=page_size, D_NOPE=V4_FLASHMLA_D_NOPE,
+        D_ROPE=V4_FLASHMLA_D_ROPE, TILE_SIZE=V4_FLASHMLA_TILE_SIZE, NUM_TILES=V4_FLASHMLA_NUM_TILES,
+        HAS_KV_FLOOR=kv_floor is not None,
+    )
+    return out

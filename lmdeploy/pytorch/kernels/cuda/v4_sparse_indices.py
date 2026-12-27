@@ -150,7 +150,7 @@ def _build_decode_compressed_sparse_indices_kernel(
     entries_per_block: tl.constexpr = BLOCK_SIZE // COMPRESS_RATIO
     block_off = safe_logical % entries_per_block
     phys_indices = phys_block * entries_per_block + block_off
-    valid = valid_col & (logical >= 0) & block_idx_valid
+    valid = valid_col & (logical >= 0) & block_idx_valid & (phys_block >= 0)
     vals = tl.where(valid, phys_indices, -1).to(tl.int32)
 
     tl.store(
@@ -641,7 +641,7 @@ def _build_decode_verify_compressed_sparse_indices_kernel(
     entries_per_block: tl.constexpr = BLOCK_SIZE // COMPRESS_RATIO
     block_off = safe_logical % entries_per_block
     phys_indices = phys_block * entries_per_block + block_off
-    valid = valid_col & (logical >= 0) & block_idx_valid
+    valid = valid_col & (logical >= 0) & block_idx_valid & (phys_block >= 0)
     vals = tl.where(valid, phys_indices, -1).to(tl.int32)
     tl.store(out + token * stride_o_t + offs * stride_o_k, vals, mask=offs < PADDED_TOPK)
 
@@ -762,3 +762,67 @@ def build_decode_verify_prefix_compressed_sparse_indices(
         BLOCK=block,
     )
     return out
+
+
+@triton.jit
+def _build_prefill_swa_sparse_indices_kernel(
+    start_pos, q_seqlens, token_seq, token_pos, slot, cu_swa, kv_floor,
+    indices, lengths_cute, lengths_fm, is_padded,
+    WINDOW_SIZE: tl.constexpr, PADDED_WIDTH: tl.constexpr, BLOCK: tl.constexpr, HAS_KV_FLOOR: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    seq = tl.load(token_seq + token).to(tl.int64)
+    pos = tl.load(token_pos + token).to(tl.int64)
+    sid = tl.load(slot + seq).to(tl.int64)
+    padded = (sid < 0) | (pos < 0) | (pos >= tl.load(q_seqlens + seq))
+    start = tl.load(start_pos + seq).to(tl.int64)
+    abs_pos = start + pos
+    floor = 0
+    if HAS_KV_FLOOR:
+        floor = tl.maximum(tl.load(kv_floor + seq).to(tl.int64), 0)
+    window_start = tl.minimum(tl.maximum(start - WINDOW_SIZE, floor), start)
+    first_vis = tl.maximum(abs_pos - WINDOW_SIZE + 1, floor)
+    count = tl.where(padded, 0, tl.maximum(abs_pos - first_vis + 1, 0))
+    first = tl.load(cu_swa + seq).to(tl.int64) + first_vis - window_start
+    offs = tl.arange(0, BLOCK)
+    vals = tl.where(offs < count, first + offs, -1)
+    tl.store(indices + token * PADDED_WIDTH + offs, vals.to(tl.int32), mask=offs < PADDED_WIDTH)
+    tl.store(lengths_cute + token, count.to(tl.int32))
+    tl.store(lengths_fm + token, tl.maximum(count, 1).to(tl.int32))
+    tl.store(is_padded + token, padded)
+
+
+def build_prefill_swa_sparse_indices(
+    start_pos: torch.Tensor,
+    q_seqlens: torch.Tensor,
+    token_seq: torch.Tensor,
+    token_pos: torch.Tensor,
+    slot: torch.Tensor,
+    cu_swa: torch.Tensor,
+    window_size: int,
+    *,
+    kv_floor: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build causal indices into compact SWA pages and both kernels' row lengths.
+
+    CuTe supports zero-length rows. FlashMLA receives a single invalid index
+    for empty windows so that its scheduler always has a tile to process.
+    """
+    if window_size <= 0:
+        raise ValueError('window_size must be positive.')
+    device = token_seq.device
+    tokens = token_seq.numel()
+    width = triton.cdiv(window_size, 128) * 128
+    indices = torch.empty((tokens, 1, width), dtype=torch.int32, device=device)
+    lengths_cute = torch.empty(tokens, dtype=torch.int32, device=device)
+    lengths_fm = torch.empty_like(lengths_cute)
+    is_padded = torch.empty(tokens, dtype=torch.bool, device=device)
+    if tokens:
+        _build_prefill_swa_sparse_indices_kernel[(tokens,)](
+            start_pos.contiguous(), q_seqlens.contiguous(), token_seq.contiguous(), token_pos.contiguous(),
+            slot.contiguous(), cu_swa.contiguous(), kv_floor.contiguous() if kv_floor is not None else None,
+            indices, lengths_cute, lengths_fm, is_padded,
+            WINDOW_SIZE=window_size, PADDED_WIDTH=width, BLOCK=triton.next_power_of_2(width),
+            HAS_KV_FLOOR=kv_floor is not None,
+        )
+    return indices, lengths_cute, lengths_fm, is_padded
