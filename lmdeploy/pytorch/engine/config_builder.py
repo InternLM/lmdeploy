@@ -126,6 +126,10 @@ class ConfigBuilder:
     def build_misc_config(engine_config: PytorchEngineConfig):
         """Build misc config."""
         misc_config = MiscConfig.from_engine_config(engine_config)
+        if misc_config.enable_prefill_delayer:
+            get_logger('lmdeploy').info('DP prefill delayer enabled with min_trigger_ranks=%d, max_delay_passes=%d',
+                                        misc_config.prefill_delayer_min_trigger_ranks,
+                                        engine_config.prefill_delayer_max_delay_passes)
         return misc_config
 
     @staticmethod

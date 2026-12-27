@@ -1,12 +1,17 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import argparse
 import asyncio
+import sys
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig
+from lmdeploy.cli.serve import SubCliServe
+from lmdeploy.messages import PytorchEngineConfig
+from lmdeploy.pytorch.config import CacheConfig, DistConfig, MiscConfig, ModelConfig, SchedulerConfig
 from lmdeploy.pytorch.disagg.config import EngineRole
+from lmdeploy.pytorch.engine.executor import build_executor
 from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync, InputsMakerConfig
 from lmdeploy.pytorch.messages import MessageStatus, SequenceMeta
 from lmdeploy.pytorch.paging.scheduler import Scheduler
@@ -14,6 +19,67 @@ from lmdeploy.pytorch.strategies.ar.engine import AREngineStrategy
 from lmdeploy.pytorch.strategies.ar.model_agent import ARModelAgentStrategy
 from lmdeploy.pytorch.strategies.ar.sampling import ARSamplingStrategy
 from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
+
+
+def test_api_server_flags(monkeypatch):
+    parser = argparse.ArgumentParser()
+    monkeypatch.setattr(SubCliServe, 'subparsers', parser.add_subparsers())
+    SubCliServe.add_parser_api_server()
+    base = ['api_server', 'model', '--backend', 'pytorch', '--dp', '8', '--ep', '8', '--max-batch-size', '4']
+    args = parser.parse_args(base)
+    defaults = PytorchEngineConfig()
+    assert args.enable_prefill_delayer is defaults.enable_prefill_delayer is False
+    assert args.prefill_delayer_max_delay_passes == defaults.prefill_delayer_max_delay_passes == 6
+    assert args.prefill_delayer_min_trigger_ranks is defaults.prefill_delayer_min_trigger_ranks is None
+    assert args.prefill_delayer_token_usage_low_watermark is defaults.prefill_delayer_token_usage_low_watermark is None
+    assert args.prefill_delayer_queue_min_ratio is defaults.prefill_delayer_queue_min_ratio is None
+
+    launch = Mock()
+    monkeypatch.setitem(sys.modules, 'lmdeploy.serve.openai.launch_server', SimpleNamespace(launch_server=launch))
+    monkeypatch.setattr('lmdeploy.cli.serve.get_chat_template', lambda *args: None)
+    args = parser.parse_args(base + [
+        '--enable-prefill-delayer', '--prefill-delayer-max-delay-passes', '7',
+        '--prefill-delayer-token-usage-low-watermark', '0.4', '--prefill-delayer-min-trigger-ranks', '2',
+        '--prefill-delayer-queue-min-ratio', '0.5'])
+    args.run(args)
+    config = launch.call_args.kwargs['backend_config']
+    assert config.enable_prefill_delayer is True
+    assert config.prefill_delayer_max_delay_passes == 7
+    assert config.prefill_delayer_token_usage_low_watermark == 0.4
+    assert config.prefill_delayer_min_trigger_ranks == 2
+    assert config.prefill_delayer_queue_min_ratio == 0.5
+
+
+@pytest.mark.parametrize('field', ['prefill_delayer_max_delay_passes', 'prefill_delayer_min_trigger_ranks'])
+@pytest.mark.parametrize('value', [0, -1, 1.5, True, False, '1'])
+def test_invalid_integer(field, value):
+    with pytest.raises(ValueError, match=field):
+        PytorchEngineConfig(**{field: value})
+
+
+@pytest.mark.parametrize('field', ['prefill_delayer_token_usage_low_watermark', 'prefill_delayer_queue_min_ratio'])
+@pytest.mark.parametrize('value', [-0.1, 1.1, float('nan'), float('inf'), -float('inf'), True, False, '0.5'])
+def test_invalid_fraction(field, value):
+    with pytest.raises(ValueError, match=field):
+        PytorchEngineConfig(**{field: value})
+
+
+def test_delayer_boundaries():
+    with pytest.raises(ValueError, match='prefill_delayer_queue_min_ratio'):
+        PytorchEngineConfig(prefill_delayer_queue_min_ratio=0)
+    with pytest.raises(ValueError, match='prefill_delayer_max_delay_passes'):
+        PytorchEngineConfig(prefill_delayer_max_delay_passes=None)
+    for low in (0.0, 1.0):
+        PytorchEngineConfig(prefill_delayer_token_usage_low_watermark=low, prefill_delayer_queue_min_ratio=1,
+                            prefill_delayer_max_delay_passes=1, prefill_delayer_min_trigger_ranks=1)
+
+
+def test_executor_rejects_dllm_before_worker_launch(monkeypatch):
+    monkeypatch.setattr(ModelConfig, 'from_pretrained', Mock(return_value=SimpleNamespace(model_paradigm='dllm')))
+    monkeypatch.setattr('lmdeploy.pytorch.envs.interleaved_prefill_tokens', 0)
+    cache = CacheConfig(max_batches=4, block_size=16, num_cpu_blocks=0, num_gpu_blocks=64)
+    with pytest.raises(ValueError, match='enable_prefill_delayer'):
+        build_executor('model', cache, None, DistConfig(dp=2, ep=2), MiscConfig(enable_prefill_delayer=True))
 
 
 @pytest.fixture

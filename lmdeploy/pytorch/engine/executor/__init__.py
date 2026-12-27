@@ -157,6 +157,8 @@ def build_executor(
     if envs.interleaved_prefill_tokens > 0 and model_config.model_paradigm == 'dllm':
         raise ValueError('LMDEPLOY_INTERLEAVED_PREFILL_TOKENS enables AR-only scheduling. '
                          'For dLLM, unset it or set it to 0.')
+    if getattr(misc_config, 'enable_prefill_delayer', False) and model_config.model_paradigm == 'dllm':
+        raise ValueError('enable_prefill_delayer requires autoregressive scheduling and does not support dLLM.')
 
     if cache_config.enable_replayssm:
         if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] != 9:

@@ -655,6 +655,32 @@ class ArgumentHelper:
                                    'blocks through that boundary to Mooncake Store. Requires the compact state layout.')
 
     @staticmethod
+    def enable_prefill_delayer(parser):
+        return parser.add_argument('--enable-prefill-delayer', action='store_true',
+                                   help='Align prefill across hybrid PyTorch DP engines while decode is runnable.')
+
+    @staticmethod
+    def prefill_delayer_max_delay_passes(parser):
+        return parser.add_argument('--prefill-delayer-max-delay-passes', type=int, default=6,
+                                   help='Target number of delayed decode passes before prefill (at least 1).')
+
+    @staticmethod
+    def prefill_delayer_token_usage_low_watermark(parser):
+        return parser.add_argument('--prefill-delayer-token-usage-low-watermark', type=float, default=None,
+                                   help='Request early prefill below this fraction of occupied KV blocks [0, 1].')
+
+    @staticmethod
+    def prefill_delayer_min_trigger_ranks(parser):
+        return parser.add_argument('--prefill-delayer-min-trigger-ranks', type=int, default=None,
+                                   help='Minimum waiting DP engines for early prefill. Overrides the queue ratio.')
+
+    @staticmethod
+    def prefill_delayer_queue_min_ratio(parser):
+        return parser.add_argument('--prefill-delayer-queue-min-ratio', type=float, default=None,
+                                   help='Fraction of DP engines waiting for prefill (0, 1], rounded up. '
+                                   'If neither threshold is set, all engines must be waiting for early prefill.')
+
+    @staticmethod
     def prefill_save_alignment(parser):
         """Add the shared prefill state-checkpoint alignment."""
         return parser.add_argument('--prefill-save-alignment',

@@ -145,13 +145,19 @@ class InputsMakerConfig:
     interleaved_prefill_tokens: int = 0
     requires_single_prefill: bool = False
     dp_prefill_period: int = 0
+    enable_prefill_delayer: bool = False
+    prefill_delayer_max_delay_passes: int = 6
+    prefill_delayer_token_usage_low_watermark: float | None = None
+    prefill_delayer_min_trigger_ranks: int | None = None
+    prefill_delayer_queue_min_ratio: float | None = None
 
     @staticmethod
     def from_engine(engine: 'Engine'):
         cache_config = engine.cache_config
         model_config = engine.model_config
         single_prefill = getattr(cache_config, 'requires_single_prefill', False)
-        prefill_interval = engine.engine_config.prefill_interval
+        engine_config = engine.engine_config
+        prefill_interval = engine_config.prefill_interval
         kwargs = dict()
         if prefill_interval is not None:
             if not isinstance(prefill_interval, int) or prefill_interval <= 0:
@@ -175,6 +181,12 @@ class InputsMakerConfig:
             requires_single_prefill=single_prefill,
             interleaved_prefill_tokens=0 if single_prefill else max(0, _envs.interleaved_prefill_tokens),
             dp_prefill_period=max(0, _envs.dp_prefill_period),
+            enable_prefill_delayer=getattr(engine.misc_config, 'enable_prefill_delayer', False),
+            prefill_delayer_max_delay_passes=getattr(engine_config, 'prefill_delayer_max_delay_passes', 6),
+            prefill_delayer_token_usage_low_watermark=getattr(
+                engine_config, 'prefill_delayer_token_usage_low_watermark', None),
+            prefill_delayer_min_trigger_ranks=getattr(engine.misc_config, 'prefill_delayer_min_trigger_ranks', None),
+            prefill_delayer_queue_min_ratio=getattr(engine_config, 'prefill_delayer_queue_min_ratio', None),
             use_mrope=model_config.use_mrope,
             enable_replayssm=model_config.enable_replayssm,
             **kwargs,

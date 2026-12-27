@@ -515,6 +515,16 @@ class PytorchEngineConfig:
             to be reserved for the k/v cache
         prefill_interval: Interval to perform prefill,
             Default 16.
+        enable_prefill_delayer: Coordinate prefill admission across hybrid
+            data-parallel engines while decode work is runnable.
+        prefill_delayer_max_delay_passes: Decode passes before requesting a
+            shared prefill, including the pass that may be prefetched.
+        prefill_delayer_token_usage_low_watermark: Request early prefill
+            below this fraction of occupied KV blocks. None disables it.
+        prefill_delayer_min_trigger_ranks: Number of waiting DP engines
+            needed for early prefill. Overrides prefill_delayer_queue_min_ratio.
+        prefill_delayer_queue_min_ratio: Fraction of DP engines needed for
+            early prefill, rounded up. Defaults to all engines.
         block_size: paging cache block size, default 64.
         num_cpu_blocks: Num cpu blocks. If num is 0, cache
             would be allocate according to current environment.
@@ -683,9 +693,31 @@ class PytorchEngineConfig:
     piecewise_cudagraph_max_tokens: int | None = None
     communication_backend: Literal['nccl', 'auto'] = 'nccl'
     moe_backend: Literal['default', 'deepgemm_mega_moe'] = 'default'
+    enable_prefill_delayer: bool = False
+    prefill_delayer_max_delay_passes: int = 6
+    prefill_delayer_token_usage_low_watermark: float | None = None
+    prefill_delayer_min_trigger_ranks: int | None = None
+    prefill_delayer_queue_min_ratio: float | None = None
+
+    def _validate_prefill_delayer(self):
+        if not isinstance(self.enable_prefill_delayer, bool):
+            raise ValueError('enable_prefill_delayer must be a bool')
+        passes = self.prefill_delayer_max_delay_passes
+        if isinstance(passes, bool) or not isinstance(passes, int) or passes < 1:
+            raise ValueError('prefill_delayer_max_delay_passes must be a positive integer')
+        ranks = self.prefill_delayer_min_trigger_ranks
+        if ranks is not None and (isinstance(ranks, bool) or not isinstance(ranks, int) or ranks < 1):
+            raise ValueError('prefill_delayer_min_trigger_ranks must be a positive integer or None')
+        low = self.prefill_delayer_token_usage_low_watermark
+        if low is not None and (isinstance(low, bool) or not isinstance(low, (int, float)) or not 0 <= low <= 1):
+            raise ValueError('prefill_delayer_token_usage_low_watermark must be in [0, 1] or None')
+        ratio = self.prefill_delayer_queue_min_ratio
+        if ratio is not None and (isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or not 0 < ratio <= 1):
+            raise ValueError('prefill_delayer_queue_min_ratio must be in (0, 1] or None')
 
     def __post_init__(self):
         """Check input validation."""
+        self._validate_prefill_delayer()
         if self.moe_backend not in ('default', 'deepgemm_mega_moe'):
             raise ValueError(f'Unsupported PyTorch MoE backend: {self.moe_backend!r}.')
         if self.moe_backend != 'default':
