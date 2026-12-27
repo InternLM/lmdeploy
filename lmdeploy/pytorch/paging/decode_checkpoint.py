@@ -2,6 +2,7 @@
 """Own provisional decode snapshots from dispatch through accepted
 publication."""
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from weakref import ref
@@ -219,7 +220,7 @@ class DecodeCheckpointCoordinator:
         plan = torch.tensor(copies, dtype=torch.int64).T.contiguous() if copies else None
         return batch_id, plan
 
-    def finish(self, batch_id: int, copied: torch.Tensor | None) -> None:
+    def finish(self, batch_id: int, copied: torch.Tensor | None, *, finishing_ids: Collection[int] = ()) -> None:
         """Publish confirmed snapshots and transfer Store ownership without
         waiting for I/O."""
         snapshots, prefills = self._batches.pop(batch_id)
@@ -235,12 +236,12 @@ class DecodeCheckpointCoordinator:
                     self._defer_snapshot(candidate.seq, candidate.step, candidate.seq.logical_blocks.get_real_blocks())
             for snapshot in snapshots:
                 if mask and mask[snapshot.copy_index] and _is_accepted(snapshot):
-                    self._publish_snapshot(snapshot)
+                    self._publish_snapshot(snapshot, finishing_ids)
         finally:
             for snapshot in snapshots:
                 self._release(snapshot)
 
-    def _publish_snapshot(self, snapshot: _Snapshot) -> None:
+    def _publish_snapshot(self, snapshot: _Snapshot, finishing_ids: Collection[int]) -> None:
         """Transfer accepted slots to the trie and any immediate Store save."""
         seq, step = snapshot.seq, snapshot.step
         checkpoints = self.block_trie.state_checkpoints
@@ -251,13 +252,13 @@ class DecodeCheckpointCoordinator:
                 if checkpoints.publish_decode_snapshot(seq, step, snapshot.local_slot):
                     snapshot.local_slot = -1
             else:
-                if checkpoints.publish_decode_snapshot(seq, step, reference):
+                if checkpoints.publish_decode_snapshot(seq, step, reference, finishing_ids=finishing_ids):
                     reference = seq.prefix_cache.decode_checkpoint_node.state_checkpoint.state_reference
                     if self.store_last_only:
                         self._defer_snapshot(seq, step, snapshot.blocks)
                         seq.prefix_cache.decode_checkpoint_node.state_checkpoint.decode_producer = ref(seq)
                 elif self.store_last_only:
-                    checkpoints.share_decode_snapshot(seq, step)
+                    checkpoints.share_decode_snapshot(seq, step, finishing_ids=finishing_ids)
         if snapshot.store_slot >= 0 and self._queue_save(seq, step, snapshot.store_slot, reference):
             snapshot.store_slot = -1
 
