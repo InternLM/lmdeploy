@@ -702,6 +702,10 @@ class BlockTrie:
             node = child
 
         seq.prefix_cache.trie_cursor = node
+        # Deduplication changes future tables, but a queued decode step can
+        # still write the replaced pages until all TP ranks acknowledge it.
+        if free_blocks and seq.pd_forward_id and seq.state.lifecycle.defer_pd_block_release(seq, free_blocks):
+            free_blocks = []
         self._kv_lifecycle.commit_path_extension(node, ref_blocks=ref_blocks, free_blocks=free_blocks)
 
     def attach_decode_checkpoint(self, seq: SchedulerSequence, step: int):
