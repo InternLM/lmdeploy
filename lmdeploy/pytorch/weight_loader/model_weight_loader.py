@@ -316,6 +316,9 @@ class ModelWeightLoader:
 @torch.inference_mode()
 def process_weights_after_loading(model: torch.nn.Module):
     """Run module weight updates followed by dependent post-load hooks."""
+    if getattr(model, 'owns_weight_finalization', False) is True:
+        model.process_weights_after_loading()
+        return
     for _, mod in model.named_modules():
         if not hasattr(mod, 'update_weights'):
             continue

@@ -434,7 +434,8 @@ def _exercise_partial_ce_map(rank, rendezvous):
                 ok, message = agent.update_weights_from_ipc(request)
             assert not ok and ('invalid endpoint' if peer_error else 'No checkpoint-engine ZMQ handle') in message
             assert worker.update_weights_from_ipc.call_count == int(rank == 0)
-            assert not agent.can_reuse_weight_version('v1') and not agent.can_reuse_weight_version('v2')
+            # Neither the missing handle nor this mocked receiver performed a write.
+            assert agent.can_reuse_weight_version('v1') and not agent.can_reuse_weight_version('v2')
     finally:
         dist.destroy_process_group()
 

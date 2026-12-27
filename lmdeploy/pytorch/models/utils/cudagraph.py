@@ -77,6 +77,25 @@ class CudaGraphMeta:
     step_meta_plan: 'CudaStepMetaPlan | None' = None
     step_meta_buffers: 'CudaStepMetaGraphBuffers | None' = None
     ssm_state_id_buffers: SSMStateMetadata | None = None
+    # One entry per captured graph, never shared between AV/batch/DP buckets.
+    block_table_key: tuple[int, int, int, int] | None = None
+
+    def block_copy_plan(self, context: StepContext, offsets: Tensor):
+        """Return mode, first column, previous width and the key to publish after staging."""
+        version = getattr(context, 'block_table_version', 0)
+        batch, width = offsets.shape
+        key = (version, batch, width, offsets.data_ptr()) if version else None
+        old = self.block_table_key
+        if old is not None and key is not None:
+            if old == key:
+                return 0, 0, old[2], key
+            # A skipped intermediate version (e.g. another AV bucket ran)
+            # breaks the append proof, even when the pointer is unchanged.
+            if (old[0] == getattr(context, 'block_table_parent_version', 0) and version > old[0]
+                    and old[1] == batch and old[3] == key[3]
+                    and 0 < context.block_copy_col_start <= min(width, old[2])):
+                return 1, context.block_copy_col_start, old[2], key
+        return 2, 0, 0, key
 
 
 class CudaGraphMixin:
@@ -136,6 +155,7 @@ class CudaGraphMixin:
             from lmdeploy.pytorch.backends.ascend.graph_runner import make_buffers_cudagraph
             return make_buffers_cudagraph(
                 self, graph_meta, input_ids, position_ids, past_key_values, attn_metadata, inputs_embeds, **kwargs)
+        graph_meta.block_table_key = None
         max_batches = graph_meta.max_batchs
         max_tokens = graph_meta.max_tokens
         num_blocks = graph_meta.num_blocks
@@ -227,7 +247,7 @@ class CudaGraphMixin:
     @record_function('fill_buffers_cudagraph')
     def fill_buffers_cudagraph(self, graph_meta: CudaGraphMeta, input_ids: Tensor, position_ids: Tensor,
                                past_key_values: list[list[torch.Tensor]], attn_metadata: Any, inputs_embeds: Tensor,
-                               **kwargs) -> dict[str, Tensor]:
+                               *, decode_staging=None, paged_blocks: bool = True, **kwargs) -> dict[str, Tensor]:
         """Fill cudagraph buffers from forward inputs."""
         if is_ascend():
             from lmdeploy.pytorch.backends.ascend.graph_runner import fill_buffers_cudagraph
@@ -251,13 +271,23 @@ class CudaGraphMixin:
         num_tokens = input_ids.size(-1)
         decode_query_len = graph_meta.decode_query_len
         dcp_world_size, dcp_rank = get_dcp_world_rank()
-        # fill buffer
-        # Random padding balances MoE routing; skip entirely when the real batch
-        # fills the graph buffer with no padding tokens.
         graph_input_ids = input_buffers['input_ids']
-        if num_tokens < graph_input_ids.size(-1):
-            graph_input_ids[:, num_tokens:].random_(0, graph_meta.vocab_size)
-        _get_fill_graph_common_inputs()(
+        staging_kwargs = {}
+        if decode_staging is None:
+            # Random padding balances MoE routing on the generic path.
+            if num_tokens < graph_input_ids.size(-1):
+                graph_input_ids[:, num_tokens:].random_(0, graph_meta.vocab_size)
+            fill = _get_fill_graph_common_inputs()
+        else:
+            fill = decode_staging
+            mode, start, prev, key = (graph_meta.block_copy_plan(context, block_offsets)
+                                      if paged_blocks else (0, 0, 0, None))
+            graph_meta.block_table_key = None
+            staging_kwargs = dict(block_copy_mode=mode, copy_col_start=start, prev_num_blocks=prev,
+                                  vocab_size=graph_meta.vocab_size)
+            if graph_meta.is_ssm:
+                staging_kwargs.update(state_ids=kwargs['state_ids'], static_state_ids=input_buffers['state_ids'])
+        fill(
             input_ids,
             position_ids,
             block_offsets,
@@ -273,7 +303,10 @@ class CudaGraphMixin:
             dcp_local_kv_seqlens=input_buffers.get('dcp_local_kv_seqlens'),
             dcp_size=dcp_world_size,
             dcp_rank=dcp_rank,
+            **staging_kwargs,
         )
+        if decode_staging is not None:
+            graph_meta.block_table_key = key
         if inputs_embeds is not None:
             emb_size = inputs_embeds.size(-1)
             if 'inputs_embeds' not in input_buffers:
@@ -378,12 +411,13 @@ class CudaGraphMixin:
 
         # ssm
         if graph_meta.is_ssm:
-            state_ids = kwargs['state_ids']
             buf_state_ids = input_buffers['state_ids']
-            n_state_ids = state_ids.size(0)
-            if n_state_ids < buf_state_ids.size(0):
-                buf_state_ids[n_state_ids:].fill_(-1)
-            buf_state_ids[:n_state_ids].copy_(state_ids)
+            if decode_staging is None:
+                state_ids = kwargs['state_ids']
+                n_state_ids = state_ids.size(0)
+                if n_state_ids < buf_state_ids.size(0):
+                    buf_state_ids[n_state_ids:].fill_(-1)
+                buf_state_ids[:n_state_ids].copy_(state_ids)
             new_inputs['state_ids'] = buf_state_ids
 
         return new_inputs

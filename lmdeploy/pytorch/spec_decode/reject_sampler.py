@@ -22,8 +22,16 @@ class RejectionSampler(nn.Module):
         draft_token_ids: LongTensor,
         expanded_sampling_inputs: SamplingInputs,
         draft_probs: Tensor | None = None,
+        *,
+        layout=None,
+        request_inputs: SamplingInputs | None = None,
     ):
         """Route processed draft-plus-bonus logits through verification."""
+        if layout is not None:
+            from lmdeploy.pytorch.models.deepseek_v41.dspark_av import packed_rejection_sample
+            return packed_rejection_sample(
+                self._impl, target_logits, draft_token_ids, expanded_sampling_inputs, draft_probs, layout,
+                request_inputs)
         assert target_logits.ndim == 3
         assert draft_token_ids.ndim == 2
         batch_size, num_tokens = target_logits.shape[:2]

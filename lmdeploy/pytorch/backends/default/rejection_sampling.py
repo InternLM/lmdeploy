@@ -106,11 +106,12 @@ class DefaultRejectionSamplingImpl(RejectionSamplingImpl):
         # Only the first rejection can contribute a recovered token.
         rejected_pos = (~random_accepted).int().argmax(dim=-1)
         rows = torch.arange(batch_size, device=target_logits.device)
-        recovered_probs = target_probs[rows, rejected_pos]
+        target = target_probs[rows, rejected_pos]
         if draft_probs is None:
-            recovered_probs.scatter_(1, draft_token_ids[rows, rejected_pos, None], 0.0)
+            residual = target.scatter(1, draft_token_ids[rows, rejected_pos, None], 0.0)
         else:
-            recovered_probs = (recovered_probs - draft_probs[rows, rejected_pos]).clamp_min_(0)
+            residual = (target - draft_probs[rows, rejected_pos]).clamp_min_(0)
+        recovered_probs = torch.where(residual.amax(dim=1, keepdim=True) > 0, residual, target)
         uniform = rejection_uniform(random_seeds[:, None], (random_offsets + rejected_pos)[:, None],
                                     torch.arange(vocab_size, device=target_logits.device), 2, dtype=torch.float32)
         recovered_scores = recovered_probs * (-torch.log1p(-uniform)).reciprocal()

@@ -604,7 +604,7 @@ class PytorchEngineConfig:
             It can be used to override the default config of the model,
         language_model_only: Whether to run as text-only LLM without loading
             vision/multimodal encoder modules. Default to False.
-        logprobs_mode: The mode of logprob, options: ['raw_logits', 'raw_logprobs']
+        logprobs_mode: The mode of logprob, options: ['raw_logits', 'raw_logprobs', 'processed_logprobs']
         dllm_block_length: Block size of block diffusion model.
         dllm_unmasking_strategy: Dllm unmasking strategy, options:
             ['low_confidence_dynamic', 'low_confidence_static', 'sequential'].
@@ -1030,9 +1030,26 @@ class SpeculativeConfig:
     model: str = ''
     num_speculative_tokens: int = 1
     dflash_block_size: int | None = None
+    enable_adaptive_verification: bool = False
+    draft_sample_method: str | None = None
+    confidence_threshold: float | None = None
 
     def __post_init__(self):
         """Validate method-specific options and resolve the draft window."""
+        if self.method != 'dspark':
+            if self.enable_adaptive_verification:
+                raise ValueError('enable_adaptive_verification is supported only when method="dspark".')
+            if self.draft_sample_method is not None:
+                raise ValueError('draft_sample_method is supported only when method="dspark".')
+            if self.confidence_threshold is not None:
+                raise ValueError('confidence_threshold is supported only when method="dspark".')
+        if self.draft_sample_method is not None and self.draft_sample_method not in ('greedy', 'probabilistic'):
+            raise ValueError(
+                f'Unsupported draft_sample_method={self.draft_sample_method!r}; '
+                'expected "greedy" or "probabilistic".'
+            )
+        if self.confidence_threshold is not None and not (0.0 <= float(self.confidence_threshold) <= 1.0):
+            raise ValueError(f'confidence_threshold must be in [0, 1], got {self.confidence_threshold!r}.')
         if self.dflash_block_size is not None:
             if self.method != 'dflash':
                 raise ValueError('dflash_block_size is supported only when method="dflash".')

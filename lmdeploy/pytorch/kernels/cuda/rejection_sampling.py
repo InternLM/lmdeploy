@@ -213,10 +213,18 @@ def _sample_recovered_tokens_kernel(
         prob = tl.maximum(target_prob - draft_prob, 0.0)
 
     uniform = _rejection_uniform(seed, position, vocab_offset, 2, tl.float32)
-    score = tl.where(vocab_mask, prob * (-1.0 / libdevice.log1p(-uniform)), float('-inf'))
+    # Reuse the same exponential race for both distributions. A block
+    # with no positive residual must never outrank a nonempty block.
+    inv_noise = -1.0 / libdevice.log1p(-uniform)
+    score = tl.where(vocab_mask, prob * inv_noise, float('-inf'))
     value, index = tl.max(score, axis=0, return_indices=True)
-    tl.store(partial_scores_ptr + req_idx * num_vocab_blocks + block_idx, value)
-    tl.store(partial_tokens_ptr + req_idx * num_vocab_blocks + block_idx, block_idx * BLOCK_SIZE + index)
+    partial = req_idx * 2 * num_vocab_blocks + block_idx
+    tl.store(partial_scores_ptr + partial, value)
+    tl.store(partial_tokens_ptr + partial, block_idx * BLOCK_SIZE + index)
+    fallback = tl.where(vocab_mask, target_prob * inv_noise, float('-inf'))
+    p_value, p_index = tl.max(fallback, axis=0, return_indices=True)
+    tl.store(partial_scores_ptr + partial + num_vocab_blocks, p_value)
+    tl.store(partial_tokens_ptr + partial + num_vocab_blocks, block_idx * BLOCK_SIZE + p_index)
 
 
 @triton.jit
@@ -239,10 +247,16 @@ def _store_recovered_tokens_kernel(
         if tl.load(is_greedy_ptr + req_idx):
             return
     blocks = tl.arange(0, BLOCK_SIZE)
-    scores = tl.load(partial_scores_ptr + req_idx * num_vocab_blocks + blocks,
-                     mask=blocks < num_vocab_blocks, other=float('-inf'))
-    block_idx = tl.argmax(scores, axis=0)
-    token_id = tl.load(partial_tokens_ptr + req_idx * num_vocab_blocks + block_idx)
+    base = req_idx * 2 * num_vocab_blocks
+    scores = tl.load(partial_scores_ptr + base + blocks, mask=blocks < num_vocab_blocks, other=float('-inf'))
+    best, block_idx = tl.max(scores, axis=0, return_indices=True)
+    if best <= 0:
+        # Roundoff or an inconsistent proposal can leave (p - q)+ empty.
+        # Only in this case draw from p itself instead of returning token 0.
+        fallback = tl.load(partial_scores_ptr + base + num_vocab_blocks + blocks,
+                           mask=blocks < num_vocab_blocks, other=float('-inf'))
+        block_idx = num_vocab_blocks + tl.argmax(fallback, axis=0)
+    token_id = tl.load(partial_tokens_ptr + base + block_idx)
     pos = num_spec_tokens - num_rejected
     tl.store(output_token_ids_ptr + req_idx * (num_spec_tokens + 1) + pos, token_id)
     tl.store(last_token_ids_ptr + req_idx, token_id)
@@ -329,8 +343,8 @@ def sample_recovered_tokens(
     vocab_size = target_probs.shape[-1]
     block_size = 1024
     num_vocab_blocks = triton.cdiv(vocab_size, block_size)
-    partial_scores = target_probs.new_empty((batch_size, num_vocab_blocks))
-    partial_tokens = draft_token_ids.new_empty((batch_size, num_vocab_blocks))
+    partial_scores = target_probs.new_empty((batch_size, 2, num_vocab_blocks))
+    partial_tokens = draft_token_ids.new_empty((batch_size, 2, num_vocab_blocks))
     _sample_recovered_tokens_kernel[(batch_size, num_vocab_blocks)](
         partial_scores,
         partial_tokens,

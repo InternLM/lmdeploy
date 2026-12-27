@@ -547,7 +547,8 @@ def test_spec_stop_continuation_matches_sequential_ar(tmp_path, monkeypatch):
         stopped = ARSpecExtraInputs()
         agent._commit_swa_decode(prefill, stopped, SimpleNamespace(stopped=torch.tensor([True], device=device)))
         step = ARSpecStepInputs(_num_spec_tokens=5)
-        sampling = SimpleNamespace(num_ignore_eos=torch.ones(1, device=device), random_offsets=None, all_ids=None)
+        from lmdeploy.pytorch.engine.logits_process import SamplingInputsDelta
+        sampling = SamplingInputsDelta(num_ignore_eos=torch.ones(1, device=device))
         drafts = ARSpecExtraOutputs(draft_token_ids=torch.arange(5, device=device)[None])
         step.merge_prefill(prefill, stopped, SimpleNamespace(clone=lambda: None), sampling,
                            torch.tensor([129], device=device), None, drafts)
@@ -627,3 +628,26 @@ def test_multimodal_bounded_prefill_sync_debug():
     assert (item.n_h, item.n_w, item.span_lo, item.span_hi, item.dst_lo, item.dst_hi) == (3, 6, 2, 5, 128, 131)
     assert mask.sum().item() == 3 and mask[0, 128:131].all()
     assert torch.equal(embeds[1:3], patches) and torch.equal(embeds[[0, 3, 4]], delimiters[[0, 2, 1]])
+
+
+@pytest.mark.parametrize('bundled', [False, True])
+def test_executor_resolves_swa_checkpoint_ownership(bundled):
+    from lmdeploy.pytorch.config import DistConfig, StateCacheSpec
+    from lmdeploy.pytorch.models.deepseek_v41.dspark import V41_DSPARK_WINDOW_KV_CACHE_NAME
+
+    cache = _config()
+    target = _builder(cache)
+    target.hf_config.model_type = 'deepseek_v41'
+    spec = None
+    if bundled:
+        draft_state = StateCacheSpec(V41_DSPARK_WINDOW_KV_CACHE_NAME, (144, 584), torch.float8_e4m3fn,
+                                     layer_ids=[0, 1, 2], prefix_checkpoint=True, store_cacheable=True)
+        draft = SimpleNamespace(hf_config=SimpleNamespace(architectures=['DeepseekV41DSparkModel'],
+                                                          model_type='deepseek_v41_dspark'),
+                                state_cache_specs=[draft_state])
+        spec = SimpleNamespace(method='dspark', model_config=draft, dspark=SimpleNamespace(bundled_draft=True))
+    ExecutorBase('', target, cache, SimpleNamespace(), DistConfig(), SimpleNamespace(), specdecode_config=spec)
+    assert cache.hot_swa_enabled is not bundled
+    assert cache.has_store_checkpoints is bundled
+    assert all(s.prefix_checkpoint == s.store_cacheable == bundled for s in target.state_cache_specs)
+    assert (cache.prefix_cache_state_budget > 0) is bundled

@@ -4,6 +4,7 @@ import numpy as np
 import torch
 from torch.profiler import record_function
 
+from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.engine.logits_process import SamplingInputs
 from lmdeploy.pytorch.messages import SchedulerSequence
 
@@ -29,18 +30,20 @@ def _gather_all_ids(seqs: SeqList, sampling_inputs: SamplingInputs):
     return output
 
 
-def _gather_generated_ids(pad_id: int, seqs: SeqList, sampling_inputs: SamplingInputs) -> np.ndarray | None:
+def _gather_generated_ids(seqs: SeqList, sampling_inputs: SamplingInputs) -> np.ndarray | None:
     """Gather history."""
     if sampling_inputs.repetition_penalty is None and sampling_inputs.max_repetition_ngram_size == 0:
         return None
     batch = len(seqs)
     max_len = max(seq.num_new_tokens for seq in seqs)
-    output = np.full((batch, max_len), pad_id, dtype=np.int64)
+    if sampling_inputs.repetition_penalty is None and envs.repetition_window_size > 0:
+        max_len = min(max_len, envs.repetition_window_size)
+    output = np.full((batch, max_len), -1, dtype=np.int64)
     for idx, seq in enumerate(seqs):
-        h_len = seq.num_new_tokens
+        h_len = min(seq.num_new_tokens, max_len)
         if h_len == 0:
             continue
-        h_ids = seq.generated_ids
+        h_ids = seq.generated_ids[-h_len:]
         output[idx, -h_len:] = h_ids
     return output
 
@@ -128,9 +131,10 @@ class ARSamplingStrategy(SamplingStrategy):
             if max_bw_len == 0:
                 return None, None
             if all(len(bw) == max_bw_len for bw in bad_words):
-                ret = torch.tensor(bad_words)
-                mask = torch.ones_like(ret, dtype=bool)
-                return ret, mask
+                # Equal-width rows may already contain -1 padding. Zero
+                # remains a valid token, including when it is the EOS ID.
+                ret = torch.tensor(bad_words, dtype=torch.long)
+                return ret, ret >= 0
             ret = torch.full((batch_size, max_bw_len), -1, dtype=torch.int64)
             for idx, bw in enumerate(bad_words):
                 bw_len = len(bw)
@@ -149,10 +153,7 @@ class ARSamplingStrategy(SamplingStrategy):
         else:
             repetition_penalty = torch.tensor(repetition_penalty)
 
-        temperature = torch.tensor(temperature)
-        if (temperature == 1.0).all():
-            # skip temperature processing if all temperature are 1.0
-            temperature = None
+        temperature = None if all(t == 1.0 for t in temperature) else torch.tensor(temperature)
 
         bad_words, bad_mask = __get_bad_words(bad_words)
         stop_words, stop_mask = __get_bad_words(stop_words)
@@ -206,7 +207,11 @@ class ARSamplingStrategy(SamplingStrategy):
             if repetition_ngram_same_n:
                 repetition_ngram_sizes = None
 
+        max_ignore_eos = max(0, max(seq.sampling_param.min_new_tokens - seq.num_new_tokens for seq in seqs))
         sampling_input = SamplingInputs(
+            bad_words_all_valid=bad_mask is not None and bool(bad_mask.all()),
+            has_ignore_eos=max_ignore_eos > 0,
+            max_ignore_eos=max_ignore_eos,
             temperature=temperature,
             bad_words=bad_words,
             bad_mask=bad_mask,
@@ -233,9 +238,8 @@ class ARSamplingStrategy(SamplingStrategy):
             max_repetition_ngram_size=max_repetition_ngram_size,
         )
 
-        pad_token_id = self.pad_token_id
         sampling_input.all_ids = _gather_all_ids(seqs, sampling_input)
-        sampling_input.generated_ids_cpu = _gather_generated_ids(pad_token_id, seqs, sampling_input)
+        sampling_input.generated_ids_cpu = _gather_generated_ids(seqs, sampling_input)
         sampling_input.num_ignore_eos = _get_num_ignore_eos(seqs)
         return sampling_input
 

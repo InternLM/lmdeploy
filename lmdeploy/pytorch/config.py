@@ -667,6 +667,18 @@ class StateCacheSpec:
     prefix_checkpoint: bool = True
 
 
+def validate_moe_backend(model_config: 'ModelConfig', moe_backend: str) -> None:
+    """Validate the model families with SM90 MegaMoE support."""
+    if moe_backend != 'default':
+        hf_cfg = getattr(model_config, 'hf_config', None)
+        model_types = {
+            getattr(hf_cfg, 'model_type', None),
+            getattr(getattr(hf_cfg, 'text_config', None), 'model_type', None),
+        }
+        if not (model_types & {'glm5_next', 'deepseek_v41', 'deepseek_v41_text'}):
+            raise ValueError('SM90 MegaMoE is supported for GLM-5.3-Flash and DeepSeek-V4.1 models.')
+
+
 @dataclass
 class ModelConfig:
     """Config of model."""
@@ -693,6 +705,7 @@ class ModelConfig:
     use_flash_mla: bool = False
     mla_kv_cache_dtype: str | None = None
     mla_index_topk: int | None = None
+    v4_ring_storage_capacity: int | None = None
     # Custom indexers (e.g. GLM KPool) can use the packed MLA cache without NSA.
     supports_mla_fp8_cache: bool = False
     # Custom sparse indexers also need score memory without selecting NSA.
@@ -880,19 +893,32 @@ class ModelConfig:
             dist_config = DistConfig()
         tp = dist_config.attn_tp
 
-        model_config = AutoModelConfigBuilder.build(
-            hf_config,
-            model_path,
-            tp=tp,
-            dcp=dist_config.dcp,
-            dist_config=dist_config,
-            is_draft_model=is_draft_model,
-            spec_method=spec_method,
-            num_spec_tokens=num_spec_tokens,
-            enable_replayssm=enable_replayssm,
-            replayssm_buffer_len=replayssm_buffer_len,
-            device_type=device_type,
+        is_v41_dspark = (
+            is_draft_model and spec_method == 'dspark'
+            and getattr(hf_config, 'model_type', None) == 'deepseek_v41_dspark'
         )
+        if is_v41_dspark:
+            from lmdeploy.pytorch.models.deepseek_v41.dspark_config import build_v41_dspark_model_config
+            model_config = build_v41_dspark_model_config(
+                hf_config,
+                model_path=model_path,
+                tp=tp,
+                num_spec_tokens=num_spec_tokens,
+            )
+        else:
+            model_config = AutoModelConfigBuilder.build(
+                hf_config,
+                model_path,
+                tp=tp,
+                dcp=dist_config.dcp,
+                dist_config=dist_config,
+                is_draft_model=is_draft_model,
+                spec_method=spec_method,
+                num_spec_tokens=num_spec_tokens,
+                enable_replayssm=enable_replayssm,
+                replayssm_buffer_len=replayssm_buffer_len,
+                device_type=device_type,
+            )
 
         if model_config.k_head_dim is None:
             assert model_config.head_dim is not None
@@ -1050,6 +1076,11 @@ class DSparkConfig:
     markov_head_type: str
     enable_confidence_head: bool
     confidence_head_with_markov: bool
+    bundled_draft: bool = False
+    ring_storage_capacity: int | None = None
+    adaptive_verification_uses_draft_logits: bool = False
+    draft_sample_method: str = 'greedy'
+    confidence_threshold: float | None = None
     dynamic_verify_policy: str = 'fixed'
 
 
@@ -1064,6 +1095,7 @@ class SpecDecodeConfig:
     target_layer_ids: tuple[int, ...] | None = None
     mask_token_id: int | None = None
     dspark: DSparkConfig | None = None
+    enable_adaptive_verification: bool = False
 
     @classmethod
     def from_config(
@@ -1078,11 +1110,19 @@ class SpecDecodeConfig:
         model_format: str = None,
         hf_overrides: dict[str, Any] = None,
         dist_config: DistConfig = None,
+        enable_adaptive_verification: bool = False,
+        draft_sample_method: str | None = None,
+        confidence_threshold: float | None = None,
     ):
         if method == 'dspark' and not model:
-            raise ValueError('DSpark requires an explicit external draft model; bundled drafts are not supported.')
-        block_draft_archs = {'dflash': (['DFlashDraftModel'], ['DFlash2DraftModel']),
-                             'dspark': (['Qwen3DSparkModel'], ['DSparkDraftModel'])}.get(method)
+            from lmdeploy.pytorch.models.deepseek_v41.dspark_config import has_bundled_v41_dspark_config
+            if not has_bundled_v41_dspark_config(
+                    target_model, trust_remote_code=trust_remote_code, allow_remote=target_cache_cfg is not None):
+                raise ValueError('DSpark requires an explicit external draft model for non-bundled targets.')
+        block_draft_archs = {
+            'dflash': (['DFlashDraftModel'], ['DFlash2DraftModel']),
+            'dspark': (['Qwen3DSparkModel'], ['DSparkDraftModel'], ['DeepseekV41DSparkModel']),
+        }.get(method)
         if block_draft_archs is not None:
             if target_cache_cfg.device_type != 'cuda':
                 raise ValueError(f'{method} requires CUDA for draft context KV materialization; '
@@ -1099,11 +1139,14 @@ class SpecDecodeConfig:
                                                    dist_config=dist_config,
                                                    is_draft_model=True,
                                                    spec_method=method,
+                                                   num_spec_tokens=num_speculative_tokens,
                                                    block_size=target_cache_cfg.block_size,
                                                    model_format=None if method == 'dflash' else model_format,
                                                    hf_overrides=None if method == 'dflash' else hf_overrides,
                                                    device_type=target_cache_cfg.device_type,
                                                    )
+        if method == 'dspark' and not model and model_config.hf_config.architectures != ['DeepseekV41DSparkModel']:
+            raise ValueError('DSpark requires an explicit external draft model for non-bundled targets.')
         if block_draft_archs is not None and model_config.hf_config.architectures not in block_draft_archs:
             raise ValueError(f'{method} requires draft architecture {block_draft_archs}; '
                              f'got {model_config.hf_config.architectures!r}.')
@@ -1182,6 +1225,8 @@ class SpecDecodeConfig:
                 model_config.hf_config,
                 num_speculative_tokens,
                 target_num_layers=target_num_layers,
+                draft_sample_method=draft_sample_method,
+                confidence_threshold=confidence_threshold,
             )
             validate_dspark_target_config(
                 model_config.hf_config,
@@ -1199,7 +1244,8 @@ class SpecDecodeConfig:
                     ('dspark_sample_from_anchor',
                      dspark_config.sample_from_anchor),
                     ('dspark_draft_query_len', dspark_config.draft_query_len),
-                    ('dspark_num_speculative_tokens', num_speculative_tokens)):
+                    ('dspark_num_speculative_tokens', num_speculative_tokens),
+                    ('dspark_draft_sample_method', dspark_config.draft_sample_method)):
                 setattr(model_config.hf_config, key, value)
         cache_config = None
         # include medusa
@@ -1217,6 +1263,16 @@ class SpecDecodeConfig:
                                        device_type=target_cache_cfg.device_type,
                                        quant_policy=target_cache_cfg.quant_policy,
                                        migration_backend=target_cache_cfg.migration_backend)
+            if dspark_config is not None and dspark_config.bundled_draft and (
+                    target_cache_cfg.enable_prefix_caching or target_cache_cfg.use_mooncake_store):
+                cache_config.num_state_caches = target_cache_cfg.num_state_caches
+                cache_config.prefix_cache_state_budget = target_cache_cfg.prefix_cache_state_budget
+                if target_cache_cfg.use_mooncake_store and cache_config.num_state_caches is None:
+                    transfer = target_cache_cfg.kv_transfer_config
+                    tail = target_cache_cfg.mooncake_state_save_slots if transfer and transfer.is_kv_producer else 0
+                    cache_config.num_state_caches = (
+                        target_cache_cfg.max_batches + 2 + target_cache_cfg.prefix_cache_state_budget + tail
+                    )
         obj = cls(
             model=draft_model,
             method=method,
@@ -1227,6 +1283,11 @@ class SpecDecodeConfig:
             target_layer_ids=target_layer_ids,
             mask_token_id=mask_token_id,
             dspark=dspark_config,
+            enable_adaptive_verification=bool(
+                enable_adaptive_verification
+                and dspark_config is not None
+                and dspark_config.enable_confidence_head
+            ),
         )
         return obj
 

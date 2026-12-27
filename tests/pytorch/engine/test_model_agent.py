@@ -427,7 +427,7 @@ def test_mtp_replayssm_commit_uses_rejection_count_not_stop_position(monkeypatch
     assert calls[0][-2:] == (8, 4)
 
 
-def test_mtp_replayssm_commit_precedes_stop_processing_with_output():
+def test_stop_processing_precedes_mtp_replayssm_commit_with_output():
     from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 
     events = []
@@ -467,7 +467,7 @@ def test_mtp_replayssm_commit_precedes_stop_processing_with_output():
             need_broadcast_next=False,
             extra_inputs=extra_inputs))
 
-    assert events == ['commit', 'stop']
+    assert events == ['stop', 'commit']
 
 
 def test_mtp_replayssm_commit_runs_on_no_output_follower():
@@ -3459,6 +3459,7 @@ def _exercise_finalize_failure_skips_collective_graph_reset(rank, rendezvous):
             patch.object(torch.cuda, 'empty_cache'),
             patch.object(agent_mod, 'process_weights_after_loading', lambda _t: None),
         ):
+            agent._load_updated_weight_bucket([('weight', torch.ones(1, 1))], 'reload')
             agent._finalize_updated_weights(weight_version='v4')
             assert reset_calls == 1
             assert transfer.kv_connector_extra_config['weight_version'] == 'v4'
@@ -3547,14 +3548,14 @@ def _exercise_non_store_finalize_error_skips_collective_graph_reset(rank, rendez
             # 1. _finalize_updated_weights without Mooncake Store versioning.
             with pytest.raises(RuntimeError, match='non-store finalize failure on rank 1'):
                 agent._finalize_updated_weights()
-            assert reset_calls == 0 and aborts == 1
+            assert reset_calls == 0 and aborts == 0  # No weight bucket was written.
 
             # 2. update_params(finished=True) without Mooncake Store versioning.
             payload = base64.b64encode(pickle.dumps([])).decode()
             req = UpdateParamsRequest(serialized_named_tensors=payload, finished=True)
             with pytest.raises(RuntimeError, match='non-store finalize failure on rank 1'):
                 agent.update_params(req)
-            assert reset_calls == 0 and aborts == 2
+            assert reset_calls == 0 and aborts == 0  # Empty final marker.
 
             # 3. update_weights_from_ipc without Mooncake Store versioning (rank 1 missing ZMQ handle).
             ipc_req = UpdateWeightsFromIPCRequest(zmq_handles={'GPU-0': 'ep0'})
@@ -3570,16 +3571,33 @@ def _exercise_non_store_finalize_error_skips_collective_graph_reset(rank, rendez
             ):
                 ok, msg = agent.update_weights_from_ipc(ipc_req)
             assert not ok and 'No checkpoint-engine ZMQ handle' in msg
-            assert reset_calls == 0 and aborts == 3
+            assert reset_calls == 0 and aborts == 1  # Only the target was touched globally.
 
-        # 4. When both ranks succeed, both enter collective graph reset cleanly without aborting.
+            # 4. If one rank cannot decode an intermediate bucket, there may be
+            # no final RPC. Both ranks must abort the role written by rank 0.
+            from lmdeploy.utils import FlattenedTensorBucket
+            bucket = FlattenedTensorBucket([('weight', torch.tensor([[3.]]))])
+            agent._update_params_ipc_tensor = bucket.get_flattened_tensor()
+            payload = base64.b64encode(pickle.dumps({'metadata': bucket.metadata})).decode()
+            req = UpdateParamsRequest(serialized_named_tensors=[payload, 'invalid'],
+                                      load_format='flattened_bucket', finished=False)
+            with pytest.raises(RuntimeError, match='Weight update failed on rank 1'):
+                agent.update_params(req)
+            assert reset_calls == 0 and aborts == 2
+
+        # 5. When both ranks succeed, both enter collective graph reset cleanly without aborting.
         with (
             patch.object(torch.cuda, 'synchronize'),
             patch.object(torch.cuda, 'empty_cache'),
             patch.object(agent_mod, 'process_weights_after_loading', lambda _t: None),
         ):
-            agent._finalize_updated_weights()
-            assert reset_calls == 1 and aborts == 3
+            with pytest.raises(RuntimeError, match='Missing target reload'):
+                empty = base64.b64encode(pickle.dumps([])).decode()
+                agent.update_params(UpdateParamsRequest(serialized_named_tensors=empty, finished=True))
+            agent._update_params_ipc_tensor = bucket.get_flattened_tensor()
+            agent.update_params(UpdateParamsRequest(serialized_named_tensors=payload, load_format='flattened_bucket',
+                                                    finished=True))
+            assert reset_calls == 1 and aborts == 2
     finally:
         dist.destroy_process_group()
 

@@ -10,6 +10,7 @@ from lmdeploy.pytorch.disagg.conn.protocol import DistServeInitRequest, DistServ
 from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch
 from lmdeploy.pytorch.distributed import DistContext
 from lmdeploy.pytorch.engine.model_agent import build_model_agent
+from lmdeploy.pytorch.engine.weight_update import WeightUpdateState
 from lmdeploy.utils import get_logger
 
 from .dist_utils import init_process_group, setup_master_addr
@@ -126,14 +127,15 @@ class WorkerWrapperBase:
 
     def update_params(self, request: Any):
         """Update params."""
-        from ..weight_update import WeightUpdateRejected
-        try:
-            self.model_agent.update_params(request)
-        except Exception as exc:
-            if (getattr(self.model_agent, '_weight_update_mutated', True)
-                    or not getattr(self.model_agent, '_weight_update_store_untouched', True)):
-                raise
-            return WeightUpdateRejected(False, str(exc))
+        self.model_agent.update_params(request)
+
+    def get_weight_update_state(self) -> WeightUpdateState:
+        """Return dirty state, committed epoch and outstanding transaction owner."""
+        return self.model_agent.get_weight_update_state()
+
+    def has_dirty_weight_update(self) -> bool:
+        """Whether any worker may have uncommitted in-place writes."""
+        return self.model_agent.has_dirty_weight_update()
 
     def get_checkpoint_engine_status(self):
         """Get local checkpoint-engine readiness."""
@@ -172,10 +174,7 @@ class WorkerWrapperBase:
 
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
-        self.model_agent.wakeup(tags)
-        if tags is None or 'kv_cache' in tags:
-            hot = getattr(getattr(self.model_agent, 'state_cache_engine', None), 'hot_swa', None)
-            return hot.pool_slots if hot is not None else 0
+        return self.model_agent.wakeup(tags)
 
     def get_input_processor(self):
         """Build cache engine."""

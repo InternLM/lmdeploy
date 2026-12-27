@@ -238,9 +238,9 @@ class EngineWorkerBase:
         """Wakeup."""
         return self.engine.wakeup(tags)
 
-    def update_params(self, request: Any):
-        """Update params."""
-        return self.engine.update_params(request)
+    async def update_params(self, request: Any):
+        """Allow the scheduler to finish admitted forwards before live writes."""
+        return await self.engine.async_update_params(request)
 
     async def get_checkpoint_engine_status(self):
         """Get checkpoint-engine readiness."""

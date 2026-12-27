@@ -142,6 +142,7 @@ MODULE_MAP.update({
 # deepseek-v4.1
 MODULE_MAP.update({
     'DeepseekV41ForCausalLM': f'{LMDEPLOY_PYTORCH_MODEL_PATH}.deepseek_v41.DeepseekV41ForCausalLM',
+    'DeepseekV41DSparkModel': f'{LMDEPLOY_PYTORCH_MODEL_PATH}.deepseek_v41.DeepseekV41DSparkModel',
 })
 
 # deepseek-vl2

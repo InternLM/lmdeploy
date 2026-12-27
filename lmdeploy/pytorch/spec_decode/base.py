@@ -54,6 +54,8 @@ class BaseSpecModelAgent:
         self.device = device
         self.cache_engine = None
         self.block_cache_plan = None
+        self.state_cache_engine = None
+        self.adaptive_verification = None
         self.inputs_strategy = inputs_strategy
         self.agent_strategy = agent_strategy
         self.misc_config = misc_config
@@ -64,6 +66,37 @@ class BaseSpecModelAgent:
 
     def is_enabled(self):
         return self._enabled
+
+    def get_planned_draft_num_tokens(self, inputs: ModelInputs) -> int:
+        """Plan DP draft load before the target forward, using only host metadata.
+
+        A mixed scheduler may supply a count directly or a host mask over
+        [decode, prefill]. Non-final chunks never contribute draft queries.
+        """
+        if self.method != 'dspark':
+            return inputs.input_ids.numel()
+        count = getattr(inputs, 'num_draft_seqs', None)
+        if not getattr(inputs, 'is_mixed_batch', count is not None):
+            return inputs.input_ids.numel()
+
+        def host_count(value):
+            if isinstance(value, torch.Tensor) and value.device.type != 'cpu':
+                raise ValueError('Mixed draft counts must be computed by the host scheduler.')
+            return int(value)
+
+        if count is None:
+            decode = host_count(inputs.num_decode_seqs)
+            final = getattr(inputs, 'num_final_prefill_seqs', None)
+            if final is None:
+                mask = getattr(inputs, 'seq_emits_token_mask', None)
+                if mask is None:
+                    mask = getattr(inputs, 'prefill_is_last_chunk', None)
+                if mask is None or (isinstance(mask, torch.Tensor) and mask.device.type != 'cpu'):
+                    raise ValueError('Mixed draft planning requires a host draft count or host emission mask.')
+                final = sum(bool(flag) for flag in mask[decode:])
+            count = decode + host_count(final)
+        # Even a rank with only non-final chunks participates in draft EP.
+        return max(1, host_count(count)) * self.specdecode_config.dspark.draft_query_len
 
     def get_proposal_method(self):
         """Return the proposal protocol, including on proposer-less followers.
@@ -79,13 +112,40 @@ class BaseSpecModelAgent:
             raise ValueError(f'{self.method} not found in {SPEC_PROPOSERS.module_dict.keys()}')
         return proposer_cls.proposal_method
 
+    @property
+    def shares_target_weights(self) -> bool:
+        config = getattr(self, 'specdecode_config', None)
+        return getattr(getattr(config, 'dspark', None), 'bundled_draft', False) is True
+
+    def allows_frozen_weight_skip(self) -> bool:
+        from ..envs import is_v41_mtp_frozen
+        return self.shares_target_weights and is_v41_mtp_frozen()
+
+    def on_level2_sleep_prepare(self) -> bool:
+        """Return whether to park a detached draft on CPU."""
+        return False
+
+    def on_level2_wakeup_restore(self, target_model: torch.nn.Module) -> None:
+        """Restore any draft parked by on_level2_sleep_prepare."""
+
+    def on_cache_wakeup(self) -> None:
+        """Recreate draft-local scratch after weight restoration."""
+
+    def release_shared_weights(self) -> None:
+        """Drop references to any target-owned modules."""
+
+    def sync_shared_target_weights(self, target_model: torch.nn.Module) -> None:
+        """Optional rebinding hook for a rank with a target-sharing draft."""
+
     def split_updated_weights(self, weights: list[tuple[str, torch.Tensor]]):
         """Route HF-named update tensors before model-specific renaming."""
         if not self.is_enabled():
             return weights, []
 
         method = self.method
-        if method == 'qwen3_5_mtp':
+        bundled_dspark = (method == 'dspark' and self.specdecode_config.dspark is not None
+                          and self.specdecode_config.dspark.bundled_draft)
+        if method == 'qwen3_5_mtp' or bundled_dspark:
             draft_prefixes = ('mtp.', )
         elif method == 'deepseek_mtp':
             # DeepSeek/GLM store physical MTP layers after the main stack, not

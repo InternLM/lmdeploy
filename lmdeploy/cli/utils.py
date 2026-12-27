@@ -93,15 +93,23 @@ def get_speculative_config(args):
     from lmdeploy.messages import SpeculativeConfig
     speculative_config = None
     dflash_block_size = getattr(args, 'speculative_dflash_block_size', None)
+    enable_av = bool(getattr(args, 'speculative_enable_adaptive_verification', False))
+    draft_sample_method = getattr(args, 'speculative_draft_sample_method', None)
+    confidence_threshold = getattr(args, 'speculative_confidence_threshold', None)
     if args.speculative_algorithm is not None:
         speculative_config = SpeculativeConfig(
             method=args.speculative_algorithm,
             model=args.speculative_draft_model,
             num_speculative_tokens=args.speculative_num_draft_tokens,
             dflash_block_size=dflash_block_size,
+            enable_adaptive_verification=enable_av,
+            draft_sample_method=draft_sample_method,
+            confidence_threshold=confidence_threshold,
         )
     elif dflash_block_size is not None:
         raise ValueError('--speculative-dflash-block-size requires --speculative-algorithm dflash.')
+    elif enable_av or confidence_threshold is not None or draft_sample_method is not None:
+        raise ValueError('DSpark adaptive verification / sampling flags require --speculative-algorithm dspark.')
     return speculative_config
 
 
@@ -878,7 +886,7 @@ class ArgumentHelper:
         return parser.add_argument('--logprobs-mode',
                                    type=str,
                                    default=None,
-                                   choices=[None, 'raw_logits', 'raw_logprobs'],
+                                   choices=[None, 'raw_logits', 'raw_logprobs', 'processed_logprobs'],
                                    help='The mode of logprobs.')
 
     @staticmethod
@@ -947,6 +955,25 @@ class ArgumentHelper:
             help='DFlash only. Runtime draft block length, including the current target token. '
             'Overrides --speculative-num-draft-tokens with block_size - 1 proposed tokens and must not exceed '
             'the DFlash checkpoint block_size.')
+
+        spec_group.add_argument(
+            '--speculative-enable-adaptive-verification',
+            action='store_true',
+            default=False,
+            help='DSpark only. Enable confidence-gated adaptive verification width pruning.')
+
+        spec_group.add_argument(
+            '--speculative-draft-sample-method',
+            type=str,
+            default=None,
+            choices=['greedy', 'probabilistic'],
+            help='DSpark only. Draft proposal sampling method (`probabilistic` default for V4.1, or `greedy`).')
+
+        spec_group.add_argument(
+            '--speculative-confidence-threshold',
+            type=float,
+            default=None,
+            help='DSpark only. Optional survival-probability floor in [0.0, 1.0] for adaptive verification.')
 
         return spec_group
 

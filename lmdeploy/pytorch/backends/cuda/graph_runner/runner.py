@@ -126,6 +126,11 @@ def _destroy_deepep_buffer() -> None:
 class CUDAGraphRunner(GraphRunner):
     """Dispatch model forwards among full graph, piecewise graph, and eager."""
 
+    @property
+    def supports_deferred_step_meta(self) -> bool:
+        """Delegate deferred step metadata opt-in to the wrapped model."""
+        return bool(getattr(self.model, 'supports_deferred_step_meta', False))
+
     def __init__(self, model: torch.nn.Module, model_config: ModelConfig, cache_config: CacheConfig,
                  backend_config: BackendConfig, device: torch.device):
         super().__init__(model, model_config, cache_config, backend_config, device)
@@ -187,6 +192,10 @@ class CUDAGraphRunner(GraphRunner):
             batch_size = self._get_capture_tokens(meta.padding_batch_size)
         graph_key = (batch_size, is_decoding, enable_microbatch, query_len)
         graph_key += self.model.get_cudagraph_extra_key(**kwargs)
+        if self.supports_deferred_step_meta:
+            # Packed verification can share an average width with a different
+            # rollback width. Include both the bound and any partial row.
+            graph_key += (context.max_q_seqlen, input_ids.size(1) % attn_metadata.q_seqlens.size(0))
         return graph_key
 
     def _prepare_inputs(self, **kwargs):
@@ -231,6 +240,8 @@ class CUDAGraphRunner(GraphRunner):
         assert is_decoding
         origin_batch_size = q_seqlens.size(0)
         num_tokens = input_ids.size(1)
+        if self.supports_deferred_step_meta:
+            return num_tokens + (max_batches - origin_batch_size) * graph_key[3]
         return self.cudagraph_strategy.get_max_tokens(max_batches, origin_batch_size, num_tokens)
 
     def _forward_eager(self, **kwargs):
@@ -239,11 +250,20 @@ class CUDAGraphRunner(GraphRunner):
             output = self.model(**kwargs)
             return self.model.make_output_buffers(output)
 
+    def _finalize_deferred_context(self, step_context: StepContext, kwargs: dict[str, Any]) -> None:
+        if not getattr(step_context, '_deferred_meta', False):
+            return
+        from lmdeploy.pytorch.backends import get_backend
+
+        get_backend().finalize_deferred_step_context(step_context)
+        kwargs['attn_metadata'] = step_context.attn_metadata
+
     def _forward_full_graph(self, **kwargs):
         """Capture or replay one existing full decode CUDA graph."""
         graph_key = self.get_graph_key(**kwargs)
         runner = self._full_graph_runners.get(graph_key)
         if runner is None:
+            self._finalize_deferred_context(self.ctx_mgr.current_context(), kwargs)
             return self._capture_full_graph(graph_key, kwargs)
 
         return runner.forward(**kwargs)
@@ -290,6 +310,7 @@ class CUDAGraphRunner(GraphRunner):
         if self._should_use_full_graph(step_context, kwargs):
             return self._forward_full_graph(**kwargs)
 
+        self._finalize_deferred_context(step_context, kwargs)
         descriptor = self._get_piecewise_graph_descriptor(step_context, kwargs)
         if descriptor is not None:
             manager = self._piecewise_graph_manager

@@ -195,10 +195,10 @@ class ModelInputsDelta:
     """Delta of ModelInputs."""
     # valid indices
     indices: torch.Tensor | None
-    # new block offsets
-    block_offsets: torch.Tensor
+    # Absent when retaining the previous table.
+    block_offsets: torch.Tensor | None
     # cpu copy of indices
-    indice_cpu: np.ndarray
+    indice_cpu: np.ndarray | None
     max_q_seqlen: int
     max_kv_seqlen: int
     sum_kv_seqlen: int
@@ -211,50 +211,87 @@ class ModelInputsDelta:
     # One-forward AR checkpoint destination in post-reindex order; -1 uses the bank.
     ssm_checkpoint_state_ids: torch.Tensor | None = None
     may_cross_swa_boundary: bool = False
+    is_identity: bool = False
+    batch_size: int = 0
+    block_table_version: int = 0
+    # Only a proven append from this exact version permits a partial graph refresh.
+    block_table_parent_version: int = 0
+    block_copy_col_start: int = 0
+
+    # Host upper bounds on retained sampling history, including prefetch slack.
+    max_generated_len: int | None = None
+    max_all_len: int | None = None
 
     def __post_init__(self):
         ids = self.ssm_checkpoint_state_ids
         if ids is not None and (ids.ndim != 1 or ids.dtype != torch.int64 or not ids.is_contiguous()):
             raise ValueError('Compact decode binding requires contiguous per-request int64 IDs.')
 
+    def _num_rows(self) -> int:
+        if self.batch_size:
+            return self.batch_size
+        if self.block_offsets is not None:
+            return self.block_offsets.size(0)
+        if self.indices is not None:
+            return self.indices.numel()
+        return len(self.indice_cpu) if self.indice_cpu is not None else 0
+
     @property
     def seq_length(self):
         """Get seq_length."""
-        batch_size = self.block_offsets.size(0)
-        return torch.full((batch_size, ), self.max_q_seqlen, dtype=torch.long)
+        return torch.full((self._num_rows(), ), self.max_q_seqlen, dtype=torch.long)
 
     def fill_tensors(self):
         """Fill tensor fields."""
-        if self.indices is None:
+        if self.indices is None and not self.is_identity:
             self.indice_cpu = self.indice_cpu.copy()
             self.indices = torch.as_tensor(self.indice_cpu)
 
     @torch.inference_mode()
     def to_device(self, device: str, non_blocking: bool = False):
         """To device."""
-        out_dict = dict()
         self.fill_tensors()
-        for f in fields(self):
-            k = f.name
-            v = getattr(self, k)
-            if isinstance(v, torch.Tensor):
-                v = v.to(device, non_blocking=non_blocking)
-            out_dict[k] = v
-
-        return ModelInputsDelta(**out_dict)
+        indices = self.indices.to(device, non_blocking=non_blocking) if self.indices is not None else None
+        block_offsets = (self.block_offsets.to(device, non_blocking=non_blocking)
+                         if self.block_offsets is not None else None)
+        num_ignored_history = (self.num_ignored_history.to(device, non_blocking=non_blocking)
+                               if self.num_ignored_history is not None else None)
+        ssm_state_ids = (self.ssm_state_ids.to(device, non_blocking=non_blocking)
+                         if self.ssm_state_ids is not None else None)
+        ssm_checkpoint_state_ids = (self.ssm_checkpoint_state_ids.to(device, non_blocking=non_blocking)
+                                    if self.ssm_checkpoint_state_ids is not None else None)
+        return ModelInputsDelta(
+            indices=indices,
+            block_offsets=block_offsets,
+            indice_cpu=self.indice_cpu,
+            max_q_seqlen=self.max_q_seqlen,
+            max_kv_seqlen=self.max_kv_seqlen,
+            sum_kv_seqlen=self.sum_kv_seqlen,
+            is_decoding=self.is_decoding,
+            num_ignored_history=num_ignored_history,
+            ssm_state_ids=ssm_state_ids,
+            ssm_checkpoint_state_ids=ssm_checkpoint_state_ids,
+            may_cross_swa_boundary=self.may_cross_swa_boundary,
+            is_identity=self.is_identity,
+            batch_size=self.batch_size,
+            block_table_version=self.block_table_version,
+            block_table_parent_version=self.block_table_parent_version,
+            max_generated_len=self.max_generated_len,
+            max_all_len=self.max_all_len,
+            block_copy_col_start=self.block_copy_col_start,
+        )
 
     def record_stream(self, stream: torch.cuda.Stream) -> None:
         """Record forward-stream use of tensor fields."""
-        for f in fields(self):
-            value = getattr(self, f.name)
-            if isinstance(value, torch.Tensor) and value.is_cuda:
+        for value in (self.indices, self.block_offsets, self.num_ignored_history,
+                      self.ssm_state_ids, self.ssm_checkpoint_state_ids):
+            if value is not None and value.is_cuda:
                 value.record_stream(stream)
 
     def log_info(self):
         """Get log info."""
-        ret = (f'num_tokens={self.indices.numel()}, batch_size={self.indices.numel()}'
-               f', is_decoding={self.is_decoding}')
-        return ret
+        bs = self._num_rows()
+        return f'num_tokens={bs * self.max_q_seqlen}, batch_size={bs}, is_decoding={self.is_decoding}'
 
 
 @dataclass
@@ -323,6 +360,10 @@ class ModelInputs:
     swa_q_lengths: tuple[int, ...] | None = None
     swa_start_pos: tuple[int, ...] | None = None
     swa_save_offsets: tuple[int, ...] | None = None
+    block_table_version: int = 0
+    # Only a proven append from this exact version permits a partial graph refresh.
+    block_table_parent_version: int = 0
+    block_copy_col_start: int = 0
 
     def __post_init__(self):
         ids = self.ssm_source_state_ids
@@ -361,37 +402,47 @@ class ModelInputs:
             ssm_state_meta = ssm_state_cursor.advance(ssm_state_meta, self.state_offsets, step_seqlens)
         # A packed AV verify can be shorter than the rectangular next step.
         width = self.max_q_seqlen if next_q_seqlen is None else next_q_seqlen
-        next_lengths = self.seq_length if next_q_seqlen is None else torch.full_like(self.seq_length, width)
-        return self.clone(
+        next_lengths = self.seq_length
+        if next_q_seqlen is not None and (self.max_q_seqlen != width
+                                          or self.input_ids.numel() != width * self.seq_length.numel()):
+            next_lengths = torch.full_like(self.seq_length, width)
+        # Construct only persistent decode fields. Prefill-only metadata
+        # returns to its defaults without reflecting over every dataclass field.
+        return ModelInputs(
             input_ids=input_ids,
             seq_length=next_lengths,
+            block_offsets=self.block_offsets,
+            is_decoding=True,
+            num_ignored_history=self.num_ignored_history,
+            local_adapter_ids=self.local_adapter_ids,
+            vision_inputs=self.vision_inputs,
+            model_metas=self.model_metas,
+            dp_meta=self.dp_meta,
+            enable_microbatch=self.enable_microbatch,
+            is_dummy=self.is_dummy,
+            state_offsets=self.state_offsets,
+            target_hidden_states=self.target_hidden_states,
+            target_position_ids=self.target_position_ids,
+            target_inputs_embeds=self.target_inputs_embeds,
+            prefill_next_token_ids=self.prefill_next_token_ids,
+            may_cross_swa_boundary=self.may_cross_swa_boundary,
+            merge_into_decode=self.merge_into_decode,
             max_q_seqlen=width,
             history_lengths=self.history_lengths + step_seqlens,
             max_kv_seqlen=self.max_kv_seqlen + width,
             sum_kv_seqlen=self.sum_kv_seqlen + width * self.seq_length.numel(),
             logits_indices=None,
             seq_logit_length=None,
+            is_chunk=self.is_chunk,
+            is_first_chunk=self.is_first_chunk,
+            is_last_chunk=self.is_last_chunk,
+            is_chunk_multimodal=self.is_chunk_multimodal,
             mrope_pos_ids=mrope_pos_ids,
             ssm_state_meta=ssm_state_meta,
             ssm_prefill_meta=None,
-            ssm_source_state_ids=None,
-            state_save_dst_slots=None,
-            state_save_offsets=None,
-            engram_prefix_ids=None,
-            engram_prefix_len=None,
-            engram_prefix_image_mask=None,
-            swa_kv_floor=None,
-            swa_write_floor=None,
-            swa_attach_pos=None,
-            swa_decoder_start=None,
-            swa_skip_lengths=None,
-            swa_force_exact=False,
-            swa_seed_replica=False,
-            swa_seed_pos=None,
-            swa_sum_uncompressed_kv=None,
-            swa_q_lengths=None,
-            swa_start_pos=None,
-            swa_save_offsets=None,
+            block_table_version=self.block_table_version,
+            block_table_parent_version=self.block_table_parent_version,
+            block_copy_col_start=self.block_copy_col_start,
         )
 
     @torch.inference_mode()
@@ -507,6 +558,13 @@ class StepContext:
     # Full-graph device scalar: zero for dummy DP steps, otherwise the
     # unpadded token count. Its address stays fixed while replay values change.
     moe_valid_token_count: torch.Tensor | None = None
+    # Draft accepted context lengths.
+    accepted_lengths: torch.Tensor | None = None
+    _deferred_meta: bool = False
+    block_table_version: int = 0
+    # Only a proven append from this exact version permits a partial graph refresh.
+    block_table_parent_version: int = 0
+    block_copy_col_start: int = 0
 
     # Prefill only. Prefix IDs and image flags are right-aligned [B, lookback].
     engram_prefix_ids: torch.Tensor | None = None
@@ -537,6 +595,8 @@ class StepContext:
         state_caches: list | None = None,
         kv_quant_policy: QuantPolicy = QuantPolicy.NONE,
         require_all_logits: bool = False,
+        *,
+        skip_meta_prepare: bool = False,
     ):
         """Build step context.
 
@@ -558,8 +618,26 @@ class StepContext:
                 inputs.vision_inputs.get_inputs(history_seqlens, q_seqlens)
 
         # position ids
-        attention_mask, position_ids = cls.get_mask_and_position_ids(inputs)
+        backend = get_backend()
+        defer = (skip_meta_prepare and inputs.is_decoding and not inputs.is_dummy
+                 and inputs.vision_inputs is None and inputs.target_position_ids is None
+                 and inputs.dp_meta is None and not inputs.enable_microbatch
+                 and getattr(backend, 'supports_deferred_step_meta', False))
         q_start_loc = cls._get_q_start_loc(inputs)
+        if defer:
+            attention_mask = None
+            width, tokens = inputs.max_q_seqlen, inputs.input_ids.numel()
+            if width == 1:
+                position_ids = history_seqlens.unsqueeze(0)
+            elif tokens == q_seqlens.numel() * width:
+                cols = _get_cached_arange(q_seqlens.device, width)
+                position_ids = (history_seqlens[:, None] + cols).reshape(1, -1)
+            else:
+                # Explicit output_size avoids reading the sum of device lengths.
+                bases = torch.repeat_interleave(history_seqlens - q_start_loc, q_seqlens, output_size=tokens)
+                position_ids = (bases + _get_cached_arange(q_seqlens.device, tokens)).unsqueeze(0)
+        else:
+            attention_mask, position_ids = cls.get_mask_and_position_ids(inputs)
 
         # seq_len + history_length
         kv_seqlens = q_seqlens + history_seqlens
@@ -621,10 +699,14 @@ class StepContext:
             is_last_chunk=inputs.is_last_chunk,
             require_all_logits=require_all_logits,
             has_logits_indices=inputs.logits_indices is not None,
+            block_table_version=inputs.block_table_version,
+            block_table_parent_version=inputs.block_table_parent_version,
+            block_copy_col_start=inputs.block_copy_col_start,
         )
 
-        ret = get_backend().update_step_context(ret)
-        return ret
+        if defer:
+            return backend.update_step_context(ret, defer_prepare=True)
+        return backend.update_step_context(ret)
 
     def global_is_decoding(self) -> bool:
         """Check whether all DP ranks are decoding."""
@@ -749,6 +831,8 @@ class StepContextManager(CtxMgrBase[StepContext]):
         state_caches: list | None = None,
         kv_quant_policy: QuantPolicy = QuantPolicy.NONE,
         require_all_logits: bool = False,
+        *,
+        skip_meta_prepare: bool = False,
     ):
         """Build context."""
         return StepContext.new(
@@ -759,6 +843,7 @@ class StepContextManager(CtxMgrBase[StepContext]):
             state_caches,
             kv_quant_policy,
             require_all_logits=require_all_logits,
+            skip_meta_prepare=skip_meta_prepare,
         )
 
 

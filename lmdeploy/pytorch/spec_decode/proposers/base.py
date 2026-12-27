@@ -68,14 +68,19 @@ def draft_model_forward(
         # forward
         ctx_mgr = model.ctx_mgr
         kv_caches = cache_engine.gpu_cache
+        state_engine = getattr(cache_engine, 'state_cache_engine', None)
         context = ctx_mgr.build_context(
             inputs=inputs,
             model_config=model_config,
             cache_config=cache_engine.cache_config,
             kv_caches=kv_caches,
+            state_caches=None if state_engine is None else state_engine.state_caches,
             kv_quant_policy=cache_engine.cache_config.quant_policy,
+            skip_meta_prepare=getattr(model, 'supports_deferred_step_meta', False),
         )
         context.block_caches = cache_engine.block_caches
+        if state_engine is not None:
+            context.named_state_caches = state_engine.named_state_caches
         with ctx_mgr.context(context):
             model_metas = None
             model_metas = model.update_model_metas(

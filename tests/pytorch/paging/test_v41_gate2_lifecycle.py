@@ -12,6 +12,7 @@ from lmdeploy.pytorch.consts import V41_WINDOW_KV_CACHE_NAME
 from lmdeploy.pytorch.engine.engine import Engine
 from lmdeploy.pytorch.engine.engine_loop import EngineLoop
 from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync
+from lmdeploy.pytorch.engine.logits_process import SamplingInputsDelta
 from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, BatchedOutputs
 from lmdeploy.pytorch.engine.request import RequestManager, RequestType
 from lmdeploy.pytorch.engine.weight_update import WeightUpdateRejected, reduce_worker_status
@@ -187,6 +188,29 @@ def _engine(scheduler):
     engine.scheduler = scheduler
     engine._sleeping_tags = set()
     engine.executor = Mock()
+    # Expose the worker RPC contract even for a scheduler constructed before startup.
+    worker = BaseModelAgent.__new__(BaseModelAgent)
+    worker.all_context = nullcontext
+    worker.cache_config = scheduler.cache_config
+    worker.memdecode_agent = None
+    worker._clear_weight_round()
+    engine.executor.get_weight_update_state.side_effect = worker.get_weight_update_state
+    engine.executor.worker = worker
+
+    def write(request, reason=None):
+        if reason:
+            return WeightUpdateRejected(False, reason)
+        worker._bind_weight_source('update_params')
+        worker._target_weights_touched = True
+        if request.finished:
+            worker._clear_weight_round()
+            worker._dirty_weight_roles = set()
+            worker._committed_weight_epoch = getattr(worker, '_committed_weight_epoch', 0) + 1
+        return True, 'done'
+
+    engine.executor.update_params.side_effect = write
+    engine.executor.update_weights_from_ipc.side_effect = write
+    engine.executor.update_weights_from_distributed.side_effect = write
     engine.req_manager = Mock()
     engine.req_manager.is_request_blocked.return_value = False
     return engine
@@ -198,7 +222,7 @@ def test_live_weight_change_invalidates_local_pages(method):
     _, node = _seed(scheduler, hot_step=256)
     assert scheduler.hot_swa.index.lookup(node, pin=False) is not None
     engine = _engine(scheduler)
-    request = SimpleNamespace(finished=True)
+    request = SimpleNamespace(finished=True, names=['weight'], zmq_handles={'GPU-0': 'ipc://x'})
     if method == 'update_params':
         engine.update_params(request)
     else:
@@ -221,7 +245,7 @@ def test_live_weight_change_invalidates_local_pages(method):
             ok, reason = asyncio.run(getattr(engine, method)(request))
             assert not ok and 'rl_weight_versioning' in reason
             getattr(engine.executor, method).assert_called_once_with(request, reason)
-        assert engine._weight_update_state == 'ready'
+        assert getattr(engine, '_live_update_blocked', None) is None
 
 
 def test_live_weight_buckets_hold_admission_until_finalization():
@@ -235,7 +259,8 @@ def test_live_weight_buckets_hold_admission_until_finalization():
     agent = BaseModelAgent.__new__(BaseModelAgent)
     agent.cache_config = engine.scheduler.cache_config
     agent.state_cache_engine = SimpleNamespace(hot_swa=Mock())
-    agent._begin_rl_store_weight_update()
+    agent._drain_weight_streams()
+    agent._drain_weight_streams()
     agent.state_cache_engine.hot_swa.drain_events.assert_called_once()
 
 
@@ -361,7 +386,7 @@ def test_stop_truncates_logical_verify_and_masks_prefetched_row(physical, reject
     agent._commit_swa_decode(inputs, extra, SimpleNamespace(stop_pos=torch.tensor([1])))
     assert commit.call_args.args[-1].tolist() == hot.capture_decode.call_args.args[3].tolist() == [2]
     step = ARSpecStepInputs(_num_spec_tokens=5)
-    sampling = SimpleNamespace(num_ignore_eos=torch.tensor([8]), random_offsets=torch.tensor([0]), all_ids=None)
+    sampling = SamplingInputsDelta(num_ignore_eos=torch.tensor([8]), random_offsets=torch.tensor([0]), all_ids=None)
     step.step_decode(inputs, extra, Mock(), sampling, torch.tensor([129]), None, None)
     assert step.model_inputs.history_lengths.tolist() == [129]
     assert step.model_inputs.seq_length.tolist() == [6]
@@ -543,32 +568,46 @@ def test_update_without_apc_blocks_admission_before_inspection(monkeypatch):
 
     monkeypatch.setattr(scheduler, 'has_unfinished', check_quiescence)
     engine.update_params(SimpleNamespace(finished=True))
-    assert engine._weight_update_state == 'ready'
+    assert getattr(engine, '_live_update_blocked', None) is None
 
 
 @pytest.mark.parametrize('fail', [False, True])
 def test_sleep_and_empty_wakeup_cannot_bypass_transaction(fail):
     engine = _transaction_engine(_scheduler())
+    worker = engine.executor.worker
+    write = engine.executor.update_params.side_effect
     if fail:
-        engine.executor.update_params.side_effect = RuntimeError('partial write')
+        def partial(request):
+            write(SimpleNamespace(finished=False))
+            worker._abort_updated_models()
+            raise RuntimeError('partial write')
+
+        engine.executor.update_params.side_effect = partial
         with pytest.raises(RuntimeError, match='partial write'):
             engine.update_params(SimpleNamespace(finished=True))
-        engine.executor.update_params.side_effect = None
+        engine.executor.update_params.side_effect = write
+        assert worker.get_weight_update_state() == (True, 0, None)
     else:
         engine.update_params(SimpleNamespace(finished=False))
-        ok, reason = asyncio.run(engine.update_weights_from_distributed(SimpleNamespace(group_name='other')))
-        assert not ok and 'source' in reason
-    state = 'dirty' if fail else 'updating'
-    with pytest.raises(RuntimeError, match='weight update'):
-        engine.wakeup([])
+        assert worker.get_weight_update_state() == (True, 0, ('update_params', None))
+        with pytest.raises(RuntimeError, match='cannot accept'):
+            worker._bind_weight_source('distributed', 'other')
+    # A wakeup with no sleeping tags must leave the live admission fence intact.
+    engine.wakeup([])
+    engine.executor.wakeup.assert_not_called()
+    assert engine.req_manager.is_request_blocked(RequestType.ADD_MESSAGE)
+    engine.executor.sleep.side_effect = lambda level: worker._abort_updated_models()
     asyncio.run(engine.sleep())
     engine.wakeup(['weights'])
+    # Simulate an actual worker's KV wakeup guard, before allocation starts.
+    engine.executor.wakeup.side_effect = worker.wakeup
     with pytest.raises(RuntimeError, match='weight update'):
         engine.wakeup(['kv_cache'])
-    assert engine._weight_update_state == state
+    assert worker.get_weight_update_state() == (True, 0, None)
     assert engine.req_manager.is_request_blocked(RequestType.ADD_SESSION)
     engine.update_params(SimpleNamespace(finished=True))
-    assert engine._weight_update_state == 'ready'
+    assert worker.get_weight_update_state() == (False, 1, None)
+    engine.executor.wakeup.side_effect = None
     engine.wakeup(['kv_cache'])
     assert not engine.req_manager.is_request_blocked(RequestType.ADD_MESSAGE)
 
@@ -598,15 +637,16 @@ def test_missing_group_and_post_write_failure_have_different_admission():
     request = SimpleNamespace(group_name='unknown', finished=True)
     result = asyncio.run(engine.update_weights_from_distributed(request))
     assert isinstance(result, WeightUpdateRejected) and not result[0]
-    assert engine._weight_update_state == 'ready'
+    assert getattr(engine, '_live_update_blocked', None) is None
     assert not engine.req_manager.is_request_blocked(RequestType.ADD_MESSAGE)
     assert isinstance(reduce_worker_status([result, result], 'test'), WeightUpdateRejected)
     mixed = reduce_worker_status([result, (True, 'ok')], 'test')
     assert not isinstance(mixed, WeightUpdateRejected)
     engine.executor.update_weights_from_distributed.side_effect = None
+    engine.executor.worker._dirty_weight_roles = {0}
     engine.executor.update_weights_from_distributed.return_value = mixed
     asyncio.run(engine.update_weights_from_distributed(request))
-    assert engine._weight_update_state == 'dirty'
+    assert engine._live_update_blocked is not None
     assert engine.req_manager.is_request_blocked(RequestType.ADD_MESSAGE)
 
 
@@ -666,7 +706,7 @@ def test_prefill_stop_masks_first_prefetched_verify_on_both_tp_ranks(monkeypatch
         output = SimpleNamespace(stopped=torch.tensor([True]), stop_pos=torch.tensor([0])) if leader else None
         agent._commit_swa_decode(inputs, extra, output)
         step = ARSpecStepInputs(_num_spec_tokens=5)
-        sampling = SimpleNamespace(num_ignore_eos=torch.tensor([8]), random_offsets=None, all_ids=None)
+        sampling = SamplingInputsDelta(num_ignore_eos=torch.tensor([8]), random_offsets=None, all_ids=None)
         draft = ARSpecExtraOutputs(draft_token_ids=torch.arange(5)[None])
         step.merge_prefill(inputs, extra, Mock(), sampling, torch.tensor([7]), None, draft)
         assert step.model_inputs.state_offsets.tolist() == [-1]
@@ -765,7 +805,8 @@ def test_cancelled_weight_write_keeps_inference_closed():
         assert reason is None
         entered.set()
         assert resume.wait(5)
-        return True, 'done'
+        engine.executor.worker._dirty_weight_roles = {0}
+        return False, 'interrupted after write'
 
     async def run():
         engine.executor.update_weights_from_ipc.side_effect = update
@@ -779,7 +820,7 @@ def test_cancelled_weight_write_keeps_inference_closed():
         resume.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert engine._weight_update_state == 'dirty'
+        assert engine._live_update_blocked is not None
         assert engine.req_manager.is_request_blocked(RequestType.ADD_MESSAGE)
 
     asyncio.run(run())
@@ -904,7 +945,6 @@ def test_p0d_zero_gen_scoring_row_does_not_mix_with_generation_row():
     first = scheduler.schedule(is_prefill=True).running
     assert first == [score_seq]
     score_seq.state.activate()
-    _maker(scheduler)
     score_inputs = SimpleNamespace(
         seq_length=torch.tensor([32]), is_decoding=False,
         merge_into_decode=any(s.sampling_param.max_new_tokens > 0 for s in first))
@@ -916,21 +956,20 @@ def test_p0d_zero_gen_scoring_row_does_not_mix_with_generation_row():
 
 
 def test_p0b_p0c_p1b_dirty_empty_reload_dp_live_guard_and_unsupported_executor():
-    """P0-B / P0-C / P1-B: dirty blocks empty reload; DP>1 blocks live writes; NotImplemented keeps ready."""
+    """Reject empty recovery and live DP writes. Unsupported executors leave admission open."""
     from lmdeploy.pytorch.engine.executor.base import ExecutorBase
 
     scheduler = _scheduler()
     engine = _transaction_engine(scheduler)
     engine.dist_config = SimpleNamespace(dp=2)
-    with pytest.raises(RuntimeError, match='DP > 1'):
+    with pytest.raises(RuntimeError, match='dp > 1'):
         engine.update_params(SimpleNamespace(serialized_named_tensors='payload', finished=True))
-    assert engine._weight_update_state == 'ready' and not engine.req_manager.is_request_blocked(
+    assert getattr(engine, '_live_update_blocked', None) is None and not engine.req_manager.is_request_blocked(
         RequestType.ADD_MESSAGE)
     # Distributed live DP>1 forwards reject_reason instead of raising before worker drain.
-    engine.executor.update_weights_from_distributed.return_value = (False, 'rejected')
     ok, msg = asyncio.run(engine.update_weights_from_distributed(
         SimpleNamespace(group_name='g', names=['w'], finished=True)))
-    assert not ok and 'DP > 1' in msg
+    assert not ok and 'dp > 1' in msg
     assert engine.executor.update_weights_from_distributed.call_args.args[1] is not None
 
     # P1-B: ExecutorBase.update_params (UniExecutor/MPExecutor) restores ready instead of dirty.
@@ -942,15 +981,17 @@ def test_p0b_p0c_p1b_dirty_empty_reload_dp_live_guard_and_unsupported_executor()
     engine.executor = _NoUpdateParamsExecutor.__new__(_NoUpdateParamsExecutor)
     with pytest.raises(NotImplementedError):
         engine.update_params(SimpleNamespace(serialized_named_tensors='payload', finished=True))
-    assert engine._weight_update_state == 'ready' and not engine.req_manager.is_request_blocked(
+    assert getattr(engine, '_live_update_blocked', None) is None and not engine.req_manager.is_request_blocked(
         RequestType.ADD_MESSAGE)
 
     # P0-B: dirty engine rejects empty serialized_named_tensors recovery.
-    engine.executor = Mock()
-    engine._set_update_state('dirty')
+    engine = _transaction_engine(scheduler)
+    worker = engine.executor.worker
+    worker._dirty_weight_roles = {0}
+    engine.executor.update_params.side_effect = worker.update_params
     with pytest.raises(RuntimeError, match='full reload'):
         engine.update_params(SimpleNamespace(serialized_named_tensors=[], finished=True))
-    assert engine._weight_update_state == 'dirty'
+    assert engine._live_update_blocked is not None
 
 
 def test_p1a_all_rank_zero_write_ipc_missing_handle_preserves_committed_store_version(monkeypatch):
@@ -982,9 +1023,8 @@ def test_p1c_ray_and_agent_sleep_drain_inflight_work(monkeypatch):
     """P1-C: RayExecutor.sleep drains _prev_out and BaseModelAgent.sleep awaits _step_idle & _postprocess_task."""
     from lmdeploy.pytorch.engine.executor.ray_executor import RayExecutor
 
-    monkeypatch.setattr(torch.cuda, 'synchronize', lambda *a, **kw: None)
-    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
-
+    monkeypatch.setattr(torch.cuda, 'synchronize', Mock())
+    monkeypatch.setattr(torch.cuda, 'empty_cache', Mock())
     order = []
     loop = asyncio.new_event_loop()
     try:
@@ -1031,9 +1071,16 @@ def test_p1c_ray_and_agent_sleep_drain_inflight_work(monkeypatch):
                 order.append('step_done')
                 agent._step_idle.set()
 
+            async def _finish_postprocess():
+                await agent._step_idle.wait()
+                await asyncio.sleep(0)
+                order.append('postprocess_done')
+
+            agent._postprocess_task = asyncio.create_task(_finish_postprocess())
             asyncio.create_task(_release_step())
             await agent.sleep(1)
-            assert order.index('step_done') < order.index('shutdown_kv')
+            assert order.index('step_done') < order.index('postprocess_done') < order.index('shutdown_kv')
+            assert agent._postprocess_task is None
 
         loop.run_until_complete(_run())
     finally:
@@ -1086,7 +1133,7 @@ def test_p2a_explicit_total_tokens_mismatch_rejected():
 
 
 def test_p0b_finalize_failure_retains_mutated_flag_and_forces_full_reload():
-    """P0-B: finalize failure after writes retains _online_weights_mutated=True so abort forces full reload."""
+    """Preserve write evidence across finalize failure so abort forces a full reload."""
     from lmdeploy.pytorch.models.deepseek_v41.model import DeepseekV41ForCausalLM
 
     model = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
@@ -1095,6 +1142,10 @@ def test_p0b_finalize_failure_retains_mutated_flag_and_forces_full_reload():
     model._online_weights_mutated = False
     model._uncommitted_online_update = False
     model._online_update_aborted = False
+    model._online_engram_keys = set()
+    model._online_engram_touched_layers = set()
+    model._online_engram_invalidated_layers = set()
+    model._requires_full_reload = False
     model._online_update_tx_id = 0
     model._online_capabilities_synced = False
     model._online_update_touched_moe_layers = set()
@@ -1197,7 +1248,7 @@ def _exercise_unfrozen_engram_updates(rank, rendezvous):
             assert all(name == 'regular' for items in loads for name, _ in items)
             if rank == 0:
                 assert agent._deferred_engram_embeds[0][1].item() == 2
-                assert not agent._weight_update_mutated or loads == [[('regular', 1)]]
+                assert not agent.has_dirty_weight_update() or loads == [[('regular', 1)]]
 
         worker = SimpleNamespace(update_weights_from_ipc=receive)
         ipc = UpdateWeightsFromIPCRequest(zmq_handles={'GPU-0': 'ep0', 'GPU-1': 'ep1'})
@@ -1239,7 +1290,7 @@ def _exercise_unfrozen_engram_updates(rank, rendezvous):
                                           load_format='flattened_bucket', finished=finished)
                 with pytest.raises((RuntimeError, pickle.UnpicklingError), match=error):
                     agent.update_params(req)
-                assert not loads and not agent._weight_update_mutated
+                assert not loads and not agent.has_dirty_weight_update()
 
             # P1-NORM-3: reversed [weight, scale] vs [scale, weight] order in update_params
             # must be rejected in pre-vote before load_weights() writes any regular weights.
@@ -1250,7 +1301,7 @@ def _exercise_unfrozen_engram_updates(rank, rendezvous):
                                       load_format='flattened_bucket', finished=True)
             with pytest.raises(RuntimeError, match='manifest'):
                 agent.update_params(req)
-            assert not loads and not agent._weight_update_mutated
+            assert not loads and not agent.has_dirty_weight_update()
     finally:
         dist.destroy_process_group()
 
@@ -1307,3 +1358,63 @@ def test_p1_norm_2_engram_ipc_host_staging_and_shm_non_writer_stub(monkeypatch):
     # Invalid shape/dtype fails eagerly during staging while the IPC handle is still open.
     with pytest.raises(ValueError, match='Shape mismatch'):
         agent._stage_deferred_engram_embed(name, torch.zeros((4, 32), dtype=torch.uint8))
+
+
+def test_prestart_sync_update_serializes_sleep_and_other_writers():
+    import threading
+
+    engine = _transaction_engine(_scheduler())
+    entered, resume = threading.Event(), threading.Event()
+    commit = engine.executor.update_params.side_effect
+    request = SimpleNamespace(finished=True)
+
+    def write(req):
+        entered.set()
+        assert resume.wait(5)
+        return commit(req)
+
+    async def run():
+        engine.executor.update_params.side_effect = write
+        first = asyncio.create_task(asyncio.to_thread(engine.update_params, request))
+        assert await asyncio.to_thread(entered.wait, 5)
+        try:
+            with pytest.raises(RuntimeError, match='running'):
+                engine.update_params(request)
+            sleep = asyncio.create_task(engine.sleep())
+            await asyncio.sleep(0)
+            assert not sleep.done()
+            engine.executor.sleep.assert_not_called()
+        finally:
+            resume.set()
+        await first
+        await sleep
+        assert engine.executor.get_weight_update_state() == (False, 1, None)
+        assert engine.req_manager.is_request_blocked(RequestType.ADD_SESSION)
+
+    asyncio.run(run())
+
+
+def test_live_dp_reject_drains_only_trainer_group(monkeypatch):
+    engine = _transaction_engine(_scheduler())
+    worker = engine.executor.worker
+    engine.dist_config = worker.dist_config = SimpleNamespace(dp=2, world_size=2)
+    worker.dist_ctx = SimpleNamespace(cpu_group=object())
+    trainer = object()
+    worker._model_update_group = {'g': trainer}
+    worker._vote_receive_plan = Mock(side_effect=AssertionError('live DP cannot vote'))
+    worker._load_updated_weight_bucket = Mock(side_effect=AssertionError('live DP cannot write'))
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 'cpu')
+    receive = Mock()
+    monkeypatch.setattr(torch.distributed, 'broadcast', receive)
+    engine.executor.update_weights_from_distributed.side_effect = worker.update_weights_from_distributed
+    req = SimpleNamespace(group_name='g', names=['weight'], dtypes=['float32'], shapes=[[4]],
+                          load_format=None, finished=True)
+    ok, message = asyncio.run(engine.update_weights_from_distributed(req))
+    assert not ok and 'dp > 1' in message
+    receive.assert_called_once()
+    assert receive.call_args.kwargs['group'] is trainer
+    receive.return_value.wait.assert_called_once()
+    worker._vote_receive_plan.assert_not_called()
+    worker._load_updated_weight_bucket.assert_not_called()
+    assert worker.get_weight_update_state() == (False, 0, None)
+    assert not engine.req_manager.is_request_blocked(RequestType.ADD_MESSAGE)

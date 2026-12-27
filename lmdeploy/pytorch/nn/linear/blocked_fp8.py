@@ -41,6 +41,7 @@ class BlockedF8Linear(LinearBase):
                          all_reduce=all_reduce,
                          dp_gather=dp_gather,
                          layer_type=layer_type)
+        self.checkpoint_shape = (out_features, in_features)
         self.block_size = block_size
         self.fp8_dtype = fp8_dtype
         self.scale_fmt = scale_fmt
@@ -112,6 +113,21 @@ class BlockedF8Linear(LinearBase):
             if rank != 0:
                 loaded_weight = torch.zeros_like(loaded_weight)
             return default_weight_loader(param, loaded_weight)
+
+    def validate_checkpoint_shape(self, param, weight, shard_id=None):
+        """Validate both the global checkpoint and the local TP slice before quantization."""
+        shape = self.checkpoint_shape
+        if param is self.weight_scale_inv:
+            shape = tuple(div_up(n, self.block_size) for n in shape)
+        if param is self.bias:
+            shape = shape[:1]
+        if weight.shape != shape:
+            raise ValueError(f'Shape mismatch: expected {shape}, got {tuple(weight.shape)}')
+        if self.is_tp and (self.colwise or weight.ndim == 2):
+            world, rank = self.get_tp_world_rank()
+            weight = weight.chunk(world, 0 if self.colwise else 1)[rank]
+        if param.shape != weight.shape:
+            raise ValueError(f'TP shape mismatch: expected {tuple(param.shape)}, got {tuple(weight.shape)}')
 
     def weight_loader(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor):
         """Weight loader."""
@@ -279,22 +295,40 @@ class MergedBlockedF8Linear(BlockedF8Linear):
         for out_feat, rep in zip(all_out_features, replicate):
             if rep:
                 new_all_out_features.append(out_feat)
+                continue
             new_out_feat = get_distribute_size(out_feat, world_size, rank)
             new_all_out_features.append(new_out_feat)
         return new_all_out_features
 
-    def weight_loader(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor, shard_id: Any):
-        """Weight loader."""
+    def _checkpoint_slices(self, param, loaded_weight, shard_id):
         world_size, rank = self.get_tp_world_rank()
+        if shard_id not in self.out_names_map:
+            raise ValueError(f'Unknown merged projection shard {shard_id!r}')
         shard_idx = self.out_names_map[shard_id]
-        if loaded_weight.dim() == 2 and loaded_weight.dtype != self.fp8_dtype:
-            loaded_weight = loaded_weight.to(torch.float32)
-            local_scale_sections = [div_up(feats, self.block_size) for feats in self.all_out_features]
-            param_w = param.data.split(local_scale_sections, 0)[shard_idx]
-        else:
-            param_w = param.data.split(self.all_out_features, 0)[shard_idx]
+        scales = param is self.weight_scale_inv
+        global_sections = self.scale_split_section if scales else self.split_section
+        sections = ([div_up(n, self.block_size) for n in self.all_out_features]
+                    if scales else self.all_out_features)
+        expected = (global_sections[shard_idx], *param.shape[1:])
+        if loaded_weight.shape != expected:
+            raise ValueError(f'Shape mismatch for shard {shard_id}: '
+                             f'expected {expected}, got {tuple(loaded_weight.shape)}')
+        param_w = param.data.split(sections, 0)[shard_idx]
         if not self.replicate[shard_idx]:
             loaded_weight = loaded_weight.chunk(world_size, 0)[rank]
+        if param_w.shape != loaded_weight.shape:
+            raise ValueError(f'TP shape mismatch for shard {shard_id}: '
+                             f'expected {tuple(param_w.shape)}, got {tuple(loaded_weight.shape)}')
+        return param_w, loaded_weight
+
+    def validate_checkpoint_shape(self, param, weight, shard_id=None):
+        self._checkpoint_slices(param, weight, shard_id)
+
+    def weight_loader(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor, shard_id: Any):
+        """Weight loader."""
+        param_w, loaded_weight = self._checkpoint_slices(param, loaded_weight, shard_id)
+        if param is self.weight_scale_inv:
+            loaded_weight = loaded_weight.to(torch.float32)
         param_w.copy_(loaded_weight)
 
     def weight_loader_with_quant(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor, shard_id: Any):
@@ -392,6 +426,8 @@ class QKVBlockedF8Linear(MergedBlockedF8Linear, QKVMixin):
 
         loaded_weight = loaded_weight.narrow(dim=0, start=sec_start, length=sec_len)
         param_w = param.data.split(all_out_features, 0)[shard_idx]
+        if param_w.shape != loaded_weight.shape:
+            raise ValueError(f'QKV shape mismatch: expected {tuple(param_w.shape)}, got {tuple(loaded_weight.shape)}')
         param_w.copy_(loaded_weight)
 
     def weight_loader_with_quant(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor, shard_id: Any):

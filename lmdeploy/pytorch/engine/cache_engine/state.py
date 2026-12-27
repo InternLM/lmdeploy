@@ -19,6 +19,11 @@ from .schema import CacheTensorSpec, build_state_cache_tensor_specs
 from .view import NamedCacheView
 
 
+def swa_window_cache(named_state_caches):
+    """Resolve the window shared by runtime restore and boundary capture."""
+    return named_state_caches[V41_WINDOW_KV_CACHE_NAME]
+
+
 def _allocate_state_caches(tensor_specs: Sequence[CacheTensorSpec], num_caches: int,
                            device: torch.device | str) -> CacheAllocation:
     """Realize state-cache tensor specs through the selected backend layout."""
@@ -175,7 +180,7 @@ class StateCacheEngine:
 
         self.hot_swa = None
         if getattr(cache_config, 'hot_swa_enabled', False):
-            window = self._named_state_caches[V41_WINDOW_KV_CACHE_NAME]
+            window = swa_window_cache(self._named_state_caches)
             self.hot_swa = V41HotSWAStorage(
                 window.size(1), cache_config.hot_swa_pool_slots, cache_config.hot_swa_pool_backend,
                 device=window.device, num_layers=cache_config.hot_swa_layers)

@@ -21,15 +21,18 @@ from lmdeploy.pytorch.engine.logits_process import SamplingInputsDelta
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta
 
 from ..ar.model_inputs import get_model_inputs_next_decoding, merge_model_inputs
-from ..ar.step_inputs import merge_sampling_delta, reindex_sampling_delta, step_sampling_delta
+from ..ar.step_inputs import apply_identity_delta, merge_sampling_delta, reindex_sampling_delta, step_sampling_delta
 from ..base.model_agent import ExtraInputs, StoppingCriteria
 from ..base.step_inputs import StepInputs
 from .model_agent import ARSpecExtraInputs, ARSpecExtraOutputs
 
 
-def _accepted(inputs, extra):
+def _accepted(inputs, extra, width):
     effective = getattr(extra, 'effective_accepted', None)
-    return effective if effective is not None else inputs.seq_length - extra.num_rejected_tokens
+    if effective is not None:
+        return effective
+    # AV rejections include the unverified portion of the logical width.
+    return torch.minimum(inputs.seq_length, (width - extra.num_rejected_tokens).clamp_min(0))
 
 
 def _mask_stopped(inputs, extra):
@@ -111,7 +114,10 @@ def _reindex_model_inputs_arspec(
 class ARSpecStepInputs(StepInputs):
     """AR Spec paradigm step inputs."""
     _pad_token_id: int = field(repr=False, default=0)
+    _cached_sampling_inputs: Any = field(init=False, repr=False, default=None)
     _num_spec_tokens: int = field(repr=False, default=0)
+    _decode_ids: list = field(init=False, repr=False, default_factory=lambda: [None, None])
+    _next_buffer: int = field(init=False, repr=False, default=0)
 
     @record_function('StepInputs.merge_prefill')
     def merge_prefill(
@@ -125,6 +131,7 @@ class ARSpecStepInputs(StepInputs):
         extra_outputs: ARSpecExtraOutputs,
     ):
         """Add prefill result into accumulated decode state."""
+        self._cached_sampling_inputs = None
 
         # convert prefill inputs → first decode step (with draft tokens)
         next_token_ids_expanded = next_token_ids[:, None]
@@ -135,7 +142,7 @@ class ARSpecStepInputs(StepInputs):
         imported_decode = inputs.is_decoding
         num_new_tokens = 1
         if imported_decode:
-            num_new_tokens = _accepted(inputs, extra_inputs)
+            num_new_tokens = _accepted(inputs, extra_inputs, max_q_seqlen)
             inputs = inputs.step(next_token_ids_flat, num_new_tokens, next_q_seqlen=max_q_seqlen,
                                  ssm_state_cursor=self.ssm_state_cursor)
             inputs.model_metas = model_metas
@@ -159,13 +166,26 @@ class ARSpecStepInputs(StepInputs):
         extra_inputs = extra_inputs.clone()
 
         # advance sampling state
-        stopping_criteria = stopping_criteria.clone()
         output_ids = extra_inputs.output_token_ids if imported_decode else next_token_ids
         if output_ids is None:
             output_ids = next_token_ids
-        sampling_delta = step_sampling_delta(sampling_delta, output_ids, random_offset_step=num_new_tokens)
+        sampling_delta = step_sampling_delta(
+            sampling_delta, output_ids, random_offset_step=num_new_tokens, stop_pos=extra_inputs.stop_pos)
 
         if self.model_inputs is None:
+            probs = extra_inputs.draft_probs
+            base = extra_inputs._draft_probs_base
+            if (
+                probs is not None
+                and base is not None
+                and probs.data_ptr() != base.data_ptr()
+                and probs.size(0) <= base.size(0)
+                and probs.device == base.device
+            ):
+                n = int(probs.size(0))
+                tmp = probs.clone()
+                base[:n].copy_(tmp)
+                extra_inputs.draft_probs = base[:n]
             self.model_inputs = inputs
             self.extra_inputs = extra_inputs
             self.stopping_criteria = stopping_criteria
@@ -178,10 +198,16 @@ class ARSpecStepInputs(StepInputs):
 
     def reindex(self, delta: ModelInputsDelta):
         """Shrink batch — keep only sequences at delta.indices."""
+        if delta.is_identity and delta.indices is None:
+            apply_identity_delta(self.model_inputs, delta)
+            self.sampling_delta = reindex_sampling_delta(self.sampling_delta, delta)
+            return
+        self._cached_sampling_inputs = None
         self.model_inputs = _reindex_model_inputs_arspec(
             self.model_inputs, delta, self._num_spec_tokens)
         # reindex extra inputs (output_draft_token_ids, num_rejected_tokens)
         self.extra_inputs = self.extra_inputs.update(delta)
+        self.model_inputs.block_table_version = delta.block_table_version
         self.stopping_criteria = self.stopping_criteria.update(delta)
         self.sampling_delta = reindex_sampling_delta(self.sampling_delta, delta)
 
@@ -197,27 +223,38 @@ class ARSpecStepInputs(StepInputs):
         extra_outputs: ARSpecExtraOutputs,
     ):
         """Advance decode state for next step."""
-        num_spec_tokens = self._num_spec_tokens
-
         # advance model state
         model_inputs.is_decoding = True
         model_inputs.model_metas = model_metas
 
         # update inputs with rejected token adjustment
-        step_seqlens = _accepted(model_inputs, extra_inputs)
-        batch_size = step_seqlens.size(0)
-        input_ids = next_token_ids.new_empty((batch_size, num_spec_tokens + 1))
-        input_ids[:, 0] = next_token_ids
-        input_ids[:, 1:] = extra_inputs.output_draft_token_ids
-        input_ids = input_ids.flatten()[None, :]
-        self.model_inputs = model_inputs.step(input_ids, step_seqlens, next_q_seqlen=num_spec_tokens + 1,
+        drafts = extra_inputs.output_draft_token_ids.to(next_token_ids.dtype)
+        # Only the forward stream touches these buffers. D2H reads the
+        # original outputs, never this assembly. Alternate slots so the
+        # current verification and next input cannot alias.
+        parts = (next_token_ids[:, None], drafts)
+        if next_token_ids.is_cuda:
+            idx = self._next_buffer
+            buf = self._decode_ids[idx]
+            shape = (next_token_ids.numel(), drafts.size(1) + 1)
+            if (buf is None or buf.shape != shape or buf.dtype != next_token_ids.dtype
+                    or buf.device != next_token_ids.device):
+                buf = self._decode_ids[idx] = next_token_ids.new_empty(shape)
+            torch.cat(parts, dim=1, out=buf)
+            self._next_buffer = 1 - idx
+        else:
+            buf = torch.cat(parts, dim=1)
+        input_ids = buf.view(1, -1)
+        step_seqlens = _accepted(model_inputs, extra_inputs, buf.size(1))
+        self.model_inputs = model_inputs.step(input_ids, step_seqlens, next_q_seqlen=buf.size(1),
                                               ssm_state_cursor=self.ssm_state_cursor)
         _mask_stopped(self.model_inputs, extra_inputs)
         self.extra_inputs = extra_inputs
 
         # advance sampling state
-        self.stopping_criteria = stopping_criteria.clone()
+        self.stopping_criteria = stopping_criteria
         output_ids = extra_inputs.output_token_ids
         if output_ids is None:
             output_ids = next_token_ids
-        self.sampling_delta = step_sampling_delta(sampling_delta, output_ids, random_offset_step=step_seqlens)
+        self.sampling_delta = step_sampling_delta(
+            sampling_delta, output_ids, random_offset_step=step_seqlens, stop_pos=extra_inputs.stop_pos)

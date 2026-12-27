@@ -213,6 +213,10 @@ def _flatten_v4_kv_kernel(
         page_id = comp_pos // BLOCK_SIZE
         page_off = comp_pos % BLOCK_SIZE
         phys_block = tl.load(block_offsets_ptr + batch_id * stride_boff + page_id).to(tl.int64)
+        if phys_block < 0:
+            # A replay can trim an entire compressed page from this row.
+            tl.store(out_ptr + out_row * stride_out_s + offs_d * stride_out_d, 0.)
+            return
 
         _dequant_fp8_token(
             fp8_nope_rope_ptr, fp8_rope_bf16_ptr, fp8_scales_u8_ptr, out_ptr,

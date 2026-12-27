@@ -370,6 +370,8 @@ class CudaOpsBackend(DefaultOpsBackend):
 
         return attn_metadata
 
+    supports_deferred_step_meta = True
+
     @staticmethod
     def _resolve_step_meta_plan():
         """Return the supported implementation-derived plan, if available."""
@@ -382,10 +384,31 @@ class CudaOpsBackend(DefaultOpsBackend):
         return None
 
     @classmethod
-    def update_step_context(cls, step_context):
+    def update_step_context(cls, step_context, *, defer_prepare: bool = False):
         """Update step context."""
         from .attention.default import build_triton_attention_metadata
         from .step_metadata import CudaSequenceMetadata
+
+        if defer_prepare:
+            block_offsets = step_context.block_offsets
+            if block_offsets.dtype != torch.int32:
+                block_offsets = block_offsets.to(torch.int32)
+            attn_meta_cls = cls.get_attention_metadata_cls()
+            attn_metadata = attn_meta_cls(
+                is_decoding=step_context.is_decoding,
+                block_offsets=block_offsets,
+                q_start_loc=step_context.q_start_loc,
+                q_seqlens=step_context.q_seqlens,
+                kv_seqlens=step_context.kv_seqlens,
+                quant_policy=step_context.kv_quant_policy,
+                max_kv_seqlen=step_context.max_kv_seqlen,
+                max_q_seqlen=step_context.max_q_seqlen,
+            )
+            # Replay binds the graph-local DCP lengths in the staging kernel.
+            # Capture and eager fallback build them during finalization.
+            step_context.attn_metadata = attn_metadata
+            step_context._deferred_meta = True
+            return step_context
 
         sequence_metadata = CudaSequenceMetadata.from_step_context(step_context)
         attn_meta_cls = cls.get_attention_metadata_cls()
@@ -398,7 +421,23 @@ class CudaOpsBackend(DefaultOpsBackend):
             cls._legacy_update_step_context(step_context, attn_metadata)
 
         step_context.attn_metadata = attn_metadata
+        step_context._deferred_meta = False
         return step_context
+
+    @classmethod
+    def finalize_deferred_step_context(cls, step_context):
+        """Materialize eager/capture metadata when full graph replay is not taken."""
+        if not getattr(step_context, '_deferred_meta', False):
+            return step_context
+        from lmdeploy.pytorch.model_inputs import _get_cached_arange, _get_cached_ones
+
+        q = step_context.q_seqlens
+        width = step_context.max_q_seqlen
+        if width == 1:
+            step_context.attention_mask = _get_cached_ones(q.device, q.dtype, q.numel())[:, None]
+        elif width * q.numel() != step_context.input_ids.numel():
+            step_context.attention_mask = (_get_cached_arange(q.device, width) < q[:, None]).long()
+        return cls.update_step_context(step_context, defer_prepare=False)
 
     @staticmethod
     @contextlib.contextmanager
