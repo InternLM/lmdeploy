@@ -12,13 +12,14 @@ from ..base.sampling import SamplingStrategy
 SeqList = list[SchedulerSequence]
 
 
-def _gather_all_ids(pad_id: int, seqs: SeqList, sampling_inputs: SamplingInputs):
+def _gather_all_ids(seqs: SeqList, sampling_inputs: SamplingInputs):
     """Gather history."""
     if not any(sampling_inputs.logits_processors):
         return None
     batch = len(seqs)
     max_len = max(seq.num_valid_ids for seq in seqs)
-    output = torch.full((batch, max_len), pad_id, dtype=torch.int64)
+    # Negative history entries are padding, never real token IDs (including 0).
+    output = torch.full((batch, max_len), -1, dtype=torch.int64)
     for idx, seq in enumerate(seqs):
         h_len = seq.num_valid_ids
         if h_len == 0:
@@ -69,7 +70,7 @@ class ARSamplingStrategy(SamplingStrategy):
         min_p = [None] * batch_size
         bad_words = [None] * batch_size
         stop_words = [None] * batch_size
-        random_seeds = [np.random.randint(0xffffffff)] * batch_size
+        random_seeds = [None] * batch_size
         random_offsets = [None] * batch_size
         response_formats = [None] * batch_size
         logits_processors = [None] * batch_size
@@ -90,13 +91,12 @@ class ARSamplingStrategy(SamplingStrategy):
                 min_p[idx] = param.min_p
                 random_offsets[idx] = seq.num_valid_ids
                 response_formats[idx] = param.response_format
-                if param.random_seed is not None:
-                    random_seeds[idx] = param.random_seed & 0xffffffff
+                if param.random_seed is None:
+                    param.random_seed = int(np.random.randint(0xffffffff))
+                random_seeds[idx] = param.random_seed & 0xffffffff
 
                 bw = param.bad_words
                 sw = param.stop_words
-                if (not param.ignore_eos and seq.num_new_tokens < param.min_new_tokens):
-                    bw = bw + sw
                 bad_words[idx] = bw
                 stop_words[idx] = sw
                 logits_processors[idx] = param.logits_processors
@@ -179,10 +179,20 @@ class ARSamplingStrategy(SamplingStrategy):
 
         max_num_logprobs = max(num_logprobs)
 
+        # rows share one column layout, so batch requests use the union of ids
+        logprob_extra_token_ids = set()
+        for seq in seqs:
+            logprob_extra_token_ids.update(seq.sampling_param.logprob_extra_token_ids or ())
+        logprob_extra_token_ids = torch.tensor(sorted(logprob_extra_token_ids)) if logprob_extra_token_ids else None
+
         session_ctx = [{
             'session_id': seq.session.session_id,
             'seq_id': seq.seq_id,
         } for seq in seqs]
+        for ctx, seq in zip(session_ctx, seqs):
+            if seq.sampling_param.response_format is not None and seq.num_new_tokens:
+                # PD has accepted y1 before the local grammar matcher exists; receive metadata is already released.
+                ctx['initial_token_id'] = int(seq.generated_ids[0])
 
         # repetition ngram
         max_repetition_ngram_size = max(repetition_ngram_sizes)
@@ -214,6 +224,7 @@ class ARSamplingStrategy(SamplingStrategy):
             min_top_p=min_top_p,
             logits_processors=logits_processors,
             max_num_logprobs=max_num_logprobs,
+            logprob_extra_token_ids=logprob_extra_token_ids,
             batch_size=batch_size,
             session_ctx=session_ctx,
             session_to_cleanup=session_to_cleanup,
@@ -223,7 +234,7 @@ class ARSamplingStrategy(SamplingStrategy):
         )
 
         pad_token_id = self.pad_token_id
-        sampling_input.all_ids = _gather_all_ids(pad_token_id, seqs, sampling_input)
+        sampling_input.all_ids = _gather_all_ids(seqs, sampling_input)
         sampling_input.generated_ids_cpu = _gather_generated_ids(pad_token_id, seqs, sampling_input)
         sampling_input.num_ignore_eos = _get_num_ignore_eos(seqs)
         return sampling_input

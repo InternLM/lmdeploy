@@ -68,6 +68,27 @@ model's chat template; Qwen3.8 preserves earlier reasoning by default. Set it
 to `False` to remove reasoning from completed earlier turns. Preserved
 reasoning is part of the input prompt and increases its token count.
 
+## GLM-5.3-Flash reasoning effort
+
+GLM-5.3-Flash supports `low`, `high`, and `max` reasoning efforts, as
+documented in the [Z.ai API reference](https://docs.z.ai/api-reference/llm/chat-completion).
+Set `output_config.effort` for Messages and `count_tokens`, or
+`reasoning.effort` for Responses. These endpoints map `medium` to `high`
+and `xhigh` to `max`. Responses also maps `ultra` to `max`.
+
+For Chat Completions, set `reasoning_effort` to a native level. Requests
+with `medium` return HTTP 400 (`invalid_request_error`) before media
+loading or generation. Omit the effort to use the model default of `max`.
+
+For Chat Completions, a non-null top-level `reasoning_effort` takes priority
+over `chat_template_kwargs.reasoning_effort`. When the top-level value is
+omitted or null, the template kwarg is used and validated instead. If both
+are omitted or null, the model default applies.
+
+This validation follows the `Glm5NextForConditionalGeneration` model
+architecture and also applies when a custom `--chat-template` is used.
+Other model architectures retain their existing effort handling.
+
 ## Custom parser
 
 The registered `--reasoning-parser` names are:

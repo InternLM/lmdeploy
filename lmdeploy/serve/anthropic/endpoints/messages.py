@@ -10,14 +10,17 @@ from fastapi import APIRouter, Depends, Request
 
 from lmdeploy.serve.core.chat_runner import ChatRunner, ChatRunnerOptions
 from lmdeploy.serve.core.exceptions import RequestError
+from lmdeploy.serve.core.pd import parse_pd_request
 from lmdeploy.serve.openai.protocol import ChatCompletionRequest
 from lmdeploy.serve.utils.server_utils import validate_json_request
 from lmdeploy.serve.utils.streaming_response import ManagedStreamingResponse
 
 from ..adapter import (
     build_message_content_blocks,
+    enabled_tools,
     map_finish_reason,
     normalize_tool_choice,
+    resolve_thinking,
     to_openai_messages,
     to_openai_tools,
 )
@@ -35,6 +38,11 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
         validation_error = check_request(request, raw_request, server_context)
         if validation_error is not None:
             return validation_error
+
+        try:
+            reasoning_effort, template_kwargs = resolve_thinking(request, server_context.async_engine)
+        except RequestError as error:
+            return create_request_error_response(error)
 
         # Resolve fallback input when messages is empty.
         parser_messages = None
@@ -60,6 +68,10 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
             except ValueError as err:
                 return create_error_response(HTTPStatus.BAD_REQUEST, str(err))
 
+        # Let ChatCompletionRequest choose its tools-dependent default when omitted.
+        choice_kwargs = {}
+        if request.tool_choice is not None:
+            choice_kwargs['tool_choice'] = normalize_tool_choice(request.tool_choice)
         openai_request = ChatCompletionRequest(
             model=request.model,
             messages=parser_messages or [],
@@ -67,25 +79,36 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
             temperature=request.temperature,
             top_p=request.top_p,
             top_k=request.top_k,
+            repetition_penalty=request.repetition_penalty,
+            media_io_kwargs=request.media_io_kwargs,
+            image_tokens_expanded=request.image_tokens_expanded,
+            mm_processor_kwargs=request.mm_processor_kwargs,
             stop=request.stop_sequences,
-            tools=to_openai_tools(request.tools),
-            tool_choice=normalize_tool_choice(request.tool_choice),
+            tools=to_openai_tools(enabled_tools(request)),
             return_logprob=bool(request.return_logprob),
             return_token_ids=bool(request.return_token_ids),
             return_routed_experts=bool(request.return_routed_experts),
+            routed_experts_start_len=request.routed_experts_start_len,
             include_stop_str_in_output=bool(request.include_stop_str_in_output),
-            chat_template_kwargs=(
-                {'enable_thinking': request.thinking.type != 'disabled'} if request.thinking is not None else None),
+            reasoning_effort=reasoning_effort,
+            chat_template_kwargs=template_kwargs,
+            **choice_kwargs,
         )
         try:
+            pd_options = parse_pd_request(
+                await raw_request.json(), server_context.async_engine,
+                expanded_image_ids=request.input_ids if request.image_tokens_expanded else None)
             chat_runner = await ChatRunner.prepare(
                 server_context,
                 openai_request,
                 ChatRunnerOptions(
                     input_ids=resolved_input_ids,
                     do_preprocess=resolved_input_ids is None,
+                    gen_config_kwargs=pd_options,
                 ),
             )
+            if pd_options['pd_prefill']:
+                return await chat_runner.collect_prefill(raw_request)
         except RequestError as error:
             return create_request_error_response(error)
 
@@ -99,6 +122,7 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
                             chat_runner.stream(),
                             request_id=request_id,
                             request=chat_request,
+                            prompt_token_ids=chat_runner.prompt_token_ids,
                     ):
                         yield event
                 finally:
@@ -143,7 +167,8 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
                 thinking_tokens=res.reasoning_tokens,
             ),
             output_ids=res.token_ids if chat_request.return_token_ids else None,
+            prompt_token_ids=chat_runner.prompt_token_ids if chat_request.return_token_ids else None,
             output_token_logprobs=output_token_logprobs,
             routed_experts=res.routed_experts if chat_request.return_routed_experts else None,
         )
-        return response.model_dump()
+        return response.model_dump(exclude={'prompt_token_ids'} if not chat_request.return_token_ids else None)

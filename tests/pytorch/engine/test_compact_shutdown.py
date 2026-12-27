@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
 from lmdeploy.pytorch.engine.engine import Engine
 from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker, _store_maker
@@ -94,6 +95,7 @@ def test_scheduler_failure_does_not_mask_original_error_or_skip_release():
 def test_worker_drain_awaits_producer_cancellation_before_io_close(dp):
     async def run():
         agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.model_config = SimpleNamespace(enable_replayssm=False)
         agent.dist_config = SimpleNamespace(dp=dp)
         events = []
         async def producer():
@@ -167,6 +169,7 @@ def test_shutdown_waits_for_real_shielded_spec_postprocess(monkeypatch, child_fa
         async def model_forward(*args, **kwargs):
             return dict(logits=torch.zeros((1, 1, 8)))
         agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.model_config = SimpleNamespace(enable_replayssm=False)
         agent.rank, agent.need_output = 1, False
         agent._postprocess_task = None
         agent.kv_connector = SimpleNamespace(shutdown=lambda: events.append('connector closed'))
@@ -188,7 +191,7 @@ def test_shutdown_waits_for_real_shielded_spec_postprocess(monkeypatch, child_fa
         inputs = SimpleNamespace(is_dummy=False, is_decoding=True, ssm_state_meta=object(),
                                  seq_length=torch.tensor([1]), input_ids=torch.tensor([[1]]),
                                  is_chunk=False, is_first_chunk=False, is_last_chunk=False, dp_meta=None)
-        cache = SimpleNamespace(ssm_state_access_id=1, kv_restore_plan=None, kv_save_plan=None)
+        cache = CacheCheckpointInputs(ssm_state_access_id=1)
         manager = SimpleNamespace(current_context=lambda: SimpleNamespace(
             dist_config=SimpleNamespace(attn_tp=2, dp=1)))
         monkeypatch.setattr(module, 'get_dist_manager', lambda: manager)
@@ -196,10 +199,18 @@ def test_shutdown_waits_for_real_shielded_spec_postprocess(monkeypatch, child_fa
         monkeypatch.setattr(torch.cuda, 'synchronize', lambda: events.append('cuda sync'))
         producer = asyncio.create_task(agent._async_step(inputs, extra_inputs=extra, cache_inputs=cache))
         agent.tasks = {producer}
-        await entered.wait()
-        child = agent._postprocess_task
-        drain = asyncio.create_task(agent.drain_for_shutdown())
+        started = asyncio.create_task(entered.wait())
+        tasks = [producer, started]
         try:
+            # Report a failed producer instead of waiting forever for its event.
+            done, _ = await asyncio.wait(tasks, timeout=5, return_when=asyncio.FIRST_COMPLETED)
+            if producer in done:
+                await producer
+            assert started in done, 'Speculative postprocess did not start.'
+            child = agent._postprocess_task
+            assert child is not None
+            drain = asyncio.create_task(agent.drain_for_shutdown())
+            tasks.extend((child, drain))
             for _ in range(20):
                 await asyncio.sleep(0)
             assert producer.cancelled()
@@ -215,13 +226,16 @@ def test_shutdown_waits_for_real_shielded_spec_postprocess(monkeypatch, child_fa
                 assert events == ['spec finished', 'cuda sync', 'connector closed']
         finally:
             resume.set()
-            await asyncio.gather(producer, child, drain, return_exceptions=True)
-    asyncio.run(run())
+            started.cancel()
+            producer.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+    asyncio.run(asyncio.wait_for(run(), timeout=10))
 
 
 def test_cancelled_shutdown_does_not_cancel_shielded_producer():
     async def run():
         agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.model_config = SimpleNamespace(enable_replayssm=False)
         entered, resume = asyncio.Event(), asyncio.Event()
         async def postprocess():
             entered.set()
@@ -243,3 +257,23 @@ def test_cancelled_shutdown_does_not_cancel_shielded_producer():
         await agent.drain_for_shutdown()
         agent.shutdown_kv_connector.assert_called_once()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('drain_error', [False, True])
+def test_plain_store_shutdown_requires_drain_before_releasing_paging(monkeypatch, drain_error):
+    scheduler = Mock(cache_config=SimpleNamespace(use_mooncake_store=True, compact_state_capacity=None))
+    scheduler.pd_coordinator.has_pending.return_value = False
+    scheduler.get_sessions.return_value = []
+    engine = _engine(monkeypatch, scheduler, drain_error=drain_error)
+    if drain_error:
+        with pytest.raises(RuntimeError, match='drain failed'):
+            asyncio.run(engine.async_loop())
+        scheduler.finish_kv_transfers_after_worker_drain.assert_not_called()
+        scheduler.shutdown.assert_not_called()
+    else:
+        engine.executor.drain_for_shutdown.side_effect = lambda: scheduler.shutdown.assert_not_called()
+        asyncio.run(engine.async_loop())
+        scheduler.finish_kv_transfers_after_worker_drain.assert_called_once()
+        scheduler.shutdown.assert_called_once()
+    engine.executor.drain_for_shutdown.assert_awaited_once()
+    engine.executor.release.assert_called_once()

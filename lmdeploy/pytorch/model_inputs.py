@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
+from math import gcd
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -30,6 +31,10 @@ class DPMeta:
     dp_is_decoding: bool = False
     dp_batches: list[int] = None
     dp_draft_num_tokens: list[int] = None
+    # Immutable host plan for DFlash-family phases; never graph-mutated.
+    block_plan: Any = None
+    max_kv_seqlen: int | None = None
+    dp_token_counts: tuple[int, ...] | None = None
 
     @staticmethod
     def _gather_tp_sizes(tp: int, seqlen: int, num_tokens: list[int], dist_ctx: dist.DistContext, layer_type: str):
@@ -60,7 +65,7 @@ class DPMeta:
         else:
             moe_tp_sizes = cls._gather_tp_sizes(moe_tp, seqlen, num_tokens, dist_ctx, layer_type='moe')
 
-        return DPMeta(tp_sizes=tp_sizes, moe_tp_sizes=moe_tp_sizes)
+        return DPMeta(tp_sizes=tp_sizes, moe_tp_sizes=moe_tp_sizes, dp_token_counts=tuple(num_tokens))
 
     def sync_tp_size(self, tp_size: int):
         self.tp_sizes = [tp_size] * len(self.tp_sizes)
@@ -391,6 +396,9 @@ class StepContext:
     # named views for operator-owned block caches and configured state caches
     block_caches: Mapping[str, torch.Tensor] | None = None
     named_state_caches: Mapping[str, torch.Tensor] | None = None
+    # Per-row standard ReplaySSM checkpoint publication request. CUDA graphs
+    # replace this runtime tensor with a fixed-address padded input buffer.
+    replayssm_force_flush: torch.BoolTensor | None = None
 
     # mrope
     mrope_position_ids: torch.Tensor | None = None
@@ -581,13 +589,21 @@ class BuildModelContext:
     num_spec_tokens: int = 0
     max_batch_size: int = 0
     spec_model_ctx: SpecModelBuildContext = field(default_factory=SpecModelBuildContext)
+    replayssm_buffer_len: int = 16
+    moe_backend: str = 'default'
+    max_prefill_token_num: int = 0
 
     @property
     def deep_ep_max_tokens_per_rank(self) -> int:
         """Infer DeepEP low-latency max dispatch tokens per rank."""
         if self.max_batch_size <= 0:
             return 128
-        return self.max_batch_size * (1 + self.num_spec_tokens)
+        num_tokens = self.max_batch_size * (1 + self.num_spec_tokens)
+        ep_size, _ = dist.get_ep_world_rank()
+        # DeepGEMM masked TMA tiles must not cross expert M partitions.
+        # Smallest per-rank alignment making capacity * ep_size a multiple of 128.
+        alignment = 128 // gcd(ep_size, 128)
+        return (num_tokens + alignment - 1) // alignment * alignment
 
 
 class StepContextManager(CtxMgrBase[StepContext]):

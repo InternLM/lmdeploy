@@ -6,9 +6,13 @@ import os
 import pickle
 import signal
 import struct
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from multiprocessing.context import SpawnContext
+from time import monotonic
 from typing import Any
+from uuid import uuid4
 
 import torch
 import torch.distributed as dist
@@ -23,6 +27,8 @@ from .base_worker import WorkerWrapperBase
 from .dist_utils import find_available_port, setup_master_addr
 
 logger = get_logger('lmdeploy')
+
+_VERSION_VOTE_TIMEOUT = 30.0
 
 # 1m shared memory
 SHARED_BLOCK_SIZE = 1 << 20
@@ -58,13 +64,12 @@ class Notifier:
         self._update_event_id()
 
     async def set_async(self):
-        # not safe if we might launch multiple reqs
         event_loop = asyncio.get_event_loop()
         self.events[self._event_id].set()
         if self._event_id == NUM_SHARED_BLOCK - 1:
             await event_loop.run_in_executor(None, self.bar.wait)
             [event.clear() for event in self.events]
-            self.bar.wait()
+            await event_loop.run_in_executor(None, self.bar.wait)
         self._update_event_id()
 
     @contextmanager
@@ -82,8 +87,8 @@ class Notifier:
         await event_loop.run_in_executor(None, self.events[self._event_id].wait)
         yield
         if self._event_id == NUM_SHARED_BLOCK - 1:
-            self.bar.wait()
-            self.bar.wait()
+            await event_loop.run_in_executor(None, self.bar.wait)
+            await event_loop.run_in_executor(None, self.bar.wait)
         self._update_event_id()
 
     def close(self):
@@ -112,6 +117,10 @@ class SharedBuffer:
             self.proc_mask = 0
 
         self.is_closed = False
+        # Both external sync callers and async RPCs submit whole messages to
+        # this writer. No ring/barrier wait runs on the model event loop.
+        self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix='mp-buffer-writer')
+        self._writer_state_lock = threading.Lock()
 
     @contextmanager
     def acquire_buf(self):
@@ -119,15 +128,17 @@ class SharedBuffer:
         assert buf is not None
         buf_start = self._buf_id * SHARED_BLOCK_REAL_SIZE
         out_buf = buf[buf_start:buf_start + SHARED_BLOCK_REAL_SIZE]
-        yield out_buf
+        try:
+            yield out_buf
+        finally:
+            out_buf.release()
         self._buf_id = (self._buf_id + 1) % NUM_SHARED_BLOCK
 
     def name(self):
         return self.shm.name
 
-    def pack_data(self, data, receiver_mask):
-        """Pack data."""
-        dumped_data = pickle.dumps(data, protocol=pickle.HIGHEST_PROTOCOL)
+    def pack_data(self, dumped_data: bytes, receiver_mask):
+        """Pack serialized data on the single writer thread."""
         data_size = len(dumped_data)
 
         num_packs = get_num_packages(data_size)
@@ -139,17 +150,34 @@ class SharedBuffer:
                 packed_data = head + dumped_data[:pac_size]
                 buf[:HEAD_SIZE + pac_size] = packed_data
                 dumped_data = dumped_data[pac_size:]
-                yield buf
+                yield
 
-    def send(self, data, receiver_mask: int = 0xff):
-        """Pack data."""
-        for _ in self.pack_data(data, receiver_mask):
+    def _send_serialized(self, dumped_data: bytes, receiver_mask: int):
+        for _ in self.pack_data(dumped_data, receiver_mask):
             self.notifier.set()
 
+    def _submit_send(self, data, receiver_mask: int):
+        # Keep tensor/IPC serialization on the caller's thread, as before.
+        dumped_data = pickle.dumps(data, protocol=pickle.HIGHEST_PROTOCOL)
+        with self._writer_state_lock:
+            if self.is_closed:
+                raise RuntimeError('SharedBuffer is closed')
+            return self._writer.submit(self._send_serialized, dumped_data, receiver_mask)
+
+    def send(self, data, receiver_mask: int = 0xff, *, timeout: float | None = None):
+        """Blocking send for setup and external synchronous callers."""
+        self._submit_send(data, receiver_mask).result(timeout=timeout)
+
     async def send_async(self, data, receiver_mask: int = 0xff):
-        """Async pack data."""
-        for _ in self.pack_data(data, receiver_mask):
-            await self.notifier.set_async()
+        """Submit an atomic message without blocking the event loop.
+
+        Once submitted, cancellation of the waiter does not retract a message: it may already be partly published.
+        close() aborts outstanding work.
+        """
+        pending = asyncio.wrap_future(self._submit_send(data, receiver_mask))
+        # A cancelled waiter must not leave a later close/abort exception unobserved.
+        pending.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        await asyncio.shield(pending)
 
     def _receive_step0(self):
         """step0."""
@@ -192,16 +220,27 @@ class SharedBuffer:
         """Async receive data."""
         async with self.notifier.wait_async():
             dumped_data, is_receiver, remain_size = self._receive_step0()
-        return self._receive_step1(dumped_data, is_receiver, remain_size)
+        while remain_size > 0:
+            async with self.notifier.wait_async():
+                with self.acquire_buf() as buf:
+                    pac_size = min(remain_size, SHARED_BLOCK_SIZE)
+                    remain_size -= pac_size
+                    if is_receiver:
+                        dumped_data += buf[HEAD_SIZE:HEAD_SIZE + pac_size]
+        return pickle.loads(dumped_data) if is_receiver else None
 
     def close(self):
-        if self.is_closed:
-            return
+        with self._writer_state_lock:
+            if self.is_closed:
+                return
+            self.is_closed = True
+        # Wake a writer blocked on ring reclamation before joining it. Drain
+        # the active writer before unmapping memory; queued messages are cancelled.
+        self.notifier.close()
+        self._writer.shutdown(wait=True, cancel_futures=True)
         self.shm.close()
         if self.is_create:
             self.shm.unlink()
-        self.notifier.close()
-        self.is_closed = True
 
 
 class MPExecutor(ExecutorBase):
@@ -253,13 +292,18 @@ class MPExecutor(ExecutorBase):
         logger.info('Creating processes.')
         self.procs: list[ExecutorProc] = []
         self.ret_bufs: list[SharedBuffer] = []
+        self._version_readers = []
+        self._version_checks = ThreadPoolExecutor(max_workers=1, thread_name_prefix='mp-version-check')
         for proc_id in range(self.world_size):
             proc = ExecutorProc(proc_id=proc_id, mp_ctx=mp_ctx)
 
             ret_notifier = Notifier(1, mp_ctx)
             ret_buf = SharedBuffer(0, notifier=ret_notifier)
             self.ret_bufs.append(ret_buf)
+            reader, writer = mp_ctx.Pipe(duplex=False)
+            self._version_readers.append(reader)
             proc.start(proc_id=proc_id,
+                       version_writer=writer,
                        comm_notifier=self.comm_notifier,
                        comm_buf_name=self.comm_buf_name,
                        ret_notifier=ret_notifier,
@@ -275,6 +319,7 @@ class MPExecutor(ExecutorBase):
                        device_type=device_type,
                        log_level=logger.level,
                        trust_remote_code=trust_remote_code)
+            writer.close()
             self.procs.append(proc)
 
         self._prefetch_task: asyncio.Task = None
@@ -295,6 +340,8 @@ class MPExecutor(ExecutorBase):
                        receiver_mask: int = 0xff,
                        return_mask: int = 0xff):
         """Collective rpc."""
+        if method == 'can_reuse_weight_version':
+            raise ValueError('Use can_reuse_weight_version() for dedicated worker votes')
         if args is None:
             args = list()
         if kwargs is None:
@@ -324,11 +371,13 @@ class MPExecutor(ExecutorBase):
                                    receiver_mask: int = 0xff,
                                    return_mask: int = 0xff):
         """Collective rpc."""
+        if method == 'can_reuse_weight_version':
+            raise ValueError('Use can_reuse_weight_version() for dedicated worker votes')
         if args is None:
             args = list()
         if kwargs is None:
             kwargs = dict()
-        self.comm_buf.send(
+        await self.comm_buf.send_async(
             dict(
                 method=method,
                 args=args,
@@ -402,9 +451,37 @@ class MPExecutor(ExecutorBase):
         """Build cache engine."""
         self.collective_rpc('warmup')
 
-    async def sleep(self, level: int = 1):
+    async def can_reuse_weight_version(self, weight_version: str) -> bool:
+        """Allow reuse only if every worker confirms the requested version."""
+        # A cancelled caller must not leave its votes for the next request.
+        # Serialize send + receive on one thread, independently of get_outputs.
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._version_checks, self._check_version, weight_version)
+
+    def _check_version(self, weight_version: str) -> bool:
+        """Read one vote per worker on pipes reserved for version checks."""
+        vote_id = uuid4().hex
+        deadline = monotonic() + _VERSION_VOTE_TIMEOUT
+        mask = (1 << len(self._version_readers)) - 1
+        command = dict(method='can_reuse_weight_version', args=(weight_version,), return_mask=0,
+                       version_vote_id=vote_id)
+        self.comm_buf.send(command, mask, timeout=_VERSION_VOTE_TIMEOUT)
+        unanimous = bool(self._version_readers)
+        for rank, reader in enumerate(self._version_readers):
+            while (remaining := deadline - monotonic()) > 0 and reader.poll(remaining):
+                reply_id, vote = reader.recv()
+                if reply_id == vote_id:
+                    unanimous &= vote
+                    break
+                # Late reply from a timed-out check. Never use it for this request.
+            else:
+                raise TimeoutError(f'MP worker {rank} timed out checking the Store weight version')
+        return unanimous
+
+    async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
-        await self.collective_rpc_async('sleep', args=(level, ), return_mask=0)
+        args = (level, ) if weight_version is None else (level, weight_version)
+        await self.collective_rpc_async('sleep', args=args, return_mask=0)
 
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
@@ -458,8 +535,16 @@ class MPExecutor(ExecutorBase):
             proc.join()
 
         self.comm_buf.close()
+        self._version_checks.shutdown(cancel_futures=True)
+        for reader in self._version_readers:
+            reader.close()
         for ret_buf in self.ret_bufs:
             ret_buf.close()
+
+    def terminate(self):
+        """MP release terminates and joins workers before freeing IPC
+        buffers."""
+        self.release()
 
 
 class MPWorkerWrapper(WorkerWrapperBase):
@@ -532,6 +617,7 @@ class ExecutorProc:
         comm_buf_name: str,
         ret_notifier: Any,
         ret_buf_name: str,
+        version_writer: Any,
         model_path: str,
         model_config: ModelConfig,
         cache_config: CacheConfig,
@@ -574,8 +660,7 @@ class ExecutorProc:
         asyncio.set_event_loop(event_loop)
         destroy_pg = worker.world_size > 1
         try:
-            event_loop.run_until_complete(
-                self._main_loop_impl(proc_id, comm_buf=comm_buf, ret_buf=ret_buf, worker=worker))
+            event_loop.run_until_complete(self._main_loop_impl(proc_id, comm_buf, ret_buf, worker, version_writer))
         except asyncio.CancelledError:
             logger.warning(f'Proc[{proc_id}] main loop cancelled.')
             destroy_pg = False
@@ -595,6 +680,7 @@ class ExecutorProc:
             worker.release()
             comm_buf.close()
             ret_buf.close()
+            version_writer.close()
             if dist.is_initialized() and destroy_pg:
                 dist.destroy_process_group()
 
@@ -605,7 +691,7 @@ class ExecutorProc:
             await ret_buf.send_async(ret)
 
     async def _main_loop_impl(self, proc_id: int, comm_buf: SharedBuffer, ret_buf: SharedBuffer,
-                              worker: MPWorkerWrapper):
+                              worker: MPWorkerWrapper, version_writer):
         """Main loop."""
         proc_mask = 1 << proc_id
         event_loop = asyncio.get_event_loop()
@@ -624,9 +710,12 @@ class ExecutorProc:
             call_async = asyncio.iscoroutinefunction(func)
 
             logger.debug(f'proc[{proc_id}] call method: <{method}>.')
-            if call_async:
+            if 'version_vote_id' in command:
+                assert method == 'can_reuse_weight_version' and return_mask == 0 and not call_async
+                version_writer.send((command['version_vote_id'], func(*args, **kwargs)))
+            elif call_async:
                 event_loop.create_task(self._task_wrapper(func, args, kwargs, need_return, ret_buf))
             else:
                 ret = func(*args, **kwargs)
                 if need_return:
-                    ret_buf.send(ret)
+                    await ret_buf.send_async(ret)

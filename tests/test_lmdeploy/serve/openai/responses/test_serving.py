@@ -7,9 +7,63 @@ import json
 
 import pytest
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
+from openai.types.shared import Reasoning
 
+from lmdeploy.serve.openai.api_server import validation_exception_handler
 from lmdeploy.serve.openai.responses import ResponsesRequest, create_responses_router
+from lmdeploy.serve.parsers.response_parser import BaseResponseParser
+from lmdeploy.serve.parsers.tool_parser.glm47_tool_parser import Glm47ToolParser
+
+
+@pytest.mark.parametrize('structured', [False, True])
+def test_trace_keeps_oversized_terminal_response_success(responses_endpoint, monkeypatch, structured):
+    from types import SimpleNamespace
+
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.trace import StatusCode
+
+    from lmdeploy.serve.observability import otel_trace, request_trace
+    from lmdeploy.serve.openai.responses import streaming
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(otel_trace, '_tracer', provider.get_tracer('large-responses'))
+    monkeypatch.setattr(request_trace, 'ENABLED', True)
+    monkeypatch.setattr(otel_trace, 'initialize', lambda: None)
+    if not structured:
+        monkeypatch.setattr(streaming, 'trace_frame', lambda frame, payload: frame)
+    else:
+        def reject_reparse(*args):
+            raise AssertionError('Structured Responses output must not be decoded again')
+        monkeypatch.setattr(request_trace, '_decode_json', reject_reparse)
+    _, context = responses_endpoint
+
+    def generate(request, **kwargs):
+        async def outputs():
+            yield SimpleNamespace(response='x' * (1150 * 1024), token_ids=[1], input_token_len=1,
+                                  generate_token_len=1, finish_reason='stop', cached_tokens=0,
+                                  logprobs=None, routed_experts=None, cache_block_ids=None, pd_handoff=None)
+        return outputs()
+
+    context.async_engine.generate = generate
+    app = FastAPI()
+    app.include_router(create_responses_router(context))
+    try:
+        with TestClient(request_trace.RequestTraceMiddleware(app)) as client:
+            response = client.post('/v1/responses', json=dict(model='fake-model', input='Hi', stream=True))
+        assert response.status_code == 200
+        assert 'event: response.completed\n' in response.text
+        assert len(response.content) > 1024 * 1024
+        span, = exporter.get_finished_spans()
+        assert span.status.status_code == StatusCode.OK
+        assert span.attributes['lmdeploy.outcome'] == 'success'
+    finally:
+        provider.shutdown()
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -42,7 +96,7 @@ def test_http_unknown_content_is_rejected_with_its_location(responses_endpoint, 
         pytest.param('temperature', 2.1, id='temperature-above-range'),
         pytest.param('top_p', -0.1, id='top-p-below-range'),
         pytest.param('top_p', 1.1, id='top-p-above-range'),
-        pytest.param('top_k', -1, id='negative-top-k'),
+        pytest.param('top_k', -2, id='top-k-below-minus-one'),
         pytest.param('min_p', -0.1, id='min-p-below-range'),
         pytest.param('min_p', 1.1, id='min-p-above-range'),
     ],
@@ -58,6 +112,19 @@ def test_responses_rejects_invalid_sampling_parameter(
 
     assert response.status_code == 400
     assert json.loads(response.body)['error']['param'] == field_name
+
+
+@pytest.mark.parametrize('top_k', [-1, 0, 20])
+def test_responses_normalizes_top_k_override(responses_endpoint, fake_raw_request, top_k):
+    endpoint, context = responses_endpoint
+    context.default_gen_config = {'top_k': 10}
+    response = asyncio.run(endpoint(
+        ResponsesRequest(model='fake-model', input='Hi', top_k=top_k), fake_raw_request))
+
+    assert response['output_text'] == 'ok'
+    config = context.async_engine.preprocess_kwargs['gen_config']
+    assert config.top_k == max(0, top_k)
+    assert config.temperature == 1.0
 
 
 def test_responses_rejects_empty_input_list(responses_endpoint,
@@ -114,6 +181,41 @@ def test_responses_tool_choice_validation_uses_tool_choice_error_param(
 
     assert response.status_code == 400
     assert json.loads(response.body)['error']['param'] == 'tool_choice'
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('options', [{}, {'tools': []}, {'tool_choice': 'auto'}])
+def test_responses_without_tools_preserve_tool_markup(responses_endpoint, fake_raw_request, sse_payloads,
+                                                       stream, options):
+    class Parser(BaseResponseParser):
+        tool_parser_cls = Glm47ToolParser
+
+    endpoint, context = responses_endpoint
+    context.response_parser_cls = Parser
+    original_generate = context.async_engine.generate
+    markup = '<tool_call>get_weather</tool_call>'
+
+    async def generate(*args, **kwargs):
+        async for result in original_generate(*args, **kwargs):
+            result.response = markup
+            yield result
+
+    context.async_engine.generate = generate
+
+    async def run():
+        request = ResponsesRequest(model='fake-model', input='Hi', stream=stream, **options)
+        response = await endpoint(request, fake_raw_request)
+        if stream:
+            events = sse_payloads([event async for event in response.body_iterator])
+            assert ''.join(e['delta'] for e in events if e['type'] == 'response.output_text.delta') == markup
+            return next(e['response'] for e in events if e['type'] == 'response.completed')
+        return response
+
+    result = asyncio.run(run())
+    assert result['tool_choice'] == 'auto'
+    assert result['tools'] == []
+    assert [item['type'] for item in result['output']] == ['message']
+    assert result['output'][0]['content'][0]['text'] == markup
 
 
 def test_responses_tool_choice_none_does_not_require_tool_parser(
@@ -189,6 +291,9 @@ def test_responses_non_streaming_reports_reasoning_tokens(
 def test_responses_non_streaming_disconnect_cleans_up_session(
         responses_endpoint):
     class _DisconnectedRawRequest:
+
+        async def json(self):
+            return {}
 
         async def is_disconnected(self):
             return True
@@ -375,9 +480,20 @@ def test_responses_engine_error_is_not_returned_as_bad_request(
 
 
 @pytest.mark.parametrize('stream', [False, True])
-@pytest.mark.parametrize('effort', [None, 'none', 'low', 'medium', 'high'])
-def test_responses_forwards_reasoning_effort(responses_endpoint, fake_raw_request, stream, effort):
+@pytest.mark.parametrize('arch, effort, resolved_effort', [
+    (None, None, None),
+    ('Glm5NextForConditionalGeneration', 'none', None),
+    (None, 'low', 'low'),
+    (None, 'medium', 'medium'),
+    (None, 'high', 'high'),
+    ('Glm5NextForConditionalGeneration', 'medium', 'high'),
+    ('Glm5NextForConditionalGeneration', 'xhigh', 'max'),
+    ('Glm5NextForConditionalGeneration', 'ultra', 'max'),
+])
+def test_responses_forwards_reasoning_effort(
+        responses_endpoint, fake_raw_request, sse_payloads, stream, arch, effort, resolved_effort):
     endpoint, context = responses_endpoint
+    context.async_engine.arch = arch
     options = {} if effort is None else {'reasoning': {'effort': effort}}
 
     async def run():
@@ -387,10 +503,13 @@ def test_responses_forwards_reasoning_effort(responses_endpoint, fake_raw_reques
             return [event async for event in response.body_iterator]
         return response
 
-    asyncio.run(run())
+    result = asyncio.run(run())
     kwargs = context.async_engine.preprocess_kwargs
-    assert kwargs['reasoning_effort'] == (None if effort == 'none' else effort)
+    assert kwargs['reasoning_effort'] == resolved_effort
     assert kwargs['chat_template_kwargs'] == (None if effort is None else {'enable_thinking': effort != 'none'})
+    if stream:
+        result = next(event['response'] for event in sse_payloads(result) if event['type'] == 'response.completed')
+    assert (result.get('reasoning') or {}).get('effort') == effort
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -422,7 +541,7 @@ def test_responses_preserves_cached_tokens(responses_endpoint, fake_raw_request,
     assert result['usage']['total_tokens'] == 2581
 
 
-@pytest.mark.parametrize('effort', ['minimal', 'xhigh'])
+@pytest.mark.parametrize('effort', ['minimal', 'xhigh', 'ultra'])
 def test_responses_rejects_unsupported_reasoning_effort(responses_endpoint, fake_raw_request, effort):
     endpoint, context = responses_endpoint
     response = asyncio.run(endpoint(
@@ -430,3 +549,27 @@ def test_responses_rejects_unsupported_reasoning_effort(responses_endpoint, fake
     assert response.status_code == 400
     assert json.loads(response.body)['error']['param'] == 'reasoning.effort'
     assert context.async_engine.preprocess_kwargs is None
+
+
+@pytest.mark.parametrize('effort', ['bogus', 7])
+def test_http_invalid_reasoning_effort_reports_request_field(responses_endpoint, effort):
+    _, context = responses_endpoint
+    app = FastAPI()
+    app.include_router(create_responses_router(context))
+    app.add_exception_handler(RequestValidationError, validation_exception_handler)
+
+    with TestClient(app) as client:
+        response = client.post('/v1/responses', json=dict(model='fake-model', input='Hi', reasoning={'effort': effort}))
+
+    assert response.status_code == 400
+    error = response.json()['error']
+    assert error['type'] == 'invalid_request_error'
+    assert error['message'].startswith('reasoning.effort:')
+    assert context.async_engine.preprocess_kwargs is None
+
+
+def test_responses_accepts_sdk_reasoning_instance():
+    reasoning = Reasoning(effort='medium', summary='auto', provider_hint='custom')
+    request = ResponsesRequest(model='fake-model', input='Hi', reasoning=reasoning)
+
+    assert request.reasoning.model_dump(exclude_unset=True) == reasoning.model_dump(exclude_unset=True)

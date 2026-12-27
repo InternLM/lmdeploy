@@ -14,6 +14,8 @@ def check_request(request: ChatCompletionRequest,
                   server_context,
                   json_request: dict | None = None) -> str:
     """Validate chat-completion options and fan-out compatibility."""
+    if request.image_tokens_expanded and (request.messages or not request.input_ids or not request.image_data):
+        return 'image_tokens_expanded requires non-empty input_ids and image_data only'
     engine_config = server_context.engine_config
     session_manager = server_context.session_manager
     try:
@@ -57,12 +59,12 @@ def check_request(request: ChatCompletionRequest,
         if any(
                 json_request.get(key)
                 for key in ('migration_request', 'with_cache',
-                            'preserve_cache')):
+                            'preserve_cache', 'pd_prefill')):
             return 'n > 1 is not supported with cache migration.'
     if request.top_p is not None and not (0 < request.top_p <= 1):
         return f'The top_p {request.top_p!r} must be in (0, 1].'
-    if request.top_k is not None and request.top_k < 0:
-        return f'The top_k {request.top_k!r} cannot be a negative integer.'
+    if request.top_k is not None and request.top_k < -1:
+        return f'The top_k {request.top_k!r} must be -1, 0, or a positive integer.'
     if request.temperature is not None and not (0 <= request.temperature <= 2):
         return f'The temperature {request.temperature!r} must be in [0, 2]'
     if request.min_p is not None and not (0 <= request.min_p <= 1):

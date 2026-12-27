@@ -1,17 +1,18 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from functools import lru_cache
 from typing import Any
 
 import numpy as np
 import torch
 from torch import nn
+from torch.nn import functional as F
 from transformers.configuration_utils import PretrainedConfig
 
 from lmdeploy.pytorch.engine.input_process import BaseModelInputProcessor, PreprocessInputResult
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
-from lmdeploy.pytorch.multimodal.data_type import MultiModalData
+from lmdeploy.pytorch.multimodal.data_type import MultiModalData, get_image_mrope_pos_ids
 from lmdeploy.pytorch.nn import LayerNorm, build_rotary_embedding_from_config
 from lmdeploy.pytorch.nn.linear import build_colwise_linear, build_rowwise_linear
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
@@ -127,11 +128,14 @@ class Qwen3VLVisionPatchEmbed(nn.Module):
                               device=device)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        target_dtype = self.proj.weight.dtype
+        weight = self.proj.weight
         hidden_states = hidden_states.view(-1, self.in_channels, self.temporal_patch_size, self.patch_size,
-                                           self.patch_size)
-        hidden_states = self.proj(hidden_states.to(dtype=target_dtype)).view(-1, self.embed_dim)
-        return hidden_states
+                                           self.patch_size).to(dtype=weight.dtype)
+        if weight.is_cuda:
+            # Each packed patch is one kernel window. Use GEMM to avoid the
+            # CUDA slow_conv3d fallback on large batches of patches.
+            return F.linear(hidden_states.flatten(1), weight.flatten(1), self.proj.bias)
+        return self.proj(hidden_states).view(-1, self.embed_dim)
 
 
 class Qwen3VLVisionMLP(nn.Module):
@@ -650,23 +654,9 @@ class Qwen3VLInputProcessor(BaseModelInputProcessor):
         self.config = config
         self.dtype = dtype
 
-    @classmethod
-    def _get_multimodal_pos_ids(cls, grid_thw: Sequence[int]) -> np.ndarray:
-        """Get mrope ids."""
-        t, h, w = grid_thw
-        h = h // 2
-        w = w // 2
-        stride = np.array([h * w, w, 1])[None]
-        size = np.array([t, h, w])[None]
-        pos_ids = np.arange(t * h * w)[:, None].repeat(3, axis=1)
-        pos_ids = pos_ids // stride % size
-        return pos_ids
-
-    @classmethod
-    def make_mrope(cls, grid_thw: torch.Tensor):
-        grid_thw = grid_thw.tolist() if grid_thw.dim() == 1 else grid_thw[0].tolist()
-        img_pos_ids = cls._get_multimodal_pos_ids(grid_thw)
-        return img_pos_ids
+    @staticmethod
+    def make_mrope(grid_thw: torch.Tensor):
+        return get_image_mrope_pos_ids(grid_thw)
 
     def _make_image_mm_data(self, input_mm: dict[str, Any]) -> MultiModalData:
         """Make image MultiModalData."""
@@ -682,6 +672,7 @@ class Qwen3VLInputProcessor(BaseModelInputProcessor):
                                  start=offset[0],
                                  end=offset[1],
                                  mrope_pos_ids=mrope_pos_ids,
+                                 content_hash=input_mm.get('content_hash'),
                                  meta=dict(grid_thw=image_grid_thw, image_token_id=image_token_id))
         return mm_data
 

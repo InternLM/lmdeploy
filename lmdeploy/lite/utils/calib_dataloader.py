@@ -2,6 +2,10 @@
 import numpy as np
 import torch
 
+from lmdeploy.utils import get_logger
+
+logger = get_logger('lmdeploy')
+
 NUM_LOADED_SAMPLES = 30000
 
 
@@ -204,7 +208,7 @@ def get_pileval(dataset, tokenizer, nsamples, seed, seqlen=512):
     # now concatenate all samples and split according to block size
     cat_samples = torch.cat(samples, dim=1)
     n_split = cat_samples.shape[1] // seqlen
-    print(f' * Split into {n_split} blocks')
+    logger.info('Split into %s blocks', n_split)
     return [cat_samples[:, i * seqlen:(i + 1) * seqlen] for i in range(n_split)]
 
 
@@ -243,7 +247,7 @@ def get_gsm8k(dataset, tokenizer, nsamples, seed, seqlen):
             break
     cat_samples = torch.cat(samples, dim=1)
     n_split = cat_samples.shape[1] // seqlen
-    print(f' * Split into {n_split} blocks')
+    logger.info('Split into %s blocks', n_split)
     return [cat_samples[:, i * seqlen:(i + 1) * seqlen] for i in range(n_split)]
 
 
@@ -282,7 +286,7 @@ def get_neuralmagic_calibration(dataset, tokenizer, nsamples, seed, seqlen):
             break
     cat_samples = torch.cat(samples, dim=1)
     n_split = cat_samples.shape[1] // seqlen
-    print(f' * Split into {n_split} blocks')
+    logger.info('Split into %s blocks', n_split)
     return [cat_samples[:, i * seqlen:(i + 1) * seqlen] for i in range(n_split)]
 
 
@@ -321,7 +325,7 @@ def get_open_platypus(dataset, tokenizer, nsamples, seed, seqlen):
             break
     cat_samples = torch.cat(samples, dim=1)
     n_split = cat_samples.shape[1] // seqlen
-    print(f' * Split into {n_split} blocks')
+    logger.info('Split into %s blocks', n_split)
     return [cat_samples[:, i * seqlen:(i + 1) * seqlen] for i in range(n_split)]
 
 

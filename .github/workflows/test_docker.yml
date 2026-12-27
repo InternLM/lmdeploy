@@ -20,6 +20,8 @@ jobs:
       pull-requests: write
     runs-on: ubuntu-latest
     strategy:
+      # Complete every configuration even if another build loses its runner.
+      fail-fast: false
       matrix:
         cuda_build_target: [cu130, cu128]
         python_version: ['3.10', '3.11', '3.12', '3.13']
@@ -56,7 +58,10 @@ jobs:
           git config --local --unset "http.https://github.com/.extraheader"
       - name: Build Docker image
         run: |
-          docker build . -t lmdeploy:latest -f docker/Dockerfile --build-arg CUDA_VERSION=${CUDA_BUILD_TARGET} --build-arg PYTHON_VERSION=${PYTHON_VERSION}
+          # All CUDA/Python combinations build native wheels on the same size hosted runner.
+          docker build . -t lmdeploy:latest -f docker/Dockerfile \
+            --build-arg "CUDA_VERSION=$CUDA_BUILD_TARGET" --build-arg "PYTHON_VERSION=$PYTHON_VERSION" \
+            --build-arg MAX_JOBS=1 --build-arg CMAKE_BUILD_PARALLEL_LEVEL=1
       - name: Test image with lmdeploy check_env
         run: |
           docker images

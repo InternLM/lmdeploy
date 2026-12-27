@@ -14,6 +14,7 @@ from .config import DistConfig, TPMode
 
 if TYPE_CHECKING:
     from .backends.communicator import DeviceCommunicator
+    from .backends.cuda.attention.cp import DCPManager
 
 
 @dataclass
@@ -82,11 +83,10 @@ def _build_tp_group_impl(tp: int,
     assert tp > 1
     tp_rank = rank % tp
     tp_group_id = rank // tp
-    gather_group_id = (rank - tp_group_id * tp) % attn_tp
     ranks = range(world_size)
     tp_gpu_groups = []
     tp_cpu_groups = []
-    gather_groups = []
+    gather_group = None
     for start in range(0, world_size, tp):
         tp_ranks = ranks[start:start + tp]
         group = dist.new_group(ranks=tp_ranks, timeout=timeout, backend=ccl_backend)
@@ -98,18 +98,14 @@ def _build_tp_group_impl(tp: int,
         if tp_mode == TPMode.DP_TP and attn_tp != tp:
             for g_start in range(start, start + attn_tp):
                 g_ranks = ranks[g_start:(g_start + tp):attn_tp]
-                gather_group = dist.new_group(ranks=g_ranks, timeout=timeout, backend=ccl_backend)
-                gather_groups.append(gather_group)
+                group = dist.new_group(ranks=g_ranks, timeout=timeout, backend=ccl_backend)
+                if rank in g_ranks:
+                    gather_group = group
     tp_gpu_group = tp_gpu_groups[tp_group_id]
     tp_cpu_group = tp_cpu_groups[tp_group_id]
 
-    if tp_mode == TPMode.DP_TP:
-        if attn_tp == tp:
-            gather_group = tp_gpu_group
-        else:
-            gather_group = gather_groups[gather_group_id]
-    else:
-        gather_group = None
+    if tp_mode == TPMode.DP_TP and attn_tp == tp:
+        gather_group = tp_gpu_group
     return DistGroup(
         rank=tp_rank,
         cpu_group=tp_cpu_group,
@@ -237,17 +233,20 @@ def _build_dcp_group(context: 'DistContext', timeout: timedelta,
     )
 
 
-def _build_tp_communicators(context: 'DistContext'):
-    """Attach one communicator to each rank-local, unique TP group."""
+def _build_communicators(context: 'DistContext'):
+    """Attach one communicator to each rank-local, unique TP/DCP group."""
     build_communicator = context.communicator_builder
-    groups = (context.attn_tp_group, context.mlp_tp_group, context.moe_tp_group)
-    for group in {id(group): group for group in groups}.values():
+    tp_groups = (context.attn_tp_group, context.mlp_tp_group, context.moe_tp_group)
+    groups = [('tp', group) for group in {id(group): group for group in tp_groups}.values()]
+    groups.append(('dcp', context.dcp_group))
+    for group_name, group in groups:
         if group.gpu_group is None:
             continue
         group.communicator = build_communicator(
             cpu_group=group.cpu_group,
             device_group=group.gpu_group,
             dist_config=context.dist_config,
+            group_name=group_name,
         )
 
 
@@ -262,6 +261,7 @@ class DistContext:
     mlp_tp_group: DistGroup = None
     moe_tp_group: DistGroup = None
     dcp_group: DistGroup = None
+    dcp_manager: 'DCPManager' = None
 
     cpu_group: dist.ProcessGroup = None
     ep_gpu_group: dist.ProcessGroup = None
@@ -330,10 +330,12 @@ class DistContext:
 
         # tp
         _build_tp_group(context, timeout, cpu_backend=cpu_backend, ccl_backend=ccl_backend)
-        _build_tp_communicators(context)
 
         # cp
         _build_dcp_group(context, timeout, cpu_backend=cpu_backend, ccl_backend=ccl_backend)
+
+        # communicator
+        _build_communicators(context)
 
         # ep
         cls._build_ep_group(context, timeout, ccl_backend=ccl_backend)
@@ -341,7 +343,10 @@ class DistContext:
         return context
 
     def close(self):
-        """Close groups."""
+        """Close DCP resources before their process groups."""
+        if self.dcp_manager is not None:
+            self.dcp_manager.close()
+            self.dcp_manager = None
         if not dist.is_initialized():
             return
         if self.dcp_group is not None:
@@ -479,10 +484,30 @@ def get_group(group_type: str, device: str):
         raise RuntimeError(f'Unknown group type: {group_type}')
 
 
+def _try_optimized_all_reduce(tensor, op, group, async_op):
+    """Run an optimized synchronous CUDA SUM when eligible."""
+    if not (tensor.is_cuda and op == ReduceOp.SUM and not async_op and group is not None):
+        return False
+
+    context = get_dist_manager().current_context()
+    # The public API exposes raw process groups, so find the wrapper that owns this one.
+    for tp_group in (context.attn_tp_group, context.mlp_tp_group, context.moe_tp_group):
+        if tp_group is not None and tp_group.gpu_group is group:
+            if tp_group.communicator is not None:
+                tp_group.communicator.all_reduce_(tensor)
+                return True
+            break
+    return False
+
+
 def all_reduce(tensor, op=ReduceOp.SUM, group='tp', async_op=False):
     """All reduce."""
     if isinstance(group, str):
         group = get_group(group, 'gpu')
+
+    if _try_optimized_all_reduce(tensor, op, group, async_op):
+        return None
+
     return dist.all_reduce(tensor, op, group, async_op)
 
 
@@ -545,6 +570,8 @@ def reduce_scatter_by_tp_sizes(out: torch.Tensor, rank: int, tp_sizes: list[int]
     attn_tp = get_dist_manager().current_config().attn_tp
     outs = list(out.split(tp_sizes, -2))
     outs = [item for item in outs for _ in range(attn_tp)]
-    out = outs[rank]
+    # Input chunks repeat across attention peers, so the receive buffer must
+    # not overwrite a chunk that another destination still reads.
+    out = torch.empty_like(outs[rank])
     dist.reduce_scatter(out, outs, group=group)
     return out

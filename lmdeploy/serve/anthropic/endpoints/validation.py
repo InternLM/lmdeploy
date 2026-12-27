@@ -7,7 +7,7 @@ from http import HTTPStatus
 
 from fastapi import Request
 
-from ..adapter import get_model_list
+from ..adapter import enabled_tools, get_model_list
 from ..errors import create_error_response
 from ..protocol import MessagesRequest
 
@@ -91,14 +91,17 @@ def _validate_sampling_request(request: MessagesRequest):
         return create_error_response(
             HTTPStatus.BAD_REQUEST,
             f'top_p {request.top_p!r} must be in [0, 1].')
-    if request.top_k is not None and request.top_k < 0:
+    if request.top_k is not None and request.top_k < -1:
         return create_error_response(
             HTTPStatus.BAD_REQUEST,
-            f'top_k {request.top_k!r} cannot be a negative integer.')
+            f'top_k {request.top_k!r} must be -1, 0, or a positive integer.')
     return None
 
 
 def _validate_input_request(request: MessagesRequest):
+    if request.image_tokens_expanded and (not request.input_ids or not request.image_data):
+        return create_error_response(HTTPStatus.BAD_REQUEST,
+                                     'image_tokens_expanded requires non-empty input_ids and image_data only')
     # messages has higher priority. input_ids and image_data are only used when
     # messages is empty. image_data requires input_ids.
     if not messages_empty(request):
@@ -128,6 +131,10 @@ def _validate_input_request(request: MessagesRequest):
         return create_error_response(
             HTTPStatus.BAD_REQUEST,
             'system cannot be used when input_ids is set because raw input_ids bypass message rendering.')
+    if request.output_config is not None and request.output_config.effort is not None:
+        return create_error_response(
+            HTTPStatus.BAD_REQUEST,
+            'output_config.effort cannot be used when input_ids is set because raw input_ids bypass message rendering.')
     # Raw input_ids already include the rendered tool prompt, but tools and
     # tool_choice still describe the generated output. Keep that schema for
     # parser validation/coercion and guided decoding without rendering it again.
@@ -152,7 +159,7 @@ def _validate_tool_choice_request(request: MessagesRequest, parser_cls):
                 HTTPStatus.BAD_REQUEST,
                 f"Tool choice 'tool' not found in `tools`: {tool_name!r}.")
 
-    if request.tools and (parser_cls is None or parser_cls.tool_parser_cls is None):
+    if enabled_tools(request) and (parser_cls is None or parser_cls.tool_parser_cls is None):
         return create_error_response(
             HTTPStatus.BAD_REQUEST,
             'Please launch the api_server with --tool-call-parser if you want to use tool calling.')

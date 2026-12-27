@@ -35,7 +35,8 @@ class StateBank:
 
     ``unit_ids`` is a snapshot, replaced rather than modified during promotion.
     Decode uses the device token boundary to select among these IDs; this owner
-    never reads per-token acceptance back to the host.
+    never reads per-token acceptance back to the host. Replay owns only the
+    auxiliary slot: empty unit_ids still requires whole-forward access holds.
     """
     auxiliary_id: int
     unit_ids: tuple[int, ...]
@@ -45,7 +46,8 @@ class StateBank:
     # access holds, so a later prefetched chunk may reserve another output.
     pending_checkpoint: 'StateReference | None' = None
     pending_load: 'StateAccess | None' = None
-    # One-shot private input (unit ID, exact token boundary), not a shared ref.
+    # One-shot loaded input (unit ID, exact token boundary). After freezing it
+    # can be shared, but the worker still needs this first-prefill source bind.
     loaded_input: tuple[int, int] | None = None
     closing: bool = False
     failed: bool = False
@@ -189,7 +191,7 @@ class SSMStateManager:
     def get_num_free_runtime(self) -> int:
         """Admit only requests whose eventual complete ring still fits."""
         if not self.capacity.bank_width:
-            return 0
+            return self.get_num_free_runtime_slots()
         return min(self.get_num_free_runtime_slots(),
                    self.get_num_free_optional() // self.capacity.bank_width)
 
@@ -209,7 +211,7 @@ class SSMStateManager:
         Serving starts with one prefill destination and reserves capacity for later promotion. Padding in its ID table
         is not allocated payload; decode submission requires the complete ring.
         """
-        width = 1 if prefill else self.capacity.bank_width
+        width = min(1, self.capacity.bank_width) if prefill else self.capacity.bank_width
         if self.get_num_free_runtime() == 0:
             raise RuntimeError('No capacity for a complete state bank.')
         slot = next(i for i in range(1, self.capacity.request_slots) if i not in self._banks)
@@ -304,6 +306,30 @@ class SSMStateManager:
         unit.boundary = None
         unit.producer_bank = None
         self.release_reference(reference)
+
+    def reserve_decode_snapshot(self, access_id: int, bank: StateBank, boundary: int) -> StateReference:
+        """Add a conditional snapshot destination before dispatching a bound
+        forward.
+
+        Unlike direct prefill exports, adjacent prefetched forwards may attempt the same boundary. Each owns a private
+        destination, held by its existing completion ticket even when acceptance or cancellation discards the snapshot.
+        """
+        access = self._accesses[access_id]
+        self._check_bank(bank)
+        if access.finished or access.failed or bank not in access._banks or not access.bank_ids:
+            raise ValueError('Decode snapshots require this bank\'s live model forward.')
+        if boundary <= 0 or self.get_num_free_optional() == 0:
+            raise ValueError('Decode snapshots require a positive boundary and optional capacity.')
+        unit = self._allocate_unit()
+        unit.boundary = boundary
+        unit.phase = 'submitted'
+        unit.producer = access
+        unit.producer_bank = bank
+        unit.accesses.add(access)
+        unit.writers.add(access)
+        access._units += (unit,)
+        access._writes += (unit,)
+        return self._reference(unit, 'reservation')
 
 
     def retain(self, reference: StateReference, owner: Owner) -> StateReference:
@@ -403,8 +429,9 @@ class SSMStateManager:
         nothing."""
         for bank in banks:
             self._check_bank(bank)
-            if not 1 <= len(bank.unit_ids) <= self.capacity.bank_width:
-                raise ValueError('Prefill requires an admitted nonempty state bank.')
+            minimum = min(1, self.capacity.bank_width)
+            if not minimum <= len(bank.unit_ids) <= self.capacity.bank_width:
+                raise ValueError('Prefill requires an admitted state bank.')
         return self._submit_banks(banks, stream, wait_for, checkpoints=checkpoints)
 
     def _submit_banks(self, banks: tuple[StateBank, ...], stream: int,
@@ -472,8 +499,9 @@ class SSMStateManager:
         """Lease one private destination until actual all-rank Store
         completion.
 
-        Admission already owns the load destination and auxiliary slot. No staging, freeze/replacement, Store-save
-        credit or extra unit is allocated. A pending load excludes all model plans, even on the same stream: Store
+        Native admission already owns its destination. Auxiliary Replay leases a shared exact-boundary unit,
+        retaining it as the request input until prefill completes. A pending load excludes all model plans, even
+        on the same stream: Store
         writes are asynchronous and cannot use model stream ordering as proof.
         """
         self._check_bank(bank)
@@ -482,13 +510,33 @@ class SSMStateManager:
         if (bank.accesses or bank.input_ref is not None or bank.pending_checkpoint is not None
                 or bank.loaded_input is not None):
             raise ValueError('A compact load requires an idle, unbound request bank.')
-        unit = self._units[bank.unit_ids[0]]
+        if self.capacity.runtime_is_auxiliary:
+            if not self.get_num_free_optional():
+                raise RuntimeError('No unit available for a shared Store load destination.')
+            unit = self._allocate_unit()
+            unit.boundary, unit.phase = boundary, 'submitted'
+            bank.input_ref = self._reference(unit, 'request')
+        else:
+            unit = self._units[bank.unit_ids[0]]
         access = StateAccess((unit,), (unit,), (bank,), bank.stream, (), _load_boundary=boundary)
         unit.accesses.add(access)
         unit.writers.add(access)
         bank.accesses.add(access)
         bank.pending_load = access
+        if self.capacity.runtime_is_auxiliary:
+            unit.producer, unit.producer_bank = access, bank
         return self._register_access(access)
+
+    def submit_export(self, bank: StateBank) -> StateAccess:
+        """Hold a completed request's bank, auxiliary slot and immutable input.
+
+        PD reads have their own lifetime and do not consume Store save credits. The scheduler freezes the request until
+        the granted reader terminates.
+        """
+        self._check_bank(bank)
+        if bank.accesses or bank.pending_checkpoint is not None:
+            raise ValueError('PD export requires completed model producers.')
+        return self._submit_banks((bank,), bank.stream, (), checkpoints=())
 
     def consume_loaded_inputs(self, access: StateAccess) -> None:
         """Commit one-shot loaded IDs after the CPU forward packet is bound.
@@ -500,6 +548,34 @@ class SSMStateManager:
             raise ValueError('Loaded input binding requires a live model bank access.')
         for bank in access._banks:
             bank.loaded_input = None
+
+    def freeze_loaded_input(self, bank: StateBank) -> StateReference | None:
+        """Detach a completed native load from future writes, without copying.
+
+        An optional unit replaces the private destination. The loaded unit becomes an immutable checkpoint and remains
+        this request's input. Capacity pressure leaves the ordinary private-input path unchanged.
+        """
+        self._check_bank(bank)
+        if self.capacity.runtime_is_auxiliary or bank.loaded_input is None:
+            return None
+        if bank.accesses or bank.input_ref is not None or bank.pending_checkpoint is not None:
+            raise ValueError('Freezing a loaded input requires an idle, unbound request bank.')
+        if not self.get_num_free_optional():
+            return None
+        unit_id, boundary = bank.loaded_input
+        unit = self._units[unit_id]
+        if unit.bank is not bank or unit.accesses or unit.writers or unit.holders:
+            raise ValueError('Loaded input must still be exclusively owned by its request bank.')
+        replacement = self._allocate_unit()
+        replacement.bank = bank
+        bank.unit_ids = tuple(replacement.unit_id if i == unit_id else i for i in bank.unit_ids)
+        unit.bank = None
+        unit.boundary, unit.phase = boundary, 'ready'
+        reference = self._reference(unit, 'reservation')
+        bank.loaded_input = None
+        self.bind_input(bank, reference)
+        bank.loaded_input = (unit_id, boundary)
+        return reference
 
     def submit_save(self, reference: StateReference, stream: int,
                     wait_for: tuple[StateAccess, ...] = ()) -> StateAccess:

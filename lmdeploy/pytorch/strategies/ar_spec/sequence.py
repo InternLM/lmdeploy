@@ -60,12 +60,15 @@ class SchedulerSequenceARSpec(SchedulerSequenceDefault):
 
     def _update_token_ids_inputs(self, token_ids: np.ndarray):
         """Append tokens."""
+        # Discard tentative drafts, but keep the last uncomputed output as input.
+        self.history_cache.resize(self.num_valid_ids)
+        self.history_mrope_pos_ids.resize(min(len(self.history_mrope_pos_ids), self.num_valid_ids))
         num_tokens = len(token_ids)
         self.input_start_pos = self.num_valid_ids
         self.input_end_pos = self.input_start_pos + num_tokens
         self.output_start_pos = self.input_end_pos
         self._num_valid_ids = self._num_valid_ids + num_tokens
-        self._num_token_ids = num_tokens
+        self._num_token_ids = self.num_valid_ids - self.num_history_ids
         self.num_new_tokens = 0
         self.history_cache.append(token_ids)
 
@@ -139,9 +142,12 @@ class SchedulerSequenceARSpec(SchedulerSequenceDefault):
         if draft_token_ids is not None:
             draft_token_ids = _to_ndarray(draft_token_ids)
         if mode == UpdateTokenMode.INPUTS:
+            self.reset_prefill_trace()
             self.cached_tokens = 0
+            self.remote_prefill_cached_tokens = None
             self.prefix_cache.suppress_match_stats = False
             self.prefix_cache.match_start_step = -1
+            self.prefix_cache.reset_decode_turn()
             self._update_token_ids_inputs(token_ids)
             if self._recompute_compact_on_resume:
                 self.state.release_paging_resources()
@@ -171,6 +177,8 @@ class SchedulerSequenceARSpec(SchedulerSequenceDefault):
         self.num_ignored_history = min(step, self.num_ignored_history)
 
         self.history_cache.resize(num_valid_ids)
+        # Recompute can restore the last retained output to the input span.
+        self._update_mrope_pos_ids()
         self.model_meta = None
 
         if self.return_routed_experts:

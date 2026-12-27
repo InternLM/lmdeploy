@@ -1,4 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import asyncio
 from types import SimpleNamespace
 
 import numpy as np
@@ -8,6 +9,7 @@ import torch
 from lmdeploy.messages import ResponseType
 from lmdeploy.pytorch.engine.engine_loop import EngineLoop
 from lmdeploy.pytorch.engine.model_agent.agent import BatchedLogProbs
+from lmdeploy.pytorch.engine.request import Response
 from lmdeploy.pytorch.messages import (
     MessageStatus,
     SamplingParam,
@@ -108,12 +110,43 @@ def test_engine_loop_rejects_malformed_compact_scoring_segments():
             messages, inputs)
 
 
+def test_engine_loop_keeps_only_own_requested_token_columns():
+    """Rows carry the batch union of logprob_extra_token_ids; each request gets
+    its own."""
+
+    def message(ids):
+        return SimpleNamespace(logprob_start_pos=0,
+                               sampling_param=SimpleNamespace(logprob_extra_token_ids=ids),
+                               resp=SimpleNamespace(_input_logprobs=None))
+
+    plain, scorer = message(None), message((32, 33))
+    # columns: [target, top-1, union of requested ids (32, 33)]
+    indices = torch.tensor([[7, 7, 32, 33], [8, 9, 32, 33]], dtype=torch.int32)
+    vals = -indices.float()
+    inputs = SimpleNamespace(is_decoding=False,
+                             logits_indices=torch.arange(2),
+                             seq_logit_length=torch.tensor([1, 1]))
+    EngineLoop._append_input_logprobs(
+        SimpleNamespace(logprobs=BatchedLogProbs(vals=vals, indices=indices)),
+        [plain, scorer], inputs)
+
+    assert plain.resp._input_logprobs == [([-7.0, -7.0], [7, 7])]
+    assert scorer.resp._input_logprobs == [([-8.0, -9.0, -32.0, -33.0],
+                                             [8, 9, 32, 33])]
+
+    bad = BatchedLogProbs(vals=vals[:, :3], indices=indices[:, :3])
+    with pytest.raises(RuntimeError, match='requested-token columns'):
+        EngineLoop._append_input_logprobs(SimpleNamespace(logprobs=bad),
+                                          [plain, scorer], inputs)
+
+
+@pytest.mark.parametrize('trace_enabled', [False, True])
 @pytest.mark.parametrize(('actual_ids', 'expected'), [
     ([], None),
     ([2, 3], [([-2.0], [2]), ([-3.0], [3])]),
 ])
-def test_final_scoring_prefill_uses_existing_logprob_carrier(actual_ids,
-                                                             expected):
+def test_final_scoring_prefill_uses_existing_logprob_carrier(actual_ids, expected, trace_enabled, monkeypatch):
+    monkeypatch.setattr('lmdeploy.pytorch.engine.engine_loop.TRACE_ENABLED', trace_enabled)
     loop = EngineLoop.__new__(EngineLoop)
 
     def finish_running(**kwargs):
@@ -123,10 +156,7 @@ def test_final_scoring_prefill_uses_existing_logprob_carrier(actual_ids,
     loop.scheduler = SimpleNamespace(cache_routed_experts=lambda running: None)
     loop.config = SimpleNamespace(num_speculative_tokens=None,
                                   enable_metrics=False)
-    response = SimpleNamespace(data=None,
-                               _input_logprobs=None,
-                               is_done=False,
-                               type=ResponseType.SUCCESS)
+    response = Response(type=ResponseType.SUCCESS, sender_id=7, event=asyncio.Event())
     msg = SimpleNamespace(
         session_id=7,
         status=MessageStatus.RUNNING,
@@ -139,6 +169,8 @@ def test_final_scoring_prefill_uses_existing_logprob_carrier(actual_ids,
                                      num_logprobs=0,
                                      logprob_start_len=0),
         cached_tokens=0,
+        remote_prefill_cached_tokens=None,
+        prefill_trace=None,
         engine_events=[],
         routed_experts=None,
         return_ce_loss=False,
@@ -156,7 +188,7 @@ def test_final_scoring_prefill_uses_existing_logprob_carrier(actual_ids,
         logits=None,
         all_routed_experts=None,
         ce_loss=None,
-        new_token_timestamp=0,
+        new_token_timestamp=10.0,
         stop_pos=torch.tensor([-1]),
         next_token_ids=torch.tensor([0]),
     )
@@ -166,6 +198,7 @@ def test_final_scoring_prefill_uses_existing_logprob_carrier(actual_ids,
     assert result.finish
     assert result.token_ids.tolist() == []
     assert result.logprobs == expected
+    assert result.req_metrics.first_token_timestamp == response.first_token_timestamp == 0.0
 
     sent = []
     loop._send_resp = sent.append
@@ -200,6 +233,8 @@ def test_cancelled_scoring_response_drops_partial_accumulator(monkeypatch):
         token_ids=np.empty((0,), dtype=np.int64),
         logits=None,
         cache_block_ids=None,
+        pd_handoff=None,
+        input_multimodals_request=None,
         req_metrics=None,
         routed_experts=None,
         ce_loss=None,
@@ -212,6 +247,8 @@ def test_cancelled_scoring_response_drops_partial_accumulator(monkeypatch):
         'token_ids': out.token_ids,
         'logits': None,
         'cache_block_ids': None,
+        'pd_handoff': None,
+        'input_multimodals_request': None,
         'req_metrics': None,
         'routed_experts': None,
         'logprobs': None,
@@ -222,6 +259,7 @@ def test_cancelled_scoring_response_drops_partial_accumulator(monkeypatch):
 @pytest.mark.parametrize('sampling_param', [
     SamplingParam(max_new_tokens=0, logprob_start_len=-1),
     SamplingParam(max_new_tokens=0, num_logprobs=0, logprob_start_len=0),
+    SamplingParam(max_new_tokens=0, num_logprobs=0, logprob_start_len=0, return_routed_experts=True),
 ])
 def test_zero_token_prefill_finishes_without_committing_inert_token(
         sampling_param):
@@ -239,11 +277,12 @@ def test_zero_token_prefill_finishes_without_committing_inert_token(
     state.finish = lambda: setattr(state, 'status', MessageStatus.STOPPED)
     seq.set_state(state)
     seq.update_token_ids(np.array([1, 2, 3]), mode=UpdateTokenMode.INPUTS)
+    routes = torch.arange(6).reshape(3, 1, 2)
     outputs = SimpleNamespace(
         next_token_ids=torch.tensor([99]),
         stopped=torch.tensor([True]),
         model_metas=[{'turn': 1}],
-        all_routed_experts=None,
+        all_routed_experts=routes,
     )
     inputs = SimpleNamespace(seq_length=torch.tensor([3]),
                              is_decoding=False)
@@ -255,3 +294,16 @@ def test_zero_token_prefill_finishes_without_committing_inert_token(
     assert seq.num_token_ids == 0
     assert seq.generated_ids.tolist() == []
     assert seq.model_meta == {'turn': 1}
+    if sampling_param.return_routed_experts:
+        np.testing.assert_array_equal(seq.routed_experts, routes[:-1].numpy())
+    else:
+        assert seq.routed_experts is None
+
+
+def test_removed_request_does_not_shift_other_logprob_rows():
+    live = SimpleNamespace(resp=SimpleNamespace(_input_logprobs=None))
+    inputs = SimpleNamespace(is_decoding=False, logits_indices=torch.tensor([0, 1]),
+                             seq_logit_length=torch.tensor([1, 1]))
+    EngineLoop._append_input_logprobs(SimpleNamespace(logprobs=_compact([7, 9])),
+                                      [SimpleNamespace(resp=None), live], inputs)
+    assert live.resp._input_logprobs == [([-9.0], [9])]

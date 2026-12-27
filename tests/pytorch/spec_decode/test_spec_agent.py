@@ -3,12 +3,15 @@ import inspect
 from contextlib import nullcontext
 from dataclasses import FrozenInstanceError
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
+from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.engine.logits_process import SamplingInputs
 from lmdeploy.pytorch.model_inputs import DPMeta, ModelInputs
+from lmdeploy.pytorch.spec_decode.base import BaseSpecModelAgent
 from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
 from lmdeploy.pytorch.spec_decode.proposers.base import (
     ProposalContext,
@@ -23,7 +26,56 @@ from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
 
 
-def test_rejection_sampling_delegates_complete_logits(monkeypatch):
+@pytest.mark.parametrize('key', ['ignored_layers', 'modules_to_not_convert'])
+def test_mtp_normalizes_own_quant_exclusions(monkeypatch, key):
+    from lmdeploy.pytorch.config import QuantizationConfig
+    from lmdeploy.pytorch.model_inputs import BuildModelContext
+    from lmdeploy.pytorch.spec_decode.proposers import base
+    from lmdeploy.pytorch.spec_decode.proposers.deepseek_mtp import DeepseekMTP
+
+    layers = ['mtp.layers.0.self_attn.q_proj', 'mtp.layers.0.mlp.shared_expert.gate_proj']
+    hf = SimpleNamespace(quantization_config={'quant_method': 'fp8', key: layers.copy()})
+    draft = QuantizationConfig.from_config(hf)
+    target = QuantizationConfig(quant_method='fp8', ignored_layers=['target.only'])
+    ctx = BuildModelContext(quant_config=target)
+    config = SimpleNamespace(custom_module_map=None, quant_config=draft)
+    proposer = DeepseekMTP(SimpleNamespace(model='mtp', model_config=config, num_speculative_tokens=3))
+    build = Mock(return_value=torch.nn.Module())
+    monkeypatch.setattr(base, 'build_patched_model', build)
+    for _ in range(2):
+        proposer.build_model(empty_init=True, build_model_ctx=ctx)
+        quant = build.call_args.kwargs['build_model_ctx'].quant_config
+        assert quant.get_quant_method('mtp.layers.0.self_attn.qkv_proj') is None
+        assert quant.get_quant_method('mtp.layers.0.mlp.shared_expert.gate_up_proj') is None
+        assert quant.get_quant_method('target.only') == 'fp8'
+        assert len(quant.ignored_layers) == 4
+    assert ctx.quant_config is target and target.ignored_layers == ['target.only']
+    assert draft.ignored_layers == layers and hf.quantization_config[key] == layers
+
+
+@pytest.mark.parametrize('method,expected,owns_proposer', [
+    (None, None, False),
+    ('qwen3_5_mtp', ProposalMethod.AUTOREGRESSIVE, False),
+    ('dflash', ProposalMethod.DIFFUSION, False),
+    ('dspark', ProposalMethod.DIFFUSION, False),
+    ('test_block_proposer', ProposalMethod.DIFFUSION, False),
+    ('dspark', ProposalMethod.DIFFUSION, True),
+])
+def test_get_proposal_method_without_rank_local_dependency(monkeypatch, method, expected, owns_proposer):
+    from lmdeploy.pytorch.spec_decode.proposers.base import SPEC_PROPOSERS
+
+    # A new registered name inherits the protocol, without an algorithm allowlist.
+    monkeypatch.setitem(SPEC_PROPOSERS.module_dict, 'test_block_proposer', DFlash)
+    agent = BaseSpecModelAgent.__new__(BaseSpecModelAgent)
+    agent.method = method
+    agent.proposer = (SPEC_PROPOSERS.get(method).__new__(SPEC_PROPOSERS.get(method))
+                      if owns_proposer and method is not None else None)
+    assert agent.get_proposal_method() == expected
+
+
+@pytest.mark.parametrize('policy', ['greedy', 'sampled', 'mixed'])
+@pytest.mark.parametrize('proposal_mode', ['legacy', 'valid', 'missing', 'stale'])
+def test_rejection_sampling_delegates_complete_logits(monkeypatch, proposal_mode, policy):
     """The agent delegates routing and bonus sampling to RejectionSampler."""
     batch_size = 2
     num_spec_tokens = 2
@@ -72,7 +124,11 @@ def test_rejection_sampling_delegates_complete_logits(monkeypatch):
             self.target_logits = None
 
         def __call__(self, actual_target_logits, actual_draft_token_ids,
-                     actual_sampling_inputs):
+                     actual_sampling_inputs, draft_probs=None):
+            if proposal_mode == 'valid' and policy != 'greedy':
+                torch.testing.assert_close(draft_probs, expected_draft_probs)
+            else:
+                assert draft_probs is None
             self.target_logits = actual_target_logits
             assert torch.equal(actual_draft_token_ids, draft_token_ids)
             assert actual_sampling_inputs.batch_size == batch_size * num_positions
@@ -90,6 +146,7 @@ def test_rejection_sampling_delegates_complete_logits(monkeypatch):
     rejection_sampler = _RecordingRejectionSampler()
     agent = object.__new__(SpecModelAgent)
     agent.num_spec_tokens = num_spec_tokens
+    agent.specdecode_config = SimpleNamespace(model_config=None)
     agent.misc_config = SimpleNamespace(logprobs_mode=None)
     agent.guided_helper = _GuidedHelper()
     agent.rejection_sampler = rejection_sampler
@@ -108,7 +165,25 @@ def test_rejection_sampling_delegates_complete_logits(monkeypatch):
         target_logits=target_logits,
         output_draft_token_ids=draft_token_ids,
     )
-    sampling_inputs = SamplingInputs(max_top_k=1, batch_size=batch_size)
+    sampling_inputs = SamplingInputs(max_top_k=1 if policy == 'greedy' else 4, batch_size=batch_size,
+                                     top_k=torch.tensor([1 if policy != 'sampled' else 4,
+                                                         1 if policy == 'greedy' else 4]),
+                                     has_greedy=policy != 'sampled')
+    if proposal_mode != 'legacy':
+        from lmdeploy.pytorch.spec_decode.proposal import CandidateProposal
+        agent.specdecode_config.model_config = SimpleNamespace(hf_config=SimpleNamespace(
+            architectures=['DFlash2DraftModel']))
+        if proposal_mode != 'missing':
+            extra_inputs.proposal = CandidateProposal(
+                draft_token_ids[:, :, None], torch.ones(batch_size, num_spec_tokens, 1),
+                draft_token_ids, torch.zeros(batch_size, dtype=torch.long),
+                torch.full((batch_size,), int(proposal_mode == 'stale')), torch.ones(batch_size, dtype=torch.bool))
+            expected_draft_probs = extra_inputs.proposal.dense(vocab_size)
+            extra_inputs.proposal.dense = Mock(wraps=extra_inputs.proposal.dense)
+        if proposal_mode in ('missing', 'stale'):
+            with pytest.raises(RuntimeError, match='missing|stale'):
+                asyncio.run(agent._rejection_sampling(model_inputs, extra_inputs, sampling_inputs))
+            return
 
     output = asyncio.run(
         agent._rejection_sampling(model_inputs, extra_inputs, sampling_inputs))
@@ -117,6 +192,12 @@ def test_rejection_sampling_delegates_complete_logits(monkeypatch):
         rejection_sampler.target_logits,
         target_logits.view(batch_size, num_positions, vocab_size),
     )
+    if proposal_mode == 'valid':
+        if policy == 'greedy':
+            extra_inputs.proposal.dense.assert_not_called()
+        else:
+            extra_inputs.proposal.dense.assert_called_once()
+    assert output.proposal is None
     assert torch.equal(output.output_token_ids, expected_target_ids)
     assert torch.equal(output.next_token_ids, expected_target_ids[:, -1])
 
@@ -258,12 +339,6 @@ def test_guided_serial_bitmask_updates_inference_tensor():
     assert manager.seen_is_inference == [True, True, True]
     assert manager.seen_inference_mode == [True, True, True]
     assert manager.accepted == [10, 20, 11, 21]
-
-class _NoForkGuidedHelper:
-
-    def get_processors(self, session_ctx, response_formats):
-        return {0: object()}
-
 
 def test_prepare_inputs_from_main_dp_chunk_uses_lookahead_without_changing_lengths():
     """Target and MTP finish the same prefix on every DP rank."""
@@ -473,13 +548,14 @@ def test_spec_model_agent_method_when_enabled():
     assert agent.method == specdecode_config.method
 
 
-def test_qwen35_mtp_reuses_main_dist_context(monkeypatch):
+@pytest.mark.parametrize('backend', ['auto', 'nccl'])
+def test_qwen35_mtp_reuses_main_dist_context(monkeypatch, backend):
     """Qwen3.5 MTP mirrors the target topology, so it should share groups."""
     from lmdeploy.pytorch.config import DistConfig, SpecDecodeConfig
     from lmdeploy.pytorch.distributed import DistContext
     from lmdeploy.pytorch.spec_decode import base as base_mod
 
-    dist_config = DistConfig(dp=2, ep=2)
+    dist_config = DistConfig(dp=2, ep=2, communication_backend=backend)
     dist_ctx = DistContext(rank=1, dp_rank=1, dist_config=dist_config, ep_gpu_group=object())
     specdecode_config = SpecDecodeConfig(model='draft-model',
                                          method='qwen3_5_mtp',
@@ -492,16 +568,18 @@ def test_qwen35_mtp_reuses_main_dist_context(monkeypatch):
     monkeypatch.setattr(base_mod.DistContext, 'build', staticmethod(fail_build))
 
     assert base_mod._build_draft_dist_ctx(dist_ctx, specdecode_config) is dist_ctx
+    assert specdecode_config.dist_config.communication_backend == backend
 
 
-def test_non_qwen35_mtp_builds_draft_dist_context(monkeypatch):
+@pytest.mark.parametrize('backend', ['auto', 'nccl'])
+def test_non_qwen35_mtp_builds_draft_dist_context(monkeypatch, backend):
     """Other speculative methods keep their separate draft distribution
     path."""
     from lmdeploy.pytorch.config import DistConfig, SpecDecodeConfig
     from lmdeploy.pytorch.distributed import DistContext
     from lmdeploy.pytorch.spec_decode import base as base_mod
 
-    main_dist_config = DistConfig(dp=2, ep=2)
+    main_dist_config = DistConfig(dp=2, ep=2, communication_backend=backend)
     draft_dist_config = DistConfig()
     dist_ctx = DistContext(rank=1, dp_rank=1, dist_config=main_dist_config)
     specdecode_config = SpecDecodeConfig(model='draft-model',
@@ -519,15 +597,23 @@ def test_non_qwen35_mtp_builds_draft_dist_context(monkeypatch):
 
     assert base_mod._build_draft_dist_ctx(dist_ctx, specdecode_config) is draft_dist_ctx
     assert build_calls == [(dist_ctx.rank, draft_dist_config)]
+    assert draft_dist_config.communication_backend == backend
 
 
-def test_async_model_forward_dp1_non_last_chunk_skips_remaining_spec_forwards():
+@pytest.mark.parametrize('pd_prefill', [False, True])
+def test_only_nonfinal_local_chunks_skip_draft_generation(pd_prefill, monkeypatch):
     """DP=1 non-last chunks should keep the local shortcut."""
     from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
 
     inputs, extra_inputs = _make_non_last_chunk_inputs()
 
     agent = object.__new__(SpecModelAgent)
+    agent.cache_config = SimpleNamespace(role=EngineRole.Hybrid)
+    if pd_prefill:
+        agent.cache_config.role = EngineRole.Prefill
+        inputs.dp_meta = DPMeta(dp_batches=[2, 2])
+        inputs.is_last_chunk = True
+    monkeypatch.setattr(DPMeta, 'build', staticmethod(lambda *args: DPMeta(dp_batches=[2, 2])))
     agent.num_spec_tokens = 3
     agent.rank = 0
     agent.proposer = _DummyProposer()
@@ -543,11 +629,12 @@ def test_async_model_forward_dp1_non_last_chunk_skips_remaining_spec_forwards():
 
     output = asyncio.run(agent._async_autoregressive_model_forward(inputs, extra_inputs, sampling_inputs=None))
 
-    expected = torch.zeros((2, 3), dtype=torch.long)
+    expected = (torch.tensor([[0, 1, 2], [0, 1, 2]]) if pd_prefill else
+                torch.zeros((2, 3), dtype=torch.long))
     torch.testing.assert_close(output.output_draft_token_ids, expected)
-    assert forward_calls == 1
-    assert agent.proposer.get_outputs_calls == 0
-    assert agent.proposer.update_inputs_decoding_calls == 0
+    assert forward_calls == (3 if pd_prefill else 1)
+    assert agent.proposer.get_outputs_calls == (3 if pd_prefill else 0)
+    assert agent.proposer.update_inputs_decoding_calls == int(pd_prefill)
 
 
 def test_async_model_forward_dp_non_last_chunk_pads_block_offsets(monkeypatch):
@@ -564,7 +651,7 @@ def test_async_model_forward_dp_non_last_chunk_pads_block_offsets(monkeypatch):
     agent.rank = 0
     agent.proposer = _DummyProposer()
     agent.guided_helper = GuidedSpecHelper()
-    agent.cache_config = SimpleNamespace(kernel_block_size=1, num_reserved_gpu_blocks=1)
+    agent.cache_config = SimpleNamespace(kernel_block_size=1, num_reserved_gpu_blocks=1, role=EngineRole.Hybrid)
     forward_calls = 0
     forwarded_inputs = []
 
@@ -615,6 +702,7 @@ def test_async_model_forward_transitions_dp_global_phase_in_draft_loop(
     inputs.is_dummy = is_dummy
     inputs.is_decoding = local_decode
     agent = object.__new__(SpecModelAgent)
+    agent.cache_config = SimpleNamespace(role=EngineRole.Hybrid)
     agent.num_spec_tokens = num_spec_tokens
     agent.rank = 0
     agent.proposer = _DummyProposer()
@@ -828,14 +916,14 @@ def test_dflash_diffusion_warmup_materializes_context_and_captures_only_block_qu
     agent.model_config = SimpleNamespace(vocab_size=11, dtype=torch.float32, hidden_size=4)
     agent.num_spec_tokens = 3
     agent.make_dummy_meta = None
-    dp_markers = []
+    dp_meta_calls = []
+    build_dp_meta = agent._build_warmup_dp_meta
 
-    def build_dp_meta(inputs):
-        marker = object()
-        inputs.dp_meta = marker
-        dp_markers.append(marker)
+    def record_build_dp_meta(inputs):
+        dp_meta_calls.append((inputs.seq_length.numel(), inputs.max_q_seqlen))
+        build_dp_meta(inputs)
 
-    agent._build_warmup_dp_meta = build_dp_meta
+    agent._build_warmup_dp_meta = record_build_dp_meta
     agent._forward_impl = lambda inputs: forward_graph_keys.append(
         (inputs.seq_length.numel(), inputs.max_q_seqlen, inputs.dp_meta)) or {}
 
@@ -848,7 +936,8 @@ def test_dflash_diffusion_warmup_materializes_context_and_captures_only_block_qu
         (False, 2, 4, (8, 8)),
     ]
     assert all(cache is agent.cache_engine for *_, cache in materialized)
-    assert forward_graph_keys == [(4, 4, dp_markers[1]), (2, 4, dp_markers[2])]
+    assert dp_meta_calls == [(1, 8), (4, 4), (2, 4)]
+    assert forward_graph_keys == [(4, 4, None), (2, 4, None)]
     assert len(sync_calls) == 3
     assert 'synchronize' not in inspect.getsource(DFlash.prepare_warmup_forward)
 
@@ -878,31 +967,21 @@ def _make_dflash_proposer():
     )
 
 
-def test_dflash_proposer_hook_rejects_guided_before_fork():
-    agent = object.__new__(SpecModelAgent)
-    agent.guided_helper = _NoForkGuidedHelper()
-    agent.proposer = _make_dflash_proposer()
-    agent.proposer.guided_helper = agent.guided_helper
-    agent.cache_engine = None
-    agent.rank = 0
-    agent.draft_context = lambda: nullcontext()
+@pytest.mark.parametrize('method', ['dflash', 'dspark'])
+def test_block_draft_rejects_guided_before_scheduling(method):
+    from unittest.mock import Mock
 
-    model_inputs = ModelInputs(
-        input_ids=torch.tensor([[1]]),
-        seq_length=torch.ones(1, dtype=torch.long),
-        history_lengths=torch.zeros(1, dtype=torch.long),
-        block_offsets=torch.ones((1, 1), dtype=torch.int32),
-        is_decoding=False,
-        num_ignored_history=torch.zeros(1, dtype=torch.long),
-        max_q_seqlen=1,
-        max_kv_seqlen=1,
-        sum_kv_seqlen=1,
-    )
-    extra_inputs = ARSpecExtraInputs(next_token_ids=torch.tensor([2]))
-    sampling_inputs = SimpleNamespace(session_ctx=object(), response_formats=object())
+    from lmdeploy.messages import ResponseType
+    from lmdeploy.pytorch.engine.engine import Engine
 
-    with pytest.raises(NotImplementedError, match='DFlash guided decoding'):
-        asyncio.run(agent.async_model_forward(model_inputs, extra_inputs, sampling_inputs))
+    engine = SimpleNamespace(specdecode_config=SimpleNamespace(method=method), scheduler=Mock(),
+                             _is_dflash2=lambda: False,
+                             _response=Mock(), _add_message=Mock())
+    requests = [SimpleNamespace(resp=i, data=dict(session_id=i, sampling_param=SimpleNamespace(response_format=fmt)))
+                for i, fmt in enumerate([None, {'type': 'json_schema'}, {'type': 'text'}])]
+    Engine._on_add_message(engine, requests)
+    engine._add_message.assert_called_once_with([requests[0], requests[2]])
+    assert engine._response.call_args.args == (1, ResponseType.NOT_SUPPORTED)
 
 
 def test_dflash_proposer_hook_materializes_non_last_chunk_without_drafting(monkeypatch):
@@ -1175,3 +1254,21 @@ def test_multimodal_mtp_chunks_match_full_prefill_kv_and_outputs(store_enabled, 
     assert torch.equal(logits.argmax(-1), expected_logits.argmax(-1))
     assert target.visual.encoded_tokens == sum(end - start for start, end in spans if start >= history)
     scheduler.shutdown()
+
+
+def test_mtp_chunk_uses_known_successor_and_final_prefill_uses_sample():
+    agent = SpecModelAgent.__new__(SpecModelAgent)
+    agent.proposer = _DummyProposer()
+    inputs = _model_inputs([10, 11, 12])
+    inputs.is_chunk = True
+    inputs.is_last_chunk = False
+    inputs.prefill_next_token_ids = torch.tensor([13])
+    extra = _extra([[1, 2], [3, 4], [5, 6]])
+    extra.next_token_ids = torch.tensor([99])
+    draft, _ = agent._prepare_inputs_from_main(inputs, extra)
+    assert draft.input_ids.tolist() == [[11, 12, 13]]
+    assert extra.next_token_ids.tolist() == [99]
+    inputs.is_last_chunk = True
+    inputs.prefill_next_token_ids = None
+    draft, _ = agent._prepare_inputs_from_main(inputs, extra)
+    assert draft.input_ids.tolist() == [[11, 12, 99]]

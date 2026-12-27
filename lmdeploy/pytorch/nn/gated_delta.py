@@ -1,6 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
@@ -12,36 +12,20 @@ from lmdeploy.pytorch.backends.causal_conv1d import CausalConv1dBuildSpec
 from lmdeploy.pytorch.backends.gated_delta_rule import (
     GatedDeltaMeta,
     GatedDeltaMetaBuildSpec,
+    GatedDeltaReplayState,
     GatedDeltaRuleBuildSpec,
 )
 from lmdeploy.pytorch.distributed import get_tp_world_rank
 from lmdeploy.pytorch.models.patch import get_build_model_context
 from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader
-from lmdeploy.utils import get_logger
-
-logger = get_logger('lmdeploy')
-
-
-def build_rmsnorm_gated(hidden_size: int, eps=1e-6, **kwargs):
-    # TODO: used custom kernel
-    from fla.modules import FusedRMSNormGated
-    try:
-        # avoid unwanted specialize
-        from fla.modules.fused_norm_gate import layer_norm_gated_fwd_kernel
-        keys = layer_norm_gated_fwd_kernel.fn.keys
-        if 'NB' in keys:
-            keys.remove('NB')
-    except Exception:
-        logger.debug('patch layer_norm_gated_fwd_kernel autotuning failed.')
-    return FusedRMSNormGated(hidden_size, eps=eps, **kwargs)
 
 
 class GatedDeltaMetaBuilder:
     """Build shared gated-delta metadata through the selected backend."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, use_kda: bool = False) -> None:
         self.impl = get_backend().build_op(
-            GatedDeltaMetaBuildSpec(indexed_state=get_build_model_context().state_cache_is_indexed),
+            GatedDeltaMetaBuildSpec(indexed_state=get_build_model_context().state_cache_is_indexed, use_kda=use_kda),
             enable_deterministic=get_build_model_context().enable_deterministic,
         )
 
@@ -70,7 +54,7 @@ class CausalConv1dFunc:
         x: torch.Tensor,
         weight: torch.Tensor,
         bias: torch.Tensor,
-        conv_state: torch.Tensor,
+        conv_state: torch.Tensor | GatedDeltaReplayState,
         gated_delta_meta: GatedDeltaMeta,
     ):
         return self.impl.forward(x, weight, bias, conv_state, gated_delta_meta, activation=self.activation)
@@ -111,6 +95,50 @@ class GatedDelta:
             gated_delta_meta,
             kv_ratio,
             self.use_qk_l2norm_in_kernel,
+        )
+
+    def forward_mixer(
+        self,
+        mixed_qkv: torch.Tensor,
+        conv_fn: Callable[[torch.Tensor, torch.Tensor | GatedDeltaReplayState, GatedDeltaMeta], torch.Tensor],
+        conv_weight: torch.Tensor,
+        conv_bias: torch.Tensor | None,
+        conv_activation: str,
+        b: torch.Tensor,
+        a: torch.Tensor,
+        dt_bias: torch.Tensor,
+        a_log_exp: torch.Tensor,
+        conv_state: torch.Tensor | GatedDeltaReplayState,
+        recurrent_state: torch.Tensor | GatedDeltaReplayState,
+        gated_delta_meta: GatedDeltaMeta,
+        key_dim: int,
+        value_dim: int,
+        head_k_dim: int,
+        head_v_dim: int,
+        kv_ratio: int = 1,
+        allow_fused_prefill: bool = False,
+    ) -> torch.Tensor:
+        """Run the combined convolution + gated-delta mixer."""
+        return self.impl.forward_mixer(
+            mixed_qkv,
+            conv_fn,
+            conv_weight,
+            conv_bias,
+            conv_activation,
+            b,
+            a,
+            dt_bias,
+            a_log_exp,
+            conv_state,
+            recurrent_state,
+            gated_delta_meta,
+            key_dim,
+            value_dim,
+            head_k_dim,
+            head_v_dim,
+            kv_ratio,
+            self.use_qk_l2norm_in_kernel,
+            allow_fused_prefill,
         )
 
 
@@ -190,6 +218,7 @@ class CausalConv1d(nn.Module):
         loaded_weight = torch.cat([q, k, v], dim=0)
         default_weight_loader(param, loaded_weight)
 
-    def forward(self, x: torch.Tensor, conv_state: torch.Tensor, gated_delta_meta: GatedDeltaMeta):
+    def forward(self, x: torch.Tensor, conv_state: torch.Tensor | GatedDeltaReplayState,
+                gated_delta_meta: GatedDeltaMeta):
         """forward."""
         return self.causal_conv1d_func(x, self.weight, self.bias, conv_state, gated_delta_meta)

@@ -709,6 +709,38 @@ def test_direct_load_owns_existing_bank_without_store_credit_or_extra_unit(width
     assert_drained(owner)
 
 
+@pytest.mark.parametrize('width', [3, 8])
+@pytest.mark.parametrize('capacity', [0, 1])
+def test_loaded_checkpoint_freeze_removes_write_permission_and_preserves_input(width, capacity):
+    owner = manager(requests=1, width=width, checkpoints=capacity, store=0)
+    bank = owner.allocate_bank(prefill=True)
+    original = bank.unit_ids
+    load = owner.submit_load(bank, 3072)
+    with pytest.raises(ValueError, match='Store I/O'):
+        owner.freeze_loaded_input(bank)
+    owner.complete(load)
+    reference = owner.freeze_loaded_input(bank)
+    if not capacity:
+        assert reference is None
+        assert bank.unit_ids == original and bank.loaded_input == (original[0], 3072)
+    else:
+        assert reference.phase == 'ready' and reference.boundary == 3072
+        assert reference.unit_id == original[0] and original[0] not in bank.unit_ids
+        assert bank.input_ref.shares_storage(reference) and bank.loaded_input == (original[0], 3072)
+        assert owner.promote_to_decode(bank)
+        access = owner.submit_decode((bank,))
+        assert original[0] in access.read_only_input_ids
+        assert original[0] not in {unit.unit_id for unit in access._writes}
+        owner.consume_loaded_inputs(access)
+        owner.release_reference(reference)
+        owner.release_bank(bank)
+        assert original[0] in owner._units  # In-flight reader outlives trie/request cancellation.
+        owner.acknowledge(access.access_id)
+    if not bank.closing:
+        owner.release_bank(bank)
+    assert_drained(owner)
+
+
 @pytest.mark.parametrize('failure', [False, True])
 def test_load_cancel_never_recycles_before_actual_io_terminal(failure):
     owner = manager(requests=1, checkpoints=0, store=0)

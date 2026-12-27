@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from lmdeploy.serve.core.exceptions import RequestError
+from lmdeploy.serve.observability.request_trace import trace_frame
 from lmdeploy.serve.openai.protocol import ChatCompletionRequest
 
 from .adapter import map_finish_reason
@@ -37,7 +38,7 @@ from .protocol import (
     ThinkingDelta,
 )
 
-_OPTIONAL_EXTENSION_FIELDS = ('output_ids', 'output_token_logprobs', 'routed_experts')
+_OPTIONAL_EXTENSION_FIELDS = ('output_ids', 'output_token_logprobs', 'routed_experts', 'prompt_token_ids')
 
 
 def _format_sse(data: AnthropicStreamEvent) -> str:
@@ -45,7 +46,7 @@ def _format_sse(data: AnthropicStreamEvent) -> str:
     for key in _OPTIONAL_EXTENSION_FIELDS:
         if payload.get(key) is None:
             payload.pop(key, None)
-    return f'event: {data.type}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n'
+    return trace_frame(f'event: {data.type}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n', payload)
 
 
 async def _results_or_error(result_generator):
@@ -186,7 +187,8 @@ def _emit_metadata_delta(state: _StreamBlockState,
 async def stream_messages_response(parsed_stream,
                                    *,
                                    request_id: str,
-                                   request: ChatCompletionRequest) -> AsyncGenerator[str, None]:
+                                   request: ChatCompletionRequest,
+                                   prompt_token_ids: list[int] | None = None) -> AsyncGenerator[str, None]:
     """Convert LMDeploy generation stream to Anthropic SSE events."""
     return_token_ids = bool(request.return_token_ids)
     return_routed_experts = bool(request.return_routed_experts)
@@ -212,6 +214,8 @@ async def stream_messages_response(parsed_stream,
         cached_tokens=0 if first_chunk is None else first_chunk.cached_tokens,
         thinking_tokens=None if first_chunk is None else first_chunk.reasoning_tokens,
     )
+    # Mirror the OpenAI endpoint, which sends the complete prompt IDs on the
+    # first stream chunk: emit them once here instead of on every event.
     yield _format_sse(
         MessageStartEvent(
             message=MessageStartMessage(
@@ -219,6 +223,7 @@ async def stream_messages_response(parsed_stream,
                 model=request.model,
                 usage=start_usage,
             ),
+            prompt_token_ids=prompt_token_ids if return_token_ids else None,
         )
     )
     final_chunk = None

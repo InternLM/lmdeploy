@@ -67,6 +67,25 @@ response = client.chat.completions.create(
 推理。将其设为 `False` 可移除已经完成的较早轮次中的推理。保留的推理内容会
 成为输入提示词的一部分，并增加输入 Token 数量。
 
+## GLM-5.3-Flash 的推理强度
+
+GLM-5.3-Flash 支持 `low`、`high` 和 `max` 三种推理强度，详见
+[Z.ai API 文档](https://docs.z.ai/api-reference/llm/chat-completion)。
+Messages 和 `count_tokens` 使用 `output_config.effort`，Responses 使用
+`reasoning.effort`。这三个接口将 `medium` 映射为 `high`，将 `xhigh`
+映射为 `max`。Responses 还将 `ultra` 映射为 `max`。
+
+Chat Completions 的 `reasoning_effort` 使用原生档位。传入 `medium` 会在
+加载媒体或开始生成之前返回 HTTP 400（`invalid_request_error`）。省略推理
+强度时使用模型默认值 `max`。
+
+对于 Chat Completions，非 null 的顶层 `reasoning_effort` 优先于
+`chat_template_kwargs.reasoning_effort`。顶层参数省略或为 null 时，使用并
+校验模板参数；两者都省略或为 null 时，采用模型默认值。
+
+该校验根据模型架构 `Glm5NextForConditionalGeneration` 生效，使用自定义
+`--chat-template` 时也适用。其他模型架构的推理强度处理方式保持不变。
+
 ## 自定义 parser
 
 `--reasoning-parser` 当前支持以下注册名称：

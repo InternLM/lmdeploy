@@ -128,9 +128,16 @@ class UniExecutor(ExecutorBase):
         assert dp_rank == 0
         return await self.model_agent.get_output_async()
 
-    async def sleep(self, level: int = 1):
+    async def can_reuse_weight_version(self, weight_version: str) -> bool:
+        """Check the requested Store version on the local model agent."""
+        return self.model_agent.can_reuse_weight_version(weight_version)
+
+    async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
-        await self.model_agent.sleep(level)
+        if weight_version is None:
+            await self.model_agent.sleep(level)
+        else:
+            await self.model_agent.sleep(level, weight_version=weight_version)
 
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
@@ -147,14 +154,14 @@ class UniExecutor(ExecutorBase):
 
         note: return list to be composible with multiprocess executor like ray.
         """
-        return [self.model_agent.cache_engine.p2p_initialize(init_request)]
+        return [(self.model_agent.pd_runtime or self.model_agent.cache_engine).p2p_initialize(init_request)]
 
     def p2p_connect(self, remote_engine_id: str, conn_request: list[DistServeKVTransferEndpointInfo]):
         """rdma_connect."""
-        self.model_agent.cache_engine.p2p_connect(remote_engine_id, conn_request)
+        (self.model_agent.pd_runtime or self.model_agent.cache_engine).p2p_connect(remote_engine_id, conn_request)
 
     async def migrate(self, batch: MigrationExecutionBatch):
         """KV Cache Migration."""
-        return await self.model_agent.cache_engine.migrate(batch)
+        return await (self.model_agent.pd_runtime or self.model_agent.cache_engine).migrate(batch)
 
     """ PD Disaggregation API End """

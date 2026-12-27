@@ -13,13 +13,9 @@ from lmdeploy.pytorch.config import (
     MiscConfig,
     ModelConfig,
     SchedulerConfig,
-    SpecDecodeConfig,
     normalize_cudagraph_capture_batch_sizes,
 )
-from lmdeploy.pytorch.transformers import config_from_pretrained
 from lmdeploy.utils import get_logger, get_max_batch_size, get_model
-
-_EAGLE3_DEEPSEEK_ARCH = 'Eagle3DeepseekV2ForCausalLM'
 
 
 class ConfigBuilder:
@@ -52,13 +48,17 @@ class ConfigBuilder:
             engine_config.cudagraph_capture_batch_sizes = normalize_cudagraph_capture_batch_sizes(
                 capture_sizes, engine_config.max_batch_size)
 
-        if engine_config.dp != 1:
-            if engine_config.tp == 1 and engine_config.ep == 1:
-                logger.warning('Data parallelism is enabled but tensor parallelism and '
-                               'expert parallelism are not enabled. Setting dp=1.')
-                engine_config.dp = 1
-                engine_config.dp_rank = 0
+        return ConfigBuilder.normalize_dp(engine_config)
 
+    @staticmethod
+    def normalize_dp(engine_config: PytorchEngineConfig):
+        """Apply the engine's DP fallback before allocating workers."""
+        if engine_config.dp > 1 and engine_config.tp == engine_config.ep == 1:
+            get_logger('lmdeploy').warning('Data parallelism is enabled but tensor parallelism and '
+                                          'expert parallelism are not enabled. Setting dp=1.')
+            engine_config = copy.copy(engine_config)
+            engine_config.dp = 1
+            engine_config.dp_rank = 0
         return engine_config
 
     @staticmethod
@@ -73,6 +73,7 @@ class ConfigBuilder:
     def build_cache_config(engine_config: PytorchEngineConfig):
         """Build cache config."""
         cache_config = CacheConfig(
+            max_session_len=engine_config.session_len,
             max_batches=engine_config.max_batch_size,
             block_size=engine_config.block_size,
             kernel_block_size=engine_config.kernel_block_size,
@@ -85,9 +86,13 @@ class ConfigBuilder:
             enable_prefix_caching=engine_config.enable_prefix_caching,
             prefix_cache_state_budget=engine_config.prefix_cache_state_budget,
             prefix_cache_decode_state_interval=engine_config.prefix_cache_decode_state_interval,
+            prefix_cache_decode_save_first=engine_config.prefix_cache_decode_save_first,
+            prefix_cache_decode_store_last_only=engine_config.prefix_cache_decode_store_last_only,
             prefill_save_alignment=engine_config.prefill_save_alignment,
             prefill_save_last_only=engine_config.prefill_save_last_only,
             mooncake_state_save_slots=engine_config.mooncake_state_save_slots,
+            enable_replayssm=engine_config.enable_replayssm,
+            replayssm_buffer_len=engine_config.replayssm_buffer_len,
             quant_policy=engine_config.quant_policy,
             device_type=engine_config.device_type,
             migration_backend=engine_config.migration_backend,
@@ -104,6 +109,8 @@ class ConfigBuilder:
             eager_mode=engine_config.eager_mode,
             device_type=engine_config.device_type,
             piecewise_cudagraph_max_tokens=engine_config.piecewise_cudagraph_max_tokens,
+            moe_backend=engine_config.moe_backend,
+            model_loader_extra_config=engine_config.model_loader_extra_config,
         )
         return backend_config
 
@@ -111,6 +118,9 @@ class ConfigBuilder:
     def build_dist_config(engine_config: PytorchEngineConfig):
         """Build dist config."""
         dist_config = DistConfig.from_engine_config(engine_config=engine_config)
+        if dist_config.dp * dist_config.attn_tp != dist_config.world_size:
+            raise ValueError(f'attn_tp_size ({dist_config.attn_tp}) times dp ({dist_config.dp}) '
+                             f'must equal world_size ({dist_config.world_size})')
         return dist_config
 
     @staticmethod
@@ -218,54 +228,8 @@ class ConfigBuilder:
                                 engine_config: PytorchEngineConfig,
                                 cache_config: CacheConfig,
                                 dist_config: DistConfig,
-                                trust_remote_code: bool = False,
-                                ):
-        """Build spec decode config."""
-        def _build_draft_dist_ctx(dist_config, draft_arch):
-            # TODO support tp > 1, ep > 1 for other methods
-            if speculative_config.method in ('deepseek_mtp', 'qwen3_5_mtp', 'hy3_mtp'):
-                draft_dist_config = dist_config
-            elif speculative_config.method == 'dflash':
-                from lmdeploy.pytorch.spec_decode.dflash_utils import (
-                    validate_dflash_dist_config,
-                    validate_dflash_runtime_config,
-                )
-                validate_dflash_dist_config(dist_config)
-                validate_dflash_runtime_config(cache_config=cache_config, backend_config=engine_config)
-                draft_dist_config = copy.deepcopy(dist_config)
-            elif speculative_config.method == 'eagle3' and draft_arch == _EAGLE3_DEEPSEEK_ARCH:
-                draft_dist_config = dist_config
-            else:
-                draft_dist_config = DistConfig()
-            return draft_dist_config
-
-        specdecode_config = None
-        if speculative_config is not None:
-            draft_model = speculative_config.model
-            if draft_model and not os.path.exists(speculative_config.model):
-                draft_model = get_model(draft_model, engine_config.download_dir, engine_config.revision)
-            draft_arch = None
-            if speculative_config.method == 'eagle3' and draft_model is not None:
-                draft_hf_config = config_from_pretrained(
-                    draft_model, trust_remote_code=trust_remote_code)
-                draft_architectures = getattr(draft_hf_config, 'architectures', None) or []
-                if draft_architectures:
-                    draft_arch = draft_architectures[0]
-            draft_dist_config = _build_draft_dist_ctx(dist_config, draft_arch)
-            draft_model_format = (
-                None if draft_arch == _EAGLE3_DEEPSEEK_ARCH else engine_config.model_format)
-
-            specdecode_config = SpecDecodeConfig.from_config(
-                method=speculative_config.method,
-                num_speculative_tokens=speculative_config.num_speculative_tokens,
-                model=draft_model,
-                target_model=target_model,
-                target_cache_cfg=cache_config,
-                dtype=engine_config.dtype,
-                trust_remote_code=trust_remote_code,
-                model_format=draft_model_format,
-                hf_overrides=engine_config.hf_overrides,
-                dist_config=draft_dist_config,
-                disable_prefix_cache_block_drop=speculative_config.disable_prefix_cache_block_drop,
-            )
-        return specdecode_config
+                                trust_remote_code: bool = False):
+        """Delegate speculative model policy to its owning module."""
+        from lmdeploy.pytorch.spec_decode.config import build_specdecode_config
+        return build_specdecode_config(target_model, speculative_config, engine_config,
+                                       cache_config, dist_config, trust_remote_code)

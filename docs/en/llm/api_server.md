@@ -46,6 +46,30 @@ sed 's/{{HUGGING_FACE_HUB_TOKEN}}/<your token>/' k8s/deployment.yaml | kubectl c
 
 In the example above the model data is placed on the local disk of the node (hostPath). Consider replacing it with high-availability shared storage if multiple replicas are desired, and the storage can be mounted into container using [PersistentVolume](https://kubernetes.io/docs/concepts/storage/persistent-volumes/).
 
+### Logging
+
+LMDeploy's Python logs, periodic throughput logs, and Uvicorn access/error logs
+use background writers. Each output has a queue of at most 8192 records. A full
+queue drops new records, including errors; formatting and output failures also
+drop records without writing a fallback message to stderr. Shutdown does not
+wait for log output, so queued records may be lost on exit. File creation for
+`LMDEPLOY_LOG_FILE` also runs in the writer thread, starting when the logger is
+initialized. An initial file-open failure is reported once through the asynchronous
+console handler; later records retry opening the file without repeating the diagnostic.
+Logger initialization does not wait for the file to open or the diagnostic to be printed.
+
+Records are formatted in the calling thread, so the queue holds immutable text
+instead of references to mutable arguments, extra fields, or exception objects.
+Writers consume queued lines immediately in FIFO order, without a periodic flush
+or batching delay. Their 0.1-second idle timeout only checks for shutdown; a new
+line wakes the writer immediately. Producers briefly serialize enqueue/startup,
+but never hold that lock during formatting or output I/O.
+
+`--log-level` controls LMDeploy logs, including throughput statistics.
+`UVICORN_LOG_LEVEL` controls Uvicorn logs. API and dedicated monitoring ports
+share the Uvicorn handlers. These guarantees apply to these Python handlers;
+third-party and native backend logging have their own output policies.
+
 ## RESTful API
 
 LMDeploy's RESTful API is compatible with the following three OpenAI interfaces:
@@ -64,9 +88,62 @@ You can overview and try out the offered RESTful APIs by the website `http://0.0
 
 If you need to integrate the service into your own projects or products, we recommend the following approach:
 
+### Sampling defaults
+
+Explicit request sampling parameters override model/server defaults. If neither
+provides a temperature, LMDeploy uses `temperature=1.0`. To retain the previous
+fallback behavior, explicitly set `temperature=0.8`. Greedy decoding is unchanged.
+
+Set `top_k=0` or `top_k=-1` to disable top-k filtering, including when overriding
+a positive model/server default. Both values are normalized to `0` before reaching
+the inference backend. Values below `-1` are rejected. This applies to Chat
+Completions, Completions, Responses, Anthropic Messages, `/generate`, and Python
+`GenerationConfig`. With the OpenAI Python client, pass `extra_body={"top_k": -1}`.
+
 ### Inspect the rendered chat prompt
 
 Set `return_prompt_text=true` on `/v1/chat/completions` to include the rendered `prompt_text` in the response. With the Python OpenAI client, pass `extra_body={"return_prompt_text": True}`; raw JSON may use either the top-level field or the same nested object, with the top-level value taking precedence. Streaming includes the prompt in the first chunk of each choice. The value is the actual template output, so reasoning-effort markers depend on the model's template. Raw `input_ids` requests have no rendered prompt and return `null`. The field is omitted unless requested.
+
+### Return chat token IDs
+
+Set `return_token_ids=true` on `/v1/chat/completions` to return `prompt_token_ids`
+at the response's top level and generated `output_ids` in each choice. With the
+Python OpenAI client, pass `extra_body={"return_token_ids": True}`. Raw JSON
+accepts either the top-level field or the same nested object; the top-level value
+takes precedence. The new `prompt_token_ids` field is omitted unless requested,
+independently of `return_prompt_text` and logprobs.
+
+The prompt IDs are copied from the input prepared for generation, including chat
+template tokens; they are not reconstructed by tokenizing `prompt_text`. Raw
+`input_ids` requests also return the prepared IDs, even without rendered text.
+
+For example, a non-streaming response includes:
+
+```json
+{
+  "prompt_token_ids": [101, 102, 103],
+  "choices": [
+    {
+      "index": 0,
+      "message": {"role": "assistant", "content": "..."},
+      "output_ids": [201, 202],
+      "finish_reason": "stop"
+    }
+  ]
+}
+```
+
+Streaming includes the complete prompt IDs on each choice's first data chunk,
+even if it has no visible text. With `n > 1`, the field may therefore appear in
+multiple chunks; merged choices share one top-level copy. Store one complete
+prompt list and concatenate only the incremental `output_ids` separately for
+each choice. Usage-only chunks do not include prompt IDs.
+
+Token IDs can support fixed-sequence scoring and debugging of control tokens.
+They do not themselves request logprobs or change the existing filtering of stop
+tokens in `output_ids`. Preserve the model/tokenizer revisions and inference
+configuration for replay; multimodal requests also need the original media and
+preprocessing configuration.
 
 ### Return more chat logprobs with PyTorch
 
@@ -234,6 +311,11 @@ placeholder expansion. At least one token must follow the boundary; otherwise
 the endpoint rejects the request. Both streaming and non-streaming forms return
 one terminal payload; streaming then emits `[DONE]`.
 
+For supported MoE models served with `--enable-return-routed-experts`, set
+`return_routed_experts: true` to request `meta_info.routed_experts` in the same
+response. The expert rows follow the existing `routed_experts_start_len` offset,
+independently of the logprob start position.
+
 This direct route requires `max_tokens=0` and speculative decoding disabled.
 Input scoring is not available for TurboMind, DistServe, proxy `/generate`, or
 the OpenAI/Anthropic/Responses schemas.
@@ -242,7 +324,7 @@ the OpenAI/Anthropic/Responses schemas.
 
 Following are two steps to launch multiple api servers through torchrun. Just create a python script with the following codes.
 
-1. Launch the proxy server through `lmdeploy serve proxy`. Get the correct proxy server url.
+1. Install [LMDeploy Router](proxy_server.md#installation), then start it with `lmdeploy-router --host 0.0.0.0 --port 8000 --policy round_robin`. Use its reachable address as the proxy URL.
 2. Launch the script through `torchrun --nproc_per_node 2 script.py InternLM/internlm2-chat-1_8b --proxy_url http://{proxy_node_name}:{proxy_node_port}`.**Note**: Please do not use `0.0.0.0:8000` here, instead, we input the real ip name, `11.25.34.55:8000` for example.
 
 ```python
@@ -265,7 +347,7 @@ def get_host_ip():
 
 def main(model_path: str,
          tp: int = 1,
-         proxy_url: str = 'http://0.0.0.0:8000',
+         proxy_url: str = 'http://127.0.0.1:8000',
          port: int = 23333,
          backend: Literal['turbomind', 'pytorch'] = 'turbomind'):
     local_rank = int(os.environ.get('LOCAL_RANK', -1))
@@ -289,6 +371,59 @@ if __name__ == '__main__':
     fire.Fire(main)
 ```
 
+## Returning incremental routed experts (PyTorch)
+
+For MoE router replay, enable `PytorchEngineConfig.enable_return_routed_experts`
+(or `--enable-return-routed-experts` when serving) and set
+`return_routed_experts=True` on each request. The optional
+`routed_experts_start_len` selects the first routing row to return:
+
+- Available in Python `GenerationConfig`, `/generate`, `/v1/chat/completions`,
+  and [`/v1/messages`](./api_server_anthropic.md).
+  The chat endpoint accepts the field at the top level or inside `extra_body`.
+  This is an LMDeploy extension, not a standard OpenAI or Anthropic field.
+  It is not supported by the TurboMind backend.
+- Defaults to `0`, preserving full-history responses. It must be a non-negative
+  integer (not a boolean, float, or string), no greater than the processed input
+  length after tokenization/template application and multimodal expansion.
+- For processed prompt length `P` and generated length `G`, normal routing rows
+  cover `[routed_experts_start_len, P + G - 1)`. The last generated token has not
+  been forwarded through the model yet. A slice with no remaining rows is empty;
+  missing routing data remains absent. The option does not enable collection.
+- Slicing occurs on final finish/cancel output, before the Ray shared-store put
+  when enabled; local array output is sliced as well. The response representation
+  is unchanged. Prefix-cache matching, cached routing history, GPU collection,
+  and target/MTP accepted-route selection are unchanged. Prefix reuse can extend
+  beyond this offset; the offset is not a cache boundary.
+
+For example, the following OpenAI client options request only routing rows
+starting at position 4 (the processed prompt must contain at least 4 tokens):
+
+```python
+extra_body = {
+    'return_routed_experts': True,
+    'routed_experts_start_len': 4,
+}
+# Pass extra_body=extra_body to client.chat.completions.create(...).
+```
+
+For `/generate`, put both fields directly in the JSON request body. In Python,
+use `GenerationConfig(return_routed_experts=True, routed_experts_start_len=4)`.
+
+For partial continuation, suppose input `A B C` generates `D E` before pausing.
+The client retains routing rows for `A B C D` (4 rows). Resume with input
+`A B C D E` and offset **4**, not 5: if the next output is `F G`, the returned
+rows are `E F`. Appending them to the retained rows restores the full 6-row
+history. In general, use `len(resumed_prompt_ids) - 1` only when the retained
+routing history covers exactly that unchanged token prefix. The client must
+verify lengths and concatenate the slices; this PR does not implement client
+continuation logic. Edited history or inserted tool tokens need separate
+continuity checks. Old servers may ignore the new field, so clients must check
+returned lengths rather than silently appending a full-history response.
+
+This reduces repeated returned routing rows, not GPU-to-CPU collection,
+internal cache storage, or the final full history required by training.
+
 ## FAQ
 
 1. When user got `"finish_reason":"length"`, it means the session is too long to be continued. The session length can be
@@ -296,6 +431,10 @@ if __name__ == '__main__':
 
 2. When OOM appeared at the server side, please reduce the `cache_max_entry_count` of `backend_config` when launching the service.
 
-3. Regarding the stop words, we only support characters that encode into a single index. Furthermore, there may be multiple indexes that decode into results containing the stop word. In such cases, if the number of these indexes is too large, we will only use the index encoded by the tokenizer. If you want use a stop symbol that encodes into multiple indexes, you may consider performing string matching on the streaming client side. Once a successful match is found, you can then break out of the streaming loop.
+3. How does the API server handle the strings in a request's `stop` field?
+
+   - **Single-token stop strings.** If the model's tokenizer encodes the string on its own as one token, the engine stops when it generates any matching token ID. Several vocabulary entries can contain the same string. If there are more than five candidates, LMDeploy keeps up to five whose decoded text exactly equals the stop string. If no candidates remain, it uses the ID produced by encoding the string itself. Generating the same text over several tokens does not trigger this ID check.
+   - **Multi-token stop strings in GLM chat.** On `/v1/chat/completions`, when the GLM token-ID parser is active and `ignore_eos` is false (the default), the server matches these strings in the assistant's `content`, including across output chunks. For example, with `stop=["STOP_HERE"]`, the model can mention `STOP_HERE` in its reasoning or in a tool call and continue. If the assistant's content is `answerSTOP_HEREtail`, the default response contains only `answer`. This works for both streaming and non-streaming requests. Single-token strings in the same request still use the engine's ID check.
+   - **Client-side matching.** On `/v1/completions`, or on `/v1/chat/completions` with a parser configuration that does not support GLM content matching, the server skips multi-token stop strings. To stop at one of these strings, use a streaming client, check the accumulated text after each chunk, and exit the loop when it matches. A stop string can start in one chunk and end in the next.
 
 4. To customize a chat template, please refer to [chat_template.md](../advance/chat_template.md).

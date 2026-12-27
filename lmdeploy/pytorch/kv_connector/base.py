@@ -16,7 +16,11 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from lmdeploy.pytorch.prefix_cache_state import StorePrefix
+
 if TYPE_CHECKING:
+    import numpy as np
+
     from lmdeploy.pytorch.messages import SchedulerSequence
     from lmdeploy.pytorch.paging.compact_state import StateReference
 
@@ -54,6 +58,9 @@ class KVConnectorStepInput:
     connector_block_ids: tuple[tuple[int, ...], ...] = ()
     connector_logical_block_ids: tuple[tuple[int, ...], ...] = ()
     connector_state_ids: tuple[int, ...] = ()
+    # Already copied snapshots transferred to the connector after acceptance.
+    connector_snapshot_ids: tuple[int, ...] = ()
+    is_decode_checkpoint: bool = False
     # Scheduler-local producer identities. Worker metadata serializes IDs only.
     compact_state_references: tuple['StateReference | None', ...] = ()
 
@@ -92,14 +99,21 @@ class KVConnectorOutput:
     because chunked prefill can enqueue several concurrent saves for the same
     request. Save completion is terminal whether the Store write succeeded or
     failed, allowing the scheduler to release its block lease in either case.
-    ``failed_receiving`` may arrive before all workers finish the request.
-    The scheduler-side connector retains these failures until completion;
+    ``failed_save_ids`` and ``failed_receiving`` may arrive before all workers
+    finish. The scheduler-side connector retains these failures until completion;
     state slots and FA block IDs need not share an address space.
     """
 
     completed_save_ids: set[KVOperationId] | None = None
     finished_receiving: set[RequestId] | None = None
     failed_receiving: set[RequestId] = field(default_factory=set)
+    failed_save_ids: set[KVOperationId] = field(default_factory=set)
+    # Independent CPU copies of only the suffix loaded by the output rank.
+    routed_experts: dict[RequestId, 'np.ndarray'] = field(default_factory=dict)
+    # Digest of the ordered object publications actually read by this worker.
+    publication_digests: dict[RequestId, bytes] = field(default_factory=dict)
+    # Subset of failed_receiving eligible for a shallower, strictly checked load.
+    state_publication_mismatches: set[RequestId] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -117,6 +131,7 @@ class KVLoadResult:
 
     request_id: RequestId
     success: bool
+    routed_experts: 'np.ndarray | None' = None
 
 
 @dataclass(frozen=True)
@@ -132,10 +147,13 @@ class KVConnectorResult:
             operation's pinned logical blocks. There is no value because save
             completion is terminal whether the Store write succeeded or
             failed. One request may own several IDs during chunked prefill.
+        num_failed_saves: Number of completed save operations that failed on
+            at least one worker.
     """
 
     load_results: tuple[KVLoadResult, ...] = ()
     completed_save_ids: frozenset[KVOperationId] = frozenset()
+    num_failed_saves: int = 0
 
 
 class KVConnectorOutputAggregator:
@@ -161,6 +179,8 @@ class KVConnectorOutputAggregator:
         # Load request ID -> executor worker slots that finished receiving it.
         # Load success is carried separately by ``failed_receiving``.
         self._receiving_ranks: dict[RequestId, set[int]] = {}
+        self._routed_experts: dict[RequestId, np.ndarray] = {}
+        self._publication_digests: dict[RequestId, bytes | None] = {}
 
     def _aggregate_completions(
         self,
@@ -192,9 +212,8 @@ class KVConnectorOutputAggregator:
     ) -> KVConnectorOutput:
         """Merge one rank-local output per worker into all-rank progress.
 
-        Save/load completions wait for every worker. Failed request IDs are unioned and published immediately because
-        one rank failure makes a load unusable. The scheduler-side connector retains failures until completion, when
-        every worker has stopped writing the request's destinations.
+        Save/load completions wait for every worker. Failures are published immediately and retained by the scheduler
+        until every worker has stopped accessing the operation's buffers.
         """
         if len(outputs) != self.world_size:
             raise ValueError(
@@ -202,6 +221,8 @@ class KVConnectorOutputAggregator:
         saving_by_rank: list[set[KVOperationId] | None] = []
         receiving_by_rank: list[set[RequestId] | None] = []
         failed_receiving = set()
+        state_publication_mismatches = set()
+        failed_save_ids = set()
         for output in outputs:
             if output is None:
                 saving_by_rank.append(None)
@@ -210,22 +231,39 @@ class KVConnectorOutputAggregator:
             saving_by_rank.append(output.completed_save_ids)
             receiving_by_rank.append(output.finished_receiving)
             failed_receiving.update(output.failed_receiving)
+            state_publication_mismatches.update(output.state_publication_mismatches)
+            failed_save_ids.update(output.failed_save_ids)
+            self._routed_experts.update(output.routed_experts)
+            for req_id in output.finished_receiving or ():
+                if req_id in output.failed_receiving:
+                    continue
+                digest = output.publication_digests.get(req_id)
+                if self._publication_digests.setdefault(req_id, digest) != digest:
+                    from lmdeploy.utils import get_logger
+                    get_logger('lmdeploy').warning('Rejecting mixed Store shard publications: request_id=%s', req_id)
+                    failed_receiving.add(req_id)
+        finished_receiving = self._aggregate_completions(receiving_by_rank, self._receiving_ranks)
+        for req_id in finished_receiving or ():
+            self._publication_digests.pop(req_id, None)
         return KVConnectorOutput(
             completed_save_ids=self._aggregate_completions(
                 saving_by_rank,
                 self._saving_ranks,
             ),
-            finished_receiving=self._aggregate_completions(
-                receiving_by_rank,
-                self._receiving_ranks,
-            ),
+            finished_receiving=finished_receiving,
             failed_receiving=failed_receiving,
+            state_publication_mismatches=state_publication_mismatches,
+            failed_save_ids=failed_save_ids,
+            routed_experts={request_id: self._routed_experts.pop(request_id)
+                            for request_id in finished_receiving or () if request_id in self._routed_experts},
         )
 
     def clear(self) -> None:
         """Discard partial completions when pending executor work is reset."""
         self._saving_ranks.clear()
         self._receiving_ranks.clear()
+        self._routed_experts.clear()
+        self._publication_digests.clear()
 
 
 class KVConnectorBase(ABC):
@@ -258,11 +296,14 @@ class KVConnectorBase(ABC):
         kv_caches: Mapping[str, KVCacheValue],
         *,
         state_cache_pools: Sequence[KVCachePool] = (),
+        cache_schema: str = '',
         state_cache_schema: str | None = None,
+        routed_experts_cache: torch.Tensor | None = None,
     ) -> None:
         """Register GPU KV-cache tensors with the external store.
 
         ``state_cache_pools`` contains owning pools for non-paged state caches.
+        ``cache_schema`` describes logical layouts hidden by packed byte pools.
         This is a no-op for connectors that do not require memory registration.
         Implementations must not retain temporary tensor views in a way that
         changes ownership of the underlying cache allocation.
@@ -286,6 +327,14 @@ class KVConnectorBase(ABC):
         return None
 
     # Scheduler-side methods.
+
+    def prefetch_lookups(self, requests: Sequence['SchedulerSequence']) -> None:
+        """Start bounded metadata-only queries for waiting prefill candidates.
+
+        Results remain connector-owned until ordinary admission consumes them. This must not allocate or pin paging
+        resources, or change sequence state. Connectors without an asynchronous lookup path may ignore this hint.
+        """
+        return None
 
     @abstractmethod
     def get_num_new_matched_tokens(
@@ -335,12 +384,38 @@ class KVConnectorBase(ABC):
         it."""
         return None
 
+    def reserve_decode_snapshot(self, request: 'SchedulerSequence') -> int:
+        """Reserve a destination for a conditional decode copy, or return
+        -1."""
+        return -1
+
+    def release_decode_snapshot(self, slot: int) -> None:
+        """Release an unused decode snapshot after its forward completes."""
+        raise NotImplementedError
+
+    def get_store_prefix(self, request: 'SchedulerSequence') -> StorePrefix:
+        """Capture FA coverage and any outstanding writes it depends on."""
+        return StorePrefix()
+
+    def queue_decode_save(self, step_input: KVConnectorStepInput) -> KVConnectorMetadata | None:
+        """Adopt frozen snapshots and queue their saves on the next normal
+        step."""
+        return None
+
     def is_lookup_pending(self, request_id: RequestId) -> bool:
-        """Return whether an asynchronous prefix lookup is still running."""
+        """Whether admission already requires an unfinished lookup.
+
+        Speculative queries must allow a first local match before blocking admission, since a full local hit can
+        supersede the query.
+        """
         return False
 
     def cancel_lookup(self, request_id: RequestId) -> None:
         """Discard scheduler-side lookup state for an aborted request."""
+        return None
+
+    def reject_load_result(self, request_id: RequestId) -> None:
+        """Fall back to computation when paging rejects a terminal load."""
         return None
 
     def update_connector_output(

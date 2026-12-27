@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import json
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 import shortuuid
 
-from lmdeploy.serve.openai.protocol import Tool, ToolChoice, ToolChoiceFuncName
+from lmdeploy.serve.core.generation_config import resolve_reasoning_effort_alias, validate_reasoning_effort
+from lmdeploy.serve.openai.protocol import ChatCompletionRequest, Tool, ToolChoice, ToolChoiceFuncName
+from lmdeploy.serve.parsers.tool_parser.tool_parser import dump_tools
 
 from .protocol import (
     ContentBlockParam,
@@ -17,6 +19,7 @@ from .protocol import (
     MessageTextBlock,
     MessageThinkingBlock,
     MessageToolUseBlock,
+    ToolChoiceNoneParam,
     ToolChoiceParam,
     ToolChoiceToolParam,
     ToolParam,
@@ -53,6 +56,15 @@ def detect_inline_system_support(chat_template) -> bool:
     return isinstance(prompt, str) and sentinel in prompt
 
 
+def enabled_tools(request: MessagesRequest | CountTokensRequest) -> list[ToolParam] | None:
+    """Use the same tool definitions for validation, generation and
+    counting."""
+
+    if request.tool_choice == 'none' or isinstance(request.tool_choice, ToolChoiceNoneParam):
+        return None
+    return request.tools
+
+
 def to_openai_tools(tools: list[ToolParam] | None) -> list[Tool] | None:
     """Convert Anthropic tools into OpenAI protocol tool entries."""
 
@@ -70,20 +82,13 @@ def to_openai_tools(tools: list[ToolParam] | None) -> list[Tool] | None:
     ]
 
 
-def normalize_tool_choice(tool_choice: ToolChoiceParam | str | None) -> ToolChoice | str:
-    """Map Anthropic tool choice values to OpenAI-compatible values."""
+def normalize_tool_choice(tool_choice: ToolChoiceParam) -> ToolChoice | str:
+    """Map an explicit Anthropic tool choice to its OpenAI equivalent."""
 
-    if tool_choice is None:
-        return 'auto'
-    if isinstance(tool_choice, str):
-        if tool_choice == 'any':
-            return 'required'
-        return tool_choice
     if isinstance(tool_choice, ToolChoiceToolParam):
         return ToolChoice(function=ToolChoiceFuncName(name=tool_choice.name))
-    if tool_choice.type == 'any':
-        return 'required'
-    return 'auto'
+    choice = tool_choice if isinstance(tool_choice, str) else tool_choice.type
+    return 'required' if choice == 'any' else choice
 
 
 def _safe_parse_tool_input(arguments: str | None) -> dict[str, Any]:
@@ -151,17 +156,11 @@ def _text_from_blocks(blocks: list[ContentBlockParam | dict[str, Any]], field_na
             text = block.get('text')
             content = block.get('content')
             tool_use_id = block.get('tool_use_id')
-            tool_name = block.get('name')
-            tool_input = block.get('input')
-            thinking = block.get('thinking')
         else:
             block_type = block.type
             text = block.text
             content = block.content
             tool_use_id = block.tool_use_id
-            tool_name = block.name
-            tool_input = block.input
-            thinking = block.thinking
         if block_type == 'text':
             if text is None:
                 raise ValueError(f'Missing `text` in `{field_name}` content block at index {idx}.')
@@ -170,11 +169,13 @@ def _text_from_blocks(blocks: list[ContentBlockParam | dict[str, Any]], field_na
             result_text = _text_from_block_content(content, field_name=f'{field_name}[{idx}].content')
             out.append(f'\n[tool_result id={tool_use_id or ""}]\n{result_text}\n[/tool_result]\n')
         elif block_type == 'tool_use':
-            tool_payload = _stringify_block_value(tool_input)
-            out.append(f'\n[tool_use name={tool_name or ""}]\n{tool_payload}\n[/tool_use]\n')
+            # assistant tool calls ride on ``tool_calls`` (see
+            # ``to_lmdeploy_messages``), never flattened into the content
+            pass
         elif block_type in ('thinking', 'redacted_thinking'):
-            if thinking:
-                out.append(f'\n[thinking]\n{thinking}\n[/thinking]\n')
+            # assistant reasoning rides on ``reasoning_content`` (see
+            # ``to_lmdeploy_messages``), never flattened into the content
+            pass
         else:
             out.append(f'\n[{block_type}]\n{_stringify_block_value(block)}\n[/{block_type}]\n')
     return ''.join(out)
@@ -192,6 +193,37 @@ def _block_get(block: ContentBlockParam | dict[str, Any], key: str, default: Any
     if isinstance(block, dict):
         return block.get(key, default)
     return getattr(block, key, default)
+
+
+def _reasoning_from_blocks(blocks: list[ContentBlockParam | dict[str, Any]]) -> str | None:
+    """Concatenate ``thinking`` block texts, mirroring the generation path."""
+
+    parts = []
+    for block in blocks:
+        if _block_get(block, 'type') == 'thinking':
+            thinking = _block_get(block, 'thinking')
+            if thinking:
+                parts.append(thinking)
+    return ''.join(parts) or None
+
+
+def _tool_calls_from_blocks(blocks: list[ContentBlockParam | dict[str, Any]]) -> list[dict[str, Any]] | None:
+    """Build OpenAI-style tool calls from ``tool_use`` blocks, mirroring the
+    generation path."""
+
+    tool_calls = []
+    for block in blocks:
+        if _block_get(block, 'type') == 'tool_use':
+            tool_calls.append(
+                dict(
+                    id=_block_get(block, 'id') or f'call_{shortuuid.random()}',
+                    type='function',
+                    function=dict(
+                        name=_block_get(block, 'name') or '',
+                        arguments=json.dumps(_block_get(block, 'input') or {}),
+                    ),
+                ))
+    return tool_calls or None
 
 
 def _convert_image_source_to_url(source: Any) -> str:
@@ -391,17 +423,80 @@ def to_lmdeploy_messages(
             lm_messages.extend(_convert_system_message(message.content))
             continue
         content = text_from_content(message.content, field_name=f'messages[{idx}].content')
-        lm_messages.append(dict(role=message.role, content=content))
+        lm_message = dict(role=message.role, content=content)
+        if message.role == 'assistant' and isinstance(message.content, list):
+            # structured like the generation path; thinking-mode templates
+            # (deepseek) require reasoning_content/tool_calls on assistant turns
+            reasoning = _reasoning_from_blocks(message.content)
+            if reasoning:
+                lm_message['reasoning_content'] = reasoning
+            tool_calls = _tool_calls_from_blocks(message.content)
+            if tool_calls:
+                lm_message['tool_calls'] = tool_calls
+        lm_messages.append(lm_message)
     if merge_inline_system:
         return _merge_system_messages(lm_messages)
     return lm_messages
 
 
-def count_input_tokens(async_engine, messages: list[dict[str, str]]) -> int:
+_InternalReasoningEffort = Literal['low', 'medium', 'high', 'max']
+_INTERNAL_REASONING_EFFORTS: frozenset[str] = frozenset({'low', 'medium', 'high', 'max'})
+_ANTHROPIC_REASONING_EFFORTS_BY_ARCH: dict[str, tuple[str, ...]] = {
+    'Glm5NextForConditionalGeneration': ('low', 'high', 'max'),
+    'GptOssForCausalLM': ('low', 'medium', 'high'),
+}
+
+
+def resolve_thinking(
+    request: MessagesRequest | CountTokensRequest,
+    async_engine,
+) -> tuple[_InternalReasoningEffort | None, dict[str, bool] | None]:
+    """Use the same thinking settings for generation and token counting."""
+    effort = request.output_config.effort if request.output_config is not None else None
+    effort = resolve_reasoning_effort_alias(async_engine, effort)
+    validate_reasoning_effort(async_engine, effort, supported_by_arch=_ANTHROPIC_REASONING_EFFORTS_BY_ARCH)
+    resolved_effort: _InternalReasoningEffort | None = (
+        effort if effort in _INTERNAL_REASONING_EFFORTS else None
+    )
+    if request.thinking is None:
+        return resolved_effort, None
+    if request.thinking.type == 'disabled':
+        return None, {'enable_thinking': False}
+    return resolved_effort, {'enable_thinking': True}
+
+
+def render_count_tools(response_parser_cls, tools: list[Tool] | None) -> list[dict] | None:
+    """Render tools the way this model's generation path renders them.
+
+    Templates disagree on the shape they expect: most read the dumped
+    function schema, GPT-OSS reads the full `type`/`function` wrapper. The
+    parser class owns that choice for generation, so counting asks it too
+    instead of guessing.
+    """
+
+    if not tools:
+        return None
+    request = ChatCompletionRequest(model='', messages=[], tools=tools)
+    # no parser configured, or a lightweight stub injected by a test
+    render = getattr(response_parser_cls, 'render_tools', None)
+    if render is None:
+        return dump_tools(request).tools
+    return render(request)
+
+
+def count_input_tokens(async_engine,
+                       messages: list[dict[str, str]],
+                       tools: list[dict] | None = None,
+                       chat_template_kwargs: dict | None = None) -> int:
     """Approximate Anthropic token counting using LMDeploy
     tokenizer/template."""
 
-    prompt = async_engine.chat_template.messages2prompt(messages)
+    # Tool schemas are rendered into the prompt by the chat template, so a
+    # count that leaves them out is not the count the same request produces.
+    # `tools` arrives in the model-specific shape `render_count_tools` builds.
+    prompt = async_engine.chat_template.messages2prompt(messages,
+                                                        tools=tools,
+                                                        **(chat_template_kwargs or {}))
     token_ids = async_engine.tokenizer.encode(prompt, add_bos=True)
     return len(token_ids)
 

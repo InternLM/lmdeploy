@@ -8,13 +8,15 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from mmengine import Registry
 
-from lmdeploy.serve.openai.protocol import DeltaMessage
+from lmdeploy.serve.openai.protocol import DeltaMessage, ToolChoice
 from lmdeploy.utils import get_logger
 
 from .token_id_buffer import ControlSpan, LocatedText, ParseBuffer
 from .token_id_scanner import TokenIDProfile, TokenIDScanner, build_token_profile
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
     from transformers import PreTrainedTokenizerBase
 
     from lmdeploy.messages import GenerationConfig
@@ -55,36 +57,58 @@ def validate_parser_names(
     return reasoning_parser_name, tool_parser_name
 
 
+def _is_glm_protocol(
+    tokenizer: PreTrainedTokenizerBase | None,
+    tool_parser_cls: type[ToolParser] | None,
+) -> bool:
+    """Recognize the existing GLM protocol independently of ID parsing."""
+    from .reasoning_parser import ReasoningParser
+    from .tool_parser.glm47_tool_parser import Glm47ToolParser
+
+    if tool_parser_cls is Glm47ToolParser:
+        return True
+    if tokenizer is None or tool_parser_cls is not None:
+        return False
+    get_added_vocab = getattr(tokenizer, 'get_added_vocab', None)
+    added = get_added_vocab() if get_added_vocab is not None else {}
+    glm_markers = {'[gMASK]', '<sop>', '<|observation|>'}
+    glm_tags = (ReasoningParser.get_reasoning_open_tag(),
+                ReasoningParser.get_reasoning_close_tag(), *Glm47ToolParser.token_id_terminals)
+    return glm_markers.issubset(added) or set(glm_tags).issubset(added)
+
+
 def _resolve_token_id_terminals(
     tokenizer: PreTrainedTokenizerBase | None,
     reasoning_parser_cls: type[ReasoningParser] | None,
     tool_parser_cls: type[ToolParser] | None,
 ) -> tuple[str, ...]:
-    """Merge declarations and preserve the existing GLM/default entry point."""
+    """Merge declared boundaries with default reasoning's implicit boundaries.
+
+    Tool declarations also opt the shared default reasoning parser into ID matching. Custom reasoning parsers must
+    declare their own boundaries.
+    """
     from .reasoning_parser import ReasoningParser
-    from .tool_parser.glm47_tool_parser import Glm47ToolParser
 
     if tokenizer is None:
         return ()
+    tool_terminals = getattr(tool_parser_cls, 'token_id_terminals', ())
     reasoning_terminals = getattr(reasoning_parser_cls, 'token_id_terminals', ())
     # Preserve legacy mixed configurations unless reasoning explicitly opts in.
-    if (tool_parser_cls is Glm47ToolParser and reasoning_parser_cls not in (None, ReasoningParser)
-            and not reasoning_terminals):
+    if tool_terminals and reasoning_parser_cls not in (None, ReasoningParser) and not reasoning_terminals:
         return ()
-    terminals = reasoning_terminals + getattr(tool_parser_cls, 'token_id_terminals', ())
-    if reasoning_parser_cls is ReasoningParser and tool_parser_cls in (None, Glm47ToolParser):
+    terminals = reasoning_terminals + tool_terminals
+    if reasoning_parser_cls is ReasoningParser and (tool_parser_cls is None or tool_terminals):
         reasoning_tags = (reasoning_parser_cls.get_reasoning_open_tag(),
                           reasoning_parser_cls.get_reasoning_close_tag())
-        is_glm = tool_parser_cls is Glm47ToolParser
-        if not is_glm:
+        enable_reasoning_ids = bool(tool_terminals) or _is_glm_protocol(tokenizer, tool_parser_cls)
+        if not enable_reasoning_ids and getattr(tokenizer, 'is_fast', False):
             get_added_vocab = getattr(tokenizer, 'get_added_vocab', None)
             added = get_added_vocab() if get_added_vocab is not None else {}
-            # Identify the protocol before validating required tags, so a
-            # missing control token cannot silently disable the fix.
-            glm_markers = {'[gMASK]', '<sop>', '<|observation|>'}
-            glm_tags = reasoning_tags + Glm47ToolParser.token_id_terminals
-            is_glm = glm_markers.issubset(added) or set(glm_tags).issubset(added)
-        if is_glm:
+            # These spellings also occur in custom Python tokenizers such as
+            # InternS2's. Preserve their existing default-only parsing path.
+            qwen_thinking_markers = {'<|im_start|>', '<|im_end|>', *reasoning_tags}
+            enable_reasoning_ids = qwen_thinking_markers.issubset(added)
+        if enable_reasoning_ids:
             terminals = reasoning_tags + terminals
     return tuple(dict.fromkeys(terminals))
 
@@ -119,6 +143,15 @@ def _normalize_request_messages(messages: list[dict]) -> list[dict] | None:
     for msg_idx, message in enumerate(messages):
         if not isinstance(message, dict) or message.get('role') != 'assistant':
             continue
+        reasoning = message.get('reasoning')
+        if reasoning is not None and message.get('reasoning_content') != reasoning:
+            if normalized_messages is None:
+                normalized_messages = list(messages)
+            message = dict(message)
+            # Keep the alias consumed by model templates; reasoning takes precedence.
+            message['reasoning_content'] = reasoning
+            normalized_messages[msg_idx] = message
+
         tool_calls = message.get('tool_calls')
         if not isinstance(tool_calls, list):
             continue
@@ -159,7 +192,8 @@ def normalize_chat_request(request: ChatCompletionRequest) -> ChatCompletionRequ
     - ``response_format``: ``ResponseFormat → dict``, ``type='text' → None``
     - ``stop``: ``str → list[str]``
     - ``max_completion_tokens``: resolves from deprecated ``max_tokens``
-    - ``messages``: tool call ``arguments`` JSON strings → dicts for template rendering
+    - ``messages``: ``reasoning`` → ``reasoning_content`` for template compatibility;
+      tool call ``arguments`` JSON strings → dicts for template rendering
     """
     if not hasattr(request, 'model_copy'):
         return request
@@ -205,6 +239,18 @@ class ResponseParser:
         tokenizer: PreTrainedTokenizerBase | None = None,
     ) -> None:
         pass
+
+    @classmethod
+    def render_tools(cls, request: ChatCompletionRequest) -> list[dict] | None:
+        """Return the tools in the shape this model's chat template reads.
+
+        Generation renders tools through the parser, so anything that has to
+        reproduce a generation prompt - token counting - must ask the parser
+        too, or the two prompts diverge.
+        """
+        from .tool_parser.tool_parser import dump_tools
+
+        return dump_tools(request).tools
 
     def __init__(self, request: ChatCompletionRequest):
         self.request = request
@@ -260,6 +306,7 @@ class BaseResponseParser(ResponseParser):
     supports_required_tool_choice: ClassVar[bool] = True
     _token_profile: ClassVar[TokenIDProfile | None] = None
     _token_profile_key: ClassVar[tuple | None] = None
+    _glm_protocol: ClassVar[bool] = False
     MODE_PLAIN: ClassVar[str] = 'plain'
     MODE_REASONING: ClassVar[str] = 'reasoning'
     MODE_TOOL: ClassVar[str] = 'tool'
@@ -281,6 +328,7 @@ class BaseResponseParser(ResponseParser):
         cls.tool_parser_cls = None
         cls._token_profile = None
         cls._token_profile_key = None
+        cls._glm_protocol = False
 
         if reasoning_parser_name is not None:
             cls.reasoning_parser_cls = ReasoningParserManager.get(reasoning_parser_name)
@@ -300,6 +348,8 @@ class BaseResponseParser(ResponseParser):
             if cls.reasoning_parser_cls is not ReasoningParser or not set(reasoning_tags).issubset(terminals):
                 cls.reasoning_parser_cls.validate_tokenizer(tokenizer)
         cls._token_profile_key = (tokenizer, cls.reasoning_parser_cls, cls.tool_parser_cls)
+        cls._glm_protocol = (
+            cls._token_profile is not None and _is_glm_protocol(tokenizer, cls.tool_parser_cls))
 
     @classmethod
     def chat_template_kwargs_from_request(cls, request: ChatCompletionRequest) -> dict:
@@ -325,13 +375,18 @@ class BaseResponseParser(ResponseParser):
     def __init__(self, request: ChatCompletionRequest):
         rcls = type(self).reasoning_parser_cls
         tcls = type(self).tool_parser_cls
+        # Use only the profile validated for this tokenizer/parser combination.
+        cls = type(self)
+        profile = cls._token_profile if cls._token_profile_key == (cls.tokenizer, rcls, tcls) else None
+        named_tool_choice = isinstance(request.tool_choice, ToolChoice)
+        mandatory_tool_choice = request.tool_choice == 'required' or named_tool_choice
         response_format = request.response_format
         format_type = (response_format.get('type') if isinstance(response_format, dict)
                        else getattr(response_format, 'type', None))
         # These grammars constrain the entire generated sequence, including
-        # its first token. Required tools instead use a tagged grammar below.
+        # its first token. Mandatory tool choices use a tagged grammar below.
         self._literal_output = (format_type in ('json_object', 'json_schema', 'regex_schema')
-                                and request.tool_choice != 'required')
+                                and not mandatory_tool_choice)
         if self._literal_output:
             template_kwargs = dict(request.chat_template_kwargs or {})
             template_kwargs['enable_thinking'] = False
@@ -364,17 +419,34 @@ class BaseResponseParser(ResponseParser):
         else:
             if request.tool_choice == 'required':
                 raise ValueError('`tool_choice="required"` requires a configured tool-call parser.')
+            if named_tool_choice:
+                raise ValueError('A named tool_choice requires a configured tool-call parser.')
             from .tool_parser.tool_parser import dump_tools
 
             self.request = dump_tools(request)
 
         self.request = normalize_chat_request(self.request)
-        if request.tool_choice == 'required':
-            required_response_format = self.tool_parser.build_required_response_format(
-                request.tools or [], reasoning=self.reasoning_enabled)
+        if mandatory_tool_choice:
+            assert self.tool_parser is not None  # Validated above.
+            if isinstance(request.tool_choice, ToolChoice):
+                required_response_format = self.tool_parser.build_named_response_format(
+                    request.tools or [], request.tool_choice, reasoning=self.reasoning_enabled,
+                    tokenizer=type(self).tokenizer)
+            else:
+                required_response_format = self.tool_parser.build_required_response_format(
+                    request.tools or [], reasoning=self.reasoning_enabled)
+            if profile is not None:
+                required_response_format = self.tool_parser.constrain_token_id_boundaries(
+                    required_response_format, profile.controls)
             # Internal structural tags override client response_format because
             # an engine can apply only one guided-decoding constraint.
             self.request = self.request.model_copy(update={'response_format': required_response_format})
+        elif (request.tool_choice == 'auto' and request.tools and self.tool_parser is not None
+              and self.request.response_format is None):
+            auto_response_format = self.tool_parser.build_auto_response_format(
+                request.tools, tokenizer=type(self).tokenizer)
+            if auto_response_format is not None:
+                self.request = self.request.model_copy(update={'response_format': auto_response_format})
 
         self._received_any_text = False
         self._stream_final_received = False
@@ -400,11 +472,8 @@ class BaseResponseParser(ResponseParser):
         else:
             self._mode = self.MODE_PLAIN
         self._tool_return_mode: str = self._mode
-        # A profile is valid only for the tokenizer and parser classes checked
-        # together at configuration time (including reasoning-only GLM).
-        cls = type(self)
-        profile = cls._token_profile if cls._token_profile_key == (cls.tokenizer, rcls, tcls) else None
         self._scanner = TokenIDScanner(cls.tokenizer, profile) if profile is not None else None
+        self._glm_content_stop_enabled = profile is not None and cls._glm_protocol
         self.requires_output_chunks = self._scanner is not None
         terminals = tuple(profile.controls.values()) if profile is not None else ()
         self._pending = ParseBuffer(token_id_terminals=terminals)
@@ -473,6 +542,49 @@ class BaseResponseParser(ResponseParser):
         """
         if self._scanner is not None:
             self._scanner.skip_special_tokens = gen_config.skip_special_tokens
+
+    @property
+    def supports_glm_content_stop(self) -> bool:
+        """Only opt in for GLM chat boundaries verified by the token-ID
+        parser."""
+        from .reasoning_parser import ReasoningParser
+        from .tool_parser.glm47_tool_parser import Glm47ToolParser
+
+        # A non-streaming content stop collects stream deltas instead of calling parse_complete().
+        if not self.request.stream and type(self).parse_complete is not BaseResponseParser.parse_complete:
+            return False
+        return (self._glm_content_stop_enabled and self._scanner is not None
+                and type(self).stream_chunk is BaseResponseParser.stream_chunk
+                and self.reasoning_parser_cls in (None, ReasoningParser)
+                and self.tool_parser_cls in (None, Glm47ToolParser)
+                and not self._plain_text_tags and not self._reasoning_text_tags)
+
+    async def resolve_content_separator(self, following_ids: AsyncIterator[int | None]) -> None:
+        """Release post-tool newlines at their original tokens once the next
+        channel is known."""
+        if (not self._after_tool_block or self._pending
+                or (self._mode == self.MODE_REASONING and self.enable_thinking is not False)):
+            return
+        scanner = self._scanner
+        assert scanner is not None
+        async for token_id in following_ids:
+            if token_id is None or scanner.profile.controls.get(token_id) == self._tool_open_tag:
+                return
+            text = scanner.decode([token_id], scanner.skip_special_tokens)
+            if text.strip('\n'):
+                break
+        self._after_tool_block = False
+
+    def preview_stop_text(self, ids: list[int]) -> str | None:
+        """Return unmodified text for stop lookahead in a single plain or
+        reasoning channel."""
+        if self._scanner is None or self._pending or self._mode == self.MODE_TOOL or self._after_tool_block:
+            return None
+        text = self._scanner.preview_ordinary_text(ids)
+        if (text is not None and self._mode == self.MODE_REASONING and self.enable_thinking is not False
+                and not self._literal_output):
+            return ''
+        return text
 
     def _consume_located(
         self,

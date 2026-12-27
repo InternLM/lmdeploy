@@ -83,6 +83,10 @@ def test_prefill_conv_short_chunks_keep_their_own_history(monkeypatch, history_l
     torch.testing.assert_close(output, torch.cat(expected_outputs, dim=-1).transpose(1, 2))
 
 
+async def _async_value(value):
+    return value
+
+
 def _input_logprob_model_inputs(input_ids, indices):
     size = len(input_ids)
     return ModelInputs(input_ids=torch.tensor([input_ids]),
@@ -227,6 +231,35 @@ def test_async_forward_disabled_path_keeps_one_sampling_projection():
     assert 'input_logits' not in output
 
 
+@pytest.mark.parametrize('return_routed_experts', [False, True])
+def test_scoring_step_keeps_requested_routed_experts(monkeypatch, return_routed_experts):
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_module
+
+    dist_context = SimpleNamespace(dist_config=SimpleNamespace(attn_tp=1, dp=1))
+    monkeypatch.setattr(agent_module, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: dist_context))
+    inputs = _input_logprob_model_inputs([0, 1, 2], [0, 1])
+    routes = torch.arange(6).reshape(3, 1, 2)
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.rank = 0
+    agent.need_output = True
+    agent.cache_engine = agent.kv_connector = agent.memdecode_agent = agent.ssm_state_cursor = None
+    agent.misc_config = SimpleNamespace(logprobs_mode='raw_logprobs')
+    agent._prepare_inputs_prefill = lambda inputs, _: inputs
+
+    async def forward(inputs, **kwargs):
+        return {'logits': torch.zeros(2, 3), 'all_routed_experts': routes}
+
+    outputs = []
+    agent._async_model_forward = forward
+    agent._push_output = outputs.append
+    sampling_inputs = SimpleNamespace(max_num_logprobs=0, logprob_extra_token_ids=None)
+    asyncio.run(agent._async_step(inputs, sampling_inputs=sampling_inputs, return_routed_experts=return_routed_experts))
+
+    output, = outputs
+    assert output.logprobs.indices.flatten().tolist() == [1, 2]
+    assert output.all_routed_experts is (routes if return_routed_experts else None)
+
+
 @pytest.mark.parametrize('mode', ['raw_logits', 'raw_logprobs'])
 @pytest.mark.parametrize('num_logprobs', [0, 1, 2])
 def test_input_compaction_matches_shared_reference(mode, num_logprobs):
@@ -295,6 +328,18 @@ def test_input_compaction_accepts_empty_pre_boundary_chunk():
     assert agent._prev_chunk_last_logit is None
 
 
+def test_input_logprobs_append_requested_token_ids():
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.misc_config = SimpleNamespace(logprobs_mode=None)
+    inputs = _input_logprob_model_inputs([5, 1, 2, 3], [0, 1, 2])
+    logits = torch.arange(3 * 8, dtype=torch.float32).reshape(3, 8)
+    output = agent._get_outputs_with_logprobs(logits, inputs, 0, None, logprob_extra_token_ids=torch.tensor([4, 6]))
+    # columns: [target, *requested ids]
+    torch.testing.assert_close(output.logprobs.indices, torch.tensor([[1, 4, 6], [2, 4, 6], [3, 4, 6]],
+                                                                     dtype=torch.int32))
+    torch.testing.assert_close(output.logprobs.vals, logits.gather(-1, output.logprobs.indices.long()))
+
+
 def test_dp_dummy_skips_input_compaction_without_sampling_inputs():
     inputs = _input_logprob_model_inputs([0], None)
     inputs.is_dummy = True
@@ -347,6 +392,116 @@ def test_mtp_sampling_still_delegates_generated_rows():
     assert result[2] is generated.output_token_ids
 
 
+def test_mtp_replayssm_commit_uses_rejection_count_not_stop_position(monkeypatch):
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+    from lmdeploy.pytorch.kernels.cuda import gated_delta_replayssm_spec
+
+    calls = []
+
+    def commit(cursor, state_offsets, seq_length, rejected, buffer_len, tmax):
+        calls.append((cursor, state_offsets, seq_length, rejected, buffer_len,
+                      tmax))
+
+    monkeypatch.setattr(gated_delta_replayssm_spec,
+                        'commit_gdn_replayssm_spec_cursor', commit)
+    cursor = object()
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.model_config = SimpleNamespace(enable_replayssm=True, model_paradigm='ar_spec',
+                                         replayssm_buffer_len=8)
+    agent.state_cache_engine = SimpleNamespace(
+        named_state_caches={'gdn_replay_cursor': cursor})
+    agent.spec_agent = SimpleNamespace(num_spec_tokens=3)
+    inputs = SimpleNamespace(is_decoding=True,
+                             is_dummy=False,
+                             state_offsets=torch.tensor([2, 4]),
+                             seq_length=torch.tensor([4, 4]))
+    rejected = torch.tensor([0, 3])
+
+    for stop_pos in (torch.tensor([-1, -1]), torch.tensor([0, 2])):
+        extra_inputs = SimpleNamespace(num_rejected_tokens=rejected,
+                                       stop_pos=stop_pos)
+        agent._commit_mtp_replayssm(inputs, extra_inputs)
+
+    assert len(calls) == 2
+    assert calls[0] == calls[1]
+    assert calls[0][-2:] == (8, 4)
+
+
+def test_mtp_replayssm_commit_precedes_stop_processing_with_output():
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+
+    events = []
+    next_token_ids = torch.tensor([5])
+    output_token_ids = torch.tensor([[5, 6]])
+    extra_inputs = SimpleNamespace(num_rejected_tokens=torch.tensor([1]))
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.rank = 0
+    agent.dist_ctx = object()
+    agent.async_sampling_logits = lambda *_args, **_kwargs: _async_value(
+        (next_token_ids, None, output_token_ids, extra_inputs))
+    agent._broadcast_next_token = lambda *_args, **_kwargs: nullcontext()
+    agent._commit_mtp_replayssm = lambda *_args: events.append('commit')
+    agent.agent_strategy = SimpleNamespace(
+        make_extra_outputs=lambda _extra: None)
+    agent.spec_agent = SimpleNamespace(
+        async_model_forward=lambda *_args: _async_value(extra_inputs),
+        post_broadcast=lambda *_args: nullcontext(),
+        is_enabled=lambda: True)
+
+    class _Stopping:
+
+        def step(self, *_args, **_kwargs):
+            events.append('stop')
+            return torch.tensor([True]), torch.tensor([0]), self
+
+    asyncio.run(
+        agent._step_postprocess_with_output(
+            last_logits=torch.zeros((1, 8)),
+            logits=torch.zeros((1, 8)),
+            inputs=SimpleNamespace(is_dummy=False,
+                                   is_decoding=True,
+                                   is_chunk=False),
+            sampling_inputs=SimpleNamespace(stop_words=None),
+            stopping_criteria=_Stopping(),
+            model_metas=None,
+            need_broadcast_next=False,
+            extra_inputs=extra_inputs))
+
+    assert events == ['commit', 'stop']
+
+
+def test_mtp_replayssm_commit_runs_on_no_output_follower():
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+
+    events = []
+    next_token_ids = torch.tensor([5])
+    extra_inputs = SimpleNamespace(num_rejected_tokens=torch.tensor([1]),
+                                   next_token_ids=next_token_ids)
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.rank = 1
+    agent.dist_ctx = object()
+    agent._broadcast_next_token = lambda *_args, **_kwargs: nullcontext()
+    agent._commit_mtp_replayssm = lambda *_args: events.append('commit')
+    agent.agent_strategy = SimpleNamespace(
+        make_dummy_next_token=lambda *_args: (next_token_ids, extra_inputs),
+        make_extra_outputs=lambda _extra: None)
+    agent.spec_agent = SimpleNamespace(
+        async_model_forward=lambda *_args: _async_value(extra_inputs),
+        post_broadcast=lambda *_args: nullcontext(),
+        is_enabled=lambda: True)
+
+    result = asyncio.run(
+        agent._step_postprocess_without_output(
+            inputs=SimpleNamespace(is_dummy=False),
+            last_logits=torch.zeros((1, 8)),
+            extra_inputs=extra_inputs,
+            sampling_inputs=SimpleNamespace(),
+            need_broadcast_next=True))
+
+    assert events == ['commit']
+    assert result[1] is next_token_ids
+
+
 def test_ordinary_non_final_chunk_keeps_upstream_generated_logprob_row(monkeypatch):
     import lmdeploy.pytorch.engine.model_agent.agent as agent_module
 
@@ -355,7 +510,8 @@ def test_ordinary_non_final_chunk_keeps_upstream_generated_logprob_row(monkeypat
         def __init__(self, *args, **kwargs):
             pass
 
-        async def __call__(self, logits):
+        async def __call__(self, logits, *, apply_custom_processors):
+            assert not apply_custom_processors
             return logits, logits
 
         def sampling(self, logits):
@@ -464,6 +620,26 @@ def test_prepare_inputs_prefill_final_chunk_consumes_chunk_model_metas():
 
     assert final_chunk.model_metas == [{'chunk': 1}]
     assert agent._prev_chunk_output is None
+
+
+def test_prepare_inputs_prefill_skips_delta_without_decode_state():
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.ssm_state_cursor = None
+    agent._prev_chunk_output = None
+    reindexed = []
+    agent.step_inputs = SimpleNamespace(model_inputs=None, reindex=reindexed.append)
+    inputs = SimpleNamespace(is_chunk=False, is_first_chunk=False, is_last_chunk=False,
+                             ssm_state_meta=None, ssm_prefill_meta=None, ssm_source_state_ids=None)
+
+    delta = object()
+    agent._prepare_inputs_prefill(inputs, delta=delta)
+    assert reindexed == []
+
+    agent.step_inputs.model_inputs = object()
+    agent._prepare_inputs_prefill(inputs, delta=delta)
+    assert reindexed == [delta]
 
 
 def test_model_agent_reset_runtime_state_discards_decode_and_chunk_carry():
@@ -709,6 +885,8 @@ def _make_minimal_build_agent(target_layer_ids, mask_token_id=99):
         fp32_lm_head=False,
         state_cache_is_indexed=False,
         tie_word_embeddings=False,
+        enable_replayssm=False,
+        replayssm_buffer_len=16,
     )
     agent.misc_config = SimpleNamespace(
         enable_return_routed_experts=False,
@@ -718,7 +896,7 @@ def _make_minimal_build_agent(target_layer_ids, mask_token_id=99):
     )
     agent.need_output = False
     agent.strategy_factory = None
-    agent.cache_config = SimpleNamespace(max_batches=4)
+    agent.cache_config = SimpleNamespace(max_batches=4, kv_transfer_config=None, max_prefill_token_num=8192)
     agent.spec_agent = spec_agent
     return agent
 
@@ -826,6 +1004,7 @@ def test_model_forward_orders_kv_and_state_checkpoint_copies(monkeypatch, is_dum
             return {'hidden_states': torch.tensor([0])}
 
     class _CacheEngine:
+        routed_experts_cache = None
         cache_config = SimpleNamespace(quant_policy=0)
         gpu_cache = object()
         block_caches = {}
@@ -863,7 +1042,7 @@ def test_model_forward_orders_kv_and_state_checkpoint_copies(monkeypatch, is_dum
 
     agent_module.model_forward(_Model(),
                                inputs,
-                               object(),
+                               SimpleNamespace(enable_replayssm=False),
                                _CacheEngine(),
                                _StateCacheEngine(),
                                stream=object(),
@@ -879,6 +1058,364 @@ def test_model_forward_orders_kv_and_state_checkpoint_copies(monkeypatch, is_dum
         assert copy_calls[2][0] == 'kv'
         assert copy_calls[2][1] is save_plan
         assert copy_calls[3] == ('state', (7, ), (8, ))
+
+
+def test_model_forward_r3_ignores_cuda_graph_padding(monkeypatch):
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_module
+    from lmdeploy.pytorch.kernels.cuda import routed_experts as routed_module
+
+    inputs = SimpleNamespace(
+        is_dummy=False, ssm_state_meta=None, ssm_prefill_meta=None,
+        seq_length=torch.ones(3, dtype=torch.long),
+        history_lengths=torch.tensor([7, 15, 23]),
+        block_offsets=torch.tensor([[0], [1], [2]]),
+        max_q_seqlen=1,
+    )
+    context = SimpleNamespace(q_seqlens=inputs.seq_length,
+                              q_start_loc=torch.arange(3), position_ids=torch.zeros(3),
+                              is_model_meta_updated=False)
+    routes = torch.zeros((3, 2, 3), dtype=torch.uint16)
+    cache = torch.zeros((3, 64, 2, 3), dtype=torch.uint16)
+
+    class Model:
+        ctx_mgr = SimpleNamespace(build_context=lambda **kwargs: context,
+                                  context=lambda ctx: nullcontext())
+
+        def update_model_metas(self, **kwargs):
+            return []
+
+        def prepare_inputs_for_generation(self, **kwargs):
+            return {}
+
+        def __call__(self, **kwargs):
+            # CUDA graph replay rewrites the context to the padded batch.
+            context.q_seqlens = torch.ones(4, dtype=torch.long)
+            context.q_start_loc = torch.arange(4)
+            return {'all_routed_experts': routes}
+
+    calls = []
+
+    def scatter(actual_routes, actual_cache, starts, lengths, history, blocks, max_q, page_size):
+        assert actual_routes is routes and actual_cache is cache
+        assert lengths is inputs.seq_length
+        assert lengths.numel() == history.numel() == blocks.shape[0] == 3
+        torch.testing.assert_close(starts[:3], torch.arange(3))
+        calls.append((max_q, page_size))
+
+    monkeypatch.setattr(agent_module, 'step_ctx_manager', lambda ctx_mgr: nullcontext())
+    monkeypatch.setattr(agent_module.torch.cuda, 'stream', lambda stream: nullcontext())
+    monkeypatch.setattr(routed_module, 'scatter_routed_experts', scatter)
+    agent_module.model_forward(
+        Model(), inputs, object(),
+        SimpleNamespace(routed_experts_cache=cache, cache_config=SimpleNamespace(quant_policy=0, kernel_block_size=64),
+                        gpu_cache=(), block_caches={}),
+        SimpleNamespace(compact_plan=None, state_caches=(), named_state_caches={}),
+        stream=object())
+    assert calls == [(1, 64)]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA is required')
+def test_model_forward_cudagraph_checkpoint_publish_restore_and_continue():
+    """Exercise the production graph/model-agent/save ordering as one path."""
+    from lmdeploy.pytorch.backends.cuda.graph_runner.full_graph import CUDASingleGraphRunner
+    from lmdeploy.pytorch.backends.gated_delta_rule import build_gated_delta_replay_state
+    from lmdeploy.pytorch.consts import (
+        GDN_CONV_STATE_CACHE_NAME,
+        GDN_REPLAY_CHECKPOINT_CACHE_NAME,
+        GDN_REPLAY_CURSOR_CACHE_NAME,
+        GDN_REPLAY_D_CACHE_NAME,
+        GDN_REPLAY_G_CACHE_NAME,
+        GDN_REPLAY_K_CACHE_NAME,
+    )
+    from lmdeploy.pytorch.engine.cache_engine.state import StateCacheEngine
+    from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
+    from lmdeploy.pytorch.engine.model_agent.agent import model_forward
+    from lmdeploy.pytorch.kernels.cuda.gated_delta_replayssm import (
+        fused_recurrent_gdn_replayssm_decode,
+    )
+    from lmdeploy.pytorch.kernels.cuda.gated_delta_rule import fused_recurrent_gated_delta_rule
+    from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMixin
+
+    batch, slots, h, hv, kdim, vdim, length = 1, 4, 1, 2, 32, 48, 8
+    device = torch.device('cuda')
+    named_caches = {
+        GDN_CONV_STATE_CACHE_NAME:
+        torch.empty(1, slots, 0, device=device),
+        GDN_REPLAY_CHECKPOINT_CACHE_NAME:
+        torch.zeros(1, slots, hv, vdim, kdim,
+                    dtype=torch.bfloat16, device=device),
+        GDN_REPLAY_D_CACHE_NAME:
+        torch.zeros(1, slots, hv, length, vdim,
+                    dtype=torch.bfloat16, device=device),
+        GDN_REPLAY_K_CACHE_NAME:
+        torch.zeros(1, slots, h, length, kdim,
+                    dtype=torch.bfloat16, device=device),
+        GDN_REPLAY_G_CACHE_NAME:
+        torch.zeros(1, slots, hv, length,
+                    dtype=torch.float32, device=device),
+        GDN_REPLAY_CURSOR_CACHE_NAME:
+        torch.zeros(slots, 3, dtype=torch.int32, device=device),
+    }
+
+    class _ContextManager:
+
+        def __init__(self):
+            self._context = None
+            self.backend_step_meta_plan = None
+
+        def current_context(self):
+            return self._context
+
+        @contextmanager
+        def context(self, context):
+            previous = self._context
+            self._context = context
+            try:
+                yield self
+            finally:
+                self._context = previous
+
+        def build_context(self, inputs, **kwargs):
+            q_seqlens = inputs.seq_length
+            kv_seqlens = inputs.seq_length + inputs.history_lengths
+            context = SimpleNamespace(
+                input_ids=inputs.input_ids,
+                q_seqlens=q_seqlens,
+                kv_seqlens=kv_seqlens,
+                q_start_loc=torch.zeros(batch, dtype=torch.long, device=device),
+                block_offsets=inputs.block_offsets,
+                position_ids=inputs.history_lengths[None],
+                state_offsets=inputs.state_offsets,
+                is_decoding=True,
+                is_model_meta_updated=False,
+                local_adapter_ids=None,
+                enable_microbatch=False,
+                ssm_state_meta=None,
+                dp_meta=None,
+            )
+            context.attn_metadata = SimpleNamespace(
+                block_offsets=context.block_offsets,
+                q_start_loc=context.q_start_loc,
+                q_seqlens=q_seqlens,
+                kv_seqlens=kv_seqlens,
+            )
+            context.global_is_decoding = lambda: True
+            return context
+
+    q_buf = torch.empty(batch, 1, h, kdim,
+                        dtype=torch.bfloat16, device=device)
+    k_buf = torch.empty_like(q_buf)
+    v_buf = torch.empty(batch, 1, hv, vdim,
+                        dtype=torch.bfloat16, device=device)
+    g_buf = torch.empty(batch, 1, hv, dtype=torch.float32, device=device)
+    beta_buf = torch.empty(batch, 1, hv,
+                           dtype=torch.bfloat16, device=device)
+
+    class _ToyReplayModel(torch.nn.Module, CudaGraphMixin):
+
+        def __init__(self, ctx_mgr):
+            super().__init__()
+            self.ctx_mgr = ctx_mgr
+
+        def prepare_inputs_for_generation(self, past_key_values, context, **kwargs):
+            replay_state = build_gated_delta_replay_state(
+                context.named_state_caches, 0, length, 1,
+                context.replayssm_force_flush)
+            return dict(input_ids=context.input_ids,
+                        position_ids=context.position_ids,
+                        past_key_values=[replay_state],
+                        attn_metadata=context.attn_metadata,
+                        state_ids=context.state_offsets,
+                        inputs_embeds=None)
+
+        def update_model_metas(self, **kwargs):
+            return []
+
+        def forward(self, input_ids, position_ids, past_key_values,
+                    attn_metadata, **kwargs):
+            del input_ids, position_ids, attn_metadata, kwargs
+            replay_state = past_key_values[0]
+            output, _ = fused_recurrent_gdn_replayssm_decode(
+                q_buf, k_buf, v_buf, g_buf, beta_buf,
+                replay_state.checkpoint, replay_state.d_ring,
+                replay_state.k_ring, replay_state.g_ring,
+                replay_state.cursor.packed_cursor,
+                self.ctx_mgr.current_context().state_offsets,
+                force_flush=replay_state.force_flush)
+            return {'hidden_states': output}
+
+    model_config = SimpleNamespace(
+        vocab_size=32,
+        use_mla_fp8_cache=False,
+        use_flash_mla=False,
+        mla_index_topk=None,
+        model_paradigm='ar',
+        states_shapes=[((1, ), torch.float32)],
+        use_mrope=False,
+        enable_replayssm=True,
+        replayssm_buffer_len=length,
+        block_size=16,
+    )
+    ctx_mgr = _ContextManager()
+    toy_model = _ToyReplayModel(ctx_mgr)
+
+    class _GraphModel:
+
+        def __init__(self):
+            self.ctx_mgr = ctx_mgr
+            self.runner = None
+
+        def update_model_metas(self, **kwargs):
+            return toy_model.update_model_metas(**kwargs)
+
+        def prepare_inputs_for_generation(self, **kwargs):
+            return toy_model.prepare_inputs_for_generation(**kwargs)
+
+        def __call__(self, **kwargs):
+            if self.runner is None:
+                self.runner = CUDASingleGraphRunner(
+                    toy_model,
+                    max_batches=batch,
+                    max_tokens=batch,
+                    num_blocks=1,
+                    is_decoding=True,
+                    decode_query_len=1,
+                    pool=torch.cuda.graph_pool_handle(),
+                    model_config=model_config,
+                    device=device,
+                    model_forward=toy_model)
+                return self.runner.capture(**kwargs)
+            return self.runner.forward(**kwargs)
+
+    class _CacheEngine:
+        cache_config = SimpleNamespace(quant_policy=0)
+        routed_experts_cache = None
+        gpu_cache = []
+        block_caches = {}
+
+        def copy_logical_blocks(self, plan):
+            raise AssertionError('KV copies are not used in this regression')
+
+    copy_events = []
+
+    class _RecordingStateCacheEngine(StateCacheEngine):
+        def copy_slots(self, sources, destinations, *, checkpoint_only=False):
+            assert checkpoint_only
+            super().copy_slots(sources, destinations, checkpoint_only=checkpoint_only)
+            for source, destination in zip(sources, destinations):
+                copy_events.append((source, destination,
+                                    named_caches[GDN_REPLAY_CURSOR_CACHE_NAME]
+                                    [source, 0].item()))
+
+    graph_model = _GraphModel()
+    cache_engine = _CacheEngine()
+    state_cache_engine = _RecordingStateCacheEngine.__new__(
+        _RecordingStateCacheEngine)
+    state_cache_engine.compact_plan = None
+    state_cache_engine.cache_config = SimpleNamespace(num_state_caches=slots)
+    state_cache_engine._cache_tensors = list(named_caches.values())
+    state_cache_engine._slot_tensors = tuple(
+        (cache, 0 if name == GDN_REPLAY_CURSOR_CACHE_NAME else 1)
+        for name, cache in named_caches.items())
+    state_cache_engine._checkpoint_slot_tensors = state_cache_engine._slot_tensors
+    state_cache_engine._named_state_caches = named_caches
+    forward_stream = torch.cuda.Stream()
+    reference = torch.zeros(batch, hv, vdim, kdim,
+                            dtype=torch.bfloat16, device=device)
+
+    def make_save_inputs(source: int, destination: int):
+        # Exercise the low-level graph/carrier contract. Production indexed AR
+        # publication is covered by test_compact_inputs_maker and test_replayssm_indexed.
+        return CacheCheckpointInputs(
+            state_save_plan=((source,), (destination,)),
+            replayssm_force_flush=torch.tensor([True], dtype=torch.bool),
+        ).to_device(device)
+
+    def make_inputs(state_id: int, *, dummy: bool = False):
+        return ModelInputs(
+            input_ids=torch.zeros((1, 1), dtype=torch.long, device=device),
+            seq_length=torch.ones(batch, dtype=torch.long, device=device),
+            history_lengths=torch.zeros(batch, dtype=torch.long, device=device),
+            block_offsets=torch.zeros((batch, 1), dtype=torch.int32, device=device),
+            is_decoding=True,
+            num_ignored_history=torch.zeros(batch, dtype=torch.long, device=device),
+            max_q_seqlen=1,
+            max_kv_seqlen=1,
+            sum_kv_seqlen=1,
+            is_dummy=dummy,
+            state_offsets=torch.tensor([state_id], dtype=torch.long, device=device),
+        )
+
+    # Production captures decode graphs during dummy warmup with no save plan.
+    model_forward(graph_model, make_inputs(-1, dummy=True), model_config,
+                  cache_engine, state_cache_engine, stream=forward_stream)
+    forward_stream.synchronize()
+
+    def run_step(seed: int, state_id: int,
+                 cache_inputs: CacheCheckpointInputs | None = None):
+        generator = torch.Generator(device=device).manual_seed(seed)
+        q = torch.randn(q_buf.shape, generator=generator,
+                        dtype=q_buf.dtype, device=device)
+        k = torch.randn(k_buf.shape, generator=generator,
+                        dtype=k_buf.dtype, device=device)
+        v = torch.randn(v_buf.shape, generator=generator,
+                        dtype=v_buf.dtype, device=device)
+        g = -torch.rand(g_buf.shape, generator=generator,
+                        dtype=g_buf.dtype, device=device) * 0.2
+        beta = torch.sigmoid(torch.randn(beta_buf.shape, generator=generator,
+                                         dtype=beta_buf.dtype, device=device))
+        q_buf.copy_(q)
+        k_buf.copy_(k)
+        v_buf.copy_(v)
+        g_buf.copy_(g)
+        beta_buf.copy_(beta)
+        expected, _ = fused_recurrent_gated_delta_rule(
+            q.repeat_interleave(hv // h, dim=2),
+            k.repeat_interleave(hv // h, dim=2),
+            v,
+            g=g,
+            beta=beta,
+            initial_state=reference,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=True,
+            state_indices=torch.zeros(batch, dtype=torch.long, device=device),
+            transpose_state_layout=True)
+        forward_stream.wait_stream(torch.cuda.current_stream())
+        output = model_forward(graph_model, make_inputs(state_id), model_config,
+                               cache_engine, state_cache_engine,
+                               stream=forward_stream,
+                               cache_inputs=cache_inputs)
+        forward_stream.synchronize()
+        torch.testing.assert_close(output['hidden_states'], expected,
+                                   atol=3e-2, rtol=3e-2)
+
+    for step in range(3):
+        run_step(2100 + step, 0)
+    run_step(
+        2103,
+        0,
+        make_save_inputs(0, 1))
+
+    assert copy_events[-1] == (0, 1, 0)
+    torch.testing.assert_close(
+        named_caches[GDN_REPLAY_CHECKPOINT_CACHE_NAME][0, 1], reference[0],
+        atol=5e-2, rtol=5e-2)
+
+    # Restore the published tuple into a new runtime slot, then continue and
+    # publish once more. The graph is reused; no recapture occurs.
+    run_step(2104, 2,
+             CacheCheckpointInputs(state_restore_plan=((1, ), (2, ))))
+    run_step(
+        2105,
+        2,
+        make_save_inputs(2, 3))
+
+    assert copy_events[-2] == (1, 2, 0)
+    assert copy_events[-1] == (2, 3, 0)
+    assert len(graph_model.runner.meta.output_buffers) > 0
+    torch.testing.assert_close(
+        named_caches[GDN_REPLAY_CHECKPOINT_CACHE_NAME][0, 3], reference[0],
+        atol=5e-2, rtol=5e-2)
 
 
 def test_inputs_preprocess_transfers_cache_inputs_and_keeps_host_ref(monkeypatch, event_loop):
@@ -1128,6 +1665,49 @@ def test_async_model_forward_preserves_cache_inputs_through_forward_impl():
     assert output['logits'] is hidden_states
 
 
+def test_non_spec_follower_postprocess_has_no_rejection_counts():
+    from contextlib import nullcontext
+
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+
+    next_token = torch.tensor([7])
+    extra = SimpleNamespace()
+
+    class _AgentStrategy:
+
+        def make_dummy_next_token(self, inputs, logits, extra_inputs):
+            return next_token, extra_inputs
+
+        def make_extra_outputs(self, extra_inputs):
+            return 'extra-output'
+
+    class _SpecAgent:
+
+        async def async_model_forward(self, inputs, extra_inputs,
+                                      sampling_inputs):
+            return extra_inputs
+
+        def post_broadcast(self, *args, **kwargs):
+            return nullcontext()
+
+        def is_enabled(self):
+            return False
+
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.rank = 1
+    agent.dist_ctx = None
+    agent.agent_strategy = _AgentStrategy()
+    agent.spec_agent = _SpecAgent()
+    agent.model_config = SimpleNamespace(enable_replayssm=False)
+    agent._broadcast_next_token = lambda *args, **kwargs: nullcontext()
+    inputs = SimpleNamespace(is_dummy=False)
+
+    result = asyncio.run(agent._step_postprocess_without_output(
+        inputs, torch.ones(1, 2), extra, None, need_broadcast_next=True))
+
+    assert result == (inputs, next_token, extra, 'extra-output')
+
+
 class TestDrainQueues:
 
     def test_drain_empty_queues(self):
@@ -1288,15 +1868,13 @@ class TestDPForwardInputsMaker:
         maker._in_que = asyncio.Queue()
         maker._ready_event = TestDPForwardInputsMaker._make_ready_event()
 
-        async def _gather_has_inputs(has_inputs=False):
-            return has_inputs
+        maker.dist_ctx = SimpleNamespace(dist_config=SimpleNamespace(attn_tp=1), attn_tp_group=None)
 
         def _make_dummy_forward_inputs():
             if dummy_forward_inputs is not None:
                 return dummy_forward_inputs
             raise AssertionError('pending real input must not be replaced with a dummy')
 
-        maker._gather_has_inputs = _gather_has_inputs
         maker._make_dummy_forward_inputs = _make_dummy_forward_inputs
         return maker
 
@@ -1361,15 +1939,63 @@ class TestDPForwardInputsMaker:
 
         asyncio.run(_run())
 
+    @pytest.mark.parametrize('sleeping', [(True, False), (False, True), (True, True), (False, False)])
+    def test_sleep_transition_keeps_attention_tp_collective_order(self, monkeypatch, sleeping):
+        from lmdeploy.pytorch.engine.model_agent import inputs_maker as module
+
+        async def _run():
+            pending = []
+            calls = []
+            group = object()
+
+            def all_reduce(value, op, group, async_op):
+                assert group is makers[0].dist_ctx.attn_tp_group.cpu_group
+                assert op == module.dist.ReduceOp.SUM and async_op
+                future = asyncio.get_running_loop().create_future()
+                calls.append(value.tolist())
+                pending.append((value, future))
+                if len(pending) == 2:
+                    total = sum(x for x, _ in pending)
+                    for output, ready in pending:
+                        output.copy_(total)
+                        ready.set_result(None)
+                    pending.clear()
+                return SimpleNamespace(get_future=lambda: SimpleNamespace(done=future.done, wait=future.result))
+
+            monkeypatch.setattr(module.dist, 'all_reduce', all_reduce)
+            dummy = {'inputs': 'sleep_dummy'}
+            makers = [self._make_maker(is_sleeping=state, dummy_forward_inputs=dummy) for state in sleeping]
+            real = {'inputs': 'real'}
+            for maker in makers:
+                maker.dist_ctx = SimpleNamespace(dist_config=SimpleNamespace(attn_tp=2),
+                                                 attn_tp_group=SimpleNamespace(cpu_group=group))
+            # Rank 1 already has ready data while rank 0 is still waiting for
+            # its forward RPC. A sleeping peer must neither skip TP agreement
+            # nor force the awake rank to wait for stale local input.
+            makers[1]._in_que.put_nowait(real)
+            tasks = [asyncio.create_task(m.get()) for m in makers]
+            if not any(sleeping):
+                while len(calls) < 2:
+                    await asyncio.sleep(0)
+                makers[0]._in_que.put_nowait(real)
+            result = await asyncio.wait_for(asyncio.gather(*tasks), timeout=1.0)
+            assert len(calls) == 2
+            assert result == ([dummy, dummy] if any(sleeping) else [real, real])
+            assert makers[1]._in_que.qsize() == int(sleeping[1])
+
+        asyncio.run(asyncio.wait_for(_run(), timeout=2.0))
+
     def test_get_attaches_dummy_inputs_to_connector_only_step(self):
         async def _run():
             metadata = object()
+            cache_inputs = None
             connector_inputs = {
                 'inputs': None,
                 'delta': None,
                 'extra_inputs': None,
                 'return_logits': False,
                 'kv_connector_metadata': metadata,
+                'cache_inputs': cache_inputs,
             }
             dummy_inputs = {
                 'inputs': 'connector_dummy',
@@ -1386,6 +2012,7 @@ class TestDPForwardInputsMaker:
             assert result['extra_inputs'] == 'dummy_extra'
             assert result['return_logits'] is True
             assert result['kv_connector_metadata'] is metadata
+            assert result['cache_inputs'] is cache_inputs
 
         asyncio.run(_run())
 
@@ -1401,6 +2028,7 @@ class TestDPForwardMeta:
             'num_tokens',
             'is_sleeping',
             'batch_size',
+            'max_kv_seqlen',
         )
         assert DPForwardMeta.field_names(is_spec_enabled=True, is_microbatch_enabled=False) == (
             'is_decoding',
@@ -1408,6 +2036,7 @@ class TestDPForwardMeta:
             'num_tokens',
             'is_sleeping',
             'batch_size',
+            'max_kv_seqlen',
             'draft_num_tokens',
         )
         assert DPForwardMeta.field_names(is_spec_enabled=False, is_microbatch_enabled=True) == (
@@ -1416,6 +2045,7 @@ class TestDPForwardMeta:
             'num_tokens',
             'is_sleeping',
             'batch_size',
+            'max_kv_seqlen',
             'enable_microbatch',
         )
 
@@ -1427,20 +2057,21 @@ class TestDPForwardMeta:
                              num_tokens=8,
                              is_sleeping=True,
                              batch_size=2,
+                             max_kv_seqlen=2051,
                              draft_num_tokens=7,
                              enable_microbatch=True)
 
-        assert meta.values(is_spec_enabled=False, is_microbatch_enabled=False) == [1, 0, 8, 1, 2]
-        assert meta.values(is_spec_enabled=True, is_microbatch_enabled=False) == [1, 0, 8, 1, 2, 7]
-        assert meta.values(is_spec_enabled=False, is_microbatch_enabled=True) == [1, 0, 8, 1, 2, 1]
-        assert meta.values(is_spec_enabled=True, is_microbatch_enabled=True) == [1, 0, 8, 1, 2, 7, 1]
+        assert meta.values(is_spec_enabled=False, is_microbatch_enabled=False) == [1, 0, 8, 1, 2, 2051]
+        assert meta.values(is_spec_enabled=True, is_microbatch_enabled=False) == [1, 0, 8, 1, 2, 2051, 7]
+        assert meta.values(is_spec_enabled=False, is_microbatch_enabled=True) == [1, 0, 8, 1, 2, 2051, 1]
+        assert meta.values(is_spec_enabled=True, is_microbatch_enabled=True) == [1, 0, 8, 1, 2, 2051, 7, 1]
 
     def test_gathered_meta_deserializes_named_columns(self):
         from lmdeploy.pytorch.engine.model_agent.dp_utils import GatheredDPForwardMeta
 
         values = torch.tensor([
-            [1, 0, 8, 0, 2, 7, 1],
-            [1, 0, 6, 1, 3, 6, 1],
+            [1, 0, 8, 0, 2, 2051, 7, 1],
+            [1, 0, 6, 1, 3, 2052, 6, 1],
         ])
         gathered = GatheredDPForwardMeta.from_values(values, is_spec_enabled=True, is_microbatch_enabled=True)
 
@@ -1450,14 +2081,15 @@ class TestDPForwardMeta:
         assert gathered.all_num_tokens == [8, 6]
         assert gathered.all_batch_sizes == [2, 3]
         assert gathered.all_draft_num_tokens == [7, 6]
+        assert int(gathered.max_kv_seqlen.max()) == 2052
         assert gathered.global_enable_microbatch is True
 
     def test_gathered_meta_supports_base_schema(self):
         from lmdeploy.pytorch.engine.model_agent.dp_utils import GatheredDPForwardMeta
 
         values = torch.tensor([
-            [1, 1, 4, 1, 2],
-            [0, 1, 5, 1, 1],
+            [1, 1, 4, 1, 2, 0],
+            [0, 1, 5, 1, 1, 0],
         ])
         gathered = GatheredDPForwardMeta.from_values(values, is_spec_enabled=False, is_microbatch_enabled=False)
 
@@ -1493,7 +2125,7 @@ class TestResetGraphRunner:
                 events.append('memdecode_reset')
 
         agent = BaseModelAgent.__new__(BaseModelAgent)
-        agent.cache_config = SimpleNamespace(compact_state_capacity=None)
+        agent.cache_config = SimpleNamespace(compact_state_capacity=None, kv_transfer_config=None)
         agent.patched_model = _PatchedModel()
         agent.spec_agent = _SpecAgent()
         agent.memdecode_agent = _MemDecodeAgent()
@@ -1536,7 +2168,7 @@ class TestResetGraphRunner:
         events = []
         model = object()
         agent = BaseModelAgent.__new__(BaseModelAgent)
-        agent.cache_config = SimpleNamespace(compact_state_capacity=None)
+        agent.cache_config = SimpleNamespace(compact_state_capacity=None, kv_transfer_config=None)
         agent._model_update_group = {'update': object()}
         agent.patched_model = SimpleNamespace(
             get_model=lambda: model,
@@ -1663,6 +2295,20 @@ class TestModelAgentWakeup:
         ]
         assert agent.misc_config.empty_init is False
 
+    @pytest.mark.parametrize('tags', [None, ['weights', 'kv_cache'], ['kv_cache', 'weights']])
+    def test_pending_shared_commit_rejects_level2_wakeup_before_rebuilding(self, tags):
+        agent, events, _, _ = self._make_level2_agent((256, 128))
+        agent._rl_store_needs_commit = True
+
+        with pytest.raises(RuntimeError, match='successful full weight commit'):
+            agent.wakeup(tags)
+
+        assert not events
+        assert next(agent.patched_model.get_model().parameters()).is_meta
+        agent.wakeup(['weights'])
+        assert events.count('build_model') == 1
+        assert agent._rl_store_needs_commit
+
     def test_level2_wakeup_rejects_changed_cache_block_sizes(self):
         agent, events, _, _ = self._make_level2_agent((512, 128))
 
@@ -1672,7 +2318,9 @@ class TestModelAgentWakeup:
         assert 'build_graph_runner' not in events
         assert agent.misc_config.empty_init is False
 
-    def test_sleep_clears_middle_chunk_carryover_state(self, event_loop, monkeypatch):
+    @pytest.mark.parametrize('dp', [1, 2])
+    @pytest.mark.parametrize('pageable_offload', [False, True])
+    def test_sleep_clears_middle_chunk_carryover_state(self, event_loop, monkeypatch, pageable_offload, dp):
         from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, SleepWakeupState
         from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
 
@@ -1684,6 +2332,7 @@ class TestModelAgentWakeup:
                 self.name = name
 
             def to(self, *args, **kwargs):
+                assert torch.is_inference_mode_enabled()
                 events.append((self.name, 'to', args, kwargs))
                 return self
 
@@ -1717,6 +2366,7 @@ class TestModelAgentWakeup:
 
         spec_agent = SpecModelAgent.__new__(SpecModelAgent)
         spec_agent.proposer = type('Proposer', (), {'model': _SpecGraphRunner()})()
+        spec_agent.proposer.model.model.prefer_pageable_cpu_offload = pageable_offload
         spec_agent.cache_engine = object()
 
         @contextmanager
@@ -1729,9 +2379,11 @@ class TestModelAgentWakeup:
 
         model_agent = BaseModelAgent.__new__(BaseModelAgent)
         model_agent.state = SleepWakeupState()
-        model_agent.dist_config = SimpleNamespace(dp=1)
+        model_agent.dist_config = SimpleNamespace(dp=dp)
         model_agent.memdecode_agent = None
         model_agent.kv_connector = None
+        model_agent.pd_runtime = None
+        model_agent.cache_config = SimpleNamespace(kv_transfer_config=None)
         model_agent.cache_engine = object()
         model_agent.state_cache_engine = object()
         model_agent.patched_model = _PatchedModel()
@@ -1760,7 +2412,14 @@ class TestModelAgentWakeup:
         monkeypatch.setattr(torch.cuda, 'synchronize', lambda: events.append('cuda_synchronize'))
         monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: events.append('cuda_empty_cache'))
 
-        event_loop.run_until_complete(model_agent.sleep(level=1))
+        task = event_loop.create_task(model_agent.sleep(level=1))
+        if dp > 1:
+            event_loop.run_until_complete(asyncio.sleep(0))
+            assert model_agent.state.is_sleeping and not task.done()
+            assert not torch.is_inference_mode_enabled()
+            model_agent.state.to_sleep.set()
+        event_loop.run_until_complete(task)
+        assert not torch.is_inference_mode_enabled()
 
         assert model_agent._prev_chunk_output is None
         assert model_agent._prev_chunk_last_logit is None
@@ -1776,6 +2435,9 @@ class TestModelAgentWakeup:
         assert 'main_reset' in events
         assert 'spec_reset' in events
         assert 'build_step_inputs' in events
+        moves = [event for event in events if isinstance(event, tuple) and len(event) == 4 and event[1] == 'to']
+        assert len(moves) == 2
+        assert all(event[3] == dict(device='cpu', non_blocking=not pageable_offload) for event in moves)
 
     def test_dp_kv_cache_wakeup_warms_before_releasing_forward_task(self):
         from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, SleepWakeupState
@@ -1787,6 +2449,7 @@ class TestModelAgentWakeup:
         model_agent.state.is_sleeping = True
         model_agent.dist_config = SimpleNamespace(dp=2)
         model_agent.memdecode_agent = None
+        model_agent.patched_model = SimpleNamespace(get_model=lambda: object())
         model_agent.build_cache_engine = lambda: events.append('build_cache_engine')
 
         def _warmup():
@@ -1835,7 +2498,7 @@ class TestCheckpointEngineWeightUpdate:
                 return self.model
 
         agent = BaseModelAgent.__new__(BaseModelAgent)
-        agent.cache_config = SimpleNamespace(compact_state_capacity=None)
+        agent.cache_config = SimpleNamespace(compact_state_capacity=None, kv_transfer_config=None)
         agent.patched_model = _PatchedModel()
         agent.spec_agent = BaseSpecModelAgent.__new__(BaseSpecModelAgent)
         agent.spec_agent._enabled = False
@@ -1851,25 +2514,53 @@ class TestCheckpointEngineWeightUpdate:
         agent.reset_graph_runner = lambda: events.append('reset_graph_runner')
         return agent
 
-    def test_update_receives_buckets_and_finalizes_once(self, monkeypatch):
+    @pytest.mark.parametrize('store,version,fail', [
+        (False, None, None), (True, None, None), (True, 'step-42', None),
+        (True, 'step-42', 'no-callback'), (True, 'step-42', 'empty-bucket'),
+        (True, 'step-42', 'transfer'), (True, 'step-42', 'last-bucket'), (True, 'step-42', 'graph'),
+    ])
+    @pytest.mark.parametrize('shared', [False, True])
+    def test_update_receives_buckets_and_finalizes_once(self, monkeypatch, store, version, fail, shared):
         from lmdeploy.pytorch.engine.model_agent import agent as agent_module
         from lmdeploy.serve.openai.protocol import UpdateWeightsFromIPCRequest
 
         events = []
         agent = self._make_agent(events)
 
-        class _Context:
-            pass
-
-        context = _Context()
+        extra = {'rl_weight_versioning': True, 'rl_share_across_engines': shared, 'weight_version': 'previous'}
+        if store:
+            agent.cache_config.kv_transfer_config = SimpleNamespace(kv_connector='MooncakeStoreConnector',
+                                                                    kv_connector_extra_config=extra)
+            agent.kv_connector = None
+            agent.dist_config = SimpleNamespace(world_size=1)
+            agent.dist_ctx = SimpleNamespace(rank=0)
+        context = object()
+        agent._checkpoint_engine_zmq_ctx = context
 
         def _update_weights_from_ipc(zmq_ctx, zmq_handle, device_id, *, run, post_hook):
-            events.append(('receiver', zmq_ctx, zmq_handle, device_id))
-            run([('model.weight', torch.ones(1))])
-            post_hook()
+            events.append(('receiver', zmq_ctx.context if store else zmq_ctx, zmq_handle, device_id))
+            if fail == 'no-callback':
+                return
+            if fail == 'empty-bucket':
+                run([])
+                return
+            if fail == 'last-bucket':
+                # CE 0.4.2 may consume a final bucket error while closing its socket.
+                agent.patched_model.model.load_weights = Mock(side_effect=RuntimeError('injected last-bucket failure'))
+                with pytest.raises(RuntimeError, match='injected'):
+                    run([('model.weight', torch.ones(1))])
+            else:
+                run([('model.weight', torch.ones(1))])
+            if store:
+                assert not agent.can_reuse_weight_version('previous')
+            if fail == 'transfer':
+                raise RuntimeError('injected transfer failure after a bucket')
+            if fail == 'graph':
+                agent.reset_graph_runner = Mock(side_effect=RuntimeError('injected graph failure'))
+            if post_hook is not None:
+                post_hook()
 
         modules = {
-            'zmq': SimpleNamespace(Context=lambda: context),
             'checkpoint_engine.worker': SimpleNamespace(update_weights_from_ipc=_update_weights_from_ipc),
         }
         monkeypatch.setattr(agent_module.importlib, 'import_module', lambda name: modules[name])
@@ -1881,9 +2572,24 @@ class TestCheckpointEngineWeightUpdate:
         monkeypatch.setattr(torch.cuda, 'synchronize', lambda: events.append('synchronize'))
         monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: events.append('empty_cache'))
         request = UpdateWeightsFromIPCRequest(
-            zmq_handles={'GPU-device-uuid': 'ipc://checkpoint-engine.sock'})
+            zmq_handles={'GPU-device-uuid': 'ipc://checkpoint-engine.sock'}, weight_version=version)
 
+        # A CE refresh supersedes any unfinished distributed update.
+        agent._pending_weight_group = 'old-group'
         success, message = agent.update_weights_from_ipc(request)
+        if store:
+            assert agent._pending_weight_group is None
+        if fail:
+            reason = 'received no tensors' if fail in ('no-callback', 'empty-bucket') else f'injected {fail} failure'
+            assert not success and reason in message
+            assert not agent.can_reuse_weight_version(version)
+            assert extra['weight_version'] == 'previous' and not agent.can_reuse_weight_version('previous')
+            assert ('module_update_weights' in events) == (fail == 'graph')
+            return
+        if store:
+            committed = extra['weight_version']
+            assert committed == version if version is not None else committed not in (None, '', 'previous')
+            assert agent.can_reuse_weight_version(committed)
 
         assert success is True
         assert message == 'Succeeded to update weights from checkpoint-engine IPC.'
@@ -1903,12 +2609,12 @@ class TestCheckpointEngineWeightUpdate:
 
         events = []
         agent = self._make_agent(events)
+        agent._checkpoint_engine_zmq_ctx = object()
 
         def _update_weights_from_ipc(_ctx, _handle, device_id, *, run, post_hook):
             run([('model.weight', torch.ones(1))])
 
         modules = {
-            'zmq': SimpleNamespace(Context=lambda: object()),
             'checkpoint_engine.worker': SimpleNamespace(update_weights_from_ipc=_update_weights_from_ipc),
         }
         monkeypatch.setattr(agent_module.importlib, 'import_module', lambda name: modules[name])
@@ -1952,6 +2658,7 @@ class TestMemDecodeModelAgentLifecycle:
         agent.dist_config = SimpleNamespace(dp=1)
         agent.patched_model = object()
         agent.kv_connector = None
+        agent.pd_runtime = None
         agent.cache_engine = object()
         agent.state_cache_engine = object()
         agent._checkpoint_engine_zmq_ctx = None
@@ -1984,7 +2691,7 @@ class TestMemDecodeModelAgentLifecycle:
 
         monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
         agent, events = self._make_agent(enabled=True)
-        agent.cache_config = SimpleNamespace(compact_state_capacity=None)
+        agent.cache_config = SimpleNamespace(compact_state_capacity=None, kv_transfer_config=None)
 
         BaseModelAgent.release(agent)
 
@@ -2137,7 +2844,7 @@ class TestMemDecodeModelAgentLifecycle:
 @pytest.fixture(params=['flat', 'null_llm', 'nested', 'mirrored'])
 def weight_update_agent(request):
     agent = BaseModelAgent.__new__(BaseModelAgent)
-    agent.cache_config = SimpleNamespace(compact_state_capacity=None)
+    agent.cache_config = SimpleNamespace(compact_state_capacity=None, kv_transfer_config=None)
     config = SimpleNamespace(num_hidden_layers=5, num_nextn_predict_layers=2)
     # Follower ranks have the draft config but no local proposer.
     agent.spec_agent = BaseSpecModelAgent.__new__(BaseSpecModelAgent)
@@ -2215,3 +2922,96 @@ def test_update_routes_before_renaming(weight_update_agent, monkeypatch, entry, 
         for (actual_name, actual_tensor), (name, tensor) in zip(loaded[tag], expected_weights):
             assert actual_name == 'renamed.' + name
             torch.testing.assert_close(actual_tensor, tensor)
+
+
+@pytest.mark.parametrize('failure', [None, 'finalize', 'synchronize'])
+def test_update_params_keeps_ipc_handles_until_finalization_ends(weight_update_agent, monkeypatch, failure):
+    agent = weight_update_agent
+    agent.all_context = nullcontext
+    main, draft = object(), object()
+    agent.patched_model = SimpleNamespace(get_model=lambda: main)
+    agent.spec_agent.get_model = lambda: draft
+    agent._update_params_ipc_event = event = object()
+    agent._update_params_ipc_tensor = tensor = object()
+    calls = []
+
+    def record(step, target=None):
+        assert agent._update_params_ipc_event is event
+        assert agent._update_params_ipc_tensor is tensor
+        calls.append((step, target))
+        if step == failure:
+            raise RuntimeError(f'{step} failed')
+
+    monkeypatch.setattr('lmdeploy.pytorch.engine.model_agent.agent.process_weights_after_loading',
+                        lambda target: record('finalize', target))
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: record('synchronize'))
+    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
+    payload = pybase64.b64encode(pickle.dumps([])).decode()
+    request = UpdateParamsRequest(serialized_named_tensors=payload, finished=True)
+    if failure:
+        with pytest.raises(RuntimeError, match=f'{failure} failed'):
+            agent.update_params(request)
+    else:
+        agent.update_params(request)
+        assert calls == [('finalize', main), ('synchronize', None), ('finalize', draft), ('synchronize', None)]
+    assert agent._update_params_ipc_event is None
+    assert agent._update_params_ipc_tensor is None
+
+
+def test_replayssm_validates_bound_worker_device_before_model_build(monkeypatch):
+    checked = []
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: checked.append(device) or (8, 0))
+    agent = SimpleNamespace(model_path='unused', adapters=None, device=torch.device('cuda:3'),
+                            model_config=SimpleNamespace(enable_replayssm=True))
+    with pytest.raises(ValueError, match='every worker.*SM80'):
+        BaseModelAgent._build_model(agent)
+    assert checked == [torch.device('cuda:3')]
+
+
+@pytest.mark.parametrize('good_first', [False, True])
+def test_checkpoint_engine_final_extraction_failure_never_commits(monkeypatch, good_first):
+    """CE 0.4.2 may finish normally after sending a final bucket error."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import zmq
+
+    from lmdeploy.serve.openai.protocol import UpdateWeightsFromIPCRequest
+
+    worker = pytest.importorskip('checkpoint_engine.worker')
+    events = []
+    agent = TestCheckpointEngineWeightUpdate._make_agent(events)
+    extra = {'rl_weight_versioning': True, 'rl_share_across_engines': False, 'weight_version': 'v1'}
+    agent.cache_config.kv_transfer_config = SimpleNamespace(kv_connector='MooncakeStoreConnector',
+                                                            kv_connector_extra_config=extra)
+    agent.dist_config = SimpleNamespace(world_size=1)
+    agent.kv_connector = None
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
+    monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda _: SimpleNamespace(uuid='test'))
+    monkeypatch.setattr(worker, '_rebuild_ipc', lambda *_: torch.zeros(4, dtype=torch.uint8))
+    monkeypatch.setattr(worker, 'DeviceManager', lambda: SimpleNamespace(device_module=Mock()))
+    endpoint = 'inproc://ce-final-extraction-error'
+    with zmq.Context() as ctx, ctx.socket(zmq.REQ) as ps, ThreadPoolExecutor(max_workers=1) as pool:
+        # Bound both sides so a broken handshake fails rather than hanging CI.
+        ctx.setsockopt(zmq.RCVTIMEO, 5000)
+        ps.setsockopt(zmq.RCVTIMEO, 5000)
+        ps.bind(endpoint)
+        agent._checkpoint_engine_zmq_ctx = ctx
+        request = UpdateWeightsFromIPCRequest(zmq_handles={'GPU-test': endpoint}, weight_version='v2')
+        result = pool.submit(agent.update_weights_from_ipc, request)
+        ps.send_pyobj(())
+        assert ps.recv() == b''
+        desc = dict(name='weight', dtype=torch.float32, offset=0, shape=[1])
+        if good_first:
+            ps.send_pyobj([desc])
+            assert ps.recv() == b''
+        ps.send_pyobj([dict(desc, shape=[2])])  # 8 bytes requested from a 4-byte IPC buffer.
+        assert b'RuntimeError' in ps.recv()
+        for _ in range(2):  # 0.4.2 PS ignores that last error, releases, then finalizes.
+            ps.send_pyobj(None)
+            assert ps.recv() == b''
+        ok, message = result.result(timeout=5)
+    assert not ok and 'shape' in message
+    assert events.count(('load_weights', ['weight'])) == int(good_first)
+    assert 'module_update_weights' not in events
+    assert extra['weight_version'] == 'v1'
+    assert not agent.can_reuse_weight_version('v1') and not agent.can_reuse_weight_version('v2')

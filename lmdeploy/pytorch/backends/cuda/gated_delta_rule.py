@@ -8,6 +8,7 @@ import torch
 import triton
 import triton.language as tl
 
+from lmdeploy.pytorch.backends.gated_delta_rule import GatedDeltaReplayState
 from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
 from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
 from lmdeploy.utils import get_logger
@@ -97,6 +98,20 @@ class CudaCompactGatedDeltaMeta(GatedDeltaMeta):
             self.is_init_token = ssm_prefill_meta.is_init_token
 
 
+class CudaReplayGatedDeltaMeta(GatedDeltaMeta):
+    """Indexed shared checkpoints, with private request-slot Replay updates."""
+
+    def __init__(self, num_tokens, conv_kernel_size, state_ids, attn_metadata, context):
+        super().__init__(num_tokens, conv_kernel_size, state_ids, attn_metadata)
+        self.ssm_state_meta = context.ssm_state_meta
+        self.ssm_prefill_meta = context.ssm_prefill_meta
+        self.history_lengths = attn_metadata.kv_seqlens - attn_metadata.q_seqlens
+        if not self.ssm_state_meta.runtime_is_auxiliary:
+            raise ValueError('Indexed Replay requires auxiliary runtime ownership.')
+        if not self.is_decoding and self.ssm_prefill_meta is None:
+            raise ValueError('Indexed Replay prefill requires host-built chunk/export metadata.')
+
+
 class CudaGatedDeltaMetaImpl(GatedDeltaMetaImpl):
     """Build explicit gated-delta metadata, eagerly during piecewise
     prefill."""
@@ -116,6 +131,8 @@ class CudaGatedDeltaMetaImpl(GatedDeltaMetaImpl):
         if not self.indexed_state:
             return GatedDeltaMeta(num_tokens, conv_kernel_size, state_ids, attn_metadata)
         context = get_step_ctx_manager().current_context()
+        if context.ssm_state_meta.runtime_is_auxiliary:
+            return CudaReplayGatedDeltaMeta(num_tokens, conv_kernel_size, state_ids, attn_metadata, context)
         return CudaCompactGatedDeltaMeta(num_tokens, attn_metadata.is_decoding,
                                          context.ssm_state_meta, context.ssm_prefill_meta)
 
@@ -326,6 +343,7 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
         self.chunk_func = chunk_gated_delta_rule
         self.recurrent_func = fused_recurrent_gated_delta_rule
         self._piecewise_forward: Callable[..., torch.Tensor] | None = None
+        self._piecewise_forward_mixer: Callable[..., torch.Tensor] | None = None
 
         register_step_metadata_impl(self)
 
@@ -357,6 +375,7 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
         )
 
         original_forward = self.forward
+        original_forward_mixer = self.forward_mixer
 
         @eager_boundary(
             adapter_factory=partial(PaddedTensorOutputAdapter, token_axis=1),
@@ -370,7 +389,7 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
             a: torch.Tensor,
             dt_bias: torch.Tensor,
             a_log_exp: torch.Tensor,
-            recurrent_state: torch.Tensor,
+            recurrent_state: torch.Tensor | GatedDeltaReplayState,
             gated_delta_meta: GatedDeltaMeta,
             kv_ratio: int,
             use_qk_l2norm_in_kernel: bool,
@@ -392,6 +411,56 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
                 use_qk_l2norm_in_kernel,
             )
 
+        @eager_boundary(
+            adapter_factory=partial(PaddedTensorOutputAdapter, token_axis=1),
+            reuse_bridge_after_next_step=True,
+        )
+        def run_eager_mixer(
+            mixed_qkv: torch.Tensor,
+            conv_fn: Callable[[torch.Tensor, torch.Tensor | GatedDeltaReplayState, GatedDeltaMeta], torch.Tensor],
+            conv_weight: torch.Tensor,
+            conv_bias: torch.Tensor | None,
+            conv_activation: str,
+            b: torch.Tensor,
+            a: torch.Tensor,
+            dt_bias: torch.Tensor,
+            a_log_exp: torch.Tensor,
+            conv_state: torch.Tensor | GatedDeltaReplayState,
+            recurrent_state: torch.Tensor | GatedDeltaReplayState,
+            gated_delta_meta: GatedDeltaMeta,
+            key_dim: int,
+            value_dim: int,
+            head_k_dim: int,
+            head_v_dim: int,
+            kv_ratio: int,
+            use_qk_l2norm_in_kernel: bool,
+            allow_fused_prefill: bool = False,
+        ) -> torch.Tensor:
+            execution = get_piecewise_graph_execution()
+            assert execution is not None
+            raw_tokens = execution.raw_tokens
+            return original_forward_mixer(
+                mixed_qkv[:, :raw_tokens],
+                conv_fn,
+                conv_weight,
+                conv_bias,
+                conv_activation,
+                b[:, :raw_tokens],
+                a[:, :raw_tokens],
+                dt_bias,
+                a_log_exp,
+                conv_state,
+                recurrent_state,
+                gated_delta_meta,
+                key_dim,
+                value_dim,
+                head_k_dim,
+                head_v_dim,
+                kv_ratio,
+                use_qk_l2norm_in_kernel,
+                allow_fused_prefill,
+            )
+
         def piecewise_forward(
             query: torch.Tensor,
             key: torch.Tensor,
@@ -400,7 +469,7 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
             a: torch.Tensor,
             dt_bias: torch.Tensor,
             a_log_exp: torch.Tensor,
-            recurrent_state: torch.Tensor,
+            recurrent_state: torch.Tensor | GatedDeltaReplayState,
             gated_delta_meta: GatedDeltaMeta,
             kv_ratio: int,
             use_qk_l2norm_in_kernel: bool,
@@ -433,8 +502,176 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
                 use_qk_l2norm_in_kernel,
             )
 
+        def piecewise_forward_mixer(
+            mixed_qkv: torch.Tensor,
+            conv_fn: Callable[[torch.Tensor, torch.Tensor | GatedDeltaReplayState, GatedDeltaMeta], torch.Tensor],
+            conv_weight: torch.Tensor,
+            conv_bias: torch.Tensor | None,
+            conv_activation: str,
+            b: torch.Tensor,
+            a: torch.Tensor,
+            dt_bias: torch.Tensor,
+            a_log_exp: torch.Tensor,
+            conv_state: torch.Tensor | GatedDeltaReplayState,
+            recurrent_state: torch.Tensor | GatedDeltaReplayState,
+            gated_delta_meta: GatedDeltaMeta,
+            key_dim: int,
+            value_dim: int,
+            head_k_dim: int,
+            head_v_dim: int,
+            kv_ratio: int,
+            use_qk_l2norm_in_kernel: bool,
+            allow_fused_prefill: bool = False,
+        ) -> torch.Tensor:
+            if get_piecewise_graph_execution() is None:
+                return original_forward_mixer(
+                    mixed_qkv,
+                    conv_fn,
+                    conv_weight,
+                    conv_bias,
+                    conv_activation,
+                    b,
+                    a,
+                    dt_bias,
+                    a_log_exp,
+                    conv_state,
+                    recurrent_state,
+                    gated_delta_meta,
+                    key_dim,
+                    value_dim,
+                    head_k_dim,
+                    head_v_dim,
+                    kv_ratio,
+                    use_qk_l2norm_in_kernel,
+                    allow_fused_prefill,
+                )
+            return run_eager_mixer(
+                mixed_qkv,
+                conv_fn,
+                conv_weight,
+                conv_bias,
+                conv_activation,
+                b,
+                a,
+                dt_bias,
+                a_log_exp,
+                conv_state,
+                recurrent_state,
+                gated_delta_meta,
+                key_dim,
+                value_dim,
+                head_k_dim,
+                head_v_dim,
+                kv_ratio,
+                use_qk_l2norm_in_kernel,
+                allow_fused_prefill,
+            )
+
         self._piecewise_forward = piecewise_forward
+        self._piecewise_forward_mixer = piecewise_forward_mixer
         self.forward = piecewise_forward
+        self.forward_mixer = piecewise_forward_mixer
+
+    def forward_mixer(
+        self,
+        mixed_qkv: torch.Tensor,
+        conv_fn: Callable[[torch.Tensor, torch.Tensor | GatedDeltaReplayState, GatedDeltaMeta], torch.Tensor],
+        conv_weight: torch.Tensor,
+        conv_bias: torch.Tensor | None,
+        conv_activation: str,
+        b: torch.Tensor,
+        a: torch.Tensor,
+        dt_bias: torch.Tensor,
+        a_log_exp: torch.Tensor,
+        conv_state: torch.Tensor | GatedDeltaReplayState,
+        recurrent_state: torch.Tensor | GatedDeltaReplayState,
+        gated_delta_meta: GatedDeltaMeta,
+        key_dim: int,
+        value_dim: int,
+        head_k_dim: int,
+        head_v_dim: int,
+        kv_ratio: int,
+        use_qk_l2norm_in_kernel: bool,
+        allow_fused_prefill: bool = False,
+    ) -> torch.Tensor:
+        """Run fused indexed GDN prefill when eligible, else fall back."""
+        if allow_fused_prefill and self.indexed_state:
+            from lmdeploy.pytorch.kernels.cuda.gdn_prefill_conv import (
+                can_use_indexed_gdn_prefill,
+                conv_prepare,
+                indexed_gdn_prefill_tensors,
+            )
+            replay = isinstance(recurrent_state, GatedDeltaReplayState)
+            history = conv_state
+            if replay:
+                history = None
+                if (conv_state is recurrent_state and recurrent_state.shared_checkpoint is not None
+                        and recurrent_state.shared_conv_state is not None
+                        and recurrent_state.conv_state.size(-1) == 4 + gated_delta_meta.num_spec_tokens):
+                    history = recurrent_state.conv_state[..., -3:]
+            if can_use_indexed_gdn_prefill(
+                mixed_qkv,
+                conv_weight,
+                conv_bias,
+                conv_activation,
+                b,
+                a,
+                history,
+                gated_delta_meta,
+                head_k_dim=head_k_dim,
+                head_v_dim=head_v_dim,
+                ratio=kv_ratio,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+                replay=replay,
+            ):
+                if replay:
+                    from lmdeploy.pytorch.kernels.cuda.replayssm_indexed import replay_conv_boundaries
+
+                    from .causal_conv1d import update_prefill_conv_state
+                    meta = gated_delta_meta
+                    replay_conv_boundaries(mixed_qkv, recurrent_state, meta, 4)
+                    initial = update_prefill_conv_state(mixed_qkv, recurrent_state.conv_state, meta)
+                    rows = torch.arange(initial.size(0), device=initial.device)
+                    prefill = meta.ssm_prefill_meta
+                    q, k, v, beta, g = conv_prepare(
+                        mixed_qkv, conv_weight, initial, prefill.seq_idx, prefill.cu_seqlens, rows,
+                        b, a, dt_bias, a_log_exp, head_dim=head_k_dim, ratio=kv_ratio)
+                    g.masked_fill_(meta.is_init_token[None, :, None], -1.e6)
+                    return self._forward_replay_prefill(q, k, v, g, beta, recurrent_state, meta, True)
+                return indexed_gdn_prefill_tensors(
+                    mixed_qkv,
+                    conv_weight,
+                    b,
+                    a,
+                    dt_bias,
+                    a_log_exp,
+                    conv_state,
+                    recurrent_state,
+                    gated_delta_meta,
+                    head_dim=head_k_dim,
+                    ratio=kv_ratio,
+                )
+        return super().forward_mixer(
+            mixed_qkv,
+            conv_fn,
+            conv_weight,
+            conv_bias,
+            conv_activation,
+            b,
+            a,
+            dt_bias,
+            a_log_exp,
+            conv_state,
+            recurrent_state,
+            gated_delta_meta,
+            key_dim,
+            value_dim,
+            head_k_dim,
+            head_v_dim,
+            kv_ratio,
+            use_qk_l2norm_in_kernel,
+            allow_fused_prefill,
+        )
 
     def forward(
         self,
@@ -450,16 +687,23 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
         kv_ratio: int,
         use_qk_l2norm_in_kernel: bool,
     ) -> torch.Tensor:
+        if isinstance(recurrent_state, GatedDeltaReplayState):
+            return self._forward_replay(
+                query, key, value, b, a, dt_bias, a_log_exp, recurrent_state,
+                gated_delta_meta, kv_ratio, use_qk_l2norm_in_kernel)
         if not self.indexed_state:
             return super().forward(
                 query, key, value, b, a, dt_bias, a_log_exp, recurrent_state,
                 gated_delta_meta, kv_ratio, use_qk_l2norm_in_kernel)
         meta = gated_delta_meta
         ids = meta.ssm_state_meta
+        # Indexed requests without history read the immutable zero-state unit.
+        # Keep their real gate: a -1e6 reset loses the smaller decays when FLA
+        # forms FP32 cumulative sums in the first chunk.
         query, key, g, beta, normalized = self.prepare_inputs(
             query, key, b, a, dt_bias, a_log_exp, kv_ratio,
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel, is_decoding=meta.is_decoding,
-            init_token_mask=meta.is_init_token)
+            init_token_mask=None)
         if meta.is_decoding:
             batch, width = ids.output_state_ids.shape
             q, k, v, g, beta = [x[0].unflatten(0, (batch, width)).contiguous()
@@ -493,6 +737,7 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
         use_qk_l2norm_in_kernel: bool = False,
         is_decoding: bool = False,
         init_token_mask: torch.Tensor | None = None,
+        repeat_kv: bool = True,
     ):
         """Prepare q/k/g/beta for gated delta rule."""
         if use_qk_l2norm_in_kernel:
@@ -509,6 +754,7 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
                 kv_ratio,
                 init_token_mask=init_token_mask,
                 apply_qk_l2norm=apply_qk_l2norm,
+                repeat_kv=repeat_kv,
             )
             return q, k, g, beta, apply_qk_l2norm
         return super().prepare_inputs(
@@ -522,7 +768,159 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
             use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
             is_decoding=is_decoding,
             init_token_mask=init_token_mask,
+            repeat_kv=repeat_kv,
         )
+
+    def _forward_replay_prefill(self, query, key, value, g, beta, replay_state, meta, qk_l2norm_done):
+        if replay_state.shared_checkpoint is not None:
+            from lmdeploy.pytorch.kernels.cuda.replayssm_indexed import restore_replay_checkpoint
+            restore_replay_checkpoint(replay_state, meta)
+        if meta.num_spec_tokens == 0:
+            from lmdeploy.pytorch.kernels.cuda.gated_delta_replayssm import (
+                fold_gdn_replayssm_standard_history,
+            )
+            fold_gdn_replayssm_standard_history(
+                replay_state.checkpoint,
+                replay_state.d_ring,
+                replay_state.k_ring,
+                replay_state.g_ring,
+                replay_state.cursor.packed_cursor,
+                meta.origin_state_ids,
+            )
+        else:
+            from lmdeploy.pytorch.kernels.cuda.gated_delta_replayssm_spec import (
+                fold_gdn_replayssm_mtp_history,
+            )
+            fold_gdn_replayssm_mtp_history(replay_state, meta.origin_state_ids)
+
+        if replay_state.shared_checkpoint is not None:
+            from lmdeploy.pytorch.kernels.cuda.indexed_chunk_gated_delta import indexed_chunk_gated_delta_rule
+            prefill = meta.ssm_prefill_meta
+            return indexed_chunk_gated_delta_rule(
+                query, key, value, g, beta, replay_state.checkpoint,
+                meta.origin_state_ids, meta.origin_state_ids, state_v_first=True,
+                cu_seqlens=prefill.cu_seqlens, chunk_indices=prefill.chunk_indices,
+                chunk_offsets=prefill.chunk_offsets, checkpoint_ids=prefill.checkpoint_ids,
+                checkpoint_offsets=prefill.checkpoint_offsets, checkpoint_pool=replay_state.shared_checkpoint)
+        core_attn_out, _ = self.chunk_gated_delta_rule(
+            query,
+            key,
+            value,
+            g=g,
+            beta=beta,
+            initial_state=replay_state.checkpoint,
+            state_indices=meta.state_ids,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=not qk_l2norm_done,
+            cu_seqlens=meta.cu_seqlens,
+            # ReplaySSM owns one checkpoint; tentative MTP state offsets
+            # are represented by the transition rings instead.
+            spec_state_offsets=None,
+            transpose_state_layout=True,
+        )
+        return core_attn_out
+
+    def _forward_replay(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        b: torch.Tensor,
+        a: torch.Tensor,
+        dt_bias: torch.Tensor,
+        a_log_exp: torch.Tensor,
+        recurrent_state: torch.Tensor | GatedDeltaReplayState,
+        gated_delta_meta: GatedDeltaMeta,
+        kv_ratio: int,
+        use_qk_l2norm_in_kernel: bool,
+    ) -> torch.Tensor:
+        if not use_qk_l2norm_in_kernel:
+            raise ValueError('ReplaySSM requires Q/K L2 normalization.')
+        replay_state = recurrent_state
+        meta = gated_delta_meta
+        is_speculative = meta.num_spec_tokens > 0
+        is_decoding = meta.is_decoding
+        query, key, g, beta, qk_l2norm_done = self.prepare_inputs(
+            query,
+            key,
+            b,
+            a,
+            dt_bias,
+            a_log_exp,
+            kv_ratio,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            is_decoding=is_decoding,
+            init_token_mask=meta.is_init_token,
+            # Prefill retains the value-head-expanded FLA layout. Replay
+            # decode kernels consume compact key heads directly.
+            repeat_kv=not is_decoding,
+        )
+
+        if not is_decoding:
+            return self._forward_replay_prefill(query, key, value, g, beta, replay_state, meta, qk_l2norm_done)
+
+        batch_size = meta.state_ids.size(0)
+        query = query[0].unflatten(0, (batch_size, -1)).contiguous()
+        key = key[0].unflatten(0, (batch_size, -1)).contiguous()
+        value = value[0].unflatten(0, (batch_size, -1)).contiguous()
+        g = g[0].unflatten(0, (batch_size, -1)).contiguous()
+        beta = beta[0].unflatten(0, (batch_size, -1)).contiguous()
+
+        if not is_speculative:
+            from lmdeploy.pytorch.kernels.cuda.gated_delta_replayssm import (
+                fused_recurrent_gdn_replayssm_decode,
+            )
+            core_attn_out, _ = fused_recurrent_gdn_replayssm_decode(
+                query,
+                key,
+                value,
+                g,
+                beta,
+                checkpoint=replay_state.checkpoint,
+                d_ring=replay_state.d_ring,
+                k_ring=replay_state.k_ring,
+                g_ring=replay_state.g_ring,
+                packed_cursor=replay_state.cursor.packed_cursor,
+                state_indices=meta.origin_state_ids,
+                force_flush=replay_state.force_flush,
+            )
+        else:
+            from lmdeploy.pytorch.kernels.cuda.gated_delta_replayssm_spec import (
+                fused_recurrent_gdn_replayssm_spec,
+                make_gdn_replayssm_spec_workspace,
+            )
+            # Keep every graph bucket's addresses alive until model release.
+            # A resize-and-replace buffer could leave an older graph pointing
+            # at freed storage. Scratch is indexed by active batch row, not
+            # persistent state slot; prefix-cache slots must not inflate it.
+            if not hasattr(self, '_replayssm_workspaces'):
+                self._replayssm_workspaces = {}
+            capacity = 1 << (query.shape[0] - 1).bit_length()
+            workspace_key = (query.device, capacity, replay_state.raw_v_ring.shape[1:],
+                             replay_state.raw_k_ring.shape[1:], replay_state.raw_v_ring.dtype,
+                             replay_state.raw_k_ring.dtype, replay_state.g_ring.dtype, replay_state.beta_ring.dtype)
+            workspace = self._replayssm_workspaces.get(workspace_key)
+            if workspace is None:
+                workspace = make_gdn_replayssm_spec_workspace(replay_state, capacity)
+                self._replayssm_workspaces[workspace_key] = workspace
+            core_attn_out, _ = fused_recurrent_gdn_replayssm_spec(
+                query,
+                key,
+                value,
+                g,
+                beta,
+                state=replay_state,
+                state_indices=meta.origin_state_ids,
+                q_seqlens=meta.q_seqlens,
+                workspace=workspace,
+            )
+
+        if not is_speculative and replay_state.shared_checkpoint is not None:
+            from lmdeploy.pytorch.kernels.cuda.replayssm_indexed import export_replay_checkpoint
+            export_replay_checkpoint(replay_state, meta)
+
+        # out (batch, seqlen, ...) -> (1, batch * seqlen, ...)
+        return core_attn_out.flatten(0, 1).unsqueeze(0)
 
     def chunk_gated_delta_rule(
         self,

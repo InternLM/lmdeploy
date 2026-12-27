@@ -325,12 +325,21 @@ Legacy state copy/zero APIs reject compact mode; checkpoints retain references
 and kernels write new private outputs. Non-indexed model consumers retain their existing allocation.
 Stateless model plans allocate no state pools and do not select a backend.
 
+Decode save-first and MTP checkpoints reserve an optional unit outside the
+writable bank. After sampling, the worker copies the accepted boundary's exact
+output unit before the next forward; the same forward completion ticket holds
+the destination. Local prefix caching and Mooncake Store retain independent
+references to this frozen unit. Rejected, cancelled or stale-turn candidates
+never publish token identity or advance the successful save position.
+
 Standard AR/MTP uses a private decode
 bank of `W = 1 + num_speculative_tokens` units. A newly admitted prefill leases
 one private destination; protected capacity credits guarantee promotion to the
 full bank when decode is scheduled. Shared checkpoints and in-flight Store
 reads remain outside that writable bank. An already promoted bank is retained
 across later prefills while its submitted accesses still require it.
+Dedicated Prefill workers use `W = 1`, including with MTP enabled: they publish
+one final state per chunk and never verify draft tokens or promote to decode.
 
 This is phase-specific **unit-ID leasing**, not per-request GPU allocation:
 the owning pool is allocated up front with `1 + R * W + B + S` units, including
@@ -490,3 +499,28 @@ python -m pytest -q \
   tests/pytorch/engine/test_executor_base.py \
   tests/pytorch/engine/test_model_agent.py
 ```
+
+### Indexed Replay runtime
+
+Replay uses the same compact scheduler, owner, checkpoint publication and
+prefill metadata as Native. `max_update_tokens` remains the real verification
+width, but `runtime_is_auxiliary=True` gives it a zero-width full-state bank.
+An empty bank still holds its auxiliary request slot until every submitted
+forward completes; it does not mean no work was submitted.
+
+`gdn_replay_shared_state` and `gdn_replay_shared_conv` are exact-boundary unit
+payloads. The latter contains W-1 chronological raw inputs. The base matrix,
+transition rings, tentative conv ring and cursor are private auxiliary state,
+not copied into prefix/Store checkpoints. Prefill exports c directly while
+continuing to e using the common indexed chunk recurrence. GDN/KDA/conv dispatch
+by runtime representation, not by a separate scheduling policy. Decode keeps
+Replay's FP32/acceptance/cursor protocol; AR exports force-materialize before
+publishing an exact checkpoint. Fresh/restore resets discard the previous
+slot occupant; retained continuation folds its committed history.
+
+Without Store, shared storage is `1+B` units (no T-fold runtime matrices).
+Store producers add their existing S budget; consumers reserve R load units
+because auxiliary runtime cannot itself be a shared-format transfer target.
+Loads pin those units through I/O and consuming prefill. The named payload and
+schema differ from the legacy Replay whole-slot format, so old Store records
+must not be interpreted as these checkpoints.

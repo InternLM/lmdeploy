@@ -5,9 +5,9 @@ import pytest
 import torch
 
 from lmdeploy.messages import KVTransferConfig, PytorchEngineConfig, QuantPolicy
-from lmdeploy.pytorch.config import CacheConfig, DistConfig, SpecDecodeConfig, StateCacheSpec
+from lmdeploy.pytorch.config import CacheConfig, DistConfig, SpecDecodeConfig, SSMStateCapacity, StateCacheSpec
 from lmdeploy.pytorch.configurations.deepseek_v4 import update_cache_config as update_deepseek_v4_cache_config
-from lmdeploy.pytorch.disagg.config import EngineRole
+from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.engine.cache_engine import StateCacheEngine
 from lmdeploy.pytorch.engine.config_builder import ConfigBuilder
 from lmdeploy.pytorch.engine.executor import _finalize_sparse_mla_cache_policy
@@ -19,49 +19,49 @@ from lmdeploy.pytorch.engine.executor.uni_executor import UniExecutor
 from lmdeploy.pytorch.paging.state_manager import build_state_manager
 
 
-@pytest.mark.parametrize('no_drop', [False, True])
+@pytest.mark.parametrize(('local_cache', 'store'), [(True, False), (False, True), (True, True)])
 @pytest.mark.parametrize('method', ['deepseek_mtp', 'hy3_mtp', 'qwen3_5_mtp', 'eagle', 'eagle3'])
-def test_spec_block_drop_config_reaches_sequence_strategy(monkeypatch, no_drop, method):
+def test_spec_config_selects_exact_mtp_cache_identity(monkeypatch, local_cache, store, method):
     from argparse import ArgumentParser
 
     from lmdeploy.cli.utils import ArgumentHelper, get_speculative_config
-    from lmdeploy.pytorch.config import ModelConfig
+    from lmdeploy.pytorch.config import ModelConfig, SchedulerConfig
+    from lmdeploy.pytorch.messages import SequenceMeta
+    from lmdeploy.pytorch.paging.scheduler import Scheduler
     from lmdeploy.pytorch.strategies.ar_spec import ARSpecStrategyFactory
 
     parser = ArgumentParser()
     ArgumentHelper.add_spec_group(parser)
-    flag = ['--speculative-disable-prefix-cache-block-drop']
-    args = ['--speculative-algorithm', method] + (flag if no_drop else [])
-    speculative_config = get_speculative_config(parser.parse_args(args))
-    monkeypatch.setattr(ModelConfig, 'from_pretrained', lambda *args, **kwargs: SimpleNamespace(bos_token_id=0))
+    speculative_config = get_speculative_config(parser.parse_args(['--speculative-algorithm', method]))
+    model = SimpleNamespace(bos_token_id=0, sliding_window=-1, states_shapes=[])
+    monkeypatch.setattr(ModelConfig, 'from_pretrained', lambda *args, **kwargs: model)
     dist_config = DistConfig(tp=2)
+    cache = CacheConfig(max_batches=1, block_size=16, num_cpu_blocks=0, num_gpu_blocks=8,
+                        enable_prefix_caching=local_cache,
+                        kv_transfer_config=(KVTransferConfig(kv_connector='MooncakeStoreConnector',
+                                                             kv_role='kv_consumer') if store else None))
     config = ConfigBuilder.build_specdecode_config(
         target_model='target', speculative_config=speculative_config, engine_config=PytorchEngineConfig(tp=2),
-        cache_config=CacheConfig(max_batches=1, block_size=16, num_cpu_blocks=0, num_gpu_blocks=8),
-        dist_config=dist_config)
+        cache_config=cache, dist_config=dist_config)
+    ExecutorBase('', model, cache, SimpleNamespace(), dist_config, SimpleNamespace(), specdecode_config=config)
     strategy = ARSpecStrategyFactory(config.model_config, config).build_sequence_strategy()
-    assert config.disable_prefix_cache_block_drop == no_drop
-    assert strategy.recompute_blocks == (0 if no_drop else 1)
+    paging = Scheduler(SchedulerConfig(max_batches=1, max_session_len=64), cache,
+                       seq_meta=SequenceMeta(16, strategy=strategy))
+    seq = paging.add_session(0).add_sequence(range(33))
+    mtp = method in ('deepseek_mtp', 'hy3_mtp', 'qwen3_5_mtp')
+    assert seq._seq_meta.prefix_cache_token_lookahead == int(mtp)
+    assert seq.prefix_cache.recompute_overlap.recompute_blocks == (0 if mtp else 1)
+    paging.shutdown()
 
 
-def test_spec_block_drop_config_rejects_missing_method_and_diffusion():
-    from argparse import ArgumentParser
+@pytest.mark.parametrize('config', [PytorchEngineConfig, CacheConfig])
+def test_decode_store_last_only_preserves_positional_config(config):
+    from inspect import Parameter, signature
 
-    from lmdeploy.cli.utils import ArgumentHelper, get_speculative_config
-    from lmdeploy.messages import SpeculativeConfig
-
-    for method in ('dflash', 'dspark'):
-        with pytest.raises(ValueError, match=f'not supported for {method}'):
-            SpeculativeConfig(method=method, disable_prefix_cache_block_drop=True)
-        assert not SpeculativeConfig(method=method).disable_prefix_cache_block_drop
-
-    parser = ArgumentParser()
-    ArgumentHelper.add_spec_group(parser)
-    flag = ['--speculative-disable-prefix-cache-block-drop']
-    with pytest.raises(ValueError, match='requires --speculative-algorithm'):
-        get_speculative_config(parser.parse_args(flag))
-    with pytest.raises(ValueError, match='not supported for dflash'):
-        get_speculative_config(parser.parse_args(['--speculative-algorithm', 'dflash'] + flag))
+    params = signature(config).parameters
+    assert params['prefix_cache_decode_store_last_only'].kind is Parameter.KEYWORD_ONLY
+    positional = [name for name, param in params.items() if param.kind is Parameter.POSITIONAL_OR_KEYWORD]
+    assert positional[positional.index('prefill_save_alignment') - 1] == 'prefix_cache_decode_save_first'
 
 
 @pytest.mark.parametrize('slots', [1, 8, 16])
@@ -72,14 +72,20 @@ def test_mooncake_state_budget_is_deployable_and_excluded_from_runtime(slots):
     parser = ArgumentParser()
     ArgumentHelper.prefill_save_alignment(parser)
     ArgumentHelper.prefill_save_last_only(parser)
+    ArgumentHelper.prefix_cache_decode_save_first(parser)
+    ArgumentHelper.prefix_cache_decode_store_last_only(parser)
+    ArgumentHelper.prefix_cache_decode_state_interval(parser)
     ArgumentHelper.mooncake_state_save_slots(parser)
     defaults = parser.parse_args([])
     assert defaults.prefill_save_alignment == PytorchEngineConfig().prefill_save_alignment == 1024
     assert CacheConfig.prefill_save_alignment == 1024
     assert defaults.mooncake_state_save_slots == 8
     assert not defaults.prefill_save_last_only
+    assert not defaults.prefix_cache_decode_save_first
+    assert not defaults.prefix_cache_decode_store_last_only
     args = parser.parse_args(['--mooncake-state-save-slots', str(slots), '--prefill-save-alignment', '4096',
-                              '--prefill-save-last-only'])
+                              '--prefill-save-last-only', '--prefix-cache-decode-save-first',
+                              '--prefix-cache-decode-state-interval', '1024', '--prefix-cache-decode-store-last-only'])
     config = ConfigBuilder.build_cache_config(PytorchEngineConfig(
         max_batch_size=2, prefix_cache_state_budget=1,
         kv_transfer_config=KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role='kv_producer'),
@@ -90,6 +96,10 @@ def test_mooncake_state_budget_is_deployable_and_excluded_from_runtime(slots):
     size = executor._get_state_cache_mem()
     assert config.prefill_save_alignment == 4096
     assert config.prefill_save_last_only
+    assert config.prefix_cache_decode_save_first
+    assert config.prefix_cache_decode_store_last_only
+    assert config.enable_decode_checkpoints
+    assert config.state_lookup_alignment == 1024
     assert config.num_state_caches == 5 + slots
     assert size == config.num_state_caches * StateCacheEngine.get_state_slot_nbytes(config.states_shapes)
     manager = build_state_manager(config)
@@ -101,32 +111,33 @@ def test_mooncake_state_budget_is_deployable_and_excluded_from_runtime(slots):
 
 def test_mooncake_rejects_unsupported_hybrid_configuration():
     transfer = KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role='kv_producer')
-    with pytest.raises(ValueError, match='prefix_cache_decode_state_interval'):
-        ConfigBuilder.build_cache_config(PytorchEngineConfig(
-            max_batch_size=1, kv_transfer_config=transfer, prefix_cache_decode_state_interval=64))
+    config = ConfigBuilder.build_cache_config(PytorchEngineConfig(
+        max_batch_size=1, kv_transfer_config=transfer, prefix_cache_decode_state_interval=64))
+    assert config.prefix_cache_decode_state_interval == 64
     for option in ('mooncake_state_save_slots', 'prefill_save_alignment'):
         with pytest.raises(AssertionError, match=option):
             PytorchEngineConfig(**{option: 0})
 
 
-@pytest.mark.parametrize(('model_type', 'method', 'no_drop', 'draft_states', 'draft_layers', 'error'), [
-    ('qwen3_5', 'qwen3_5_mtp', True, [], 1, None),
-    ('qwen3_5', 'qwen3_5_mtp', False, [], 1, None),
-    ('glm5_next', 'deepseek_mtp', True, [], 1, None),
-    ('glm5_next', 'deepseek_mtp', False, [], 1, None),
-    ('qwen3_5', 'eagle3', True, [], 1, 'Qwen3.5 with qwen3_5_mtp'),
-    ('qwen3_5', 'deepseek_mtp', True, [], 1, 'GLM-5.3 with deepseek_mtp'),
-    ('qwen3_5', 'qwen3_5_mtp', True, [((2,), torch.float32)], 1, 'one MTP layer without state caches'),
-    ('qwen3_5', 'qwen3_5_mtp', True, [], 2, 'one MTP layer without state caches'),
-    ('glm5_next', 'deepseek_mtp', True, [((2,), torch.float32)], 1, 'one MTP layer without state caches'),
-    ('glm5_next', 'deepseek_mtp', True, [], 2, 'one MTP layer without state caches'),
+@pytest.mark.parametrize('store', [False, True])
+@pytest.mark.parametrize(('model_type', 'method', 'draft_states', 'draft_layers', 'error'), [
+    ('qwen3_5', 'qwen3_5_mtp', [], 1, None),
+    ('glm5_next', 'deepseek_mtp', [], 1, None),
+    ('qwen3_5', 'eagle3', [], 1, 'Qwen3.5 with qwen3_5_mtp'),
+    ('qwen3_5', 'deepseek_mtp', [], 1, 'GLM-5.3 with deepseek_mtp'),
+    ('qwen3_5', 'qwen3_5_mtp', [((2,), torch.float32)], 1, 'one MTP layer without state caches'),
+    ('qwen3_5', 'qwen3_5_mtp', [], 2, 'one MTP layer without state caches'),
+    ('glm5_next', 'deepseek_mtp', [((2,), torch.float32)], 1, 'one MTP layer without state caches'),
+    ('glm5_next', 'deepseek_mtp', [], 2, 'one MTP layer without state caches'),
 ])
-def test_hybrid_mooncake_mtp_validates_model_layout(model_type, method, no_drop, draft_states, draft_layers, error):
-    config = ConfigBuilder.build_cache_config(PytorchEngineConfig(max_batch_size=1, kv_transfer_config=KVTransferConfig(
-        kv_connector='MooncakeStoreConnector', kv_role='kv_producer')))
+def test_hybrid_checkpoints_validate_mtp_layout(store, model_type, method, draft_states, draft_layers, error):
+    config = ConfigBuilder.build_cache_config(PytorchEngineConfig(
+        max_batch_size=1, enable_prefix_caching=not store, prefix_cache_decode_save_first=not store,
+        kv_transfer_config=KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role='kv_producer')
+        if store else None))
     model = SimpleNamespace(sliding_window=-1, states_shapes=[((2,), torch.float32)], is_gated_delta=True,
                             hf_config=SimpleNamespace(model_type=model_type))
-    spec = SpecDecodeConfig(model='draft', method=method, disable_prefix_cache_block_drop=no_drop,
+    spec = SpecDecodeConfig(model='draft', method=method,
                             model_config=SimpleNamespace(states_shapes=draft_states, num_layers=draft_layers))
     args = ('', model, config, SimpleNamespace(), SimpleNamespace(dp=1, world_size=1), SimpleNamespace())
     if error:
@@ -136,12 +147,15 @@ def test_hybrid_mooncake_mtp_validates_model_layout(model_type, method, no_drop,
         ExecutorBase(*args, specdecode_config=spec, device_type='cpu')
 
 
-def test_mooncake_requires_a_conv_backend_that_restores_prefill_state(monkeypatch):
+@pytest.mark.parametrize('store', [False, True])
+def test_hybrid_checkpoints_require_a_conv_backend_that_restores_prefill_state(monkeypatch, store):
     from lmdeploy.pytorch.backends.cuda import utils
 
     monkeypatch.setattr(utils, 'has_tilelang', lambda: False)
-    config = ConfigBuilder.build_cache_config(PytorchEngineConfig(max_batch_size=1, kv_transfer_config=KVTransferConfig(
-        kv_connector='MooncakeStoreConnector', kv_role='kv_producer')))
+    config = ConfigBuilder.build_cache_config(PytorchEngineConfig(
+        max_batch_size=1, enable_prefix_caching=not store, prefix_cache_decode_save_first=not store,
+        kv_transfer_config=KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role='kv_producer')
+        if store else None))
     model = SimpleNamespace(sliding_window=-1, states_shapes=[((2,), torch.float32)], is_gated_delta=True)
     with pytest.raises(RuntimeError, match='requires TileLang'):
         ExecutorBase('', model, config, SimpleNamespace(), SimpleNamespace(dp=1, world_size=1), SimpleNamespace())
@@ -281,7 +295,7 @@ def test_get_num_gpu_blocks_rejects_empty_cache_block():
 def test_dsa_score_workspace_uses_configured_logits_budget(monkeypatch):
     monkeypatch.setattr(executor_base._envs, 'dsa_indexer_max_logits_mb', 7)
     executor = object.__new__(ExecutorBase)
-    executor.model_config = SimpleNamespace(mla_index_topk=2048)
+    executor.model_config = SimpleNamespace(mla_index_topk=2048, enable_replayssm=False)
 
     assert executor._get_dsa_score_workspace_size() == 7 << 20
 
@@ -292,7 +306,7 @@ def test_dsa_score_workspace_uses_configured_logits_budget(monkeypatch):
 def test_runtime_size_reserves_dsa_score_workspace(monkeypatch):
     monkeypatch.setattr(executor_base._envs, 'dsa_indexer_max_logits_mb', 1)
     executor = object.__new__(ExecutorBase)
-    executor.model_config = SimpleNamespace(mla_index_topk=2048)
+    executor.model_config = SimpleNamespace(mla_index_topk=2048, enable_replayssm=False)
     executor.cache_config = SimpleNamespace(
         cache_max_entry_count=1.0,
         max_prefill_token_num=16,
@@ -322,7 +336,8 @@ def test_get_min_num_gpu_blocks_rejects_worker_count_mismatch():
 def test_runtime_size_reserves_dcp_peak_phase(monkeypatch, draft_tokens, topk, score_mb, dtype):
     monkeypatch.setattr(executor_base._envs, 'dsa_indexer_max_logits_mb', score_mb)
     executor = object.__new__(ExecutorBase)
-    executor.model_config = SimpleNamespace(mla_index_topk=topk, head_dim=576, v_head_dim=0,
+    executor.model_config = SimpleNamespace(use_flash_mla=True, mla_index_topk=topk, enable_replayssm=False,
+                                            head_dim=576, v_head_dim=0,
                                             num_attention_heads=64, dtype=dtype)
     executor.specdecode_config = SimpleNamespace(num_speculative_tokens=draft_tokens) if draft_tokens else None
     executor.dist_config = SimpleNamespace(attn_tp=8)
@@ -355,20 +370,24 @@ def test_sync_spec_cache_block_size_updates_kernel_block_size():
     executor = object.__new__(ExecutorBase)
     executor.cache_config = CacheConfig(max_batches=1,
                                         block_size=32,
+                                        num_reserved_gpu_blocks=1,
                                         kernel_block_size=16,
                                         num_cpu_blocks=0,
-                                        num_gpu_blocks=0)
+                                        num_gpu_blocks=128)
     spec_cache_config = CacheConfig(max_batches=1,
                                     block_size=64,
                                     kernel_block_size=64,
                                     num_cpu_blocks=0,
-                                    num_gpu_blocks=0)
+                                    num_gpu_blocks=128)
     executor.specdecode_config = SimpleNamespace(cache_config=spec_cache_config)
 
     executor._sync_spec_cache_block_size()
 
     assert spec_cache_config.block_size == 32
     assert spec_cache_config.kernel_block_size == 16
+    assert executor.cache_config.num_reserved_gpu_blocks == 1
+    assert spec_cache_config.num_reserved_gpu_blocks == 0
+    assert executor.cache_config.num_gpu_blocks == spec_cache_config.num_gpu_blocks == 128
 
 
 def test_adjust_block_size_uses_deepseek_v4_hook_and_syncs_model_config():
@@ -440,14 +459,15 @@ def test_executor_keeps_prefix_cache_after_deepseek_v4_window_normalization():
 
 @pytest.mark.parametrize(('method', 'lookahead'), [
     (None, 0), ('deepseek_mtp', 1), ('hy3_mtp', 1), ('qwen3_5_mtp', 1),
-    ('eagle', 0), ('eagle3', 0), ('dflash', 0), ('dspark', 0),
+    ('eagle', 0), ('eagle3', 0), ('dflash', 0),
 ])
 def test_executor_configures_prefix_cache_lookahead(method, lookahead):
+    # Pair-specific DFlash prefix admission is covered by the compact allocation tests.
     cache_config = CacheConfig(max_batches=1,
                                block_size=64,
                                num_cpu_blocks=0,
                                num_gpu_blocks=0,
-                               enable_prefix_caching=True)
+                               enable_prefix_caching=method != 'dflash')
     model_config = SimpleNamespace(sliding_window=None)
 
     ExecutorBase(model_path='',
@@ -459,7 +479,7 @@ def test_executor_configures_prefix_cache_lookahead(method, lookahead):
                  specdecode_config=(SpecDecodeConfig(model='draft', method=method, num_speculative_tokens=3)
                                     if method is not None else None))
 
-    assert cache_config.enable_prefix_caching
+    assert cache_config.enable_prefix_caching == (method != 'dflash')
     assert cache_config.prefix_cache_token_lookahead == lookahead
 
 
@@ -641,17 +661,182 @@ def test_get_state_cache_mem_leaves_non_ssm_prefix_cache_enabled():
     assert executor.cache_config.enable_prefix_caching
 
 
-def test_build_cache_config_carries_prefix_cache_state_budget():
+@pytest.mark.parametrize(('save_first', 'interval'), [(False, 0), (True, 0), (True, 64), (False, 64)])
+def test_build_cache_config_carries_prefix_cache_policy(save_first, interval):
     engine_config = PytorchEngineConfig(max_batch_size=4,
                                         prefix_cache_state_budget=3,
-                                        prefix_cache_decode_state_interval=128)
+                                        enable_prefix_caching=True,
+                                        prefill_save_alignment=256,
+                                        prefix_cache_decode_save_first=save_first,
+                                        prefix_cache_decode_state_interval=interval)
 
     cache_config = ConfigBuilder.build_cache_config(engine_config)
 
     assert cache_config.prefix_cache_state_budget == 3
-    assert cache_config.prefix_cache_decode_state_interval == 128
+    assert cache_config.prefill_save_alignment == 256
+    assert cache_config.prefix_cache_decode_save_first == save_first
+    assert cache_config.prefix_cache_decode_state_interval == interval
+    assert cache_config.state_lookup_alignment == (64 if interval else 256)
+    assert not cache_config.enable_decode_checkpoints
+    cache_config.states_shapes = [((2,), torch.float32)]
+    assert cache_config.enable_decode_checkpoints == (save_first or interval > 0)
+    cache_config.enable_prefix_caching = False
+    assert not cache_config.enable_decode_checkpoints
 
 
 def test_engine_config_rejects_unaligned_prefix_cache_decode_state_interval():
     with pytest.raises(AssertionError):
         PytorchEngineConfig(max_batch_size=4, prefix_cache_decode_state_interval=96)
+
+
+def test_runtime_size_includes_replayssm_scratch_before_kv_sizing(monkeypatch):
+    monkeypatch.setattr(ExecutorBase, '_get_replayssm_workspace_size', lambda self: 1 << 20)
+    executor = object.__new__(ExecutorBase)
+    executor.model_config = SimpleNamespace(mla_index_topk=None, vocab_size=100)
+    executor.cache_config = SimpleNamespace(cache_max_entry_count=1.0, max_prefill_token_num=16,
+                                            max_batches=2, dcp=1)
+    executor.specdecode_config = None
+    free = 4 << 20
+    remaining = executor._reserve_runtime_mem([free], [_WorkerCachePlanSizes(target=1024)], None)
+    assert remaining == [free - (1 << 20) - (16 + 2 * 2) * 100 * 2]
+
+
+def test_replayssm_log_does_not_attribute_auxiliary_state_to_ring(monkeypatch):
+    from lmdeploy.pytorch.consts import GDN_CONV_STATE_CACHE_NAME, GDN_REPLAY_CHECKPOINT_CACHE_NAME
+    messages = []
+    monkeypatch.setattr(executor_base.logger, 'info', lambda fmt, *args: messages.append(fmt % args))
+    specs = [StateCacheSpec(GDN_CONV_STATE_CACHE_NAME, (2, 4), torch.bfloat16, layer_ids=[0]),
+             StateCacheSpec(GDN_REPLAY_CHECKPOINT_CACHE_NAME, (2, 4, 4), torch.float32, layer_ids=[0]),
+             StateCacheSpec('auxiliary_kpool_tail', (2, 4), torch.float32, layer_ids=[1])]
+    shapes = [(spec.shape, spec.dtype) for spec in specs]
+    executor = object.__new__(ExecutorBase)
+    executor.cache_config = SimpleNamespace(states_shapes=shapes, num_state_caches=3, compact_state_capacity=None)
+    executor.model_config = SimpleNamespace(state_cache_specs=specs, enable_replayssm=True,
+                                            model_paradigm='ar',
+                                            replayssm_buffer_len=16)
+    total = executor._get_state_cache_mem()
+    slot = StateCacheEngine.get_state_slot_nbytes(shapes, state_specs=specs)
+    base_slot = StateCacheEngine.get_state_slot_nbytes(shapes[:2], state_specs=specs[:2])
+    assert total == slot * 3
+    assert f'non_base_state_bytes_per_slot={slot - base_slot}' in messages[0]
+    assert ' ring_bytes_per_slot=' not in messages[0]
+
+
+@pytest.mark.parametrize('channelwise', [False, True], ids=['gdn', 'kda'])
+def test_workspace_budget_bounds_all_retained_capacities(channelwise):
+    from lmdeploy.pytorch.config import StateCacheSpec
+    from lmdeploy.pytorch.consts import (
+        GDN_REPLAY_BETA_CACHE_NAME,
+        GDN_REPLAY_G_CACHE_NAME,
+        GDN_REPLAY_RAW_K_CACHE_NAME,
+        GDN_REPLAY_RAW_V_CACHE_NAME,
+    )
+    from lmdeploy.pytorch.kernels.cuda.gated_delta_replayssm_spec import make_gdn_replayssm_spec_workspace
+
+    h, hv, ring, k, v, layers = 2, 4, 16, 128, 64, 3
+    shapes = [(hv, ring, v), (h, ring, k), (hv, ring, k) if channelwise else (hv, ring), (hv, ring)]
+    dtypes = [torch.bfloat16, torch.bfloat16, torch.float32, torch.float32]
+    names = [GDN_REPLAY_RAW_V_CACHE_NAME, GDN_REPLAY_RAW_K_CACHE_NAME,
+             GDN_REPLAY_G_CACHE_NAME, GDN_REPLAY_BETA_CACHE_NAME]
+    tensors = [torch.empty(1, *shape, dtype=dtype, device='meta') for shape, dtype in zip(shapes, dtypes)]
+    state = SimpleNamespace(checkpoint=torch.empty(1, hv, v, k, device='meta'), cursor=SimpleNamespace(R=ring),
+                            raw_v_ring=tensors[0], raw_k_ring=tensors[1], g_ring=tensors[2], beta_ring=tensors[3])
+    config = SimpleNamespace(enable_replayssm=True, model_paradigm='ar_spec', state_cache_specs=[
+        StateCacheSpec(name, shape, dtype, layer_ids=list(range(layers)))
+        for name, shape, dtype in zip(names, shapes, dtypes)])
+    actual = sum(((t.numel() * t.element_size() + 511) // 512) * 512 * layers
+                 for capacity in (1, 2, 4, 8)
+                 for t in make_gdn_replayssm_spec_workspace(state, capacity))
+    executor = object.__new__(ExecutorBase)
+    executor.model_config = config
+    executor.cache_config = SimpleNamespace(max_batches=5)
+    assert executor._get_replayssm_workspace_size() == actual
+    config.model_paradigm = 'ar'
+    assert executor._get_replayssm_workspace_size() == 0
+
+
+def test_workspace_rejects_incomplete_enabled_spec_schema():
+    import pytest
+
+
+    config = SimpleNamespace(enable_replayssm=True, model_paradigm='ar_spec', state_cache_specs=[])
+    executor = object.__new__(ExecutorBase)
+    executor.model_config = config
+    executor.cache_config = SimpleNamespace(max_batches=8)
+    with pytest.raises(ValueError, match='all four raw-history'):
+        executor._get_replayssm_workspace_size()
+    config.enable_replayssm = False
+    assert executor._get_replayssm_workspace_size() == 0
+
+
+@pytest.mark.parametrize('option', ['prefill_save_alignment', 'prefix_cache_decode_state_interval'])
+def test_checkpoint_alignment_uses_effective_block_size(option):
+    def use_128_token_blocks(config):
+        config.block_size = config.kernel_block_size = 128
+
+    cache = ConfigBuilder.build_cache_config(PytorchEngineConfig(
+        enable_prefix_caching=True, prefix_cache_decode_save_first=True, **{option: 192}))
+    model = SimpleNamespace(sliding_window=None, states_shapes=[((2,), torch.float32)], is_gated_delta=False,
+                            update_cache_config_func=use_128_token_blocks)
+    executor = ExecutorBase('', model, cache, None, DistConfig(), SimpleNamespace(memdecode_config=None))
+    with pytest.raises(ValueError, match=f'{option} must be a multiple of block_size'):
+        executor.update_configs()
+
+
+@pytest.mark.parametrize('device, stateful, save_first', [
+    ('cuda', True, True),
+    ('ascend', True, False),
+    ('cuda', False, True),
+])
+def test_decode_store_last_only_requires_compact_layout_at_startup(device, stateful, save_first):
+    cache = CacheConfig(max_batches=1, block_size=64, num_cpu_blocks=0, num_gpu_blocks=16, device_type=device,
+                        enable_prefix_caching=True, prefix_cache_decode_save_first=save_first,
+                        prefix_cache_decode_store_last_only=True, migration_backend=MigrationBackend.Mooncake,
+                        kv_transfer_config=KVTransferConfig(kv_connector='MooncakeStoreConnector',
+                                                           kv_role='kv_producer'))
+    model = SimpleNamespace(sliding_window=None, states_shapes=[((2,), torch.float32)] if stateful else [])
+    if not stateful:
+        # The executor normalizes a stateless model's zero capacity to no layout.
+        cache.compact_state_capacity = SSMStateCapacity(0, 0)
+    with pytest.raises(ValueError, match='--prefix-cache-decode-store-last-only requires the compact state layout'):
+        ExecutorBase('', model, cache, None, DistConfig(), SimpleNamespace(memdecode_config=None), device_type=device)
+
+
+@pytest.mark.parametrize(('device', 'stateful', 'options', 'unsupported'), [
+    pytest.param('ascend', True, dict(enable_prefix_caching=True, prefix_cache_decode_save_first=True),
+                 True, id='local-save-first'),
+    pytest.param('ascend', True, dict(role=EngineRole.Decode, prefix_cache_decode_state_interval=64,
+                                      kv_transfer_config=KVTransferConfig(kv_connector='MooncakeStoreConnector',
+                                                                          kv_role='kv_producer')),
+                 True, id='store-only-interval'),
+    pytest.param('ascend', True, dict(enable_prefix_caching=True, role=EngineRole.Prefill,
+                                      prefix_cache_decode_save_first=True), True, id='aligned-prefill'),
+    pytest.param('ascend', True, dict(enable_prefix_caching=True, role=EngineRole.Prefill,
+                                      prefix_cache_decode_state_interval=64), False, id='prefill-interval'),
+    pytest.param('ascend', False, dict(enable_prefix_caching=True, prefix_cache_decode_save_first=True),
+                 False, id='stateless'),
+    pytest.param('ascend', True, dict(prefix_cache_decode_state_interval=64), False, id='no-cache'),
+    pytest.param('cuda', True, dict(enable_prefix_caching=True, prefix_cache_decode_save_first=True),
+                 False, id='cuda'),
+])
+def test_decode_snapshot_backend_checked_before_cache_planning(device, stateful, options, unsupported, monkeypatch):
+    cache = CacheConfig(max_batches=1, block_size=64, num_cpu_blocks=0, num_gpu_blocks=16, device_type=device,
+                        migration_backend=MigrationBackend.Mooncake, **options)
+    model = SimpleNamespace(sliding_window=None, states_shapes=[((2,), torch.float32)] if stateful else [],
+                            is_gated_delta=False, update_cache_config_func=None, use_flash_mla=False, k_head_dim=128)
+    executor = ExecutorBase('', model, cache, None, DistConfig(), SimpleNamespace(memdecode_config=None),
+                            device_type=device)
+
+    class CachePlanningReached(Exception):
+        pass
+
+    def stop_before_planning(*args):
+        raise CachePlanningReached
+
+    monkeypatch.setattr(executor, '_prepare_worker_cache_plans', stop_before_planning)
+    if unsupported:
+        with pytest.raises(NotImplementedError, match='AscendCacheBackend.*decode state checkpoints'):
+            executor.update_configs()
+    else:
+        with pytest.raises(CachePlanningReached):
+            executor.update_configs()

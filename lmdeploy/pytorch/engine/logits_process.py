@@ -9,6 +9,7 @@ import torch
 
 from lmdeploy.messages import LogitsProcessor
 from lmdeploy.pytorch import envs
+from lmdeploy.pytorch.devices import is_ascend
 
 from ..messages import SchedulerSequence
 from .guided_process import GuidedDecodingManager
@@ -48,6 +49,9 @@ def _process_bad_words_(scores: torch.Tensor,
         torch.Tensor: The ``scores`` tensor after bad-word filtering has
         been applied.
     """
+    if is_ascend():
+        from lmdeploy.pytorch.backends.ascend.logits import _process_bad_words_ as ascend_bad_words
+        return ascend_bad_words(scores, bad_words, mask, filter_value)
     # invalid badwords might be negative
     valid_bad_words = bad_words.where(mask, 0)
     filtered_scores = scores.gather(1, valid_bad_words)
@@ -287,11 +291,15 @@ class SamplingInputs:
     response_formats: list[str, ...] = ()
     logits_processors: list[list[LogitsProcessor]] = None
     max_num_logprobs: None | int = None
+    # sorted union of requested candidate ids for input-logprob rows
+    logprob_extra_token_ids: None | torch.LongTensor = None
     all_ids: None | torch.Tensor = None
     num_ignore_eos: torch.Tensor = None
     batch_size: int = 0
     session_ctx: None | list[dict[str, Any]] = None
     session_to_cleanup: None | list[int] = None
+    # Worker-side identity for speculative proposal rows; immutable within a step loop.
+    sequence_ids: torch.LongTensor | None = None
     # for repetition_penalty and ngram
     generated_ids: torch.Tensor | None = None
     generated_ids_cpu: np.ndarray | None = None
@@ -377,9 +385,13 @@ class SamplingInputs:
 def _apply_custom_logits_processors(batched_logits_processors, all_ids, logits):
     """Apply custom logits processors."""
     for seq_id, processors in enumerate(batched_logits_processors):
-        if processors is not None:
+        if processors:
+            # History tensors retain padding for batching and rejected MTP drafts.
+            # Materialize the committed row only at the custom-processor boundary.
+            history = all_ids[seq_id]
+            history = history[history >= 0]
             for processor in processors:
-                logits[seq_id] = processor(all_ids[seq_id], logits[seq_id])
+                logits[seq_id] = processor(history, logits[seq_id])
     return logits
 
 
@@ -447,21 +459,13 @@ class FusedLogitsProcessor:
                 ready_event.record()
             await asyncio.to_thread(self._accept_guided_tokens, next_token_ids, ready_event)
 
-    async def __call__(self, scores: torch.Tensor) -> torch.Tensor:
-        r"""
-        Args:
-            scores (torch.Tensor):
-                Prediction scores of a language modeling head.
-                These can be logits for each vocabulary when not using
-                beam search or log softmax for each vocabulary token
-                when using beam search
+    async def __call__(self, scores: torch.Tensor, *,
+                       apply_custom_processors: bool = True) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Process scores and optionally retain raw logits or logprobs.
 
-
-        Return:
-            torch.Tensor: The processed prediction scores.
-
+        Non-final AR prefill chunks still need the internal sampling result, but user callbacks may advance state on
+        every invocation.
         """
-
         num_logprobs = self.sampling_inputs.max_num_logprobs
         # get raw logprobs
         if num_logprobs < 0:
@@ -488,7 +492,7 @@ class FusedLogitsProcessor:
             await asyncio.to_thread(self._fill_guided_bitmask, guided_bitmask)
             self.guided_decoding_manager.apply_batched_bitmap(scores, guided_bitmask)
 
-        if any(custom_logits_processors):
+        if apply_custom_processors and any(custom_logits_processors):
             await self._wait_stream_once()
             scores = _apply_custom_logits_processors(custom_logits_processors, all_ids, scores)
 
@@ -530,8 +534,8 @@ class FusedLogitsProcessor:
 
         return scores, logprobs
 
-    def _filter_sorted_logits(self, logits: torch.Tensor):
-        """Shared top-k/top-p/min-p policy for sampling and verification."""
+    def _sort_logits(self, logits: torch.Tensor):
+        """Sort and apply the per-row top-k limits."""
         sampling_inputs = self.sampling_inputs
         max_topk = sampling_inputs.max_top_k
         top_k = sampling_inputs.top_k
@@ -544,24 +548,52 @@ class FusedLogitsProcessor:
             scores, indices = _torch_topk(logits, max_topk, dim=1)
         if top_k is not None:
             scores = _filter_topk_sorted_(scores, top_k)
+        return scores, indices
+
+    def _filter_probs_(self, scores: torch.Tensor):
+        """Apply probability thresholds in the original scan shape."""
+        sampling_inputs = self.sampling_inputs
         if sampling_inputs.top_p is not None:
             scores = _filter_topp_sorted_(scores, sampling_inputs.top_p)
         if sampling_inputs.min_p is not None:
             scores = _filter_minp_sorted_(scores, sampling_inputs.min_p)
-        return scores, indices
+        return scores
+
+    def _filter_sorted_logits(self, logits: torch.Tensor):
+        scores, indices = self._sort_logits(logits)
+        return self._filter_probs_(scores), indices
 
     @torch.inference_mode()
-    def filter_logits(self, logits: torch.Tensor):
-        """Apply sampling filters in vocabulary order without modifying logits.
-
-        Speculative verification needs the same target distribution as AR, but its backend consumes logits rather than
-        sampled token IDs.
-        """
+    def filter_spec_logits(self, logits: torch.Tensor, bonus_inputs: SamplingInputs):
+        """Filter [batch, drafts + 1, vocab] once and sample the bonus rows."""
         inputs = self.sampling_inputs
-        if inputs.max_top_k <= 0 and inputs.top_k is None and inputs.top_p is None and inputs.min_p is None:
-            return logits
-        scores, indices = self._filter_sorted_logits(logits)
-        return torch.full_like(logits, -float('inf')).scatter_(1, indices, scores)
+        batch, width, _ = logits.shape
+        bonus = FusedLogitsProcessor(bonus_inputs)
+        if inputs.max_top_k <= 0 and inputs.top_k is None and inputs.min_p is None:
+            if inputs.top_p is None:
+                return logits[:, :-1], bonus.sampling(logits[:, -1])
+            if logits.is_cuda and torch.version.cuda is not None and logits.dtype == torch.bfloat16:
+                from lmdeploy.pytorch.kernels.cuda.spec_topp import try_spec_topp
+
+                filtered = try_spec_topp(logits, inputs.top_p)
+                if filtered is not None:
+                    drafts, scores, indices = filtered
+                    return drafts, bonus._sample_sorted(logits[:, -1], scores, indices)
+
+        scores, indices = self._sort_logits(logits.flatten(0, 1))
+        # ATen chooses its cumsum tree from both dimensions. Share the sort,
+        # but preserve [B, K] for sampling and [B * width, K] for verification.
+        bonus_scores = scores[width - 1::width]
+        if inputs.top_p is not None or inputs.min_p is not None:
+            bonus_scores = bonus._filter_probs_(bonus_scores.clone())
+            self._filter_probs_(scores)
+        scores = scores.view(batch, width, -1)
+        indices = indices.view(batch, width, -1)
+        bonus_ids = bonus._sample_sorted(logits[:, -1], bonus_scores, indices[:, -1])
+        # Only the draft positions need to be restored to vocabulary order.
+        drafts = logits.new_full(logits[:, :-1].shape, -float('inf'))
+        drafts.scatter_(-1, indices[:, :-1], scores[:, :-1])
+        return drafts, bonus_ids
 
     @torch.inference_mode()
     def sampling(self, logits: torch.Tensor):
@@ -569,9 +601,18 @@ class FusedLogitsProcessor:
         sampling_inputs = self.sampling_inputs
         if sampling_inputs.max_top_k == 1:
             return logits.argmax(-1)
-        scores, indices = self._filter_sorted_logits(logits)
-        return _multinomial_sampling(scores.softmax(1), sampling_inputs.random_seeds,
-                                     sampling_inputs.random_offsets, indices)
+        return self._sample_sorted(logits, *self._filter_sorted_logits(logits))
+
+    def _sample_sorted(self, logits, scores, indices):
+        """Sample filtered scores using the original logits for greedy ties."""
+        sampling_inputs = self.sampling_inputs
+        output = _multinomial_sampling(scores.softmax(1), sampling_inputs.random_seeds,
+                                       sampling_inputs.random_offsets, indices)
+        if sampling_inputs.has_greedy:
+            # Match all-greedy AR and speculative verification on tied maxima;
+            # topk/sort need not retain the lowest vocabulary ID first.
+            output = torch.where(sampling_inputs.top_k == 1, logits.argmax(-1), output)
+        return output
 
     @torch.inference_mode()
     def compute_logprobs(self, raw_logprobs: torch.Tensor, token_ids: torch.LongTensor):

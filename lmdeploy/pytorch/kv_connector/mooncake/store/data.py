@@ -9,8 +9,8 @@ import os
 import re
 import struct
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from functools import lru_cache
+from dataclasses import dataclass, field
+from functools import lru_cache, partial
 from typing import Any, Literal
 
 import numpy as np
@@ -22,9 +22,26 @@ DEFAULT_LOCAL_BUFFER_SIZE = 4 * 1024 * 1024 * 1024
 MOONCAKE_CONFIG_PATH_ENV = 'MOONCAKE_CONFIG_PATH'
 MOONCAKE_BLOCK_HASH_BYTES = hashlib.sha256().digest_size
 
+PUBLICATION_ID_BYTES = 16
+
 _BLOCK_HASH_SCHEMA = b'lmdeploy-mooncake-prefix-block-v1\x00'
 
 MooncakeMode = Literal['embedded']
+
+
+def build_rl_store_cache_prefix(cache_prefix: str, weight_version: str) -> str:
+    """Fingerprint the ordered prefix/version pair without delimiter ambiguity.
+
+    The canonical JSON array order and encoding define the v2 namespace. Bump the tag if that contract changes; never
+    fall back to ambiguous legacy keys.
+    """
+    if not isinstance(cache_prefix, str):
+        raise TypeError('cache_prefix must be a string')
+    if not isinstance(weight_version, str) or not weight_version:
+        raise ValueError('RL Mooncake Store requires a non-empty weight_version')
+    encoded = json.dumps([cache_prefix, weight_version], ensure_ascii=True,
+                         separators=(',', ':')).encode('ascii')
+    return 'rl-store-v2:' + hashlib.sha256(encoded).hexdigest()
 
 
 def validate_kv_head_replica_num(
@@ -90,6 +107,7 @@ def build_prefix_block_hashes(
     extra_identity: bytes | bytearray | memoryview | str = b'',
     previous_hashes: Sequence[bytes] = (),
     block_extra_identities: Mapping[int, bytes] | None = None,
+    token_lookahead: int = 0,
 ) -> tuple[bytes, ...]:
     """Build stable, prefix-chained hashes for complete token blocks.
 
@@ -98,12 +116,17 @@ def build_prefix_block_hashes(
     active adapter from ``extra_identity``. A mutable partial tail is
     intentionally excluded. ``previous_hashes`` lets callers extend an
     append-only request without rehashing its existing prefix.
+    ``token_lookahead`` includes the accepted successors consumed by shifted
+    draft KV. Only blocks with all those successors present are hashed; their
+    encoding is distinct from legacy target-only blocks of any size.
     """
+    if token_lookahead < 0:
+        raise ValueError('token_lookahead must be non-negative')
     identity = _identity_bytes(extra_identity)
     if len(identity) >= 2**32:
         raise ValueError('extra_identity is too large')
 
-    full_block_count = len(token_ids) // block_size
+    full_block_count = max(0, len(token_ids) - token_lookahead) // block_size
     block_hashes = []
     for block_hash in previous_hashes:
         if not isinstance(block_hash, (bytes, bytearray, memoryview)):
@@ -123,7 +146,7 @@ def build_prefix_block_hashes(
         return tuple(block_hashes)
 
     first_new_token = first_new_block * block_size
-    complete_token_end = full_block_count * block_size
+    complete_token_end = full_block_count * block_size + token_lookahead
     packed_numpy_tokens = None
     if (isinstance(token_ids, np.ndarray) and token_ids.ndim == 1
             and token_ids.dtype.kind in ('i', 'u')):
@@ -134,31 +157,34 @@ def build_prefix_block_hashes(
                 complete_token_end,
             ))
 
-    block_struct = _token_block_struct(block_size)
+    block_struct = _token_block_struct(block_size + token_lookahead)
+    hash_schema = _BLOCK_HASH_SCHEMA
+    if token_lookahead:
+        hash_schema = b'lmdeploy-mooncake-prefix-block-lookahead-v1\x00' + struct.pack('>I', token_lookahead)
     encoded_block_size = struct.pack('>I', block_size)
     encoded_identity = struct.pack('>I', len(identity)) + identity
-    packed_block_bytes = block_struct.size
+    packed_block_bytes = block_size * 8
     for block_index in range(first_new_block, full_block_count):
         digest = hashlib.sha256()
-        digest.update(_BLOCK_HASH_SCHEMA)
+        digest.update(hash_schema)
         if parent_hash is not None:
             digest.update(parent_hash)
         digest.update(encoded_block_size)
         if packed_numpy_tokens is not None:
             packed_offset = (block_index - first_new_block) * packed_block_bytes
             digest.update(
-                packed_numpy_tokens[packed_offset:packed_offset + packed_block_bytes])
+                packed_numpy_tokens[packed_offset:packed_offset + block_struct.size])
         else:
             start = block_index * block_size
             digest.update(
                 _pack_python_token_block(
-                    token_ids[start:start + block_size],
+                    token_ids[start:start + block_size + token_lookahead],
                     block_struct,
                 ))
         digest.update(encoded_identity)
         if block_extra_identities and block_index in block_extra_identities:
-            # Text-only hashes retain their existing byte format. Multimodal
-            # blocks add a domain-separated, length-prefixed stable identity.
+            # Multimodal blocks add a domain-separated, length-prefixed stable
+            # identity covering both block tokens and their lookahead.
             extra = block_extra_identities[block_index]
             digest.update(b'\x00multimodal-v1\x00')
             digest.update(struct.pack('>I', len(extra)))
@@ -207,9 +233,15 @@ def build_compact_store_schema(state_specs, *, block_plans, spec_identity: str,
     layouts = []
     for plan in block_plans:
         allocation = plan.allocate(1, device='meta')
-        pools = allocation.pools
+        # R3 has its own wire schema and exists only on the output rank.
+        route_storage = {view.untyped_storage() for spec, view in
+                         zip(plan.tensor_specs, allocation.tensor_views, strict=True)
+                         if spec.name == 'routed_experts'}
+        pools = tuple(pool for pool in allocation.pools if pool.tensor.untyped_storage() not in route_storage)
         fields = []
         for spec, view in zip(plan.tensor_specs, allocation.tensor_views, strict=True):
+            if spec.name == 'routed_experts':
+                continue
             owners = [i for i, pool in enumerate(pools) if view.untyped_storage() is pool.tensor.untyped_storage()]
             if len(owners) != 1:
                 raise ValueError('Compact Store KV field must belong to exactly one retained pool.')
@@ -240,6 +272,10 @@ class MooncakeStoreKeyMetadata:
     block_size: int
     kv_head_replica_num: int = 1
     state_schema: str | None = None
+    layout_fingerprint: str = ''
+    routed_experts_shape: tuple[int, int] | None = None
+    tagged_shards: bool = False
+    store_routed_experts: bool = False
 
     def __post_init__(self) -> None:
         validate_kv_head_replica_num(self.kv_head_replica_num, self.tp_size)
@@ -259,18 +295,27 @@ def build_store_key(
     *,
     group_id: int = 0,
 ) -> str:
-    """Build a group-0 FA shard key or a group-1 attention-rank state key."""
+    """Build a KV, state, or output-rank R3 block key."""
     block_hash = bytes(block_hash)
     if len(block_hash) != MOONCAKE_BLOCK_HASH_BYTES:
         raise ValueError(f'block_hash must contain {MOONCAKE_BLOCK_HASH_BYTES} bytes')
 
     prefix = f'{metadata.cache_prefix}@' if metadata.cache_prefix else ''
+    layout = f'@layout:{metadata.layout_fingerprint}' if metadata.layout_fingerprint else ''
     # Compact recovery is one KV+state contract. Legacy keys remain unchanged.
     state_schema = f'@state:{metadata.state_schema}' if metadata.state_schema else ''
+    route_schema = ''
+    if group_id == 2:
+        layers, topk = metadata.routed_experts_shape
+        route_schema = f'@r3:u16-token-layer-topk-v2:{metadata.block_size}:{layers}:{topk}:tp{metadata.tp_size}'
+    # R3 is part of the publication contract even on ranks without its pool.
+    # Isolate every group: adding R3 to existing KV/state cannot preserve IDs.
+    # v2 also avoids reusing already mixed objects from the old shared namespace.
+    publication_schema = f'@publication-v2:r3:{int(metadata.store_routed_experts)}' if metadata.tagged_shards else ''
     return (
-        f'{prefix}{metadata.model_name}'
+        f'{prefix}{metadata.model_name}{layout}'
         f'@tp_rank:{kv_head_rank}'
-        f'@group:{group_id}{state_schema}'
+        f'@group:{group_id}{state_schema}{route_schema}{publication_schema}'
         f'@{block_hash.hex()}'
     )
 
@@ -348,8 +393,10 @@ class MooncakeStoreConfig:
         for field_name, value in required_addresses:
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f'{field_name} must be a non-empty string')
-        if not isinstance(self.protocol, str) or self.protocol not in ('rdma', 'tcp'):
-            raise ValueError("protocol must be either 'rdma' or 'tcp'")
+        # 'ascend' selects the Ascend unified-memory transport used by the
+        # AscendTransferBackend; 'rdma'/'tcp' are the CUDA paths.
+        if not isinstance(self.protocol, str) or self.protocol not in ('rdma', 'tcp', 'ascend'):
+            raise ValueError("protocol must be one of 'rdma', 'tcp', or 'ascend'")
         if not isinstance(self.device_name, str):
             raise TypeError('device_name must be a string')
         if self.mode != 'embedded':
@@ -360,8 +407,8 @@ class MooncakeStoreConfig:
             raise TypeError('global_segment_size must be an integer')
         if isinstance(self.local_buffer_size, bool) or not isinstance(self.local_buffer_size, int):
             raise TypeError('local_buffer_size must be an integer')
-        if self.global_segment_size <= 0:
-            raise ValueError('global_segment_size must be greater than 0')
+        if self.global_segment_size < 0:
+            raise ValueError('global_segment_size must be non-negative')
         if self.local_buffer_size <= 0:
             raise ValueError('local_buffer_size must be greater than 0')
 
@@ -441,6 +488,7 @@ class MooncakeStoreLoadRequest:
     remote_block_count: int = 0
     state_slot: int | None = None
     state_unit_id: int | None = None
+    return_routed_experts: bool = False
 
     def __post_init__(self):
         if self.state_unit_id is not None:
@@ -456,7 +504,8 @@ class MooncakeStoreLoadRequest:
 
 @dataclass(frozen=True)
 class MooncakeStoreStateSave:
-    """An exact prefill state copied into a save-owned snapshot slot."""
+    """An exact verified state; equal source/destination means already
+    frozen."""
 
     source_slot: int
     snapshot_slot: int
@@ -497,6 +546,8 @@ class MooncakeStoreSaveRequest:
     logical_block_ids: tuple[int, ...]
     block_hashes: tuple[bytes, ...]
     state: MooncakeStoreStateSave | MooncakeStoreCompactStateSave | None = None
+    # Assigned before TP fan-out; operation IDs alone repeat across producers.
+    publication_id: bytes = field(default_factory=partial(os.urandom, PUBLICATION_ID_BYTES))
 
 
 @dataclass(frozen=True)
@@ -508,7 +559,8 @@ class MooncakeStoreConnectorMetadata(KVConnectorMetadata):
 
     def get_state_save_copies(self) -> tuple[tuple[int, int], ...]:
         return tuple((request.state.source_slot, request.state.snapshot_slot)
-                     for request in self.save_requests if isinstance(request.state, MooncakeStoreStateSave))
+                     for request in self.save_requests if isinstance(request.state, MooncakeStoreStateSave)
+                     and request.state.source_slot != request.state.snapshot_slot)
 
     def get_save_block_leases(self) -> tuple[KVSaveBlockLease, ...]:
         return tuple(

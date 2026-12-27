@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import queue
 import threading
 import time
@@ -10,10 +11,14 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from lmdeploy.pytorch.kv_connector.base import RequestId
+import numpy as np
+import torch
+
+from lmdeploy.pytorch import envs as _envs
 from lmdeploy.utils import get_logger
 
 from .data import (
+    PUBLICATION_ID_BYTES,
     MooncakeStoreCompactStateSave,
     MooncakeStoreKeyMetadata,
     MooncakeStoreLoadRequest,
@@ -24,6 +29,17 @@ from .data import (
 )
 
 logger = get_logger('lmdeploy')
+
+
+class _GPUFenceError(RuntimeError):
+    """GPU ownership could not be proven terminal; keep scheduler leases."""
+
+
+def _wait_for_gpu(event) -> None:
+    try:
+        event.synchronize()
+    except RuntimeError as error:
+        raise _GPUFenceError('Mooncake transfer GPU fence failed') from error
 
 
 @dataclass(frozen=True)
@@ -45,7 +61,7 @@ class _SaveEntry:
     """A Store key bound to a physical FA block or linear-state snapshot."""
 
     key: str
-    cache_kind: Literal['full_attention', 'linear_attention']
+    cache_kind: Literal['full_attention', 'linear_attention', 'routed_experts']
     source_index: int
 
 
@@ -129,9 +145,11 @@ class KVCacheStoreSendingThread(threading.Thread):
         global_rank: int,
         tp_rank: int,
         tp_size: int,
-        completion_callback: Callable[[int], None],
+        completion_callback: Callable[[int, bool], None],
         replicate_config: Any = None,
         state_registrations: tuple[MooncakeStoreStateRegistration, ...] = (),
+        routed_experts_cache: torch.Tensor | None = None,
+        publication_buffer: np.ndarray | None = None,
     ) -> None:
         super().__init__(name='MooncakeKVCacheStoreSender', daemon=True)
         if not registrations or len(registrations) != len(row_block_sizes):
@@ -141,6 +159,11 @@ class KVCacheStoreSendingThread(threading.Thread):
         if key_metadata.tp_size != tp_size:
             raise ValueError('sender tp_size must match Mooncake key metadata')
 
+        if key_metadata.tagged_shards and (publication_buffer is None or publication_buffer.dtype != np.uint8
+                                          or not publication_buffer.flags.c_contiguous
+                                          or publication_buffer.shape[-1] != PUBLICATION_ID_BYTES):
+            raise ValueError('Tagged Store shards require registered publication scratch buffers.')
+        self.publication_buffer = publication_buffer
         self.store = store
         self.registrations = registrations
         self.row_block_sizes = row_block_sizes
@@ -153,11 +176,13 @@ class KVCacheStoreSendingThread(threading.Thread):
         self.replica_rank = tp_rank % key_metadata.kv_head_replica_num
         self.completion_callback = completion_callback
         self.replicate_config = replicate_config
+        self.routed_experts_cache = routed_experts_cache
         self.state_rows = _state_row_layout(state_registrations)
         self.num_state_slots = state_registrations[0].slot_count if state_registrations else 0
         self.request_queue: queue.Queue[_SaveTask | object] = queue.Queue()
         self._state_lock = threading.Lock()
         self._closed = False
+        self.fatal_error: _GPUFenceError | None = None
 
     def add_request(
         self,
@@ -207,6 +232,12 @@ class KVCacheStoreSendingThread(threading.Thread):
                 cache_kind='full_attention',
                 source_index=block_id,
             ))
+        if self.routed_experts_cache is not None:
+            # The output rank owns every R3 block, even when replicated KV
+            # heads assign that block's KV write to a different rank.
+            entries.extend(_SaveEntry(build_store_key(self.key_metadata, 0, digest, group_id=2),
+                                      'routed_experts', block_id)
+                           for block_id, digest in zip(request.block_ids, request.block_hashes, strict=True))
         if request.state is not None:
             # State uses every attention TP rank. It must not inherit FA's
             # replicated-KV-head ownership rule.
@@ -214,18 +245,20 @@ class KVCacheStoreSendingThread(threading.Thread):
             compact = isinstance(state, MooncakeStoreCompactStateSave)
             if compact != (self.key_metadata.state_schema is not None):
                 raise ValueError('Store save state source does not match registered schema mode.')
+            block_size = self.key_metadata.block_size
+            boundary_index = state.boundary_tokens // block_size - 1 - request.start_block
             if compact:
-                block_size = self.key_metadata.block_size
                 if (state.boundary_tokens % block_size
                         or (request.start_block + len(request.block_ids)) * block_size > state.forward_end):
                     raise ValueError('Compact save needs an aligned checkpoint and completed KV blocks.')
-                boundary_index = state.boundary_tokens // block_size - 1 - request.start_block
                 if (0 <= boundary_index < len(request.block_hashes)
                         and state.boundary_hash != request.block_hashes[boundary_index]):
                     raise ValueError('Compact state identity differs from its checkpoint prefix.')
                 block_hash, source = state.boundary_hash, state.unit_id
             else:
-                block_hash, source = request.block_hashes[-1], state.snapshot_slot
+                if state.boundary_tokens % block_size or not 0 <= boundary_index < len(request.block_hashes):
+                    raise ValueError('State checkpoint must match an aligned KV block in the save.')
+                block_hash, source = request.block_hashes[boundary_index], state.snapshot_slot
             entries.append(_SaveEntry(
                 key=build_store_key(self.key_metadata, self.tp_rank, block_hash, group_id=1),
                 cache_kind='linear_attention',
@@ -291,6 +324,10 @@ class KVCacheStoreSendingThread(threading.Thread):
         entries: list[_SaveEntry],
         missing: list[int],
     ) -> bool:
+        if self.key_metadata.tagged_shards:
+            if len(request.publication_id) != PUBLICATION_ID_BYTES:
+                raise ValueError('Invalid Store publication ID length.')
+            self.publication_buffer[:] = np.frombuffer(request.publication_id, dtype=np.uint8)
         missing_entries = [entries[index] for index in missing]
         missing_keys = [entry.key for entry in missing_entries]
         addresses = []
@@ -299,9 +336,15 @@ class KVCacheStoreSendingThread(threading.Thread):
             if entry.cache_kind == 'full_attention':
                 block_addresses, block_sizes = _scatter_block(
                     self.registrations, self.row_block_sizes, self.num_gpu_blocks, entry.source_index)
+            elif entry.cache_kind == 'routed_experts':
+                block = self.routed_experts_cache[entry.source_index]
+                block_addresses, block_sizes = [block.data_ptr()], [block.numel() * block.element_size()]
             else:
                 block_addresses, block_sizes = _scatter_state(
                     self.state_rows, self.num_state_slots, entry.source_index)
+            if self.key_metadata.tagged_shards:
+                block_addresses.append(self.publication_buffer.ctypes.data)
+                block_sizes.append(PUBLICATION_ID_BYTES)
             addresses.append(block_addresses)
             sizes.append(block_sizes)
 
@@ -376,15 +419,15 @@ class KVCacheStoreSendingThread(threading.Thread):
 
     def _save(self, task: _SaveTask) -> bool:
         request = task.request
-        entries = self._owned_entries(request)
-        keys = [entry.key for entry in entries]
         missing = None
         try:
+            entries = self._owned_entries(request)
+            keys = [entry.key for entry in entries]
             missing = self._find_missing(request, keys) if keys else []
         finally:
             # Waiting also on lookup failure keeps completion ordering tied to
             # this model step, which makes lease release deterministic.
-            task.ready_event.synchronize()
+            _wait_for_gpu(task.ready_event)
 
         # The query does not touch KV memory and can overlap the forward. The
         # direct GPU read must wait until all preceding compute-stream writes
@@ -411,9 +454,14 @@ class KVCacheStoreSendingThread(threading.Thread):
                     request.request_id,
                     (time.perf_counter() - item.enqueue_time) * 1000,
                 )
+                if self.fatal_error is not None:
+                    continue
                 success = False
                 try:
                     success = self._save(item)
+                except _GPUFenceError as error:
+                    self.fatal_error = error
+                    continue
                 except Exception:
                     logger.exception(
                         'Mooncake KV save reached terminal failure: '
@@ -423,7 +471,7 @@ class KVCacheStoreSendingThread(threading.Thread):
                         request.save_id,
                         request.request_id,
                     )
-                self.completion_callback(request.save_id)
+                self.completion_callback(request.save_id, success)
                 logger.info(
                     'Mooncake KV save completed: global_rank=%d tp_rank=%d tp_size=%d '
                     'save_id=%d request_id=%s status=%s',
@@ -441,12 +489,16 @@ class KVCacheStoreSendingThread(threading.Thread):
         """Drain accepted saves and stop the sender exactly once."""
         with self._state_lock:
             if self._closed:
+                if self.fatal_error is not None:
+                    raise self.fatal_error
                 return
             self._closed = True
         self.request_queue.join()
         self.request_queue.put(self._STOP)
         self.request_queue.join()
         self.join()
+        if self.fatal_error is not None:
+            raise self.fatal_error
 
 
 class KVCacheStoreRecvingThread(threading.Thread):
@@ -465,8 +517,10 @@ class KVCacheStoreRecvingThread(threading.Thread):
         global_rank: int,
         tp_rank: int,
         tp_size: int,
-        completion_callback: Callable[[RequestId, bool], None],
+        completion_callback: Callable[..., None],
         state_registrations: tuple[MooncakeStoreStateRegistration, ...] = (),
+        routed_experts_cache: torch.Tensor | None = None,
+        publication_buffer: np.ndarray | None = None,
     ) -> None:
         super().__init__(name='MooncakeKVCacheStoreReceiver', daemon=True)
         if not registrations or len(registrations) != len(row_block_sizes):
@@ -476,6 +530,11 @@ class KVCacheStoreRecvingThread(threading.Thread):
         if key_metadata.tp_size != tp_size:
             raise ValueError('receiver tp_size must match Mooncake key metadata')
 
+        if key_metadata.tagged_shards and (publication_buffer is None or publication_buffer.dtype != np.uint8
+                                          or not publication_buffer.flags.c_contiguous
+                                          or publication_buffer.shape[-1] != PUBLICATION_ID_BYTES):
+            raise ValueError('Tagged Store shards require registered publication scratch buffers.')
+        self.publication_buffer = publication_buffer
         self.store = store
         self.registrations = registrations
         self.row_block_sizes = row_block_sizes
@@ -486,11 +545,13 @@ class KVCacheStoreRecvingThread(threading.Thread):
         self.tp_size = tp_size
         self.key_rank = tp_rank // key_metadata.kv_head_replica_num
         self.completion_callback = completion_callback
+        self.routed_experts_cache = routed_experts_cache
         self.state_rows = _state_row_layout(state_registrations)
         self.num_state_slots = state_registrations[0].slot_count if state_registrations else 0
         self.request_queue: queue.Queue[_LoadTask | object] = queue.Queue()
         self._state_lock = threading.Lock()
         self._closed = False
+        self.fatal_error: _GPUFenceError | None = None
 
     def add_request(self, request: MooncakeStoreLoadRequest, ready_event: Any = None) -> None:
         """Enqueue a load without waiting for Store I/O."""
@@ -519,7 +580,7 @@ class KVCacheStoreRecvingThread(threading.Thread):
             block_id,
         )
 
-    def _load(self, request: MooncakeStoreLoadRequest, ready_event: Any = None) -> bool:
+    def _load_entries(self, request: MooncakeStoreLoadRequest):
         keys = [
             build_store_key(self.key_metadata, self.key_rank, block_hash)
             for block_hash in request.block_hashes
@@ -530,6 +591,13 @@ class KVCacheStoreRecvingThread(threading.Thread):
             block_addresses, block_sizes = self._scatter_block(block_id)
             addresses.append(block_addresses)
             sizes.append(block_sizes)
+
+        if self.routed_experts_cache is not None:
+            for block_id, digest in zip(request.block_ids, request.block_hashes, strict=True):
+                block = self.routed_experts_cache[block_id]
+                keys.append(build_store_key(self.key_metadata, 0, digest, group_id=2))
+                addresses.append([block.data_ptr()])
+                sizes.append([block.numel() * block.element_size()])
 
         if request.state_destination is not None:
             if (request.state_unit_id is not None) != (self.key_metadata.state_schema is not None):
@@ -542,6 +610,27 @@ class KVCacheStoreRecvingThread(threading.Thread):
             addresses.append(state_addresses)
             sizes.append(state_sizes)
 
+        if self.key_metadata.tagged_shards:
+            if len(keys) > len(self.publication_buffer):
+                raise ValueError('Store load exceeds registered publication scratch capacity.')
+            for index, (parts, lengths) in enumerate(zip(addresses, sizes, strict=True)):
+                parts.append(self.publication_buffer[index].ctypes.data)
+                lengths.append(PUBLICATION_ID_BYTES)
+
+        return keys, addresses, sizes
+
+    def _load(self, request: MooncakeStoreLoadRequest, ready_event: Any = None) -> bool:
+        self.publication_digest = None
+        self.state_publication_mismatch = False
+        ready_wait_ms = 0.0
+        try:
+            keys, addresses, sizes = self._load_entries(request)
+        finally:
+            # Failed preparation must also drain previous users of these blocks.
+            if ready_event is not None:
+                start = time.perf_counter()
+                _wait_for_gpu(ready_event)
+                ready_wait_ms = (time.perf_counter() - start) * 1000
         total_bytes = sum(sum(block_sizes) for block_sizes in sizes)
         logger.info(
             'Mooncake Store interaction before: operation=load_batch_get_into_multi_buffers '
@@ -556,13 +645,6 @@ class KVCacheStoreRecvingThread(threading.Thread):
             total_bytes,
             request.state_destination,
         )
-        # Key/address preparation only touches CPU metadata. Wait after it,
-        # before Store can overwrite bytes still in use by earlier GPU work.
-        ready_wait_ms = 0.0
-        if ready_event is not None:
-            ready_wait_start = time.perf_counter()
-            ready_event.synchronize()
-            ready_wait_ms = (time.perf_counter() - ready_wait_start) * 1000
         start = time.perf_counter()
         try:
             results = self.store.batch_get_into_multi_buffers(keys, addresses, sizes)
@@ -590,11 +672,8 @@ class KVCacheStoreRecvingThread(threading.Thread):
             )
             return False
 
-        failed = [result < 0 for result in results]
-        if self.key_metadata.state_schema is not None:
-            # Mooncake returns bytes read, not merely a success status. A short
-            # object can otherwise leave the direct destination partly stale.
-            failed = [result != sum(parts) for result, parts in zip(results, sizes, strict=True)]
+        # A short object leaves part of the destination stale, for every group.
+        failed = [result != sum(parts) for result, parts in zip(results, sizes, strict=True)]
         num_failed = sum(failed)
         state_failed = request.state_destination is not None and failed[-1]
         log = logger.info if not num_failed else logger.error
@@ -614,7 +693,50 @@ class KVCacheStoreRecvingThread(threading.Thread):
             (time.perf_counter() - start) * 1000,
             ready_wait_ms,
         )
-        return num_failed == 0
+        if num_failed:
+            return False
+        if self.key_metadata.tagged_shards:
+            tags = self.publication_buffer[:len(keys)]
+            num_blocks = len(request.block_ids)
+            kv_tags = tags[:num_blocks]
+            # R3 objects exist only on the output rank, not in the common TP digest.
+            if self.routed_experts_cache is not None and not np.array_equal(
+                    kv_tags, tags[num_blocks:2 * num_blocks]):
+                logger.warning('Rejecting mixed Store KV/R3 publications: request_id=%s', request.request_id)
+                return False
+            common_tags = kv_tags.tobytes()
+            if request.state_destination is not None:
+                # A shared prefix can acquire its state after the boundary KV was written.
+                if not num_blocks:
+                    return False
+                if _envs.mooncake_store_strict_state_publication and not np.array_equal(tags[-1], kv_tags[-1]):
+                    self.state_publication_mismatch = True
+                    logger.warning('Rejecting mixed Store KV/state publications: request_id=%s tp_rank=%d',
+                                   request.request_id, self.tp_rank)
+                    return False
+                # Always include state in the cross-TP consistency check.
+                common_tags += tags[-1].tobytes()
+            self.publication_digest = hashlib.sha256(common_tags).digest()
+        return True
+
+    def _copy_routes(self, request: MooncakeStoreLoadRequest) -> np.ndarray:
+        """Finish the API history copy before releasing the load's blocks.
+
+        This runs on the receiver thread and its own stream. The returned NumPy array owns a CPU tensor; no view into
+        the GPU pool escapes.
+        """
+        cache = self.routed_experts_cache
+        with torch.cuda.device(cache.device):
+            stream = torch.cuda.Stream()
+            routes = torch.empty((len(request.block_ids), *cache.shape[1:]),
+                                 dtype=cache.dtype, device='cpu', pin_memory=True)
+            with torch.cuda.stream(stream):
+                try:
+                    for index, block_id in enumerate(request.block_ids):
+                        routes[index].copy_(cache[block_id], non_blocking=True)
+                finally:
+                    _wait_for_gpu(stream)
+        return routes.view(-1, *cache.shape[-2:]).numpy()
 
     def run(self) -> None:
         while True:
@@ -633,8 +755,16 @@ class KVCacheStoreRecvingThread(threading.Thread):
                     request.request_id,
                     (time.perf_counter() - item.enqueue_time) * 1000,
                 )
+                if self.fatal_error is not None:
+                    continue
                 try:
                     success = self._load(request, item.ready_event)
+                    routes = None
+                    if success and request.return_routed_experts and self.routed_experts_cache is not None:
+                        routes = self._copy_routes(request)
+                except _GPUFenceError as error:
+                    self.fatal_error = error
+                    continue
                 except Exception:
                     success = False
                     logger.exception(
@@ -644,7 +774,18 @@ class KVCacheStoreRecvingThread(threading.Thread):
                         self.tp_rank,
                         request.request_id,
                     )
-                self.completion_callback(request.request_id, success)
+                if success:
+                    args = [request.request_id, success]
+                    kwargs = {}
+                    if routes is not None:
+                        args.append(routes)
+                    if self.publication_digest is not None:
+                        kwargs['publication_digest'] = self.publication_digest
+                    self.completion_callback(*args, **kwargs)
+                elif self.state_publication_mismatch:
+                    self.completion_callback(request.request_id, False, state_publication_mismatch=True)
+                else:
+                    self.completion_callback(request.request_id, success)
                 logger.info(
                     'Mooncake KV load completed: global_rank=%d tp_rank=%d tp_size=%d '
                     'request_id=%s status=%s',
@@ -661,9 +802,13 @@ class KVCacheStoreRecvingThread(threading.Thread):
         """Drain accepted loads and stop the receiver exactly once."""
         with self._state_lock:
             if self._closed:
+                if self.fatal_error is not None:
+                    raise self.fatal_error
                 return
             self._closed = True
         self.request_queue.join()
         self.request_queue.put(self._STOP)
         self.request_queue.join()
         self.join()
+        if self.fatal_error is not None:
+            raise self.fatal_error

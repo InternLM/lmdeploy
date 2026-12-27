@@ -13,6 +13,7 @@ from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 def _agent(monkeypatch, *, output=True, compact=True):
     from lmdeploy.pytorch.engine.model_agent import agent as module
     agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.pd_runtime = None
     agent.rank = 0
     agent.need_output = output
     agent.ssm_state_cursor = object() if compact else None
@@ -47,6 +48,7 @@ def _agent(monkeypatch, *, output=True, compact=True):
 def test_stop_keeps_baseline_contract(dp, method, compact):
     async def run():
         agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.pd_runtime = None
         agent.cache_config = SimpleNamespace(compact_state_capacity=object() if compact else None)
         agent.dist_config = SimpleNamespace(dp=dp)
         agent.profiler = agent.guided_decoding_manager = None
@@ -101,13 +103,16 @@ def test_postprocess_retains_baseline_shield(monkeypatch, output, compact):
 
 def test_noncompact_release_needs_no_compact_stop_proof(monkeypatch):
     agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.pd_runtime = None
     agent.cache_config = SimpleNamespace(compact_state_capacity=None)
     agent._background_task = object()
     agent.kv_connector = agent.memdecode_agent = agent._checkpoint_engine_zmq_ctx = None
+    agent.spec_agent = SimpleNamespace(cache_engine=object())
     agent.reset_graph_runner = lambda: None
     step_inputs = agent.step_inputs = object()
     monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
     agent.release()
+    assert agent.spec_agent.cache_engine is None
     assert agent.step_inputs is step_inputs
 
 
@@ -133,6 +138,7 @@ def test_engine_finally_keeps_baseline_release(monkeypatch, compact):
     from lmdeploy.pytorch.engine.engine import Engine
 
     engine = Engine.__new__(Engine)
+    engine.scheduler = SimpleNamespace(pd_coordinator=SimpleNamespace(has_pending=lambda: False))
     engine.cache_config = SimpleNamespace(compact_state_capacity=object() if compact else None,
                                          use_mooncake_store=False)
     events = []
@@ -147,16 +153,48 @@ def test_engine_finally_keeps_baseline_release(monkeypatch, compact):
     assert events == ['stop', 'release']
 
 
+@pytest.mark.parametrize('device,tp,method,drain', [
+    ('ascend', 8, 'deepseek_mtp', True),
+    ('ascend', 8, 'qwen3_5_mtp', True),
+    ('npu', 2, 'eagle', True),
+    ('ascend', 1, 'deepseek_mtp', False),
+    ('ascend', 8, None, False),
+    ('cuda', 8, 'deepseek_mtp', False),
+])
+def test_mtp_shutdown_orders_broadcast_before_release(monkeypatch, device, tp, method, drain):
+    from unittest.mock import AsyncMock
+
+    from lmdeploy.pytorch.engine import engine_loop
+    from lmdeploy.pytorch.engine.engine import Engine
+
+    events = []
+    engine = Engine.__new__(Engine)
+    engine.scheduler = SimpleNamespace(pd_coordinator=SimpleNamespace(has_pending=lambda: False))
+    engine.cache_config = SimpleNamespace(use_mooncake_store=False)
+    engine.specdecode_config = SimpleNamespace(method=method) if method else None
+    engine.executor = SimpleNamespace(device_type=device, dist_config=SimpleNamespace(attn_tp=tp),
+                                      drain_for_shutdown=AsyncMock(side_effect=lambda: events.append('drain')))
+    engine._loop_finally = lambda: events.append('release')
+    loop = SimpleNamespace(migration_event=None, start=lambda _: None, wait_tasks=AsyncMock(),
+                           stop=lambda: events.append('stop'))
+    monkeypatch.setattr(engine_loop, 'build_engine_loop', lambda _: loop)
+    asyncio.run(engine.async_loop())
+    assert events == (['stop', 'drain', 'release'] if drain else ['stop', 'release'])
+
+
 @pytest.mark.parametrize('started', [False, True])
 def test_release_clears_compact_resources_without_stop_registration(monkeypatch, started):
     agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.pd_runtime = None
     agent.ssm_state_cursor = object()
     agent.cache_config = SimpleNamespace(compact_state_capacity=object())
     agent._background_task = object() if started else None
     agent.kv_connector = None
     agent._checkpoint_engine_zmq_ctx = None
     agent.memdecode_agent = None
+    agent.spec_agent = SimpleNamespace(cache_engine=object())
     agent.reset_graph_runner = lambda: None
     monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
     agent.release()
+    assert agent.spec_agent.cache_engine is None
     assert agent.cache_engine is None and agent.ssm_state_cursor is None

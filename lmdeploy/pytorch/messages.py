@@ -24,6 +24,7 @@ from lmdeploy.pytorch.prefix_cache_state import (  # noqa: F401
     StateCheckpointSaveReservation,
     TokenLookahead,
 )
+from lmdeploy.trace import ENABLED as TRACE_ENABLED
 from lmdeploy.utils import get_logger
 from lmdeploy.vl.constants import Modality
 
@@ -33,6 +34,7 @@ if TYPE_CHECKING:
     from lmdeploy.pytorch.paging.seq_states.states import SequenceLifecycle, StateBase
     from lmdeploy.pytorch.strategies.base.sampling import SamplingStrategy
     from lmdeploy.pytorch.strategies.base.sequence import SequenceStrategy
+    from lmdeploy.pytorch.trace import PrefillTrace
 
 logger = get_logger('lmdeploy')
 
@@ -61,7 +63,7 @@ class SamplingParam:
     top_p: float = 1.0
     top_k: int = 1
     min_p: float = 0.0
-    temperature: float = 0.8
+    temperature: float = 1.0
     repetition_penalty: float = 1.0
     ignore_eos: bool = False
     random_seed: int = None
@@ -76,6 +78,8 @@ class SamplingParam:
     out_ce_loss: bool = False
     num_logprobs: int = -1
     logprob_start_len: int = -1
+    # Token IDs whose scores must be returned regardless of top-k selection.
+    logprob_extra_token_ids: tuple[int, ...] | None = None
     return_routed_experts: bool = False
 
     # ngram
@@ -174,6 +178,8 @@ class SamplingParam:
             out_ce_loss=gen_config.return_ppl,
             num_logprobs=logprobs,
             logprob_start_len=gen_config.logprob_start_len,
+            logprob_extra_token_ids=(tuple(gen_config.logprob_extra_token_ids)
+                               if gen_config.logprob_extra_token_ids is not None else None),
             return_routed_experts=gen_config.return_routed_experts,
             repetition_ngram_size=repetition_ngram_size,
             repetition_ngram_threshold=repetition_ngram_threshold,
@@ -185,6 +191,7 @@ class MessageStatus(enum.Enum):
 
     WAITING = enum.auto()
     WAITING_FOR_REMOTE_KVS = enum.auto()
+    WAITING_FOR_MULTIMODALS = enum.auto()
     READY = enum.auto()
     STOPPED = enum.auto()
     RUNNING = enum.auto()
@@ -216,9 +223,12 @@ class SequenceMeta:
     # Zero disables state-checkpoint chunking, including for full-attention-only models.
     prefill_save_alignment: int = 0
     prefill_save_last_only: bool = False
+    prefix_cache_decode_save_first: bool = False
+    prefix_cache_decode_state_interval: int = 0
     # Zero uses checkpoint-cut scheduling; positive enables direct internal
     # exports at this relative chunk stride (final boundaries always work).
     compact_prefill_checkpoint_stride: int = 0
+    store_checkpoint_interval: int = 0
     prefix_cache_checkpoint_block_size: int = 0
     prefix_cache_token_lookahead: int = 0
 
@@ -327,6 +337,10 @@ class SchedulerSession:
             embeddings=input_embeddings,
             mode=UpdateTokenMode.INPUTS,
         )
+        if migration_request is not None and migration_request.handoff is not None and multimodals is None:
+            # Restore before prefix matching or connector lookup; image placeholders alone are not cache identities.
+            seq.prefix_cache.multimodal_spans = list(migration_request.handoff.multimodal_spans)
+            seq.pd_metadata_only = bool(seq.prefix_cache.multimodal_spans)
         status = MessageStatus.WAITING if migration_request is None else MessageStatus.MIGRATION_WAITING
         self._lifecycle.add_sequence(seq, status)
 
@@ -654,6 +668,7 @@ class SchedulerSequence:
     sampling_param: SamplingParam = field(default_factory=SamplingParam)
     logical_blocks: LogicalTokenBlocks = field(default_factory=LogicalTokenBlocks)
     logical_state: int = -1
+    replayssm_recompute_pending: bool = False
     adapter_name: str = None
     arrive_time: float = 0.0
     input_start_pos: int = 0
@@ -670,6 +685,11 @@ class SchedulerSequence:
     migration_request: None | MigrationRequest = None
     resp_cache: bool = False
     preserve_cache: bool = False
+    pd_prompt_tokens: np.ndarray | None = None
+    pd_decode_pending: bool = False
+    pd_metadata_only: bool = False
+    # Last submitted Decode forward that may still access this block table.
+    pd_forward_id: int = 0
 
     # For logging
     engine_events: list[EngineEvent] = field(default_factory=list)
@@ -689,6 +709,17 @@ class SchedulerSequence:
 
     # Prefix-cache tokens accepted by the scheduler that are present in the current request prompt.
     cached_tokens: int = 0
+    # API usage follows P's cache reuse; D's local paging statistics stay separate.
+    remote_prefill_cached_tokens: int | None = None
+    prefill_trace: 'PrefillTrace | None' = None
+
+    def reset_prefill_trace(self):
+        """Start an independent summary for each input turn."""
+        if TRACE_ENABLED:
+            from lmdeploy.pytorch.trace import PrefillTrace
+            self.prefill_trace = PrefillTrace()
+        else:
+            self.prefill_trace = None
 
     def __post_init__(self):
         """Post init."""
@@ -754,6 +785,10 @@ class SchedulerSequence:
     def valid_ids(self) -> np.ndarray:
         """Valid token ids."""
         return self.history_cache[:self.num_valid_ids]
+
+    def prepare_pd_prefill(self) -> None:
+        """Keep the complete prompt, including any trailing multimodal span."""
+        self.pd_prompt_tokens = self.valid_ids.copy()
 
     @property
     def generated_ids(self) -> np.ndarray:
@@ -900,7 +935,7 @@ class SchedulerSequence:
         count = self._seq_meta.prefix_cache_token_lookahead
         if not count:
             return ()
-        return (TokenLookahead(end, tuple(int(x) for x in self.history_cache[end:end + count])),)
+        return (TokenLookahead(end, tuple(int(x) for x in self.valid_ids[end:end + count])),)
 
     def get_prefix_cache_extra_identity(self, start: int, end: int) -> PrefixCacheExtraIdentity:
         count = self._seq_meta.prefix_cache_token_lookahead
@@ -936,7 +971,7 @@ class SchedulerSequence:
         extras = [extra for extra in set(extras) if extra.start < end and start < extra.end]
         return tuple(sorted(extras))
 
-    def clamp_prefix_cache_match_step(self, step: int):
+    def clamp_prefix_cache_match_step(self, step: int, *, block_size: int | None = None):
         """Clamp a prefix-cache match so forward never starts inside a span.
 
         Multimodal processors expect an image/video span to be consumed as a whole.  If a candidate cache hit would stop
@@ -949,11 +984,12 @@ class SchedulerSequence:
         if step <= 0:
             return step
 
+        block_size = self.block_size if block_size is None else block_size
         lookahead = self._seq_meta.prefix_cache_token_lookahead
         spans = [(max(0, span.start - lookahead), span.end) for span in self.prefix_cache.multimodal_spans]
         spans.extend((max(0, emb.start - lookahead), emb.end) for emb in self.history_embeddings.embeddings)
         if len(spans) == 0:
-            return (step // self.block_size) * self.block_size
+            return (step // block_size) * block_size
 
         clamped = step
         while clamped > 0:
@@ -961,7 +997,7 @@ class SchedulerSequence:
             for start, end in spans:
                 if start < next_step < end:
                     next_step = min(next_step, start)
-            next_step = (next_step // self.block_size) * self.block_size
+            next_step = (next_step // block_size) * block_size
             if next_step == clamped:
                 break
             clamped = next_step
@@ -983,21 +1019,22 @@ class SchedulerSequence:
         return not any(max(0, emb.start - lookahead) < step < emb.end
                        for emb in self.history_embeddings.embeddings)
 
-    def get_prefix_cache_max_match_step(self):
-        """Get the deepest effective prefix step allowed for a cache hit."""
-        block_size = self.block_size
-        max_step = self.clamp_prefix_cache_match_step(self.get_prefix_cache_max_candidate_step())
+    def get_prefix_cache_max_match_step(self, *, block_size: int | None = None):
+        """Clamp reuse and rewind whole cache pages."""
+        block_size = self.block_size if block_size is None else block_size
+        max_step = self.clamp_prefix_cache_match_step(self.get_prefix_cache_max_candidate_step(), block_size=block_size)
         recompute_blocks = max(0, self.prefix_cache.recompute_overlap.recompute_blocks)
         if recompute_blocks > 0:
             max_step = max(0, max_step - recompute_blocks * block_size)
-        return self.clamp_prefix_cache_match_step(max_step)
+        return self.clamp_prefix_cache_match_step(max_step, block_size=block_size)
 
     def record_event(
         self,
         event_type: EventType,
         timestamp: None | float = None,
+        value: int | None = None,
     ) -> None:
-        self.engine_events.append(EngineEvent.new_event(event_type, timestamp))
+        self.engine_events.append(EngineEvent.new_event(event_type, timestamp, value))
 
     def _update_embeddings(self, embeddings: list[InputEmbeddings]):
         """Update input embeddings."""
@@ -1014,12 +1051,42 @@ class SchedulerSequence:
         if multimodals is None:
             return
         multimodals = HistoryMultiModals.update_multimodals(multimodals, self.num_valid_ids)
-        if self._seq_meta.enable_prefix_caching or self._seq_meta.enable_mooncake_store:
-            self._update_prefix_cache_spans(multimodals)
+        # PD handoffs must bind image content even when prefix reuse is disabled.
+        if (self._seq_meta.enable_prefix_caching or self._seq_meta.enable_mooncake_store
+                or self.preserve_cache or self.migration_request is not None):
+            self.prefix_cache.multimodal_spans.extend(self._make_multimodal_spans(multimodals))
         self.history_multimodals.add_inputs(multimodals)
+        if self._seq_meta.use_mrope:
+            # Rebuild at the input boundary: old draft positions may overlap a new image.
+            self.history_mrope_pos_ids.resize(0)
 
-    def _update_prefix_cache_spans(self, multimodals: MultiModalInputs):
-        """Record multimodal span identities for future trie keying."""
+    def restore_pd_multimodals(self, token_ids, multimodals: MultiModalInputs):
+        """Attach the original prompt's media without appending a new turn or
+        resetting sampling."""
+        prompt_len = self.input_end_pos
+        if not np.array_equal(token_ids, self.valid_ids[:prompt_len]) or not multimodals:
+            raise ValueError('PD recompute inputs do not match the original prompt.')
+        expected_spans = self.prefix_cache.multimodal_spans
+        expected_delta = (int(self.history_mrope_pos_ids[prompt_len - 1].max()) + 1 - prompt_len
+                          if self._seq_meta.use_mrope else None)
+        actual_spans = self._make_multimodal_spans(multimodals)
+        if sorted(actual_spans) != sorted(expected_spans):
+            raise ValueError('PD recompute image content does not match Prefill.')
+        self.history_multimodals = HistoryMultiModals(multimodals)
+        if self._seq_meta.use_mrope:
+            self.history_mrope_pos_ids.resize(0)
+            self._update_mrope_pos_ids()
+            actual_delta = int(self.history_mrope_pos_ids[prompt_len - 1].max()) + 1 - prompt_len
+            if actual_delta != expected_delta:
+                raise ValueError('PD recompute positions do not match Prefill.')
+        self.pd_metadata_only = False
+        self.pd_decode_pending = False
+
+    @staticmethod
+    def _make_multimodal_spans(multimodals: MultiModalInputs):
+        """Describe media independently for cache keys and deferred-input
+        validation."""
+        spans = []
         for modal_datas in multimodals.values():
             for modal_data in modal_datas:
                 modality = modal_data.modality
@@ -1032,11 +1099,12 @@ class SchedulerSequence:
                     # defensive correctness if a processor omits it.
                     content_hash = make_multimodal_content_hash(modal_data.data, modal_data.meta,
                                                                 modal_data.mrope_pos_ids)
-                self.prefix_cache.multimodal_spans.append(
+                spans.append(
                     MultimodalSpan(start=modal_data.start,
                                    end=modal_data.end,
                                    modality=str(modality),
                                    content_hash=str(content_hash)))
+        return spans
 
     def _index_prefix_cache_spans(self):
         """Build the lazy block -> multimodal identity index.
@@ -1074,6 +1142,9 @@ class SchedulerSequence:
 
         if num_rope_pos == 0:
             next_pos = 0
+            if (self.migration_request is not None and self.migration_request.handoff is not None
+                    and self.history_multimodals.empty()):
+                next_pos = self.migration_request.handoff.mrope_position_delta or 0
         else:
             next_pos = self.history_mrope_pos_ids[-1].max() + 1
 
@@ -1115,6 +1186,9 @@ class SchedulerSequence:
             pos_ids.append(text_pos_ids[:, None].repeat(3, axis=1))
             pos_ids = np.concatenate(pos_ids, axis=0)
 
+        # Imported prompt positions are never executed. Only their final position anchors future decode positions.
+        if num_rope_pos == 0 and next_pos < 0:
+            np.maximum(pos_ids, 0, out=pos_ids)
         self.history_mrope_pos_ids.append(pos_ids)
 
     def update_token_ids(self,

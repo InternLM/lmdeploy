@@ -26,14 +26,16 @@ from .model_inputs import get_model_inputs_next_decoding, index_select_model_inp
 
 
 def step_sampling_delta(sampling_delta: SamplingInputsDelta,
-                         next_token_ids: torch.Tensor) -> SamplingInputsDelta:
-    """Advance sampling delta for one decode step."""
-    sampling_delta.num_ignore_eos = sampling_delta.num_ignore_eos - 1
+                         next_token_ids: torch.Tensor,
+                         random_offset_step: int | torch.Tensor = 1) -> SamplingInputsDelta:
+    """Advance the request's counter by committed outputs, never draft
+    width."""
+    sampling_delta.num_ignore_eos = sampling_delta.num_ignore_eos - random_offset_step
     if sampling_delta.random_offsets is not None:
-        sampling_delta.random_offsets += 1
+        sampling_delta.random_offsets += random_offset_step
     all_ids = sampling_delta.all_ids
     if all_ids is not None:
-        sampling_delta.all_ids = torch.cat([all_ids, next_token_ids[:, None]], 1)
+        sampling_delta.all_ids = torch.cat([all_ids, next_token_ids.reshape(all_ids.size(0), -1)], 1)
     # The scheduler builds the next step's sampling inputs before this step's
     # tokens are appended to the sequences, so keep generated ids on device.
     generated_ids = sampling_delta.generated_ids
@@ -59,9 +61,13 @@ def _merge_right_aligned(ids0: torch.Tensor | None, ids1: torch.Tensor | None, b
 def merge_sampling_delta(
     sampling_delta: SamplingInputsDelta,
     other: SamplingInputsDelta,
-    pad_token_id: int,
+    pad_token_id: int = 0,
 ) -> SamplingInputsDelta:
-    """Merge two sampling deltas by concatenation."""
+    """Merge two sampling deltas by concatenation.
+
+    ``pad_token_id`` pads ``generated_ids``: unlike ``all_ids`` they index into the logits, so the padding has to be a
+    valid token id.
+    """
     num_ignore_eos = torch.cat([sampling_delta.num_ignore_eos, other.num_ignore_eos], 0)
     random_offsets = torch.cat([sampling_delta.random_offsets, other.random_offsets], 0)
 
@@ -75,7 +81,7 @@ def merge_sampling_delta(
         max_len1 = 0 if all_ids1 is None else all_ids1.size(1)
         max_len = max(max_len0, max_len1)
         all_ids = torch.full((batch_size, max_len),
-                             pad_token_id,
+                             -1,
                              dtype=torch.int64,
                              device=num_ignore_eos.device)
         if all_ids0 is not None:
@@ -159,8 +165,13 @@ class ARStepInputs(StepInputs):
     ):
         """Add prefill result into accumulated decode state."""
         # convert prefill inputs → first decode step
-        inputs = get_model_inputs_next_decoding(
-            inputs, next_token_ids, max_q_seqlen=1, model_metas=model_metas, ssm_state_cursor=self.ssm_state_cursor)
+        if inputs.is_decoding:
+            # A migrated request's first forward is already decode.
+            inputs = inputs.step(next_token_ids, inputs.seq_length, ssm_state_cursor=self.ssm_state_cursor)
+            inputs.model_metas = model_metas
+        else:
+            inputs = get_model_inputs_next_decoding(
+                inputs, next_token_ids, max_q_seqlen=1, model_metas=model_metas, ssm_state_cursor=self.ssm_state_cursor)
 
         # advance sampling state
         stopping_criteria = stopping_criteria.clone()
@@ -175,8 +186,7 @@ class ARStepInputs(StepInputs):
             self.model_inputs = merge_model_inputs(self.model_inputs, inputs)
             self.extra_inputs = self.extra_inputs.merge(extra_inputs)
             self.stopping_criteria = self.stopping_criteria.merge(stopping_criteria)
-            self.sampling_delta = merge_sampling_delta(
-                self.sampling_delta, sampling_delta, self._pad_token_id)
+            self.sampling_delta = merge_sampling_delta(self.sampling_delta, sampling_delta, self._pad_token_id)
 
     def reindex(self, delta: ModelInputsDelta):
         """Shrink batch — keep only sequences at delta.indices."""

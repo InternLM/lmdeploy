@@ -12,6 +12,7 @@ from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.disagg.conn.protocol import MigrationRequest
 
 from .tokenizer import Tokenizer
+from .trace import PrefillMetrics
 from .utils import get_logger
 
 logger = get_logger('lmdeploy')
@@ -90,13 +91,16 @@ class GenerationConfig:
             nucleus sampling, where the model considers the results of the
             tokens with top_p probability mass
         top_k: An alternative to sampling with temperature, where
-            the model considers the top_k tokens with the highest probability
+            the model considers the top_k tokens with the highest probability.
+            Defaults to 0, which disables top-k filtering.
+            Set to 0 or -1 to disable top-k filtering; -1 is normalized to 0.
         min_p: Minimum token probability, which will be scaled by the
             probability of the most likely token. It must be a value between
             0 and 1. Typical values are in the 0.01-0.2 range, comparably
             selective as setting `top_p` in the 0.99-0.8 range (use the
             opposite of normal `top_p` values)
-        temperature: Sampling temperature
+        temperature: Sampling temperature. Defaults to 1.0, which leaves
+            the logits unscaled. Set to 0.8 to retain the previous default.
         repetition_penalty: Penalty to prevent the model from
             generating repeated words or phrases. A value larger than
             1 discourages repetition
@@ -121,6 +125,11 @@ class GenerationConfig:
             model-processed input after multimodal expansion. Rows are returned
             for tokens after this boundary. ``-1`` disables input logprobs
             while preserving generated-token logprobs.
+        logprob_extra_token_ids: Extra token ids whose logprobs are returned in
+            every input-logprob row, in addition to the target and top-k
+            entries. Requires ``logprob_start_len >= 0``. Useful for scoring a
+            fixed candidate set (e.g. answer symbols) at prompt positions.
+            PyTorch engine only.
         response_format: Generate responses according to given formatting.
             Examples:
 
@@ -169,6 +178,13 @@ class GenerationConfig:
                     }
                 }
 
+        return_routed_experts: Whether to return MoE routed expert indices.
+            Requires routed-expert collection in the PyTorch backend.
+        routed_experts_start_len: Absolute, zero-based start position of returned
+            routing rows in the current processed prompt. Defaults to 0 (full
+            history). Must be a non-negative integer no greater than the prompt
+            length. Only slices returned rows; does not limit prefix-cache
+            matching or internal routed-expert storage.
         logits_processors: Custom logit processors.
         repetition_ngram_size: The size of n-grams to consider for repetition early stop.
             Must be non-negative; values below 0 are treated as 0.
@@ -180,9 +196,9 @@ class GenerationConfig:
     max_new_tokens: int = 512
     do_sample: bool = False
     top_p: float = 1.0
-    top_k: int = 50
+    top_k: int = 0
     min_p: float = 0.0
-    temperature: float = 0.8
+    temperature: float = 1.0
     repetition_penalty: float = 1.0
     ignore_eos: bool = False
     random_seed: int = None
@@ -195,6 +211,7 @@ class GenerationConfig:
     spaces_between_special_tokens: bool = True
     logprobs: int = None
     logprob_start_len: int = -1
+    logprob_extra_token_ids: list[int] | None = None
     response_format: dict | None = None
     logits_processors: list[LogitsProcessor] | None = None
     output_logits: Literal['all', 'generation'] = None
@@ -207,10 +224,14 @@ class GenerationConfig:
     # for disaggregation
     with_cache: bool = False
     preserve_cache: bool = False
+    pd_prefill: bool = False
     migration_request: MigrationRequest | None = None
 
     # router replay
     return_routed_experts: bool = False
+    # Returned routing rows cover [start_len, prompt_tokens + output_tokens - 1).
+    # This does not limit prefix-cache matching or routed-expert storage.
+    routed_experts_start_len: int = 0
 
     # ngram, generation would stop if latest [size] tokens are repeated for [threshold] times
     repetition_ngram_size: int = 0
@@ -260,14 +281,23 @@ class GenerationConfig:
         """Check input validation."""
         assert type(self.n) is int and self.n > 0, 'n is not a positive integer'
         assert self.top_p >= 0 and self.top_p <= 1  # [0, 1]
-        assert self.top_k >= 0, 'top_k can not be a negative integer'
+        assert self.top_k >= -1, 'top_k must be -1, 0, or a positive integer'
+        if self.top_k == -1:
+            self.top_k = 0
         assert self.temperature >= 0 and self.temperature <= 2  # [0,2]
         assert 0 <= self.min_p <= 1, \
             f'min_p should be in range [0, 1], but found {self.min_p}'
+        if type(self.routed_experts_start_len) is not int or self.routed_experts_start_len < 0:
+            raise ValueError('routed_experts_start_len must be a non-negative integer')
         if self.logprob_start_len < -1:
             raise ValueError('logprob_start_len must be greater than or equal to -1')
         if self.logprob_start_len >= 0 and (self.logprobs is None or self.logprobs < 0):
             raise ValueError('logprobs must be non-negative when logprob_start_len is non-negative')
+        if self.logprob_extra_token_ids is not None:
+            if self.logprob_start_len < 0:
+                raise ValueError('logprob_extra_token_ids requires logprob_start_len >= 0')
+            if not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in self.logprob_extra_token_ids):
+                raise ValueError('logprob_extra_token_ids must be a list of non-negative ints')
         if self.repetition_ngram_size <= 0 or self.repetition_ngram_threshold <= 0:
             self.repetition_ngram_size = 0
             self.repetition_ngram_threshold = 0
@@ -448,6 +478,16 @@ class TurbomindEngineConfig:
             'invalid moe_a2a_backend'
 
 
+def validate_sm90_mega_moe_topology(dp: int, ep: int, tp: int, device_type: str | None, *,
+                                    moe_tp_size: int | None) -> None:
+    """Validate the requested or resolved SM90 MegaMoE topology."""
+    if device_type != 'cuda' or (dp, ep, tp) not in ((4, 4, 1), (8, 8, 1)):
+        raise ValueError('SM90 MegaMoE requires CUDA and either DP4 + EP4 + TP1 or DP8 + EP8 + TP1.')
+    # EP partitions whole routed experts. Their FP8 scales cannot be TP-sharded.
+    if moe_tp_size not in (None, 1):
+        raise ValueError('SM90 MegaMoE requires moe_tp_size=1 for unsharded routed experts.')
+
+
 @dataclass
 class PytorchEngineConfig:
     """PyTorch Engine Config.
@@ -494,15 +534,22 @@ class PytorchEngineConfig:
             prefix-cache checkpoints. 0 adds no extra slots, but SSM
             checkpoints may still borrow idle runtime state slots.
         prefix_cache_decode_state_interval: Token interval for SSM decode
-            state checkpoints. 0 disables decode-state checkpoint saves; prefill
-            and chunk checkpoints may still be saved. Keep 0 unless the workload
-            has long SSM decoding and repeated continuations that can reuse
-            decode checkpoints. Smaller positive values create more hit points
-            but use more checkpoint memory and copy work; larger values reduce
-            overhead but make decode-prefix hits less likely. Positive values
-            must be multiples of the cache block size.
+            checkpoints. With prefix_cache_decode_save_first, count from the
+            last successfully saved decode checkpoint; otherwise use absolute token positions.
+            0 disables periodic saves. Positive values must be multiples of the
+            actual cache block size, but need not be multiples of prefill_save_alignment.
+            Applies to local prefix caching and Mooncake Store.
+        prefix_cache_decode_save_first: Save at the first safe
+            prefill_save_alignment boundary at or after each prompt, once the
+            accepted decode history satisfies its dependencies. Defaults to
+            False. With interval 0, save only this first decode checkpoint.
+        prefix_cache_decode_store_last_only: Keep decode checkpoints local
+            during generation. On normal completion, try to save the latest
+            checkpoint and matching blocks through its boundary to Mooncake Store.
+            Requires the compact state layout.
         prefill_save_alignment: Token alignment for prefill state checkpoints,
-            shared by local prefix caching and Mooncake Store. Defaults to
+            also used for the first decode checkpoint with prefix_cache_decode_save_first.
+            Shared by local prefix caching and Mooncake Store. Defaults to
             1024 and must be a positive multiple of block_size. Only applies
             to models with linear-attention state caches; full-attention-only
             models ignore it. Intermediate aligned positions may be skipped.
@@ -513,6 +560,10 @@ class PytorchEngineConfig:
         mooncake_state_save_slots: Number of temporary hybrid state snapshots
             reserved for asynchronous Mooncake saves. Defaults to 8. A full
             snapshot pool skips the save without blocking inference.
+        enable_replayssm: Enable ReplaySSM for supported PyTorch CUDA Gated
+            DeltaNet and GLM-5.3 KDA models. Default False.
+        replayssm_buffer_len: ReplaySSM ring length. Supported values are 8,
+            16, and 32. Default 16.
         device_type: The inference device type, options ['cuda']
         eager_mode: Enable "eager" mode or not
         custom_module_map: nn module map customized by users. Once
@@ -520,6 +571,8 @@ class PytorchEngineConfig:
             substituted by the mapping ones
         download_dir: Directory to download and load the weights,
             default to the default cache directory of huggingface.
+        model_loader_extra_config: Run:ai S3 loader options (distributed,
+            concurrency, memory_limit). distributed=true shares reads across GPU ranks.
         revision: The specific model version to use.
             It can be a branch name, a tag name, or a commit id.
             If unspecified, will use the default version.
@@ -532,6 +585,12 @@ class PytorchEngineConfig:
             it to True if you want to update weights after create the pipeline
         enable_microbatch: enable microbatch for specified model
         enable_eplb: enable eplb for specified model
+        moe_backend: Routed MoE backend for GLM-5.3-Flash on SM90.
+            DeepGEMM MegaMoE supports TP1 with DP4 + EP4 or DP8 + EP8 on one node.
+            Keep moe_tp_size unset or set it to 1. All participating GPUs need
+            mutual CUDA peer access. DP4 was tested on four H200 GPUs (141 GB each).
+            It places 72 routed experts per GPU, twice as many as DP8. Size the KV
+            cache for the available memory.
         enable_metrics: enable metrics system
         role: role of engin, options: ['Hybrid', 'Prefill',
             'Decode']. Default to `EngineRole.Hybrid`.
@@ -552,6 +611,9 @@ class PytorchEngineConfig:
         dllm_denoising_steps: Dllm denoising steps.
         dllm_confidence_threshold: dllm unmasking threshold for
             dynamic unmasking.
+        communication_backend: ``nccl`` (default) uses native process-group collectives
+            unless a legacy communication optimization is explicitly enabled.
+            ``auto`` opts into eligible communication optimizations.
         kv_transfer_config: External KV-cache connector configuration. This is
             supported only by the PyTorch engine. ``None`` disables external
             KV-cache transfer.
@@ -580,13 +642,18 @@ class PytorchEngineConfig:
     enable_prefix_caching: bool = False
     prefix_cache_state_budget: int = 0
     prefix_cache_decode_state_interval: int = 0
+    prefix_cache_decode_save_first: bool = False
+    prefix_cache_decode_store_last_only: bool = field(default=False, kw_only=True)
     prefill_save_alignment: int = 1024
     prefill_save_last_only: bool = False
     mooncake_state_save_slots: int = 8
+    enable_replayssm: bool = False
+    replayssm_buffer_len: int = 16
     device_type: str = 'cuda'
     eager_mode: bool = False
     custom_module_map: dict[str, str] = None
     download_dir: str = None
+    model_loader_extra_config: dict[str, Any] | None = field(default=None, kw_only=True)
     revision: str = None
     quant_policy: QuantPolicy = QuantPolicy.NONE
     distributed_executor_backend: str = None
@@ -614,15 +681,22 @@ class PytorchEngineConfig:
     migration_backend: MigrationBackend = MigrationBackend.DLSlime
     kv_transfer_config: KVTransferConfig | dict[str, Any] | None = None
     piecewise_cudagraph_max_tokens: int | None = None
+    communication_backend: Literal['nccl', 'auto'] = 'nccl'
+    moe_backend: Literal['default', 'deepgemm_mega_moe'] = 'default'
 
     def __post_init__(self):
         """Check input validation."""
+        if self.moe_backend not in ('default', 'deepgemm_mega_moe'):
+            raise ValueError(f'Unsupported PyTorch MoE backend: {self.moe_backend!r}.')
+        if self.moe_backend != 'default':
+            validate_sm90_mega_moe_topology(self.dp, self.ep, self.tp, self.device_type,
+                                            moe_tp_size=self.moe_tp_size)
         if self.kernel_block_size == -1:
             self.kernel_block_size = self.block_size
         assert self.dtype in ['auto', 'float16', 'bfloat16']
         assert self.tp >= 1, 'invalid tp'
         assert self.dcp >= 1, 'invalid dcp'
-        assert self.tp % self.dcp == 0, 'tp must be divisible by dcp'
+        # DistConfig checks DCP divisibility once the attention TP size is known.
         if self.dcp > 1:
             assert self.device_type == 'cuda', 'DCP requires CUDA'
             assert self.kv_transfer_config is None, 'DCP does not support KV-cache connectors'
@@ -640,6 +714,10 @@ class PytorchEngineConfig:
         assert self.prefix_cache_decode_state_interval >= 0, 'invalid prefix_cache_decode_state_interval'
         assert self.prefill_save_alignment > 0, 'invalid prefill_save_alignment'
         assert self.mooncake_state_save_slots > 0, 'invalid mooncake_state_save_slots'
+        assert self.replayssm_buffer_len in (8, 16, 32), \
+            'replayssm_buffer_len must be one of 8, 16, or 32'
+        if self.enable_replayssm:
+            assert self.device_type == 'cuda', 'ReplaySSM is supported only on CUDA'
         try:
             self.quant_policy = QuantPolicy(self.quant_policy)
         except ValueError as e:
@@ -668,7 +746,8 @@ class PytorchEngineConfig:
             self.kv_transfer_config = KVTransferConfig(**self.kv_transfer_config)
         elif self.kv_transfer_config is not None and not isinstance(self.kv_transfer_config, KVTransferConfig):
             raise TypeError('kv_transfer_config must be a KVTransferConfig, dict, or None')
-
+        if self.communication_backend not in ('nccl', 'auto'):
+            raise ValueError('communication_backend must be nccl or auto')
 
 class ResponseType(enum.Enum):
     """Response type."""
@@ -794,6 +873,13 @@ class EventType(enum.IntEnum):
     QUEUED = 1
     SCHEDULED = 2
     PREEMPTED = 3  # FIXME, currently ignored for simplicity
+    KV_LOAD_STARTED = 4
+    KV_LOAD_FINISHED = 5
+    KV_LOAD_FAILED = 6
+    KV_LOOKUP_STARTED = 7
+    KV_LOOKUP_FINISHED = 8
+    KV_LOAD_CANCELLED = 9
+    KV_LOOKUP_CANCELLED = 10
 
 
 # modified from https://github.com/vllm-project/vllm/blob/main/vllm/v1/engine/__init__.py
@@ -807,13 +893,15 @@ class EngineEvent:
     """
     type: EventType
     timestamp: float
+    value: int | None = None
 
     @classmethod
-    def new_event(cls, event_type: EventType, timestamp: float | None = None) -> 'EngineEvent':
+    def new_event(cls, event_type: EventType, timestamp: float | None = None,
+                  value: int | None = None) -> 'EngineEvent':
         # Timestamps MUST use wall-clock time (time.time()) to maintain consistency
         # between csrc(std::chrono::system_clock) and python
         timestamp = time.time() if timestamp is None else timestamp
-        return cls(event_type, timestamp)
+        return cls(event_type, timestamp, value)
 
 
 @dataclass
@@ -828,6 +916,16 @@ class ScheduleMetrics:
     external_prefix_cache_hit_rate: float | None = None
     external_prefix_cache_queries: int = 0
     external_prefix_cache_hits: int = 0
+    # Cumulative number of prefix-cache blocks evicted so far (monotonic total).
+    num_evicted_blocks: int = 0
+    external_prefix_cache_loaded_tokens: int = 0
+    external_prefix_cache_load_failures: int = 0
+    external_prefix_cache_save_failures: int = 0
+
+    # PD receive states are subsets of waiting_seqs, not additional requests.
+    pd_queued_seqs: int = 0
+    pd_receiving_seqs: int = 0
+    pd_ready_seqs: int = 0
 
 
 @dataclass
@@ -837,11 +935,16 @@ class RequestMetrics:
     Attributes:
         token_timestamp: A wall-clock time when a token is generated.
         engine_events: list of engine events during inference.
+        first_token_timestamp: First native output time, preserved across output coalescing.
     """
     token_timestamp: float = 0.0
     engine_events: list[EngineEvent] = field(default_factory=list)
     spec_info: dict[str, Any] | None = None
     cached_tokens: int = 0
+    first_token_timestamp: float = 0.0
+    # Keep absent summaries out of per-token pickle payloads. The first API
+    # read after an accepted prefill attaches the summary only once.
+    prefill: PrefillMetrics | None = field(default=None, init=False)
 
 
 @dataclass
@@ -866,9 +969,14 @@ class EngineOutput:
     logits: torch.Tensor = None
     last_hidden_state: torch.Tensor = None
     cache_block_ids: list[int] | None = None
+    pd_handoff: dict | None = None
     req_metrics: RequestMetrics | None = None
     routed_experts: torch.Tensor = None
     ce_loss: float = None
+    # Internal request to materialize a PD prompt for this sequence before recomputation.
+    input_multimodals_request: int | None = None
+    # Original engine error detail, retained for server-side diagnostics.
+    error_msg: str = ''
 
 
 @dataclass
@@ -882,9 +990,21 @@ class VisionConfig:
         thread_safe: Specifies whether the engine instance is
             thread-safe. Please set it to True when using the pipeline
             in a multi-threaded environment.
+        image_cache_max_bytes: Per-frontend-process budget for supported image
+            preprocessing caches. Zero disables reuse. Currently used by GLM-5.
+            None uses ``LMDEPLOY_IMAGE_CACHE_MAX_BYTES`` set before startup,
+            which defaults to 4 GiB. Explicit values override the environment.
+            This limits retained cache entries, not in-flight request memory.
+            Cached images are also limited to 256 entries or one quarter of
+            the process FD soft limit, whichever is smaller.
     """
     max_batch_size: int = 1
     thread_safe: bool = False
+    image_cache_max_bytes: int | None = None
+
+    def __post_init__(self):
+        if self.image_cache_max_bytes is not None and self.image_cache_max_bytes < 0:
+            raise ValueError('image_cache_max_bytes must be non-negative')
 
 
 @dataclass
@@ -898,23 +1018,14 @@ class SpeculativeConfig:
         dflash_block_size: DFlash query/verify window length. When set, this
             DFlash-specific value overrides ``num_speculative_tokens`` using
             ``num_speculative_tokens = dflash_block_size - 1``.
-        disable_prefix_cache_block_drop: Reuse the trailing prefix-cache block
-            for autoregressive MTP/EAGLE methods. Its boundary draft KV may depend on a different
-            following token, which can affect acceptance rates. Target-model
-            verification remains enabled. For hybrid Mooncake Store, this can
-            avoid rewinding to an earlier linear-attention state checkpoint.
-            DFlash and DSpark are not supported.
     """
     method: str
     model: str = ''
     num_speculative_tokens: int = 1
     dflash_block_size: int | None = None
-    disable_prefix_cache_block_drop: bool = False
 
     def __post_init__(self):
         """Validate method-specific options and resolve the draft window."""
-        if self.disable_prefix_cache_block_drop and self.method in ('dflash', 'dspark'):
-            raise ValueError(f'disable_prefix_cache_block_drop is not supported for {self.method}.')
         if self.dflash_block_size is not None:
             if self.method != 'dflash':
                 raise ValueError('dflash_block_size is supported only when method="dflash".')

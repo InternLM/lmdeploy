@@ -180,7 +180,7 @@ def quant_fp8(A: Tensor,
     M, K = A.shape
     assert K % group_size == 0
     num_groups = K // group_size
-    out = torch.empty_like(A, dtype=dtype)
+    out = torch.empty_like(A, dtype=dtype, memory_format=torch.contiguous_format)
     if trans_scale:
         # Keep M logically contiguous while padding the physical K-block pitch
         # to the 16-byte alignment required by Hopper TMA descriptors.

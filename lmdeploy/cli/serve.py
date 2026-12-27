@@ -1,16 +1,29 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import json
+
 from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
-from lmdeploy.utils import get_max_batch_size
+from lmdeploy.utils import configure_runai_streamer, get_max_batch_size, is_runai_model
 
 from .cli import CLI
 from .utils import (
     ArgumentHelper,
     DefaultsAndTypesHelpFormatter,
-    convert_args,
     get_chat_template,
     get_lora_adapters,
     get_speculative_config,
 )
+
+
+def validate_runai_cli_model(args) -> bool:
+    """Reject unsupported loader/backend combinations before model download."""
+    is_s3_model = is_runai_model(args.model_path)
+    if args.load_format == 'runai_streamer' and not is_s3_model:
+        raise ValueError('--load-format runai_streamer currently requires an s3:// model path.')
+    if args.model_loader_extra_config is not None and not is_s3_model:
+        raise ValueError('--model-loader-extra-config requires an s3:// model path.')
+    if is_s3_model and args.backend == 'turbomind':
+        raise ValueError('S3 model paths are supported only by the PyTorch engine; remove --backend turbomind.')
+    return is_s3_model
 
 
 class SubCliServe:
@@ -50,6 +63,11 @@ class SubCliServe:
                             help='Server port. Effective default is 23333 when unset. '
                             'In DP mode with --proxy-url, ports are auto-selected unless '
                             'this flag is explicitly set.')
+        parser.add_argument('--monitoring-port',
+                            type=int,
+                            default=None,
+                            help='Optional dedicated port for /health and /metrics on a separate thread. '
+                            'In PyTorch DP mode, each local rank uses this port plus its local rank index.')
         parser.add_argument('--allow-origins',
                             nargs='+',
                             type=str,
@@ -66,7 +84,8 @@ class SubCliServe:
                             type=str,
                             default=['*'],
                             help='A list of allowed http headers for cors')
-        parser.add_argument('--proxy-url', type=str, default=None, help='The proxy url for api server.')
+        parser.add_argument('--proxy-url', type=str, default=None,
+                            help='The LMDeploy Router URL for API server registration.')
         parser.add_argument('--max-concurrent-requests',
                             type=int,
                             default=None,
@@ -80,6 +99,17 @@ class SubCliServe:
                             type=str,
                             default=None,
                             help='Exact hostnames allowed for HTTP(S) media URLs.')
+        parser.add_argument('--task',
+                            choices=['intern-decision'],
+                            default=None,
+                            help='Enable Intern-Decision scoring on the PyTorch backend. '
+                            'Resolve calibration from an explicit override, checkpoint metadata, '
+                            'or a known model path; otherwise fail startup.')
+        parser.add_argument('--decision-temperature',
+                            type=float,
+                            default=None,
+                            help='Finite positive decision calibration temperature. Requires --task intern-decision '
+                            'and overrides checkpoint metadata and known model-path calibration.')
         # common args
         ArgumentHelper.backend(parser)
         ArgumentHelper.log_level(parser)
@@ -105,6 +135,12 @@ class SubCliServe:
 
         # pytorch engine args
         pt_group = parser.add_argument_group('PyTorch engine arguments')
+        pt_group.add_argument('--load-format', choices=['auto', 'runai_streamer'], default='auto',
+                              help='auto loads local weights from disk and selects Run:ai for S3 paths; '
+                              'runai_streamer requires an S3 safetensors model.')
+        pt_group.add_argument('--model-loader-extra-config', type=json.loads, default=None,
+                              help='Run:ai options: concurrency, memory_limit (JSON object). '
+                              'distributed=true uses Run:ai GPU rank sharing.')
 
         ArgumentHelper.adapters(pt_group)
         ArgumentHelper.device(pt_group)
@@ -120,9 +156,13 @@ class SubCliServe:
         ArgumentHelper.kernel_block_size(pt_group)
         ArgumentHelper.prefix_cache_state_budget(pt_group)
         ArgumentHelper.prefix_cache_decode_state_interval(pt_group)
+        ArgumentHelper.prefix_cache_decode_save_first(pt_group)
+        ArgumentHelper.prefix_cache_decode_store_last_only(pt_group)
         ArgumentHelper.prefill_save_alignment(pt_group)
         ArgumentHelper.prefill_save_last_only(pt_group)
         ArgumentHelper.mooncake_state_save_slots(pt_group)
+        ArgumentHelper.enable_replayssm(pt_group)
+        ArgumentHelper.replayssm_buffer_len(pt_group)
 
         # common engine args
         language_model_only = ArgumentHelper.language_model_only(pt_group)
@@ -144,10 +184,18 @@ class SubCliServe:
         ArgumentHelper.dcp(pt_group)
         ArgumentHelper.enable_microbatch(pt_group)
         ArgumentHelper.enable_eplb(pt_group)
+        pt_group.add_argument('--moe-backend',
+                              choices=['default', 'deepgemm_mega_moe'],
+                              default='default',
+                              help='Routed MoE backend for GLM-5.3-Flash on a single SM90 node. '
+                                   'DeepGEMM MegaMoE requires TP1 with DP4 + EP4 or DP8 + EP8 and mutual CUDA '
+                                   'peer access. DP4 was tested on four 141 GB H200 GPUs. Adjust the KV cache '
+                                   'budget for the larger expert shards.')
         ArgumentHelper.role(pt_group)
         ArgumentHelper.migration_backend(pt_group)
         ArgumentHelper.cudagraph_capture_batch_sizes(pt_group)
         ArgumentHelper.piecewise_cudagraph_max_tokens(pt_group)
+        ArgumentHelper.communication_backend(pt_group)
         # multi-node serving args
         node_rank_act = ArgumentHelper.node_rank(pt_group)
         num_nodes_act = ArgumentHelper.num_nodes(pt_group)
@@ -192,53 +240,19 @@ class SubCliServe:
         ArgumentHelper.kv_transfer_config(pt_group)
 
     @staticmethod
-    def add_parser_proxy():
-        """Add parser for proxy server command."""
-        parser = SubCliServe.subparsers.add_parser('proxy',
-                                                   formatter_class=DefaultsAndTypesHelpFormatter,
-                                                   description=SubCliServe.proxy.__doc__,
-                                                   help=SubCliServe.proxy.__doc__)
-        parser.set_defaults(run=SubCliServe.proxy)
-        parser.add_argument('--server-name', type=str, default='0.0.0.0', help='Host ip for proxy serving')
-        parser.add_argument('--server-port', type=int, default=8000, help='Server port of the proxy')
-        parser.add_argument('--serving-strategy',
-                            type=str,
-                            choices=['Hybrid', 'DistServe'],
-                            default='Hybrid',
-                            help='the strategy to serve, Hybrid for colocating Prefill and Decode'
-                            'workloads into same engine, DistServe for Prefill-Decode Disaggregation')
-        parser.add_argument('--dummy-prefill', action='store_true', help='dummy prefill for performance profiler')
-        parser.add_argument('--routing-strategy',
-                            type=str,
-                            choices=['random', 'min_expected_latency', 'min_observed_latency'],
-                            default='min_expected_latency',
-                            help='the strategy to dispatch requests to nodes')
-        parser.add_argument('--disable-cache-status',
-                            action='store_true',
-                            help='Whether to disable cache status of the '
-                            'proxy. If set, the proxy will forget the status '
-                            'of the previous time')
-
-        # For Disaggregation
-        parser.add_argument('--migration-protocol',
-                            type=str,
-                            choices=['RDMA', 'NVLINK'],
-                            default='RDMA',
-                            help='transport protocol of KV migration')
-        parser.add_argument('--link-type', type=str, choices=['RoCE', 'IB'], default='RoCE', help='RDMA Link Type')
-        parser.add_argument('--disable-gdr', action='store_true', help='with GPU Direct Memory Access')
-        ArgumentHelper.api_keys(parser)
-        ArgumentHelper.ssl(parser)
-        ArgumentHelper.log_level(parser)
-
-    @staticmethod
     def api_server(args):
         """Serve LLMs with restful api using fastapi."""
         from lmdeploy.archs import autoget_backend
 
         max_batch_size = args.max_batch_size if args.max_batch_size \
             else get_max_batch_size(args.device)
-        backend = args.backend
+        is_s3_model = validate_runai_cli_model(args)
+        if is_s3_model:
+            configure_runai_streamer({} if args.model_loader_extra_config is None else args.model_loader_extra_config)
+        backend = 'pytorch' if is_s3_model else args.backend
+        if args.task is not None:
+            # task protocols score through input logprobs, which only the PyTorch engine provides
+            backend = 'pytorch'
         if backend != 'pytorch':
             # set auto backend mode
             backend = autoget_backend(args.model_path, trust_remote_code=args.trust_remote_code)
@@ -247,6 +261,10 @@ class SubCliServe:
         if kv_transfer_config is not None and backend != 'pytorch':
             raise ValueError('--kv-transfer-config is supported only by the PyTorch engine; '
                              'set --backend pytorch to enable a KV connector')
+
+        moe_backend = getattr(args, 'moe_backend', 'default')
+        if moe_backend != 'default' and (backend != 'pytorch' or args.nnodes != 1):
+            raise ValueError('--moe-backend requires the PyTorch engine on a single node.')
 
         if backend == 'pytorch':
             from lmdeploy.messages import PytorchEngineConfig
@@ -267,9 +285,13 @@ class SubCliServe:
                 enable_prefix_caching=args.enable_prefix_caching,
                 prefix_cache_state_budget=args.prefix_cache_state_budget,
                 prefix_cache_decode_state_interval=args.prefix_cache_decode_state_interval,
+                prefix_cache_decode_save_first=args.prefix_cache_decode_save_first,
+                prefix_cache_decode_store_last_only=args.prefix_cache_decode_store_last_only,
                 prefill_save_alignment=args.prefill_save_alignment,
                 prefill_save_last_only=args.prefill_save_last_only,
                 mooncake_state_save_slots=args.mooncake_state_save_slots,
+                enable_replayssm=args.enable_replayssm,
+                replayssm_buffer_len=args.replayssm_buffer_len,
                 device_type=args.device,
                 quant_policy=args.quant_policy,
                 eager_mode=args.eager_mode,
@@ -279,6 +301,7 @@ class SubCliServe:
                 cudagraph_capture_batch_sizes=args.cudagraph_capture_batch_sizes,
                 enable_microbatch=args.enable_microbatch,
                 enable_eplb=args.enable_eplb,
+                moe_backend=moe_backend,
                 enable_metrics=not args.disable_metrics,
                 role=EngineRole[args.role],
                 migration_backend=MigrationBackend[args.migration_backend],
@@ -292,7 +315,10 @@ class SubCliServe:
                 dllm_confidence_threshold=args.dllm_confidence_threshold,
                 enable_return_routed_experts=args.enable_return_routed_experts,
                 distributed_executor_backend=args.distributed_executor_backend,
+                download_dir=args.download_dir,
+                model_loader_extra_config=args.model_loader_extra_config,
                 kv_transfer_config=kv_transfer_config,
+                communication_backend=args.communication_backend,
             )
         else:
             from lmdeploy.messages import TurbomindEngineConfig
@@ -338,6 +364,7 @@ class SubCliServe:
                 vision_config=vision_config,
                 server_name=args.server_name,
                 server_port=args.server_port if args.server_port is not None else 23333,
+                monitoring_port=args.monitoring_port,
                 allow_origins=args.allow_origins,
                 allow_credentials=args.allow_credentials,
                 allow_methods=args.allow_methods,
@@ -357,6 +384,8 @@ class SubCliServe:
                 speculative_config=speculative_config,
                 allowed_media_domains=args.allowed_media_domains,
                 generation_config=args.generation_config,
+                task=args.task,
+                decision_temperature=args.decision_temperature,
             )
         else:
             from lmdeploy.serve.openai.launch_server import launch_server
@@ -372,6 +401,7 @@ class SubCliServe:
                 vision_config=vision_config,
                 server_name=args.server_name,
                 server_port=args.server_port,
+                monitoring_port=args.monitoring_port,
                 allow_origins=args.allow_origins,
                 allow_credentials=args.allow_credentials,
                 allow_methods=args.allow_methods,
@@ -391,16 +421,10 @@ class SubCliServe:
                 speculative_config=speculative_config,
                 allowed_media_domains=args.allowed_media_domains,
                 generation_config=args.generation_config,
+                task=args.task,
+                decision_temperature=args.decision_temperature,
             )
-
-    @staticmethod
-    def proxy(args):
-        """Proxy server that manages distributed api_server nodes."""
-        from lmdeploy.serve.proxy.proxy import proxy
-        kwargs = convert_args(args)
-        proxy(**kwargs)
 
     @staticmethod
     def add_parsers():
         SubCliServe.add_parser_api_server()
-        SubCliServe.add_parser_proxy()

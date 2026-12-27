@@ -176,8 +176,11 @@ class ChatCompletionRequest(BaseModel):
     temperature: float | None = None
     top_p: float | None = None
     tools: list[Tool] | None = Field(default=None, examples=[None])
-    tool_choice: ToolChoice | AllowedToolChoice | Literal[
-        'auto', 'required', 'none'] = Field(default='auto', examples=['none'])
+    tool_choice: ToolChoice | AllowedToolChoice | Literal['auto', 'required', 'none'] = Field(
+        default_factory=lambda data: 'auto' if data.get('tools') else 'none',
+        examples=['none'],
+        description='Defaults to auto when tools are present, otherwise none.',
+    )
     parallel_tool_calls: bool | None = True
     logprobs: bool | None = False
     top_logprobs: int | None = None
@@ -194,7 +197,11 @@ class ChatCompletionRequest(BaseModel):
         examples=[None],
         deprecated='max_tokens is deprecated in favor of the max_completion_tokens field',
     )
-    stop: str | list[str] | None = Field(default=None, examples=[None])
+    stop: str | list[str] | None = Field(
+        default=None,
+        description=('Single-token stop strings are handled by the engine. The GLM token-ID chat parser also '
+                     'supports multi-token stops in assistant content.'),
+        examples=[None])
 
     stream: bool | None = False
     stream_options: StreamOptions | None = Field(default=None, examples=[None])
@@ -204,7 +211,7 @@ class ChatCompletionRequest(BaseModel):
     reasoning_effort: Literal['low', 'medium', 'high', 'max'] | None = None
     response_format: ResponseFormat | None = Field(default=None, examples=[None])
     # additional argument of lmdeploy
-    repetition_penalty: float | None = None
+    repetition_penalty: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     repetition_ngram_size: int = Field(default=0, ge=0)
     repetition_ngram_threshold: int = Field(default=0, ge=0)
     session_id: int | None = -1
@@ -219,7 +226,12 @@ class ChatCompletionRequest(BaseModel):
         default=None,
         validation_alias=AliasChoices('enable_thinking', AliasPath('extra_body', 'enable_thinking')),
     )
-    return_token_ids: bool | None = False
+    return_token_ids: bool | None = Field(
+        default=False,
+        validation_alias=AliasChoices('return_token_ids', AliasPath('extra_body', 'return_token_ids')),
+        description=('Return prompt_token_ids and generated output_ids. Streaming includes the complete prompt IDs '
+                     'on each choice\'s first chunk and incremental output IDs on each chunk.'),
+    )
     return_prompt_text: bool = Field(
         default=False,
         validation_alias=AliasChoices('return_prompt_text', AliasPath('extra_body', 'return_prompt_text')),
@@ -252,6 +264,7 @@ class ChatCompletionRequest(BaseModel):
         description=('Token IDs as input. Only used when messages is empty. '
                      'Mutually exclusive with non-empty messages.'),
     )
+    image_tokens_expanded: bool = Field(default=False, strict=True)
     image_data: ImageDataFormat | None = Field(
         default=None,
         examples=[None],
@@ -262,6 +275,11 @@ class ChatCompletionRequest(BaseModel):
     return_routed_experts: bool | None = Field(
         default=False,
         description=('Whether to return MoE routed expert indices in the response.'),
+    )
+    routed_experts_start_len: int = Field(
+        default=0, ge=0, strict=True,
+        validation_alias=AliasChoices('routed_experts_start_len', AliasPath('extra_body', 'routed_experts_start_len')),
+        description='Absolute start position of returned routing rows; does not limit prefix caching.',
     )
 
 
@@ -339,6 +357,7 @@ class ChatCompletionResponse(BaseModel):
     created: int = Field(default_factory=lambda: int(time.time()))
     model: str
     choices: list[ChatCompletionResponseChoice]
+    prompt_token_ids: list[int] | None = None
     usage: UsageInfo
     # OpenAI shape placeholder. Request-side tier scheduling is not implemented;
     # the response reports ``None`` until scheduling is added.
@@ -384,6 +403,7 @@ class ChatCompletionStreamResponse(BaseModel):
     created: int = Field(default_factory=lambda: int(time.time()))
     model: str
     choices: list[ChatCompletionResponseStreamChoice]
+    prompt_token_ids: list[int] | None = None
     usage: UsageInfo | None = None
 
 
@@ -415,7 +435,7 @@ class CompletionRequest(BaseModel):
     frequency_penalty: float | None = 0.0
     user: str | None = None
     # additional argument of lmdeploy
-    repetition_penalty: float | None = None
+    repetition_penalty: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     repetition_ngram_size: int = Field(default=0, ge=0)
     repetition_ngram_threshold: int = Field(default=0, ge=0)
     session_id: int | None = -1
@@ -549,11 +569,13 @@ class UpdateParamsRequest(BaseModel):
     serialized_named_tensors: str | list[str] | dict
     load_format: str | None = None  # 'flattened_bucket' or None
     finished: bool = False
+    weight_version: str | None = Field(default=None, min_length=1)
 
 
 class UpdateWeightsFromIPCRequest(BaseModel):
     """Receive checkpoint-engine CUDA IPC handles keyed by device UUID."""
     zmq_handles: dict[str, str]
+    weight_version: str | None = Field(default=None, min_length=1)
 
 
 class UpdateWeightsFromIPCStatus(BaseModel):
@@ -590,6 +612,9 @@ class UpdateWeightsFromDistributedRequest(BaseModel):
     load_format: str | None = None  # 'flattened_bucket' or None
     finished: bool = False  # trigger mod.update_weights() finalization when True
 
+    # The trainer can already be broadcasting. Validate after receiving the bucket.
+    weight_version: str | None = None
+
 
 class DestroyWeightsUpdateGroupRequest(BaseModel):
     """Tear down a previously initialized weights-update process group."""
@@ -601,6 +626,7 @@ class GenerateReqInput(BaseModel):
     session_id: int | None = -1
     prompt: str | None = None
     input_ids: list[int] | None = None
+    image_tokens_expanded: bool = Field(default=False, strict=True)
     image_data: ImageDataFormat | None = None
     return_logprob: bool | None = None
     top_logprobs_num: int | None = None
@@ -610,7 +636,7 @@ class GenerateReqInput(BaseModel):
     stop_token_ids: list[int] | None = None
     stream: bool | None = False
     temperature: float | None = None
-    repetition_penalty: float | None = None
+    repetition_penalty: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     ignore_eos: bool | None = False
     top_p: float | None = None
     top_k: int | None = None
@@ -619,6 +645,7 @@ class GenerateReqInput(BaseModel):
     spaces_between_special_tokens: bool | None = True
     include_stop_str_in_output: bool | None = False
     return_routed_experts: bool | None = False
+    routed_experts_start_len: int = Field(default=0, ge=0, strict=True)
     repetition_ngram_size: int = Field(default=0, ge=0)
     repetition_ngram_threshold: int = Field(default=0, ge=0)
     # kwargs for media IO
@@ -649,6 +676,11 @@ class GenerateReqOutput(BaseModel):
     text: str
     output_ids: list[int]
     meta_info: GenerateReqMetaOutput
+    prompt_token_ids: list[int] | None = None
+
+    def to_wire_json(self) -> str:
+        # Exclude only the absent extension; serialize large scoring arrays directly to JSON.
+        return self.model_dump_json(exclude={'prompt_token_ids'} if self.prompt_token_ids is None else None)
 
 
 class AbortRequest(BaseModel):

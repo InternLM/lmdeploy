@@ -48,6 +48,9 @@ class BlockCacheCopy(ABC):
 class CacheBackend(ABC):
     """Build backend-specific cache layouts and local primitives."""
 
+    # Requires both get_decode_save_mask and copy_decode_slots.
+    supports_decode_snapshots = False
+
     @classmethod
     @abstractmethod
     def build_block_layout(cls, tensor_specs, num_layers: int):
@@ -66,3 +69,17 @@ class CacheBackend(ABC):
                          pages_per_block: int) -> BlockCacheCopy:
         """Build the local logical-block copy primitive."""
         raise NotImplementedError
+
+    @staticmethod
+    def get_decode_save_mask(plan: torch.Tensor, history: torch.Tensor, query_lengths: torch.Tensor,
+                             tokens: torch.Tensor, stop_pos: torch.Tensor, *, is_decoding: bool,
+                             lookahead: int) -> torch.Tensor:
+        """Check retained state boundaries against accepted output on
+        device."""
+        raise NotImplementedError('This cache backend does not support decode snapshots.')
+
+    @staticmethod
+    def copy_decode_slots(slot_tensors: tuple[tuple[torch.Tensor, int], ...],
+                          plan: torch.Tensor, copy_mask: torch.Tensor) -> None:
+        """Copy selected state slots on the forward stream."""
+        raise NotImplementedError('This cache backend does not support decode snapshots.')

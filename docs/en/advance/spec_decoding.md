@@ -6,6 +6,10 @@ Speculative decoding is an optimization technique that introcude a lightweight d
 This is an experimental feature in lmdeploy.
 :::
 
+On the PyTorch CUDA backend, `GenerationConfig.random_seed` (or `seed` in the OpenAI API) controls draft acceptance, rejected-token recovery, and bonus-token sampling. Random numbers are tied to each request's seed and token position, independently of other requests. Repeating the same seed reproduces sampling when logits and draft tokens are identical; changes in batching, hardware, or model computation can still change the output. Enabling speculative decoding does not guarantee the same token sequence as ordinary autoregressive decoding with the same seed.
+
+For input scoring (`logprob_start_len >= 0`), run without speculative decoding.
+
 ## Examples
 
 Here are some examples.
@@ -106,6 +110,8 @@ deepseek-ai/DeepSeek-V3 \
 
 ### DFlash
 
+DFlash supports DP/EP parallel inference.
+
 For DFlash, the block size is the complete draft query/target verification
 window. It includes one current target token, so a block size of 8 proposes
 seven new draft tokens. The block size must not exceed the maximum declared by
@@ -144,6 +150,178 @@ Qwen/Qwen3.5-35B-A3B \
 When a DFlash block size is provided, it overrides
 `--speculative-num-draft-tokens` by setting the number of newly proposed
 tokens to `block_size - 1`.
+
+### DSpark
+
+DSpark uses a parallel DFlash-style draft backbone followed by a lightweight
+left-to-right Markov correction. The first LMDeploy implementation uses a
+fixed verification window. Draft proposals are deterministic, while target
+verification supports both greedy and non-greedy sampling through the common
+rejection sampler. Qwen3.5 and GLM-5.3-Flash use separate DSpark draft checkpoints.
+For GLM-5.3-Flash, set the target to `zai-org/GLM-5.3-Flash` and the draft to
+`RedHatAI/GLM-5.3-Flash-speculator.dspark` with up to 8 speculative tokens.
+
+```python
+from lmdeploy import PytorchEngineConfig, pipeline
+from lmdeploy.messages import SpeculativeConfig
+
+def main():
+    model = 'Qwen/Qwen3.5-35B-A3B'
+    pipe = pipeline(
+        model,
+        backend_config=PytorchEngineConfig(tp=2),
+        speculative_config=SpeculativeConfig(
+            method='dspark',
+            model='jinzex/Qwen3.5-35B-A3B-DSpark',
+            num_speculative_tokens=3,
+        ),
+    )
+
+
+if __name__ == '__main__':
+    main()
+```
+
+```shell
+lmdeploy serve api_server Qwen/Qwen3.5-35B-A3B \
+  --backend pytorch \
+  --tp 2 \
+  --speculative-algorithm dspark \
+  --speculative-draft-model jinzex/Qwen3.5-35B-A3B-DSpark \
+  --speculative-num-draft-tokens 3
+```
+
+DSpark enables CUDA Graph by default and supports DP/EP parallel inference.
+Qwen3.5 with a `Qwen3DSparkModel` draft also supports local prefix caching, including with DP/EP.
+
+Local DSpark prefix caching reuses aligned prefill checkpoints only. Enable it with
+`enable_prefix_caching=True` (or `--enable-prefix-caching`) and use
+`prefix_cache_state_budget` to reserve additional checkpoint capacity.
+
+DSpark supports Mooncake Store with EP > 1 when the target and draft KV-head
+replication factors match. To reuse periodic decode checkpoints, set the same
+`prefill_save_alignment` and nonzero `prefix_cache_decode_state_interval` on the
+Store producer and consumer. A read-only consumer does not need local prefix caching.
+
+GLM-5.3-Flash uses the separate `RedHatAI/GLM-5.3-Flash-speculator.dspark` draft (up to 8 proposals).
+Local prefix caching reuses each attention TP rank's own aligned prefill checkpoints; it does not require TP=1.
+Mooncake Store still requires matching target and draft KV-head replication factors. With this model pair,
+attention TP4 and TP8 have different replication factors: use local prefix caching without Store.
+Attention TP1, including DP/EP, supports both. Disable decode checkpoints when using local prefix caching or Mooncake Store with this target.
+
+For this checkpoint, `PytorchEngineConfig(hf_overrides={"fp32_lm_head": True})` enables FP32 output
+projection for both the target and the draft. The draft keeps its own checkpoint head; no additional
+`SpeculativeConfig` option is needed. The draft backbone and the vanilla Markov head's W1 embedding keep their original
+precision. Its W2 output projection and the resulting Markov bias use FP32.
+
+Loading the native FP8 target alone leaves the published BF16 draft unchanged. With explicit online
+`model_format="fp8"`, only the draft backbone's attention and MLP projections are quantized (35 matrices
+across five layers); its auxiliary `fc` projection stays BF16. Already-quantized draft checkpoints use
+their own weight and scale layout.
+
+The GLM draft requires paged CUDA FA3 for its block-anchored causal sliding window: all rows of a proposal
+block share one history cutoff, while each row can see only its causal prefix inside the block.
+To reuse identical checkpoints across mount paths, set the same `model_name` and versioned `cache_prefix` in
+the producer and consumer `kv_connector_extra_config`, for example `{"model_name":"glm53-flash","cache_prefix":"target-r1-dspark-r1"}`. This is the connector's `model_name`,
+not the HTTP model name; its default is the basename of the resolved target path. Change the prefix when either
+checkpoint changes. The target/draft configurations and cache layouts must also match.
+
+### DFlash2 (PyTorch, experimental)
+
+DFlash2 uses the same `method='dflash'` / `--speculative-algorithm dflash`
+interface. Checkpoint architecture `DFlash2DraftModel` selects block-local
+convolutions and a conditional candidate selector; `DFlashDraftModel` retains
+the original implementation. Block size includes the anchor: 8 means 7 draft tokens.
+
+Choose the matching target/draft pair; the two GLM-5.3 variants are not interchangeable:
+
+| Target                  | DFlash2 draft                  | Parallelism                    | Prefix reuse                                 |
+| ----------------------- | ------------------------------ | ------------------------------ | -------------------------------------------- |
+| `zai-org/GLM-5.3`       | `incoai/GLM-5.3-DFlash2`       | TP; no DP/EP                   | Not supported                                |
+| `zai-org/GLM-5.3-Flash` | `incoai/GLM-5.3-Flash-DFlash2` | TP, DP2/EP4/TP2 or DP4/EP4/TP1 | Local and Mooncake Store prefill checkpoints |
+
+#### GLM-5.3
+
+Use **zai-org/GLM-5.3** revision
+`e0b07fd2751b42d5efa199cc02c2b271deadc516` and **incoai/GLM-5.3-DFlash2**
+revision `425aa615ce320caac34400208b30808c8f14f76c`. Use pinned local snapshots.
+The target has native block-128 FP8 weights with BF16 embeddings/head and dynamic
+activation quantization; the draft remains BF16. Target format/HF overrides are
+not propagated into the external draft. In particular, their RoPE theta values
+remain 8,000,000 and 1,000,000 respectively.
+
+```shell
+lmdeploy serve api_server /path/to/pinned/GLM-5.3 \
+  --backend pytorch --tp 8 --dtype bfloat16 \
+  --speculative-algorithm dflash \
+  --speculative-draft-model /path/to/pinned/GLM-5.3-DFlash2 \
+  --speculative-dflash-block-size 8 \
+  --session-len 8192 --max-batch-size 8 --max-prefill-token-num 1024 \
+  --cache-max-entry-count 0.65
+```
+
+Eight H200-class GPUs are the initial full-model qualification topology, **not
+an unconditional capacity or speed guarantee**. Check available memory and
+qualify the chosen context/concurrency envelope. Draft non-causal sliding
+attention requires FA3; GLM target attention remains MLA/DSA. Eager mode is
+available via `--eager-mode`. Runtime block sizes 2 through the checkpoint's
+maximum are accepted. Sampled verification uses the actual conditional draft
+probabilities, including target mass outside the selector's top-K.
+
+For this non-Flash pair, exclusions are DP/EP, prefix caching, Mooncake Store,
+quantized KV/draft/head, PD,
+grammar/custom or history-dependent logit processing, non-default repetition
+penalty, `min_new_tokens`, level-2 sleep and live weight replacement. Level-1
+sleep clears request state and uses pageable CPU offload for this pair to avoid
+pinned-allocation rounding. Qualify the **container** host-memory limit, not only
+host-wide free memory: the TP8 pair requires about 730 GiB of exact weight/buffer
+storage across ranks, plus process and transient headroom. Level-1 sleep is not
+a promise to release every GPU allocation. Temperature, top-p and target top-k
+do not change checkpoint selector K.
+
+The pinned GLM template always starts `<think>` and supports `reasoning_effort`
+`low`, `high`, or `max` (default). It does **not** implement `enable_thinking=false`.
+Do not label that ignored option a non-thinking accuracy run. No VLM or 1M-context
+support claim follows from this text-model integration. Full-model correctness,
+GSM8K accuracy/acceptance and acceleration require separate measured evidence.
+
+#### GLM-5.3-Flash
+
+Use **zai-org/GLM-5.3-Flash** revision
+`3f1971b7b5f7a528c9c4ef6212c8785298a8c24a` with
+**incoai/GLM-5.3-Flash-DFlash2** revision
+`bf582e4eacc1810f76656d1811693ff6c6737d2a`. Keep the native FP8 target,
+BF16 activations and BF16 draft. Flash accepts text and image inputs.
+For example, serve the pinned pair with local prefix caching:
+
+```shell
+lmdeploy serve api_server /path/to/pinned/GLM-5.3-Flash \
+  --backend pytorch --tp 4 --dtype bfloat16 \
+  --speculative-algorithm dflash \
+  --speculative-draft-model /path/to/pinned/GLM-5.3-Flash-DFlash2 \
+  --speculative-dflash-block-size 4 \
+  --enable-prefix-caching --prefix-cache-state-budget 8 \
+  --prefill-save-alignment 1024 \
+  --session-len 32768 --max-batch-size 8 --max-prefill-token-num 1024
+```
+
+Local prefix caching and `MooncakeStoreConnector` can be enabled independently
+or together. Local reuse requires a positive `prefix_cache_state_budget`.
+Only prefill checkpoints are supported: use a `prefill_save_alignment` that is
+a multiple of 1024, keep `prefix_cache_decode_state_interval=0`, and leave
+`prefix_cache_decode_save_first=False`. For Store, set an explicit
+`kv_connector_extra_config.cache_prefix` identifying both model revisions and
+the weight generation; producers and consumers must use matching identities.
+Store requires one KV-head replica (`kv_head_replica_num=1`).
+Compact Store automatically separates `store_routed_experts` ON/OFF namespaces.
+Upgrading from publication-v1 starts with a cold remote cache; old objects are
+not deleted or repaired, and producers and consumers should run the same protocol version.
+
+For DP/EP, use DP2/EP4/TP2 or DP4/EP4/TP1 and keep dense MLP TP equal to attention
+TP (`mlp_tp_size=2` or `1`, respectively). DCP must remain 1. PCG, prefill
+microbatching, EPLB, ReplaySSM, quantized KV/draft/head, PD and live weight
+replacement are not supported. The sampling-policy and level-2 sleep restrictions
+above also apply to Flash; do not send a level-2 sleep request to this service.
 
 ## Guided Decoding with Speculative Decoding
 

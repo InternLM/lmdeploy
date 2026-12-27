@@ -2,6 +2,7 @@
 """Real scheduler/InputMaker bank snapshots before worker-side ID binding."""
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -22,7 +23,7 @@ from tests.pytorch.compact_state_reference import checkpoint_ready
 
 
 def _maker(width=4, budget=256, requests=2, *, prefix=False, block_size=16, checkpoint_budget=0, compact=True,
-           store_role=None, store_credits=1):
+           store_role=None, store_credits=1, auxiliary=False, save_alignment=None):
     from lmdeploy.messages import KVTransferConfig
     from lmdeploy.pytorch.kv_connector import KVConnectorRole, build_kv_connector
 
@@ -34,9 +35,11 @@ def _maker(width=4, budget=256, requests=2, *, prefix=False, block_size=16, chec
                         num_state_caches=requests + 1 + checkpoint_budget + credits,
                         kv_transfer_config=transfer, mooncake_state_save_slots=store_credits,
                         prefix_cache_state_budget=checkpoint_budget, enable_prefix_caching=prefix,
-                        prefill_save_alignment=block_size, max_prefill_token_num=budget)
-    capacity = SSMStateCapacity(requests + 1, width, checkpoint_budget, credits) if compact else None
+                        prefill_save_alignment=block_size if save_alignment is None else save_alignment,
+                        max_prefill_token_num=budget)
+    capacity = SSMStateCapacity(requests + 1, width, checkpoint_budget, credits, auxiliary) if compact else None
     cache.compact_state_capacity = capacity
+    cache.enable_replayssm = auxiliary
     connector = build_kv_connector(KVConnectorRole.SCHEDULER, cache)
     scheduler = Scheduler(SchedulerConfig(max_batches=requests, max_session_len=4096), cache,
                           seq_meta=SequenceMeta(block_size, strategy=ARSequenceStrategy()),
@@ -53,6 +56,52 @@ def _maker(width=4, budget=256, requests=2, *, prefix=False, block_size=16, chec
         model_agent_strategy=SimpleNamespace(make_stopping_criteria=lambda _: None,
                                              make_extra_inputs=lambda *args: None),
         config=config, compact_state_manager=scheduler.state_manager if compact else None)
+
+
+@pytest.mark.parametrize('width', [1, 6])
+def test_remote_prefill_initializes_decode_with_exact_loaded_state_and_drafts(width):
+    from lmdeploy.pytorch.disagg.conn.protocol import MigrationProtocol, MigrationRequest, PDHandoff
+    from lmdeploy.pytorch.disagg.messages import PDTransferResult
+    from lmdeploy.pytorch.strategies.ar_spec.sequence import ARSpecSequenceStrategy
+
+    maker = _maker(width, requests=1, prefix=True, checkpoint_budget=1)
+    maker.config.role = EngineRole.Decode
+    if width > 1:
+        maker.scheduler.seq_meta.strategy = ARSpecSequenceStrategy()
+    handoff = PDHandoff(transfer_id='transfer', engine_epoch='prefill', cache_schema='model', prompt_digest='digest',
+                        prompt_token_count=32, valid_token_count=32, first_token_id=100,
+                        draft_token_ids=list(range(101, 100 + width)), random_seed=42, random_offset=33,
+                        block_size=16, block_ids=[10, 11], state_ids=[7], auxiliary_id=1)
+    migration = MigrationRequest(protocol=MigrationProtocol.RDMA, remote_engine_id='prefill', remote_session_id=1,
+                                 handoff=handoff)
+    seq = maker.scheduler.add_session(1).add_sequence(list(range(32)), migration_request=migration)
+    from time import monotonic
+    maker.scheduler.pd_coordinator.enqueue_receive(seq)
+    maker.scheduler.pd_coordinator.receives[seq.seq_id].lease_deadline = monotonic() + 300
+    assert maker.scheduler.schedule_migration() == [seq]
+    seq.state.activate()
+    owner = maker.compact_state_manager
+    bank = owner.bank_for(seq)
+    loaded_id = bank.unit_ids[0]
+    assert maker.scheduler.pd_coordinator.finish_receive(
+        seq, PDTransferResult(transfer_id='transfer', status='completed')) == 'ready'
+    seq.state.deactivate()
+
+    packet = maker._make_forward_inputs(False)
+    inputs, carrier = packet['inputs'], packet['cache_inputs']
+    assert inputs.is_decoding and not inputs.is_chunk
+    assert inputs.input_ids.tolist() == [list(range(100, 100 + width))]
+    assert inputs.history_lengths.tolist() == [32]
+    assert inputs.seq_length.tolist() == [width]
+    assert inputs.ssm_prefill_meta is None
+    assert inputs.ssm_source_state_ids.tolist() == [loaded_id]
+    assert inputs.ssm_state_meta.output_state_ids.shape == (1, width)
+    assert carrier.pd_first_token_ids == (100,)
+    assert bank.loaded_input is None and seq.num_new_tokens == 1
+    assert seq.sampling_param.random_seed == 42
+    assert seq.generated_ids.tolist() == [100]
+    assert not maker.scheduler.migration_done
+    owner.acknowledge(carrier.ssm_state_access_id)
 
 
 @pytest.mark.parametrize('width', [1, 4, 6])
@@ -305,6 +354,57 @@ def _seed_prefix(maker, add, tokens, step):
 def _prefix_packet(maker, seqs, steps):
     return dict(inputs=maker.create_model_inputs(seqs, True), delta=None, running=seqs,
                 cache_inputs=maker._prepare_prefill_cache_inputs(seqs, save_steps=steps), kv_connector_metadata=None)
+
+
+@pytest.mark.parametrize('width', [3, 8])
+@pytest.mark.parametrize('warm', [False, True])
+def test_block_draft_scoring_can_restore_but_never_reserves_paired_checkpoint(width, warm):
+    maker, trie, add = _prefix_fixture(width)
+    tokens = list(range(2120))
+    slot = -1
+    if warm:
+        _, slot, _ = _seed_prefix(maker, add, tokens, 2048)
+    reader = add(tokens, match=warm)
+    reader.sampling_param.logprob_start_len = 0
+    reader.sampling_param.num_logprobs = 0
+    reader.sampling_param.max_new_tokens = 0
+    owner = maker.compact_state_manager
+    free_before = owner.get_num_free_optional()
+    packet = _prefix_packet(maker, [reader], (2112,))
+    # Skip reservation at its owner, not just the worker's eventual save call.
+    assert packet['cache_inputs'].ssm_checkpoint_steps == (0,)
+    maker._bind_compact_state(packet)
+    inputs, carrier = packet['inputs'], packet['cache_inputs']
+    assert inputs.ssm_prefill_meta.checkpoint_ids.tolist() == [-1]
+    assert inputs.ssm_prefill_meta.checkpoint_offsets.tolist() == [0]
+    assert not reader.prefix_cache.pending_save.is_pending
+    assert owner.bank_for(reader).pending_checkpoint is None
+    assert owner.get_num_free_optional() == free_before
+    assert inputs.ssm_source_state_ids.tolist() == [slot]
+    assert inputs.history_lengths.tolist() == [2048 if warm else 0]
+    owner.acknowledge(carrier.ssm_state_access_id)
+    maker.state_checkpoints.complete_forward(carrier.ssm_state_access_id)
+
+
+@pytest.mark.parametrize('width', [3, 8])
+@pytest.mark.parametrize('prefix', [False, True])
+def test_block_draft_scoring_does_not_reserve_store_save_ids_or_credits(width, prefix):
+    maker = _maker(width, prefix=prefix, checkpoint_budget=2, block_size=64,
+                   store_role='kv_both', store_credits=2)
+    seq = maker.scheduler.add_session(0).add_sequence(list(range(128)))
+    seq.sampling_param.logprob_start_len = 0
+    seq.sampling_param.num_logprobs = 0
+    seq.sampling_param.max_new_tokens = 0
+    owner, connector = maker.compact_state_manager, maker.scheduler.kv_connector
+    credits = owner.get_num_free_store_saves()
+    packet = maker._make_forward_inputs(True)
+    assert packet['inputs'].ssm_prefill_meta.checkpoint_ids.tolist() == [-1]
+    assert not seq.prefix_cache.pending_save.is_pending
+    assert owner.bank_for(seq).pending_checkpoint is None
+    assert not connector.connector_scheduler._inflight_saves
+    assert owner.get_num_free_store_saves() == credits
+    meta = packet['kv_connector_metadata']
+    assert meta is None or not meta.save_requests
 
 
 @pytest.mark.parametrize('width', [1, 4, 6])
@@ -697,6 +797,101 @@ def _seed_real_scheduler(maker, tokens, boundary):
 
 
 @pytest.mark.parametrize('compact', [False, True])
+@pytest.mark.parametrize('explicit_step', [False, True])
+def test_prefill_save_alignment_rejection_preserves_existing_checkpoint(compact, explicit_step):
+    maker = _maker(1, requests=1, prefix=True, block_size=64, checkpoint_budget=1,
+                   compact=compact, save_alignment=256)
+    scheduler = maker.scheduler
+    scheduler.seq_meta.prefix_cache_checkpoint_block_size = 64
+    tokens = list(range(256))
+    slot = _seed_real_scheduler(maker, tokens, 256)
+    seq = scheduler.add_session(1).add_sequence([999] * 128)
+    scheduler.state_manager.allocate(seq)
+    scheduler.block_manager.allocate(seq)
+    scheduler.block_trie.allocate(seq)
+    free_blocks = scheduler.block_manager.get_num_free_gpu_blocks()
+    assert scheduler.state_manager.get_num_free() == 0
+    reserved = scheduler.state_checkpoints.reserve_save(seq, step=128 if explicit_step else None)
+    assert reserved == -1
+    assert not seq.prefix_cache.pending_save.is_pending
+    assert scheduler.block_manager.get_num_free_gpu_blocks() == free_blocks
+
+    reader = scheduler.add_session(2).add_sequence(tokens + [2])
+    scheduler.block_trie.match(reader)
+    assert reader.num_history_ids == 256
+    assert reader.prefix_cache.restore.slot == slot
+    for session_id in tuple(scheduler.sessions):
+        scheduler.end_session(session_id)
+    scheduler.reset_cache_after_worker_drain()
+    scheduler.shutdown()
+
+
+@pytest.mark.parametrize('width', [1, 4])
+@pytest.mark.parametrize('apc,store_role', [(True, None), (True, 'kv_producer'), (False, 'kv_producer')])
+def test_compact_prefill_save_alignment_preserves_chunk_progress(width, apc, store_role):
+    from lmdeploy.pytorch.kv_connector.base import KVConnectorOutput
+    from lmdeploy.pytorch.long_context import plan_long_context_chunk
+
+    maker = _maker(width, budget=128, requests=1, prefix=apc, block_size=64,
+                   checkpoint_budget=4 if apc else 0, store_role=store_role, save_alignment=256)
+    scheduler, owner = maker.scheduler, maker.compact_state_manager
+    seq = scheduler.add_session(0).add_sequence(list(range(513)))
+    try:
+        for start, end, checkpoint in ((0, 128, 0), (128, 256, 256), (256, 384, 0),
+                                       (384, 512, 512), (512, 513, 0)):
+            plan = plan_long_context_chunk(seq, 128)
+            assert (plan.chunk_end, plan.checkpoint_step) == (end, checkpoint)
+            packet = maker._make_forward_inputs(True)
+            inputs, carrier = packet['inputs'], packet['cache_inputs']
+            assert inputs.history_lengths.tolist() == [start]
+            assert inputs.seq_length.tolist() == [end - start]
+            checkpoint_id, = inputs.ssm_prefill_meta.checkpoint_ids.tolist()
+            assert (checkpoint_id >= 0) == bool(checkpoint)
+            assert seq.prefix_cache.pending_save.step == (checkpoint if apc else 0)
+            metadata = packet['kv_connector_metadata']
+            saves = () if metadata is None else metadata.save_requests
+            assert [save.state.boundary_tokens for save in saves] == (
+                [checkpoint] if checkpoint and store_role else [])
+            assert owner.bank_for(seq).unit_ids
+
+            scheduler.activate_seqs([seq])
+            maker.update_running_seqs([seq], inputs)
+            ticket = carrier.ssm_state_access_id
+            scheduler.state_checkpoints.publish_forward(ticket)
+            owner.acknowledge(ticket)
+            scheduler.state_checkpoints.complete_forward(ticket)
+            if saves:
+                scheduler.update_connector_output(KVConnectorOutput(
+                    completed_save_ids={save.save_id for save in saves}))
+        assert not maker.has_pending_long_context_chunk()
+        decode = maker._make_forward_inputs(False)
+        assert decode['delta'] is not None
+        assert decode['cache_inputs'].ssm_state_access_id != ticket
+    finally:
+        _finish_store_maker(maker)
+
+
+def test_compact_prefill_save_alignment_allows_mixed_checkpoint_batch():
+    maker = _maker(1, budget=1024, prefix=True, block_size=64, checkpoint_budget=2, save_alignment=256)
+    scheduler = maker.scheduler
+    seqs = [scheduler.add_session(index).add_sequence([index] * length)
+            for index, length in enumerate((128, 264))]
+    try:
+        packet = maker._make_forward_inputs(True)
+        assert packet['running'] == seqs
+        inputs = packet['inputs']
+        assert inputs.seq_length.tolist() == [128, 264]
+        assert inputs.ssm_prefill_meta.checkpoint_offsets.tolist() == [0, 256]
+        checkpoint_ids = inputs.ssm_prefill_meta.checkpoint_ids.tolist()
+        assert checkpoint_ids[0] == -1 and checkpoint_ids[1] >= 0
+        assert not seqs[0].prefix_cache.pending_save.is_pending
+        assert seqs[1].prefix_cache.pending_save.step == 256
+        assert all(maker.compact_state_manager.bank_for(seq).unit_ids for seq in seqs)
+    finally:
+        _finish_store_maker(maker)
+
+
+@pytest.mark.parametrize('compact', [False, True])
 def test_real_scheduler_and_inputmaker_emit_72_or_legacy_checkpoint_cut(compact):
     maker = _maker(1, budget=4096, prefix=True, block_size=64, checkpoint_budget=4, compact=compact)
     tokens = list(range(2120))
@@ -730,7 +925,8 @@ def test_real_scheduler_and_inputmaker_emit_72_or_legacy_checkpoint_cut(compact)
 def test_real_scheduler_unsupported_relative56_falls_back_before_submission():
     maker = _maker(1, budget=4096, prefix=True, block_size=64, checkpoint_budget=4)
     tokens = list(range(2120))
-    _seed_real_scheduler(maker, tokens, 2056)
+    with patch.object(maker.scheduler.seq_meta, 'prefill_save_alignment', 0):
+        _seed_real_scheduler(maker, tokens, 2056)
     seq = maker.scheduler.add_session(1).add_sequence(tokens)
     packet = maker._make_forward_inputs(True)
     assert packet['inputs'].history_lengths.tolist() == [2056]
@@ -750,7 +946,7 @@ def test_real_scheduler_unsupported_relative56_falls_back_before_submission():
     (2048, 2112, 128, 2112, 2112),
     (0, 137, 72, 72, 64),
     (72, 137, 72, 128, 128),
-    (128, 137, 72, 137, 137),
+    (128, 137, 72, 137, 0),
     (0, 1024, 4096, 1024, 960),
 ])
 def test_compact_shared_planner_separates_forward_and_checkpoint(history, end, budget, expected_e, expected_c):
@@ -883,17 +1079,6 @@ def test_engine_loop_final_checkpoint_prefetch_has_no_future_writer(cancel):
     first_done, second_done = torch.cuda.Event(), torch.cuda.Event()
     pool = torch.zeros(owner.capacity.num_units, device='cuda')  # Test payload, not an implementation adapter.
     consumed = torch.ones(1, device='cuda', dtype=torch.int64)
-    # Compile before the delayed region: host JIT time is not a lifecycle race.
-    pool.index_fill_(0, state.output_state_ids.flatten(), 0)  # Warm CUDA's lazy module load too.
-    runtime.advance(state, initial.state_offsets, consumed)
-    runtime.current_ids.fill_(-1)
-    torch.cuda.synchronize()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        torch.cuda._sleep(150_000_000)
-        pool.index_fill_(0, state.output_state_ids.flatten(), 17)
-        runtime.advance(state, initial.state_offsets, consumed)
-        first_done.record()
     second = []
     loop = EngineLoop.__new__(EngineLoop)
     loop.compact_state_manager, loop.state_checkpoints = owner, lifecycle
@@ -901,24 +1086,31 @@ def test_engine_loop_final_checkpoint_prefetch_has_no_future_writer(cancel):
     loop._finish_forward_output = lambda *_: None
 
     async def prefetch():
-        assert node.state_checkpoint.published and not first_done.query()
+        assert node.state_checkpoint.published
+        assert pool[ref.unit_id].item() == 0
         packet = _prefix_packet(maker, [seq], (0,))
         packet['inputs'].history_lengths = torch.tensor([128])
         packet['inputs'].seq_length = torch.tensor([8])
         maker._bind_compact_state(packet)
         second.append(packet)
         assert ref.unit_id not in owner._accesses[packet['cache_inputs'].ssm_state_access_id].bank_ids[0]
-        with torch.cuda.stream(stream):
-            inputs = packet['inputs'].to_device('cuda', non_blocking=True)
-            following = runtime.bind(inputs.ssm_state_meta, inputs.state_offsets, inputs.history_lengths,
-                                     inputs.ssm_source_state_ids, prefill=inputs.ssm_prefill_meta)
-            pool.index_fill_(0, following.output_state_ids.flatten(), 29)
-            second_done.record()
         if cancel:
             owner.free(seq)  # Submitted tables/units survive request cancellation.
         return None, None
 
     async def output():
+        # Drain the submitted forwards in FIFO order after host prefetch binds the consumer.
+        packet, = second
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            pool.index_fill_(0, state.output_state_ids.flatten(), 17)
+            runtime.advance(state, initial.state_offsets, consumed)
+            first_done.record()
+            inputs = packet['inputs'].to_device('cuda', non_blocking=True)
+            following = runtime.bind(inputs.ssm_state_meta, inputs.state_offsets, inputs.history_lengths,
+                                     inputs.ssm_source_state_ids, prefill=inputs.ssm_prefill_meta)
+            pool.index_fill_(0, following.output_state_ids.flatten(), 29)
+            second_done.record()
         await asyncio.to_thread(first_done.synchronize)
         return BatchedOutputs(None, None, ssm_state_access_id=first['cache_inputs'].ssm_state_access_id)
 
@@ -1173,6 +1365,7 @@ def test_engine_sleep_keeps_compact_holds_until_successful_worker_drain(failure)
     access = owner._accesses[ticket]
     engine = Engine.__new__(Engine)
     engine.req_manager, engine.scheduler = RequestManager(), scheduler
+    engine._sleeping_tags = set()
     engine.end_session = scheduler.end_session
     events = []
 
@@ -1190,6 +1383,7 @@ def test_engine_sleep_keeps_compact_holds_until_successful_worker_drain(failure)
 
     engine._engine_loop = SimpleNamespace(drain_for_sleep=scheduling_drain,
                                           reset_runtime_state=lambda: events.append('reset-runtime'))
+    engine.engine_conn = SimpleNamespace(reset=lambda: None)
     engine.executor = SimpleNamespace(sleep=worker_drain)
     if failure:
         with pytest.raises(RuntimeError, match='injected worker'):
@@ -1221,12 +1415,14 @@ def test_compact_sleep_reset_waits_for_both_real_device_events(slow_rank):
             events.append(torch.cuda.Event())
     engine = Engine.__new__(Engine)
     engine.req_manager, engine.scheduler = RequestManager(), scheduler
+    engine._sleeping_tags = set()
     engine.end_session = scheduler.end_session
 
     async def schedule_paused():
         pass
 
     engine._engine_loop = SimpleNamespace(drain_for_sleep=schedule_paused, reset_runtime_state=lambda: None)
+    engine.engine_conn = SimpleNamespace(reset=lambda: None)
 
     async def scenario():
         fast_finished = asyncio.Event()
@@ -1320,9 +1516,9 @@ def test_already_admitted_failed_restore_rejects_before_new_forward_submission()
 
 
 
-@pytest.mark.parametrize('width', [1, 4, 6])
-@pytest.mark.parametrize('prefix', [False, True])
-def test_loaded_private_input_is_bound_once_without_restore_copy(width, prefix):
+@pytest.mark.parametrize('width', [1, 3, 4, 6, 8])
+@pytest.mark.parametrize('prefix,freeze', [(False, False), (True, False), (True, True)])
+def test_loaded_private_input_is_bound_once_without_restore_copy(width, prefix, freeze):
     maker = _maker(width, requests=1, prefix=prefix, checkpoint_budget=2 if prefix else 0)
     scheduler, owner = maker.scheduler, maker.compact_state_manager
     seq = scheduler.add_session(0).add_sequence([1] * 72)
@@ -1332,22 +1528,24 @@ def test_loaded_private_input_is_bound_once_without_restore_copy(width, prefix):
     load = owner.submit_load(bank, 64)
     owner.complete(load)
     source = bank.loaded_input[0]
+    retained = owner.freeze_loaded_input(bank) if freeze else None
     seq.set_step(64)
     # This tests the real packet transaction, independently of connector wire.
     inputs = maker.create_model_inputs([seq], True)
     payload = dict(inputs=inputs, delta=None, running=[seq], cache_inputs=None, kv_connector_metadata=None)
     maker._bind_compact_state(payload)
     carrier = payload['cache_inputs']
+    assert inputs.ssm_source_state_ids is not None
     assert inputs.ssm_source_state_ids.tolist() == [source]
     assert carrier.state_restore_plan is carrier.state_save_plan is None
-    assert bank.loaded_input is None and source in bank.unit_ids
+    assert bank.loaded_input is None and (source in bank.unit_ids) != freeze
     runtime = SSMStateCursor(owner.capacity.request_slots)
     device_inputs = inputs.to_device('cuda')
     device_inputs.ssm_state_meta = runtime.bind(
         device_inputs.ssm_state_meta, device_inputs.state_offsets, device_inputs.history_lengths,
         source_ids=inputs.ssm_source_state_ids.cuda())
     assert device_inputs.ssm_state_meta.input_state_ids.tolist() == [source]
-    assert (source in device_inputs.ssm_state_meta.output_state_ids.flatten().tolist())
+    assert (source in device_inputs.ssm_state_meta.output_state_ids.flatten().tolist()) != freeze
     assert len(bank.unit_ids) == (1)
     runtime.advance(device_inputs.ssm_state_meta, device_inputs.state_offsets, torch.tensor([1], device='cuda'))
     # A subsequent packet must retain device current ID, not replay the load.
@@ -1358,11 +1556,13 @@ def test_loaded_private_input_is_bound_once_without_restore_copy(width, prefix):
     next_device = follow.to_device('cuda')
     rebound = runtime.bind(next_device.ssm_state_meta, next_device.state_offsets, next_device.history_lengths)
     assert rebound.input_state_ids.tolist() == device_inputs.ssm_state_meta.output_state_ids[:, 0].tolist()
-    assert (rebound.input_state_ids.tolist() == [source])
+    assert (rebound.input_state_ids.tolist() == [source]) != freeze
     torch.cuda.synchronize()
     scheduler.end_session(0)
     owner.acknowledge(carrier.ssm_state_access_id)
     owner.acknowledge(next_payload['cache_inputs'].ssm_state_access_id)
+    if retained is not None:
+        owner.release_reference(retained)
     assert not owner._banks and not owner._units
 
 
@@ -1464,7 +1664,8 @@ def _finish_store_maker(maker):
 def test_store_chunk_prefetch_exports_next_checkpoint_before_previous_ack(width, tokens):
     from lmdeploy.pytorch.kv_connector.base import KVConnectorOutput
 
-    maker = _maker(width, budget=1024, requests=1, block_size=64,
+    # Keep all three saves outstanding for reverse completion (limit: 2 * max_batches).
+    maker = _maker(width, budget=1024, requests=2, block_size=64,
                    store_role='kv_producer', store_credits=8)
     scheduler, owner = maker.scheduler, maker.compact_state_manager
     seq = scheduler.add_session(0).add_sequence([1] * tokens)
@@ -1632,7 +1833,8 @@ def test_compact_store_shutdown_drain_retires_model_before_io_without_lost_ack()
     payload = maker._make_forward_inputs(True)
     ticket = payload['cache_inputs'].ssm_state_access_id
     producer = owner._accesses[ticket]
-    io, = store._inflight_saves.values()
+    operation, = store._inflight_saves.values()
+    io = operation.lease
     scheduler.state_checkpoints.publish_forward(ticket)
     scheduler.end_session(0)
     with pytest.raises(RuntimeError, match='actual I/O completion'):
@@ -2139,3 +2341,54 @@ def test_transfer_retirement_leaves_trie_invalidation_to_full_reset(monkeypatch)
     owner = maker.compact_state_manager
     assert not owner._units and not owner._banks and not owner._accesses
     assert not scheduler.state_checkpoints._forwards
+
+
+@pytest.mark.parametrize('auxiliary', [False, True])
+@pytest.mark.parametrize('width', [1, 6])
+def test_replay_native_16k_have_same_chunk_and_internal_checkpoint(auxiliary, width):
+    maker = _maker(width, budget=8192, requests=1, prefix=True, block_size=512,
+                   checkpoint_budget=8, auxiliary=auxiliary)
+    seq = maker.scheduler.add_session(0).add_sequence([1] * 16384)
+    for history in (0, 8192):
+        packet = maker._make_forward_inputs(True)
+        inputs, carrier = packet['inputs'], packet['cache_inputs']
+        assert inputs.seq_length.tolist() == [8192]
+        assert inputs.history_lengths.tolist() == [history]
+        assert inputs.ssm_state_meta.runtime_is_auxiliary == auxiliary
+        assert carrier.state_restore_plan is carrier.state_save_plan is None
+        if history == 8192:
+            assert inputs.ssm_prefill_meta.checkpoint_offsets.tolist() == [7680]
+            assert seq.prefix_cache.pending_save.step == 15872
+        maker.scheduler.activate_seqs([seq])
+        maker.update_running_seqs([seq], inputs)
+        ticket = carrier.ssm_state_access_id
+        maker.state_checkpoints.publish_forward(ticket)
+        maker.compact_state_manager.acknowledge(ticket)
+        maker.state_checkpoints.complete_forward(ticket)
+    assert not maker.has_pending_long_context_chunk()
+
+
+@pytest.mark.parametrize('auxiliary', [False, True])
+@pytest.mark.parametrize('width', [1, 6])
+def test_replay_native_8k_hit_finishes_16k_in_one_prefill(auxiliary, width):
+    maker = _maker(width, budget=8192, prefix=True, block_size=512, checkpoint_budget=8,
+                   auxiliary=auxiliary)
+    tokens = list(range(16384))
+    # Include lookahead: an 8192 state boundary must also match the next KV token.
+    source = _seed_real_scheduler(maker, tokens[:8193], 8192)
+    seq = maker.scheduler.add_session(1).add_sequence(tokens)
+    packet = maker._make_forward_inputs(True)
+    inputs, carrier = packet['inputs'], packet['cache_inputs']
+    assert inputs.history_lengths.tolist() == [8192]
+    assert inputs.seq_length.tolist() == [8192]
+    assert inputs.ssm_source_state_ids.tolist() == [source]
+    assert inputs.ssm_prefill_meta.checkpoint_offsets.tolist() == [7680]
+    assert seq.prefix_cache.pending_save.step == 15872
+    assert carrier.state_restore_plan is carrier.state_save_plan is None
+    assert not inputs.is_chunk
+    maker.scheduler.activate_seqs([seq])
+    assert not maker.has_pending_long_context_chunk()
+    ticket = carrier.ssm_state_access_id
+    maker.state_checkpoints.publish_forward(ticket)
+    maker.compact_state_manager.acknowledge(ticket, consumed_inputs=(True,))
+    maker.state_checkpoints.complete_forward(ticket)

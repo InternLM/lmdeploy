@@ -1,5 +1,4 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-
 import math
 from collections.abc import Iterable
 from copy import deepcopy
@@ -187,6 +186,16 @@ def execute_batch(inputs: list, fn, delta_stages: int = 0, exec_type: ExecType =
     for worker in worker_list:
         assert worker.done
     return [worker.output for worker in worker_list]
+
+
+def validate_moe_microbatch(config) -> None:
+    """Reject MoE splits that would reuse full-batch DCP metadata."""
+    dist_config = get_dist_manager().current_config()
+    if (dist_config.enable_microbatch and dist_config.dp > 1 and dist_config.dcp > 1
+            and config.first_k_dense_replace < config.num_hidden_layers):
+        raise ValueError('DCP with --enable-microbatch is unsupported for the two-way MoE split: '
+                         'each microbatch needs its own attention metadata. '
+                         'Omit --enable-microbatch.')
 
 
 def get_new_meta(attn_metadata, start_idx: int, end_idx: int):
@@ -773,7 +782,7 @@ class DeepseekV2MoE(nn.Module):
             layer_idx=layer_idx,
             act_func=type(self).fused_moe_act_func,
             output_scale=type(self).fused_moe_output_scale,
-            fp32_acc=type(self).fused_moe_fp32_acc,
+            fp32_acc=self.fused_moe_fp32_acc,
             prefix=add_prefix('experts', prefix),
         )
         self.shared_experts = None
@@ -786,13 +795,18 @@ class DeepseekV2MoE(nn.Module):
                 dtype=dtype,
                 device=device,
                 is_shared_expert=True,
+                all_reduce=all_reduce,
                 prefix=add_prefix('shared_experts', prefix),
             )
 
-        if all_reduce and dp == 1 and world_size > 1:
-            self._all_reduce = True
-        else:
-            self._all_reduce = False
+        # Plain TP leaves both contributions partial. EP already returns complete routed outputs.
+        self._all_reduce = all_reduce and dp == 1 and world_size > 1 and dist_config.ep == 1
+
+    def _forward_experts(self, hidden_states, topk_weights, topk_ids):
+        output = self.experts(hidden_states, topk_weights, topk_ids)
+        if self.shared_experts is not None:
+            output += self.shared_experts(hidden_states)
+        return output
 
     def forward(self, hidden_states: torch.Tensor, all_routed_experts: torch.Tensor = None):
         """forward."""
@@ -803,15 +817,12 @@ class DeepseekV2MoE(nn.Module):
             routed_experts = all_routed_experts[:, self.layer_idx, :]
         topk_weights, topk_ids = self.gate(hidden_states, routed_experts=routed_experts)
 
-        out_states = self.experts(
+        out_states = self._forward_experts(
             hidden_states,
             topk_weights,
             topk_ids,
         )
 
-        if self.shared_experts is not None:
-            shared_states = self.shared_experts(hidden_states)
-            out_states += shared_states
         out_states = out_states.reshape(batch_size, sequence_length, -1)
 
         if self._all_reduce:
@@ -835,16 +846,10 @@ class DeepseekV2MLP(nn.Module):
         quantization_config = getattr(config, 'quantization_config', None)
         if is_shared_expert:
             dist_config = get_dist_manager().current_config()
-            dp = dist_config.dp
-            if dp == 1:
-                # split weight, do all reduce in moe
-                is_tp = True
-                all_reduce = False
-            else:
-                # TODO: support shared-expert TP under DP. Until shared-expert
-                # partials join the routed-expert reduction, keep the MLP replicated.
-                is_tp = False
-                all_reduce = False
+            # DP replicas compute the full shared expert. Under standalone EP,
+            # reduce its row-parallel projection before adding the routed output.
+            is_tp = dist_config.dp == 1
+            all_reduce = all_reduce and is_tp and dist_config.ep > 1
         else:
             is_tp = True
 
@@ -1035,6 +1040,7 @@ class DeepseekV2Model(nn.Module):
 
     def __init__(self, config: Any, dtype: torch.dtype = None, device: torch.device = None):
         super().__init__()
+        validate_moe_microbatch(config)
         self.config = config
         self.padding_idx = config.pad_token_id
         self.vocab_size = config.vocab_size
@@ -1253,6 +1259,13 @@ class DeepseekV2ForCausalLM(nn.Module, CudaGraphMixin):
             inputs_embeds=inputs_embeds,
         )
 
+    def _map_modelslim_param_name(self, name, params_dict):
+        quant_config = getattr(self.config, 'quantization_config', None) or {}
+        if quant_config.get('quant_method') != 'modelslim':
+            return name
+        from lmdeploy.pytorch.backends.ascend.modelslim import map_modelslim_param_name
+        return map_modelslim_param_name(self.config, name, params_dict)
+
     def _load_weight_experts(self, name: str, loaded_weight: torch.Tensor, params_dict: dict[str, nn.Parameter],
                              expert_params_mapping: list):
         """Load weight experts."""
@@ -1260,16 +1273,29 @@ class DeepseekV2ForCausalLM(nn.Module, CudaGraphMixin):
             if weight_name not in name:
                 continue
             name = name.replace(weight_name, param_name)
+            name = self._map_modelslim_param_name(name, params_dict)
+            if name is None:
+                return
             param = params_dict[name]
             load_weight(param, loaded_weight, expert_id=expert_id, shard_id=shard_id)
             break
         else:
+            name = self._map_modelslim_param_name(name, params_dict)
+            if name is None:
+                return
             param = params_dict[name]
             load_weight(param, loaded_weight)
 
     def _load_weight_attention(self, name: str, loaded_weight: torch.Tensor, params_dict: dict[str, nn.Parameter],
                                update_pe_mapping: list):
         """Load weight attention."""
+        name = self._map_modelslim_param_name(name, params_dict)
+        if name is None:
+            return
+        quant_config = getattr(self.config, 'quantization_config', None) or {}
+        if quant_config.get('quant_method') == 'modelslim' and name.endswith(('.input_scale', '.input_offset')):
+            load_weight(params_dict[name], loaded_weight)
+            return
         device = next(iter(params_dict.values())).device
 
         def __update_pe(weight, head_dim: int, pe_dim_offset: int):
@@ -1357,6 +1383,9 @@ class DeepseekV2ForCausalLM(nn.Module, CudaGraphMixin):
         nextn_keys = [f'.layers.{num_hidden_layers+i}' for i in range(num_nextn_predict_layers)]
 
         params_dict = dict(self.named_parameters())
+        if (getattr(config, 'quantization_config', None) or {}).get('quant_method') == 'modelslim':
+            from lmdeploy.pytorch.backends.ascend.modelslim import convert_modelslim_weights
+            weights = convert_modelslim_weights(self, weights)
         for name, loaded_weight in weights:
             if 'rotary_emb.inv_freq' in name:
                 continue

@@ -2,9 +2,11 @@
 # Inspired by vLLM: https://github.com/vllm-project/vllm
 import asyncio
 import contextlib
+import math
 from typing import Any, NamedTuple
 
 from lmdeploy.pytorch import envs as _envs
+from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.config import (
     BackendConfig,
     CacheConfig,
@@ -14,7 +16,13 @@ from lmdeploy.pytorch.config import (
     SpecDecodeConfig,
     SSMStateCapacity,
 )
-from lmdeploy.pytorch.disagg.config import EngineRole
+from lmdeploy.pytorch.consts import (
+    GDN_REPLAY_BETA_CACHE_NAME,
+    GDN_REPLAY_G_CACHE_NAME,
+    GDN_REPLAY_RAW_K_CACHE_NAME,
+    GDN_REPLAY_RAW_V_CACHE_NAME,
+)
+from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.disagg.conn.protocol import DistServeInitRequest, DistServeKVTransferEndpointInfo
 from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch
 from lmdeploy.utils import get_logger
@@ -68,20 +76,35 @@ class ExecutorBase:
             specdecode_config is not None
             and specdecode_config.method in ('deepseek_mtp', 'qwen3_5_mtp', 'hy3_mtp'))
         self._validate_compact_state_config()
-        if cache_config.use_mooncake_store and model_config.states_shapes and specdecode_config is not None:
+        cache_config.validate_decode_store_layout()
+        from lmdeploy.pytorch.spec_decode.dflash_utils import uses_paired_dflash2_store, validate_dflash2_prefix_config
+        if validate_dflash2_prefix_config(model_config, cache_config, dist_config, specdecode_config):
+            # The target builder cannot see the external draft architecture.
+            # Replace its conservative method-only rejection after pair validation.
+            model_config.prefix_caching_unsupported_reason = None
+        from lmdeploy.pytorch.spec_decode.dspark_utils import validate_dspark_prefix_config
+        validate_dspark_prefix_config(model_config, cache_config, specdecode_config, dist_config)
+        store = cache_config.use_mooncake_store
+        # CacheConfig.states_shapes is bound later; use the resolved target here.
+        checkpoints_enabled = store or (cache_config.enable_prefix_caching and (
+            cache_config.prefix_cache_decode_save_first or cache_config.prefix_cache_decode_state_interval > 0))
+        needs_state_checkpoints = checkpoints_enabled and bool(model_config.states_shapes)
+        dspark_store = store and specdecode_config is not None and specdecode_config.method == 'dspark'
+        dflash2_store = uses_paired_dflash2_store(model_config, cache_config, specdecode_config)
+        if specdecode_config is not None and needs_state_checkpoints and not (dspark_store or dflash2_store):
             supported_mtp = (specdecode_config.method == 'qwen3_5_mtp'
                              or (specdecode_config.method == 'deepseek_mtp'
                                  and model_config.hf_config.model_type == 'glm5_next'))
             if (not supported_mtp or not model_config.is_gated_delta
                     or specdecode_config.model_config.states_shapes or specdecode_config.model_config.num_layers != 1):
-                raise ValueError('Hybrid Mooncake Store speculative decoding requires Qwen3.5 with qwen3_5_mtp '
+                raise ValueError('Hybrid Store and decode checkpoints require Qwen3.5 with qwen3_5_mtp '
                                  'or GLM-5.3 with deepseek_mtp, a gated-delta target, '
                                  'and one MTP layer without state caches')
-        if (cache_config.use_mooncake_store and model_config.states_shapes
-                and model_config.is_gated_delta and device_type == 'cuda'):
+        if (needs_state_checkpoints and model_config.is_gated_delta and device_type == 'cuda'
+                and cache_config.compact_state_capacity is None):
             from lmdeploy.pytorch.backends.cuda.utils import has_tilelang
             if not has_tilelang():
-                raise RuntimeError('Hybrid Mooncake Store requires TileLang causal convolution on CUDA: '
+                raise RuntimeError('Hybrid prefix-cache restore requires TileLang causal convolution on CUDA: '
                                    'the Dao backend does not restore prefill initial states')
         self._maybe_disable_unsupported_prefix_caching(check_window=not self._has_cache_update_hook())
 
@@ -96,12 +119,21 @@ class ExecutorBase:
                 raise ValueError('Stateless compact selection must have zero capacity.')
             cache.compact_state_capacity = None
             return
+        if (capacity.runtime_is_auxiliary and cache.enable_decode_checkpoints
+                and (cache.prefix_cache_decode_save_first or cache.use_mooncake_store
+                     or self.specdecode_config is not None)):
+            raise NotImplementedError('ReplaySSM decode checkpoints currently require AR interval mode without '
+                                      'Mooncake Store. Disable prefix_cache_decode_save_first and set '
+                                      'prefix_cache_decode_state_interval=0 for MTP/Store.')
         if (self.device_type != 'cuda' or model.model_paradigm not in ('ar', 'ar_spec')
                 or not model.state_cache_is_indexed):
             raise NotImplementedError('Compact state requires an adapted CUDA Qwen3.5/GLM5.3 AR/MTP target.')
-        if cache.role != EngineRole.Hybrid or self.misc_config.memdecode_config is not None:
-            raise NotImplementedError('Compact state does not support PD/MemDecode.')
-        if cache.kv_transfer_config is not None and not cache.use_mooncake_store:
+        if self.misc_config.memdecode_config is not None:
+            raise NotImplementedError('Compact state does not support MemDecode.')
+        if cache.role != EngineRole.Hybrid and cache.migration_backend != MigrationBackend.Mooncake:
+            raise NotImplementedError('Compact PD requires the Mooncake migration backend.')
+        if (cache.kv_transfer_config is not None and cache.kv_transfer_config.is_kv_transfer_instance
+                and not cache.use_mooncake_store):
             raise NotImplementedError('Compact state supports only the Mooncake Store connector.')
         if cache.num_cpu_blocks > 0:
             raise ValueError('Compact state does not support CPU KV paging.')
@@ -110,14 +142,39 @@ class ExecutorBase:
         spec = self.specdecode_config
         if spec is not None:
             expected_method = 'deepseek_mtp' if model.hf_config.model_type == 'glm5_next' else 'qwen3_5_mtp'
-            if (spec.method != expected_method or spec.model_config.states_shapes
-                    or spec.model_config.num_layers != 1
+            # DFlash owns only attention KV; target verification uses the same
+            # indexed state banks and accepted-token advancement as MTP. Its
+            # independent, stateless draft need not have exactly one layer.
+            target_type = model.hf_config.model_type
+            dflash_target = (target_type in ('qwen3_5', 'qwen3_5_moe')
+                             or (target_type == 'glm5_next' and 'DFlash2DraftModel' in
+                                 (getattr(spec.model_config.hf_config, 'architectures', None) or ())))
+            dflash = spec.method == 'dflash' and dflash_target and not model.enable_replayssm
+            block_draft = spec.method == 'dspark' or dflash
+            if (spec.model_config.states_shapes
                     or (spec.cache_config is not None and spec.cache_config.compact_state_capacity is not None)):
+                raise NotImplementedError('Compact state requires a stateless draft without its own compact pool.')
+            if not block_draft and (spec.method != expected_method or spec.model_config.num_layers != 1):
                 raise NotImplementedError('Compact state requires the matching stateless single-layer MTP draft.')
         width = 1 if spec is None else 1 + spec.num_speculative_tokens
-        expected = SSMStateCapacity.from_cache_config(cache, width)
+        expected = SSMStateCapacity.from_cache_config(cache, width, runtime_is_auxiliary=model.enable_replayssm)
         if capacity != expected:
             raise ValueError('Compact state capacity must preserve configured M/B/S and the target update width.')
+
+    def _validate_decode_snapshot_backend(self):
+        """Check snapshot support before planning worker caches."""
+        cache = self.cache_config
+        if not cache.enable_decode_checkpoints:
+            return
+        # Save-first can snapshot an aligned prompt on the final prefill forward.
+        # Interval-only checkpoints start strictly after the prompt.
+        if cache.role == EngineRole.Prefill and not cache.prefix_cache_decode_save_first:
+            return
+        backend = get_backend(self.device_type).get_cache_backend()
+        if not backend.supports_decode_snapshots:
+            raise NotImplementedError(
+                f'{backend.__name__} does not support decode state checkpoints. Use the CUDA cache backend '
+                'or disable --prefix-cache-decode-save-first and set --prefix-cache-decode-state-interval 0.')
 
     def _has_cache_update_hook(self):
         """Return whether the model may normalize cache config later."""
@@ -138,7 +195,8 @@ class ExecutorBase:
             logger.warning('Sliding window prefix caching is not supported.')
             self.cache_config.enable_prefix_caching = False
             return
-        if self.cache_config.role != EngineRole.Hybrid:
+        if (self.cache_config.role != EngineRole.Hybrid
+                and self.cache_config.migration_backend != MigrationBackend.Mooncake):
             logger.warning('PD prefix caching is not supported.')
             self.cache_config.enable_prefix_caching = False
 
@@ -174,7 +232,12 @@ class ExecutorBase:
         """warmup."""
         raise NotImplementedError('Not Implemented.')
 
-    async def sleep(self, level: int = 1):
+    async def can_reuse_weight_version(self, weight_version: str) -> bool:
+        """Check the expected Store version without changing sleep or session
+        state."""
+        raise NotImplementedError
+
+    async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
         raise NotImplementedError('Not Implemented.')
 
@@ -230,6 +293,11 @@ class ExecutorBase:
     def release(self):
         """Release resources."""
         raise NotImplementedError('Not Implemented.')
+
+    def terminate(self):
+        """Stop isolated workers without releasing live allocations in-
+        process."""
+        raise RuntimeError('Cannot terminate an in-process executor with live PD holds; stop the host process.')
 
     async def forward_async(self, inputs):
         """Start forward."""
@@ -298,7 +366,7 @@ class ExecutorBase:
         if self.cache_config.dcp <= 1:
             return 0
 
-        from lmdeploy.pytorch.backends.cp_utils import get_dcp_workspace_size
+        from lmdeploy.pytorch.backends.cp_utils import get_dcp_kv_width, get_dcp_workspace_size
 
         config = self.cache_config
         model = self.model_config
@@ -317,7 +385,26 @@ class ExecutorBase:
             dcp_size=config.dcp,
             topk=model.mla_index_topk,
             score_workspace_bytes=self._get_dsa_score_workspace_size(),
+            kv_width=get_dcp_kv_width(model),
         )
+
+    def _get_dflash2_runtime_size(self, num_tokens):
+        """Estimate transient DFlash2 feature and selector memory in bytes.
+
+        Resident weights and persistent proposal buffers are excluded because they are already reflected in free memory.
+        """
+        from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2
+        spec = getattr(self, 'specdecode_config', None)
+        model_config = getattr(spec, 'model_config', None)
+        if model_config is None or not is_dflash2(model_config.hf_config):
+            return 0
+        # Selected snapshots plus concatenation coexist before materialization.
+        # Replicated weights and persistent q/selector inputs are already resident
+        # when free memory is sampled. Reserve transient activations/graph pools.
+        tokens = max(num_tokens, self.cache_config.max_batches * (spec.num_speculative_tokens + 1))
+        aux = 2 * tokens * len(spec.target_layer_ids) * self.model_config.hidden_size * 2
+        selection = self.cache_config.max_batches * spec.num_speculative_tokens * self.model_config.vocab_size * 8
+        return aux + selection
 
     def _get_runtime_size(self, free_mems: list[int], cache_block_sizes: list[_WorkerCachePlanSizes],
                           vocab_size: int) -> tuple[int, int]:
@@ -326,6 +413,7 @@ class ExecutorBase:
         max_prefill_token_num = self.cache_config.max_prefill_token_num
         max_batches = self.cache_config.max_batches
         rank_cache_block_sizes = self._get_rank_cache_block_sizes(cache_block_sizes)
+        replay_workspace = self._get_replayssm_workspace_size()
         dsa_score_workspace = self._get_dsa_score_workspace_size()
         runtime_cache_size = 0
         while max_prefill_token_num > 0:
@@ -335,6 +423,8 @@ class ExecutorBase:
             runtime_cache_size = int((max_prefill_token_num + max_batches * 2) * vocab_size * 2)
             # The DCP phase estimate already includes indexer scores.
             runtime_cache_size += max(dsa_score_workspace, self._get_dcp_workspace_size(max_prefill_token_num))
+            runtime_cache_size += replay_workspace
+            runtime_cache_size += self._get_dflash2_runtime_size(max_prefill_token_num)
             available_mems = [int((free_mem - runtime_cache_size) * cache_max_entry_count) for free_mem in free_mems]
             # Keep at least a small number of KV blocks after runtime reserve.
             # If not possible, reduce the prefill token budget and try again.
@@ -400,6 +490,31 @@ class ExecutorBase:
             model_config = getattr(self, 'model_config', None)
         state_specs = getattr(model_config, 'state_cache_specs', None)
         mems = StateCacheEngine.get_state_slot_nbytes(states_shapes, state_specs=state_specs)
+        if (getattr(model_config, 'enable_replayssm', False)
+                and not getattr(self, '_replayssm_memory_logged', False)):
+            from lmdeploy.pytorch.consts import (
+                GDN_CONV_STATE_CACHE_NAME,
+                GDN_REPLAY_CHECKPOINT_CACHE_NAME,
+            )
+            base_names = {GDN_CONV_STATE_CACHE_NAME, GDN_REPLAY_CHECKPOINT_CACHE_NAME}
+            base_specs = [spec for spec in state_specs if spec.name in base_names]
+            base_slot = StateCacheEngine.get_state_slot_nbytes(
+                [(spec.shape, spec.dtype) for spec in base_specs], state_specs=base_specs)
+            extra_slot = mems - base_slot
+            logger.info(
+                'ReplaySSM state cache: mode=%s L=%d aligned_bytes_per_slot=%d '
+                'base_conv_checkpoint_bytes_per_slot=%d non_base_state_bytes_per_slot=%d '
+                'num_state_caches=%d total_bytes=%d '
+                '(attention TP shards GDN state; EP does not).',
+                'mtp' if model_config.model_paradigm == 'ar_spec' else 'standard',
+                model_config.replayssm_buffer_len,
+                mems,
+                base_slot,
+                extra_slot,
+                num_state_caches,
+                mems * num_state_caches,
+            )
+            self._replayssm_memory_logged = True
         mems *= num_state_caches
 
         return mems
@@ -482,9 +597,36 @@ class ExecutorBase:
         """Ask each worker to retain its cache plans and return byte sizes."""
         raise NotImplementedError('Not Implemented.')
 
+    def _get_replayssm_workspace_size(self) -> int:
+        """Bound all retained power-of-two snapshot capacities on one worker.
+
+        Named specs already contain attention-TP-local geometry. Each layer keeps four separate allocations per
+        capacity, rounded to CUDA allocator's 512 B minimum block. Include every bucket, even with sparse graph capture
+        sizes: eager/mixed-phase forwards can visit intermediate capacities too.
+        """
+        model_config = self.model_config
+        max_batches = self.cache_config.max_batches
+        if not model_config.enable_replayssm or model_config.model_paradigm != 'ar_spec':
+            return 0
+        names = {GDN_REPLAY_RAW_V_CACHE_NAME, GDN_REPLAY_RAW_K_CACHE_NAME,
+                 GDN_REPLAY_G_CACHE_NAME, GDN_REPLAY_BETA_CACHE_NAME}
+        specs = [spec for spec in model_config.state_cache_specs if spec.name in names]
+        if len(specs) != len(names):
+            raise ValueError('MTP ReplaySSM requires all four raw-history workspace specs.')
+        total = 0
+        for exponent in range((max_batches - 1).bit_length() + 1):
+            capacity = 1 << exponent
+            for spec in specs:
+                size = capacity * math.prod(spec.shape) * spec.dtype.itemsize
+                total += ((size + 511) // 512 * 512) * len(spec.layer_ids)
+        return total
+
     def _reserve_runtime_mem(self, free_mems: list[int], cache_block_sizes: list[_WorkerCachePlanSizes],
                              spec_cache_config: CacheConfig | None) -> list[int]:
         """Reserve runtime memory and update prefill token limit if needed."""
+        replay_workspace = self._get_replayssm_workspace_size()
+        if replay_workspace:
+            logger.info('Reserve %d bytes for retained ReplaySSM MTP snapshot workspaces.', replay_workspace)
         dsa_score_workspace = self._get_dsa_score_workspace_size()
         if dsa_score_workspace > 0:
             logger.info('Reserve %d MiB for DSA prefill score workspace.',
@@ -536,9 +678,13 @@ class ExecutorBase:
         self._validate_memdecode_configs()
         self.cache_config.states_shapes = self.model_config.states_shapes
         self._validate_compact_state_config()
+        self._validate_decode_snapshot_backend()
         if (self.cache_config.states_shapes and self.cache_config.needs_prefix_cache_identity
                 and self.cache_config.prefill_save_alignment % self.cache_config.block_size != 0):
             raise ValueError('prefill_save_alignment must be a multiple of block_size')
+        # Model/backend hooks may change block size after constructor validation.
+        if self.cache_config.prefix_cache_decode_state_interval % self.cache_config.block_size != 0:
+            raise ValueError('prefix_cache_decode_state_interval must be a multiple of block_size')
 
         spec_cache_config, spec_model_config = self._get_spec_configs()
         cache_block_sizes = self._prepare_worker_cache_plans(self.cache_config, spec_cache_config)
@@ -547,6 +693,10 @@ class ExecutorBase:
         free_mems = self._reserve_state_cache_mem(free_mems, cache_block_sizes)
         free_mems = self._reserve_runtime_mem(free_mems, cache_block_sizes, spec_cache_config)
         self._update_num_gpu_blocks(free_mems, cache_block_sizes, spec_cache_config)
+        if self.cache_config.max_session_len is None:
+            self.cache_config.max_session_len = self.cache_config.resolve_session_len(None)
+        if spec_cache_config is not None:
+            spec_cache_config.max_session_len = self.cache_config.max_session_len
 
         self.set_cache_config(self.cache_config, spec_cache_config)
         self.set_model_config(self.model_config, spec_model_config)

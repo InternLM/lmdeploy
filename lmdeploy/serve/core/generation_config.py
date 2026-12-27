@@ -5,6 +5,7 @@ helpers."""
 from __future__ import annotations
 
 import dataclasses
+import json
 from typing import Any
 
 from pydantic import BaseModel
@@ -12,21 +13,60 @@ from pydantic import BaseModel
 from lmdeploy.messages import GenerationConfig
 from lmdeploy.utils import get_logger
 
+from .exceptions import ErrorCode, RequestError
+
 logger = get_logger('lmdeploy')
 _GENERATION_CONFIG_FIELDS = {field.name for field in dataclasses.fields(GenerationConfig)}
 
 
+_GLM5_FLASH_ARCH = 'Glm5NextForConditionalGeneration'
+_GLM5_FLASH_EFFORT_ALIASES = {'medium': 'high', 'xhigh': 'max', 'ultra': 'max'}
+_SUPPORTED_REASONING_EFFORTS_BY_ARCH: dict[str, tuple[str, ...]] = {
+    _GLM5_FLASH_ARCH: ('low', 'high', 'max'),
+}
+
+
+def resolve_reasoning_effort_alias(engine, effort: str | None) -> str | None:
+    """Resolve API effort aliases for GLM-5.3-Flash."""
+    if effort is not None and getattr(engine, 'arch', None) == _GLM5_FLASH_ARCH:
+        return _GLM5_FLASH_EFFORT_ALIASES.get(effort, effort)
+    return effort
+
+
+def validate_reasoning_effort(
+    engine,
+    effort: str | None,
+    *,
+    supported_by_arch: dict[str, tuple[str, ...]] | None = None,
+) -> None:
+    """Reject unsupported architecture-specific reasoning effort levels."""
+    if effort is None:
+        return
+    efforts_by_arch = _SUPPORTED_REASONING_EFFORTS_BY_ARCH if supported_by_arch is None else supported_by_arch
+    supported = efforts_by_arch.get(engine.arch)
+    if supported is None or effort in supported:
+        return
+    model_label = f' for {engine.model_name}' if engine._has_configured_model_name else ''
+    expected = ', '.join(supported[:-1]) + f' and {supported[-1]}'
+    raise RequestError(
+        ErrorCode.INVALID_REQUEST,
+        f'Unsupported reasoning_effort {effort!r}{model_label}. Supported efforts are {expected}.')
+
+
 def _filter_gen_config(config: dict[str, Any]) -> dict[str, Any]:
-    return {key: value for key, value in config.items() if key in _GENERATION_CONFIG_FIELDS}
+    return {key: value for key, value in config.items() if key in _GENERATION_CONFIG_FIELDS and value is not None}
 
 
 def _load_hf_generation_config(path: str, trust_remote_code: bool) -> dict[str, Any]:
-    from transformers import GenerationConfig
+    from transformers.utils import GENERATION_CONFIG_NAME, cached_file
 
     try:
-        cfg = GenerationConfig.from_pretrained(path, trust_remote_code=trust_remote_code)
-        return cfg.to_diff_dict()
-    except OSError:
+        config_file = cached_file(path, GENERATION_CONFIG_NAME)
+        # Keep explicit values, even when they match Transformers defaults.
+        # Instantiating GenerationConfig also adds defaults for absent fields.
+        with open(config_file, encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return {}
 
 

@@ -63,9 +63,20 @@ class MPEngine(EngineBase):
         """End session."""
         return self._collective_rpc('end_session', session_id)
 
-    async def sleep(self, level: int):
+    async def get_sleep_error(self, level: int = 1) -> str | None:
+        """Query coordinator sleep capability before frontend session
+        cleanup."""
+        return await self._collective_rpc_async('get_sleep_error', level)
+
+    async def can_reuse_weight_version(self, weight_version: str) -> bool:
+        """Ask the engine workers whether the Store version can be reused."""
+        return await self._collective_rpc_async('can_reuse_weight_version', weight_version)
+
+    async def sleep(self, level: int, weight_version: str | None = None):
         """sleep."""
-        return await self._collective_rpc_async('sleep', level)
+        if weight_version is None:
+            return await self._collective_rpc_async('sleep', level)
+        return await self._collective_rpc_async('sleep', level, weight_version=weight_version)
 
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
@@ -111,6 +122,12 @@ class MPEngine(EngineBase):
         """Init rdma link."""
         return self._collective_rpc('p2p_initialize', conn_request)
 
+    def get_pd_engine_info(self):
+        return self._collective_rpc('get_pd_engine_info')
+
+    def pd_control(self, request):
+        return self._collective_rpc('pd_control', request)
+
     def p2p_connect(self, conn_request: DistServeConnectionRequest):
         """rdma_connect."""
         return self._collective_rpc('p2p_connect', conn_request)
@@ -134,6 +151,12 @@ class MPEngineInstance(EngineInstanceBase):
     def __init__(self, engine: MPEngine):
         self.engine = engine
         self.session_states = engine.session_states
+
+    async def trim_routed_experts(self, key: str, num_rows: int) -> str:
+        return await self.engine._collective_rpc_async('trim_routed_experts', key, num_rows)
+
+    async def async_resume_multimodal(self, session_id: int, seq_id: int, inputs: dict):
+        return await self.engine._collective_rpc_async('instance_resume_multimodal', session_id, seq_id, inputs)
 
     async def async_end(self, session_id: int):
         """End the given session."""

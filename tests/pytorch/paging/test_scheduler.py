@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -55,6 +56,26 @@ class TestScheduler:
     def scheduler(self, cache_config, scheduler_config, seq_meta):
         yield Scheduler(scheduler_config=scheduler_config, cache_config=cache_config, seq_meta=seq_meta)
 
+    @pytest.mark.parametrize('stop_first', [False, True])
+    def test_end_session_releases_multimodal_storage(self, scheduler, stop_first):
+        from lmdeploy.pytorch.multimodal.data_type import MultiModalData
+
+        pixels = torch.ones(2, 2)
+        pixels_ref = weakref.ref(pixels)
+        seq = scheduler.add_session(0).add_sequence(
+            [1, 2, 3], multimodals={'image': [MultiModalData(pixels, 0, 2)]})
+        del pixels
+
+        if stop_first:
+            scheduler.stop_session(0)
+        assert pixels_ref() is not None
+
+        scheduler.end_session(0)
+        # Keep seq alive: terminal cleanup must release its large inputs
+        # even while state/sequence cycles or transfer bookkeeping survive.
+        assert seq.history_multimodals.empty()
+        assert pixels_ref() is None
+
     def test_schedule_base(self, scheduler, block_size, num_gpu_blocks):
         block_manager = scheduler.block_manager
         assert scheduler.schedule_metrics.cache_usage == 0.0
@@ -93,6 +114,21 @@ class TestScheduler:
         scheduler = Scheduler(scheduler_config=scheduler_config, cache_config=cache_config, seq_meta=seq_meta)
 
         assert scheduler.schedule_metrics.cache_usage == 0.0
+
+    def test_waiting_metrics_cover_pd_and_media_but_exclude_preserved_exports(self, scheduler):
+        from lmdeploy.pytorch.paging.seq_states import StateBase
+
+        # One sequence in every lifecycle state, including terminal/cache-only states.
+        for session_id, status in enumerate(MessageStatus):
+            seq = scheduler.add_session(session_id).add_sequence([1])
+            seq.state.to_state(StateBase._registry[status])
+        metrics = scheduler.schedule_metrics
+        assert metrics.active_seqs == 1
+        assert metrics.waiting_seqs == 8
+        assert (metrics.pd_queued_seqs, metrics.pd_receiving_seqs, metrics.pd_ready_seqs) == (1, 2, 1)
+        for session in scheduler.get_sessions():
+            scheduler.end_session(session.session_id)
+        assert scheduler.schedule_metrics.waiting_seqs == 0
 
     @pytest.mark.parametrize(('save_alignment', 'chunks'), [
         (16, [(32, False), (16, False), (1, True)]),

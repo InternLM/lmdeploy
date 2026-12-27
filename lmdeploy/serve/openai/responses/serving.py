@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, Request
 
 from lmdeploy.serve.core.chat_runner import ChatRunner, ChatRunnerOptions
 from lmdeploy.serve.core.exceptions import RequestError
+from lmdeploy.serve.core.pd import parse_pd_request
 from lmdeploy.serve.openai.responses.protocol import ResponsesRequest
 from lmdeploy.serve.openai.responses.request import (
     check_request,
@@ -35,14 +36,17 @@ class OpenAIServingResponses:
         warn_ignored_request_fields(request)
 
         try:
+            pd_options = parse_pd_request(await raw_request.json(), self.server_context.async_engine)
             chat_runner = await ChatRunner.prepare(
                 self.server_context,
                 request_context.chat_request,
                 ChatRunnerOptions(
                     do_preprocess=True,
-                    gen_config_kwargs=dict(random_seed=request.seed),
+                    gen_config_kwargs=dict(random_seed=request.seed, **pd_options),
                 ),
             )
+            if pd_options['pd_prefill']:
+                return await chat_runner.collect_prefill(raw_request)
         except RequestError as error:
             return request_error_response(error)
         created_time = int(time.time())
@@ -78,6 +82,7 @@ class OpenAIServingResponses:
             created_time=created_time,
             text=res.text,
             tool_calls=res.tool_calls,
+            reasoning_content=res.reasoning_content,
             input_tokens=res.input_token_len,
             cached_tokens=res.cached_tokens,
             output_tokens=res.generate_token_len,

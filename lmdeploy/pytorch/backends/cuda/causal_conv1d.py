@@ -5,9 +5,35 @@ from functools import lru_cache, partial
 import torch
 
 from ..causal_conv1d import CausalConv1dImpl
-from ..gated_delta_rule import GatedDeltaMeta
+from ..gated_delta_rule import GatedDeltaMeta, GatedDeltaReplayState
 from .step_metadata import register_piecewise_graph_impl
 from .utils import has_tilelang
+
+
+def update_prefill_conv_state(x, conv_state, gated_delta_meta):
+    """Write each row's final window and return its chronological input
+    history."""
+    state_ids = gated_delta_meta.state_ids
+    final_state = x[0, gated_delta_meta.conv_idx].transpose(-2, -1)
+    if gated_delta_meta.spec_conv_offsets is not None:
+        read_offsets, write_offsets = gated_delta_meta.spec_conv_offsets
+        channels = torch.arange(conv_state.size(1), device=conv_state.device)[None, :, None]
+        all_inits = conv_state[state_ids[:, None, None], channels, read_offsets[:, None, :]]
+    else:
+        all_inits = conv_state[state_ids, :, 1:]
+
+    all_inits.masked_fill_(gated_delta_meta.is_init[:, None, None], 0.0)
+    # A short prefill keeps its own history, including when that history
+    # was restored into a speculative ring buffer.
+    history = all_inits.gather(2, gated_delta_meta.conv_history_idx[:, None, :].expand(
+        -1, all_inits.size(1), -1))
+    final_state = torch.where(gated_delta_meta.conv_history_mask[:, None, :], history, final_state)
+    if gated_delta_meta.spec_conv_offsets is not None:
+        conv_state[state_ids[:, None, None], channels, write_offsets[:, None, :]] = final_state
+    else:
+        conv_state.index_copy_(0, state_ids, final_state)
+
+    return all_inits
 
 
 class CausalConv1dTilelangImpl(CausalConv1dImpl):
@@ -30,32 +56,12 @@ class CausalConv1dTilelangImpl(CausalConv1dImpl):
         gated_delta_meta: GatedDeltaMeta,
         activation: str,
     ) -> torch.Tensor:
-        state_ids = gated_delta_meta.state_ids
-
         assert x.dim() == 3
         if weight.dim() == 3:
             assert weight.size(1) == 1
             weight = weight[:, 0]
 
-        final_state = x[0, gated_delta_meta.conv_idx].transpose(-2, -1)
-        if gated_delta_meta.spec_conv_offsets is not None:
-            read_offsets, write_offsets = gated_delta_meta.spec_conv_offsets
-            channels = torch.arange(conv_state.size(1), device=conv_state.device)[None, :, None]
-            all_inits = conv_state[state_ids[:, None, None], channels, read_offsets[:, None, :]]
-        else:
-            all_inits = conv_state[state_ids, :, 1:]
-
-        all_inits.masked_fill_(gated_delta_meta.is_init[:, None, None], 0.0)
-        # A short prefill keeps its own history, including when that history
-        # was restored into a speculative ring buffer.
-        history = all_inits.gather(2, gated_delta_meta.conv_history_idx[:, None, :].expand(
-            -1, all_inits.size(1), -1))
-        final_state = torch.where(gated_delta_meta.conv_history_mask[:, None, :], history, final_state)
-        if gated_delta_meta.spec_conv_offsets is not None:
-            conv_state[state_ids[:, None, None], channels, write_offsets[:, None, :]] = final_state
-        else:
-            conv_state.index_copy_(0, state_ids, final_state)
-
+        all_inits = update_prefill_conv_state(x, conv_state, gated_delta_meta)
         output = self.conv1d_fn(
             x.transpose(-2, -1),
             weight,
@@ -95,7 +101,7 @@ class CausalConv1dTilelangImpl(CausalConv1dImpl):
             x: torch.Tensor,
             weight: torch.Tensor,
             bias: torch.Tensor | None,
-            conv_state: torch.Tensor,
+            conv_state: torch.Tensor | GatedDeltaReplayState,
             gated_delta_meta: GatedDeltaMeta,
             activation: str,
         ) -> torch.Tensor:
@@ -114,7 +120,7 @@ class CausalConv1dTilelangImpl(CausalConv1dImpl):
             x: torch.Tensor,
             weight: torch.Tensor,
             bias: torch.Tensor | None,
-            conv_state: torch.Tensor,
+            conv_state: torch.Tensor | GatedDeltaReplayState,
             gated_delta_meta: GatedDeltaMeta,
             activation: str,
         ) -> torch.Tensor:
@@ -163,16 +169,28 @@ class CausalConv1dTilelangImpl(CausalConv1dImpl):
         x: torch.Tensor,
         weight: torch.Tensor,
         bias: torch.Tensor | None,
-        conv_state: torch.Tensor,
+        conv_state: torch.Tensor | GatedDeltaReplayState,
         gated_delta_meta: GatedDeltaMeta,
         activation: str,
     ) -> torch.Tensor:
         """Dispatch causal convolution by state layout and inference phase."""
+        if isinstance(conv_state, GatedDeltaReplayState):
+            return self.forward_replay(x, weight, bias, conv_state, gated_delta_meta, activation)
         if self.indexed_state:
             return self.forward_indexed(x, weight, bias, conv_state, gated_delta_meta, activation)
         if gated_delta_meta.is_decoding:
             return self.decode(x, weight, bias, conv_state, gated_delta_meta, activation)
         return self._prefill(x, weight, bias, conv_state, gated_delta_meta, activation)
+
+    def forward_replay(self, x, weight, bias, state, metadata, activation):
+        from lmdeploy.pytorch.kernels.cuda.replayssm_indexed import replay_conv_boundaries
+        if not metadata.is_decoding:
+            replay_conv_boundaries(x, state, metadata, weight.shape[-1])
+            return self._prefill(x, weight, bias, state.conv_state, metadata, activation)
+        output = self.decode(x, weight, bias, state.conv_state, metadata, activation)
+        if state.cursor.Tmax == 1:
+            replay_conv_boundaries(x, state, metadata, weight.shape[-1])
+        return output
 
     @staticmethod
     def forward_indexed(
@@ -196,7 +214,8 @@ class CausalConv1dTilelangImpl(CausalConv1dImpl):
             values = x[0].unflatten(0, (batch, width)).transpose(1, 2)
             output = causal_conv1d_update(values, conv_state, weight, bias=bias, activation=activation,
                                          conv_state_indices=ssm_state_meta.input_state_ids,
-                                         output_state_indices=ssm_state_meta.output_state_ids)
+                                         output_state_indices=ssm_state_meta.output_state_ids,
+                                         channel_contiguous=True)
             return output.transpose(1, 2).flatten(0, 1).unsqueeze(0)
         ssm_prefill_meta = metadata.ssm_prefill_meta
         output = indexed_causal_conv1d_fwd(

@@ -1,15 +1,46 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import codecs
 import json
 import os.path as osp
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 
 from lmdeploy.utils import get_logger
 
 # this file will be copied to triton server, make sure all
 # importing are starting from the package root lmdeploy
+
+
+# Inspect a bounded number of IDs in one call, allowing for skipped special tokens.
+_DETOKENIZE_CONTEXT_TOKENS = 16
+# A UTF-8 character split at the start of the suffix can consume at most three more bytes.
+_MIN_UTF8_CONTEXT_BYTES = 4
+
+
+@lru_cache(maxsize=1)
+def _byte_level_decoder() -> dict[str, int]:
+    from transformers.convert_slow_tokenizer import bytes_to_unicode
+    return {char: byte for byte, char in bytes_to_unicode().items()}
+
+
+def _incomplete_utf8_chars(tokens: list[str]) -> int:
+    """Count replacement characters produced by finalizing the pending
+    ByteLevel bytes."""
+    decoder = _byte_level_decoder()
+    tail = b''
+    for token in reversed(tokens):
+        try:
+            raw = bytes(decoder[c] for c in token)
+        except KeyError:
+            # ByteLevel decodes an unmapped (e.g. added) token as its literal UTF-8 bytes.
+            raw = token.encode()
+        tail = raw[-3:] + tail
+        if len(tail) >= 3:
+            break
+    _, consumed = codecs.utf_8_decode(tail, 'replace', False)
+    return len(tail[consumed:].decode('utf-8', errors='replace'))
 
 
 @dataclass
@@ -30,6 +61,9 @@ class DetokenizeState:
     prev_tokens: list[str] | None = None
     prefix_offset: int = 0
     read_offset: int = 0
+    # Number of characters already emitted from the uncommitted ByteLevel tokens.
+    # None selects the usual whole-token detokenization.
+    emitted_prefix_chars: int | None = None
 
     def as_tuple(self) -> tuple:
         """Return a tuple of states."""
@@ -322,19 +356,25 @@ class HuggingFaceTokenizer:
             spaces_between_special_tokens=spaces_between_special_tokens,
         )
 
-        # update state and get final decoded output
-        if len(new_text) > len(prefix_text) and not new_text.endswith('�'):
-            # utf-8 char at the end means it's a potential unfinished byte
-            # sequence from byte fallback tokenization.
-            # If it's in the middle, it's probably a real invalid id generated
-            # by the model
+        emitted = state.emitted_prefix_chars
+        start = len(prefix_text) + (emitted or 0)
+        withheld = int(new_text.endswith('\ufffd'))
+        if withheld and emitted is not None:
+            withheld = _incomplete_utf8_chars(output_tokens)
+        if withheld and emitted is not None:
+            # Release complete characters while leaving the undecided bytes for the next step.
+            delta = new_text[start:-withheld]
+            emitted += len(delta)
+        elif not withheld and len(new_text) > len(prefix_text):
+            delta = new_text[start:]
             prefix_offset = read_offset
             read_offset = len(output_tokens)
-            new_text = new_text[len(prefix_text):]
+            if emitted is not None:
+                emitted = 0
         else:
-            new_text = ''
+            delta = ''
 
-        return new_text, DetokenizeState(len(all_input_ids), prev_tokens, prefix_offset, read_offset)
+        return delta, DetokenizeState(len(all_input_ids), prev_tokens, prefix_offset, read_offset, emitted)
 
     def __call__(self, s: str | Sequence[str]):
         """Tokenize prompts.
@@ -498,6 +538,30 @@ class Tokenizer:
             str: text of decoding tokens.
         """
         return self.model.decode(t, offset, skip_special_tokens)
+
+    def detokenize_context(self, prompt: list[int], skip_special_tokens: bool) -> list[int]:
+        """Copy just the prompt context needed to decode the first PD chunk.
+
+        A plain ByteLevel decoder concatenates token bytes and decodes UTF-8. A character straddling the cut can consume
+        at most three bytes after it. With four or more visible bytes the cut can only change a common prefix of the two
+        strings compared by detokenize_incrementally.
+        """
+        if len(prompt) > _DETOKENIZE_CONTEXT_TOKENS and type(self.model) is HuggingFaceTokenizer:
+            from tokenizers.decoders import ByteLevel
+            from transformers import PreTrainedTokenizerFast
+
+            hf = self.model.model
+            # Tokenizers with custom conversion, normalization or chained
+            # decoders can still depend on the full context.
+            if type(hf) is PreTrainedTokenizerFast and isinstance(hf.backend_tokenizer.decoder, ByteLevel):
+                tail = prompt[-_DETOKENIZE_CONTEXT_TOKENS:]
+                pieces = hf.convert_ids_to_tokens(tail, skip_special_tokens=skip_special_tokens)
+                # Each ByteLevel symbol represents one byte. Literal added tokens
+                # can encode to more bytes, so this is a conservative lower bound.
+                min_bytes = sum(len(piece) for piece in pieces if piece)
+                if min_bytes >= _MIN_UTF8_CONTEXT_BYTES:
+                    return tail
+        return prompt.copy()
 
     def detokenize_incrementally(self,
                                  all_input_ids: Sequence[int],

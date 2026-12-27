@@ -1,16 +1,28 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """PyTorch engine configuration for GLM-5.3-Flash."""
 
+from dataclasses import replace
+
 import torch
 
+from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.config import StateCacheSpec
 from lmdeploy.pytorch.consts import (
+    GDN_CONV_STATE_CACHE_NAME,
+    GDN_REPLAY_BETA_CACHE_NAME,
+    GDN_REPLAY_CHECKPOINT_CACHE_NAME,
+    GDN_REPLAY_CURSOR_CACHE_NAME,
+    GDN_REPLAY_D_CACHE_NAME,
+    GDN_REPLAY_G_CACHE_NAME,
+    GDN_REPLAY_K_CACHE_NAME,
+    GDN_REPLAY_RAW_K_CACHE_NAME,
+    GDN_REPLAY_RAW_V_CACHE_NAME,
     GLM5_KDA_CONV_STATE,
     GLM5_KDA_RECURRENT_STATE,
     GLM5_KPOOL_TAIL_K_STATE,
     GLM5_KPOOL_TAIL_SCORE_STATE,
 )
-from lmdeploy.pytorch.disagg.config import EngineRole
+from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.utils import get_logger
 
 from .builder import AutoModelConfigBuilder
@@ -20,6 +32,7 @@ from .qwen3_next import _check_env_qwen3_next
 _GLM5_LINEAR_LAYER_TYPE = 'linear_attention'
 _GLM5_FULL_LAYER_TYPES = frozenset({
     'deepseek_sparse_attention',
+    'indexed_attention',
     'full_attention',
 })
 
@@ -27,8 +40,8 @@ _GLM5_FULL_LAYER_TYPES = frozenset({
 def update_cache_config(cache_config):
     """Keep the 64-token MLA / 16-entry KPool owner under one allocator
     reference."""
-    if cache_config.role != EngineRole.Hybrid:
-        raise ValueError('GLM-5.3 logical64/kernel64 cache does not support PD migration.')
+    if cache_config.role != EngineRole.Hybrid and cache_config.migration_backend != MigrationBackend.Mooncake:
+        raise ValueError('GLM-5.3 PD requires Mooncake and a full-prompt handoff.')
     if (cache_config.block_size, cache_config.kernel_block_size) != (64, 64):
         get_logger('lmdeploy').warning(
             'GLM-5.3 uses block_size=64 and kernel_block_size=64 '
@@ -36,8 +49,6 @@ def update_cache_config(cache_config):
     cache_config.block_size = 64
     cache_config.kernel_block_size = 64
     cache_config.prefix_cache_block_aligned = True
-    if cache_config.prefix_cache_token_lookahead and cache_config.prefix_cache_decode_state_interval:
-        raise ValueError('GLM-5.3 MTP prefix caching only publishes prefill checkpoints.')
     if cache_config.prefix_cache_decode_state_interval % 64:
         raise ValueError('GLM-5.3 prefix_cache_decode_state_interval must be a multiple of 64.')
 
@@ -79,7 +90,7 @@ def _set_layer_ids_compat(text_config, name: str,
 def _resolve_glm5_linear_config(text_config):
     """Normalize official and legacy GLM-5.3 hybrid-layer schemas.
 
-    Transformers 5.16 represents the hybrid layout with ``layer_types`` and
+    Transformers 5.17+ represents the hybrid layout with ``layer_types`` and
     linear-attention geometry with scalar fields.  Older checkpoints and the
     LMDeploy fallback config expose ``linear_attn_config`` plus convenience
     layer-id properties.  Keep ``layer_types`` authoritative when present and
@@ -101,7 +112,7 @@ def _resolve_glm5_linear_config(text_config):
         if invalid_types:
             raise ValueError(
                 'GLM-5.3 layer_types only supports linear_attention, '
-                'deepseek_sparse_attention, or full_attention, but got '
+                'deepseek_sparse_attention, indexed_attention, or full_attention, but got '
                 f'{invalid_types}.')
         linear_layer_ids = [
             layer_idx for layer_idx, layer_type in enumerate(layer_types)
@@ -188,6 +199,58 @@ def _resolve_glm5_linear_config(text_config):
     return legacy, linear_layer_ids, full_attention_layer_ids
 
 
+def configure_kda_replayssm(config, layer_ids, heads, dim, conv_width,
+                           num_spec_tokens, buffer_len):
+    """Replace only KDA banks; KPool tails retain their upstream layout.
+
+    Unlike scalar GDN, decay is channelwise and scales the key factor. Keep transformed keys/deltas in FP32 so
+    reconstruction does not introduce a BF16 rounding at each retained KDA transition.
+    """
+    from lmdeploy.pytorch.config import validate_replayssm_config
+
+    validate_replayssm_config(buffer_len, num_spec_tokens)
+    # Shared exact checkpoints use unit IDs; Replay runtime uses auxiliary IDs.
+    config.state_cache_is_indexed = True
+    config.enable_replayssm = True
+    config.replayssm_buffer_len = buffer_len
+    # W-1 accepted history + N+1 tentative inputs require W+N slots.
+    # This is convolution capacity, independent of the Replay history length.
+    conv_state_len = conv_width + num_spec_tokens
+    shapes = [
+        (GDN_CONV_STATE_CACHE_NAME, (3 * heads * dim, conv_state_len), torch.bfloat16),
+        (GDN_REPLAY_CHECKPOINT_CACHE_NAME, (heads, dim, dim), torch.float32),
+        (GDN_REPLAY_D_CACHE_NAME, (heads, buffer_len, dim), torch.float32),
+        (GDN_REPLAY_K_CACHE_NAME, (heads, buffer_len, dim), torch.float32),
+        (GDN_REPLAY_G_CACHE_NAME, (heads, buffer_len, dim), torch.float32),
+    ]
+    if num_spec_tokens:
+        shapes.extend([
+            (GDN_REPLAY_RAW_V_CACHE_NAME, (heads, buffer_len, dim), torch.bfloat16),
+            (GDN_REPLAY_RAW_K_CACHE_NAME, (heads, buffer_len, dim), torch.bfloat16),
+            (GDN_REPLAY_BETA_CACHE_NAME, (heads, buffer_len), torch.float32),
+        ])
+    tails = [spec for spec in config.state_cache_specs
+             if spec.name in (GLM5_KPOOL_TAIL_K_STATE, GLM5_KPOOL_TAIL_SCORE_STATE)]
+    config.state_cache_specs = [StateCacheSpec(name, shape, dtype, layer_ids=layer_ids)
+                                for name, shape, dtype in shapes]
+    config.state_cache_specs.extend([
+        StateCacheSpec(GDN_REPLAY_CURSOR_CACHE_NAME, (3,), torch.int32), *tails])
+    from lmdeploy.pytorch.consts import GDN_REPLAY_SHARED_CONV_CACHE_NAME, GDN_REPLAY_SHARED_STATE_CACHE_NAME
+
+    runtime_specs = [replace(spec, prefix_checkpoint=False, store_cacheable=False) for spec in config.state_cache_specs]
+    conv_spec = next(spec for spec in runtime_specs if spec.name == GDN_CONV_STATE_CACHE_NAME)
+    recurrent_spec = next(spec for spec in runtime_specs if spec.name == GDN_REPLAY_CHECKPOINT_CACHE_NAME)
+    config.state_cache_specs = [
+        *runtime_specs,
+        replace(conv_spec, name=GDN_REPLAY_SHARED_CONV_CACHE_NAME,
+                shape=(conv_spec.shape[0], conv_width - 1),
+                prefix_checkpoint=True, store_cacheable=True),
+        replace(recurrent_spec, name=GDN_REPLAY_SHARED_STATE_CACHE_NAME,
+                prefix_checkpoint=True, store_cacheable=True),
+    ]
+    config.states_shapes = [(tuple(spec.shape), spec.dtype) for spec in config.state_cache_specs]
+
+
 def _check_env_glm5_next(device: str):
     """Validate the reused KDA, dense-MLA, and FA3 dependencies."""
     _check_env_qwen3_next(device)
@@ -214,6 +277,25 @@ def _check_env_glm5_next(device: str):
             'K=512 and K=2048.')
 
 
+def _validate_ascend_geometry(text_config):
+    """Check both native and legacy KDA dimensions after HF overrides."""
+    head_dim = text_config.linear_attn_config['head_dim']
+    native_dim = getattr(text_config, 'linear_head_dim', None)
+    if head_dim != 128 or native_dim not in (None, 128) or text_config.qk_rope_head_dim != 0:
+        raise ValueError('Ascend GLM-5.3 requires KDA head_dim=128 and qk_rope_head_dim=0.')
+
+
+def _validate_ascend_cache(config, cache_config):
+    """Check the resolved dtype and policy before cache layout selection."""
+    if config.dtype != torch.bfloat16:
+        component = 'MTP' if config.draft_weight_names else 'recurrent KDA'
+        raise ValueError(f'GLM-5.3 {component} on Ascend requires bfloat16, got {config.dtype}.')
+    if cache_config.quant_policy:
+        raise ValueError(f'GLM-5.3 MLA on Ascend does not support quant_policy={int(cache_config.quant_policy)}. '
+                         'Use quant_policy=0 for BF16 KV cache.')
+    _validate_ascend_geometry(config.hf_config.text_config)
+
+
 class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
     """Combine sparse-MLA KV cache and KDA recurrent-state resources."""
 
@@ -222,26 +304,48 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
         return getattr(hf_config, 'model_type', None) == 'glm5_next'
 
     @classmethod
-    def build(cls, hf_config, model_path: str | None = None, **kwargs):
+    def build(cls, hf_config, model_path: str | None = None, *, dcp: int = 1, **kwargs):
         if not hasattr(hf_config, 'text_config'):
             raise ValueError('GLM-5.3 config must define `text_config`.')
+        if dcp > 1:
+            raise ValueError('GLM-5.3 KPool attention requires an unsharded KV cache. Use dcp=1.')
 
         text_config = hf_config.text_config
         if text_config.index_kpool != 4:
             raise ValueError('GLM-5.3 currently requires index_kpool=4 for its 64-token cache owner.')
+        ascend = kwargs.get('device_type') in ('ascend', 'npu')
+        if ascend:
+            from lmdeploy.pytorch.backends.ascend.model_config import load_modelslim_config
+            load_modelslim_config(hf_config, model_path)
         quant_config = getattr(hf_config, 'quantization_config', None)
+        if (_envs.fp8_moe_only and quant_config is not None
+                and quant_config.get('quant_method') == 'fp8'
+                and quant_config.get('lmdeploy_patched', False)):
+            quant_config['fp8_quant_scope'] = 'moe_only'
+            get_logger('lmdeploy').info(
+                'Enable fp8_quant_scope=moe_only for glm5_next because LMDEPLOY_FP8_MOE_ONLY=1 '
+                'and the FP8 quantization config is LMDeploy-synthesized.')
         if quant_config is not None:
             text_config.quantization_config = quant_config
 
         linear_config, linear_layer_ids, full_attention_layer_ids = (
             _resolve_glm5_linear_config(text_config))
-        is_draft = kwargs.get('is_draft_model', False)
+        is_draft_model = kwargs.get('is_draft_model', False)
+        enable_replayssm = kwargs.get('enable_replayssm', False) and not is_draft_model
         num_spec_tokens = kwargs.get('num_spec_tokens', 0)
-        if is_draft and getattr(text_config, 'num_nextn_predict_layers', 0) != 1:
+        if is_draft_model and getattr(text_config, 'num_nextn_predict_layers', 0) != 1:
             raise ValueError('GLM-5.3 MTP requires one checkpoint predictor layer.')
+        if enable_replayssm and kwargs.get('spec_method') not in (None, 'deepseek_mtp'):
+            raise ValueError('GLM-5.3 ReplaySSM supports deepseek_mtp only.')
+        # External block drafts have separate checkpoints, not a native predictor.
+        spec_method = kwargs.get('spec_method')
+        external_draft = spec_method in ('dflash', 'dspark') and not is_draft_model
+        layout_method = None if external_draft else spec_method
         config = DeepseekV32ModelConfigBuilder.build(
             text_config, model_path=model_path,
-            **dict(kwargs, is_draft_model=False))
+            **dict(kwargs, is_draft_model=False, spec_method=layout_method))
+        if external_draft:
+            config.model_paradigm = 'ar_spec'
 
         tp = kwargs.get('tp', 1)
         num_linear_layers = len(linear_layer_ids)
@@ -261,18 +365,28 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
         # DeepSeek-V3.2 token indexer selected by mla_index_topk.  Keeping this
         # unset avoids selecting the generic token indexer.
         config.mla_index_topk = None
-        config.supports_mla_fp8_cache = True
+        if ascend:
+            _validate_ascend_geometry(text_config)
+            config.validate_cache_config_func = _validate_ascend_cache
+            config.uses_device_sparse_mla = True
+            # The NoPE kernel retains one 64-channel zero RoPE tensor per KV allocation.
+            config.cache_workspace_bytes_per_token = 64 * torch.bfloat16.itemsize
+        config.supports_mla_fp8_cache = not ascend
         config.reserve_dsa_score_workspace = True
         config.k_head_dim = text_config.kv_lora_rank
         # CUDA stores exact-boundary KDA units; KPool remains request-private.
         # Store resumes on 64-token boundaries, where the KPool tail is empty.
         config.state_cache_is_indexed = kwargs.get('device_type', 'cuda') in ('cuda', 'auto')
         ring_shape = ((num_spec_tokens + 1,) if num_spec_tokens else ()) if not config.state_cache_is_indexed else ()
+        conv_len = conv_kernel_size - 1 if config.state_cache_is_indexed else conv_kernel_size + num_spec_tokens
+        # Ascend updates token-major convolution rows and checkpoints each speculative tail.
+        conv_shape = (conv_len, conv_dim) if ascend else (conv_dim, conv_len)
+        tail_shape = ((*ring_shape, text_config.index_kpool) if ascend else
+                      (text_config.index_kpool + 1 + num_spec_tokens,))
         config.state_cache_specs = [
             StateCacheSpec(
                 GLM5_KDA_CONV_STATE,
-                (num_linear_layers, conv_dim,
-                 conv_kernel_size - 1 if config.state_cache_is_indexed else conv_kernel_size + num_spec_tokens),
+                (num_linear_layers, *conv_shape),
                 torch.bfloat16,
             ),
             StateCacheSpec(
@@ -282,8 +396,7 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
             ),
             StateCacheSpec(
                 GLM5_KPOOL_TAIL_K_STATE,
-                (num_full_layers, text_config.index_kpool + 1 + num_spec_tokens,
-                 text_config.index_head_dim),
+                (num_full_layers, *tail_shape, text_config.index_head_dim),
                 torch.bfloat16,
                 store_cacheable=False,
                 # Prefix checkpoints are 64-token aligned and index_kpool=4:
@@ -293,8 +406,7 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
             ),
             StateCacheSpec(
                 GLM5_KPOOL_TAIL_SCORE_STATE,
-                (num_full_layers, text_config.index_kpool + 1 + num_spec_tokens,
-                 text_config.index_head_dim),
+                (num_full_layers, *tail_shape, text_config.index_head_dim),
                 torch.bfloat16,
                 store_cacheable=False,
                 prefix_checkpoint=False,
@@ -307,16 +419,21 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
             for spec in config.state_cache_specs
         ]
         config.is_gated_delta = True
+        if enable_replayssm:
+            configure_kda_replayssm(
+                config, linear_layer_ids, local_heads, head_dim, conv_kernel_size,
+                num_spec_tokens, kwargs.get('replayssm_buffer_len', 16))
         config.update_cache_config_func = update_cache_config
-        if kwargs.get('spec_method') not in (None, 'deepseek_mtp'):
+        if spec_method not in (None, 'deepseek_mtp', 'dspark'):
             config.prefix_caching_unsupported_reason = (
-                'GLM-5.3 prefix caching supports AR and deepseek_mtp only.')
+                'GLM-5.3 prefix caching supports AR, deepseek_mtp and DSpark only.')
         config.check_env_func = _check_env_glm5_next
         config.hf_config = hf_config
         config.llm_config = text_config
-        if is_draft:
+        if is_draft_model:
             # The predictor has MLA/KPool but no KDA or mHC. Its unfinished
             # KPool tail is reconstructed from its own pageable token cache.
+            config.draft_weight_names = ('rot.weight',)
             hf_config.architectures = ['Glm5NextMTPModel']
             if hasattr(hf_config, 'auto_map'):
                 del hf_config.auto_map

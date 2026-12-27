@@ -20,10 +20,11 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from lmdeploy.pytorch.long_context import get_last_prefill_save_step
-from lmdeploy.pytorch.messages import SchedulerSequence
+from lmdeploy.pytorch.messages import MessageStatus, SchedulerSequence
+from lmdeploy.pytorch.prefix_cache_state import StorePrefix
 from lmdeploy.utils import get_logger
 
-from .checkpoint import StateCheckpointIndex, checkpoint_anchor_step
+from .checkpoint import StateCheckpointIndex, StateCheckpointVerifyStatus, checkpoint_anchor_step
 from .node import Node, NodeStateCheckpoint
 
 if TYPE_CHECKING:
@@ -70,6 +71,10 @@ class StateCheckpointLifecycle:
         self._state_manager = state_manager
         self._index = index
         self._snapshot_match_data = snapshot_match_data
+        # Cumulative frozen partial-KV blocks released by evicting a
+        # checkpoint. Only the shared eviction loop counts them, so discarding a
+        # reservation, replacing a checkpoint, or clearing the trie does not.
+        self.num_frozen_blocks_evicted = 0
 
     def prepare_restore_batch(self, seqs: list[SchedulerSequence]) -> CheckpointCopyPlan:
         """Pin selected restores and expose their logical copy pairs."""
@@ -134,19 +139,6 @@ class StateCheckpointLifecycle:
             kv_block_pairs=tuple(kv_block_pairs),
         )
 
-    def reserve_decode_save_batch(
-        self,
-        seqs: list[SchedulerSequence],
-        interval: int,
-    ) -> CheckpointCopyPlan:
-        """Reserve replaceable decode checkpoints for one forward batch."""
-        state_pairs = []
-        for seq in seqs:
-            state_idx = self.reserve_decode_save(seq, interval)
-            if state_idx >= 0:
-                state_pairs.append((int(seq.logical_state), int(state_idx)))
-        return CheckpointCopyPlan(state_pairs=tuple(state_pairs))
-
     def finish_forward_dispatch(
         self,
         seqs: list[SchedulerSequence],
@@ -158,8 +150,37 @@ class StateCheckpointLifecycle:
             self.publish_saves(seqs, pin_saves=True)
         self.unpin_restores(seqs)
 
-    def reserve_save(self, seq: SchedulerSequence, step: int = None, is_decode: bool = False):
-        """Reserve a checkpoint at an exact safe prefill boundary."""
+    def reserve_decode_snapshot(self) -> int:
+        """Reserve an unnamed slot before generated tokens have a cache
+        identity."""
+        if not self._prefix_cache_enabled or not self._state_checkpoints_enabled:
+            return -1
+        if self._state_manager.get_num_free_checkpoint() == 0 and self.evict(1) == 0:
+            return -1
+        return self._state_manager.allocate_checkpoint_state()
+
+    def publish_decode_snapshot(self, seq: SchedulerSequence, step: int, slot: int) -> bool:
+        """Attach a completed snapshot after acceptance establishes its exact
+        identity."""
+        node = self._find_checkpoint_node(seq, step)
+        if node is None or self._node_has_slot(node):
+            return False
+        if not self._release_replaceable_decode_checkpoint(seq, step):
+            return False
+        node.state_checkpoint = NodeStateCheckpoint(slot=slot, step=step)
+        try:
+            self._publish_checkpoint(node, seq)
+        except Exception:
+            # The caller retains slot ownership if publication fails.
+            node.state_checkpoint = None
+            raise
+        seq.prefix_cache.decode_checkpoint_node = node
+        seq.prefix_cache.last_decode_save_step = max(seq.prefix_cache.last_decode_save_step, step)
+        return True
+
+    def reserve_save(self, seq: SchedulerSequence, step: int = None):
+        """Reserve a checkpoint at a policy-aligned, model-safe prefill
+        boundary."""
         self.discard_save(seq)
 
         if not self._prefix_cache_enabled or not self._state_checkpoints_enabled:
@@ -167,15 +188,18 @@ class StateCheckpointLifecycle:
 
         if step is None:
             step = seq.num_valid_ids
-        if not is_decode and seq._seq_meta.prefill_save_last_only and step != get_last_prefill_save_step(seq):
+        save_alignment = seq._seq_meta.prefill_save_alignment
+        if save_alignment and step % save_alignment:
+            return -1
+        if seq._seq_meta.prefill_save_last_only and step != get_last_prefill_save_step(seq):
             return -1
         lookahead = seq._seq_meta.prefix_cache_token_lookahead
-        if lookahead and (is_decode or step + lookahead > seq.input_end_pos or seq.logprob_start_pos >= 0):
+        if lookahead and (step + lookahead > seq.input_end_pos or seq.logprob_start_pos >= 0):
             return -1
-        alignment = seq._seq_meta.prefix_cache_checkpoint_block_size
-        if alignment and step % alignment:
+        required_block_alignment = seq._seq_meta.prefix_cache_checkpoint_block_size
+        if required_block_alignment and step % required_block_alignment:
             return -1
-        if step <= 0 or (is_decode and step % self._block_size != 0):
+        if step <= 0:
             return -1
         if step > seq.num_valid_ids:
             return -1
@@ -191,40 +215,13 @@ class StateCheckpointLifecycle:
             slot = self._reserve_checkpoint(node, step, seq=seq)
         except MemoryError:
             return -1
-        except RuntimeError as e:
-            if 'No free states' not in str(e):
-                raise
-            return -1
         if slot < 0:
             return -1
 
-        seq.prefix_cache.pending_save.reserve(slot, step, node, is_decode)
-        logger.debug('Reserve SSM prefix-cache checkpoint: session_id=%s seq_id=%s step=%s state_idx=%s '
-                     'is_decode=%s', seq.session_id, seq.seq_id, step, slot, is_decode)
+        seq.prefix_cache.pending_save.reserve(slot, step, node)
+        logger.debug('Reserve SSM prefix-cache checkpoint: session_id=%s seq_id=%s step=%s state_idx=%s',
+                     seq.session_id, seq.seq_id, step, slot)
         return slot
-
-    def reserve_decode_save(self, seq: SchedulerSequence, interval: int, step: int = None):
-        """Reserve a bounded, replaceable decode checkpoint."""
-        if step is None:
-            step = seq.num_valid_ids
-        if interval <= 0 or step % interval != 0:
-            return -1
-        if not self._prefix_cache_enabled or not self._state_checkpoints_enabled:
-            return -1
-        if step <= 0 or step % self._block_size != 0:
-            return -1
-        if step > seq.num_valid_ids:
-            return -1
-        if seq.clamp_prefix_cache_match_step(step) != step:
-            return -1
-        node = self._find_checkpoint_node(seq, step)
-        if node is None or self._node_has_slot(node):
-            return -1
-
-        if not self._release_replaceable_decode_checkpoint(seq, step):
-            return -1
-
-        return self.reserve_save(seq, step=step, is_decode=True)
 
     def discard_save(self, seq: SchedulerSequence):
         """Discard an unpublished checkpoint reservation for a sequence."""
@@ -236,14 +233,10 @@ class StateCheckpointLifecycle:
         slot = pending_save.slot
         save_step = pending_save.step
         node = pending_save.node
-        is_decode = pending_save.is_decode
         pending_save.clear()
         if self._is_unpublished_reservation(node, slot):
-            if is_decode and prefix_cache.decode_checkpoint_node is node:
-                prefix_cache.decode_checkpoint_node = None
             logger.debug('Discard SSM prefix-cache checkpoint reservation: session_id=%s seq_id=%s step=%s '
-                         'state_idx=%s is_decode=%s', seq.session_id, seq.seq_id, save_step, slot,
-                         is_decode)
+                         'state_idx=%s', seq.session_id, seq.seq_id, save_step, slot)
             self.release_checkpoint(node)
             return True
         return False
@@ -257,31 +250,34 @@ class StateCheckpointLifecycle:
             return False
         slot = pending_save.slot
         save_step = pending_save.step
-        is_decode = pending_save.is_decode
         node = pending_save.node
 
         invalid_reason = self._publication_invalid_reason(node, slot, save_step)
         if invalid_reason is not None:
             pending_save.clear()
             logger.debug('Drop invalid SSM prefix-cache checkpoint publication: session_id=%s seq_id=%s step=%s '
-                         'state_idx=%s is_decode=%s reason=%s', seq.session_id, seq.seq_id, save_step, slot,
-                         is_decode, invalid_reason)
-            self._release_invalid_reservation(seq, node, slot, is_decode)
+                         'state_idx=%s reason=%s', seq.session_id, seq.seq_id, save_step, slot, invalid_reason)
+            self._release_invalid_reservation(node, slot)
             return False
 
         try:
             self._publish_checkpoint(node, seq)
         except Exception:
             pending_save.clear()
-            self._release_invalid_reservation(seq, node, slot, is_decode)
+            self._release_invalid_reservation(node, slot)
             raise
         pending_save.clear()
-        if is_decode:
+        # An aligned final prefill can already be the first decode checkpoint.
+        # Count that publication instead of copying the same state again.
+        meta = seq._seq_meta
+        if (meta.prefix_cache_decode_save_first and save_step == seq.input_end_pos
+                and save_step % meta.prefill_save_alignment == 0):
             prefix_cache.decode_checkpoint_node = node
+            prefix_cache.last_decode_save_step = max(prefix_cache.last_decode_save_step, save_step)
         if pin_save:
             self._pin_save(seq, node, slot)
-        logger.debug('Publish SSM prefix-cache checkpoint: session_id=%s seq_id=%s step=%s state_idx=%s '
-                     'is_decode=%s', seq.session_id, seq.seq_id, save_step, slot, is_decode)
+        logger.debug('Publish SSM prefix-cache checkpoint: session_id=%s seq_id=%s step=%s state_idx=%s',
+                     seq.session_id, seq.seq_id, save_step, slot)
         return True
 
     def publish_saves(self, seqs: list[SchedulerSequence], pin_saves: bool = False):
@@ -396,15 +392,24 @@ class StateCheckpointLifecycle:
         self.evict(1)
         return state_manager.get_num_free_runtime() > 0
 
+    def make_load_state_available(self, seq: SchedulerSequence) -> bool:
+        """Admit a Store destination; legacy loads write the runtime slot."""
+        return self._state_manager.is_allocated(seq) or self.make_runtime_state_available()
+
     def evict(self, max_num_checkpoints: int):
         """Evict published checkpoints without removing trie nodes."""
         return self._evict_checkpoints(self._index.unique_nodes(), max_num_checkpoints)
 
+    def evictable_frozen_checkpoints(self) -> Iterable[Node]:
+        """Yield unpinned checkpoints that each own a frozen GPU block."""
+        if self._state_checkpoints_enabled:
+            for node in self._index.unique_nodes():
+                if self._is_evictable_checkpoint(node) and node.state_checkpoint.frozen_block_id >= 0:
+                    yield node
+
     def evict_frozen_checkpoints(self, max_num_blocks: int):
         """Evict checkpoints that each release one frozen KV block."""
-        nodes = (node for node in self._index.unique_nodes()
-                 if node.state_checkpoint is not None and node.state_checkpoint.frozen_block_id >= 0)
-        return self._evict_checkpoints(nodes, max_num_blocks)
+        return self._evict_checkpoints(self.evictable_frozen_checkpoints(), max_num_blocks)
 
     def discard_stale_index_entry(self, node: Node, key: StateCheckpointKey, reason: str):
         """Remove a stale index entry without releasing a valid checkpoint."""
@@ -450,6 +455,32 @@ class StateCheckpointLifecycle:
             return None
         return node
 
+    def restored_store_prefix(self, seq: SchedulerSequence, step: int) -> StorePrefix:
+        """Keep the write outcome with the restore, even if the node is
+        evicted."""
+        node = self._find_checkpoint_node(seq, step)
+        checkpoint = node.state_checkpoint if node is not None else None
+        if checkpoint is not None and checkpoint.published and checkpoint.step == step:
+            return checkpoint.store_prefix
+        return StorePrefix()
+
+    def share_decode_snapshot(self, seq: SchedulerSequence, step: int):
+        """Point at an exact, disposable decode pair.
+
+        Never adopt a prefill entry.
+        """
+        node = self._find_checkpoint_node(seq, step)
+        checkpoint = node.state_checkpoint if node is not None else None
+        if checkpoint is None or checkpoint.decode_producer is None:
+            return
+        key = self._index.make_request_key(seq, step)
+        if self._index.verify_candidate(seq, node, key).status != StateCheckpointVerifyStatus.HIT:
+            return
+        prefix = seq.prefix_cache
+        if step > prefix.last_decode_save_step and self._release_replaceable_decode_checkpoint(seq, step):
+            prefix.decode_checkpoint_node = node
+            prefix.last_decode_save_step = step
+
     def _release_replaceable_decode_checkpoint(self, seq: SchedulerSequence, new_step: int):
         """Release the previous decode checkpoint when replacement is safe."""
         prefix_cache = seq.prefix_cache
@@ -472,22 +503,34 @@ class StateCheckpointLifecycle:
         prefix_cache.decode_checkpoint_node = None
         return True
 
+    @staticmethod
+    def _pending_decode(node: Node):
+        checkpoint = node.state_checkpoint
+        if checkpoint.deferred_start_block is None or checkpoint.decode_producer is None:
+            return False
+        seq = checkpoint.decode_producer()
+        return (seq is not None and seq.status in (MessageStatus.RUNNING, MessageStatus.READY)
+                and seq.prefix_cache.decode_checkpoint_node is node and seq.seq_id in seq.session.sequences)
+
     def _evict_checkpoints(self, nodes: Iterable[Node], limit: int):
         if not self._state_checkpoints_enabled or limit <= 0:
             return 0
 
-        candidates = [(node.state_checkpoint.last_access_time, id(node), node) for node in nodes
-                      if self._is_evictable_checkpoint(node)]
+        candidates = [(self._pending_decode(node), node.state_checkpoint.last_access_time, id(node), node)
+                      for node in nodes if self._is_evictable_checkpoint(node)]
         heapq.heapify(candidates)
         evicted = 0
         while candidates and evicted < limit:
-            _, _, node = heapq.heappop(candidates)
+            _, _, _, node = heapq.heappop(candidates)
             if not self._is_evictable_checkpoint(node):
                 continue
             checkpoint = node.state_checkpoint
             logger.debug('Evict SSM prefix-cache checkpoint: adapter=%s step=%s state_idx=%s block_id=%s',
                          node.adapter_name, checkpoint.step, checkpoint.slot, checkpoint.frozen_block_id)
+            has_frozen_tail = checkpoint.frozen_block_id >= 0
             self.release_checkpoint(node)
+            if has_frozen_tail:
+                self.num_frozen_blocks_evicted += 1
             evicted += 1
         return evicted
 
@@ -548,6 +591,10 @@ class StateCheckpointLifecycle:
         checkpoint.published = False
         checkpoint.exact_match_data = None
         checkpoint.last_access_time = 0.0
+        checkpoint.deferred_start_block = None
+        checkpoint.store_prefix = StorePrefix()
+        checkpoint.decode_producer = None
+        checkpoint.generation = object()
         return checkpoint.slot
 
     def _publish_checkpoint(self, node: Node, seq: SchedulerSequence):
@@ -555,7 +602,7 @@ class StateCheckpointLifecycle:
         checkpoint = node.state_checkpoint
         if checkpoint is None or checkpoint.slot < 0:
             raise RuntimeError('Cannot publish an unreserved state checkpoint.')
-        if checkpoint.pin_count != 0:
+        if checkpoint.pin_count:
             raise RuntimeError('Cannot publish a pinned SSM prefix-cache checkpoint.')
         if not node.is_attached_or_root():
             raise RuntimeError('Cannot publish a detached SSM prefix-cache checkpoint node.')
@@ -564,8 +611,7 @@ class StateCheckpointLifecycle:
                 raise RuntimeError('Cannot republish an SSM checkpoint with missing exact-match metadata.')
             return
 
-        match_data = self._snapshot_match_data(node, seq)
-        checkpoint.exact_match_data = match_data
+        checkpoint.exact_match_data = self._snapshot_match_data(node, seq)
         checkpoint.published = True
         checkpoint.last_access_time = time.perf_counter()
         try:
@@ -602,15 +648,9 @@ class StateCheckpointLifecycle:
         checkpoint.pin_count -= 1
         return node
 
-    def _release_invalid_reservation(self,
-                                     seq: SchedulerSequence,
-                                     node: Node | None,
-                                     slot: int,
-                                     is_decode: bool):
+    def _release_invalid_reservation(self, node: Node | None, slot: int):
         if not self._is_unpublished_reservation(node, slot):
             return
-        if is_decode and seq.prefix_cache.decode_checkpoint_node is node:
-            seq.prefix_cache.decode_checkpoint_node = None
         self.release_checkpoint(node)
 
     def _publication_invalid_reason(self, node: Node | None, slot: int, save_step: int):

@@ -76,6 +76,8 @@ def _expand_sampling_inputs(sampling_inputs: SamplingInputs, num_tokens: int) ->
                 # reproducible but distinct random sampling
                 arange = torch.arange(num_tokens, device=v.device)
                 v = v + arange.repeat(sampling_inputs.batch_size)
+            elif k == 'num_ignore_eos':
+                v = v - torch.arange(num_tokens, device=v.device).repeat(sampling_inputs.batch_size)
         elif k in _SCALAR_FIELDS or k in _GLOBAL_FIELDS:
             pass
         elif isinstance(v, np.ndarray) and v.ndim >= 1 and v.shape[0] == sampling_inputs.batch_size:
@@ -114,10 +116,12 @@ class SpecModelAgent(BaseSpecModelAgent):
         self.guided_helper = GuidedSpecHelper(guided_decoding_manager)
         self.rejection_sampler = RejectionSampler(backend_config.device_type)
         self.proposer = build_specdecode_proposer(specdecode_config, device=device)
+        self.proposer.model_loader_extra_config = backend_config.model_loader_extra_config
         self.proposer.guided_helper = self.guided_helper
 
         # make dummy meta
         self.make_dummy_meta = self.inputs_strategy.create_make_dummy_meta(self.model_config)
+        self._draft_probs_scratch = None
 
     @staticmethod
     def _shift_packed_prefill_inputs(input_tensor: torch.Tensor,
@@ -176,6 +180,25 @@ class SpecModelAgent(BaseSpecModelAgent):
         """Build draft model."""
         with self.draft_context():
             self.proposer.build_model(empty_init, target_model=target_model, build_model_ctx=build_model_ctx)
+            if hasattr(self.proposer.model, 'select_proposal'):
+                from lmdeploy.pytorch.distributed import get_tp_world_rank
+                if get_tp_world_rank('attn')[1] == 0:
+                    # Reserve dense verification scratch before cache-memory profiling.
+                    self._draft_probs_scratch = torch.empty(
+                        self.cache_config.max_batches, self.num_spec_tokens, self.model_config.vocab_size,
+                        dtype=torch.float32, device=self.device)
+                    if not self.backend_config.eager_mode:
+                        from lmdeploy.pytorch.backends.cuda.graph_runner.runner import _get_capture_batch_size_impl
+                        from lmdeploy.pytorch.models.qwen3_dflash2 import DFlash2SelectorGraph
+                        buckets = (self.cache_config.cudagraph_capture_batch_sizes
+                                   or _get_capture_batch_size_impl(self.cache_config.max_batches))
+                        draft = self.proposer.model
+                        for batch in buckets:
+                            draft.selector_graphs[batch] = DFlash2SelectorGraph(
+                                draft.candidate_selector, batch, self.num_spec_tokens, self.model_config.hidden_size,
+                                self.model_config.vocab_size, self.model_config.dtype,
+                                target_model.lm_head.weight.dtype,
+                                self.device)
 
     def build_graph_runner(self):
         """Build graph runner."""
@@ -360,11 +383,24 @@ class SpecModelAgent(BaseSpecModelAgent):
                 processed_logits, raw_logprobs = await logits_processor(target_logits)
 
             processed_logits = processed_logits.view(batch_size, num_expand_sampling, -1)
+            sampler_kwargs = {}
+            if extra_inputs.proposal is not None:
+                extra_inputs.proposal.validate(extra_inputs.output_draft_token_ids,
+                                              model_inputs.input_ids.reshape(batch_size, -1),
+                                              model_inputs.history_lengths, sampling_inputs.sequence_ids)
+                if expanded_sampling_inputs.max_top_k != 1:
+                    sampler_kwargs['draft_probs'] = extra_inputs.proposal.dense(
+                        processed_logits.size(-1), getattr(self, '_draft_probs_scratch', None))
+            else:
+                from .dflash_utils import is_dflash2
+                if is_dflash2(getattr(getattr(self.specdecode_config, 'model_config', None), 'hf_config', None)):
+                    raise RuntimeError('DFlash2 verification is missing its matching proposal q.')
             output_token_ids, num_rejected_tokens, next_token_ids = (
                 self.rejection_sampler(
                     processed_logits,
                     extra_inputs.output_draft_token_ids,
                     expanded_sampling_inputs,
+                    **sampler_kwargs,
                 ))
             last_token_indices = last_token_indices - num_rejected_tokens
 
@@ -419,6 +455,7 @@ class SpecModelAgent(BaseSpecModelAgent):
             output_token_ids=output_token_ids,
             target_logits=None,  # clear for next step
             logprobs=logprobs,
+            proposal=None,  # consumed; proposer must publish a fresh distribution
         )
         return new_extra_inputs
 
@@ -488,6 +525,7 @@ class SpecModelAgent(BaseSpecModelAgent):
             # The first draft keeps the target's global phase. All ranks have
             # switched to single-token AR decoding before rebuilding this meta.
             new_dpmeta.dp_is_decoding = True
+            new_dpmeta.dp_batches = dp_meta.dp_batches
             return new_dpmeta, padding_batch_size
 
         def _update_dp_model_inputs(inputs: ModelInputs, dp_meta: DPMeta, padding_batch_size: int | None):
@@ -631,6 +669,17 @@ class SpecModelAgent(BaseSpecModelAgent):
                                               capture_batch_sizes,
                                               cache_engine.cache_config if cache_engine is not None else None)
             if warmup_plan is not None:
+                draft_model = self.proposer._draft_model() if hasattr(self.proposer, '_draft_model') else None
+                selector_graphs = getattr(draft_model, 'selector_graphs', {})
+                for graph in selector_graphs.values():
+                    graph.capture()
+                if hasattr(draft_model, 'select_proposal'):
+                    from lmdeploy.pytorch.distributed import get_tp_world_rank
+                    if get_tp_world_rank('attn')[1] != 0:
+                        execution = 'skipped (owner-rank only)'
+                    else:
+                        execution = f'CUDA graph buckets {sorted(selector_graphs)}' if selector_graphs else 'eager'
+                    logger.info('DFlash2 selector execution: %s', execution)
                 for case in warmup_plan.cases:
                     inputs = _make_dummy(case.batch_size,
                                          is_decoding=case.is_decoding,
@@ -677,6 +726,11 @@ class SpecModelAgent(BaseSpecModelAgent):
     def reset_graph_runner(self):
         """Reset graph runner."""
         with self.draft_context():
+            if hasattr(self.proposer, '_draft_model'):
+                for graph in getattr(self.proposer._draft_model(), 'selector_graphs', {}).values():
+                    graph.graph = None
+                    if hasattr(graph, 'outputs'):
+                        del graph.outputs
             if self.proposer.model is not None and hasattr(self.proposer.model, 'reset'):
                 self.proposer.model.reset()
 

@@ -22,9 +22,12 @@ from .scheduler import MooncakeStoreScheduler
 from .worker import MooncakeStoreWorker
 
 if TYPE_CHECKING:
+    import torch
+
     from lmdeploy.pytorch.config import CacheConfig
     from lmdeploy.pytorch.messages import SchedulerSequence
     from lmdeploy.pytorch.paging.compact_state import SSMStateManager
+    from lmdeploy.pytorch.prefix_cache_state import StorePrefix
 
 
 class MooncakeStoreConnector(KVConnectorBase):
@@ -79,6 +82,9 @@ class MooncakeStoreConnector(KVConnectorBase):
 
     # Scheduler-side methods.
 
+    def prefetch_lookups(self, requests: Sequence[SchedulerSequence]) -> None:
+        self._require_scheduler().prefetch_lookups(requests)
+
     def bind_compact_state_manager(self, owner: SSMStateManager) -> None:
         self._require_scheduler().bind_compact_state_manager(owner)
 
@@ -103,6 +109,9 @@ class MooncakeStoreConnector(KVConnectorBase):
     ) -> MooncakeStoreConnectorMetadata | None:
         return self._require_scheduler().build_connector_meta(step_input)
 
+    def can_split_for_interval_save(self, seq: SchedulerSequence) -> bool:
+        return self._require_scheduler().can_split_for_interval_save(seq)
+
     def plan_compact_save_steps(self, running, token_lens, checkpoint_steps, *, skipped=None):
         return self._require_scheduler().plan_compact_save_steps(running, token_lens, checkpoint_steps, skipped=skipped)
 
@@ -115,11 +124,26 @@ class MooncakeStoreConnector(KVConnectorBase):
     def on_new_request(self, request: SchedulerSequence) -> None:
         return self._require_scheduler().on_new_request(request)
 
+    def reserve_decode_snapshot(self, request: SchedulerSequence) -> int:
+        return self._require_scheduler().reserve_decode_snapshot(request)
+
+    def release_decode_snapshot(self, slot: int) -> None:
+        self._require_scheduler().release_decode_snapshot(slot)
+
+    def get_store_prefix(self, request: SchedulerSequence) -> StorePrefix:
+        return self._require_scheduler().get_store_prefix(request)
+
+    def queue_decode_save(self, step_input: KVConnectorStepInput) -> MooncakeStoreConnectorMetadata | None:
+        return self._require_scheduler().queue_decode_save(step_input)
+
     def is_lookup_pending(self, request_id: RequestId) -> bool:
         return self._require_scheduler().is_lookup_pending(request_id)
 
     def cancel_lookup(self, request_id: RequestId) -> None:
         return self._require_scheduler().cancel_lookup(request_id)
+
+    def reject_load_result(self, request_id: RequestId) -> None:
+        self._require_scheduler().reject_load_result(request_id)
 
     def update_connector_output(
         self,
@@ -143,12 +167,16 @@ class MooncakeStoreConnector(KVConnectorBase):
         kv_caches: Mapping[str, KVCacheValue],
         *,
         state_cache_pools: Sequence[KVCachePool] = (),
+        cache_schema: str = '',
         state_cache_schema: str | None = None,
+        routed_experts_cache: torch.Tensor | None = None,
     ) -> None:
         return self._require_worker().register_kv_caches(
             kv_caches,
             state_cache_pools=state_cache_pools,
+            cache_schema=cache_schema,
             **({'state_cache_schema': state_cache_schema} if state_cache_schema is not None else {}),
+            **({'routed_experts_cache': routed_experts_cache} if routed_experts_cache is not None else {}),
         )
 
     def start_load_kv(self) -> None:
