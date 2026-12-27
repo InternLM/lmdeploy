@@ -7,7 +7,7 @@ coordinator that chooses prefill/chunk/decode work, attaches per-forward
 metadata, dispatches it to the executor, and updates local running state.
 """
 import logging
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
@@ -18,13 +18,15 @@ from torch.profiler import record_function
 
 from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
-from lmdeploy.pytorch.config import MixedPrefillConfig, ModelCapabilities
+from lmdeploy.pytorch.config import MixedPrefillConfig, ModelCapabilities, compute_mixed_prefill_budget
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.long_context import (
     get_long_context_chunk_capacity,
     get_long_context_chunk_limit,
     has_long_context_multimodal,
     limit_long_context_checkpoint,
+    mixed_chunk_budget,
+    mixed_prefill_eligible,
     plan_long_context_chunk,
     refresh_store_checkpoint_split,
     sort_long_context_multimodals,
@@ -303,6 +305,60 @@ class LongContextChunker:
             self.clear()
 
 
+class MixedPrefillCapacityError(RuntimeError):
+    """A quiescent prompt cannot fit even after dropping all of its KV."""
+
+    def __init__(self, seq):
+        super().__init__(f'Insufficient KV cache for prompt in session {seq.session_id} after reclamation')
+        self.seq = seq
+
+
+class MixedChunkQueue:
+    """Round-robin active prompts. The sequence owns the absolute cursor."""
+
+    def __init__(self):
+        self.rows = deque()
+        self.keys = {}
+        self.serial = 0
+        # Hold the next exclusive turn through the last active chunk. Admission
+        # must not reopen when a new arrival changes the head of WAITING.
+        self.deferred_waiter = None
+
+    def __len__(self):
+        return len(self.rows)
+
+    def check_enable(self):
+        if self.deferred_waiter is not None and self.deferred_waiter.status != MessageStatus.WAITING:
+            self.deferred_waiter = None
+        for seq in tuple(self.rows):
+            if seq.status != MessageStatus.RUNNING:
+                self.remove(seq)
+
+    def prioritize_tail(self, budget, floor, alignment, capacity):
+        """Let the first finishable protected tail take a full turn before sharing."""
+        if 0 < floor <= budget:
+            for index, seq in enumerate(self.rows):
+                if seq.num_history_ids and 0 < seq.num_token_ids < 2 * floor:
+                    if seq.num_token_ids <= mixed_chunk_budget(seq, budget, floor, alignment, capacity):
+                        self.rows.rotate(-index)
+                        return
+
+    def key(self, seq):
+        if seq.seq_id not in self.keys:
+            self.serial += 1
+            return (seq.seq_id, self.serial)
+        return self.keys[seq.seq_id]
+
+    def add(self, seq, key):
+        if seq.seq_id not in self.keys:
+            self.rows.append(seq)
+            self.keys[seq.seq_id] = key
+
+    def remove(self, seq):
+        if self.keys.pop(seq.seq_id, None) is not None:
+            self.rows = deque(s for s in self.rows if s is not seq)
+
+
 @dataclass
 class _ForwardInputsState:
     """Mutable branch state for one ``_ForwardInputsTask.run()`` call.
@@ -414,6 +470,8 @@ class _ForwardInputsTask:
         # scheduler prefill. Without an active chunk, honor do_prefill().
         imported = self.scheduler.schedule_pd_decode() if maker.config.role == EngineRole.Decode else []
         maker.long_context_chunker.check_enable()
+        self.decode_admitted = False
+        selected = self._select_mixed_work()
         if imported:
             inputs = maker.create_model_inputs(imported, False)
             delta, maker.running_seqs, _ = maker.create_model_inputs_delta_valid_only()
@@ -422,24 +480,24 @@ class _ForwardInputsTask:
                                  maker.model_agent_strategy.make_extra_inputs(imported, inputs), cache_inputs=carrier)
             for seq in imported:
                 seq.pd_decode_pending = False
-        elif maker.long_context_chunker.enabled():
+        elif not selected and maker.long_context_chunker.enabled():
             seq = maker.long_context_chunker.seq
             if seq._seq_meta.store_checkpoint_interval:
                 refresh_store_checkpoint_split(seq, self.scheduler.kv_connector)
             self._select_active_chunk_work()
-        elif state.prefill:
+        elif not selected and state.prefill:
             self._select_prefill_work()
 
         # 2. Waiting-long admission failure can still fall back to short
         # prefill. Active chunk reservation failure means KV is pinned by
         # running work; let decode drain blocks instead of admitting more
         # prefill.
-        if self._can_fallback_to_short_prefill():
+        if not selected and self._can_fallback_to_short_prefill():
             self._try_short_prefill()
 
         # 3. If no prefill/chunk payload was selected, run decode so active
         # requests make progress and can release cache pressure.
-        if self._can_try_decode():
+        if not selected and not self.decode_admitted and self._can_try_decode():
             self._try_decode()
 
         # 4. Stage 1 only marked the active chunk as deferred; it did not try
@@ -490,6 +548,226 @@ class _ForwardInputsTask:
         if result.is_empty():
             return None
         return self._build_payload()
+
+    def _select_mixed_work(self):
+        maker = self.maker
+        cfg = maker.config
+        if not getattr(cfg, 'enable_mixed_prefill_decode', False) or maker.long_context_chunker.enabled():
+            return False
+        if not maker.can_mix():
+            return False
+        queue = maker.mixed_chunks
+        queue.check_enable()
+        scheduler = self.scheduler
+        waiting = scheduler.waiting
+        if not queue and not waiting:
+            maker._zero_budget_rounds = 0
+            maker._mixed_rounds = 0
+            return False
+        live = [s for s in maker.running_seqs if s.status == MessageStatus.RUNNING]
+        # After an exclusive turn, give pending mixed work at least one
+        # opportunity even when prefill_interval is one. If an overdue
+        # compatible waiter now has both a free slot and positive token room,
+        # do not let another exclusive waiter jump ahead of it.
+        decode_width = maker.engine_strategy.get_num_decode_tokens()
+        has_room = cfg.max_prefill_token_num - len(live) * decode_width > 0
+        has_slot = bool(queue) or scheduler.num_ready() + scheduler.num_running() < cfg.max_batches
+        compat_due = (maker._zero_budget_rounds >= cfg.prefill_interval and has_room and has_slot
+                      and (bool(queue) or any(map(mixed_prefill_eligible, waiting))))
+        if not compat_due and queue.deferred_waiter is None and maker._mixed_rounds >= max(1, cfg.prefill_interval - 1):
+            queue.deferred_waiter = next((s for s in waiting if not mixed_prefill_eligible(s)), None)
+        if not compat_due and queue.deferred_waiter is not None and not queue:
+            self.result = self._schedule_prefill(priority_seq=queue.deferred_waiter)
+            if self.result.running:
+                queue.deferred_waiter = None
+                maker._mixed_rounds = 0
+            elif live:
+                self._try_decode()
+            return True
+        if (not has_room and queue and (queue.deferred_waiter is not None
+                                        or maker._zero_budget_rounds >= cfg.prefill_interval)
+                and (self.state.prefill or maker._last_forward_kind == 'decode')):
+            if self._drain_mixed_chunk():
+                maker._zero_budget_rounds = 0
+                return True
+        if not live:
+            self.state.prefill = True
+            if queue:
+                self._drain_mixed_chunk()
+                return True
+            return False
+        if not all(map(mixed_prefill_eligible, live)):
+            if not queue:
+                return False
+            if self.state.prefill or maker._last_forward_kind == 'decode':
+                if self._drain_mixed_chunk():
+                    return True
+            self._try_decode()
+            return True
+
+        delta, decode, invalid = maker.create_model_inputs_delta()
+        self.decode_admitted = True
+        maker.to_evict_seqs = invalid
+        if not decode:
+            self.state.prefill = True
+            if queue:
+                self._drain_mixed_chunk()
+                return True
+            return False
+
+        self.result.set_work(decode, None, delta, None)
+        k = len(decode)
+        budget, capacity = self._mixed_budget(decode, delta, queue, waiting)
+        if not budget:
+            return True
+
+        # Reserve a share for new arrivals while rotating the first active row.
+        max_new = max(0, min(cfg.max_active_prefills, cfg.max_batches - k) - len(queue))
+        waiting_slots = 0 if (queue.deferred_waiter is not None and (queue or not compat_due)) else min(
+            max_new, len(waiting))
+        floor = cfg.mixed_prefill_min_final_chunk_tokens
+        queue.prioritize_tail(budget, floor, cfg.mixed_prefill_chunk_alignment, capacity)
+        rows = []
+        blocked = False
+        for i in range(len(queue)):
+            if not budget:
+                break
+            seq = queue.rows[0]
+            queue.rows.rotate(-1)
+            share = max(1, budget // (len(queue) - i + waiting_slots))
+            row_budget = budget
+            if floor and seq.num_token_ids < 2 * floor:
+                # Borrow only for the row that needs it. A failed reservation
+                # must leave the ordinary budget intact for other rows.
+                row_budget = mixed_chunk_budget(seq, budget, floor, cfg.mixed_prefill_chunk_alignment, capacity)
+                if seq.num_token_ids <= row_budget:
+                    share = seq.num_token_ids
+                elif rows and seq.num_history_ids and seq.num_token_ids - share < floor:
+                    # Leave a protected suffix intact for the next full turn.
+                    continue
+            plan = maker.plan_active_chunk(seq, share, capacity)
+            if plan.chunk_size <= 0 or plan.chunk_size > row_budget:
+                continue
+            if not self._reserve_chunk(seq, plan.chunk_size, plan.is_last_chunk):
+                blocked = True
+                continue
+            rows.append(seq)
+            budget = max(0, budget - plan.chunk_size)
+            capacity -= plan.chunk_size
+        if waiting_slots and budget and not blocked:
+            # A failed decode allocation may already have returned the old
+            # request to WAITING. Never readmit it in this same forward.
+            excluded = {id(s) for s in invalid if s.status == MessageStatus.WAITING}
+            rows.extend(scheduler.schedule_mixed_prefill(
+                budget, max_new, prealloc_size=maker.engine_strategy.get_prealloc_size(True),
+                min_prealloc_size=maker.engine_strategy.get_num_required_tokens(),
+                min_final_chunk_tokens=cfg.mixed_prefill_min_final_chunk_tokens,
+                chunk_alignment=cfg.mixed_prefill_chunk_alignment, token_capacity=capacity,
+                eligible_fn=lambda seq: id(seq) not in excluded))
+        if not rows:
+            return True
+        inputs = maker.create_mixed_prefill_inputs(rows, k)
+        steps = tuple(s.num_history_ids + n for s, n in zip(rows, inputs.prefill_layout.lengths))
+        cache = maker._prepare_prefill_cache_inputs(rows, save_steps=steps)
+        extra = maker.model_agent_strategy.make_extra_inputs(rows, inputs)
+        self.result.set_work(decode + rows, inputs, delta, extra, cache_inputs=cache)
+        return True
+
+    def _mixed_budget(self, decode, delta, queue, waiting):
+        """Return the soft prefill budget and the physical ceiling for a protected tail."""
+        maker = self.maker
+        cfg = maker.config
+        k = len(decode)
+        room = cfg.max_prefill_token_num - k * delta.max_q_seqlen
+        has_compat = bool(queue) or any(map(mixed_prefill_eligible, waiting))
+        if not has_compat:
+            maker._zero_budget_rounds = 0
+            maker._mixed_rounds += 1
+            return 0, 0
+        has_slot = bool(queue) or self.scheduler.num_ready() + self.scheduler.num_running() < cfg.max_batches
+        if room <= 0 or not has_slot:
+            # Do not burn compatible wait age or award exclusive credit while
+            # an in-flight turn occupies the last batch slot.
+            maker._zero_budget_rounds += 1
+            if room <= 0:
+                maker._mixed_rounds += 1
+            return 0, 0
+        maker._mixed_rounds += 1
+        budget = compute_mixed_prefill_budget(
+            decode, queue.rows[0] if queue else waiting[0], max_batches=cfg.max_batches,
+            max_mixed_prefill_tokens=cfg.max_mixed_prefill_tokens,
+            max_prefill_token_num=cfg.max_prefill_token_num, decode_width=delta.max_q_seqlen,
+            target_step_ms=cfg.mixed_prefill_target_step_ms)
+        if not budget:
+            # The estimate can round to zero despite available physical room.
+            maker._zero_budget_rounds += 1
+            if k >= cfg.max_batches or maker._zero_budget_rounds < cfg.prefill_interval:
+                return 0, 0
+            budget = min(room, cfg.max_mixed_prefill_tokens or room,
+                         max(cfg.block_size, cfg.mixed_prefill_min_final_chunk_tokens))
+        maker._zero_budget_rounds = 0
+        floor = cfg.mixed_prefill_min_final_chunk_tokens
+        capacity = budget
+        if 0 < floor <= budget:
+            # A short protected tail may exceed the soft turn budget, but
+            # never the physical room left after reserving all verifier rows.
+            capacity = min(room, max(budget, 2 * floor - 1))
+        return budget, capacity
+
+    def _drain_mixed_chunk(self):
+        """A decode batch may disappear between chunks. Drain one prompt in prefill mode."""
+        maker = self.maker
+        queue = maker.mixed_chunks
+        for _ in range(len(queue)):
+            seq = queue.rows[0]
+            queue.rows.rotate(-1)
+            plan = maker.plan_active_chunk(seq, maker.config.max_prefill_token_num)
+            if not self._reserve_chunk(seq, plan.chunk_size, plan.is_last_chunk):
+                continue
+            inputs = maker.create_mixed_prefill_inputs([seq], 0)
+            inputs.is_chunk = True
+            inputs.is_last_chunk = plan.is_last_chunk
+            delta, maker.running_seqs, _ = maker.create_model_inputs_delta_valid_only()
+            cache = maker._prepare_prefill_cache_inputs([seq], save_steps=(plan.chunk_end,))
+            extra = maker.model_agent_strategy.make_extra_inputs([seq], inputs)
+            self.result.set_work([seq], inputs, delta, extra, cache_inputs=cache)
+            return True
+        if len(queue) > 1 and self._reclaim_queued_prompt():
+            return self._drain_mixed_chunk()
+        if len(queue) == 1 and not self.scheduler.has_ready() and self.scheduler.num_running() == 1:
+            return self._retry_lone_prompt(queue.rows[0])
+        return False
+
+    def _retry_lone_prompt(self, seq):
+        """Break an ancestor pin once, at a boundary with no outstanding forward."""
+        # Normal reservation already reclaimed all available leaves. Releasing
+        # our own refs can expose a private suffix's canonical ancestors.
+        pages = seq.num_blocks + len(seq.prefix_cache.recompute_overlap.trie_block_map)
+        if not self._reclaim_queued_prompt():
+            return False
+        self.scheduler.block_trie.evict(pages)
+        minimum = self.maker.engine_strategy.get_num_required_tokens() if seq.sampling_param.max_new_tokens else 0
+        if not self.scheduler.block_manager.can_allocate(seq, minimum):
+            seq.state.stop()
+            raise MixedPrefillCapacityError(seq)
+        # Single-owner replay cannot cycle back through the mixed queue.
+        self.result = self._schedule_prefill(priority_seq=seq)
+        return bool(self.result.running)
+
+    def _reclaim_queued_prompt(self):
+        """Recompute a queued prompt only at a quiescent, decode-free boundary."""
+        maker = self.maker
+        queue = getattr(maker, 'mixed_chunks', None)
+        if not queue or self.state.enable_empty or any(s.status == MessageStatus.RUNNING for s in maker.running_seqs):
+            return False
+        queue.check_enable()
+        if not queue:
+            return False
+        victim = queue.rows[-1]
+        self.scheduler.preempt_seqs([victim])
+        victim.state.release_paging_resources()
+        queue.remove(victim)
+        return True
 
     def _get_connector_token_lens(self, inputs: ModelInputs):
         """Get the safe prefill boundary for connector saves.
@@ -638,8 +916,16 @@ class _ForwardInputsTask:
 
     def _schedule_prefill(self,
                           allow_long_prefill: bool = True,
-                          prefer_long_prefill: bool = False):
+                          prefer_long_prefill: bool = False,
+                          priority_seq=None):
         maker = self.maker
+        # Never put a second owner of partially populated KV beside the queue.
+        if getattr(maker, 'mixed_chunks', None):
+            allow_long_prefill = False
+        options = dict(self.budget_args) if priority_seq is None else dict(priority_seq=priority_seq)
+        minimum = self._minimum_prealloc()
+        if minimum is not None:
+            options['min_prealloc_size'] = minimum
         if maker.config.role == EngineRole.Prefill:
             prealloc_size = maker.engine_strategy.get_prealloc_size(False)
         else:
@@ -648,7 +934,7 @@ class _ForwardInputsTask:
                                                    prealloc_size=prealloc_size,
                                                    allow_long_prefill=allow_long_prefill,
                                                    prefer_long_prefill=prefer_long_prefill,
-                                                   **self.budget_args)
+                                                   **options)
         running = scheduler_output.running
         result = _ForwardInputsResult(running=running,
                                       swap_in_map=scheduler_output.swap_in_map,
@@ -662,7 +948,7 @@ class _ForwardInputsTask:
         # Only a non-final KV reservation starts a chunk chain. A final
         # prefix-hit tail must leave the active request in the chunker.
         if len(running) == 1 and running[0].kv_token_limit is not None:
-            maker.long_context_chunker.set_seq(running[0], self.token_budget)
+            maker.long_context_chunker.set_seq(running[0], options.get('token_budget'))
             chunk_size, multimodals = maker.long_context_chunker.next_chunk_size()
             (result.inputs, result.extra_inputs,
              result.cache_inputs) = self._build_chunk_inputs(running, chunk_size, multimodals)
@@ -670,6 +956,11 @@ class _ForwardInputsTask:
             result.delta, maker.running_seqs, _ = maker.create_model_inputs_delta_valid_only()
             result.inputs.is_first_chunk = True
             result.inputs.is_chunk_multimodal = maker.long_context_chunker.has_multimodal
+            if (getattr(maker.config, 'enable_mixed_prefill_decode', False)
+                    and maker.can_mix() and mixed_prefill_eligible(running[0])):
+                result.inputs = maker.create_mixed_prefill_inputs(running, 0)
+                result.inputs.is_chunk = result.inputs.is_first_chunk = True
+                maker.long_context_chunker.clear()
             maker._short_prefill_turns_since_long_chunk = 0
         elif len(running) > 0:
             (result.inputs, result.delta, result.extra_inputs,
@@ -682,8 +973,9 @@ class _ForwardInputsTask:
         chunk_size, multimodals = maker.long_context_chunker.next_chunk_size()
         is_last_chunk = maker.long_context_chunker.is_last_chunk()
         is_chunk_multimodal = maker.long_context_chunker.has_multimodal
-        if not self._reserve_chunk(seq, chunk_size, is_last_chunk):
-            return _ForwardInputsResult()
+        while not self._reserve_chunk(seq, chunk_size, is_last_chunk):
+            if not self._reclaim_queued_prompt():
+                return _ForwardInputsResult()
 
         running = [seq]
         if is_last_chunk:
@@ -703,6 +995,14 @@ class _ForwardInputsTask:
                                     cache_inputs=cache_inputs,
                                     extra_inputs=extra_inputs)
 
+    def _minimum_prealloc(self) -> int | None:
+        """Keep verifier and draft writes safe when interval lookahead cannot fit."""
+        cfg = self.maker.config
+        if (cfg.role == EngineRole.Hybrid and getattr(cfg, 'model_paradigm', None) in ('ar', 'ar_spec')
+                and cfg.enable_mixed_prefill_decode):
+            return self.maker.engine_strategy.get_num_required_tokens()
+        return None
+
     def _reserve_chunk(self,
                        seq: 'SchedulerSequence',
                        chunk_size: int,
@@ -712,10 +1012,17 @@ class _ForwardInputsTask:
             prealloc_size = maker.engine_strategy.get_prealloc_size(maker.config.role != EngineRole.Prefill)
         else:
             prealloc_size = 0
-        return self.scheduler.reserve_long_context_chunk(seq,
-                                                         chunk_size,
-                                                         prealloc_size=prealloc_size,
-                                                         is_last_chunk=is_last_chunk)
+        reserve = self.scheduler.reserve_long_context_chunk
+        if reserve(seq, chunk_size, prealloc_size=prealloc_size, is_last_chunk=is_last_chunk):
+            return True
+        if not is_last_chunk or not prealloc_size:
+            return False
+        minimum = self._minimum_prealloc()
+        if minimum is None:
+            return False
+        if seq.sampling_param.max_new_tokens == 0:
+            minimum = 0
+        return minimum < prealloc_size and reserve(seq, chunk_size, prealloc_size=minimum, is_last_chunk=True)
 
     def _build_prefill_inputs(self, seqs: 'SeqList'):
         assert all(seq.kv_token_limit is None for seq in seqs), (
@@ -754,12 +1061,18 @@ class _ForwardInputsTask:
         maker = self.maker
         result = self.result
         has_model_work = result.inputs is not None or result.delta is not None
+        emit_rows = result.running
+        stop_rows = result.running
+        if getattr(result.inputs, 'is_mixed_batch', False):
+            k = result.inputs.num_decode_seqs
+            stop_rows = [result.running[k + j] for j in result.inputs.prefill_layout.final_rows]
+            emit_rows = result.running[:k] + stop_rows
         if has_model_work:
-            sampling_inputs = maker.sampling_strategy.make_sampling_inputs(result.running)
+            sampling_inputs = maker.sampling_strategy.make_sampling_inputs(emit_rows)
         else:
             sampling_inputs = None
         if result.inputs is not None:
-            stopping_criteria = maker.model_agent_strategy.make_stopping_criteria(result.running)
+            stopping_criteria = maker.model_agent_strategy.make_stopping_criteria(stop_rows) if stop_rows else None
         else:
             stopping_criteria = None
 
@@ -874,6 +1187,9 @@ class InputsMakerAsync:
         self.long_context_chunker = LongContextChunker(
             self.config.max_prefill_token_num, getattr(self.config, 'mixed_prefill_min_final_chunk_tokens', 0),
             getattr(self.config, 'mixed_prefill_chunk_alignment', 0))
+        self.mixed_chunks = MixedChunkQueue()
+        self._mixed_rounds = 0
+        self._zero_budget_rounds = 0
 
     def reset_runtime_state(self):
         """Discard request-local scheduling state after sleep cancels
@@ -890,6 +1206,9 @@ class InputsMakerAsync:
         self.running_seqs = []
         self.to_evict_seqs.clear()
         self.long_context_chunker.clear()
+        self.mixed_chunks = MixedChunkQueue()
+        self._mixed_rounds = 0
+        self._zero_budget_rounds = 0
 
     def _init_do_prefill(self, config: InputsMakerConfig):
         if config.role == EngineRole.Prefill:
@@ -907,7 +1226,10 @@ class InputsMakerAsync:
     def has_pending_long_context_chunk(self):
         """Check whether engine-local long-context chunk work can run."""
         self.long_context_chunker.check_enable()
-        return self.long_context_chunker.enabled()
+        queue = getattr(self, 'mixed_chunks', None)
+        if queue is not None:
+            queue.check_enable()
+        return self.long_context_chunker.enabled() or bool(queue)
 
     def _is_long_context_chunk_turn_due(self):
         """Check if active long chunk should run before another short
@@ -920,6 +1242,8 @@ class InputsMakerAsync:
             if delta is not None:
                 return 'decode'
             return None
+        if getattr(inputs, 'is_mixed_batch', False):
+            return 'mixed'
         if inputs.is_chunk and not inputs.is_last_chunk:
             return 'long_context_chunk'
         if inputs.is_chunk:
@@ -1429,7 +1753,13 @@ class InputsMakerAsync:
             model_metas=model_metas,
         )
         if is_prefill:
-            model_inputs = fill_logits_indices(model_inputs, messages, [len(ids) for ids in token_ids])
+            lengths = [len(ids) for ids in token_ids]
+            model_inputs = fill_logits_indices(model_inputs, messages, lengths)
+            if getattr(self.config, 'enable_mixed_prefill_decode', False):
+                # Pure-prefill ranks also supply post-cut counts in a mixed DP round.
+                emit = tuple(i for i, seq in enumerate(messages) if seq.sampling_param.max_new_tokens > 0)
+                model_inputs.prefill_layout = PrefillLayout(tuple(lengths), emit, (0,) * batch_size)
+                model_inputs.remaining_prompt_tokens = torch.zeros_like(seq_length)
 
         # adapters
         self._set_adapter_ids(model_inputs, messages)
@@ -1493,8 +1823,9 @@ class InputsMakerAsync:
                                     if seq.prefill_input_shift else None),
         )
         remaining = max(0, getattr(seq, 'num_token_ids', len(token_ids)) - chunk_size)
+        emits = remaining == 0 and getattr(getattr(seq, 'sampling_param', None), 'max_new_tokens', 1) > 0
         model_inputs.remaining_prompt_tokens = torch.tensor([remaining], dtype=torch.long)
-        model_inputs.prefill_layout = PrefillLayout((chunk_size,), (), (remaining,))
+        model_inputs.prefill_layout = PrefillLayout((chunk_size,), (0,) if emits else (), (remaining,))
         model_inputs = fill_logits_indices(model_inputs, [seq], [chunk_size])
 
         # adapters
@@ -1614,9 +1945,76 @@ class InputsMakerAsync:
 
         return output, valid_seqs, invalid_seqs
 
+    def can_mix(self):
+        cfg = self.config
+        caps = cfg.capabilities
+        return (cfg.enable_mixed_prefill_decode and caps.supports_mixed_prefill_decode
+                and cfg.role == EngineRole.Hybrid and cfg.model_paradigm in ('ar', 'ar_spec')
+                and not cfg.requires_single_prefill and not cfg.enable_microbatch
+                and not cfg.enable_replayssm and self.compact_state_manager is None
+                and not cfg.enable_decode_checkpoints and not cfg.use_mrope
+                and (not cfg.is_ssm or caps.supports_stateful_mixed_prefill_decode)
+                and not self.scheduler.has_kv_connector())
+
+    def plan_active_chunk(self, seq, budget, capacity=None):
+        cfg = self.config
+        floor = cfg.mixed_prefill_min_final_chunk_tokens
+        if capacity is None:
+            capacity = cfg.max_prefill_token_num
+        budget = mixed_chunk_budget(seq, budget, floor, cfg.mixed_prefill_chunk_alignment, capacity)
+        return plan_long_context_chunk(
+            seq, get_long_context_chunk_limit(seq, budget, floor), include_multimodals=False,
+            min_final_chunk_tokens=floor, chunk_alignment=cfg.mixed_prefill_chunk_alignment)
+
+    def create_mixed_prefill_inputs(self, rows, k):
+        """Pack only fresh prompt bytes. Decode tokens stay on the worker."""
+        ends = [s.kv_token_limit if s.kv_token_limit is not None else (s.num_history_ids + s.num_token_ids)
+                for s in rows]
+        lengths = tuple(e - s.num_history_ids for s, e in zip(rows, ends))
+        remaining = tuple(s.num_token_ids - n for s, n in zip(rows, lengths))
+        finals = tuple(j for j, n in enumerate(remaining) if n == 0)
+        layout = PrefillLayout(lengths, finals, remaining, tuple(self.mixed_chunks.key(s) for s in rows),
+                               tuple(self.mixed_chunks.keys.values()))
+        token_ids = np.concatenate([s.token_ids[:n] for s, n in zip(rows, lengths)])
+        block_offsets = _tensorlize_block_offsets(self.scheduler.get_block_tables(rows), self.torch_int_dtype)
+        lookahead = None
+        if self.spec_decoding:
+            lookahead = torch.tensor([int(s.token_ids[n]) if left else 0
+                                      for s, n, left in zip(rows, lengths, remaining)])
+        inputs = ModelInputs(
+            input_ids=torch.as_tensor(token_ids)[None],
+            seq_length=torch.tensor(lengths),
+            history_lengths=torch.tensor([s.num_history_ids for s in rows]),
+            block_offsets=self._map_to_kernel_block_offsets(block_offsets),
+            num_ignored_history=torch.tensor([s.num_ignored_history for s in rows]),
+            is_decoding=False, is_mixed_batch=k > 0, num_decode_seqs=k,
+            max_q_seqlen=max(lengths), max_kv_seqlen=max(ends), sum_kv_seqlen=sum(ends),
+            model_metas=[s.model_meta for s in rows],
+            prefill_is_last_chunk=torch.tensor([n == 0 for n in remaining]),
+            seq_emits_token_mask=torch.tensor([n == 0 for n in remaining]),
+            remaining_prompt_tokens=torch.tensor(remaining), prefill_layout=layout,
+            prefill_next_token_ids=lookahead,
+            state_offsets=torch.tensor([s.logical_state for s in rows]) if self.config.is_ssm else None)
+        self._set_adapter_ids(inputs, rows)
+        return inputs
+
     def update_running_seqs(self, running: 'SeqList', inputs: 'ModelInputs|None'):
         """Update running seqs."""
         is_decoding = inputs is None
+        layout = getattr(inputs, 'prefill_layout', None)
+        if layout is not None and (layout.keys or inputs.is_mixed_batch):
+            k = inputs.num_decode_seqs
+            if k:
+                self.running_seqs = running[:k]
+            for j, seq in enumerate(running[k:]):
+                if j in layout.final_rows:
+                    self.mixed_chunks.remove(seq)
+                    if seq.sampling_param.max_new_tokens > 0:
+                        self.running_seqs.append(seq)
+                elif seq.status == MessageStatus.RUNNING:
+                    seq.set_step(int(inputs.history_lengths[j]) + layout.lengths[j])
+                    self.mixed_chunks.add(seq, layout.keys[j] if layout.keys else self.mixed_chunks.key(seq))
+            return
         if self.long_context_chunker.enabled() and not is_decoding and inputs.is_chunk:
             # long context chunk does not need to update running seqs
             self.long_context_chunker.update_step(inputs)
@@ -1760,7 +2158,8 @@ class InputsMakerAsync:
             if snapshot is not None:
                 batch_id, plan = snapshot
                 forward_inputs['cache_inputs'] = replace(carrier, decode_save_plan=plan, decode_save_id=batch_id)
-        trace_batch = begin_prefill(next_running, inputs) if TRACE_ENABLED else None
+        trace_rows = next_running[inputs.num_decode_seqs:] if getattr(inputs, 'is_mixed_batch', False) else next_running
+        trace_batch = begin_prefill(trace_rows, inputs) if TRACE_ENABLED else None
         try:
             await self.executor.forward_async(forward_inputs)
         except BaseException as exc:
@@ -1787,7 +2186,10 @@ class InputsMakerAsync:
             return
         if self._next_dp_round is not None:
             self._next_dp_round += 1
-        if self._last_forward_kind == 'decode':
+        if self._last_forward_kind == 'mixed':
+            self._decode_turn_pending = False
+            self._deferred_prefill_rounds = 0
+        elif self._last_forward_kind == 'decode':
             self._decode_turn_pending = False
             waiting = self.scheduler.has_waiting()
             if waiting:

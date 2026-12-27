@@ -39,6 +39,9 @@ class ARSpecExtraInputs(ExtraInputs):
     num_rejected_tokens: torch.Tensor = None
     output_token_ids: torch.Tensor = None
     logprobs: Any = None
+    context_lengths: torch.Tensor | None = None
+    # Optional packed verifier geometry, transient and never retained on step.
+    verification_layout: Any = None
 
     def __repr__(self):
         return (f'ARSpecExtraInputs(next_token_ids={self.next_token_ids}, '
@@ -70,6 +73,14 @@ class ARSpecExtraInputs(ExtraInputs):
         self.num_rejected_tokens = torch.cat([self.num_rejected_tokens, other.num_rejected_tokens], dim=0)
         return ARSpecExtraInputs(output_draft_token_ids=self.output_draft_token_ids,
                                  num_rejected_tokens=self.num_rejected_tokens, proposal=proposal)
+
+    def select_rows(self, rows):
+        """Retain one emitted partition without retaining target activations."""
+        return ARSpecExtraInputs(
+            output_draft_token_ids=self.output_draft_token_ids[rows],
+            num_rejected_tokens=self.num_rejected_tokens[rows],
+            output_token_ids=self.output_token_ids[rows],
+            proposal=self.proposal.select(rows) if self.proposal is not None else None)
 
     def update(self, delta: 'ModelInputsDelta'):
         """Update stopping criteria."""

@@ -3,7 +3,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
@@ -21,6 +21,7 @@ from lmdeploy.trace import ENABLED as TRACE_ENABLED
 from lmdeploy.utils import get_logger
 
 from .engine import InferOutput, ResponseType, response_reqs
+from .inputs_maker import MixedPrefillCapacityError
 
 if TYPE_CHECKING:
     from lmdeploy.pytorch.disagg.conn.engine_conn import EngineP2PConnection
@@ -362,6 +363,58 @@ class EngineLoop:
                 resps = (await que.get()).values()
             self._send_resps(resps)
 
+    def _make_mixed_outputs(self, out, running, inputs, delta):
+        """Use each sequence strategy's native decode and prefill update contract."""
+        from ..strategies.ar.model_inputs import select_prompt_rows
+        k = inputs.num_decode_seqs
+        layout = inputs.prefill_layout
+        finals = layout.final_rows
+        width = delta.max_q_seqlen
+        routes = out.all_routed_experts
+        logits = out.logits
+        tail_logits = logits[k * width:].split(layout.lengths) if logits is not None else None
+        tail_routes = routes[k * width:].split(layout.lengths) if routes is not None else None
+        for j, seq in enumerate(running[k:]):
+            if j in finals or seq.status != MessageStatus.RUNNING:
+                continue
+            if tail_logits is not None:
+                seq.append_logits(tail_logits[j])
+            if tail_routes is not None:
+                seq.append_routed_experts(tail_routes[j])
+            self.scheduler.cache_routed_experts([seq])
+
+        def partition(decode):
+            rows = slice(k) if decode else slice(k, None)
+            tokens = out.next_token_ids[rows]
+            if not decode and tokens.ndim == 2:
+                tokens = tokens[:, :1]
+            logs = out.logprobs
+            if logs is not None:
+                log_rows = slice(k * width) if decode else slice(k * width, None, width)
+                logs = replace(logs, vals=logs.vals[log_rows], indices=logs.indices[log_rows])
+            extra = out.extra_outputs
+            if getattr(extra, 'draft_token_ids', None) is not None:
+                extra = replace(extra, draft_token_ids=extra.draft_token_ids[rows])
+            metas = out.model_metas
+            if metas is not None:
+                metas = metas[:k] if decode else [metas[k + j] for j in finals]
+            experts = None
+            if routes is not None:
+                experts = routes[:k * width] if decode else torch.cat([tail_routes[j] for j in finals])
+            full_logits = None
+            if logits is not None:
+                full_logits = logits[:k * width] if decode else torch.cat([tail_logits[j] for j in finals])
+            return replace(out, next_token_ids=tokens, stopped=out.stopped[rows], logits=full_logits,
+                           stop_pos=out.stop_pos[rows] if out.stop_pos is not None else None,
+                           logprobs=logs, extra_outputs=extra, model_metas=metas, all_routed_experts=experts)
+
+        result = self._make_infer_outputs(partition(True), running[:k], None, delta)
+        if finals:
+            final_inputs, _ = select_prompt_rows(inputs)
+            final_seqs = [running[k + j] for j in finals]
+            result.update(self._make_infer_outputs(partition(False), final_seqs, final_inputs, None))
+        return result
+
     @record_function('make_infer_outputs')
     def _make_infer_outputs(
         self,
@@ -371,6 +424,8 @@ class EngineLoop:
         delta: 'ModelInputsDelta',
     ):
         """Make infer output."""
+        if getattr(model_inputs, 'is_mixed_batch', False):
+            return self._make_mixed_outputs(batched_outputs, running, model_inputs, delta)
 
         def __get_logit(msg, logits: torch.Tensor, seq_length: list[int], idx: int):
             logit = logits.split(seq_length)[idx]
@@ -408,6 +463,7 @@ class EngineLoop:
         ce_loss = batched_outputs.ce_loss
         logprobs = batched_outputs.logprobs
         is_prefill_logprobs_mode = (model_inputs is not None and not model_inputs.is_decoding
+                                    and not getattr(model_inputs, 'is_mixed_batch', False)
                                     and model_inputs.logits_indices is not None)
         if is_prefill_logprobs_mode:
             self._append_input_logprobs(batched_outputs, running, model_inputs)
@@ -542,8 +598,14 @@ class EngineLoop:
             return None, None
 
         self.forward_started_at = time.monotonic()
-        result = await self.inputs_maker.send_next_inputs()
-        self.forward_started_at = None
+        try:
+            result = await self.inputs_maker.send_next_inputs()
+        except MixedPrefillCapacityError as error:
+            response_reqs(self.req_manager, error.seq.resp, ResponseType.OUT_OF_MEMORY, err_msg=str(error))
+            self.has_runable_event.set()
+            return None, None
+        finally:
+            self.forward_started_at = None
         self._request_pd_media_recompute()
         return result
 

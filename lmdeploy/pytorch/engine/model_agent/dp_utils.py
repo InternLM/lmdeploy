@@ -42,6 +42,13 @@ class DPForwardMeta:
     enable_microbatch: bool | None = None
     block_query_ready: bool = False
 
+    post_cut_num_tokens: int | None = None
+    num_decode_seqs: int = 0
+    is_mixed_batch: bool = False
+    num_final_prefill_seqs: int = 0
+
+    MIXED_FIELDS: ClassVar[tuple[str, ...]] = (
+        'post_cut_num_tokens', 'num_decode_seqs', 'is_mixed_batch', 'num_final_prefill_seqs')
     BASE_FIELDS: ClassVar[tuple[str, ...]] = (
         'is_decoding',
         'is_dummy',
@@ -58,7 +65,7 @@ class DPForwardMeta:
 
     @classmethod
     def field_names(cls, *, is_spec_enabled: bool, is_microbatch_enabled: bool,
-                    is_block_spec_enabled: bool = False) -> tuple[str, ...]:
+                    is_block_spec_enabled: bool = False, is_mixed_enabled: bool = False) -> tuple[str, ...]:
         """Get the serialization schema for DP forward metadata."""
         field_names = cls.BASE_FIELDS
         if is_spec_enabled:
@@ -67,12 +74,18 @@ class DPForwardMeta:
             field_names += cls.BLOCK_FIELDS
         if is_microbatch_enabled:
             field_names += cls.MICRO_BATCH_FIELDS
+        if is_mixed_enabled:
+            field_names += cls.MIXED_FIELDS
         return field_names
 
     def values(self, *, is_spec_enabled: bool, is_microbatch_enabled: bool,
-               is_block_spec_enabled: bool = False) -> list[int]:
+               is_block_spec_enabled: bool = False, is_mixed_enabled: bool = False) -> list[int]:
         """Serialize local metadata for scalar all-gather."""
         raw_values = {
+            'post_cut_num_tokens': self.num_tokens if self.post_cut_num_tokens is None else self.post_cut_num_tokens,
+            'num_decode_seqs': self.num_decode_seqs,
+            'is_mixed_batch': int(self.is_mixed_batch),
+            'num_final_prefill_seqs': self.num_final_prefill_seqs,
             'is_decoding': int(self.is_decoding),
             'is_dummy': int(self.is_dummy),
             'num_tokens': self.num_tokens,
@@ -88,7 +101,7 @@ class DPForwardMeta:
             for name in self.field_names(
                 is_spec_enabled=is_spec_enabled,
                 is_microbatch_enabled=is_microbatch_enabled,
-                is_block_spec_enabled=is_block_spec_enabled,
+                is_block_spec_enabled=is_block_spec_enabled, is_mixed_enabled=is_mixed_enabled,
             )
         ]
 
@@ -106,15 +119,35 @@ class GatheredDPForwardMeta:
     draft_num_tokens: torch.Tensor | None = None
     enable_microbatch: torch.Tensor | None = None
     block_query_ready: torch.Tensor | None = None
+    post_cut_num_tokens: torch.Tensor | None = None
+    num_decode_seqs: torch.Tensor | None = None
+    is_mixed_batch: torch.Tensor | None = None
+    num_final_prefill_seqs: torch.Tensor | None = None
+
+    @property
+    def any_mixed_batch(self):
+        return self.is_mixed_batch is not None and bool(self.is_mixed_batch.any())
+
+    @property
+    def all_post_cut_num_tokens(self):
+        return self.post_cut_num_tokens.tolist()
+
+    @property
+    def all_num_decode_seqs(self):
+        return self.num_decode_seqs.tolist()
+
+    @property
+    def all_num_final_prefill_seqs(self):
+        return self.num_final_prefill_seqs.tolist()
 
     @classmethod
     def from_values(cls, values: torch.Tensor, *, is_spec_enabled: bool, is_microbatch_enabled: bool,
-                    is_block_spec_enabled: bool = False):
+                    is_block_spec_enabled: bool = False, is_mixed_enabled: bool = False):
         """Deserialize gathered scalar values into named tensors."""
         field_names = DPForwardMeta.field_names(
             is_spec_enabled=is_spec_enabled,
             is_microbatch_enabled=is_microbatch_enabled,
-            is_block_spec_enabled=is_block_spec_enabled,
+            is_block_spec_enabled=is_block_spec_enabled, is_mixed_enabled=is_mixed_enabled,
         )
         columns = dict(zip(field_names, values.unbind(dim=1)))
         return cls(**columns)

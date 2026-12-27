@@ -65,6 +65,19 @@ class BaseSpecModelAgent:
     def is_enabled(self):
         return self._enabled
 
+    def get_planned_draft_num_tokens(self, inputs: ModelInputs) -> int:
+        """Count physical first-stage tokens before the world metadata exchange."""
+        from .proposers.base import ProposalMethod
+        if self.get_proposal_method() != ProposalMethod.DIFFUSION:
+            return inputs.input_ids.numel()
+        width = getattr(self.proposer, 'draft_query_len', None)
+        if width is None:
+            # Proposer-less TP followers use the same method-specific geometry as the owner.
+            config = getattr(self, 'specdecode_config', None)
+            policy = getattr(config, self.method, config)
+            width = getattr(policy, 'draft_query_len', None) or self.num_spec_tokens + 1
+        return max(1, inputs.draft_batch_size()) * width
+
     def get_proposal_method(self):
         """Return the proposal protocol, including on proposer-less followers.
 
@@ -183,7 +196,9 @@ class BaseSpecModelAgent:
 
         is_decoding = model_inputs.is_decoding
 
-        if not is_decoding:
+        if getattr(model_inputs, 'is_mixed_batch', False):
+            hidden_states = hidden_states.index_select(1, model_inputs.logits_indices)
+        elif not is_decoding:
             logits_indices = model_inputs.seq_length.cumsum(0) - 1
             hidden_states = hidden_states[:, logits_indices]
         aux = output.pop('aux_hidden_states', None)

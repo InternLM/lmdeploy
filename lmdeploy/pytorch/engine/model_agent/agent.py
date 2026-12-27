@@ -43,6 +43,7 @@ from lmdeploy.pytorch.models.patch import BuildModelContext, add_adapters, build
 from lmdeploy.pytorch.spec_decode import build_spec_agent
 from lmdeploy.pytorch.spec_decode.proposers.base import ProposalMethod
 from lmdeploy.pytorch.strategies import build_strategy_factory
+from lmdeploy.pytorch.strategies.ar.model_inputs import pack_mixed_model_inputs
 from lmdeploy.pytorch.strategies.base.model_agent import ExtraInputs, ExtraOutputs, StoppingCriteria
 from lmdeploy.pytorch.utils import get_gpu_memory, monkey_patch_hf_modules_cache, wait_for_async_tasks
 from lmdeploy.pytorch.weight_loader.model_weight_loader import (
@@ -63,6 +64,7 @@ from lmdeploy.utils import FlattenedTensorBucket, FlattenedTensorMetadata, get_l
 from .dp_utils import DistGatherScalar, DPForwardMeta, GatheredDPForwardMeta
 from .inputs_maker import build_inputs_maker
 from .kv_connector import finish_kv_connector_step, start_kv_connector_save, start_kv_connector_step
+from .mixed import _MixedStepState
 from .profiler import AgentProfiler
 from .scoring import compute_input_ce_loss
 
@@ -549,6 +551,7 @@ class BaseModelAgent:
         """Initialize request-local decode and chunk state."""
         self.step_inputs = self.strategy_factory.build_step_inputs()
         self.ssm_state_cursor = None
+        self._chunk_model_metas = {}
         self._prev_chunk_output: dict = None
         # Last logit row of the previous chunk, used to score cross-chunk prompt tokens.
         self._prev_chunk_last_logit: torch.Tensor | None = None
@@ -558,6 +561,7 @@ class BaseModelAgent:
         sessions."""
         self.step_inputs = self.strategy_factory.build_step_inputs()
         self.ssm_state_cursor = None
+        self._chunk_model_metas = {}
         self._prev_chunk_output = None
         self._prev_chunk_last_logit = None
         self.spec_agent.reset_runtime_state()
@@ -718,6 +722,7 @@ class BaseModelAgent:
         """Whether this prefill step uses the V2 scoring-only input-logprob
         path."""
         return (inputs is not None and not inputs.is_dummy and not inputs.is_decoding
+                and not getattr(inputs, 'is_mixed_batch', False)
                 and inputs.logits_indices is not None and inputs.seq_logit_length is not None)
 
     async def _async_model_forward(
@@ -736,6 +741,15 @@ class BaseModelAgent:
             # This is the only lm-head projection for scoring: return before
             # the ordinary all/sampling-logits projection below.
             ret['logits'] = self._get_input_logits(ret['hidden_states'][0], inputs)
+            return ret
+
+        if getattr(inputs, 'is_mixed_batch', False):
+            # Keep the complete hidden/aux stream for the draft context.
+            if self.spec_agent.is_enabled():
+                hidden, ret = self.spec_agent.update_main_model_outputs(ret, inputs)
+            else:
+                hidden = ret['hidden_states'].index_select(1, inputs.logits_indices)
+            ret['logits'] = self.get_logits(hidden)
             return ret
 
         if not return_logits:
@@ -891,7 +905,10 @@ class BaseModelAgent:
         batch_size = inputs.seq_length.numel()
         is_sleeping = self.state.is_sleeping
         is_block_spec_enabled = self.spec_agent.get_proposal_method() == ProposalMethod.DIFFUSION
+        mixed_enabled = getattr(getattr(self, 'cache_config', None), 'enable_mixed_prefill_decode', False)
         draft_num_tokens = num_tokens if is_spec_enabled else None
+        if mixed_enabled and is_spec_enabled:
+            draft_num_tokens = self.spec_agent.get_planned_draft_num_tokens(inputs)
 
         dp_forward_meta = DPForwardMeta(is_decoding=is_decoding,
                                         is_dummy=is_dummy,
@@ -903,6 +920,19 @@ class BaseModelAgent:
                                         block_query_ready=(not is_dummy
                                                            and not self._is_prefill_input_logprobs(inputs)
                                                            and (not inputs.is_chunk or inputs.is_last_chunk)))
+        if mixed_enabled:
+            raw_model = getattr(self.patched_model, 'get_model', lambda: self.patched_model)()
+            get_tokens = getattr(raw_model, 'get_post_cut_num_tokens', None)
+            dp_forward_meta.post_cut_num_tokens = get_tokens(inputs) if get_tokens else num_tokens
+            dp_forward_meta.is_mixed_batch = inputs.is_mixed_batch
+            k = batch_size if is_decoding else inputs.num_decode_seqs
+            dp_forward_meta.num_decode_seqs = 0 if is_dummy else k
+            active = inputs.draft_batch_size()
+            dp_forward_meta.num_final_prefill_seqs = active - dp_forward_meta.num_decode_seqs
+            dp_forward_meta.block_query_ready = active > 0
+            prepare = getattr(raw_model, 'prepare_mixed_dp_meta', None)
+            if prepare is not None:
+                prepare(inputs, dp_forward_meta)
         # check enable_microbatch
         if is_microbatch_enabled:
             tokens_num = inputs.input_ids.numel()
@@ -920,7 +950,7 @@ class BaseModelAgent:
             dp_forward_meta.values(
                 is_spec_enabled=is_spec_enabled,
                 is_microbatch_enabled=is_microbatch_enabled,
-                is_block_spec_enabled=is_block_spec_enabled,
+                is_block_spec_enabled=is_block_spec_enabled, is_mixed_enabled=mixed_enabled,
             ),
             world_size,
             device=device,
@@ -930,7 +960,7 @@ class BaseModelAgent:
             (await gathered_meta.async_wait()).cpu(),
             is_spec_enabled=is_spec_enabled,
             is_microbatch_enabled=is_microbatch_enabled,
-            is_block_spec_enabled=is_block_spec_enabled,
+            is_block_spec_enabled=is_block_spec_enabled, is_mixed_enabled=mixed_enabled,
         )
 
         # check is_decoding
@@ -973,11 +1003,18 @@ class BaseModelAgent:
         inputs.dp_meta.max_kv_seqlen = int(gathered_meta.max_kv_seqlen.max())
         if is_spec_enabled:
             inputs.dp_meta.dp_draft_num_tokens = gathered_meta.all_draft_num_tokens
+        query_batches = tuple(all_batch_sizes)
+        if mixed_enabled:
+            meta = inputs.dp_meta
+            meta.dp_is_mixed_batch = gathered_meta.any_mixed_batch
+            meta.dp_post_cut_num_tokens = tuple(gathered_meta.all_post_cut_num_tokens)
+            meta.dp_num_decode_seqs = tuple(gathered_meta.all_num_decode_seqs)
+            meta.dp_num_final_prefill_seqs = tuple(gathered_meta.all_num_final_prefill_seqs)
+            query_batches = tuple(k + f for k, f in zip(meta.dp_num_decode_seqs, meta.dp_num_final_prefill_seqs))
         if is_block_spec_enabled:
             from lmdeploy.pytorch.spec_decode.block_parallel import BlockDraftStepPlan
             inputs.dp_meta.block_plan = BlockDraftStepPlan(
-                tuple(all_batch_sizes),
-                tuple(gathered_meta.block_query_ready.tolist()), global_is_decoding)
+                query_batches, tuple(gathered_meta.block_query_ready.tolist()), global_is_decoding)
         inputs = self.patched_model.update_inputs(inputs)
         return inputs, is_all_sleeping
 
@@ -994,6 +1031,39 @@ class BaseModelAgent:
         sampling_inputs.update_delta(self.step_inputs.sampling_delta)
         return inputs, extra_inputs, stopping_criteria, sampling_inputs
 
+    def _restore_chunk_metas(self, inputs):
+        layout = inputs.prefill_layout
+        # Cancelled requests need no cleanup-only distributed forward.
+        if not layout.keys:
+            return
+        live = set(layout.active_keys)
+        self._chunk_model_metas = {key: meta for key, meta in self._chunk_model_metas.items() if key in live}
+        metas = inputs.model_metas or [None] * len(layout.keys)
+        inputs.model_metas = [self._chunk_model_metas.get(key, meta) for key, meta in zip(layout.keys, metas)]
+
+    def _save_chunk_metas(self, inputs, metas):
+        layout = inputs.prefill_layout
+        for j, key in enumerate(layout.keys):
+            if j in layout.final_rows:
+                self._chunk_model_metas.pop(key, None)
+            elif metas is not None:
+                self._chunk_model_metas[key] = metas[j]
+
+    def _prepare_inputs_mixed(self, prefill_inputs, delta, sampling_inputs, stopping_criteria, extra_inputs):
+        self.step_inputs.apply_delta(delta)
+        dense = self.step_inputs.model_inputs
+        k = prefill_inputs.num_decode_seqs
+        sampling_inputs.overlay_decode_delta(self.step_inputs.sampling_delta, k)
+        self._restore_chunk_metas(prefill_inputs)
+        decode, extra = dense, self.step_inputs.extra_inputs
+        prepare = getattr(self.spec_agent, 'prepare_mixed_verification', None)
+        if prepare is not None:
+            decode, extra = prepare(dense, extra, sampling_inputs.select_rows(slice(k)))
+        inputs = pack_mixed_model_inputs(decode, prefill_inputs)
+        state = _MixedStepState(dense, decode, extra, self.step_inputs.stopping_criteria,
+                                prefill_inputs, extra_inputs, stopping_criteria)
+        return inputs, state
+
     def _prepare_inputs_prefill(
         self,
         inputs: ModelInputs,
@@ -1007,6 +1077,9 @@ class BaseModelAgent:
         if delta is not None and self.step_inputs.model_inputs is not None:
             self.step_inputs.reindex(delta)
 
+        if getattr(getattr(inputs, 'prefill_layout', None), 'keys', ()):
+            self._restore_chunk_metas(inputs)
+            return inputs
         if inputs.is_first_chunk:
             self._prev_chunk_output = None
 
@@ -1226,7 +1299,10 @@ class BaseModelAgent:
                 self._push_output(BatchedOutputs.connector_only(connector_output))
             return
 
-        if inputs is None:
+        mixed = None
+        if inputs is not None and not inputs.is_dummy and getattr(inputs, 'is_mixed_batch', False):
+            inputs, mixed = self._prepare_inputs_mixed(inputs, delta, sampling_inputs, stopping_criteria, extra_inputs)
+        elif inputs is None:
             # decoding step, update prev_inputs with delta
             need_update_inputs = True
             assert delta is not None
@@ -1251,6 +1327,8 @@ class BaseModelAgent:
         elif not inputs.is_dummy and inputs.ssm_state_meta is not None:
             raise ValueError('Compact model work requires an owner access identity on every dispatch.')
 
+        if getattr(getattr(self, 'cache_config', None), 'enable_mixed_prefill_decode', False) and inputs.is_decoding:
+            inputs.num_decode_seqs = inputs.seq_length.numel()
         if dp > 1:
             # update inputs for dp
             inputs, is_all_sleeping = await self._prepare_dp_v1(inputs)
@@ -1345,13 +1423,17 @@ class BaseModelAgent:
 
             return
 
-        logits = output['logits'][0]  # [bs, seq, prob] -> [seq, prob]
-        seq_length = output.get('seq_length', inputs.seq_length)
-        last_logits = self._slice_outs(logits, seq_length)
-        extra_inputs = self.agent_strategy.slice_extra_inputs(extra_inputs, inputs, output)
         model_metas = output.get('model_metas')
+        if mixed is not None:
+            batched_output = await self._shield_postprocess(
+                mixed.finish(self, inputs, output, sampling_inputs, need_broadcast_next, all_routed_experts))
+        else:
+            logits = output['logits'][0]
+            seq_length = output.get('seq_length', inputs.seq_length)
+            last_logits = self._slice_outs(logits, seq_length)
+            extra_inputs = self.agent_strategy.slice_extra_inputs(extra_inputs, inputs, output)
 
-        if self.need_output:
+        if mixed is None and self.need_output:
             logger.debug(f'<ForwardTask> rank[{rank}]: Sampling.')
 
             (
@@ -1376,7 +1458,7 @@ class BaseModelAgent:
                     all_routed_experts=all_routed_experts,
                     extra_inputs=extra_inputs,
                 ))
-        else:
+        elif mixed is None:
             batched_output = None
             (
                 inputs,
@@ -1429,6 +1511,17 @@ class BaseModelAgent:
             if ssm_state_access_id is None:
                 self._push_output(batched_output)
 
+        if mixed is not None:
+            return
+        layout = getattr(inputs, 'prefill_layout', None)
+        if layout is not None and layout.keys:
+            self._save_chunk_metas(inputs, model_metas)
+            if inputs.is_chunk and not inputs.is_last_chunk:
+                return
+        if layout is not None and (not inputs.is_chunk or inputs.is_last_chunk) and not layout.final_rows:
+            # Direct scoring / zero-generation calls must not add a hidden
+            # worker row that the host excluded from its running table.
+            return
         sampling_delta = sampling_inputs.get_delta()
         if need_update_inputs:
             self.step_inputs.step_decode(

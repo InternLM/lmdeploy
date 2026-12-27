@@ -120,7 +120,7 @@ class PrefixRecomputeOverlap:
 
     Some strategies need target hidden states from the end of an otherwise
     reusable prefix. ``recompute_blocks`` is that persistent strategy policy.
-    A match records the cached-but-dropped suffix as a one-shot fresh block
+    A match records the cached-but-dropped suffix as a fresh block
     range; allocation must keep sequence-owned KV for these blocks instead of
     deduplicating it back to shared trie blocks.
 
@@ -140,8 +140,13 @@ class PrefixRecomputeOverlap:
             return
         self.fresh_block_range = range(start_block_idx, end_block_idx)
 
+    def finish_allocation(self, num_complete_blocks: int) -> None:
+        """A sub-page chunk does not finish the overlap, even if its KV page was reserved."""
+        if self.fresh_block_range is not None and num_complete_blocks >= self.fresh_block_range.stop:
+            self.clear_fresh_block_range()
+
     def clear_fresh_block_range(self) -> None:
-        """Finish the one-shot match-to-allocation window."""
+        """Discard the current match's recompute range."""
         self.fresh_block_range = None
 
     def apply_trie_blocks(self, block_ids: np.ndarray) -> None:

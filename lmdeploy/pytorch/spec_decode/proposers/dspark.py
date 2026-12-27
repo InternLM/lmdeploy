@@ -11,7 +11,7 @@ from ...config import CacheConfig, ModelConfig
 from ...engine.cache_engine import CacheEngine
 from ...model_inputs import ModelInputs
 from ...strategies.ar_spec.model_agent import ARSpecExtraInputs
-from ..block_parallel import prepare_query
+from ..block_parallel import has_query, prepare_query
 from .base import (
     SPEC_PROPOSERS,
     BaseSpecProposer,
@@ -131,7 +131,8 @@ class DSpark(DFlash):
         query_inputs = self._build_query_inputs(
             model_inputs, context_lengths, extra_inputs.next_token_ids,
             query_start_positions=query_starts)
-        self._materialize_context(context_inputs, target_hidden, cache_engine)
+        if not self._can_skip_context(model_inputs, cache_engine):
+            self._materialize_context(context_inputs, target_hidden, cache_engine)
         local_batch = model_inputs.seq_length.numel()
         query_inputs = prepare_query(self, query_inputs, cache_engine)
         outputs = self._forward(query_inputs, cache_engine=cache_engine)
@@ -151,4 +152,6 @@ class DSpark(DFlash):
         # prefills merge into an existing decode batch), so retaining the
         # graph-owned view lets another replay overwrite them.  Own the ids
         # before returning them to ARSpecExtraInputs.
+        if not has_query(model_inputs):
+            return sampled.new_zeros((local_batch, self.num_speculative_tokens))
         return sampled[:local_batch].clone()

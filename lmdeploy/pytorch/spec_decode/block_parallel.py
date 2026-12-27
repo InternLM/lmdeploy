@@ -22,6 +22,10 @@ class BlockDraftStepPlan:
     global_is_decoding: bool
 
     @property
+    def query_batches(self):
+        return self.batches
+
+    @property
     def run_query(self):
         """Return whether any rank needs a query, requiring all ranks to
         participate."""
@@ -45,6 +49,15 @@ def context_inputs(inputs: ModelInputs) -> ModelInputs:
         return inputs
     return inputs.clone(dp_meta=None, ssm_state_meta=None, ssm_prefill_meta=None,
                         ssm_source_state_ids=None)
+
+
+def has_query(inputs: ModelInputs) -> bool:
+    """A context-only rank can still be required to run a padded query for peers."""
+    if (inputs.is_dummy or getattr(inputs, 'seq_logit_length', None) is not None
+            or (inputs.is_chunk and not inputs.is_last_chunk)):
+        return False
+    layout = getattr(inputs, 'prefill_layout', None)
+    return layout is None or inputs.is_mixed_batch or bool(layout.final_rows)
 
 
 def prepare_query(proposer, inputs: ModelInputs, cache_engine) -> ModelInputs:
@@ -71,8 +84,7 @@ def prepare_query(proposer, inputs: ModelInputs, cache_engine) -> ModelInputs:
     if global_decode and not eager:
         bound = model._get_capture_tokens(bound)
     width = inputs.max_q_seqlen
-    active = not inputs.is_dummy and not (inputs.is_chunk
-                                          and not inputs.is_last_chunk)
+    active = has_query(inputs)
     # Warmup dummy rows also use block 0 and execute every collective.
     real = batch if active else 0
     assert real <= bound

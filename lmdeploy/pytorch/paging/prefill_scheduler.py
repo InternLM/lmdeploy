@@ -9,7 +9,10 @@ pre-match state. External loads use a later rollback boundary once a worker may 
 import enum
 import time
 from collections import Counter
+from collections.abc import Reversible
+from copy import copy
 from dataclasses import dataclass
+from heapq import nsmallest
 from typing import TYPE_CHECKING, Any
 
 from torch.profiler import record_function
@@ -19,6 +22,8 @@ from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.long_context import (
     get_last_prefill_save_step,
     get_long_context_chunk_limit,
+    mixed_chunk_budget,
+    mixed_prefill_eligible,
     plan_long_context_chunk,
     refresh_store_checkpoint_split,
 )
@@ -464,18 +469,20 @@ class _PrefillAdmissionAttempt:
                  prefill_scheduler: '_PrefillScheduler',
                  seq: SchedulerSequence,
                  stopped: SeqList,
-                 evictable_waiting: SeqList,
+                 evictable_waiting: Reversible[SchedulerSequence],
                  prealloc_size: int,
                  batch_prefill_tokens: int,
                  batch_has_prefill: bool,
                  turn_policy: _PrefillTurnPolicy,
-                 token_budget: int | None = None):
+                 token_budget: int | None = None,
+                 min_prealloc_size: int | None = None):
         self.prefill_scheduler = prefill_scheduler
         self.token_budget = token_budget
         self.seq = seq
         self.stopped = stopped
         self.evictable_waiting = evictable_waiting
         self.prealloc_size = prealloc_size
+        self.min_prealloc_size = min_prealloc_size
         self.batch_prefill_tokens = batch_prefill_tokens
         self.batch_has_prefill = batch_has_prefill
         self.load_coordinator = prefill_scheduler.load_coordinator
@@ -782,6 +789,13 @@ class _PrefillAdmissionAttempt:
         self._effective_prealloc_size = alloc_size
         if self._try_make_capacity(alloc_size):
             return True
+        # Retry in this transaction, before rolling back any prefix hit.
+        # Only the work through the next decode admission needs guaranteed KV.
+        if seq.kv_token_limit is None and self.min_prealloc_size is not None:
+            minimum = self.min_prealloc_size if seq.sampling_param.max_new_tokens else 0
+            if minimum < alloc_size and self._try_make_capacity(minimum):
+                self._effective_prealloc_size = minimum
+                return True
         seq.kv_token_limit = None
         return False
 
@@ -790,7 +804,7 @@ class _PrefillAdmissionAttempt:
         prefill = self.prefill_scheduler
         return prefill.eviction_helper.try_make_capacity_for(
             self.seq,
-            list(self._evictable_sequences()),
+            self._evictable_sequences(),
             alloc_size,
         )
 
@@ -848,6 +862,7 @@ class _PrefillScheduler:
     ) -> None:
         self.scheduler_config = scheduler_config
         self.tail_floor = cache_config.mixed_prefill_min_final_chunk_tokens
+        self.mixed_capacity = None
         self.chunk_alignment = cache_config.mixed_prefill_chunk_alignment
         self.cache_config = cache_config
         self.is_ssm = is_ssm
@@ -868,10 +883,11 @@ class _PrefillScheduler:
 
     def _long_context_chunk_limit(self, seq: SchedulerSequence, token_budget: int | None = None):
         """Return the token budget for one long-context chunk."""
-        return get_long_context_chunk_limit(
-            seq,
-            self.cache_config.max_prefill_token_num if token_budget is None else token_budget,
-        )
+        budget = self.cache_config.max_prefill_token_num if token_budget is None else token_budget
+        if self.mixed_capacity is not None:
+            # Recompute after a prefix match or rollback changes the remaining suffix.
+            budget = mixed_chunk_budget(seq, budget, self.tail_floor, self.chunk_alignment, self.mixed_capacity)
+        return get_long_context_chunk_limit(seq, budget, self.tail_floor)
 
     def _next_long_context_chunk_end(
         self,
@@ -962,6 +978,69 @@ class _PrefillScheduler:
         self.block_trie.allocate(seq)
         return True
 
+    def schedule_mixed_prefill(self, waiting, stopped, token_budget, max_seqs, prealloc_size=0,
+                               allow_nonfinal_long_prefill=True, min_final_chunk_tokens=0,
+                               chunk_alignment=0, eligible_fn=None, token_capacity=None,
+                               min_prealloc_size: int | None = None):
+        """Give each candidate its own bounded turn in the existing admission transaction.
+
+        A shared batch budget would trigger the legacy exclusive-chunk gate.
+        The local view changes planning policy only. All resource owners are shared.
+        """
+        if max_seqs <= 0 or token_budget <= 0:
+            return []
+        planner = copy(self)
+        planner.tail_floor = min_final_chunk_tokens or self.tail_floor
+        planner.chunk_alignment = chunk_alignment or self.chunk_alignment
+        planner.mixed_capacity = self.cache_config.max_prefill_token_num
+        if token_capacity is not None:
+            planner.mixed_capacity = min(planner.mixed_capacity, token_capacity)
+        token_budget = min(token_budget, planner.mixed_capacity)
+        policy = _PrefillTurnPolicy.from_flags(allow_nonfinal_long_prefill, False)
+        # Cap expensive prefix matching and resource transactions. Queued
+        # owners outside that window are still available for reclamation.
+        eligible = (s for s in waiting if (eligible_fn is None or eligible_fn(s)) and mixed_prefill_eligible(s))
+        candidates = nsmallest(max(64, 8 * max_seqs), eligible, key=lambda s: s.arrive_time)
+        owners = {s.seq_id: s for s in waiting if (s.num_blocks or s.logical_state >= 0)
+                  and (eligible_fn is None or eligible_fn(s))}
+        admitted = []
+        capacity_misses = 0
+        for index, seq in enumerate(candidates):
+            if len(admitted) >= max_seqs or token_budget <= 0:
+                break
+            slots = min(max_seqs - len(admitted), len(candidates) - index)
+            share = max(1, token_budget // slots)
+            # Finish short requests when possible rather than splitting their last few tokens.
+            if seq.num_token_ids <= token_budget and seq.num_token_ids <= 2 * share:
+                share = seq.num_token_ids
+            if planner._prefill_admission_token_count(seq, share) > planner.mixed_capacity:
+                continue
+            owners.pop(seq.seq_id, None)
+            attempt = _PrefillAdmissionAttempt(
+                planner, seq, stopped=stopped, evictable_waiting=owners.values(),
+                prealloc_size=prealloc_size, batch_prefill_tokens=0, batch_has_prefill=False,
+                turn_policy=policy, token_budget=share, min_prealloc_size=min_prealloc_size)
+            result = attempt.run()
+            if result.action is _PrefillAdmissionAction.STOP:
+                # Distinguish global exhaustion from a request that is too
+                # large for the available pages. Bound failed transactions.
+                capacity_misses += 1
+                if capacity_misses >= 4 or (not owners and self.block_manager.get_num_free_gpu_blocks() == 0):
+                    break
+                if seq.num_blocks or seq.logical_state >= 0:
+                    owners[seq.seq_id] = seq
+                continue
+            if result.action is not _PrefillAdmissionAction.ADMIT:
+                if result.action is _PrefillAdmissionAction.SKIP and (seq.num_blocks or seq.logical_state >= 0):
+                    owners[seq.seq_id] = seq
+                continue
+            seq.state.activate()
+            seq.record_event(EventType.SCHEDULED)
+            admitted.append(seq)
+            token_budget -= result.prefill_token_count
+            planner.mixed_capacity -= result.prefill_token_count
+        return admitted
+
     @record_function('schedule_prefill')
     def schedule(
         self,
@@ -973,6 +1052,8 @@ class _PrefillScheduler:
         turn_policy: _PrefillTurnPolicy,
         prealloc_size: int = 0,
         token_budget: int | None = None,
+        priority_seq: SchedulerSequence | None = None,
+        min_prealloc_size: int | None = None,
     ):
         """Select and activate one prefill batch."""
         self.last_schedule_had_pending_lookup = False
@@ -983,14 +1064,21 @@ class _PrefillScheduler:
         if max_batches <= 0 or not waiting:
             return running
 
-        waiting = _PrefillReorderer(self, token_budget).reorder(
-            waiting,
-            turn_policy=turn_policy,
-        )
         skipped_waiting: SeqList = []
+        if priority_seq is not None:
+            # Give the deferred waiter its own forward. Other waiters still
+            # participate in normal eviction, but cannot take its place.
+            skipped_waiting = [s for s in waiting if s is not priority_seq]
+            waiting = [priority_seq]
+        else:
+            waiting = _PrefillReorderer(self, token_budget).reorder(waiting, turn_policy=turn_policy)
         while waiting and len(running) < max_batches:
             seq = waiting.pop(0)
             # The worker selects one output path for the entire forward.
+            if (running and self.cache_config.enable_mixed_prefill_decode
+                    and (seq.sampling_param.max_new_tokens > 0) != (running[0].sampling_param.max_new_tokens > 0)):
+                skipped_waiting.append(seq)
+                continue
             if running and (seq.logprob_start_pos >= 0) != (running[0].logprob_start_pos >= 0):
                 skipped_waiting.append(seq)
                 continue
@@ -1001,6 +1089,7 @@ class _PrefillScheduler:
                 stopped=stopped,
                 evictable_waiting=evictable_waiting,
                 prealloc_size=prealloc_size,
+                min_prealloc_size=min_prealloc_size,
                 batch_prefill_tokens=batch_prefill_tokens,
                 batch_has_prefill=bool(running),
                 turn_policy=turn_policy,

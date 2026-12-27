@@ -371,7 +371,12 @@ class Engine(EngineBase):
         window_size = self.cache_config.window_size
         if window_size > 0 and window_size <= max_tokens:
             max_tokens = (1 << 63) - 1
-        max_tokens -= scheduler_block_size
+        # A wide speculative verifier can require more than a full page
+        # even with interval preallocation disabled.
+        required = 0
+        if getattr(self, 'specdecode_config', None) is not None:
+            required = self.engine_strategy.get_num_required_tokens()
+        max_tokens -= max(scheduler_block_size, required)
         if session_len is None:
             session_len = max_tokens
         else:

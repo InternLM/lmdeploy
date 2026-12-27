@@ -14,6 +14,21 @@ if TYPE_CHECKING:
     from lmdeploy.pytorch.multimodal.data_type import MultiModalInputs
 
 
+def mixed_prefill_eligible(seq: 'SchedulerSequence') -> bool:
+    """Only generate ordinary text with GPU-resident per-token sampling state."""
+    param = seq.sampling_param
+    return (param.max_new_tokens > 0 and seq.logprob_start_pos < 0
+            and not seq.return_logits and not seq.return_ce_loss
+            and getattr(param, 'repetition_penalty', 1.0) == 1.0
+            and not getattr(param, 'repetition_ngram_size', 0)
+            and not getattr(param, 'logits_processors', None)
+            and not getattr(param, 'response_format', None)
+            and not getattr(seq, 'history_embeddings', None)
+            and not seq.get_input_multimodals()
+            and not getattr(seq, 'preserve_cache', False)
+            and getattr(seq, 'pd_prompt_tokens', None) is None)
+
+
 @dataclass
 class LongContextChunkPlan:
     """Boundary and payload decision for one long-context chunk.
@@ -100,6 +115,21 @@ def get_long_context_chunk_capacity(seq: 'SchedulerSequence', max_prefill_token_
     spans = _iter_multimodal_chunk_spans(_iter_sorted_multimodals(mm_for_chunk_limit), seq.prefill_input_shift)
     max_span = max((end - start for start, end in spans), default=0)
     return max(max_prefill_token_num, max_span)
+
+
+def mixed_chunk_budget(seq: 'SchedulerSequence', budget: int, floor: int, alignment: int, capacity: int) -> int:
+    """Absorb a previously reserved tail if another aligned split is impossible.
+
+    Only a continuation with at least a floor-sized turn may borrow from
+    the remaining physical capacity. A smaller turn must retain its context.
+    """
+    start = seq.num_history_ids
+    size = seq.num_token_ids
+    if start and 0 < floor <= budget < size < 2 * floor and size <= capacity:
+        align = alignment or seq.block_size
+        if (start + size - floor) // align * align <= start:
+            return size
+    return budget
 
 
 def _tail_safe_checkpoint(seq: 'SchedulerSequence', step: int, floor: int = 0) -> int:

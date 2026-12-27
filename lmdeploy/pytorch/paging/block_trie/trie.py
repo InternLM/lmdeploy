@@ -77,7 +77,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from lmdeploy.pytorch.messages import SchedulerSequence
+from lmdeploy.pytorch.messages import MessageStatus, SchedulerSequence
 from lmdeploy.pytorch.prefix_cache_state import PrefixCacheExtraIdentity
 from lmdeploy.utils import get_logger
 
@@ -523,6 +523,13 @@ class BlockTrie:
         # Under DCP a trie page spans multiple rank-local physical blocks' worth of tokens.
         max_match_step = (seq.get_prefix_cache_max_match_step(block_size=block_size)
                           if kv_only_limit is None else kv_only_limit)
+        # Without lookahead in the page identity, the last matched page
+        # depends on the first unverified token. Rewind from the actual hit,
+        # even when the request continues far beyond the cached prefix.
+        if kv_only_limit is None and seq.prefill_input_shift > 0 and not seq._seq_meta.prefix_cache_token_lookahead:
+            rewind = max(0, seq.prefix_cache.recompute_overlap.recompute_blocks) * block_size
+            if rewind and candidate_step > initial_step:
+                max_match_step = min(max_match_step, max(initial_step, candidate_step - rewind))
         clamped_step = seq.clamp_prefix_cache_match_step(min(candidate_step, max_match_step), block_size=block_size)
         accepted_step = max(initial_step, clamped_step)
         num_accepted_blocks = (accepted_step - initial_step) // block_size
@@ -632,6 +639,10 @@ class BlockTrie:
 
         self._kv_lifecycle.begin_path_extension(node)
         start_block_idx = node.prefix_len // block_size
+        # Remote publication runs after the load completed, before set_step.
+        # Its pages are already read-only, even beyond the old host cursor.
+        shifted_write = (seq.status != MessageStatus.WAITING_FOR_REMOTE_KVS and seq.prefill_input_shift > 0
+                         and not seq._seq_meta.prefix_cache_token_lookahead)
         keep_private = self._preserve_writable_blocks or seq._seq_meta.prefix_cache_checkpoint_block_size
         for block_idx in range(start_block_idx, num_complete_blocks):
             start = block_idx * block_size
@@ -643,6 +654,12 @@ class BlockTrie:
             block_hash = self._hash_block(token_ids, extra_identity)
             child = node.children.get(block_hash)
             if child is not None and not self._node_matches_block(child, token_ids, extra_identity):
+                break
+
+            if shifted_write and child is not None and block_id != child.block_id:
+                # These pages may carry different draft boundary tokens.
+                # Never graft a private suffix onto the other page: that
+                # would both publish a false hit and pin a redundant parent.
                 break
 
             if child is not None and (preserve_blocks or (keep_private and end > seq.num_history_ids)):
@@ -735,12 +752,9 @@ class BlockTrie:
 
         start_block_idx = node.prefix_len // block_size
         num_complete_blocks = num_valid_ids // block_size
-        if start_block_idx >= num_complete_blocks:
-            recompute_overlap.clear_fresh_block_range()
-            return
-
-        self._extend_trie_path(seq, node, num_complete_blocks, preserve_blocks=token_limit is not None)
-        recompute_overlap.clear_fresh_block_range()
+        if start_block_idx < num_complete_blocks:
+            self._extend_trie_path(seq, node, num_complete_blocks, preserve_blocks=token_limit is not None)
+        recompute_overlap.finish_allocation(num_complete_blocks)
 
     def clear(self) -> None:
         """Release all local prefix ownership after requests and workers drain.

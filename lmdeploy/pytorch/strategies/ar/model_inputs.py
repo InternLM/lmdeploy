@@ -216,3 +216,90 @@ def index_select_model_inputs(inputs: ModelInputs,
         target_position_ids=target_position_ids,
         mrope_pos_ids=mrope_pos_ids,
     )
+
+
+def pack_mixed_model_inputs(decode: ModelInputs, prefill: ModelInputs) -> ModelInputs:
+    """Join worker-resident verification rows and fresh prompt chunks for one target forward."""
+    k = decode.seq_length.numel()
+    m = prefill.seq_length.numel()
+    layout = prefill.prefill_layout
+    if not k or not m or prefill.num_decode_seqs != k or len(layout.lengths) != m:
+        raise ValueError('Mixed row counts disagree with the decode delta or prompt layout.')
+    tokens = decode.input_ids.numel()
+    device = decode.input_ids.device
+    width = max(decode.block_offsets.size(1), prefill.block_offsets.size(1))
+
+    def padded(table):
+        return torch.nn.functional.pad(table, (0, width - table.size(1))) if table.size(1) < width else table
+
+    def cat(name):
+        left, right = getattr(decode, name), getattr(prefill, name)
+        if left is None and right is None:
+            return None
+        if left is None or right is None:
+            raise ValueError(f'Inconsistent mixed field {name}')
+        return torch.cat((left, right))
+
+    # Host offsets are known before H2D. Slice the device ends without
+    # boolean indexing (nonzero) or a synchronous host-to-device index copy.
+    projection = torch.arange(tokens, device=device)
+    if layout.final_rows:
+        ends = prefill.seq_length.cumsum(0) + tokens - 1
+        projection = torch.cat([projection] + [ends[i:i + 1] for i in layout.final_rows])
+    return ModelInputs(
+        input_ids=torch.cat((decode.input_ids, prefill.input_ids), dim=1),
+        seq_length=cat('seq_length'), history_lengths=cat('history_lengths'),
+        block_offsets=torch.cat((padded(decode.block_offsets), padded(prefill.block_offsets))),
+        is_decoding=False, is_mixed_batch=True, num_decode_seqs=k,
+        num_ignored_history=cat('num_ignored_history'),
+        max_q_seqlen=max(decode.max_q_seqlen, prefill.max_q_seqlen),
+        max_kv_seqlen=max(decode.max_kv_seqlen, prefill.max_kv_seqlen),
+        sum_kv_seqlen=decode.sum_kv_seqlen + prefill.sum_kv_seqlen,
+        local_adapter_ids=cat('local_adapter_ids'), state_offsets=cat('state_offsets'),
+        model_metas=(decode.model_metas or [None] * k) + (prefill.model_metas or [None] * m),
+        prefill_is_last_chunk=torch.nn.functional.pad(prefill.prefill_is_last_chunk, (k, 0), value=False),
+        seq_emits_token_mask=torch.nn.functional.pad(prefill.seq_emits_token_mask, (k, 0), value=True),
+        remaining_prompt_tokens=torch.nn.functional.pad(prefill.remaining_prompt_tokens, (k, 0)),
+        prefill_next_token_ids=(torch.nn.functional.pad(prefill.prefill_next_token_ids, (k, 0))
+                                if prefill.prefill_next_token_ids is not None else None),
+        prefill_layout=layout, logits_indices=projection, seq_logit_length=None)
+
+
+def select_prompt_rows(inputs: ModelInputs, *, decode_rows: int = 0, final: bool = True,
+                       skip_safe_tail: int = 0):
+    """Return a dense request view and its packed token slices without a GPU length read.
+
+    Input can be a suffix-only wire packet (decode_rows=0) or an assembled
+    forward. Preserve the entire packed verifier prefix when selecting emitters.
+    """
+    layout = inputs.prefill_layout
+    start = inputs.input_ids.numel() - sum(layout.lengths)
+    rows = list(range(decode_rows)) if final else []
+    spans = [slice(0, start)] if rows else []
+    for j, size in enumerate(layout.lengths):
+        skip = not final and skip_safe_tail > 0 and layout.remaining[j] >= skip_safe_tail
+        if not skip and (j in layout.final_rows) == final:
+            rows.append(decode_rows + j)
+            spans.append(slice(start, start + size))
+        start += size
+    if not rows:
+        return None, ()
+    row_slices = [slice(0, decode_rows)] if final and decode_rows else []
+    row_slices.extend(slice(i, i + 1) for i in rows if i >= decode_rows)
+
+    def select(tensor):
+        if tensor is None or len(rows) == tensor.size(0):
+            return tensor
+        return torch.cat([tensor[s] for s in row_slices])
+
+    view = ModelInputs(
+        input_ids=(inputs.input_ids if len(rows) == inputs.seq_length.numel()
+                   else torch.cat([inputs.input_ids[:, span] for span in spans], dim=1)),
+        seq_length=select(inputs.seq_length), history_lengths=select(inputs.history_lengths),
+        block_offsets=select(inputs.block_offsets), is_decoding=False,
+        num_ignored_history=select(inputs.num_ignored_history),
+        max_q_seqlen=inputs.max_q_seqlen, max_kv_seqlen=inputs.max_kv_seqlen,
+        sum_kv_seqlen=inputs.sum_kv_seqlen, local_adapter_ids=select(inputs.local_adapter_ids),
+        state_offsets=select(inputs.state_offsets), dp_meta=inputs.dp_meta,
+        model_metas=[inputs.model_metas[i] for i in rows] if inputs.model_metas is not None else None)
+    return view, spans

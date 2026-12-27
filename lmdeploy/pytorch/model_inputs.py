@@ -35,6 +35,10 @@ class DPMeta:
     block_plan: Any = None
     max_kv_seqlen: int | None = None
     dp_token_counts: tuple[int, ...] | None = None
+    dp_is_mixed_batch: bool = False
+    dp_post_cut_num_tokens: tuple[int, ...] | None = None
+    dp_num_decode_seqs: tuple[int, ...] | None = None
+    dp_num_final_prefill_seqs: tuple[int, ...] | None = None
 
     @staticmethod
     def _gather_tp_sizes(tp: int, seqlen: int, num_tokens: list[int], dist_ctx: dist.DistContext, layer_type: str):
@@ -292,11 +296,32 @@ class ModelInputs:
     # -1 keeps the cursor, 0 resets to zero state, >0 reads a checkpoint.
     ssm_source_state_ids: torch.Tensor | None = None
 
+    num_decode_seqs: int = 0
     is_mixed_batch: bool = False
+    prefill_is_last_chunk: torch.BoolTensor | None = None
+    seq_emits_token_mask: torch.BoolTensor | None = None
     remaining_prompt_tokens: torch.LongTensor | None = None
     prefill_layout: PrefillLayout | None = None
 
     def __post_init__(self):
+        if self.is_mixed_batch:
+            self.is_decoding = False
+            # Direct CPU producers may only supply the public masks. Production
+            # packets carry this immutable sidecar through H2D and worker clones.
+            if self.prefill_layout is None:
+                if self.seq_length.device.type != 'cpu':
+                    raise ValueError('Mixed device inputs require host prefill layout.')
+                last = self.prefill_is_last_chunk
+                emit = self.seq_emits_token_mask
+                if last is None or emit is None:
+                    raise ValueError('Mixed inputs require prompt and emission masks.')
+                start = self.num_decode_seqs if self.logits_indices is not None else 0
+                finals = tuple(i for i, flag in enumerate((last & emit)[start:].tolist()) if flag)
+                remaining = self.remaining_prompt_tokens
+                if remaining is None:
+                    raise ValueError('Mixed inputs require remaining prompt lengths.')
+                self.prefill_layout = PrefillLayout(tuple(self.seq_length[start:].tolist()), finals,
+                                                    tuple(remaining[start:].tolist()))
         ids = self.ssm_source_state_ids
         if ids is not None and (ids.ndim != 1 or ids.dtype != torch.int64 or not ids.is_contiguous()):
             raise ValueError('Compact source binding requires contiguous per-request int64 IDs.')
@@ -308,6 +333,14 @@ class ModelInputs:
     def has_safe_nonfinal_tail(self, floor: int) -> bool:
         """Check the draft cache's configured floor against the same host metadata."""
         return _is_nonfinal_with_safe_tail(self, floor)
+
+    def draft_batch_size(self) -> int:
+        """Real draft queries, excluding scoring, dummy and unfinished prompt rows."""
+        if self.is_dummy or self.seq_logit_length is not None or (self.is_chunk and not self.is_last_chunk):
+            return 0
+        if self.prefill_layout is not None and not self.is_decoding:
+            return self.num_decode_seqs + len(self.prefill_layout.final_rows)
+        return self.seq_length.numel()
 
     def step(self,
              input_ids: torch.Tensor,
@@ -337,9 +370,13 @@ class ModelInputs:
             history_lengths=self.history_lengths + step_seqlens,
             max_kv_seqlen=self.max_kv_seqlen + self.max_q_seqlen,
             sum_kv_seqlen=self.sum_kv_seqlen + self.max_q_seqlen * self.seq_length.numel(),
+            num_decode_seqs=0,
             is_mixed_batch=False,
+            prefill_is_last_chunk=None,
+            seq_emits_token_mask=None,
             remaining_prompt_tokens=None,
             prefill_layout=None,
+            prefill_next_token_ids=None,
             logits_indices=None,
             seq_logit_length=None,
             mrope_pos_ids=mrope_pos_ids,
@@ -458,7 +495,10 @@ class StepContext:
     # unpadded token count. Its address stays fixed while replay values change.
     moe_valid_token_count: torch.Tensor | None = None
 
+    num_decode_seqs: int = 0
     is_mixed_batch: bool = False
+    prefill_is_last_chunk: torch.BoolTensor | None = None
+    seq_emits_token_mask: torch.BoolTensor | None = None
     remaining_prompt_tokens: torch.LongTensor | None = None
     prefill_layout: PrefillLayout | None = None
 
@@ -540,7 +580,10 @@ class StepContext:
             is_chunk=inputs.is_chunk,
             is_first_chunk=inputs.is_first_chunk,
             is_last_chunk=inputs.is_last_chunk,
+            num_decode_seqs=inputs.num_decode_seqs,
             is_mixed_batch=inputs.is_mixed_batch,
+            prefill_is_last_chunk=inputs.prefill_is_last_chunk,
+            seq_emits_token_mask=inputs.seq_emits_token_mask,
             remaining_prompt_tokens=inputs.remaining_prompt_tokens,
             prefill_layout=inputs.prefill_layout,
         )
