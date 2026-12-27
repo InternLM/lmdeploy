@@ -1316,9 +1316,10 @@ def test_interleaved_long_prompt_finishes_with_decode_and_new_arrivals():
 
 
 @pytest.mark.parametrize('prefetch', [False, True])
-def test_preempted_last_decode_releases_the_next_prefill_budget(prefetch):
+@pytest.mark.parametrize('budget_enabled', [False, True])
+def test_preempted_last_decode_releases_the_next_prefill_budget(prefetch, budget_enabled):
     scheduler, block = _make_scheduler_for_long_context_chunks(num_gpu_blocks=2)
-    maker = _make_hybrid_inputs_maker(scheduler, block)
+    maker = _make_hybrid_inputs_maker(scheduler, block if budget_enabled else 0)
     decode = scheduler.add_session(0).add_sequence(range(2 * block - 1))
     _submit_round(maker)
     decode.update_token_ids(torch.tensor([1]), mode=UpdateTokenMode.PREFILL)

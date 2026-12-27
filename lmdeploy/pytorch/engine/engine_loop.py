@@ -699,7 +699,8 @@ class EngineLoop:
         if observed_round is not None:
             # One forward can already be prefetched behind this result.
             # This is an admission hint, never a collective ordering contract.
-            self.inputs_maker.observe_dp_round(observed_round, next_running)
+            self.inputs_maker.observe_dp_round(observed_round, next_running,
+                                               target_round=getattr(out, 'dp_prefill_target_round', None))
         completed_access_id = out.ssm_state_access_id if out is not None else None
         if completed_access_id != ssm_state_access_id:
             raise RuntimeError('Compact completion does not match the submitted forward access.')

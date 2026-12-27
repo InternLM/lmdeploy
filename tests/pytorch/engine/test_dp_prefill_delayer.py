@@ -3,6 +3,7 @@ import argparse
 import asyncio
 import logging
 import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -13,8 +14,10 @@ from lmdeploy.cli.serve import SubCliServe
 from lmdeploy.messages import PytorchEngineConfig
 from lmdeploy.pytorch.config import CacheConfig, DistConfig, MiscConfig, ModelConfig, SchedulerConfig
 from lmdeploy.pytorch.disagg.config import EngineRole
+from lmdeploy.pytorch.engine.engine_loop import EngineLoop
 from lmdeploy.pytorch.engine.executor import build_executor
-from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync, InputsMakerConfig
+from lmdeploy.pytorch.engine.executor.base_worker import WorkerWrapperBase
+from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync, InputsMakerConfig, _ForwardInputsTask
 from lmdeploy.pytorch.engine.model_agent import agent as agent_module
 from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, BatchedOutputs
 from lmdeploy.pytorch.engine.model_agent.dp_utils import DPForwardMeta, GatheredDPForwardMeta
@@ -277,3 +280,255 @@ def test_reset_and_sleep_drop_target_without_rewinding_clock(monkeypatch):
     monkeypatch.setattr(torch.cuda, 'empty_cache', Mock())
     asyncio.run(worker.sleep())
     assert (worker._dp_schedule_round, worker._dp_prefill_target_round) == (10, 0)
+
+
+@pytest.mark.parametrize('budget', [0, 16])
+def test_six_pass_timeout_with_worker_feedback(make_maker, budget):
+    maker = make_maker(enable_prefill_delayer=True, prefill_delayer_max_delay_passes=6,
+                       interleaved_prefill_tokens=budget, dp_prefill_period=4)
+    _start_decode(maker)
+    workers = _workers()
+    maker.observe_dp_round(0, target_round=0)
+
+    # Repeat with the last target still echoed by workers. It has already
+    # been served and must not force the next request to fire early.
+    for start in (0, 7):
+        maker.scheduler.add_session(start + 1).add_sequence([1])
+        for i in range(6):
+            assert maker._deferred_prefill_rounds == i
+            assert maker.protect_decode_turn()
+            payload = _submit(maker)
+            assert payload['inputs'] is None and payload['delta'] is not None
+            assert payload['dp_has_waiting_prefill'] is True
+            assert payload['dp_must_prefill'] is (i >= 4)
+            assert maker._deferred_prefill_rounds == i + 1
+            out = _group_step(workers, [payload] + [{}] * 7)
+            assert out.dp_schedule_round == start + i + 1
+            assert out.dp_prefill_target_round == (start + 7 if i >= 4 else start)
+            maker.observe_dp_round(out.dp_schedule_round, target_round=out.dp_prefill_target_round)
+        assert maker._next_dp_round == start + 7
+        assert maker._delayer_should_release()
+        payload = _submit(maker)
+        assert payload['inputs'] is not None
+        assert not payload['dp_must_prefill']
+        assert maker._deferred_prefill_rounds == maker._decode_count == 0
+        out = _group_step(workers, [payload] + [{}] * 7)
+        maker.observe_dp_round(out.dp_schedule_round, target_round=out.dp_prefill_target_round)
+
+
+def test_zero_and_one_prefetch_land_together(make_maker):
+    workers = _workers()
+    makers = [make_maker(enable_prefill_delayer=True) for _ in workers]
+    for maker in makers:
+        _start_decode(maker)
+        maker.scheduler.add_session(1).add_sequence([1])
+        maker.observe_dp_round(0)
+
+    first = [_submit(maker) for maker in makers]
+    # Odd ranks queue R+1 before receiving R's result. Even ranks wait for R.
+    queued = [_submit(maker) if i % 2 else None for i, maker in enumerate(makers)]
+    out = _group_step(workers, first)
+    assert (out.dp_schedule_round, out.dp_prefill_target_round) == (1, 3)
+    second = []
+    for maker, prefetched in zip(makers, queued, strict=True):
+        running = maker.running_seqs if prefetched else None
+        maker.observe_dp_round(out.dp_schedule_round, running, target_round=out.dp_prefill_target_round)
+        assert maker._next_dp_round == (3 if prefetched else 2)
+        second.append(prefetched or _submit(maker))
+        assert maker._delayer_should_release()
+    assert all(payload['delta'] is not None for payload in first + second)
+    third = [_submit(maker) if i % 2 else None for i, maker in enumerate(makers)]
+    out = _group_step(workers, second)
+    assert (out.dp_schedule_round, out.dp_prefill_target_round) == (2, 3)
+    for i, maker in enumerate(makers):
+        if third[i] is None:
+            maker.observe_dp_round(out.dp_schedule_round, target_round=out.dp_prefill_target_round)
+            third[i] = _submit(maker)
+    assert all(payload['inputs'] is not None for payload in third)
+    assert _group_step(workers, third).dp_schedule_round == 3
+
+
+@pytest.mark.parametrize('free,must', [(33, True), (32, False), (31, False)])
+def test_low_watermark_uses_strict_block_usage(make_maker, monkeypatch, free, must):
+    maker = make_maker(enable_prefill_delayer=True, prefill_delayer_token_usage_low_watermark=0.5)
+    _start_decode(maker)
+    maker.scheduler.add_session(1).add_sequence([1])
+    maker.observe_dp_round(0)
+    monkeypatch.setattr(maker.scheduler.block_manager, 'get_num_free_gpu_blocks', lambda: free)
+    payload = _submit(maker)
+    assert payload['dp_has_waiting_prefill']
+    assert payload['dp_must_prefill'] is must
+    assert _group_step(_workers(), [payload] + [{}] * 7).dp_prefill_target_round == (3 if must else 0)
+
+
+def test_release_overrides_interval_occupancy_and_chunked_policy(make_maker, monkeypatch):
+    maker = make_maker(enable_prefill_delayer=True, prefill_interval=100, dp_prefill_period=4)
+    _start_decode(maker, count=2)
+    maker.scheduler.add_session(2).add_sequence([2])
+    maker.observe_dp_round(3, target_round=5)
+    assert maker._delayer_should_hold() and maker.protect_decode_turn()
+    assert not maker.do_prefill_default() and not maker.do_prefill_chunked()
+    assert _submit(maker)['delta'] is not None
+    assert maker._decode_count < maker.config.prefill_interval
+    assert maker.scheduler.num_running() == maker.config.max_batches * 0.5
+    assert maker._delayer_should_release() and not maker.protect_decode_turn()
+    monkeypatch.setattr(maker.scheduler, 'has_ready', lambda: True)
+    assert maker.do_prefill_default() and maker.do_prefill_chunked()
+    assert _submit(maker)['inputs'] is not None
+
+
+@pytest.mark.parametrize('chunked', [False, True])
+def test_pending_chunks_hold_and_release_including_final(make_maker, chunked):
+    maker = make_maker(enable_prefill_delayer=True, enable_chunked_prefill=chunked)
+    _start_decode(maker)
+    maker.scheduler.add_session(1).add_sequence(range(112))
+    maker.observe_dp_round(3, target_round=4)
+    first = _submit(maker)
+    assert first['inputs'].is_first_chunk and first['dp_has_waiting_prefill']
+    assert not first['dp_must_prefill'] and not maker.scheduler.has_waiting()
+    assert maker.has_pending_long_context_chunk()
+    maker.observe_dp_round(4, target_round=5)
+    assert maker._last_forward_kind == 'long_context_chunk'
+    assert not _ForwardInputsTask(maker, prefill=False)._should_defer_active_chunk()
+    middle = _submit(maker)
+    assert middle['inputs'].is_chunk and not middle['inputs'].is_last_chunk
+    maker.observe_dp_round(5, target_round=8)
+    for _ in range(2):
+        assert not maker.long_context_chunker.is_last_chunk()
+        assert _submit(maker)['delta'] is not None
+    assert maker._deferred_prefill_rounds == 2
+    assert _submit(maker)['inputs'].is_chunk
+    assert maker.long_context_chunker.is_last_chunk()
+    maker.observe_dp_round(8, target_round=10)
+    assert maker._delayer_should_hold()
+    held = _submit(maker)
+    assert held['delta'] is not None and held['dp_has_waiting_prefill']
+    assert maker._deferred_prefill_rounds == 1
+    assert maker._delayer_should_release()
+    assert not _ForwardInputsTask(maker, prefill=False)._should_defer_active_chunk()
+    assert _submit(maker)['inputs'].is_last_chunk
+    assert not maker.has_pending_long_context_chunk()
+
+
+def test_hold_bounds_and_capacity(make_maker, monkeypatch):
+    maker = make_maker(enable_prefill_delayer=True, prefill_delayer_max_delay_passes=3)
+    _start_decode(maker)
+    assert not maker._has_prefillable_work()
+    maker.scheduler.add_session(1).add_sequence([1])
+    assert maker._next_dp_round is None and maker._delayer_should_hold()
+    _submit(maker)
+    assert maker._next_dp_round is None and not maker._delayer_should_hold()
+    maker.observe_dp_round(5)
+    for count in range(1, 7):
+        assert maker._deferred_prefill_rounds == count and maker._delayer_should_hold()
+        _submit(maker)
+    assert not maker._delayer_should_hold()
+    assert maker.do_prefill_default()
+    maker._deferred_prefill_rounds = 0
+    maker.config.max_batches = 1
+    assert not maker._has_prefillable_work() and not maker.protect_decode_turn()
+    maker.config.max_batches = 4
+    monkeypatch.setattr(maker.scheduler.block_manager, 'get_num_free_gpu_blocks', lambda: 0)
+    assert not maker._has_prefillable_work() and not maker.protect_decode_turn()
+
+
+def test_failed_submission_is_not_charged_and_missed_target_retries(make_maker):
+    maker = make_maker(enable_prefill_delayer=True)
+    _start_decode(maker)
+    maker.scheduler.add_session(1).add_sequence([1])
+    maker.observe_dp_round(10, target_round=12)
+    maker.executor.forward_async.side_effect = RuntimeError('failed')
+    with pytest.raises(RuntimeError, match='failed'):
+        _submit(maker)
+    assert (maker._next_dp_round, maker._deferred_prefill_rounds) == (11, 0)
+    maker.executor.forward_async.side_effect = None
+    assert not _submit(maker)['dp_must_prefill']
+    maker.observe_dp_round(13, target_round=12)
+    assert _submit(maker)['dp_must_prefill']
+
+
+@pytest.mark.parametrize('dp,role', [(1, EngineRole.Hybrid), (8, EngineRole.Decode), (8, EngineRole.Prefill)])
+def test_inactive_delayer_never_holds_or_sends_signals(make_maker, dp, role):
+    maker = make_maker(enable_prefill_delayer=True)
+    _start_decode(maker)
+    maker.scheduler.add_session(1).add_sequence([1])
+    maker.config.role = role
+    maker.config.dp = dp
+    assert not maker._delayer_should_hold()
+    maker.observe_dp_round(1, target_round=2)
+    assert not maker._delayer_should_release()
+    maker._make_forward_inputs = lambda *args: dict(inputs=None, delta=object(), running=maker.running_seqs)
+    payload, _ = asyncio.run(maker.send_next_inputs())
+    assert 'dp_has_waiting_prefill' not in payload and 'dp_must_prefill' not in payload
+
+
+def test_engine_loop_preserves_target_across_poll_and_resets(make_maker):
+    maker = make_maker(enable_prefill_delayer=True)
+    loop = EngineLoop.__new__(EngineLoop)
+    loop.inputs_maker = maker
+    loop.scheduler = loop.state_checkpoints = Mock()
+    loop.executor = Mock()
+    out = BatchedOutputs(None, None, dp_schedule_round=40, dp_prefill_target_round=42)
+    loop.executor.get_output_async = AsyncMock(return_value=out)
+    poll = dict(inputs=None, delta=None, cache_inputs=None)
+    loop._prefetch_next_inputs = AsyncMock(return_value=(poll, []))
+    asyncio.run(loop._main_loop_get_outputs([], poll))
+    assert maker._next_dp_round is None and maker._dp_prefill_target_round == 42
+    maker.observe_dp_round(41, target_round=39)
+    assert maker._next_dp_round == maker._dp_prefill_target_round == 42
+    maker.observe_dp_round(None)
+    assert maker._next_dp_round is maker._dp_prefill_target_round is None
+    maker.observe_dp_round(42, target_round=44)
+    maker.reset_runtime_state()
+    assert maker._next_dp_round is maker._dp_prefill_target_round is None
+
+
+def test_worker_queue_preserves_host_signals(monkeypatch):
+    agent = _workers(dp=2)[0]
+    agent._pre_in_que = asyncio.Queue()
+    agent._in_que = asyncio.Queue()
+    agent.out_stream = agent.kv_connector = None
+    agent._prepare_dp_v1 = AsyncMock(return_value=(None, False))
+    wrapper = WorkerWrapperBase.__new__(WorkerWrapperBase)
+    wrapper.model_agent = agent
+    monkeypatch.setattr(agent_module, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: agent))
+    monkeypatch.setattr(torch.cuda, 'Event', Mock)
+    monkeypatch.setattr(torch.cuda, 'stream', lambda stream: nullcontext())
+    inputs = SimpleNamespace(is_dummy=True)
+    source = SimpleNamespace(to_device=lambda *args, **kwargs: inputs)
+
+    async def run():
+        await wrapper.forward_async(dict(inputs=source, dp_has_waiting_prefill=True, dp_must_prefill=True))
+        task = asyncio.create_task(agent._async_loop_inputs_preprocess())
+        try:
+            packet = await asyncio.wait_for(agent._in_que.get(), timeout=2)
+            transfer = packet.pop(agent_module._H2D_TRANSFER_KEY)
+            assert set(transfer.refs) == {'inputs'}
+            await agent._async_step(**packet)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+    agent._prepare_dp_v1.assert_awaited_once_with(inputs, True, True)
+
+
+@pytest.mark.parametrize('dummy', [False, True])
+def test_poll_and_dummy_do_not_send_signals_or_charge_delays(make_maker, dummy):
+    maker = make_maker(enable_prefill_delayer=True)
+    maker.observe_dp_round(2, target_round=4)
+    inputs = SimpleNamespace(is_dummy=True, is_decoding=True, is_chunk=False, log_info=lambda: '') if dummy else None
+    maker._make_forward_inputs = lambda *args: dict(inputs=inputs, delta=None, running=[])
+    payload, _ = asyncio.run(maker.send_next_inputs())
+    assert 'dp_has_waiting_prefill' not in payload and 'dp_must_prefill' not in payload
+    assert maker._next_dp_round is None and maker._deferred_prefill_rounds == 0
+
+
+def test_target_passed_without_local_waiters_does_not_shorten_new_wait(make_maker):
+    maker = make_maker(enable_prefill_delayer=True)
+    _start_decode(maker)
+    maker.observe_dp_round(5, target_round=6)
+    assert not _submit(maker)['dp_has_waiting_prefill']
+    maker.scheduler.add_session(1).add_sequence([1])
+    for _ in range(2):
+        assert not _submit(maker)['dp_must_prefill']

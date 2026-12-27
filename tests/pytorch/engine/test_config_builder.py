@@ -39,6 +39,6 @@ def test_prefill_delayer_resolution(ranks, ratio, expected):
                                         (8, 8, EngineRole.Prefill), (8, 8, EngineRole.Decode)])
 def test_prefill_delayer_disabled_after_topology_resolution(dp, ep, role):
     misc, inputs = _build_configs(dp=dp, ep=ep, role=role)
-    assert inputs.dp == ep
+    assert inputs.dp == (1 if ep == 1 else dp)
     assert not misc.enable_prefill_delayer
     assert not inputs.enable_prefill_delayer
