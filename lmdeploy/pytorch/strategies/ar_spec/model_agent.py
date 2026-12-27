@@ -55,6 +55,8 @@ class ARSpecExtraInputs(ExtraInputs):
     # Per-step decision after stop handling and attention TP broadcast.
     effective_accepted: torch.Tensor | None = None
     swa_stopped: torch.Tensor | None = None
+    # Single-use proof for the current proposal only, never scheduler state.
+    draft_tokens_tp_synced: bool = False
 
     def __repr__(self):
         return (f'ARSpecExtraInputs(next_token_ids={self.next_token_ids}, '
@@ -76,6 +78,8 @@ class ARSpecExtraInputs(ExtraInputs):
             out_dict['proposal'] = self.proposal.clone()
         if self.draft_confidences is not None and 'draft_confidences' not in kwargs:
             out_dict['draft_confidences'] = self.draft_confidences.clone()
+        if 'output_draft_token_ids' in kwargs:
+            out_dict['draft_tokens_tp_synced'] = False
         out_dict.update(kwargs)
         return ARSpecExtraInputs(**out_dict)
 
@@ -354,6 +358,7 @@ class ARSpecModelAgentStrategy(ModelAgentStrategy):
             output_len = self.num_spec_tokens + 1 if inputs.is_decoding else 1
             extra_inputs.next_token_ids = next_token_ids
             extra_inputs.last_token_indices = inputs.seq_length.new_zeros(batch_size)
+            extra_inputs.draft_tokens_tp_synced = False
             extra_inputs.output_draft_token_ids = inputs.input_ids.new_zeros((batch_size, self.num_spec_tokens))
             extra_inputs.num_rejected_tokens = inputs.input_ids.new_zeros(batch_size)
             extra_inputs.output_token_ids = inputs.input_ids.new_zeros((batch_size, output_len))
@@ -401,9 +406,15 @@ class ARSpecModelAgentStrategy(ModelAgentStrategy):
 
     @contextmanager
     def post_broadcast(self, extra_inputs: ARSpecExtraInputs, dist_ctx: DistContext):
-        """Broadcast draft token ids after draft forward."""
+        """Broadcast draft token ids unless this proposal already synchronized them."""
+        if getattr(extra_inputs, 'draft_tokens_tp_synced', False) is True:
+            extra_inputs.draft_tokens_tp_synced = False
+            yield
+            return
         tp_gpu_group = dist_ctx.attn_tp_group.gpu_group
         rank = dist.get_global_rank(tp_gpu_group, 0)
         handle = dist.broadcast(extra_inputs.output_draft_token_ids, src=rank, group=tp_gpu_group, async_op=True)
-        yield
-        handle.wait()
+        try:
+            yield
+        finally:
+            handle.wait()

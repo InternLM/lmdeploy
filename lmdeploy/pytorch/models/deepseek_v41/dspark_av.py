@@ -643,7 +643,7 @@ class DSparkAdaptiveVerification:
         configured = tuple(sorted(set(batch_buckets))) if batch_buckets is not None else ()
         self.batch_buckets = configured or (1, 2, 4, 6, 8, 12, 16, 32, 64, 128)
         self.attn_tp = max(1, int(attn_tp))
-        self.kv_cost_ms_per_token = 6.5e-6 if self.attn_tp >= 4 else 0.0
+        self.kv_cost_ms_per_token = 4.5e-6 if self.attn_tp >= 4 else 0.0
         self._custom_curves: tuple[list[tuple[int, float]], list[tuple[int, float]], int] | None = None
         self.cost_tables = _default_analytical_cost_tables(self.max_slots, self.num_spec_tokens, attn_tp=self.attn_tp)
         self.last_stop_threshold: float = 0.0

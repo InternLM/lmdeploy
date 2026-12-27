@@ -35,7 +35,7 @@ from lmdeploy.pytorch.consts import (
     V4_FLASHMLA_TILE_SIZE,
     V4_PACKED_TOKEN_DIM,
 )
-from lmdeploy.pytorch.distributed import get_tp_world_rank
+from lmdeploy.pytorch.distributed import get_dist_group, get_tp_world_rank
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
 from lmdeploy.pytorch.models.deepseek_v4 import DeepseekV4BMM, V4Caches, _load_vector_shard
 from lmdeploy.pytorch.models.dspark_heads import build_dspark_head
@@ -1903,11 +1903,14 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         return_draft_probs: bool = False,
         draft_probs_out: torch.Tensor | None = None,
         generator: torch.Generator | None = None,
+        sync_output: dict[str, Any] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Run sequential Markov sampling + FP32 confidence head on pre-norm collapsed hidden.
 
         All TP participants must agree on ``return_draft_probs``. Only the
-        owner receives the full distribution after normalization.
+        owner receives the full distribution after normalization. When supplied,
+        ``sync_output`` records whether this path synchronized every sampled ID
+        on the draft attention group, including during graph capture.
 
         Matches ``meta/inference/model.py:1140-1159``:
         - Base logits use ``head(norm(x))``.
@@ -1963,14 +1966,15 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
             stacked_markov = torch.stack(markov_embeds, dim=1) if markov_embeds else None
             confidences = self.compute_confidence(sample_hidden, stacked_markov)
             probs = sampler.probabilities(valid_local_v, draft_probs_out) if sampler is not None else None
+            if sync_output is not None:
+                sync_output['draft_tokens_tp_synced'] = (
+                    needs_all_reduce and tp_group is not None and tp_group is get_dist_group('attn').gpu_group)
             return proposal_ids, confidences, probs
 
         tp_world, tp_rank = get_tp_world_rank('attn')
         tp_group = None
         tp_src_rank = 0
         if use_probabilistic and tp_world > 1 and dist.is_initialized():
-            from lmdeploy.pytorch.distributed import get_dist_group
-
             attn_grp = get_dist_group(layer_type='attn')
             tp_group = (
                 getattr(attn_grp, 'gpu_group', None)
@@ -2045,6 +2049,10 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
 
         stacked_markov = torch.stack(markov_embeds, dim=1) if markov_embeds else None
         confidences = self.compute_confidence(sample_hidden, stacked_markov)
+        # Dense greedy fallback has no collective on the selected IDs.
+        if sync_output is not None:
+            sync_output['draft_tokens_tp_synced'] = (
+                tp_group is not None and tp_group is get_dist_group('attn').gpu_group)
         return proposal_ids, confidences, draft_probs
 
     def forward(
@@ -2056,7 +2064,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         inputs_embeds: torch.Tensor | None = None,
         state_ids: torch.Tensor | None = None,
         **kwargs,
-    ) -> dict[str, torch.Tensor] | torch.Tensor:
+    ) -> dict[str, Any] | torch.Tensor:
         """Run 3-stage shifted-mHC DSpark backbone and proposal + confidence epilogue."""
         del past_key_values, kwargs
         if state_ids is None:
@@ -2204,8 +2212,9 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
             # Proposer invokes sample_proposal() with per-request sampling_inputs.
             return dict(hidden_states=collapsed_h)
 
-        proposal_ids, confidences, _ = self.sample_proposal(collapsed_h, input_ids)
-        out: dict[str, torch.Tensor] = dict(hidden_states=collapsed_h, draft_token_ids=proposal_ids)
+        out: dict[str, Any] = dict(hidden_states=collapsed_h)
+        proposal_ids, confidences, _ = self.sample_proposal(collapsed_h, input_ids, sync_output=out)
+        out['draft_token_ids'] = proposal_ids
         if confidences is not None:
             out['draft_confidences'] = confidences
         return out
@@ -2223,16 +2232,19 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
 
     def get_outputs_cudagraph(
         self,
-        output_buffers: dict[str, torch.Tensor],
+        output_buffers: dict[str, Any],
         input_ids: torch.Tensor,
         **kwargs,
-    ) -> dict[str, torch.Tensor]:
+    ) -> dict[str, Any]:
         """Slice captured batch bucket outputs back to live batch size."""
         outputs = super().get_outputs_cudagraph(output_buffers, input_ids, **kwargs)
         outputs.pop('all_routed_experts', None)
         batch_size = input_ids.numel() // self.dspark_draft_query_len
         if 'draft_token_ids' in output_buffers and output_buffers['draft_token_ids'] is not None:
             outputs['draft_token_ids'] = output_buffers['draft_token_ids'][:batch_size]
+            # A captured collective is replayed with the graph. This is static
+            # host metadata, never a device flag or mutable model attribute.
+            outputs['draft_tokens_tp_synced'] = output_buffers.get('draft_tokens_tp_synced', False)
         if 'draft_confidences' in output_buffers and output_buffers['draft_confidences'] is not None:
             outputs['draft_confidences'] = output_buffers['draft_confidences'][:batch_size]
         return outputs
@@ -2651,7 +2663,7 @@ def run_dspark_propose_epilogue(
     model_inputs: Any,
     extra_inputs: Any,
     query_inputs: Any,
-    outputs: dict[str, torch.Tensor],
+    outputs: dict[str, Any],
     sampling_inputs: Any,
 ) -> torch.Tensor:
     """Extract or sample DSpark proposals after draft forward with DP-padding & scratch awareness."""
@@ -2691,6 +2703,7 @@ def run_dspark_propose_epilogue(
         )
     extra_inputs.draft_confidences = confidences[:local_batch].clone() if confidences is not None else None
     extra_inputs.draft_probs = draft_probs
+    extra_inputs.draft_tokens_tp_synced = outputs.get('draft_tokens_tp_synced') is True
     if draft_probs is not None:
         extra_inputs._draft_probs_base = probs_base
     return sampled[:local_batch].clone()
@@ -2698,7 +2711,7 @@ def run_dspark_propose_epilogue(
 
 def sample_dspark_from_inputs(
     draft_model: DeepseekV41DSparkModel,
-    outputs: dict[str, torch.Tensor],
+    outputs: dict[str, Any],
     query_inputs: Any,
     sampling_inputs: Any,
     local_batch: int,
@@ -2716,7 +2729,7 @@ def sample_dspark_from_inputs(
     ids_local = query_inputs.input_ids.reshape(-1)[:local_tokens].unsqueeze(0)
 
     if sampling_inputs is None or sampling_inputs.max_top_k == 1:
-        sampled, confidences, _ = draft_model.sample_proposal(hidden_local, ids_local)
+        sampled, confidences, _ = draft_model.sample_proposal(hidden_local, ids_local, sync_output=outputs)
         return sampled, confidences, None
 
     temp: torch.Tensor | float = (
@@ -2750,5 +2763,6 @@ def sample_dspark_from_inputs(
         # Normalization is collective. Only the group owner retains the result.
         return_draft_probs=True,
         draft_probs_out=probs_out,
+        sync_output=outputs,
     )
     return sampled, confidences, draft_probs

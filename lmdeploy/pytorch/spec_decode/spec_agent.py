@@ -649,12 +649,25 @@ class SpecModelAgent(BaseSpecModelAgent):
                 cache_engine=self.cache_engine,
             )
             with self.draft_context():
-                return await self.proposer.propose(model_inputs,
-                                                   extra_inputs,
-                                                   sampling_inputs,
-                                                   proposal_ctx=proposal_ctx)
+                result = await self.proposer.propose(model_inputs, extra_inputs, sampling_inputs,
+                                                     proposal_ctx=proposal_ctx)
+            if getattr(result, 'draft_tokens_tp_synced', False) is True:
+                result.draft_tokens_tp_synced = (
+                    self.method == 'dspark' and model_inputs.is_decoding and not model_inputs.is_dummy
+                    and not model_inputs.is_chunk and self._same_draft_tp_group())
+            return result
         raise RuntimeError(f'Unsupported speculative proposal method: {proposal_method!r}.')
 
+    def _same_draft_tp_group(self) -> bool:
+        """Require every target TP participant to own the same draft collective."""
+        target = self.dist_ctx
+        draft = self.draft_dist_ctx
+        group = target.attn_tp_group.gpu_group
+        # build_spec_agent omits proposers on follower ranks for draft tp=1.
+        return (draft.dist_config.tp == target.dist_config.tp > 1
+                and draft.dist_config.attn_tp == target.dist_config.attn_tp > 1
+                and group is not None and draft.attn_tp_group.gpu_group is group
+                and group.size() == target.dist_config.attn_tp)
     def _build_warmup_dp_meta(self, inputs: ModelInputs):
         """Build dp_meta for warmup dummy inputs.
 

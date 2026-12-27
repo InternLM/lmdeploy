@@ -74,6 +74,7 @@ class ConfigBuilder:
         """Build cache config."""
         cache_config = CacheConfig(
             max_batches=engine_config.max_batch_size,
+            max_session_len=engine_config.session_len,
             block_size=engine_config.block_size,
             kernel_block_size=engine_config.kernel_block_size,
             dcp=engine_config.dcp,

@@ -4792,8 +4792,8 @@ class TestDeepseekV41TurboHotfixes:
         # P0-3 / Wave-3: default envs for replay (ON), replay CG (ON, guarded for NCCL TP>1), warmup_max_len=262144.
         assert envs.v41_decoder_replay is True or 'LMDEPLOY_V41_DECODER_REPLAY' in os.environ
         assert envs.v41_decoder_replay_cudagraph is True or 'LMDEPLOY_V41_DECODER_REPLAY_CUDAGRAPH' in os.environ
-        assert v41_model_mod._V41_REPLAY_TAIL_GRAPH_MAX_ENTRIES == 32
-        assert v41_model_mod._V41_REPLAY_TAIL_GRAPH_MAX_KV_SEQLEN == 65536
+        assert v41_model_mod._V41_REPLAY_TAIL_GRAPH_MAX_ENTRIES == 48
+        assert v41_model_mod._V41_REPLAY_TAIL_GRAPH_MAX_KV_SEQLEN == 262144
         assert envs.v41_cudagraph_warmup_max_len == 262144 or 'LMDEPLOY_V41_CUDAGRAPH_WARMUP_MAX_LEN' in os.environ
         for kname in (
             '_update_engram_history_kernel',
@@ -5831,7 +5831,9 @@ def test_replay_bucket_preserves_live_lengths_and_branch_boundaries():
     shared = V41SharedStepState(main_kv=torch.empty(1), index_k=torch.empty(1))
     for length, expected in ((512, 512), (513, 2048), (4096, 4096), (4100, 8704), (8182, 8704), (8192, 8704),
                              (8196, 8704), (8704, 8704), (8705, 16384), (16384, 16384), (16385, 32767),
-                             (32768, 33280), (33280, 33280), (33281, 65536)):
+                             (32768, 33280), (33280, 33280), (33281, 65536), (65536, 65536),
+                             (65537, 131072), (91008, 131072), (131072, 131072), (131073, 262144),
+                             (200000, 262144), (262144, 262144)):
         pages = (length + 63) // 64
         kv = torch.tensor([length])
         q = torch.tensor([128])
@@ -5915,8 +5917,9 @@ def test_replay_bucket_graph_reuse_eager_parity(monkeypatch):
         model(**inputs)
     graphs = dict(model._replay_tail_graphs)
     expected_buckets = {(q, k) for q in (128, 192, 1)
-                        for k in (2048, 4096, 8704, 16384, 32767, 33280, 65536) if q != 1 or k >= 8704}
-    assert len(graphs) == 19
+                        for k in (2048, 4096, 8704, 16384, 32767, 33280, 65536, 131072, 262144)
+                        if q != 1 or k >= 8704}
+    assert len(graphs) == 25
     assert {(k[2].q, k[2].kv) for k in graphs} == expected_buckets
 
     def reset():

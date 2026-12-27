@@ -2115,7 +2115,7 @@ def test_phase5_stack2_b10_lazy_host_rows_nonblocking_ring_and_attn_tp_fallback(
 
 
 @pytest.mark.parametrize('batch,confidence,short_q,long_q', [
-    (1, .55, 6, 6), (8, .55, 4, 5), (32, .60, 3, 5), (64, .60, 3, 5),
+    (1, .55, 6, 6), (8, .55, 4, 5), (32, .60, 3, 5), (64, .60, 3, 4),
 ])
 def test_tp8_calibrated_budget(batch, confidence, short_q, long_q):
     av = DSparkAdaptiveVerification(5, max_slots=batch, device='cpu', attn_tp=8)
@@ -2145,7 +2145,7 @@ def test_cost_overrides_and_capture_buckets_survive_resize(tp):
     assert av.build_layout(torch.arange(5), None, 0).batch_capacity == 8
     cache.num_state_caches = 256
     av.sync_cache_config(cache)
-    assert av.kv_cost_ms_per_token == (6.5e-6 if tp >= 4 else 0.)
+    assert av.kv_cost_ms_per_token == (4.5e-6 if tp >= 4 else 0.)
     draft, verify = av.cost_tables
     assert (draft[32], verify[128]) == ((1.05, 13.10) if tp >= 4 else (2.10, 96.0))
     av.set_cost_curves([(1, .25), (8, .5)], [(1, 4.), (16, 5.)], kv_cost_ms_per_token=2.e-5)
@@ -2156,3 +2156,15 @@ def test_cost_overrides_and_capture_buckets_survive_resize(tp):
     assert av.kv_cost_ms_per_token == 0.
     cache.cudagraph_capture_batch_sizes = []
     assert maybe_build_dspark_av(sc, cache, device='cpu').batch_buckets[0] == 1
+
+
+@pytest.mark.parametrize('batch,context,confidence,q_avg', [
+    (32, 91211, .60, 5), (64, 32768, .60, 3), (64, 50000, .55, 3),
+])
+def test_tp8_long_context_budget(batch, context, confidence, q_avg):
+    av = DSparkAdaptiveVerification(5, max_slots=batch, device='cpu', attn_tp=8)
+    for _ in range(2):
+        av.record_confidences(torch.full((batch, 5), confidence), torch.arange(batch))
+    budget, _ = av.select_budget(np.full(batch, 5), np.arange(batch),
+                                 total_kv_tokens=batch * context, budget_step=batch)
+    assert budget == batch * (q_avg - 1)

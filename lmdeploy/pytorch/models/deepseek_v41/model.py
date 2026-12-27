@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from __future__ import annotations
 
+import math
 import os
 import re
 from collections.abc import Iterable, Mapping
@@ -108,11 +109,11 @@ _STACKED_SHARED_EXPERT_MAPPING = (
 _V41_CUDAGRAPH_MIN_BLOCK_BUCKET = 256
 _DENSE_FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _V41_WO_A_FP8_DEFAULT_MAX_TOKENS = 24
-_V41_REPLAY_TAIL_GRAPH_MAX_ENTRIES = 32
-_V41_REPLAY_TAIL_GRAPH_MAX_KV_SEQLEN = 65536
+_V41_REPLAY_TAIL_GRAPH_MAX_ENTRIES = 48
+_V41_REPLAY_TAIL_GRAPH_MAX_KV_SEQLEN = 262144
 # Candidate-only WGMMA is selected at >=32768, not >32768.
 _V41_LONG_PREFILL_WARMUP = 8192
-_V41_REPLAY_KV_BUCKETS = (512, 2048, 4096, 8704, 16384, 32767, 33280, 65536)
+_V41_REPLAY_KV_BUCKETS = (512, 2048, 4096, 8704, 16384, 32767, 33280, 65536, 131072, 262144)
 _V41_FLASHINFER_MAX_TOKEN_NUM = 2048
 _V41_WINDOW_VAL_BYTES = V4_FLASHMLA_D_NOPE + 2 * V4_FLASHMLA_D_ROPE  # 576 bytes/token
 _V41_WINDOW_SCALE_BYTES = V4_PACKED_TOKEN_DIM - _V41_WINDOW_VAL_BYTES  # 8 bytes/token
@@ -998,6 +999,36 @@ class _V41ReplayTailGraphEntry:
     keepalive: tuple[Any, ...] = ()
 
 
+class _V41ReplayBuffers:
+    """Static I/O shared by the serial graphs primed in one warmup.
+
+    The same stream stages inputs, replays one graph and consumes its outputs
+    before staging another. Entries retain their own contiguous views, so
+    retiring a graph pool also retains the underlying storage until the fence.
+    """
+
+    def __init__(self, max_kv: int):
+        self.pages = (max_kv + V41_BLOCK_SIZE - 1) // V41_BLOCK_SIZE
+        self.storage: dict[str, torch.Tensor] = {}
+
+    def view(self, name, src, shape):
+        if name == 'r1_idx_block_offsets':
+            capacity = 192 * self.pages
+        elif name in ('h', 'pre_mix', 'pre_attn_in', 'out_h', 'out_aux'):
+            capacity = 192 * math.prod(shape[2:])
+        elif name in ('cos_c', 'sin_c', 'neg_sin_c'):
+            capacity = 192 * math.prod(shape[1:])
+        else:
+            # Small metadata stays private to each graph.
+            return src.new_empty(shape)
+        if name not in self.storage:
+            self.storage[name] = src.new_empty(capacity)
+        buf = self.storage[name]
+        if buf.dtype != src.dtype or buf.device != src.device or buf.numel() < math.prod(shape):
+            raise ValueError(f'Incompatible replay buffer for {name}')
+        return buf[:math.prod(shape)].view(shape)
+
+
 class _V41ReplayBucket(NamedTuple):
     """Host-only graph capacities. A short final sequence absorbs unused checkpoint rows."""
 
@@ -1027,34 +1058,40 @@ class _V41ReplayBucket(NamedTuple):
         kv = target or next(cap for cap in _V41_REPLAY_KV_BUCKETS if length <= cap)
         if kv < length:
             raise ValueError('Replay KV capacity is smaller than the live prompt')
+        if kv > _V41_REPLAY_TAIL_GRAPH_MAX_KV_SEQLEN:
+            raise ValueError('Replay KV capacity exceeds the maximum bucket')
         # An exactly aligned prompt may save the preceding block (delta=64).
         # Keep the same second sequence with zero rows in that case.
         dummy = q > 128
         return cls(kv, 192 if dummy else q, dummy)
 
-    def copy_inputs(self, live, length, buffers=None):
+    def copy_inputs(self, live, length, buffers=None, *, shared: _V41ReplayBuffers | None = None):
         """Create buffers once, then only update slices in-place on the caller stream."""
         q = live['ps_token_seq'].numel()
         pad = self.q - q
         bsz = 2 if self.dummy else 1
         pages = (self.kv + V41_BLOCK_SIZE - 1) // V41_BLOCK_SIZE
+        live_pages = (length + V41_BLOCK_SIZE - 1) // V41_BLOCK_SIZE
+        if not 0 < length <= self.kv or not 0 <= pad < V41_BLOCK_SIZE or (pad and not self.dummy):
+            raise ValueError('Invalid replay length or query padding')
         allocate = buffers is None
         if allocate:
             buffers = {}
 
         def buffer(name, src, shape):
             if allocate:
-                buffers[name] = src.new_empty(shape)
+                buffers[name] = src.new_empty(shape) if shared is None else shared.view(name, src, shape)
             return buffers[name]
 
         for name, src in live.items():
             if name in ('block_offsets', 'r1_idx_block_offsets'):
                 n = bsz if name == 'block_offsets' else self.q
                 dst = buffer(name, src, (n, pages))
-                cols = min((length + V41_BLOCK_SIZE - 1) // V41_BLOCK_SIZE, src.size(1))
-                dst[:src.size(0), :cols].copy_(src[:, :cols])
-                if cols < pages:
-                    dst[:, cols:].zero_()
+                if src.size(1) < live_pages or src.size(0) != (1 if name == 'block_offsets' else q):
+                    raise ValueError(f'Incomplete replay page table for {name}')
+                dst[:src.size(0), :live_pages].copy_(src[:, :live_pages])
+                if live_pages < pages:
+                    dst[:, live_pages:].zero_()
                 if self.dummy:
                     # Flatten loads compressed KV even for a negative slot. Only
                     # the first page is used (pad <= 63). Read an initialized
@@ -3214,17 +3251,38 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         bucket = 1 << (target - 1).bit_length()
         return max(cur_blocks, min(bucket, cap))
 
+    @staticmethod
+    def _graph_warmup_max_len() -> int:
+        return (
+            max(0, envs.env_to_int('LMDEPLOY_V41_CUDAGRAPH_WARMUP_MAX_LEN', 262144))
+            if 'LMDEPLOY_V41_CUDAGRAPH_WARMUP_MAX_LEN' in os.environ
+            else int(envs.v41_cudagraph_warmup_max_len)
+        )
+
+    def _replay_tail_warmup_targets(self) -> tuple[int, ...]:
+        """Include the bucket containing the last permitted live KV length."""
+        cap = min(_V41_REPLAY_TAIL_GRAPH_MAX_KV_SEQLEN, self.args.max_position_embeddings)
+        limit = min(cap, self._graph_warmup_max_len())
+        ctx = self.ctx_mgr.current_context()
+        cache = getattr(ctx, 'cache_config', None) or self._cache_config
+        for value in (self._session_len, getattr(cache, 'session_len', None), getattr(cache, 'max_session_len', None),
+                      getattr(getattr(ctx, 'model_config', None), 'session_len', None)):
+            if value is not None and int(value) > 0:
+                limit = min(limit, int(value))
+        if limit <= 0:
+            return ()
+        # 512 is below the startup dummy length. Round a non-aligned session
+        # limit up, e.g. 91K needs the 128K graph even on a 91K server.
+        last = next(kv for kv in _V41_REPLAY_KV_BUCKETS if kv >= limit)
+        return tuple(kv for kv in _V41_REPLAY_KV_BUCKETS[1:] if kv <= min(cap, last))
+
     def get_decode_warmup_variants(self) -> tuple[dict[str, int], ...]:
         """Pre-capture decode CUDA graph block-table buckets up to ``v41_cudagraph_warmup_max_len``."""
         context = self.ctx_mgr.current_context()
         cache_cfg = (None if context is None else getattr(context, 'cache_config', None)) or self._cache_config
         bs_raw = getattr(cache_cfg, 'block_size', None)
         bs = int(bs_raw) if bs_raw is not None and int(bs_raw) > 0 else V41_BLOCK_SIZE
-        warmup_max_len = (
-            max(0, envs.env_to_int('LMDEPLOY_V41_CUDAGRAPH_WARMUP_MAX_LEN', 262144))
-            if 'LMDEPLOY_V41_CUDAGRAPH_WARMUP_MAX_LEN' in os.environ
-            else int(envs.v41_cudagraph_warmup_max_len)
-        )
+        warmup_max_len = self._graph_warmup_max_len()
         max_pos_blocks = max(1, (self.args.max_position_embeddings + bs - 1) // bs)
         model_cfg = None if context is None else getattr(context, 'model_config', None)
         session_len = (
@@ -5365,8 +5423,10 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         slots = torch.full_like(kwargs['safe_state_ids'], -1)
         result = None
         primed = []
-        targets = (2048, 4096, 8704, 16384, 32767, 33280, 65536)
-        cap = min(_V41_REPLAY_TAIL_GRAPH_MAX_KV_SEQLEN, self.args.max_position_embeddings)
+        targets = self._replay_tail_warmup_targets()
+        if not targets:
+            return None
+        shared_io = _V41ReplayBuffers(targets[-1])
         for q in (128, 132, 1):
             step = dict(kwargs)
             step['safe_state_ids'] = slots
@@ -5384,9 +5444,10 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                 step['rotary_pos_emb_compress'] = tuple(
                     x.new_zeros((q, *x.shape[1:])) for x in kwargs['rotary_pos_emb_compress'])
             for target in targets:
-                if target > cap or target < meta.max_kv_seqlen or (q == 1 and target < 8704):
+                if target < meta.max_kv_seqlen or (q == 1 and target < 8704):
                     continue
-                output = self._maybe_run_replay_tail_cudagraph(**step, warmup_kv=target, allow_capture=True)
+                output = self._maybe_run_replay_tail_cudagraph(
+                    **step, warmup_kv=target, allow_capture=True, shared_io=shared_io)
                 if output is not None:
                     primed.append((192 if q > 128 else q, target))
                     if q == 128:
@@ -5541,6 +5602,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         write_window: bool = True,
         warmup_kv: int | None = None,
         allow_capture: bool = False,
+        shared_io: _V41ReplayBuffers | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
         del rotary_pos_emb_plain
         if not allow_capture:
@@ -5644,9 +5706,14 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             if self._replay_tail_graph_warmup > 0:
                 return None
 
+        shared_h = shared_aux = None
         with torch.inference_mode(False), torch.no_grad():
             if bucket is not None:
-                static_inputs = bucket.copy_inputs(live_inputs, v41_meta.max_kv_seqlen)
+                static_inputs = bucket.copy_inputs(live_inputs, v41_meta.max_kv_seqlen, shared=shared_io)
+                if shared_io is not None:
+                    shared_h = shared_io.view('out_h', h, (1, bucket.q, h.size(-1)))
+                    if aux_layers:
+                        shared_aux = shared_io.view('out_aux', h, (1, bucket.q, h.size(-1) * len(aux_layers)))
             else:
                 static_inputs = {k: v.detach().clone() for k, v in live_inputs.items()}
         g_meta = _static_replay_meta(v41_meta, static_inputs, bucket)
@@ -5690,6 +5757,10 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                 capture_error_mode='thread_local',
             ):
                 out_h, out_aux = self._run_replay_tail_eager(**tail_args, shared_state=g_shared)
+                if shared_h is not None:
+                    out_h = shared_h.copy_(out_h)
+                    if shared_aux is not None:
+                        out_aux = shared_aux.copy_(out_aux)
         except RuntimeError as exc:
             logger.warning('V4.1 replay tail CUDA graph capture skipped (%s); continuing eagerly.', exc)
             capture_ok = False
@@ -5703,12 +5774,13 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         outputs: dict[str, torch.Tensor] = {'h': out_h}
         if out_aux is not None:
             outputs['aux'] = out_aux
+        # Only external storage and scheduler handles need pinning. Temporaries
+        # produced inside capture (gathered index K, candidates, sparse indices)
+        # belong to the private graph pool and can be reused by later captures.
+        keepalive = ((g_shared.main_kv, g_shared.index_k, g_meta.flash_mla_sched_cache)
+                     if shared_h is not None else (g_meta, g_shared))
         self._replay_tail_graphs[key] = _V41ReplayTailGraphEntry(
-            graph=graph,
-            inputs=static_inputs,
-            outputs=outputs,
-            keepalive=(g_meta, g_shared),
-        )
+            graph=graph, inputs=static_inputs, outputs=outputs, keepalive=keepalive)
         graph.replay()
         if warmup_kv is not None:
             # The dummy output can outlive the next capture in the shared pool.

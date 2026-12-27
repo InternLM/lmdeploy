@@ -182,6 +182,7 @@ class CacheConfig:
     cache_max_entry_count: float = 0.8
     max_prefill_token_num: int = 8192
     cudagraph_capture_batch_sizes: list[int] | None = None
+    max_session_len: int | None = field(default=None, kw_only=True)
     enable_prefix_caching: bool = False
     quant_policy: QuantPolicy = QuantPolicy.NONE
     device_type: str = 'cuda'

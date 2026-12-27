@@ -183,8 +183,11 @@ class DSpark(DFlash):
         return run_dspark_propose_epilogue(self, model_inputs, extra_inputs, query_inputs, outputs, sampling_inputs)
 
     async def propose(self, model_inputs, extra_inputs, sampling_inputs, proposal_ctx=None):
+        # A skipped query must never inherit the previous step's proof.
+        extra_inputs.draft_tokens_tp_synced = False
         extra_inputs.draft_probs = None
         res = await super().propose(model_inputs, extra_inputs, sampling_inputs, proposal_ctx=proposal_ctx)
+        res.draft_tokens_tp_synced = self._is_bundled() and extra_inputs.draft_tokens_tp_synced
         res.draft_confidences = getattr(extra_inputs, 'draft_confidences', None)
         res.draft_probs, res._draft_probs_base = (
             getattr(extra_inputs, 'draft_probs', None), getattr(extra_inputs, '_draft_probs_base', None))

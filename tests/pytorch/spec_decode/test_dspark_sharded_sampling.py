@@ -57,12 +57,18 @@ def _check_group(rank, world, uri):
         temp = torch.tensor([1., .6, 2., .3, .8])[:b]
         greedy = torch.tensor([True, False, False, True, False])[:b]
         out = torch.empty(b + 1, k, vocab)
+        metadata = {}
         with patch.object(torch.Tensor, 'is_cuda', property(lambda self: True)), \
+                patch('lmdeploy.pytorch.models.deepseek_v41.dspark.get_dist_group',
+                      return_value=SimpleNamespace(gpu_group=dist.group.WORLD)), \
+                patch.object(dist, 'broadcast', side_effect=AssertionError), \
                 patch.object(dist, 'all_gather', side_effect=AssertionError), \
                 patch.object(dist, 'gather', wraps=dist.gather) as gather, \
                 patch.object(dist, 'all_reduce', wraps=dist.all_reduce) as reduce:
             tokens, _, probs = model.sample_proposal(x, ids, temperature=temp, is_greedy=greedy,
-                                                      return_draft_probs=True, draft_probs_out=out)
+                                                      return_draft_probs=True, draft_probs_out=out,
+                                                      sync_output=metadata)
+            assert metadata['draft_tokens_tp_synced'] is True
             assert gather.call_count == 1 and reduce.call_count == k + 2
         peers = [torch.empty_like(tokens) for _ in range(world)]
         dist.all_gather(peers, tokens)
