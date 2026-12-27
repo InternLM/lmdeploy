@@ -680,7 +680,8 @@ class SpecModelAgent(BaseSpecModelAgent):
 
             av = getattr(self, 'adaptive_verification', None)
             if av is not None:
-                av.prepare_budget_broadcast(getattr(self.dist_ctx.attn_tp_group, 'cpu_group', None))
+                tp_group = getattr(self.dist_ctx, 'attn_tp_group', None)
+                av.warmup(getattr(tp_group, 'cpu_group', None))
             capture_batch_sizes = self.proposer.model.get_capture_batch_sizes()
             capture_batch_sizes = sorted(capture_batch_sizes, reverse=True)
 

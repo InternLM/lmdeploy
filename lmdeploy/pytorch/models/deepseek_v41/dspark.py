@@ -1507,6 +1507,77 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
 
     @record_function('dflash_context_materialize')
     @torch.inference_mode()
+    def _context_window_states(self, cache_engine):
+        state_engine = getattr(cache_engine, 'state_cache_engine', None)
+        named_state_caches = None if state_engine is None else state_engine.named_state_caches
+        caches = V4Caches(named_state_caches, getattr(cache_engine, 'block_caches', None))
+        return tuple(
+            caches.state_cache(V41_DSPARK_WINDOW_KV_CACHE_NAME, sid) for sid in range(self.num_stages)
+        )
+
+    def _replay_context_graph(self, cap, bufs, window_states):
+        device = bufs['hidden'].device
+        key = (cap, tuple(int(w.data_ptr()) for w in window_states), bufs['hidden'].dtype)
+        graph = self._ctx_mat_graphs.get(key)
+        if graph is not None:
+            graph.replay()
+            return
+
+        h_view = bufs['hidden'][:cap]
+        pos_view = bufs['pos'][:cap]
+        slot_view = bufs['slot'][:cap]
+        ring_view = bufs['ring'][:cap]
+        # Workspace initialization must precede capture.
+        with torch.inference_mode(False), torch.no_grad():
+            self._run_context_kv_proj_and_pack(h_view, pos_view, slot_view, ring_view, window_states)
+            if self._ctx_mat_graph_pool is None:
+                self._ctx_mat_graph_pool = torch.cuda.graph_pool_handle()
+            cur_stream = torch.cuda.current_stream(device)
+            cap_stream = cur_stream if cur_stream != torch.cuda.default_stream(device) else None
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(
+                graph,
+                pool=self._ctx_mat_graph_pool,
+                stream=cap_stream,
+                capture_error_mode='thread_local',
+            ):
+                self._run_context_kv_proj_and_pack(h_view, pos_view, slot_view, ring_view, window_states)
+        self._ctx_mat_graphs[key] = graph
+        graph.replay()
+
+    @torch.no_grad()
+    def warmup_decode(self, cache_engine, device, *, eager_mode=False):
+        """Cover context sizes independent of the fixed draft query graph."""
+        if device.type != 'cuda' or triton is None or not self._are_weights_materialized():
+            return
+        if not eager_mode and not self.enable_deterministic:
+            states = self._context_window_states(cache_engine)
+            bufs = self._ensure_ctx_mat_bufs(device, self.dtype)
+            # Use the actual cache addresses in the replay key, but mask every
+            # destination. Re-warmup must never overwrite a live cache slot.
+            bufs['slot'].fill_(-1)
+            bufs['ring'].fill_(-1)
+            bufs['pos'].zero_()
+            bufs['hidden'].zero_()
+            for cap in reversed(_CTX_MAT_GRAPH_BUCKETS):
+                self._replay_context_graph(cap, bufs, states)
+
+        # Probabilistic sampling lives outside the captured draft forward.
+        # Run both Philox specializations, including the final TP gather.
+        batch = 2
+        width = self.dspark_draft_query_len
+        hidden = torch.zeros((batch * width, self.args.dim), dtype=self.dtype, device=device)
+        tokens = torch.zeros((batch, width), dtype=torch.long, device=device)
+        if self.draft_sample_method == 'probabilistic':
+            for greedy in (None, torch.zeros(batch, dtype=torch.bool, device=device)):
+                self.sample_proposal(hidden, tokens, temperature=1., is_greedy=greedy, return_draft_probs=True)
+            # All-greedy policies still use the deterministic Markov route.
+            self.sample_proposal(hidden, tokens)
+        if get_tp_world_rank('attn')[1] == 0:
+            from .dspark_av import warmup_dspark_rejection
+            warmup_dspark_rejection(device, self.dspark_num_speculative_tokens, self.args.vocab_size,
+                                    self.draft_sample_method == 'probabilistic')
+
     def materialize_context_direct(
         self,
         context_inputs: Any,
@@ -1529,12 +1600,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         state_ids = getattr(context_inputs, 'state_offsets', None)
         if state_ids is None:
             raise RuntimeError('DeepseekV41DSparkModel context materialization requires state_offsets.')
-        state_engine = getattr(cache_engine, 'state_cache_engine', None)
-        named_state_caches = None if state_engine is None else state_engine.named_state_caches
-        caches = V4Caches(named_state_caches, getattr(cache_engine, 'block_caches', None))
-        window_states = tuple(
-            caches.state_cache(V41_DSPARK_WINDOW_KV_CACHE_NAME, sid) for sid in range(self.num_stages)
-        )
+        window_states = self._context_window_states(cache_engine)
 
         q_seqlens = context_inputs.seq_length
         history_lengths = context_inputs.history_lengths
@@ -1614,33 +1680,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
                 bufs['slot'],
                 bufs['ring'],
             )
-            key = (cap, tuple(int(w.data_ptr()) for w in window_states), target_hidden.dtype)
-            graph = self._ctx_mat_graphs.get(key)
-            if graph is not None:
-                graph.replay()
-                return
-
-            h_view = bufs['hidden'][:cap]
-            pos_view = bufs['pos'][:cap]
-            slot_view = bufs['slot'][:cap]
-            ring_view = bufs['ring'][:cap]
-            # Warm workspaces once eagerly (also commits current live step idempotently), then capture.
-            with torch.inference_mode(False), torch.no_grad():
-                self._run_context_kv_proj_and_pack(h_view, pos_view, slot_view, ring_view, window_states)
-                if self._ctx_mat_graph_pool is None:
-                    self._ctx_mat_graph_pool = torch.cuda.graph_pool_handle()
-                cur_stream = torch.cuda.current_stream(device)
-                cap_stream = cur_stream if cur_stream != torch.cuda.default_stream(device) else None
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(
-                    graph,
-                    pool=self._ctx_mat_graph_pool,
-                    stream=cap_stream,
-                    capture_error_mode='thread_local',
-                ):
-                    self._run_context_kv_proj_and_pack(h_view, pos_view, slot_view, ring_view, window_states)
-            self._ctx_mat_graphs[key] = graph
-            graph.replay()
+            self._replay_context_graph(cap, bufs, window_states)
             return
 
         # Eager / CPU / large-batch fallback (still bypasses StepContext build).
@@ -2445,24 +2485,21 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         out_p = torch.zeros((16,), dtype=torch.int64, device=dev)
         out_s = torch.full((16,), -1, dtype=torch.int64, device=dev)
         out_r = torch.full((16,), -1, dtype=torch.int64, device=dev)
-        for wb in (16, 32, 64, 128):
+        for wb in (16, 32, 64, 128, 256, 512):
             h_w = torch.zeros((wb,), dtype=torch.int64, device=dev)
             q_w = torch.ones((wb,), dtype=torch.int64, device=dev)
             s_w = torch.full((wb,), -1, dtype=torch.int64, device=dev)
             out_p_w = torch.zeros((wb,), dtype=torch.int64, device=dev) if wb > 16 else out_p
             out_s_w = torch.full((wb,), -1, dtype=torch.int64, device=dev) if wb > 16 else out_s
             out_r_w = torch.full((wb,), -1, dtype=torch.int64, device=dev) if wb > 16 else out_r
-            self._fill_ctx_meta(h_w, q_w, q_w, s_w, None, wb, wb, 1, out_p_w, out_s_w, out_r_w)
+            for override in (None, h_w):
+                self._fill_ctx_meta(h_w, q_w, q_w, s_w, override, wb, wb, 1, out_p_w, out_s_w, out_r_w)
         w2 = getattr(self.markov_head, 'markov_w2', None)
         local_v = int(getattr(w2, 'vocab_size_padded', 256) or 256)
         local_v = max(1, min(local_v, int(self.args.vocab_size)))
-        dummy_base = torch.zeros((1, local_v), dtype=self.dtype, device=dev)
-        dummy_bias = torch.zeros((1, local_v), dtype=self.dtype, device=dev)
-        fused_add_argmax_vocab_i64(dummy_base, dummy_bias, 0, local_v)
-        # Also warm the single-chunk (USE_ATOMIC=False) specialization for large batches.
-        dummy_base_big = torch.zeros((1, min(local_v, 256)), dtype=self.dtype, device=dev)
-        dummy_bias_big = torch.zeros((1, min(local_v, 256)), dtype=self.dtype, device=dev)
-        fused_add_argmax_vocab_i64(dummy_base_big, dummy_bias_big, 0, dummy_base_big.size(1))
+        for batch in (1, 32, 64, 128):
+            dummy = torch.zeros((batch, local_v), dtype=self.dtype, device=dev)
+            fused_add_argmax_vocab_i64(dummy, dummy, 0, local_v)
         from .dspark_av import warmup_dspark_av_kernels
 
         warmup_dspark_av_kernels(dev, self.dspark_num_speculative_tokens)

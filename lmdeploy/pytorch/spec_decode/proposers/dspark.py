@@ -95,6 +95,14 @@ class DSpark(DFlash):
                      for batch_size in capture_batch_sizes)
         return ProposalWarmupPlan(tuple(cases))
 
+    def prepare_warmup_forward(self, inputs: ModelInputs, cache_engine: CacheEngine):
+        # The plan starts with exactly one context-only prefill. The remaining
+        # cases capture fixed-width draft queries, not verifier context sizes.
+        if self._is_bundled() and not inputs.is_decoding and inputs.input_ids.is_cuda:
+            eager = getattr(getattr(self.model, 'backend_config', None), 'eager_mode', False)
+            self._draft_model().warmup_decode(cache_engine, inputs.input_ids.device, eager_mode=eager)
+        return super().prepare_warmup_forward(inputs, cache_engine)
+
     def _is_bundled(self) -> bool:
         return getattr(getattr(self.specdecode_config, 'dspark', None), 'bundled_draft', False)
 

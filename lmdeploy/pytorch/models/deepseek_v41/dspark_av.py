@@ -201,12 +201,12 @@ if triton is not None:
     def _pack_layout_kernel(Caps, Storage, Dense, Packed, total,
                             batch, WIDTH: tl.constexpr, BLOCK: tl.constexpr, TILE: tl.constexpr):
         # One CTA scans all requests. Only live columns write to the packed outputs.
-        Verified = Storage
-        Lengths = Verified + batch
-        Offsets = Lengths + batch
+        Lengths = Storage
+        Verified = Lengths + batch
+        Offsets = Verified + batch
         Rows = Offsets + batch + 1
         Columns = Rows + total
-        Restore = Columns + total
+        Restore = Columns + total + ((batch + 1) % 2)
         base = 0
         cols = tl.arange(0, TILE)
         for start in range(0, batch, BLOCK):
@@ -232,10 +232,11 @@ if triton is not None:
 
 def _pack_layout(caps, width, total, dense=None, packed=None):
     batch = caps.numel()
-    # A single allocation for all int64 layout views.
-    storage = caps.new_empty(3 * batch + 1 + 2 * total + batch * width, dtype=torch.long)
-    verified, lengths, offsets, rows, cols, restore = storage.split(
-        (batch, batch, batch + 1, total, total, batch * width))
+    # Keep lengths and restore 16-byte aligned like the warmup inputs, even
+    # for odd live counts. Otherwise downstream Triton kernels re-specialize.
+    sizes = (batch, batch, batch + 1, total, total, (batch + 1) % 2, batch * width)
+    storage = caps.new_empty(sum(sizes), dtype=torch.long)
+    lengths, verified, offsets, rows, cols, _, restore = storage.split(sizes)
     _pack_layout_kernel[(1,)](caps, storage, dense, packed, total, batch,
                               WIDTH=width, BLOCK=128, TILE=triton.next_power_of_2(width))
     return verified, lengths, offsets, rows, cols, restore.view(batch, width)
@@ -256,6 +257,33 @@ def warmup_dspark_av_kernels(device: torch.device | str, num_spec_tokens: int = 
     for dtype in (torch.long, torch.int32):
         dense = torch.zeros((2, max_width), device=dev, dtype=dtype)
         _pack_layout(caps, max_width, 2 + num_steps, dense, dense.new_empty(2 + num_steps))
+
+
+def warmup_dspark_rejection(device, steps, vocab, probabilistic):
+    """Compile the owner's packed and rectangular verification kernels."""
+    from lmdeploy.pytorch.backends.cuda.rejection_sampling import CudaRejectionSamplingImpl
+    from lmdeploy.pytorch.kernels.cuda.multinomial_sampling import multinomial_sampling
+
+    impl = CudaRejectionSamplingImpl()
+    ids = torch.zeros((2, steps), device=device, dtype=torch.long)
+    bonus = ids.new_zeros(2)
+    greedy = torch.zeros(2, dtype=torch.bool, device=device)
+    logits = torch.zeros((2, steps, vocab), device=device, dtype=torch.float32)
+    draft = torch.full_like(logits, 1. / vocab) if probabilistic else None
+    rows = torch.arange(2 * (steps + 1), device=device).view(2, -1)
+    seeds = rows[:, 0]
+    packed = logits.flatten(0, 1)
+    probs = packed.softmax(-1)
+    # restore[:, :-1] has a non-unit batch stride, even for truncated rows.
+    row_map = rows[:, :-1]
+    row_map[1].sub_(1)
+    impl.forward_greedy(rows, ids)
+    for stride_seeds, mapping in ((bonus, row_map), (seeds, None)):
+        multinomial_sampling(probs[:2], stride_seeds, stride_seeds)
+        for mask in (None, greedy):
+            impl.forward(packed if mapping is not None else logits, ids, bonus, is_greedy=mask,
+                         random_seeds=stride_seeds, random_offsets=stride_seeds, draft_probs=draft,
+                         target_probs_precomputed=probs if mapping is not None else None, target_row_map=mapping)
 
 
 def assign_draft_token_budget(
@@ -614,7 +642,7 @@ class DSparkAdaptiveVerification:
         self._custom_curves: tuple[list[tuple[int, float]], list[tuple[int, float]], int] | None = None
         self.cost_tables = _default_analytical_cost_tables(self.max_slots, self.num_spec_tokens, attn_tp=self.attn_tp)
         self.last_stop_threshold: float = 0.0
-        self._single_layouts = {}
+        self._single_layouts: dict[tuple[torch.device, int], VerificationLayout] = {}
         self._budget_group = self._budget_channel = None
         self._budget_packet = np.empty(2, dtype=np.float64)
         self._budget_tensor = torch.from_numpy(self._budget_packet)
@@ -681,6 +709,15 @@ class DSparkAdaptiveVerification:
         if self._budget_channel is not None:
             self._budget_channel.close(notify_peers=False)
         self._budget_group = self._budget_channel = None
+        self._single_layouts.clear()
+        self._survival_scratch = None
+
+    def warmup(self, group) -> None:
+        self.prepare_budget_broadcast(group)
+        if self.device.type == 'cuda':
+            slot = torch.zeros(1, device=self.device, dtype=torch.long)
+            for count in range(self.num_spec_tokens):
+                self.build_layout(slot, None, count, exact_total_tokens=count + 1)
 
     def prepare_budget_broadcast(self, group) -> None:
         if group is self._budget_group:
@@ -695,7 +732,6 @@ class DSparkAdaptiveVerification:
 
     def reset_runtime_state(self) -> None:
         self.close()
-        self._single_layouts.clear()
         self._ring.reset_all()
         self.last_stop_threshold = 0.0
 
@@ -846,7 +882,8 @@ class DSparkAdaptiveVerification:
                 offsets = torch.zeros(2, device=device, dtype=torch.long)
                 offsets[1:].fill_(width)
                 shape = packed_graph_shape(self.batch_buckets, 1, width, self.max_width)
-                layout = VerificationLayout(cols[count:count + 1], offsets[1:], offsets, torch.zeros_like(cols[:width]),
+                lengths = torch.full((1,), width, device=device, dtype=torch.long)
+                layout = VerificationLayout(cols[count:count + 1], lengths, offsets, torch.zeros_like(cols[:width]),
                                             cols[:width], cols.clamp_max(count)[None], not count, count,
                                             max_spec, *shape)
                 if device.type == 'cuda':
