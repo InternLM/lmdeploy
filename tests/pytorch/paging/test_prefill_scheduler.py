@@ -1343,7 +1343,12 @@ def test_chunk_chain_budget_survives_load_changes(start_busy, budget_enabled):
         decode = scheduler.add_session(0).add_sequence([0])
         _submit_round(maker)
     seq = scheduler.add_session(1).add_sequence(range(5 * block))
-    maker.observe_dp_round(3 if budget_enabled else 4)
+    if start_busy:
+        # Round alignment protects decode even with the busy token budget disabled.
+        maker.observe_dp_round(2)
+        held, rows = _submit_round(maker)
+        assert rows == [decode] and held['delta'] is not None
+    maker.observe_dp_round(3)
     first, rows = _submit_round(maker)
     initial_budget = block if start_busy and budget_enabled else 2 * block
     assert rows == [seq] and first['inputs'].max_q_seqlen == initial_budget

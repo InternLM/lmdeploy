@@ -1630,12 +1630,16 @@ class InputsMakerAsync:
     def _interleaved_prefill_enabled(self):
         return getattr(self.config, 'interleaved_prefill_tokens', 0) > 0 and self.config.role == EngineRole.Hybrid
 
+    def _has_runnable_decode(self) -> bool:
+        return self.config.role == EngineRole.Hybrid and any(
+            seq.status == MessageStatus.RUNNING for seq in self.running_seqs)
+
     def busy_prefill_budget(self) -> int | None:
         """Limit admission and first-chunk allocation only while real decode
         rows exist."""
         if not self._interleaved_prefill_enabled():
             return None
-        if not any(seq.status == MessageStatus.RUNNING for seq in self.running_seqs):
+        if not self._has_runnable_decode():
             return None
         return min(self.config.interleaved_prefill_tokens, self.config.max_prefill_token_num)
 
@@ -1658,8 +1662,7 @@ class InputsMakerAsync:
             # Delay only when the rank can do useful decode work. A local
             # bound still admits a waiter if asynchronous input delivery
             # repeatedly misses the shared phase.
-            return (upcoming % period != 0 and self._deferred_prefill_rounds < period
-                    and self.busy_prefill_budget() is not None)
+            return upcoming % period != 0 and self._deferred_prefill_rounds < period and self._has_runnable_decode()
         return getattr(self, '_decode_turn_pending', False) and self.busy_prefill_budget() is not None
 
     def do_prefill_pnode(self):
@@ -1745,6 +1748,8 @@ class InputsMakerAsync:
         self._last_forward_kind = self._forward_kind(inputs, forward_inputs['delta'])
         if self._interleaved_prefill_enabled():
             self._record_interleaved_dispatch(inputs)
+        elif getattr(self.config, 'dp_prefill_period', 0) > 1:
+            self._record_dp_alignment_dispatch(inputs)
         self.scheduler.tick()
         self.forward_inputs = forward_inputs
         if trace_batch is not None:
@@ -1753,25 +1758,27 @@ class InputsMakerAsync:
             forward_inputs = dict(forward_inputs, prefill_trace=trace_batch)
         return forward_inputs, next_running
 
-    def _record_interleaved_dispatch(self, inputs: ModelInputs | None):
-        """Charge real work only after the executor accepts the forward."""
+    def _record_dp_alignment_dispatch(self, inputs: ModelInputs | None) -> bool:
+        """Advance the local estimate only for accepted, nonempty forwards."""
         if self._last_forward_kind is None or (inputs is not None and inputs.is_dummy):
             self._next_dp_round = None
-            return
-        if self._next_dp_round is not None:
+            return False
+        if getattr(self, '_next_dp_round', None) is not None:
             self._next_dp_round += 1
-        if self._last_forward_kind == 'decode':
-            self._decode_turn_pending = False
-            waiting = self.scheduler.has_waiting()
-            if waiting:
-                self._decode_count += 1
-            if self.config.dp_prefill_period > 1 and (waiting or self.long_context_chunker.enabled()):
-                self._deferred_prefill_rounds += 1
-            else:
-                self._deferred_prefill_rounds = 0
+        if (self._last_forward_kind == 'decode' and getattr(self.config, 'dp_prefill_period', 0) > 1
+                and (self.scheduler.has_waiting() or self.long_context_chunker.enabled())):
+            self._deferred_prefill_rounds += 1
         else:
-            self._decode_turn_pending = True
             self._deferred_prefill_rounds = 0
+        return True
+
+    def _record_interleaved_dispatch(self, inputs: ModelInputs | None):
+        """Only interleaving moves decode interval accounting to dispatch."""
+        if not self._record_dp_alignment_dispatch(inputs):
+            return
+        self._decode_turn_pending = self._last_forward_kind != 'decode'
+        if not self._decode_turn_pending and self.scheduler.has_waiting():
+            self._decode_count += 1
 
     async def send_next_inputs(self):
         result = await self._send_next_inputs_impl()
