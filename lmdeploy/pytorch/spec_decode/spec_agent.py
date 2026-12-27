@@ -525,6 +525,7 @@ class SpecModelAgent(BaseSpecModelAgent):
             # The first draft keeps the target's global phase. All ranks have
             # switched to single-token AR decoding before rebuilding this meta.
             new_dpmeta.dp_is_decoding = True
+            new_dpmeta.dp_batches = dp_meta.dp_batches
             return new_dpmeta, padding_batch_size
 
         def _update_dp_model_inputs(inputs: ModelInputs, dp_meta: DPMeta, padding_batch_size: int | None):

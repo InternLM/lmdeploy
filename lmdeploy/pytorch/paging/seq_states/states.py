@@ -43,10 +43,14 @@ class SequenceLifecycle:
             seq.pd_forward_id = self._pd_submitted
         return self._pd_submitted
 
+    def can_release_blocks(self, seq: SchedulerSequence) -> bool:
+        """Whether dropping this table releases its references immediately."""
+        return seq.pd_forward_id <= self._pd_completed
+
     def defer_pd_block_release(self, seq: SchedulerSequence, blocks: list[int] | None = None) -> bool:
         """Keep removed blocks alive until the last Decode forward
         completes."""
-        if seq.pd_forward_id <= self._pd_completed:
+        if self.can_release_blocks(seq):
             return False
         # Transfer the sequence's references without pinning the pages twice.
         # Only teardown needs a copy of the whole table. Deduplication passes
@@ -186,6 +190,9 @@ class StateBase:
     def stop(self):
         """Stop the state."""
         self.to_state(StoppedState)
+
+    def can_release_blocks(self) -> bool:
+        return self.lifecycle.can_release_blocks(self.seq)
 
     def release_paging_resources(self):
         """Release blocks and state without changing sequence status."""

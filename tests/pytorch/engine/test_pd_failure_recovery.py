@@ -106,10 +106,13 @@ def test_receive_cannot_reuse_prefetched_decode_tail(store_first):
     assert pages.get_num_free_gpu_blocks() == free + 3
 
 
-@pytest.mark.parametrize('retire', ['complete', 'drain', 'end_session', 'already_complete'])
+@pytest.mark.parametrize('retire', ['complete', 'drain', 'end_session', 'already_complete', 'wait_for_capacity'])
 def test_prefix_dedup_keeps_pending_decode_pages_out_of_pd_receives(retire):
-    scheduler = Scheduler(SchedulerConfig(max_batches=2, max_session_len=32),
-                          CacheConfig(max_batches=2, block_size=4, num_gpu_blocks=8, num_cpu_blocks=0,
+    # Four pages are held during deduplication. Admission needs three more
+    # for the incoming row and one growth page for each of the two rows.
+    blocks = 8 if retire == 'wait_for_capacity' else 9
+    scheduler = Scheduler(SchedulerConfig(max_batches=2, max_session_len=32, prefill_interval=4),
+                          CacheConfig(max_batches=2, block_size=4, num_gpu_blocks=blocks, num_cpu_blocks=0,
                                       enable_prefix_caching=True, role=EngineRole.Decode),
                           SequenceMeta(4, strategy=ARSequenceStrategy()))
     _, _, incoming, _ = make_transfer(None, admit=False, decode_scheduler=scheduler)
@@ -153,6 +156,15 @@ def test_prefix_dedup_keeps_pending_decode_pages_out_of_pd_receives(retire):
         assert not seq.num_blocks
     receive = scheduler.pd_coordinator.receives[incoming.seq_id]
     receive.lease_deadline = monotonic() + 300
+    if retire == 'wait_for_capacity':
+        # The replaced page only becomes available after the last writer finishes.
+        assert scheduler.schedule_migration() == []
+        assert pages.allocator.get_ref_count(tail_block) == 1
+        assert lifecycle.complete_pd_forward(current)
+        assert pages.allocator.get_ref_count(tail_block) == 0
+        assert scheduler.schedule_migration() == [incoming]
+        assert np.array_equal(pages.get_block_table(seq)[:2], canonical)
+        return
     assert scheduler.schedule_migration() == [incoming]
     assert tail not in {dst for _, dst in receive.request.block_pairs}
     assert pages.allocator.get_ref_count(tail_block) == 1
