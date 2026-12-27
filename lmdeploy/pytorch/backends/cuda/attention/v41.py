@@ -131,6 +131,9 @@ class V41AttentionMetadata(V4AttentionMetadata):
     decode_verify: _V41DecodeVerifyMeta | None = None
     prefill_window: _V4PrefillWindowMeta | None = None
     prefill_shared: _V4PrefillSharedMeta | None = None
+    prefill_index_k_cache: dict[
+        tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    ] = field(default_factory=dict)
     ratio_meta: dict[int, _V4RatioMeta] = field(default_factory=dict)
     kv_floor: torch.Tensor | None = None
     write_floor: torch.Tensor | None = None

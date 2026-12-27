@@ -933,14 +933,22 @@ class V41IndexerRunner:
         # Prefill contiguous deep_gemm.fp8_mqa_logits fast path (covers BOTH r=1 and r=2!)
         # with optional interleaved TP row sharding.
         if use_contig_prefill:
-            k_fp8, k_scale, cu_k = gather_paged_index_k(
-                index_k_cache,
-                meta.block_offsets,
-                meta.kv_seqlens,
-                self.compress_ratio,
-                max_k_seqlen,
-                sum_kv_seqlen=meta.sum_kv_seqlen,
-            )
+            cache = getattr(meta, 'prefill_index_k_cache', None)
+            key = (id(index_k_cache), self.compress_ratio)
+            cached = cache.get(key) if cache is not None else None
+            if cached is not None and cached[0] is index_k_cache:
+                _, k_fp8, k_scale, cu_k = cached
+            else:
+                k_fp8, k_scale, cu_k = gather_paged_index_k(
+                    index_k_cache,
+                    meta.block_offsets,
+                    meta.kv_seqlens,
+                    self.compress_ratio,
+                    max_k_seqlen,
+                    sum_kv_seqlen=meta.sum_kv_seqlen,
+                )
+                if cache is not None:
+                    cache[key] = (index_k_cache, k_fp8, k_scale, cu_k)
             row_starts = cu_k.index_select(0, prefill_shared.token_seq)
             row_ends = row_starts + topk_seqlens.clamp(min=0, max=max_k_seqlen)
             emit_cand = self.is_candidate_source and not skip_candidates

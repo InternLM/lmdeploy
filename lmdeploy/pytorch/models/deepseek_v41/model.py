@@ -859,6 +859,9 @@ class V41Indexer(nn.Module):
         k_rope = k[..., -rd:].unsqueeze(1)
         _apply_rotary_single_inplace(self.apply_rotary, k_rope, cos_c, sin_c)
         k_values, k_scales = _get_v4_packed_index_cache_views(index_k_cache, self.head_dim)
+        cache = getattr(v41_meta, 'prefill_index_k_cache', None)
+        if cache is not None:
+            cache.pop((id(index_k_cache), self.compress_ratio), None)
         fill_compressed_kv(
             k,
             k_values,
@@ -5447,7 +5450,11 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             use_fused_mhc=effective_use_fused_mhc, write_window=write_window)
         if warmup_kv is not None:
             # Lazy kernel compilation and workspace creation must precede capture.
-            self._run_replay_tail_eager(**tail_args, shared_state=replace(g_shared))
+            # Keep step caches private to warmup. The graph must record their
+            # producers (e.g. the index-K gather) against the same static inputs.
+            warmup_meta = _static_replay_meta(v41_meta, static_inputs, bucket)
+            self._run_replay_tail_eager(**dict(tail_args, v41_meta=warmup_meta), shared_state=replace(g_shared))
+            del warmup_meta
         if self._replay_tail_graph_pool is None:
             self._replay_tail_graph_pool = torch.cuda.graph_pool_handle()
         torch.cuda.synchronize(h.device)
