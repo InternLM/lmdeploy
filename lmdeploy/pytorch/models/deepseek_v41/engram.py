@@ -323,6 +323,27 @@ if triton is not None:
                         value = rolling % tl.load(Primes + col) + tl.load(Offsets + col)
                         tl.store(Out + (start + pos) * (LAYERS * WIDTH * HEADS) + col, value, valid)
 
+    @triton.jit
+    def _seed_engram_history_kernel(
+        cache, slots, ids, lengths, image_mask, token_map,
+        stride_cs, stride_ch, stride_slot, stride_ib, stride_ih, stride_len, stride_mb, stride_mh,
+        num_slots, vocab_size,
+        HIST_WIDTH: tl.constexpr, BLOCK: tl.constexpr, HAS_IMAGE: tl.constexpr, DEAD: tl.constexpr,
+    ):
+        b = tl.program_id(0)
+        slot = tl.load(slots + b * stride_slot).to(tl.int64)
+        length = tl.load(lengths + b * stride_len)
+        if (slot < 0) | (slot >= num_slots) | (length < 0):
+            return
+        col = tl.arange(0, BLOCK)
+        valid = (col < HIST_WIDTH) & (col >= HIST_WIDTH - length)
+        if HAS_IMAGE:
+            image = tl.load(image_mask + b * stride_mb + col * stride_mh, mask=valid, other=False)
+            valid = valid & (image == 0)
+        raw = tl.load(ids + b * stride_ib + col * stride_ih, mask=valid, other=0)
+        mapped = tl.load(token_map + tl.minimum(tl.maximum(raw, 0), vocab_size - 1), mask=valid, other=DEAD)
+        tl.store(cache + slot * stride_cs + col * stride_ch, mapped, mask=col < HIST_WIDTH)
+
     @triton.jit(do_not_specialize=['stride_cs', 'stride_ch', 'stride_nb', 'stride_nh'])
     def _update_engram_history_kernel(
         cache_ptr,
@@ -523,6 +544,51 @@ class EngramHasher(nn.Module):
         self.register_buffer('multipliers', multipliers.to(device=buf_device), persistent=False)
         self.register_buffer('token_map', torch.tensor(token_map, dtype=torch.int64, device=buf_device),
                              persistent=False)
+
+    @torch.inference_mode()
+    def seed_history_from_prefix(
+        self,
+        history_state_cache: torch.Tensor,
+        state_ids: torch.Tensor,
+        prefix_ids: torch.Tensor,
+        prefix_len: torch.Tensor,
+        prefix_image_mask: torch.Tensor | None = None,
+    ) -> None:
+        """Replace stale history using left-padded raw IDs immediately preceding this chunk."""
+        width = self.hist_width
+        batch = state_ids.numel()
+        if not width or not batch:
+            return
+        if (history_state_cache.ndim != 2 or history_state_cache.size(1) != width
+                or state_ids.shape != (batch,) or prefix_ids.shape != (batch, width)
+                or prefix_len is None or prefix_len.shape != (batch,)):
+            raise ValueError('Expected history [slots, H], prefix_ids [B, H] and state_ids/prefix_len [B].')
+        if prefix_image_mask is not None and (prefix_image_mask.shape != prefix_ids.shape
+                                              or prefix_image_mask.dtype != torch.bool):
+            raise ValueError('prefix_image_mask must be a boolean tensor matching prefix_ids.')
+        mask = prefix_ids if prefix_image_mask is None else prefix_image_mask
+        device = history_state_cache.device
+        if any(t.device != device for t in (state_ids, prefix_ids, prefix_len, mask, self.token_map)):
+            raise ValueError('Engram prefix, token map and history must be on the same device.')
+        if any(t.dtype not in (torch.int32, torch.int64) for t in (state_ids, prefix_ids, prefix_len)):
+            raise TypeError('Engram state IDs, prefix IDs and lengths must be int32 or int64.')
+        if device.type == 'cuda':
+            _seed_engram_history_kernel[(batch,)](
+                history_state_cache, state_ids, prefix_ids, prefix_len, mask, self.token_map,
+                *history_state_cache.stride(), state_ids.stride(0), *prefix_ids.stride(), prefix_len.stride(0),
+                *mask.stride(), history_state_cache.size(0), self.vocab_size,
+                HIST_WIDTH=width, BLOCK=triton.next_power_of_2(width), HAS_IMAGE=prefix_image_mask is not None,
+                DEAD=self.DEAD, num_warps=1,
+            )
+            return
+
+        mapped = self.token_map[prefix_ids.long().clamp(0, self.vocab_size - 1)]
+        valid = torch.arange(width, device=device) >= width - prefix_len[:, None]
+        if prefix_image_mask is not None:
+            valid &= ~prefix_image_mask
+        seeded = torch.where(valid, mapped, self.DEAD).to(history_state_cache.dtype)
+        active = (state_ids >= 0) & (state_ids < history_state_cache.size(0)) & (prefix_len >= 0)
+        history_state_cache[state_ids[active].long()] = seeded[active]
 
     @torch.inference_mode()
     def forward(

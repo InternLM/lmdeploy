@@ -82,6 +82,7 @@ def _make_vl_step_ctx(
         num_gpu_blocks=max(8, max(max(r) for r in block_offsets) + 1),
         model_config=model.config,
     )
+    ctx.swa_start_pos = tuple(k - q for k, q in zip(kv_seqlens, q_seqlens))
     ctx.input_multimodals = input_multimodals
     ctx.vision_inputs = SimpleNamespace(input_multimodals=input_multimodals, input_embeddings=None)
     return ctx, ctx.input_ids, ctx.position_ids, ctx.attn_metadata, ctx.state_offsets
@@ -921,3 +922,44 @@ class TestDeepseekV41VLForward:
             assert (h_l[:, :len(ids_l) - 128] == 0).all()
         finally:
             _close_model_engram_tables(model)
+
+
+@pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
+@torch.inference_mode()
+def test_vl_bounded_replay_no_cuda_host_sync(monkeypatch):
+    """Run the real vision encoder, aligner, and masked owner writes with device-resident metadata."""
+    from lmdeploy.pytorch import envs
+    from lmdeploy.pytorch.consts import V41_WINDOW_KV_CACHE_NAME
+
+    monkeypatch.setattr(envs, 'v41_decoder_replay_cudagraph', False)
+    device = torch.device('cuda')
+    cfg = _make_tiny_vl_config(engram_layer_ids=[])
+    helper = TestDeepseekV41VLForward()
+    model, manager = helper._init_deterministic_tiny_model(
+        cfg, device, enable_return_routed_experts=False, weight_std=0.01, expert_scale_exp=118)
+    state, pages = helper._allocate_caches(model, cfg, device, num_blocks=8, num_slots=2)
+    state._data[V41_WINDOW_KV_CACHE_NAME] = torch.zeros((4, 2, 144, 584), device=device, dtype=torch.float8_e4m3fn)
+    text = [i % 200 for i in range(256)]
+    ctx, *_ = _make_vl_step_ctx(model, text, [256], [256], [1], [list(range(8))], state, pages, device)
+    with manager.context(ctx):
+        model(**model.prepare_inputs_for_generation(None, context=ctx))
+    ids, _, images = helper._pack_images(cfg, text + [cfg.image_token_id] + [17] * 128, [_solid_img(24, 24, 1)])
+    images = {'image': [mm.to_device(device) for mm in images['image']]}
+    ctx, *_ = _make_vl_step_ctx(model, ids[128:384], [256], [384], [1], [list(range(8))], state, pages, device,
+                                input_multimodals=[images])
+    ctx.cache_config.swa_recovery_policy = 'always_bounded_replay'
+    ctx.cache_config.encoder_swa_bounded_replay = ctx.cache_config.decoder_swa_bounded_replay = 'compact'
+    ctx.swa_q_lengths, ctx.swa_start_pos = (256,), (128,)
+    ctx.swa_skip_lengths, ctx.swa_sum_uncompressed_kv = (128,), 256
+    ctx.swa_kv_floor = torch.tensor([128], device=device)
+    ctx.swa_write_floor = torch.tensor([256], device=device)
+    with manager.context(ctx):
+        model(**model.prepare_inputs_for_generation(None, context=ctx))
+        previous = torch.cuda.get_sync_debug_mode()
+        try:
+            torch.cuda.set_sync_debug_mode('error')
+            prepared = model.prepare_inputs_for_generation(None, context=ctx)
+            hidden = model(**prepared)
+        finally:
+            torch.cuda.set_sync_debug_mode(previous)
+    assert len(prepared['vision_items']) == 1 and torch.isfinite(hidden).all()

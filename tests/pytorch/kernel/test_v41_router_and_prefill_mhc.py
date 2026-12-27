@@ -386,7 +386,8 @@ def test_v41_decode_zero_copy_window_and_comp_cache(monkeypatch: pytest.MonkeyPa
         max_q_seqlen=1,
         sum_kv_seqlen=sum(kv_lens),
     )
-    meta = V41AttentionMetadata.from_step_context(attn_meta, step_ctx, window_size=w_size, slot=slot)
+    meta = V41AttentionMetadata.from_step_context(
+        attn_meta, step_ctx, window_size=w_size, slot=slot, ring_storage_capacity=win_cache.size(1))
     runner = V41AttentionRunner(head_dim=head_dim, scale=head_dim**-0.5, window_size=w_size, compress_ratio=1)
 
     q = torch.randn((bsz, 1, 16, head_dim), dtype=torch.bfloat16, device='cuda') * 0.4

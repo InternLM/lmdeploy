@@ -157,8 +157,8 @@ def get_vision_cos_sin(
     if device is not None:
         dev = torch.device(device)
         if dev != cos.device:
-            cos = cos.to(device=dev)
-            sin = sin.to(device=dev)
+            cos = cos.to(device=dev, non_blocking=True)
+            sin = sin.to(device=dev, non_blocking=True)
     return cos, sin
 
 
@@ -475,11 +475,13 @@ def build_image_span_embeddings(
     dtype = embeds.dtype if out_dtype is None else out_dtype
     device = embeds.device
     types_dev = types.to(device=device)
-    span = torch.empty((types_dev.numel(), embeds.size(-1)), dtype=dtype, device=device)
-    span[types_dev == 0] = image_start.to(device=device, dtype=dtype)
-    span[types_dev == 1] = embeds.to(dtype=dtype)
-    span[types_dev == 2] = image_newline.to(device=device, dtype=dtype)
-    span[types_dev == 3] = image_end.to(device=device, dtype=dtype)
+    # Boolean advanced indexing would materialize a data-dependent nonzero
+    # result on CUDA. Gather from a fixed table of delimiters and patch rows.
+    delimiters = torch.stack([image_start, image_newline, image_end]).reshape(3, -1)
+    table = torch.cat((delimiters.to(device=device, dtype=dtype), embeds.to(dtype=dtype)))
+    patches = types_dev == 1
+    index = torch.where(patches, patches.cumsum(0) + 2, (types_dev.long() - 1).clamp(0, 2))
+    span = table.index_select(0, index)
     return span
 
 

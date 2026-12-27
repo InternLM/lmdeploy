@@ -28,9 +28,10 @@ import torch
 import triton
 import triton.language as tl
 
-_V41_RECORD_BYTES = 584
-_V41_PAYLOAD_BYTES = 576
-_V41_SCALES_BYTES = 8
+from lmdeploy.pytorch.consts import V41_PACKED_TOKEN_DIM as _V41_RECORD_BYTES
+from lmdeploy.pytorch.consts import V41_PAYLOAD_BYTES as _V41_PAYLOAD_BYTES
+from lmdeploy.pytorch.consts import V41_SCALE_BYTES as _V41_SCALES_BYTES
+
 _V41_PAYLOAD_I32 = _V41_PAYLOAD_BYTES // 4  # 144
 _V41_SCALES_I32 = _V41_SCALES_BYTES // 4    # 2
 

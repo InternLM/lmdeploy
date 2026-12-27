@@ -28,6 +28,10 @@ from functools import cache
 
 import torch
 
+from lmdeploy.pytorch.consts import V41_PACKED_TOKEN_DIM as V41_RECORD_BYTES
+from lmdeploy.pytorch.consts import V41_PAYLOAD_BYTES as V41_VALUES_BYTES
+from lmdeploy.pytorch.consts import V41_SCALE_BYTES as V41_SCALES_BYTES
+
 try:
     from lmdeploy.pytorch.kernels.cuda.utils import get_device_props
 except ImportError:
@@ -39,9 +43,6 @@ except ImportError:
         return {'compute_capability': (props.major, props.minor)}
 
 V41_MLA_DIM = 512
-V41_RECORD_BYTES = 584
-V41_VALUES_BYTES = 576
-V41_SCALES_BYTES = 8
 V41_FP8_DIMS = 448
 
 _MAX_GRID_ROWS = 65535
@@ -965,7 +966,7 @@ def default_v41_sparse_mla_splits(items: int, chunks: int, head_rows: int, devic
 
 
 def _normalize_v4_cache(cache: torch.Tensor, name: str, device: torch.device) -> tuple[torch.Tensor, int, int]:
-    """Normalize a 584-byte V4 FP8 cache to contiguous ``[blocks, block_size, 584]`` uint8."""
+    """Preserve the outer page stride of a split V4 FP8 cache viewed as ``[blocks, block_size, 584]`` uint8."""
     if cache.device != device:
         raise ValueError(f'{name} must be on device {device}, got {cache.device}.')
     c = cache

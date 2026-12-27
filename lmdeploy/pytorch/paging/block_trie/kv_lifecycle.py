@@ -29,9 +29,10 @@ class KVBlockLifecycle:
     detached, while an unpinned checkpoint must be released first.
     """
 
-    def __init__(self, allocator: LogicalAllocator, state_checkpoints: StateCheckpointLifecycle):
+    def __init__(self, allocator: LogicalAllocator, state_checkpoints: StateCheckpointLifecycle, hot_swa=None):
         self.allocator = allocator
         self.state_checkpoints = state_checkpoints
+        self.hot_swa = hot_swa
         self.leaves: set[Node] = set()
 
     def begin_path_extension(self, node: Node):
@@ -77,7 +78,7 @@ class KVBlockLifecycle:
             if not self._is_leaf_eviction_candidate(leaf):
                 self.leaves.discard(leaf)
                 continue
-            if self.state_checkpoints.is_pinned(leaf):
+            if self.state_checkpoints.is_pinned(leaf) or (self.hot_swa and self.hot_swa.index.is_pinned(leaf)):
                 continue
             if int(self.allocator.get_ref_count(leaf.block_id)) != 1:
                 continue
@@ -87,6 +88,8 @@ class KVBlockLifecycle:
 
         evicted_blocks.append(leaf.block_id)
         self.state_checkpoints.release_checkpoint(leaf)
+        if self.hot_swa is not None:
+            self.hot_swa.index.discard(leaf)
         parent = leaf.parent
         if parent is not None:
             leaf.detach_leaf()

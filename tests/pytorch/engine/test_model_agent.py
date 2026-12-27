@@ -2583,7 +2583,8 @@ class TestCheckpointEngineWeightUpdate:
             reason = 'received no tensors' if fail in ('no-callback', 'empty-bucket') else f'injected {fail} failure'
             assert not success and reason in message
             assert not agent.can_reuse_weight_version(version)
-            assert extra['weight_version'] == 'previous' and not agent.can_reuse_weight_version('previous')
+            assert extra['weight_version'] == 'previous'
+            assert agent.can_reuse_weight_version('previous') == (fail in ('no-callback', 'empty-bucket'))
             assert ('module_update_weights' in events) == (fail == 'graph')
             return
         if store:
@@ -3014,7 +3015,7 @@ def test_checkpoint_engine_final_extraction_failure_never_commits(monkeypatch, g
     assert events.count(('load_weights', ['weight'])) == int(good_first)
     assert 'module_update_weights' not in events
     assert extra['weight_version'] == 'v1'
-    assert not agent.can_reuse_weight_version('v1') and not agent.can_reuse_weight_version('v2')
+    assert agent.can_reuse_weight_version('v1') == (not good_first) and not agent.can_reuse_weight_version('v2')
 
 
 def test_update_params_waits_ipc_event_before_clone_and_refreshes_graphs(monkeypatch):

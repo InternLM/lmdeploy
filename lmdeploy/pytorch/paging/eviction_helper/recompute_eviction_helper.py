@@ -36,9 +36,11 @@ class RecomputeEvictionHelper:
         seq: SchedulerSequence,
         evictable_seqs: Iterable[SchedulerSequence],
         prealloc_size: int,
+        *,
+        require_runtime_state: bool = True,
     ) -> bool:
-        """Try to reclaim enough paging capacity for one sequence."""
-        if self._is_ssm:
+        """Admit KV alone for block-only loads, KV and runtime state for model work."""
+        if self._is_ssm and require_runtime_state:
             return self._try_make_ssm_capacity(
                 seq,
                 evictable_seqs,

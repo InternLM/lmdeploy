@@ -102,7 +102,8 @@ class Scheduler:
         seq_meta.enable_mooncake_store = cache_config.use_mooncake_store
         seq_meta.prefill_save_alignment = (
             cache_config.prefill_save_alignment
-            if self.is_ssm and (cache_config.enable_prefix_caching or cache_config.num_store_state_caches) else 0)
+            if cache_config.has_store_checkpoints
+            and (cache_config.enable_prefix_caching or cache_config.num_store_state_caches) else 0)
         seq_meta.prefill_save_last_only = bool(seq_meta.prefill_save_alignment) and cache_config.prefill_save_last_only
         seq_meta.prefix_cache_decode_save_first = cache_config.prefix_cache_decode_save_first
         seq_meta.prefix_cache_decode_state_interval = cache_config.prefix_cache_decode_state_interval
@@ -146,13 +147,16 @@ class Scheduler:
         self.block_trie = BlockTrie(allocator=self.block_manager.allocator,
                                    block_size=scheduler_block_size,
                                    enabled=self.cache_config.enable_prefix_caching,
+                                   cache_config=cache_config,
                                    preserve_writable_blocks=bool(cache_config.num_store_state_caches),
                                    checkpoint_state_manager=checkpoint_state_manager)
+        self.hot_swa = self.block_trie.hot_swa
         self.sequence_lifecycle = SequenceLifecycle(
             seq_manager=self.seq_manager,
             block_manager=self.block_manager,
             state_manager=self.state_manager,
             state_checkpoints=self.block_trie.state_checkpoints,
+            hot_swa=self.hot_swa,
             prefix_cache_enabled=self.block_trie.enabled,
             is_ssm=self.is_ssm,
             connector=kv_connector,
@@ -166,7 +170,8 @@ class Scheduler:
             block_manager=self.block_manager,
             block_trie=self.block_trie,
             sessions=self.sessions,
-            state_manager=self.state_manager if self.is_ssm else None,
+            state_manager=self.state_manager if cache_config.has_store_checkpoints else None,
+            cache_config=cache_config,
         )
         self.eviction_helper = build_eviction_helper(
             self.scheduler_config.eviction_type,
@@ -219,6 +224,9 @@ class Scheduler:
         self.kv_load_coordinator.shutdown()
         self.decode_checkpoints.clear()
         self.kv_save_coordinator.clear()
+        hot_swa = getattr(self, 'hot_swa', None)
+        if hot_swa is not None:
+            hot_swa.clear()
         if not compact and connector is not None:
             connector.shutdown()
 
@@ -465,6 +473,17 @@ class Scheduler:
             valid_mask[idx] = False
         return valid_mask
 
+    def finish_swa(self, seq: SchedulerSequence) -> None:
+        """Queue short-lived local state and durable owner KV independently of each other."""
+        if self.cache_config.swa_alignment and seq.prefix_cache.release_interrupted_swa(seq):
+            return
+        if self.hot_swa is not None:
+            self.hot_swa.finish(seq)
+        config = self.cache_config
+        if (config.bounded_swa and self.kv_connector is not None and config.use_mooncake_store
+                and config.kv_transfer_config.is_kv_producer):
+            self.decode_checkpoints.save_owner_blocks(seq)
+
     def stop_session(self, session_id: int):
         """Stop session.
 
@@ -484,6 +503,7 @@ class Scheduler:
                 continue
             if self.kv_load_coordinator.defer_stop_if_loading(seq):
                 continue
+            self.finish_swa(seq)
             seq.state.stop()
 
     def end_session(self, session_id: int):
@@ -507,6 +527,7 @@ class Scheduler:
             if self.kv_load_coordinator.defer_end_if_loading(seq):
                 continue
             # stop session so it won't get scheduled again
+            self.finish_swa(seq)
             seq.state.stop()
             session.end_sequence(seq)
         if not session.sequences:
@@ -523,6 +544,7 @@ class Scheduler:
             or self.has_waiting()
             or self.has_remote_loading()
             or self.has_migration_done()
+            or bool(getattr(self, 'hot_swa', None) and self.hot_swa.pending)
             or self.kv_save_coordinator.has_pending()
         )
 
@@ -630,6 +652,9 @@ class Scheduler:
         if self.kv_connector is not None:
             self.kv_connector.finish_transfers_after_worker_drain()
         self.kv_save_coordinator.clear()
+        hot_swa = getattr(self, 'hot_swa', None)
+        if hot_swa is not None:
+            hot_swa.clear()
 
     def reset_cache_after_worker_drain(self) -> None:
         """Invalidate local cache identity after sleep discards worker storage.
@@ -681,6 +706,7 @@ class Scheduler:
             # request reclaims them through the eviction helper.
             if self.block_trie.enabled or self.kv_connector is not None:
                 seq.prefix_cache.suppress_match_stats = True
+            self.finish_swa(seq)
             self.kv_load_coordinator.release_tracking(seq)
             seq.state.evict()
 

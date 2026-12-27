@@ -25,7 +25,7 @@ Decode & multi-token verify dispatch:
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
 import torch
@@ -51,6 +51,14 @@ from lmdeploy.pytorch.backends.cuda.attention.v4 import (
 )
 from lmdeploy.pytorch.backends.cuda.attention.v4_utils import build_prefill_token_meta
 from lmdeploy.pytorch.backends.indexer import V4IndexerOutput
+from lmdeploy.pytorch.consts import (
+    V4_PACKED_TOKEN_DIM,
+    V41_BLOCK_SIZE,
+    V41_PAD_SLOT_ID,
+    V41_SWA_RING_CAPACITY,
+    V41_WINDOW_KV_CACHE_NAME,
+    V41_WINDOW_SIZE,
+)
 from lmdeploy.pytorch.kernels.cuda.v4_sparse_indices import (
     build_decode_compressed_sparse_indices,
     build_decode_prefix_compressed_sparse_indices,
@@ -125,6 +133,7 @@ class V41AttentionMetadata(V4AttentionMetadata):
     prefill_shared: _V4PrefillSharedMeta | None = None
     ratio_meta: dict[int, _V4RatioMeta] = field(default_factory=dict)
     kv_floor: torch.Tensor | None = None
+    write_floor: torch.Tensor | None = None
     sum_q_seqlen: int | None = None
     decode_ones: torch.Tensor | None = None
     decode_zeros: torch.Tensor | None = None
@@ -154,10 +163,12 @@ class V41AttentionMetadata(V4AttentionMetadata):
         cls,
         attn_metadata,
         step_ctx,
-        window_size: int = 128,
+        window_size: int = V41_WINDOW_SIZE,
         slot: torch.Tensor | None = None,
         *,
         ring_storage_capacity: int | None = None,
+        kv_floor: torch.Tensor | None = None,
+        write_floor: torch.Tensor | None = None,
         bidirectional: bool = False,
         window_snapshot_fn: Callable[[torch.Tensor, torch.Tensor, V41AttentionMetadata], None] | None = None,
         total_tokens: int | None = None,
@@ -180,9 +191,37 @@ class V41AttentionMetadata(V4AttentionMetadata):
         bsz = kv_seqlens.numel()
         device = kv_seqlens.device
         block_offsets = attn_metadata.block_offsets
-        ring_cap = window_size if ring_storage_capacity is None else int(ring_storage_capacity)
+        if ring_storage_capacity is None:
+            caches = getattr(step_ctx, 'named_state_caches', None)
+            if caches is None or (isinstance(caches, Mapping) and V41_WINDOW_KV_CACHE_NAME not in caches):
+                window = None
+            elif hasattr(caches, 'layer'):
+                window = caches.layer(V41_WINDOW_KV_CACHE_NAME, 0)
+            else:
+                window = caches[V41_WINDOW_KV_CACHE_NAME]
+            if window is not None:
+                ring_storage_capacity = window.size(-2)  # [L, S, R, 584] or [S, R, 584]
+            else:
+                ring_storage_capacity = V41_SWA_RING_CAPACITY if window_size == V41_WINDOW_SIZE else window_size
+        ring_cap = int(ring_storage_capacity)
         if window_size > 0 and ring_cap < window_size:
             raise ValueError(f'ring_storage_capacity ({ring_cap}) must be >= window_size ({window_size}).')
+
+        if kv_floor is None:
+            kv_floor = getattr(step_ctx, 'swa_kv_floor', None)
+            if kv_floor is None:
+                kv_floor = getattr(step_ctx, 'kv_floor', None)
+        if write_floor is None:
+            write_floor = getattr(step_ctx, 'swa_write_floor', None)
+            if write_floor is None:
+                write_floor = getattr(step_ctx, 'write_floor', None)
+        for name, floor in (('kv_floor', kv_floor), ('write_floor', write_floor)):
+            if floor is not None and (floor.shape != (bsz,) or floor.dtype not in (torch.int32, torch.int64)):
+                raise ValueError(f'{name} must be an int32/int64 tensor of shape ({bsz},).')
+        if kv_floor is not None:
+            kv_floor = kv_floor.to(device=device, dtype=torch.long).clamp_min(0).contiguous()
+        if write_floor is not None:
+            write_floor = write_floor.to(device=device).contiguous()
 
         q_seqlens = attn_metadata.q_seqlens
         q_seqlens_was_none = q_seqlens is None
@@ -192,7 +231,20 @@ class V41AttentionMetadata(V4AttentionMetadata):
             q_seqlens = torch.ones_like(kv_seqlens)
 
         cu_q_seqlens = attn_metadata.cu_seqlens_q
-        sum_q_seqlen = int(total_tokens) if total_tokens is not None else getattr(step_ctx, 'sum_q_seqlen', None)
+        explicit_total_tokens = int(total_tokens) if total_tokens is not None else None
+        sum_q_seqlen = explicit_total_tokens if explicit_total_tokens is not None else getattr(step_ctx, 'sum_q_seqlen', None)
+        if not is_decoding and total_tokens is None:
+            # sum_q_seqlen alone may be an allocation bound, not the packed size.
+            ids = getattr(step_ctx, 'input_ids', None)
+            if ids is not None:
+                total_tokens = ids.numel()
+            elif cu_q_seqlens is not None:
+                total_tokens = int(cu_q_seqlens[-1])
+            else:
+                total_tokens = int(q_seqlens.sum())
+            if sum_q_seqlen is not None and sum_q_seqlen < total_tokens:
+                raise ValueError(f'Inconsistent sum_q_seqlen={sum_q_seqlen} < actual token count {total_tokens}')
+            sum_q_seqlen = total_tokens
 
         if is_decoding:
             max_kv_seqlen = block_offsets.size(1) * block_size
@@ -208,6 +260,14 @@ class V41AttentionMetadata(V4AttentionMetadata):
                 max_q_seqlen = int(q_seqlens.max().item()) if bsz > 0 else 0
 
             is_single = (max_q_seqlen <= 1) and not bidirectional
+            if slot is not None:
+                # A prefetched verify may include already stopped rows. Keep
+                # the table readable while suppressing all owner writes.
+                if write_floor is None:
+                    write_floor = torch.zeros_like(slot)
+                    write_floor.masked_fill_(slot < 0, torch.iinfo(slot.dtype).max)
+                else:
+                    write_floor = write_floor.masked_fill(slot < 0, torch.iinfo(write_floor.dtype).max)
             if cu_q_seqlens is None:
                 if is_single and q_seqlens_was_none:
                     cu_q_seqlens = torch.arange(bsz + 1, dtype=torch.int32, device=device)
@@ -236,6 +296,14 @@ class V41AttentionMetadata(V4AttentionMetadata):
                 cu_q_seqlens = torch.zeros(bsz + 1, dtype=torch.int32, device=device)
                 if bsz > 0:
                     torch.cumsum(q_seqlens.to(torch.int32), dim=0, out=cu_q_seqlens[1:])
+            if explicit_total_tokens is not None:
+                if cu_q_seqlens.is_cuda:
+                    if not torch.cuda.is_current_stream_capturing():
+                        torch._assert_async(cu_q_seqlens[-1] == explicit_total_tokens,
+                                            'Inconsistent total_tokens vs cu_q_seqlens[-1]')
+                elif int(cu_q_seqlens[-1]) != explicit_total_tokens:
+                    raise ValueError(
+                        f'Inconsistent total_tokens={explicit_total_tokens} != cu_q_seqlens[-1]={int(cu_q_seqlens[-1])}')
             max_kv_seqlen = step_ctx.max_kv_seqlen
             if max_kv_seqlen is None:
                 max_kv_seqlen = int(kv_seqlens.max().item()) if bsz > 0 else 0
@@ -247,6 +315,21 @@ class V41AttentionMetadata(V4AttentionMetadata):
                 sum_kv_seqlen = int(kv_seqlens.sum().item()) if bsz > 0 else 0
 
         start_pos = (kv_seqlens.to(torch.long) - q_seqlens.to(torch.long)).clamp_min(0)
+        if write_floor is not None and not is_decoding and not getattr(step_ctx, 'is_dummy', False):
+            # Validate once before launching any owner layer. Non-final chunks
+            # may end inside the immutable prefix, even exactly at its end.
+            active = q_seqlens > 0
+            if slot is not None:
+                active = active & (slot >= 0)
+            if not getattr(step_ctx, 'is_chunk', False) or getattr(step_ctx, 'is_last_chunk', False):
+                torch._assert_async(((~active) | (kv_seqlens > write_floor)).all(),
+                                    'Final prefill must extend beyond write_floor.')
+            if kv_floor is not None:
+                # An even replay start keeps the first r2 pair wholly in this
+                # chunk. Later chunks may start odd and use the runtime state.
+                first = active & (start_pos == kv_floor) & (start_pos < write_floor)
+                torch._assert_async(((~first) | (((start_pos | write_floor) & 1) == 0)).all(),
+                                    'Ratio-2 replay requires even start_pos and write_floor.')
         meta = cls(
             is_decoding=is_decoding,
             block_offsets=block_offsets,
@@ -261,6 +344,8 @@ class V41AttentionMetadata(V4AttentionMetadata):
             start_pos=start_pos,
             sum_q_seqlen=sum_q_seqlen,
             ring_storage_capacity=ring_cap,
+            kv_floor=kv_floor,
+            write_floor=write_floor,
             bidirectional=bool(bidirectional),
             window_snapshot_fn=window_snapshot_fn,
         )
@@ -272,7 +357,8 @@ class V41AttentionMetadata(V4AttentionMetadata):
                 else:
                     cls._precompute_decode(meta, window_size, slot, ring_cap)
             else:
-                cls._precompute_prefill(meta, window_size, slot.to(torch.long))
+                cls._precompute_prefill(meta, window_size, slot.to(torch.long), kv_floor=kv_floor,
+                                        sum_uncompressed_kv=getattr(step_ctx, 'swa_sum_uncompressed_kv', None))
         return meta
 
     @classmethod
@@ -282,10 +368,11 @@ class V41AttentionMetadata(V4AttentionMetadata):
         kept_q_seqlens: torch.Tensor,
         kv_floor: torch.Tensor,
         slot: torch.Tensor,
-        window_size: int = 128,
+        window_size: int = V41_WINDOW_SIZE,
         *,
         max_q_seqlen: int | None = None,
         sum_uncompressed_kv: int | None = None,
+        sum_q_seqlen: int | None = None,
     ) -> V41AttentionMetadata:
         """Build trimmed prefill metadata for decoder SWA bounded replay.
 
@@ -306,8 +393,13 @@ class V41AttentionMetadata(V4AttentionMetadata):
         if kept_q.numel() != bsz:
             raise ValueError(f'kept_q_seqlens length {kept_q.numel()} != batch size {bsz}.')
         kv_floor_t = kv_floor.to(device=device, dtype=torch.long).clamp_min(0).contiguous()
-        if kv_floor_t.numel() != bsz:
-            raise ValueError(f'kv_floor length {kv_floor_t.numel()} != batch size {bsz}.')
+        if kv_floor_t.shape != (bsz,):
+            raise ValueError(f'kv_floor must be a vector of length {bsz}.')
+
+        # Trimming can only raise the existing read floor. In a ragged batch
+        # an untrimmed row may still be replaying without a restored ring.
+        if meta.kv_floor is not None:
+            kv_floor_t = torch.maximum(kv_floor_t, meta.kv_floor)
 
         cu_q = torch.zeros(bsz + 1, dtype=torch.int32, device=device)
         if bsz > 0:
@@ -327,8 +419,10 @@ class V41AttentionMetadata(V4AttentionMetadata):
             block_size=meta.block_size,
             sum_kv_seqlen=meta.sum_kv_seqlen,
             cu_seqlens_k=meta.cu_seqlens_k,
+            sum_q_seqlen=sum_q_seqlen,
             start_pos=start_pos,
             ring_storage_capacity=meta.ring_storage_capacity,
+            write_floor=meta.write_floor,
             window_snapshot_fn=meta.window_snapshot_fn,
         )
         cls._precompute_prefill(
@@ -508,8 +602,8 @@ class V41AttentionMetadata(V4AttentionMetadata):
             if total_tokens > 0:
                 tok_slot = slot.index_select(0, token_seq).to(torch.int32)
                 tok_abs = start_pos.index_select(0, token_seq) + token_pos
-                write_slot = torch.where(is_padded_token, -1, tok_slot)
-                write_pos = torch.where(is_padded_token, -1, torch.remainder(tok_abs, ring_cap).to(torch.int32))
+                write_slot = torch.where(is_padded_token, V41_PAD_SLOT_ID, tok_slot)
+                write_pos = torch.where(is_padded_token, V41_PAD_SLOT_ID, (tok_abs % ring_cap).to(torch.int32))
             else:
                 write_slot = attn_write_slot
                 write_pos = attn_write_pos
@@ -586,9 +680,8 @@ class V41AttentionMetadata(V4AttentionMetadata):
         ring_cap = meta.ring_storage_capacity or window_size
 
         if kv_floor is not None:
-            kv_floor_l = kv_floor.to(device=device, dtype=torch.long).clamp_min(0).contiguous()
-            prev_window_lens = (start_pos - kv_floor_l).clamp(min=0, max=window_size)
-            meta.kv_floor = kv_floor_l
+            prev_window_lens = (start_pos - kv_floor).clamp(min=0, max=window_size)
+            meta.kv_floor = kv_floor
         else:
             prev_window_lens = start_pos.clamp(max=window_size)
             meta.kv_floor = None
@@ -601,7 +694,7 @@ class V41AttentionMetadata(V4AttentionMetadata):
         max_unkv = min(window_size, max_kv) + max_q
 
         if bsz > 0 and max_q > 0:
-            token_meta = build_prefill_token_meta(q_seqlens, meta.cu_q_seqlens)
+            token_meta = build_prefill_token_meta(q_seqlens, meta.cu_q_seqlens, total_tokens=meta.sum_q_seqlen)
             token_seq = token_meta.seq_id.to(torch.long)
             token_pos = token_meta.token_pos.to(torch.long)
         else:
@@ -614,8 +707,6 @@ class V41AttentionMetadata(V4AttentionMetadata):
 
         if sum_uncompressed_kv is not None:
             sum_uncomp = min(sum_kv, max(int(sum_uncompressed_kv), 0))
-        elif kv_floor is not None:
-            sum_uncomp = int(uncompressed_kv_lens.sum().item()) if bsz > 0 else 0
         else:
             sum_uncomp = min(sum_kv, actual_q + bsz * window_size)
 
@@ -679,7 +770,7 @@ class V41AttentionMetadata(V4AttentionMetadata):
             invalid = (token_slot < 0) | (token_abs_pos < cutoff_pos)
             meta.prefill_window = _V4PrefillWindowMeta(
                 slot=token_slot,
-                ring_pos=torch.where(invalid, -1, ring_pos),
+                ring_pos=torch.where(invalid, V41_PAD_SLOT_ID, ring_pos),
             )
         else:
             meta.prefill_window = _V4PrefillWindowMeta(
@@ -803,7 +894,7 @@ class V41AttentionRunner:
         self,
         head_dim: int = 512,
         scale: float = 512**-0.5,
-        window_size: int = 128,
+        window_size: int = V41_WINDOW_SIZE,
         compress_ratio: int = 0,
     ) -> None:
         if compress_ratio not in (0, 1, 2):
@@ -1387,6 +1478,9 @@ class V41AttentionRunner:
         extra_kv_lens: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run DeepSeek-V4.1 sparse attention, returning ``[1, T, H, D]``."""
+        if meta.ring_storage_capacity is not None and window_state_fp8.size(1) != meta.ring_storage_capacity:
+            raise ValueError(f'Window cache has {window_state_fp8.size(1)} rows but attention indices '
+                             f'were built for ring_storage_capacity={meta.ring_storage_capacity}.')
         if attn_sink.dtype != torch.float32:
             attn_sink = attn_sink.to(torch.float32)
         if not attn_sink.is_contiguous():
@@ -1440,8 +1534,8 @@ def warmup_v41_attn_kernels(
     device: torch.device | str | int | None = None,
     *,
     heads: int | tuple[int, ...] = (8, ),
-    window_size: int = 128,
-    block_size: int = 64,
+    window_size: int = V41_WINDOW_SIZE,
+    block_size: int = V41_BLOCK_SIZE,
     index_topk: int = 512,
     candidate_topk_blocks: int = 2048,
     candidate_block_size: int = 8,
@@ -1531,7 +1625,8 @@ def warmup_v41_attn_kernels(
                     torch.zeros((h0, ), dtype=torch.float32, device=dev),
                 )
 
-            win_fp8 = torch.zeros((2, window_size, 584), dtype=torch.float8_e4m3fn, device=dev)
+            ring_cap = V41_SWA_RING_CAPACITY if window_size == V41_WINDOW_SIZE else window_size
+            win_fp8 = torch.zeros((2, ring_cap, V4_PACKED_TOKEN_DIM), dtype=torch.float8_e4m3fn, device=dev)
             kv_tok = torch.zeros((4, 512), dtype=torch.bfloat16, device=dev)
             slot_4 = torch.zeros((4, ), dtype=torch.long, device=dev)
             pos_4 = torch.arange(4, dtype=torch.long, device=dev)
@@ -1560,18 +1655,20 @@ def warmup_v41_attn_kernels(
             c2_compress_and_update_state(
                 kv_f32[:1], kv_f32[:1], c2_state, slot_1, _WarmMeta(True, cu_q_dec, kv_len_dec, 1))
 
+            write_floor = torch.zeros((1,), dtype=torch.int32, device=dev)
             for ratio in (1, 2):
                 epb = block_size // ratio
-                comp_fp8 = torch.zeros((2, epb, 584), dtype=torch.float8_e4m3fn, device=dev)
+                comp_fp8 = torch.zeros((2, epb, V4_PACKED_TOKEN_DIM), dtype=torch.float8_e4m3fn, device=dev)
                 idx_cache = torch.zeros((2, epb, 1, 132), dtype=torch.uint8, device=dev)
                 k_vals, k_scales = _get_v4_packed_index_cache_views(idx_cache, 128)
                 idx_k_bf16 = torch.zeros((4, 128), dtype=torch.bfloat16, device=dev)
-                fill_compressed_kv(kv_tok, None, cu_q_pre, kv_len_4, bo_1, ratio, block_size, 4,
-                                   fp8_cache=comp_fp8, is_decoding=False)
+                for floor in (None, write_floor):
+                    fill_compressed_kv(kv_tok, None, cu_q_pre, kv_len_4, bo_1, ratio, block_size, 4,
+                                       fp8_cache=comp_fp8, is_decoding=False, write_floor=floor)
+                    fill_compressed_kv(idx_k_bf16, k_vals, cu_q_pre, kv_len_4, bo_1, ratio, block_size, 4,
+                                       kv_scale_cache=k_scales, is_decoding=False, write_floor=floor)
                 fill_compressed_kv(kv_tok[:1], None, cu_q_dec, kv_len_dec, bo_1, ratio, block_size, 1,
                                    fp8_cache=comp_fp8, is_decoding=True)
-                fill_compressed_kv(idx_k_bf16, k_vals, cu_q_pre, kv_len_4, bo_1, ratio, block_size, 4,
-                                   kv_scale_cache=k_scales, is_decoding=False)
                 fill_compressed_kv(idx_k_bf16[:1], k_vals, cu_q_dec, kv_len_dec, bo_1, ratio, block_size, 1,
                                    kv_scale_cache=k_scales, is_decoding=True)
                 flatten_v4_kv(
@@ -1597,7 +1694,7 @@ def warmup_v41_attn_kernels(
             build_prefill_sparse_indices(start_0, kv_len_4, tok_seq, tok_pos, cu_k_pre, unkv_l,
                                          window_size, 0, compress_topk=None, compress_width=0)
             build_decode_window_sparse_indices(kv_len_dec, start_0, torch.zeros((1, ), dtype=torch.bool, device=dev),
-                                               window_size)
+                                               window_size, ring_capacity=ring_cap)
             build_decode_compressed_sparse_indices(ctopk[:1].unsqueeze(1), bo_1, block_size, 1)
             build_decode_compressed_sparse_indices(ctopk[:1].unsqueeze(1), bo_1, block_size, 2)
             build_decode_prefix_compressed_sparse_indices(torch.tensor([2], dtype=torch.int32, device=dev),
@@ -1605,7 +1702,7 @@ def warmup_v41_attn_kernels(
             build_decode_prefix_compressed_sparse_indices(torch.tensor([2], dtype=torch.int32, device=dev),
                                                           bo_1, block_size, 2)
             build_decode_verify_window_sparse_indices(
-                tok_seq[:2], tok_pos[:2], slot_1.expand(2), window_size, window_size)
+                kv_len_4, start_0, q_len_4, tok_seq, tok_pos, slot_1, window_size, ring_capacity=ring_cap)
             build_decode_verify_compressed_sparse_indices(ctopk[:2], bo_1, tok_seq[:2], block_size, 1)
             build_decode_verify_compressed_sparse_indices(ctopk[:2], bo_1, tok_seq[:2], block_size, 2)
             build_decode_verify_prefix_compressed_sparse_indices(

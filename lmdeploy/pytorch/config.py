@@ -204,6 +204,7 @@ class CacheConfig:
     enable_replayssm: bool = False
     replayssm_buffer_len: int = 16
     states_shapes: list[tuple] = field(default_factory=list)
+    store_state_specs: tuple['StateCacheSpec', ...] | None = None
 
     # reserved blocks for dummy inputs, init to 0 for unit test.
     num_reserved_gpu_blocks: int = 0
@@ -213,6 +214,37 @@ class CacheConfig:
     migration_backend: MigrationBackend = MigrationBackend.DLSlime
     kv_transfer_config: KVTransferConfig | None = None
     requires_single_prefill: bool = False
+    swa_recovery_policy: Literal['hot_swa_plus_bounded_replay', 'always_bounded_replay', 'exact'] | None = None
+    encoder_swa_bounded_replay: Literal['off', 'mask', 'compact'] | None = None
+    decoder_swa_bounded_replay: Literal['off', 'mask', 'compact'] | None = None
+    hot_swa_pool_backend: Literal['host', 'hbm'] | None = None
+    hot_swa_pool_slots: int | None = None
+    hot_swa_ttl_sec: float = 180.0
+    swa_alignment: int = 0
+    swa_window_size: int = 0
+    swa_require_exact: bool = False
+    swa_allow_approx_in_exact: bool = False
+    hot_swa_layers: int = 0
+
+    @property
+    def bounded_swa(self) -> bool:
+        return self.swa_alignment > 0 and self.swa_recovery_policy in (
+            'hot_swa_plus_bounded_replay', 'always_bounded_replay')
+
+    @property
+    def hot_swa_enabled(self) -> bool:
+        return (self.bounded_swa and self.enable_prefix_caching
+                and self.swa_recovery_policy == 'hot_swa_plus_bounded_replay' and bool(self.hot_swa_pool_slots))
+
+    def bind_store_state_specs(self, specs):
+        """Resolve the intersection of resumable and transferable named state."""
+        self.store_state_specs = tuple(spec for spec in specs if spec.prefix_checkpoint and spec.store_cacheable)
+
+    @property
+    def has_store_checkpoints(self) -> bool:
+        if self.store_state_specs is not None:
+            return bool(self.store_state_specs)
+        return bool(self.states_shapes) and not self.bounded_swa
 
     def __post_init__(self):
         """Post init."""
@@ -249,7 +281,7 @@ class CacheConfig:
     def num_store_state_caches(self) -> int:
         """Reserved tail slots, excluded from runtime and local APC
         allocation."""
-        if self.states_shapes and self.use_mooncake_store and self.kv_transfer_config.is_kv_producer:
+        if self.has_store_checkpoints and self.use_mooncake_store and self.kv_transfer_config.is_kv_producer:
             return self.mooncake_state_save_slots
         return 0
 
@@ -278,7 +310,7 @@ class CacheConfig:
     def validate_decode_store_layout(self) -> None:
         """Check the requested policy after the model's state layout is
         resolved."""
-        if self.prefix_cache_decode_store_last_only and self.compact_state_capacity is None:
+        if self.prefix_cache_decode_store_last_only and self.compact_state_capacity is None and not self.bounded_swa:
             raise ValueError('--prefix-cache-decode-store-last-only requires the compact state layout. '
                              'Remove this option for the legacy layout.')
 
@@ -293,8 +325,15 @@ class CacheConfig:
     @property
     def enable_decode_checkpoints(self) -> bool:
         """Whether an SSM cache owner can save accepted decode states."""
-        return bool(self.states_shapes and (self.enable_prefix_caching or self.num_store_state_caches)
+        return bool(self.has_store_checkpoints and (self.enable_prefix_caching or self.num_store_state_caches)
                     and (self.prefix_cache_decode_save_first or self.prefix_cache_decode_state_interval))
+
+    @property
+    def lookup_alignment(self) -> int:
+        """Reusable Store boundaries can be coarser than individual KV pages."""
+        if self.has_store_checkpoints:
+            return self.state_lookup_alignment
+        return self.swa_alignment if self.swa_alignment > 0 else self.block_size
 
     @property
     def state_lookup_alignment(self) -> int:
@@ -704,6 +743,11 @@ class ModelConfig:
 
     # Number of contiguous TP ranks that own the same logical KV-head shard.
     num_replicate_key_value_heads: int = 1
+
+    # Raw token lookback requested for prefill history seeding.
+    engram_prefix_lookback: int = 0
+    engram_prefix_pad_id: int = 0
+    swa_alignment: int = 0
 
     @property
     def use_mla_fp8_cache(self):

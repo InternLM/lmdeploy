@@ -210,6 +210,7 @@ class ModelInputsDelta:
     ssm_state_ids: torch.Tensor | None = None
     # One-forward AR checkpoint destination in post-reindex order; -1 uses the bank.
     ssm_checkpoint_state_ids: torch.Tensor | None = None
+    may_cross_swa_boundary: bool = False
 
     def __post_init__(self):
         ids = self.ssm_checkpoint_state_ids
@@ -303,6 +304,25 @@ class ModelInputs:
     ssm_prefill_meta: SSMPrefillMetadata | None = None
     # -1 keeps the cursor, 0 resets to zero state, >0 reads a checkpoint.
     ssm_source_state_ids: torch.Tensor | None = None
+    may_cross_swa_boundary: bool = True
+    # False for zero-generation prefill batches so worker step_inputs stays aligned with host running_seqs.
+    merge_into_decode: bool = True
+    # Prefill only. Prefix IDs and image flags are right-aligned [B, lookback].
+    engram_prefix_ids: torch.Tensor | None = None
+    engram_prefix_len: torch.Tensor | None = None
+    engram_prefix_image_mask: torch.Tensor | None = None
+    swa_kv_floor: torch.Tensor | None = None
+    swa_write_floor: torch.Tensor | None = None
+    swa_attach_pos: torch.Tensor | None = None
+    swa_decoder_start: torch.Tensor | None = None
+    swa_skip_lengths: tuple[int, ...] | None = None
+    swa_force_exact: bool = False
+    swa_seed_replica: bool = False
+    swa_seed_pos: torch.Tensor | None = None
+    swa_sum_uncompressed_kv: int | None = None
+    swa_q_lengths: tuple[int, ...] | None = None
+    swa_start_pos: tuple[int, ...] | None = None
+    swa_save_offsets: tuple[int, ...] | None = None
 
     def __post_init__(self):
         ids = self.ssm_source_state_ids
@@ -313,6 +333,7 @@ class ModelInputs:
              input_ids: torch.Tensor,
              step_seqlens: torch.Tensor = None,
              *,
+             next_q_seqlen: int | None = None,
              ssm_state_cursor: 'SSMStateCursor | None' = None):
         """Update input ids."""
         assert self.is_decoding
@@ -324,19 +345,30 @@ class ModelInputs:
 
         mrope_pos_ids = self.mrope_pos_ids
         if mrope_pos_ids is not None:
-            mrope_pos_ids = mrope_pos_ids.unflatten(1, (-1, self.max_q_seqlen)) + step_seqlens[None, :, None]
-            mrope_pos_ids = mrope_pos_ids.flatten(1, 2)
+            if next_q_seqlen is not None and mrope_pos_ids.size(1) != self.seq_length.numel() * next_q_seqlen:
+                starts = self.seq_length.cumsum(0) - self.seq_length
+                base = mrope_pos_ids.index_select(1, starts.clamp_max(mrope_pos_ids.size(1) - 1))
+                offsets = torch.arange(next_q_seqlen, device=base.device, dtype=base.dtype)
+                mrope_pos_ids = base[:, :, None] + offsets
+            else:
+                mrope_pos_ids = mrope_pos_ids.unflatten(1, (-1, self.max_q_seqlen))
+            mrope_pos_ids = (mrope_pos_ids + step_seqlens[None, :, None]).flatten(1, 2)
 
         ssm_state_meta = self.ssm_state_meta
         if ssm_state_meta is not None:
             if ssm_state_cursor is None:
                 raise ValueError('Compact state advancement requires the worker cursor.')
             ssm_state_meta = ssm_state_cursor.advance(ssm_state_meta, self.state_offsets, step_seqlens)
+        # A packed AV verify can be shorter than the rectangular next step.
+        width = self.max_q_seqlen if next_q_seqlen is None else next_q_seqlen
+        next_lengths = self.seq_length if next_q_seqlen is None else torch.full_like(self.seq_length, width)
         return self.clone(
             input_ids=input_ids,
+            seq_length=next_lengths,
+            max_q_seqlen=width,
             history_lengths=self.history_lengths + step_seqlens,
-            max_kv_seqlen=self.max_kv_seqlen + self.max_q_seqlen,
-            sum_kv_seqlen=self.sum_kv_seqlen + self.max_q_seqlen * self.seq_length.numel(),
+            max_kv_seqlen=self.max_kv_seqlen + width,
+            sum_kv_seqlen=self.sum_kv_seqlen + width * self.seq_length.numel(),
             logits_indices=None,
             seq_logit_length=None,
             mrope_pos_ids=mrope_pos_ids,
@@ -345,6 +377,21 @@ class ModelInputs:
             ssm_source_state_ids=None,
             state_save_dst_slots=None,
             state_save_offsets=None,
+            engram_prefix_ids=None,
+            engram_prefix_len=None,
+            engram_prefix_image_mask=None,
+            swa_kv_floor=None,
+            swa_write_floor=None,
+            swa_attach_pos=None,
+            swa_decoder_start=None,
+            swa_skip_lengths=None,
+            swa_force_exact=False,
+            swa_seed_replica=False,
+            swa_seed_pos=None,
+            swa_sum_uncompressed_kv=None,
+            swa_q_lengths=None,
+            swa_start_pos=None,
+            swa_save_offsets=None,
         )
 
     @torch.inference_mode()
@@ -461,6 +508,25 @@ class StepContext:
     # unpadded token count. Its address stays fixed while replay values change.
     moe_valid_token_count: torch.Tensor | None = None
 
+    # Prefill only. Prefix IDs and image flags are right-aligned [B, lookback].
+    engram_prefix_ids: torch.Tensor | None = None
+    engram_prefix_len: torch.Tensor | None = None
+    engram_prefix_image_mask: torch.Tensor | None = None
+    swa_kv_floor: torch.Tensor | None = None
+    swa_write_floor: torch.Tensor | None = None
+    swa_attach_pos: torch.Tensor | None = None
+    swa_decoder_start: torch.Tensor | None = None
+    swa_skip_lengths: tuple[int, ...] | None = None
+    swa_force_exact: bool = False
+    swa_seed_replica: bool = False
+    swa_seed_pos: torch.Tensor | None = None
+    swa_sum_uncompressed_kv: int | None = None
+    swa_q_lengths: tuple[int, ...] | None = None
+    swa_start_pos: tuple[int, ...] | None = None
+    swa_save_offsets: tuple[int, ...] | None = None
+
+    swa_replica_buf: torch.Tensor | None = None
+
     @classmethod
     def new(
         cls,
@@ -528,6 +594,21 @@ class StepContext:
             state_offsets=inputs.state_offsets,
             state_save_dst_slots=inputs.state_save_dst_slots,
             state_save_offsets=inputs.state_save_offsets,
+            engram_prefix_ids=inputs.engram_prefix_ids,
+            engram_prefix_len=inputs.engram_prefix_len,
+            engram_prefix_image_mask=inputs.engram_prefix_image_mask,
+            swa_kv_floor=inputs.swa_kv_floor,
+            swa_write_floor=inputs.swa_write_floor,
+            swa_attach_pos=inputs.swa_attach_pos,
+            swa_decoder_start=inputs.swa_decoder_start,
+            swa_skip_lengths=inputs.swa_skip_lengths,
+            swa_force_exact=inputs.swa_force_exact,
+            swa_seed_replica=inputs.swa_seed_replica,
+            swa_seed_pos=inputs.swa_seed_pos,
+            swa_sum_uncompressed_kv=inputs.swa_sum_uncompressed_kv,
+            swa_q_lengths=inputs.swa_q_lengths,
+            swa_start_pos=inputs.swa_start_pos,
+            swa_save_offsets=inputs.swa_save_offsets,
             ssm_state_meta=inputs.ssm_state_meta,
             ssm_prefill_meta=inputs.ssm_prefill_meta,
             target_hidden_states=inputs.target_hidden_states,

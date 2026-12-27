@@ -190,7 +190,7 @@ def _make_step_meta(
         step_ctx,
         window_size=window_size,
         slot=slot,
-        ring_storage_capacity=ring_storage_capacity,
+        ring_storage_capacity=window_size if ring_storage_capacity is None else ring_storage_capacity,
         bidirectional=bidirectional,
         window_snapshot_fn=window_snapshot_fn,
     )
@@ -246,7 +246,7 @@ def _fill_compressed_for_seqs(
 @requires_cute
 @pytest.mark.parametrize('num_heads', [8, 16, 32, 64])
 @pytest.mark.parametrize('has_compressed,epb', [(False, 64), (True, 64), (True, 32)])
-@pytest.mark.parametrize('ring_cap', [128, 136])
+@pytest.mark.parametrize('ring_cap', [128, 136, 144])
 def test_v41_sparse_mla_cute_parity_vs_fp32_ref(num_heads: int, has_compressed: bool, epb: int, ring_cap: int):
     gen = torch.Generator(device='cuda').manual_seed(100 + num_heads + epb + ring_cap)
     tokens = 6
@@ -470,7 +470,7 @@ def test_v41_attention_runner_dispatch_policy(monkeypatch: pytest.MonkeyPatch):
 @requires_sm90
 @pytest.mark.parametrize('num_heads', [8, 16, 64])
 @pytest.mark.parametrize('ratio', [0, 1, 2])
-@pytest.mark.parametrize('ring_cap', [128, 136])
+@pytest.mark.parametrize('ring_cap', [128, 136, 144])
 def test_v41_decode_verify_matches_sequential_1tok_decode(num_heads: int, ratio: int, ring_cap: int):
     """Multi-token verify (both fixed s_q=6 and ragged q_lens, crossing 128 wrap boundary,
     with padded slot=-1) matches sequential 1-token decode."""
@@ -776,7 +776,7 @@ def test_prefill_mandatory_flatten_snapshot_pack_ordering(monkeypatch: pytest.Mo
 
 
 @requires_cuda
-@pytest.mark.parametrize('ring_cap', [128, 136])
+@pytest.mark.parametrize('ring_cap', [128, 136, 144])
 @pytest.mark.parametrize('accepted_all', [0, 1, 2, 3, 4, 5, 6])
 def test_v41_spec_rollback_bitwise_exact_all_three_caches(ring_cap: int, accepted_all: int):
     """Rollback/commit of window_kv_fp8 (split [R*576|R*8] + wrap-around), r2 state,

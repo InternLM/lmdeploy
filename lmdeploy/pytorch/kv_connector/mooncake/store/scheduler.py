@@ -19,6 +19,7 @@ from lmdeploy.pytorch.kv_connector.base import (
     RequestId,
 )
 from lmdeploy.pytorch.long_context import get_last_prefill_save_step, store_grid_points
+from lmdeploy.pytorch.paging.block_trie.hot_swa import bounded_store_step
 from lmdeploy.pytorch.paging.state_manager import StateAllocator
 from lmdeploy.pytorch.prefix_cache_state import StorePrefix, StoreWrite
 from lmdeploy.trace import ENABLED as TRACE_ENABLED
@@ -126,7 +127,7 @@ class MooncakeStoreScheduler:
 
         self._cache_config = cache_config
         self._kv_transfer_config = kv_transfer_config
-        self._is_hybrid = bool(cache_config.states_shapes)
+        self._is_hybrid = cache_config.has_store_checkpoints
         cache_config.validate_decode_store_layout()
         if cache_config.defer_decode_store_save and not cache_config.enable_prefix_caching:
             raise ValueError('--prefix-cache-decode-store-last-only requires --enable-prefix-caching '
@@ -134,6 +135,8 @@ class MooncakeStoreScheduler:
         if self._is_hybrid and cache_config.prefill_save_alignment % cache_config.block_size != 0:
             raise ValueError('prefill_save_alignment must be a multiple of block_size')
         num_snapshots = cache_config.num_store_state_caches
+        if not self._is_hybrid and num_snapshots:
+            raise ValueError('Block-only Store cannot reserve state snapshots.')
         self._state_slots: StateAllocator | None = None
         self._compact_capacity = cache_config.compact_state_capacity
         self._compact_owner: SSMStateManager | None = None
@@ -216,7 +219,8 @@ class MooncakeStoreScheduler:
             if (req_id in client.queries or req_id in self._lookup_plans
                     or req_id in self._pending_loads or req_id in self._inflight_loads):
                 continue
-            token_len, recompute_blocks = self._lookup_range(request, request.num_history_ids)
+            local = max(request.num_history_ids, getattr(request.prefix_cache, 'swa_write_floor', 0))
+            token_len, recompute_blocks = self._lookup_range(request, local)
             if token_len == 0:
                 continue
             hashes = self._get_request_block_hashes(request, req_id, token_len, self._cache_config.block_size)
@@ -251,8 +255,11 @@ class MooncakeStoreScheduler:
         token_len = request.clamp_prefix_cache_match_step(token_len)
         recompute_blocks = max(0, request.prefix_cache.recompute_overlap.recompute_blocks)
         recompute_tokens = recompute_blocks * block_size
-        lookup_alignment = self._cache_config.state_lookup_alignment if self._is_hybrid else block_size
+        lookup_alignment = self._cache_config.lookup_alignment
         max_hit_tokens = max(0, token_len - recompute_tokens) // lookup_alignment * lookup_alignment
+        if self._cache_config.bounded_swa:
+            # Cap the reusable part before adding the draft verification margin.
+            max_hit_tokens = bounded_store_step(request, self._cache_config, max_hit_tokens)
         retry_limit = self._retry_limits.get(int(request.seq_id))
         if retry_limit is not None:
             # Re-run normal lookup and lease the deepest reachable earlier
@@ -281,6 +288,8 @@ class MooncakeStoreScheduler:
         paging aligns the actual load range before calling
         ``update_state_after_alloc``.
         """
+        if self._cache_config.bounded_swa:
+            num_computed_tokens = max(num_computed_tokens, getattr(request.prefix_cache, 'swa_write_floor', 0))
         token_len, recompute_blocks = self._lookup_range(request, num_computed_tokens)
         req_id = int(request.seq_id)
         if token_len == 0:
@@ -289,7 +298,7 @@ class MooncakeStoreScheduler:
             self.cancel_lookup(req_id)
             return 0, False
         block_size = self._cache_config.block_size
-        lookup_alignment = self._cache_config.state_lookup_alignment if self._is_hybrid else block_size
+        lookup_alignment = self._cache_config.lookup_alignment
 
         plan = self._lookup_plans.get(req_id)
         if plan is not None:
@@ -297,6 +306,11 @@ class MooncakeStoreScheduler:
             # that result while it still extends the local prefix. Once local KV
             # catches up, discard the stale plan and lookup the current (possibly
             # longer) request prefix below.
+            if self._cache_config.bounded_swa:
+                limit = token_len - recompute_blocks * block_size
+                step = bounded_store_step(request, self._cache_config, min(plan.remote_token_len, limit))
+                if step != plan.remote_token_len:
+                    plan = self._lookup_plans[req_id] = replace(plan, remote_token_len=step)
             if plan.remote_token_len > num_computed_tokens:
                 self._cancel_trace_lookup(req_id)
                 return plan.remote_token_len - num_computed_tokens, True
@@ -350,6 +364,9 @@ class MooncakeStoreScheduler:
             if (predecessor and predecessor % lookup_alignment == 0
                     and request.is_prefix_cache_boundary_safe(predecessor)):
                 request.prefix_cache.store_prefill_predecessor = predecessor
+        elif self._cache_config.bounded_swa:
+            limit = token_len - recompute_blocks * block_size
+            remote_token_len = bounded_store_step(request, self._cache_config, min(remote_token_len, limit))
         else:
             # FA can reuse a shorter prefix if the hit ends inside a media span.
             remote_token_len = request.clamp_prefix_cache_match_step(remote_token_len)
@@ -431,6 +448,11 @@ class MooncakeStoreScheduler:
         if (local_token_len < 0 or local_token_len % block_size != 0
                 or remote_token_len % block_size != 0):
             raise ValueError('Mooncake load token bounds must be non-negative and block aligned')
+        if self._cache_config.bounded_swa and (
+            remote_token_len % self._cache_config.lookup_alignment
+            or local_token_len < getattr(request.prefix_cache, 'swa_write_floor', 0)
+        ):
+            raise ValueError('Invalid Store extension of immutable SWA owner blocks.')
         if req_id in self._pending_loads or req_id in self._inflight_loads:
             raise RuntimeError(f'request {req_id} already has an asynchronous load')
 
@@ -507,10 +529,13 @@ class MooncakeStoreScheduler:
 
         block_size = self._cache_config.block_size
         lookahead = self._cache_config.prefix_cache_token_lookahead
+        # A terminal suffix has no later checkpoint at which to retry. Its
+        # logical leases provide backpressure until the sender completes.
+        terminal_blocks = step_input.is_decode_checkpoint and self._cache_config.bounded_swa
         save_requests = []
         for index, (request, token_len, request_blocks, request_logical_blocks) in enumerate(zip(
                 running, token_lens, block_ids, logical_block_ids, strict=True)):
-            if len(self._inflight_saves) >= self._max_pending_saves:
+            if len(self._inflight_saves) >= self._max_pending_saves and not terminal_blocks:
                 break
             if len(request.history_embeddings) > 0:
                 continue
@@ -522,7 +547,10 @@ class MooncakeStoreScheduler:
                 # token; a later save can extend this accepted prefix.
                 full_blocks = min(full_blocks, max(0, request.num_valid_ids - lookahead) // block_size)
             first_block = self._next_save_block.get(request_id, 0)
-            is_decode_save = step_input.is_decode_checkpoint or (
+            # Block-only saves have no mutable state snapshot. Use the existing
+            # dispatch frontier, including outstanding prefill writes, and do
+            # not set a request-wide pending flag that would block another turn.
+            is_decode_save = (step_input.is_decode_checkpoint and not terminal_blocks) or (
                 self._is_hybrid and self._cache_config.prefix_cache_decode_save_first
                 and token_len == request.input_end_pos)
             if is_decode_save:
@@ -535,7 +563,7 @@ class MooncakeStoreScheduler:
                 if not step_input.is_decode_checkpoint:
                     if self._cache_config.prefill_save_last_only and token_len != get_last_prefill_save_step(request):
                         continue
-                alignment = (self._cache_config.state_lookup_alignment if step_input.is_decode_checkpoint
+                alignment = (self._cache_config.lookup_alignment if step_input.is_decode_checkpoint
                              else self._cache_config.prefill_save_alignment)
                 if (token_len % alignment != 0
                         or not request.is_prefix_cache_boundary_safe(token_len)):
@@ -598,8 +626,7 @@ class MooncakeStoreScheduler:
         self._state_slots.free(slot)
 
     def queue_decode_save(self, step_input: KVConnectorStepInput) -> MooncakeStoreConnectorMetadata | None:
-        """Adopt already frozen states; token hashes are now based on accepted
-        output."""
+        """Queue accepted owner blocks and any already frozen state snapshot."""
         saves = self._build_save_requests(step_input)
         if not saves:
             return None
@@ -781,7 +808,7 @@ class MooncakeStoreScheduler:
             if reference is None:
                 continue
             boundary = reference.boundary
-            alignment = (self._cache_config.state_lookup_alignment if step_input.is_decode_checkpoint
+            alignment = (self._cache_config.lookup_alignment if step_input.is_decode_checkpoint
                          else self._cache_config.prefill_save_alignment)
             if (not reference.active or reference.phase not in ('submitted', 'ready')
                     or not 0 < boundary <= end or boundary % alignment
@@ -1006,7 +1033,7 @@ class MooncakeStoreScheduler:
                 # Paging must roll back the failed destination on every rank
                 # first. Only the next admission may try a shorter prefix.
                 boundary = request.remote_block_count * self._cache_config.block_size
-                limit = boundary - self._cache_config.state_lookup_alignment
+                limit = boundary - self._cache_config.lookup_alignment
                 if failed and limit > 0 and req_id not in self._retry_limits:
                     self._retry_limits[req_id] = limit
                     self._failed_load_requests.discard(req_id)
@@ -1019,7 +1046,8 @@ class MooncakeStoreScheduler:
                     # Hybrid runtime state may be partially overwritten. Paging
                     # releases the whole request and retries local matching.
                     self._next_save_block[req_id] = (
-                        0 if self._is_hybrid else request.remote_block_count - len(request.block_ids)
+                        0 if self._is_hybrid or self._cache_config.bounded_swa
+                        else request.remote_block_count - len(request.block_ids)
                     )
             else:
                 self._failed_load_requests.discard(req_id)

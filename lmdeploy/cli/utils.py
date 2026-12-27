@@ -612,6 +612,17 @@ class ArgumentHelper:
                                    help='Enable cache and match prefix')
 
     @staticmethod
+    def swa_recovery(parser):
+        """Configure the SWA prefix recovery policy and checkpoint memory tier."""
+        parser.add_argument('--swa-recovery-policy', choices=['hot_swa_plus_bounded_replay',
+                                                            'always_bounded_replay', 'exact'], default=None)
+        for side in ('encoder', 'decoder'):
+            parser.add_argument(f'--{side}-swa-bounded-replay', choices=['off', 'mask', 'compact'], default=None)
+        parser.add_argument('--hot-swa-pool-backend', choices=['host', 'hbm'], default=None)
+        parser.add_argument('--hot-swa-pool-slots', type=int, default=None)
+        parser.add_argument('--hot-swa-ttl-sec', type=float, default=180.0)
+
+    @staticmethod
     def prefix_cache_state_budget(parser):
         """Add argument prefix_cache_state_budget to parser."""
 

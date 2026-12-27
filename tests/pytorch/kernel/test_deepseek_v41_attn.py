@@ -63,7 +63,9 @@ def _make_step_meta(
         max_q_seqlen=max(q_seqlens) if q_seqlens else 0,
         sum_kv_seqlen=sum(kv_seqlens),
     )
-    return V41AttentionMetadata.from_step_context(attn_meta, step_ctx, window_size=window_size, slot=slot)
+    # These reference fixtures allocate legacy W-row caches.
+    return V41AttentionMetadata.from_step_context(
+        attn_meta, step_ctx, window_size=window_size, slot=slot, ring_storage_capacity=window_size)
 
 
 def _dequant_v4_fp8_584(cache: torch.Tensor) -> torch.Tensor:
@@ -979,7 +981,8 @@ def test_v41_decode_zero_cuda_sync(ratio: int):
                                      compress_ratio=ratio)
 
     def _run_step():
-        meta = V41AttentionMetadata.from_step_context(attn_meta, step_ctx, window_size=WINDOW_SIZE, slot=slot)
+        meta = V41AttentionMetadata.from_step_context(
+            attn_meta, step_ctx, window_size=WINDOW_SIZE, slot=slot, ring_storage_capacity=win_cache.size(1))
         if ratio == 2:
             c2_compress_and_update_state(kv_fp32, sc_fp32, c2_state, slot, meta)
         idx_out, cand = idx_runner(q_idx, w_idx, idx_cache, meta)
@@ -1203,9 +1206,11 @@ def test_v41_build_replay_and_attention_ragged_poisoned_window(ratio: int):
     assert full_meta.kv_floor is None
     assert replay_meta.max_q_seqlen == 128
     # sum_uncomp = 128 + (128 + 32) + 16 = 304 (strictly smaller than sum_kv = 536).
-    assert replay_meta.get_ratio_meta(0).prefill.total_flat_kv_tokens == 304
+    # Without the host count, bound the workspace without a device reduction.
+    upper = min(sum(kv_lens), sum(kept_q) + len(kept_q) * W)
+    assert 304 <= replay_meta.get_ratio_meta(0).prefill.total_flat_kv_tokens == upper
     assert replay_meta_host.get_ratio_meta(0).prefill.total_flat_kv_tokens == 304
-    assert replay_meta.get_ratio_meta(1).prefill.total_flat_kv_tokens == 304 + sum(kv_lens)
+    assert replay_meta.get_ratio_meta(1).prefill.total_flat_kv_tokens == upper + sum(kv_lens)
 
     win_cache = torch.zeros((3, W, PACKED_DIM), dtype=torch.float8_e4m3fn, device='cuda')
     _poison_fp8_window(win_cache, 1)  # trimmed seq 0 poisoned
@@ -1530,7 +1535,7 @@ def test_v41_prefill_tight_sum_uncomp_lazy_flash_mla_and_cache_key(monkeypatch: 
 
     # N07: inconsistent sum_q_seqlen < actual token count must raise ValueError (never under-allocate flat_kv).
     step_ctx_bad = SimpleNamespace(
-        is_decoding=False,
+        is_decoding=False, input_ids=torch.empty(11, device=slot.device),
         cache_config=SimpleNamespace(block_size=BLOCK_SIZE, num_gpu_blocks=4),
         max_kv_seqlen=1000,
         max_q_seqlen=10,
@@ -1541,7 +1546,7 @@ def test_v41_prefill_tight_sum_uncomp_lazy_flash_mla_and_cache_key(monkeypatch: 
         V41AttentionMetadata.from_step_context(attn_meta, step_ctx_bad, window_size=WINDOW_SIZE, slot=slot[:2])
     # Oversized sum_q_seqlen >= actual_q succeeds and still uses tight actual_q bound.
     step_ctx_hi = SimpleNamespace(
-        is_decoding=False,
+        is_decoding=False, input_ids=torch.empty(11, device=slot.device),
         cache_config=SimpleNamespace(block_size=BLOCK_SIZE, num_gpu_blocks=4),
         max_kv_seqlen=1000,
         max_q_seqlen=10,
@@ -1550,6 +1555,15 @@ def test_v41_prefill_tight_sum_uncomp_lazy_flash_mla_and_cache_key(monkeypatch: 
     )
     meta_hi = V41AttentionMetadata.from_step_context(attn_meta, step_ctx_hi, window_size=WINDOW_SIZE, slot=slot[:2])
     assert meta_hi.get_ratio_meta(0).prefill.total_flat_kv_tokens == 11 + 2 * WINDOW_SIZE
+    # Direct callers can supply only a loose allocation bound. Never turn
+    # that bound into indices for non-existent packed rows.
+    del step_ctx_hi.input_ids
+    direct = V41AttentionMetadata.from_step_context(attn_meta, step_ctx_hi, window_size=WINDOW_SIZE, slot=slot[:2])
+    assert direct.sum_q_seqlen == direct.prefill_shared.token_seq.numel() == 11
+    assert direct.prefill_shared.token_seq.max().item() == 1
+    del step_ctx_bad.input_ids
+    with pytest.raises(ValueError, match='Inconsistent sum_q_seqlen'):
+        V41AttentionMetadata.from_step_context(attn_meta, step_ctx_bad, window_size=WINDOW_SIZE, slot=slot[:2])
 
     # A04: V41AttentionRunner.__init__ does not eagerly import flash_mla.
     monkeypatch.setitem(sys.modules, 'flash_mla', None)

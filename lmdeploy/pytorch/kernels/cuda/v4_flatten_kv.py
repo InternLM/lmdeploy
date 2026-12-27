@@ -131,6 +131,7 @@ def _flatten_v4_kv_kernel(
     win_scale_stride_d,
     kv_floor_ptr,
     WINDOW_SIZE: tl.constexpr,
+    RING_CAP: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
@@ -166,7 +167,7 @@ def _flatten_v4_kv_kernel(
     if token_id < prev_window_len:
         # ---- Previous window region (FP8 dequantize) ----
         actual_pos = window_start + token_id
-        ring_pos = actual_pos % WINDOW_SIZE
+        ring_pos = actual_pos % RING_CAP
 
         if HAS_SLOT:
             slot_val = tl.load(slot_ptr + batch_id).to(tl.int64)
@@ -261,7 +262,7 @@ def flatten_v4_kv(
     contains the last min(start_pos, window_size) tokens from the ring buffer.
 
     Args:
-        fp8_window_kv_cache: [num_total_slots, window_size, packed_dim]
+        fp8_window_kv_cache: [num_total_slots, ring_cap, packed_dim]
             FP8 V4 FlashMLA sparse window cache.
         block_offsets: [bsz, num_blocks] page table.
         kv_seqlens: [bsz] total KV length per sequence.
@@ -308,6 +309,9 @@ def flatten_v4_kv(
     head_dim = 512  # V4 FlashMLA head_dim
 
     has_raw_kv = raw_kv is not None
+    win_ws = fp8_window_kv_cache.size(1)
+    if win_ws < window_size and (has_raw_kv or (bsz and max_flat_kv_len)):
+        raise ValueError(f'Window ring capacity ({win_ws}) must be >= window_size ({window_size}).')
     has_kv_floor = kv_floor is not None
     if has_kv_floor and (kv_floor.device != device or not kv_floor.is_contiguous()):
         kv_floor = kv_floor.to(device=device).contiguous()
@@ -372,7 +376,6 @@ def flatten_v4_kv(
     # Build FP8 window cache views
     from lmdeploy.pytorch.consts import V4_FLASHMLA_D_NOPE, V4_FLASHMLA_D_ROPE, V4_FLASHMLA_NUM_TILES
     win_num_slots = fp8_window_kv_cache.size(0)
-    win_ws = fp8_window_kv_cache.size(1)
     win_NR_DIM = V4_FLASHMLA_D_NOPE + 2 * V4_FLASHMLA_D_ROPE  # 576
 
     win_flat = fp8_window_kv_cache.view(win_num_slots, -1)
@@ -437,6 +440,7 @@ def flatten_v4_kv(
         win_scale_view.stride(2),
         kv_floor if has_kv_floor else kv_seqlens,  # never loaded when HAS_KV_FLOOR=False
         WINDOW_SIZE=window_size,
+        RING_CAP=win_ws,
         COMPRESS_RATIO=compress_ratio,
         HEAD_DIM=head_dim,
         BLOCK_SIZE=block_size,

@@ -2722,6 +2722,9 @@ def test_humming_multilayer_host_staging_raw_bytes(monkeypatch, source):
         pairs.append(pair)
     w = torch.randint(0, 256, (2304, 64), device=source, dtype=torch.uint8).view(torch.int8)
     s = torch.randint(0, 256, (2304, 4), device=source, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    if device.type == 'cuda':
+        import gc
+        gc.collect()
     before = torch.cuda.memory_allocated() if device.type == 'cuda' else 0
     for pair in pairs:
         for eid in range(4):

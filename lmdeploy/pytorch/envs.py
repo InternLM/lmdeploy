@@ -310,6 +310,13 @@ with set_envs():
     # SWA layers have a theoretical receptive field of 1 + 20 * 127 = 2541 tokens; callers requiring
     # strict multi-layer receptive-field prefill equivalence (e.g., RL logprob evaluation) should set
     # LMDEPLOY_V41_DECODER_REPLAY=0 or enable_deterministic=True.
+    v41_swa_recovery_policy = os.getenv('LMDEPLOY_V41_SWA_RECOVERY_POLICY')
+    v41_encoder_swa_bounded_replay = os.getenv('LMDEPLOY_V41_ENCODER_SWA_BOUNDED_REPLAY')
+    v41_decoder_swa_bounded_replay = os.getenv('LMDEPLOY_V41_DECODER_SWA_BOUNDED_REPLAY')
+    v41_hot_swa_pool_backend = os.getenv('LMDEPLOY_V41_HOT_SWA_POOL_BACKEND')
+    v41_hot_swa_pool_slots = env_to_int('LMDEPLOY_V41_HOT_SWA_POOL_SLOTS', None)
+    v41_hot_swa_ttl_sec = env_to_float('LMDEPLOY_V41_HOT_SWA_TTL_SEC', 180.0)
+    v41_allow_approx_replay_in_exact = env_to_bool('LMDEPLOY_V41_ALLOW_APPROX_REPLAY_IN_EXACT', False)
     v41_decoder_replay = env_to_bool('LMDEPLOY_V41_DECODER_REPLAY', True)
     v41_decoder_replay_min_dropped = max(0, env_to_int('LMDEPLOY_V41_DECODER_REPLAY_MIN_DROPPED', 64))
     v41_decoder_replay_cudagraph = env_to_bool('LMDEPLOY_V41_DECODER_REPLAY_CUDAGRAPH', True)
@@ -319,7 +326,7 @@ with set_envs():
     v41_engram_frozen = env_to_bool('LMDEPLOY_V41_ENGRAM_FROZEN', True)
     v41_prefix_cache_state_budget = max(0, env_to_int('LMDEPLOY_V41_PREFIX_CACHE_STATE_BUDGET', 1024))
     v41_prefill_save_last_only = env_to_bool('LMDEPLOY_V41_PREFILL_SAVE_LAST_ONLY', True)
-    v41_prefill_save_alignment = max(0, env_to_int('LMDEPLOY_V41_PREFILL_SAVE_ALIGNMENT', 64))
+    v41_prefill_save_alignment = max(0, env_to_int('LMDEPLOY_V41_PREFILL_SAVE_ALIGNMENT', 128))
     v41_cudagraph_warmup_max_len = max(0, env_to_int('LMDEPLOY_V41_CUDAGRAPH_WARMUP_MAX_LEN', 262144))
     engram_placement = env_to_choice('LMDEPLOY_ENGRAM_PLACEMENT', 'auto', {'auto', 'cpu', 'gpu'})
     engram_gpu_peer = env_to_bool('LMDEPLOY_ENGRAM_GPU_PEER', True)

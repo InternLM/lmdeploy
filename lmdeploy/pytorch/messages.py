@@ -1007,6 +1007,9 @@ class SchedulerSequence:
 
     def get_prefix_cache_max_candidate_step(self):
         """Get the exclusive raw prefix-reuse limit before safety rewinds."""
+        if self.return_ce_loss or self.return_logits:
+            # Neither owner blocks nor an exact checkpoint contain prompt scores.
+            return 0
         max_step = self.num_valid_ids - 1
         logprob_start = self.logprob_start_pos
         if logprob_start >= 0:

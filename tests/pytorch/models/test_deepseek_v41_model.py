@@ -239,7 +239,7 @@ class TestDeepseekV41ConfigAndBuilder:
 
         specs = {spec.name: spec for spec in model_cfg.state_cache_specs}
         assert set(specs) == {'v41_window_kv_fp8', 'v41_compress_state_r2', 'v41_engram_history'}
-        assert specs['v41_window_kv_fp8'].shape == (128, 584)
+        assert specs['v41_window_kv_fp8'].shape == (144, 584)
         assert specs['v41_window_kv_fp8'].dtype == torch.float8_e4m3fn
         assert specs['v41_window_kv_fp8'].layer_ids == list(range(40))
         assert specs['v41_compress_state_r2'].shape == (2, 2, 512)
@@ -1417,6 +1417,7 @@ def _make_batch_step(
         is_decoding=is_decoding,
         sum_kv_seqlen=sum(kv_lens),
         max_kv_seqlen=max(kv_lens),
+        swa_q_lengths=tuple(q_lens),
         max_q_seqlen=max(q_lens),
         attn_metadata=attn_meta,
         state_offsets=s_ids,
@@ -3467,10 +3468,13 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         monkeypatch.setenv('LMDEPLOY_V41_NONFINAL_CUT_PLACEHOLDER', '0')
         assert not model._nonfinal_placeholder(ctx, None, 20480, 128, 1)
         assert model._build_decoder_replay_plan(ctx, meta, slot, 1).rows.numel() == 128
-        # Prefix caching enables replay; Mooncake Store still disables replay.
+        # KV-only Mooncake permits replay. Full state checkpoint transfers do not.
         assert model._build_decoder_replay_plan(_ctx(enable_prefix_caching=True), meta, slot, 1) is not None
         mc = SimpleNamespace(kv_connector='MooncakeStoreConnector')
-        assert model._build_decoder_replay_plan(_ctx(kv_transfer_config=mc), meta, slot, 1) is None
+        assert model._build_decoder_replay_plan(_ctx(kv_transfer_config=mc), meta, slot, 1) is not None
+        hybrid = _ctx(kv_transfer_config=mc)
+        hybrid.cache_config.has_store_checkpoints = True
+        assert model._build_decoder_replay_plan(hybrid, meta, slot, 1) is None
         # R12: non-output rank (enable_return_routed_experts=False) still disables replay when global R3 is active.
         assert model.enable_return_routed_experts is False
         model.set_global_return_routed_experts(True)
@@ -4013,7 +4017,8 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         assert model.get_decode_warmup_variants() == ({'cudagraph_block_bucket': 128},)
 
     def test_phase2_prefix_cache_state_budget_checkpoints_and_r2_even_start_pos(self, monkeypatch):
-        """Phase 2 + Turbo: prefix_cache_state_budget default=1024, last_only=True, align=64, even start_pos guard."""
+        """Exact policy reserves full state checkpoints and keeps even r2 boundaries."""
+        monkeypatch.setenv('LMDEPLOY_V41_SWA_RECOVERY_POLICY', 'exact')
         from types import SimpleNamespace
 
         from lmdeploy.pytorch.config import CacheConfig
@@ -4028,7 +4033,7 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         assert len(mcfg.state_cache_specs) == 3
         assert all(spec.prefix_checkpoint is True for spec in mcfg.state_cache_specs)
 
-        # Prefix caching auto-defaults budget=1024, prefill_save_last_only=True, prefill_save_alignment=64.
+        # Exact caching retains the optional full-state budget, with 128-token boundaries.
         monkeypatch.delenv('LMDEPLOY_V41_PREFIX_CACHE_STATE_BUDGET', raising=False)
         monkeypatch.delenv('LMDEPLOY_V41_PREFILL_SAVE_LAST_ONLY', raising=False)
         monkeypatch.delenv('LMDEPLOY_V41_PREFILL_SAVE_ALIGNMENT', raising=False)
@@ -4038,7 +4043,7 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         mcfg.update_cache_config_func(ccfg)
         assert ccfg.prefix_cache_state_budget == V41_DEFAULT_PREFIX_CACHE_STATE_BUDGET == 1024
         assert ccfg.prefill_save_last_only is True
-        assert ccfg.prefill_save_alignment == V41_DEFAULT_PREFILL_SAVE_ALIGNMENT == 64
+        assert ccfg.prefill_save_alignment == V41_DEFAULT_PREFILL_SAVE_ALIGNMENT == 128
 
         # Explicit non-zero budget & custom alignment are preserved; odd block_size or alignment rejected.
         ccfg2 = CacheConfig(max_batches=4, block_size=64, num_cpu_blocks=4, num_gpu_blocks=16, window_size=-1)
@@ -4081,6 +4086,7 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
             cu_seqlens_k=None,
         )
         odd_ctx = SimpleNamespace(
+            swa_write_floor=torch.tensor([65]),
             is_decoding=False,
             is_first_chunk=True,
             is_dummy=False,
@@ -4677,6 +4683,7 @@ class TestDeepseekV41TurboHotfixes:
 
         cfg = _make_engram_v41_config(hidden_size=256, hc_sinkhorn_iters=5, engram_layer_ids=[1])
 
+        monkeypatch.setenv('LMDEPLOY_V41_SWA_RECOVERY_POLICY', 'exact')
         # P0-1 env overrides for prefill_save_last_only=0 and prefill_save_alignment=1024.
         monkeypatch.setenv('LMDEPLOY_V41_PREFILL_SAVE_LAST_ONLY', '0')
         monkeypatch.setenv('LMDEPLOY_V41_PREFILL_SAVE_ALIGNMENT', '1024')
@@ -5198,6 +5205,8 @@ class TestDeepseekV41TurboHotfixes:
         ctx_odd.is_first_chunk = True
         ctx_odd.is_last_chunk = True
         ctx_odd.cache_config.enable_prefix_caching = True
+        ctx_odd.swa_write_floor = torch.tensor([65], device=device)
+        ctx_odd.swa_q_lengths = None
         with pytest.raises(ValueError, match='even start_pos'):
             with torch.inference_mode(), ctx_mgr.context(ctx_odd):
                 model(**kw_odd)
@@ -5227,18 +5236,25 @@ class TestDeepseekV41Wave3InternalCheckpoint:
         from lmdeploy.pytorch.models.patch import build_model_context
         from lmdeploy.pytorch.paging.scheduler import Scheduler
 
-        # 1. Config builder sets internal_prefill_checkpoint_stride=64; Scheduler activates only for
-        #    non-compact prefix-cached non-Store SSM configs.
+        # 1. Config builder sets internal_prefill_checkpoint_stride=128 in exact mode (0 under bounded replay);
+        #    Scheduler activates only for non-compact prefix-cached non-Store exact SSM configs.
         cfg = _make_engram_v41_config(hidden_size=256, hc_sinkhorn_iters=5, engram_layer_ids=[1])
         mcfg = DeepseekV41ModelConfigBuilder.build(cfg, tp=1)
-        ccfg = CacheConfig(max_batches=4, block_size=64, num_cpu_blocks=4, num_gpu_blocks=16, window_size=-1)
+        ccfg_bounded = CacheConfig(max_batches=4, block_size=64, num_cpu_blocks=4, num_gpu_blocks=16, window_size=-1)
+        ccfg_bounded.enable_prefix_caching = True
+        ccfg_bounded.states_shapes = mcfg.states_shapes
+        mcfg.update_cache_config_func(ccfg_bounded)
+        assert ccfg_bounded.internal_prefill_checkpoint_stride == 0
+
+        ccfg = CacheConfig(max_batches=4, block_size=64, num_cpu_blocks=4, num_gpu_blocks=16, window_size=-1,
+                           swa_recovery_policy='exact')
         ccfg.enable_prefix_caching = True
         ccfg.states_shapes = mcfg.states_shapes
         mcfg.update_cache_config_func(ccfg)
-        assert ccfg.internal_prefill_checkpoint_stride == 64
+        assert ccfg.internal_prefill_checkpoint_stride == 128
 
         sched = Scheduler(SchedulerConfig(max_batches=4, max_session_len=8192), ccfg)
-        assert sched.seq_meta.internal_prefill_checkpoint_stride == 64
+        assert sched.seq_meta.internal_prefill_checkpoint_stride == 128
 
         ccfg_off = CacheConfig(max_batches=4, block_size=64, num_cpu_blocks=4, num_gpu_blocks=16, window_size=-1)
         ccfg_off.enable_prefix_caching = False
@@ -5516,6 +5532,7 @@ class TestDeepseekV41Wave3InternalCheckpoint:
                 sum_kv_seqlen=sum_kv,
                 cu_seqlens_k=None,
                 kv_floor=torch.zeros(1, dtype=torch.long),
+                write_floor=None,
                 ring_storage_capacity=128,
                 window_snapshot_fn=None,
                 prefill_window=SimpleNamespace(
@@ -5693,6 +5710,7 @@ class TestDeepseekV41Wave3InternalCheckpoint:
                 ctx.state_save_dst_slots = torch.tensor([save_dst], dtype=torch.long, device=device)
                 ctx.state_save_offsets = torch.tensor([save_off], dtype=torch.long, device=device)
                 ctx.state_save_offsets_host = [save_off]
+                ctx.swa_save_offsets = (save_off,)
             with torch.inference_mode(), ctx_mgr.context(ctx):
                 return model(**kw)
 
@@ -6408,6 +6426,7 @@ def test_online_moe_abort_requires_all_touched_layers(monkeypatch, late_vote):
     model.abort_weight_update()
     assert a._aborted_dirty and b._aborted_dirty
     assert not model._are_weights_materialized()
+    assert not model._has_completed_initial_load
     with pytest.raises(RuntimeError, match='aborted'):
         model(None, None)
     with pytest.raises(RuntimeError, match='aborted'):
@@ -6416,13 +6435,20 @@ def test_online_moe_abort_requires_all_touched_layers(monkeypatch, late_vote):
     model.load_weights(_gate2_expert_shards(model, 14))
     for layer in model.layers:
         layer._updated_since_load = True
-    with pytest.raises(RuntimeError, match='aborted gate_up'):
+    # P0-B full-checkpoint check rejects partial reload after mutated abort.
+    with pytest.raises(RuntimeError, match='Missing'):
         model.process_weights_after_loading()
-    model.abort_weight_update()
-    model.begin_weight_update()
-    for lid in (2, 14):
-        model.load_weights(_gate2_expert_shards(model, lid))
-    model.process_weights_after_loading()
+    # Isolate expert-level dirty-poison check (L2 still aborted when only L14 reloaded).
+    with monkeypatch.context() as mp:
+        mp.setattr(model, 'get_missing_checkpoint_weights', lambda include_external=False: set())
+        mp.setattr(model, 'validate_external_weights_ready', lambda: None)
+        with pytest.raises(RuntimeError, match='aborted gate_up'):
+            model.process_weights_after_loading()
+        model.abort_weight_update()
+        model.begin_weight_update()
+        for lid in (2, 14):
+            model.load_weights(_gate2_expert_shards(model, lid))
+        model.process_weights_after_loading()
     assert model._are_weights_materialized() and not (a._aborted_dirty or b._aborted_dirty)
     # After global commit, a pre-begin abort (e.g. deserialization error) must NOT poison committed layers.
     model.commit_weight_update()

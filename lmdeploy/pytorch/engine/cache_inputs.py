@@ -46,6 +46,12 @@ class CacheCheckpointInputs:
     # One P-sampled, committed first output token per newly admitted PD decode row.
     # Host IDs replay into D's grammar matcher; excludes speculative drafts.
     pd_first_token_ids: tuple[int, ...] | None = None
+    # Host indices only. Flushes precede model work, commits follow final prefill.
+    hot_swa_flush_plan: tuple[tuple[int, int], ...] = ()
+    hot_swa_restore_plan: tuple[tuple[int, int, int], ...] = ()
+    hot_swa_seed_plan: tuple[tuple[int, int, int], ...] = ()
+    hot_swa_commit_plan: tuple[tuple[int, int], ...] = ()
+    hot_swa_write_slots: tuple[int, ...] = ()
 
     def __post_init__(self):
         if self.ssm_checkpoint_steps is not None:
@@ -96,6 +102,11 @@ class CacheCheckpointInputs:
             ssm_state_access_id=self.ssm_state_access_id,
             pd_export=self.pd_export,
             pd_first_token_ids=self.pd_first_token_ids,
+            hot_swa_flush_plan=self.hot_swa_flush_plan,
+            hot_swa_restore_plan=self.hot_swa_restore_plan,
+            hot_swa_seed_plan=self.hot_swa_seed_plan,
+            hot_swa_commit_plan=self.hot_swa_commit_plan,
+            hot_swa_write_slots=self.hot_swa_write_slots,
         )
 
     def record_stream(self, stream: torch.cuda.Stream) -> None:

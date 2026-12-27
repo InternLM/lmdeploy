@@ -18,6 +18,17 @@ import torch
 import triton
 import triton.language as tl
 
+from lmdeploy.pytorch.consts import (
+    V4_FLASHMLA_D_NOPE,
+    V4_FLASHMLA_D_ROPE,
+    V4_FLASHMLA_NUM_TILES,
+    V4_FLASHMLA_TILE_SIZE,
+    V4_PACKED_TOKEN_DIM,
+    V41_HOT_SWA_LAYERS,
+    V41_REPLICA_ROWS,
+)
+from lmdeploy.pytorch.kernels.cuda.v41_spec_rollback import _split_window_views_i32
+
 
 @triton.jit(do_not_specialize=[
     'stride_kv_n',
@@ -73,7 +84,6 @@ def _pack_window_tokens_fp8_kernel(
     ring_cap,
     num_slots2,
     ring_cap2,
-    WINDOW_SIZE: tl.constexpr,
     D_NOPE: tl.constexpr,
     D_ROPE: tl.constexpr,
     TILE_SIZE: tl.constexpr,
@@ -145,19 +155,33 @@ def _split_pack_window_views(
     d_rope: int,
     num_tiles: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
-    """Return ``(nope_view, rope_view, scale_view, window_size)`` for a split FP8 window cache."""
-    window_size = window_state_fp8_cache.size(1)
+    """Return split views preserving the outer slot stride (including packed state caches)."""
+    cache = window_state_fp8_cache
+    if cache.ndim != 3 or cache.size(2) != V4_PACKED_TOKEN_DIM:
+        raise ValueError(f'Expected [slots, ring_cap, {V4_PACKED_TOKEN_DIM}], got {tuple(cache.shape)}.')
+    if cache.dtype not in (torch.float8_e4m3fn, torch.uint8):
+        raise TypeError(f'Expected float8_e4m3fn or uint8 window cache, got {cache.dtype}.')
+    if cache.stride(1) != V4_PACKED_TOKEN_DIM or cache.stride(2) != 1:
+        raise ValueError('Window cache inner (ring_cap, 584) dimensions must be contiguous.')
+    if cache.size(0) > 1 and cache.stride(0) < cache.size(1) * V4_PACKED_TOKEN_DIM:
+        raise ValueError('Window cache slots must not overlap.')
+    if cache.stride(0) % 2 or cache.data_ptr() % 2:
+        raise ValueError('Window cache must be 2-byte aligned for the BF16 RoPE view.')
+    ring_cap = cache.size(1)
     nope_rope_stride = d_nope + 2 * d_rope  # 576 bytes per token in NoPE+RoPE region
-    num_slots = window_state_fp8_cache.size(0)
+    num_slots = cache.size(0)
 
-    flat = window_state_fp8_cache.view(num_slots, -1)
-    nope_rope = flat[:, :window_size * nope_rope_stride].view(
-        num_slots, window_size, nope_rope_stride)
+    if cache.dtype == torch.uint8:
+        cache = cache.view(torch.float8_e4m3fn)
+    # replica[:, layer] skips the other layers between successive slots.
+    flat = cache.as_strided((num_slots, ring_cap * V4_PACKED_TOKEN_DIM), (cache.stride(0), 1))
+    nope_rope = flat[:, :ring_cap * nope_rope_stride].view(
+        num_slots, ring_cap, nope_rope_stride)
     nope_view = nope_rope[:, :, :d_nope]
     rope_view = nope_rope[:, :, d_nope:].view(torch.bfloat16)
-    scale_view = flat[:, window_size * nope_rope_stride:].view(
-        num_slots, window_size, 8)[:, :, :num_tiles].view(torch.uint8)
-    return nope_view, rope_view, scale_view, window_size
+    scale_view = flat[:, ring_cap * nope_rope_stride:].view(
+        num_slots, ring_cap, 8)[:, :, :num_tiles].view(torch.uint8)
+    return nope_view, rope_view, scale_view, ring_cap
 
 
 def _validate_pack_index(
@@ -195,20 +219,13 @@ def pack_window_tokens_fp8(
 
     Args:
         kv_tokens: [num_tokens, 512] BF16 tokens to pack.
-        window_state_fp8_cache: [num_total_slots, window_size, packed_dim] FP8 cache.
+        window_state_fp8_cache: [num_total_slots, ring_cap, packed_dim] FP8 cache.
         slot: [num_tokens] slot indices (which cache row to write to).
-        positions: [num_tokens] ring-buffer positions within the window.
-        dst2_cache: Optional second [num_slots2, window_size2, packed_dim] FP8 cache.
+        positions: [num_tokens] absolute positions modulo the physical ring capacity.
+        dst2_cache: Optional second [num_slots2, ring_cap2, packed_dim] FP8 cache.
         slot2: Optional [num_tokens] slot indices for ``dst2_cache``.
         positions2: Optional [num_tokens] ring-buffer positions for ``dst2_cache``.
     """
-    from lmdeploy.pytorch.consts import (
-        V4_FLASHMLA_D_NOPE,
-        V4_FLASHMLA_D_ROPE,
-        V4_FLASHMLA_NUM_TILES,
-        V4_FLASHMLA_TILE_SIZE,
-    )
-
     if kv_tokens.dim() != 2:
         raise ValueError(f'kv_tokens must be 2D [num_tokens, 512], got {tuple(kv_tokens.shape)}.')
     expected_dim = V4_FLASHMLA_D_NOPE + V4_FLASHMLA_D_ROPE
@@ -248,13 +265,9 @@ def pack_window_tokens_fp8(
             _validate_pack_index(positions2, 'positions2', num_tokens, device)
         s2_ptr, p2_ptr = slot_c, pos_c
 
-    if num_tokens == 0:
-        return
-
-    nope_view, rope_view, scale_view, window_size = _split_pack_window_views(
+    nope_view, rope_view, scale_view, ring_cap = _split_pack_window_views(
         window_state_fp8_cache, V4_FLASHMLA_D_NOPE, V4_FLASHMLA_D_ROPE, V4_FLASHMLA_NUM_TILES)
     num_slots = window_state_fp8_cache.size(0)
-    ring_cap = window_size
 
     if has_dst2:
         nope2_view, rope2_view, scale2_view, ring_cap2 = _split_pack_window_views(
@@ -264,7 +277,7 @@ def pack_window_tokens_fp8(
         nope2_view, rope2_view, scale2_view = nope_view, rope_view, scale_view
         num_slots2, ring_cap2 = num_slots, ring_cap
 
-    if (num_slots == 0 or ring_cap == 0) and (not has_dst2 or num_slots2 == 0 or ring_cap2 == 0):
+    if num_tokens == 0 or ((num_slots == 0 or ring_cap == 0) and (num_slots2 == 0 or ring_cap2 == 0)):
         return
 
     grid = (num_tokens,)
@@ -300,10 +313,144 @@ def pack_window_tokens_fp8(
         ring_cap=ring_cap,
         num_slots2=num_slots2,
         ring_cap2=ring_cap2,
-        WINDOW_SIZE=window_size,
         D_NOPE=V4_FLASHMLA_D_NOPE,
         D_ROPE=V4_FLASHMLA_D_ROPE,
         TILE_SIZE=V4_FLASHMLA_TILE_SIZE,
         NUM_TILES=V4_FLASHMLA_NUM_TILES,
         HAS_DST2=has_dst2,
     )
+
+
+@triton.jit
+def _copy_split_window_kernel(
+    src_p, src_c, dst_p, dst_c,
+    src_slot, dst_slot, attach_pos, end_pos,
+    stride_src_l, stride_src_s, stride_dst_l, stride_dst_s,
+    stride_src_id, stride_dst_id, stride_attach, stride_end,
+    num_src, num_dst,
+    SRC_CAP: tl.constexpr, DST_CAP: tl.constexpr, WINDOW: tl.constexpr,
+    PAYLOAD: tl.constexpr, SCALES: tl.constexpr, HAS_END: tl.constexpr,
+):
+    """Specialize capture and restore by swapping the source and destination capacities."""
+    b = tl.program_id(0).to(tl.int64)
+    layer = tl.program_id(1).to(tl.int64)
+    j = tl.program_id(2)
+    src = tl.load(src_slot + b * stride_src_id).to(tl.int64)
+    dst = tl.load(dst_slot + b * stride_dst_id).to(tl.int64)
+    attach = tl.load(attach_pos + b * stride_attach).to(tl.int64)
+    if (src < 0) | (src >= num_src) | (dst < 0) | (dst >= num_dst) | (attach < WINDOW):
+        return
+    pos = attach - WINDOW + j
+    if HAS_END:
+        if pos >= tl.load(end_pos + b * stride_end):
+            return
+
+    # The two views of each page share outer strides, but have different
+    # partition bases and different row sizes (144 and 2 int32 words).
+    src_base = layer * stride_src_l + src * stride_src_s
+    dst_base = layer * stride_dst_l + dst * stride_dst_s
+    sr = pos % SRC_CAP
+    dr = pos % DST_CAP
+    cols = tl.arange(0, 256)
+    payload = tl.load(src_p + src_base + sr * PAYLOAD + cols, mask=cols < PAYLOAD, other=0)
+    sc = tl.arange(0, SCALES)
+    scales = tl.load(src_c + src_base + sr * SCALES + sc)
+    tl.store(dst_p + dst_base + dr * PAYLOAD + cols, payload, mask=cols < PAYLOAD)
+    tl.store(dst_c + dst_base + dr * SCALES + sc, scales)
+
+
+def _transfer_replica(
+    ring: torch.Tensor,
+    replica: torch.Tensor,
+    src_slot: torch.Tensor,
+    dst_slot: torch.Tensor,
+    attach_pos: torch.Tensor,
+    end_pos: torch.Tensor | None,
+    num_layers: int,
+    window_size: int,
+    *,
+    restore: bool,
+) -> None:
+    if ring.ndim != 4 or num_layers <= 0 or ring.size(0) < num_layers or ring.size(2) < window_size:
+        raise ValueError('Expected ring [L >= num_layers, slots, R >= window_size, 584].')
+    if (window_size <= 0 or replica.ndim != 4
+            or replica.shape[1:] != (num_layers, window_size, V4_PACKED_TOKEN_DIM)):
+        raise ValueError('Expected replica [slots, num_layers, window_size, 584].')
+    page_bytes = window_size * V4_PACKED_TOKEN_DIM
+    if ((num_layers > 1 and replica.stride(1) < page_bytes)
+            or (replica.size(0) > 1 and replica.stride(0) < (num_layers - 1) * replica.stride(1) + page_bytes)):
+        raise ValueError('Replica slots must contain non-overlapping layer pages.')
+    if replica.device != ring.device:
+        raise ValueError('Ring and replica must be on the same device.')
+    # Transpose only the outer axes. Both layouts now expose [layer, slot, row, word].
+    ring_views = _split_window_views_i32(ring)
+    rep_views = _split_window_views_i32(replica.transpose(0, 1))
+    src, dst = (rep_views, ring_views) if restore else (ring_views, rep_views)
+    src_p, src_c, _, num_src, src_cap = src
+    dst_p, dst_c, _, num_dst, dst_cap = dst
+    batch = attach_pos.numel()
+    stop = attach_pos if end_pos is None else end_pos
+    for index in (src_slot, dst_slot, attach_pos, stop):
+        if index.shape != (batch,) or index.device != ring.device or index.dtype not in (torch.int32, torch.int64):
+            raise ValueError('Slots and positions must be int32/int64 [B] tensors on the ring device.')
+    if batch == 0:
+        return
+    if ring.is_cuda:
+        _copy_split_window_kernel[(batch, num_layers, window_size)](
+            src_p, src_c, dst_p, dst_c, src_slot, dst_slot, attach_pos, stop,
+            *src_p.stride()[:2], *dst_p.stride()[:2],
+            src_slot.stride(0), dst_slot.stride(0), attach_pos.stride(0), stop.stride(0),
+            num_src, num_dst,
+            SRC_CAP=src_cap, DST_CAP=dst_cap, WINDOW=window_size,
+            PAYLOAD=src_p.size(-1), SCALES=src_c.size(-1), HAS_END=end_pos is not None,
+            num_warps=1,
+        )
+        return
+
+    for b in range(batch):
+        sid, did, attach = int(src_slot[b]), int(dst_slot[b]), int(attach_pos[b])
+        if not (0 <= sid < num_src and 0 <= did < num_dst and attach >= window_size):
+            continue
+        first = attach - window_size
+        last = min(attach, int(stop[b]))
+        if first >= last:
+            continue
+        pos = torch.arange(first, last)
+        sr, dr = pos % src_cap, pos % dst_cap
+        dst_p[:num_layers, did, dr] = src_p[:num_layers, sid, sr]
+        dst_c[:num_layers, did, dr] = src_c[:num_layers, sid, sr]
+
+
+def copy_ring_to_replica_fp8(
+    window_state_fp8: torch.Tensor,
+    replica_buf: torch.Tensor,
+    src_slot: torch.Tensor,
+    dst_slot: torch.Tensor,
+    attach_pos: torch.Tensor,
+    *,
+    num_layers: int = V41_HOT_SWA_LAYERS,
+    window_size: int = V41_REPLICA_ROWS,
+    end_pos: torch.Tensor | None = None,
+) -> None:
+    """Gather [attach_pos - W, attach_pos) from [L, S, R, 584] to [S_rep, L_hot, W, 584].
+
+    For prefill, pass the chunk start as exclusive `end_pos` to seed only the
+    restored prefix. The dual-destination pack kernel fills the remaining rows.
+    """
+    _transfer_replica(window_state_fp8, replica_buf, src_slot, dst_slot, attach_pos, end_pos,
+                      num_layers, window_size, restore=False)
+
+
+def restore_replica_to_ring_fp8(
+    replica_buf: torch.Tensor,
+    window_state_fp8: torch.Tensor,
+    src_slot: torch.Tensor,
+    dst_slot: torch.Tensor,
+    attach_pos: torch.Tensor,
+    *,
+    num_layers: int = V41_HOT_SWA_LAYERS,
+    window_size: int = V41_REPLICA_ROWS,
+) -> None:
+    """Scatter both canonical replica partitions into live rows at absolute position modulo R."""
+    _transfer_replica(window_state_fp8, replica_buf, src_slot, dst_slot, attach_pos, None,
+                      num_layers, window_size, restore=True)

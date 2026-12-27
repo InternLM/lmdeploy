@@ -95,6 +95,9 @@ class UniExecutor(ExecutorBase):
         """Receive weights through checkpoint-engine CUDA IPC."""
         return self.model_agent.update_weights_from_ipc(request, reject_reason)
 
+    def update_weights_from_distributed(self, request, reject_reason: str | None = None):
+        return self.model_agent.update_weights_from_distributed(request, reject_reason)
+
     def warmup(self):
         self.model_agent.warmup()
 

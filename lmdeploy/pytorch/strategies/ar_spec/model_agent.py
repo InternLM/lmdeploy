@@ -39,6 +39,9 @@ class ARSpecExtraInputs(ExtraInputs):
     num_rejected_tokens: torch.Tensor = None
     output_token_ids: torch.Tensor = None
     logprobs: Any = None
+    # Per-step decision after stop handling and attention TP broadcast.
+    effective_accepted: torch.Tensor | None = None
+    swa_stopped: torch.Tensor | None = None
 
     def __repr__(self):
         return (f'ARSpecExtraInputs(next_token_ids={self.next_token_ids}, '

@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import math
+from pathlib import PurePosixPath
 from typing import Any, NamedTuple
 
 from lmdeploy.pytorch import envs as _envs
@@ -75,6 +76,16 @@ class ExecutorBase:
         cache_config.prefix_cache_token_lookahead = int(
             specdecode_config is not None
             and specdecode_config.method in ('deepseek_mtp', 'qwen3_5_mtp', 'hy3_mtp'))
+        if getattr(model_config, 'swa_alignment', 0):
+            cache_config.swa_require_exact |= bool(
+                getattr(backend_config, 'enable_deterministic', False)
+                or getattr(misc_config, 'enable_return_routed_experts', False)
+                or (getattr(cache_config.kv_transfer_config, 'kv_connector_extra_config', None)
+                    or {}).get('store_routed_experts', False))
+            self._adjust_block_size()
+        specs = getattr(model_config, 'state_cache_specs', None)
+        if specs or (specs is not None and not getattr(model_config, 'states_shapes', ())):
+            cache_config.bind_store_state_specs(specs)
         self._validate_compact_state_config()
         cache_config.validate_decode_store_layout()
         from lmdeploy.pytorch.spec_decode.dflash_utils import uses_paired_dflash2_store, validate_dflash2_prefix_config
@@ -88,7 +99,9 @@ class ExecutorBase:
         # CacheConfig.states_shapes is bound later; use the resolved target here.
         checkpoints_enabled = store or (cache_config.enable_prefix_caching and (
             cache_config.prefix_cache_decode_save_first or cache_config.prefix_cache_decode_state_interval > 0))
-        needs_state_checkpoints = checkpoints_enabled and bool(model_config.states_shapes)
+        has_checkpoints = (cache_config.has_store_checkpoints if cache_config.store_state_specs is not None
+                           else bool(getattr(model_config, 'states_shapes', ())) and not cache_config.bounded_swa)
+        needs_state_checkpoints = checkpoints_enabled and has_checkpoints
         dspark_store = store and specdecode_config is not None and specdecode_config.method == 'dspark'
         dflash2_store = uses_paired_dflash2_store(model_config, cache_config, specdecode_config)
         if specdecode_config is not None and needs_state_checkpoints and not (dspark_store or dflash2_store):
@@ -261,7 +274,7 @@ class ExecutorBase:
         """Init disaggregated weights-update process group."""
         raise NotImplementedError('Not Implemented.')
 
-    def update_weights_from_distributed(self, request: Any):
+    def update_weights_from_distributed(self, request: Any, reject_reason: str | None = None):
         """Receive weights through the disaggregated process group."""
         raise NotImplementedError('Not Implemented.')
 
@@ -298,6 +311,9 @@ class ExecutorBase:
         """Stop isolated workers without releasing live allocations in-
         process."""
         raise RuntimeError('Cannot terminate an in-process executor with live PD holds; stop the host process.')
+
+    # A failed/cancelled RPC can still be executing on a subset of workers.
+    may_partially_submit = True
 
     async def forward_async(self, inputs):
         """Start forward."""
@@ -516,6 +532,12 @@ class ExecutorBase:
             )
             self._replayssm_memory_logged = True
         mems *= num_state_caches
+        if getattr(cache_config, 'hot_swa_enabled', False) and model_config is self.model_config:
+            from lmdeploy.pytorch.engine.cache_engine.state import V41HotSWAStorage
+            count = num_state_caches
+            if cache_config.hot_swa_pool_backend == 'hbm':
+                count += cache_config.hot_swa_pool_slots
+            mems += count * V41HotSWAStorage.slot_bytes(cache_config.hot_swa_layers)
 
         return mems
 
@@ -670,6 +692,70 @@ class ExecutorBase:
         if spec_cache_config is not None:
             spec_cache_config.num_gpu_blocks = self.cache_config.num_gpu_blocks
 
+    @staticmethod
+    def _read_host_mem_available_bytes() -> int | None:
+        limits = []
+        try:
+            with open('/proc/meminfo', encoding='utf-8') as meminfo:
+                for line in meminfo:
+                    if line.startswith('MemAvailable:'):
+                        limits.append(int(line.split()[1]) * 1024)
+                        break
+        except (OSError, ValueError, IndexError):
+            pass
+        # A job's tightest constraint can be any ancestor of the process,
+        # even when the worker's own cgroup has an unlimited memory.max.
+        paths = {1: PurePosixPath('.'), 2: PurePosixPath('.')}
+        try:
+            with open('/proc/self/cgroup', encoding='utf-8') as groups:
+                for line in groups:
+                    parts = line.strip().split(':', 2)
+                    if len(parts) != 3:
+                        continue
+                    hierarchy, controllers, name = parts
+                    path = PurePosixPath(name.lstrip('/'))
+                    if '..' in path.parts:
+                        continue
+                    if hierarchy == '0' and not controllers:
+                        paths[2] = path
+                    elif 'memory' in controllers.split(','):
+                        paths[1] = path
+        except OSError:
+            pass
+
+        for version, base, limit_file, usage_file in (
+            (2, '/sys/fs/cgroup', 'memory.max', 'memory.current'),
+            (1, '/sys/fs/cgroup/memory', 'memory.limit_in_bytes', 'memory.usage_in_bytes'),
+        ):
+            leaf = paths[version]
+            for relative in (leaf, *leaf.parents):
+                directory = PurePosixPath(base) / relative
+                try:
+                    with open(str(directory / limit_file), encoding='utf-8') as f:
+                        limit = int(f.read().strip())  # v2 "max" is unbounded
+                    if limit < 0 or limit >= 1 << 60:  # v1 PAGE_COUNTER_MAX
+                        continue
+                    with open(str(directory / usage_file), encoding='utf-8') as f:
+                        limits.append(max(0, limit - int(f.read().strip())))
+                except (OSError, ValueError):
+                    continue
+        return min(limits, default=None)
+
+    def _cap_hot_swa_pool(self, ranks: int) -> None:
+        cfg = self.cache_config
+        if not getattr(cfg, 'hot_swa_enabled', False) or cfg.hot_swa_pool_backend != 'host':
+            return
+        from lmdeploy.pytorch.engine.cache_engine.state import V41HotSWAStorage
+        available = self._read_host_mem_available_bytes()
+        if available is None:
+            logger.warning('MemAvailable unavailable, leaving the configured Hot SWA budget unchanged.')
+            return
+        cap = available // (4 * max(1, ranks) * V41HotSWAStorage.slot_bytes(cfg.hot_swa_layers))
+        if cap < cfg.hot_swa_pool_slots:
+            logger.warning('Capping Hot SWA host pool from %d to %d slots across %d ranks.',
+                           cfg.hot_swa_pool_slots, cap, ranks)
+            cfg.hot_swa_pool_slots = cap
+
     def update_configs(self) -> None:
         """Update cache config."""
         self._adjust_block_size()
@@ -677,9 +763,11 @@ class ExecutorBase:
         self._sync_spec_cache_block_size()
         self._validate_memdecode_configs()
         self.cache_config.states_shapes = self.model_config.states_shapes
+        if getattr(self.model_config, 'state_cache_specs', None):
+            self.cache_config.bind_store_state_specs(self.model_config.state_cache_specs)
         self._validate_compact_state_config()
         self._validate_decode_snapshot_backend()
-        if (self.cache_config.states_shapes and self.cache_config.needs_prefix_cache_identity
+        if (self.cache_config.has_store_checkpoints and self.cache_config.needs_prefix_cache_identity
                 and self.cache_config.prefill_save_alignment % self.cache_config.block_size != 0):
             raise ValueError('prefill_save_alignment must be a multiple of block_size')
         # Model/backend hooks may change block size after constructor validation.
@@ -688,6 +776,7 @@ class ExecutorBase:
 
         spec_cache_config, spec_model_config = self._get_spec_configs()
         cache_block_sizes = self._prepare_worker_cache_plans(self.cache_config, spec_cache_config)
+        self._cap_hot_swa_pool(max(len(cache_block_sizes), getattr(self, 'world_size', 1)))
 
         free_mems = self._get_free_gpu_mems()
         free_mems = self._reserve_state_cache_mem(free_mems, cache_block_sizes)

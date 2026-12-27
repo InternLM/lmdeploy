@@ -126,7 +126,14 @@ class WorkerWrapperBase:
 
     def update_params(self, request: Any):
         """Update params."""
-        self.model_agent.update_params(request)
+        from ..weight_update import WeightUpdateRejected
+        try:
+            self.model_agent.update_params(request)
+        except Exception as exc:
+            if (getattr(self.model_agent, '_weight_update_mutated', True)
+                    or not getattr(self.model_agent, '_weight_update_store_untouched', True)):
+                raise
+            return WeightUpdateRejected(False, str(exc))
 
     def get_checkpoint_engine_status(self):
         """Get local checkpoint-engine readiness."""
@@ -140,9 +147,9 @@ class WorkerWrapperBase:
         """Init disaggregated weights-update process group."""
         return self.model_agent.init_weights_update_group(request)
 
-    def update_weights_from_distributed(self, request: Any):
+    def update_weights_from_distributed(self, request: Any, reject_reason: str | None = None):
         """Receive weights through the disaggregated process group."""
-        return self.model_agent.update_weights_from_distributed(request)
+        return self.model_agent.update_weights_from_distributed(request, reject_reason)
 
     def destroy_weights_update_group(self, request: Any):
         """Tear down a previously initialized weights-update process group."""
@@ -166,6 +173,9 @@ class WorkerWrapperBase:
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
         self.model_agent.wakeup(tags)
+        if tags is None or 'kv_cache' in tags:
+            hot = getattr(getattr(self.model_agent, 'state_cache_engine', None), 'hot_swa', None)
+            return hot.pool_slots if hot is not None else 0
 
     def get_input_processor(self):
         """Build cache engine."""

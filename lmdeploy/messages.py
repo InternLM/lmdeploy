@@ -683,6 +683,13 @@ class PytorchEngineConfig:
     piecewise_cudagraph_max_tokens: int | None = None
     communication_backend: Literal['nccl', 'auto'] = 'nccl'
     moe_backend: Literal['default', 'deepgemm_mega_moe'] = 'default'
+    swa_recovery_policy: Literal['hot_swa_plus_bounded_replay', 'always_bounded_replay', 'exact'] | None = None
+    encoder_swa_bounded_replay: Literal['off', 'mask', 'compact'] | None = None
+    decoder_swa_bounded_replay: Literal['off', 'mask', 'compact'] | None = None
+    hot_swa_pool_backend: Literal['host', 'hbm'] | None = None
+    hot_swa_pool_slots: int | None = None
+    hot_swa_ttl_sec: float = 180.0
+    enable_deterministic: bool = False
 
     def __post_init__(self):
         """Check input validation."""

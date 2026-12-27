@@ -327,6 +327,27 @@ def test_shifted_prefill_keeps_multimodal_embeddings_in_their_chunk(spans, budge
         chunker.multimodals = seq._input_multimodals
 
 
+def test_block_only_store_omits_runtime_state_ids():
+    seq = _DummySeq(0, 16, {}, {})
+    maker = _make_policy_maker(seq)
+    maker.config.is_ssm = True
+    maker.long_context_chunker.clear()
+    maker.scheduler = _FakeScheduler([seq])
+    maker.scheduler.cache_config = SimpleNamespace(has_store_checkpoints=False)
+    maker.scheduler.kv_connector = object()
+    inputs = _fake_model_inputs()
+    inputs.state_offsets = torch.tensor([1])
+    inputs.seq_length = torch.tensor([16])
+    maker.create_model_inputs = lambda seqs, is_prefill: inputs
+    maker.create_model_inputs_delta_valid_only = lambda: (None, [], [])
+    maker._prepare_prefill_cache_inputs = lambda seqs: None
+    maker.scheduler.build_connector_meta = Mock(return_value=None)
+    maker._make_forward_inputs(prefill=True)
+    kwargs = maker.scheduler.build_connector_meta.call_args.kwargs
+    assert kwargs['connector_token_lens'] == (16,)
+    assert kwargs['connector_state_ids'] == ()
+
+
 @pytest.mark.parametrize('local_copy', [None, ((1,), (3,))])
 def test_store_state_copy_is_attached_to_actual_prefill_without_apc(local_copy):
     seq = _DummySeq(0, 16, {}, {})
@@ -334,6 +355,7 @@ def test_store_state_copy_is_attached_to_actual_prefill_without_apc(local_copy):
     maker.config.is_ssm = True
     maker.long_context_chunker.clear()
     maker.scheduler = _FakeScheduler([seq])
+    maker.scheduler.cache_config = SimpleNamespace(has_store_checkpoints=True)
     maker.scheduler.kv_connector = object()
     inputs = _fake_model_inputs()
     inputs.history_lengths = torch.tensor([0])

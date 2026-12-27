@@ -75,6 +75,7 @@ class MultiModalData:
     mrope_pos_ids: np.ndarray | None = None
 
     content_hash: str | None = None
+    image_grid_thw_host: tuple[int, ...] | None = None
 
     def __post_init__(self):
         if self.end is None:
@@ -100,6 +101,8 @@ class MultiModalData:
         if self.meta is not None:
             new_meta = dict()
             for k, v in self.meta.items():
+                if k == 'image_grid_thw' and isinstance(v, Tensor) and v.device.type == 'cpu':
+                    out_dict['image_grid_thw_host'] = tuple(v.reshape(-1).tolist())
                 if isinstance(v, Tensor):
                     v = v.to(device=device, non_blocking=non_blocking)
                 elif hasattr(v, 'to_device'):
