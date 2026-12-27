@@ -96,7 +96,7 @@ class DSpark(DFlash):
         return ProposalWarmupPlan(tuple(cases))
 
     def _is_bundled(self) -> bool:
-        return getattr(self.specdecode_config.dspark, 'bundled_draft', False)
+        return getattr(getattr(self.specdecode_config, 'dspark', None), 'bundled_draft', False)
 
     def _materialize_context(self, context_inputs, target_hidden, cache_engine, accepted_lengths=None):
         if self._is_bundled():
