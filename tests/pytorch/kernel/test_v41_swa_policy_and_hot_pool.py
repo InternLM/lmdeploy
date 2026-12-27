@@ -631,11 +631,12 @@ def test_multimodal_bounded_prefill_sync_debug():
 
 
 @pytest.mark.parametrize('bundled', [False, True])
-def test_executor_resolves_swa_checkpoint_ownership(bundled):
+@pytest.mark.parametrize('policy', [None, HOT, ALWAYS, 'exact'])
+def test_executor_resolves_swa_checkpoint_ownership(bundled, policy):
     from lmdeploy.pytorch.config import DistConfig, StateCacheSpec
     from lmdeploy.pytorch.models.deepseek_v41.dspark import V41_DSPARK_WINDOW_KV_CACHE_NAME
 
-    cache = _config()
+    cache = _config(swa_recovery_policy=policy)
     target = _builder(cache)
     target.hf_config.model_type = 'deepseek_v41'
     spec = None
@@ -645,9 +646,16 @@ def test_executor_resolves_swa_checkpoint_ownership(bundled):
         draft = SimpleNamespace(hf_config=SimpleNamespace(architectures=['DeepseekV41DSparkModel'],
                                                           model_type='deepseek_v41_dspark'),
                                 state_cache_specs=[draft_state])
-        spec = SimpleNamespace(method='dspark', model_config=draft, dspark=SimpleNamespace(bundled_draft=True))
+        spec = SimpleNamespace(method='dspark', model_config=draft, cache_config=_config(),
+                               dspark=SimpleNamespace(bundled_draft=True))
     ExecutorBase('', target, cache, SimpleNamespace(), DistConfig(), SimpleNamespace(), specdecode_config=spec)
-    assert cache.hot_swa_enabled is not bundled
-    assert cache.has_store_checkpoints is bundled
-    assert all(s.prefix_checkpoint == s.store_cacheable == bundled for s in target.state_cache_specs)
-    assert (cache.prefix_cache_state_budget > 0) is bundled
+    exact = policy == 'exact'
+    assert cache.swa_recovery_policy == (policy or HOT)
+    assert cache.hot_swa_enabled is (policy in (None, HOT))
+    assert cache.has_store_checkpoints is exact
+    assert all(s.prefix_checkpoint == s.store_cacheable == exact for s in target.state_cache_specs)
+    assert (cache.prefix_cache_state_budget > 0) is exact
+    if bundled:
+        assert draft_state.prefix_checkpoint == draft_state.store_cacheable == exact
+        assert spec.cache_config.has_store_checkpoints is exact
+        assert spec.cache_config.prefix_cache_state_budget == cache.prefix_cache_state_budget

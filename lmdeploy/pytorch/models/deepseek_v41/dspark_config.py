@@ -17,7 +17,7 @@ import torch
 
 from lmdeploy.pytorch.config import ModelConfig, StateCacheSpec
 from lmdeploy.pytorch.configurations.builder import AutoModelConfigBuilder
-from lmdeploy.pytorch.consts import V4_PACKED_TOKEN_DIM, V41_BLOCK_SIZE
+from lmdeploy.pytorch.consts import V4_PACKED_TOKEN_DIM, V41_BLOCK_SIZE, V41_SWA_RING_CAPACITY
 
 V41_DSPARK_WINDOW_KV_CACHE_NAME = 'v41_dspark_window_kv_fp8'
 V41_DSPARK_DEFAULT_WINDOW_SIZE = 128
@@ -285,8 +285,24 @@ def validate_v41_dspark_prefix_config(
             'DeepSeek-V4.1 DSpark prefix caching requires the bundled DeepseekV41DSparkModel '
             'two-region window state cache and non-compact target state checkpoints.'
         )
+    # The last prompt window reconstructs the draft from target aux states.
+    # Only exact reuse may resume with fewer than a window of uncached tokens.
+    bounded = cache_config.bounded_swa
+    if bounded and (cache_config.swa_window_size != V41_DSPARK_DEFAULT_WINDOW_SIZE
+                    or cache_config.swa_alignment != V41_DSPARK_DEFAULT_WINDOW_SIZE
+                    or draft.state_cache_specs[0].shape != (V41_SWA_RING_CAPACITY, V4_PACKED_TOKEN_DIM)
+                    or cache_config.has_store_checkpoints):
+        raise ValueError('Bounded DSpark requires a 128-token replay tail, 144-row rings and KV-only Store.')
+    for state in draft.state_cache_specs:
+        state.prefix_checkpoint = state.store_cacheable = not bounded
+    draft_cache = getattr(specdecode_config, 'cache_config', None)
+    if draft_cache is not None:
+        draft_cache.bind_store_state_specs(draft.state_cache_specs)
+        # Slot IDs are shared even when both pools are entirely runtime-only.
+        draft_cache.prefix_cache_state_budget = 0 if bounded else cache_config.prefix_cache_state_budget
+        draft_cache.num_state_caches = cache_config.num_state_caches
     if (
-        check_state_budget
+        not bounded and check_state_budget
         and cache_config.enable_prefix_caching
         and int(getattr(cache_config, 'prefix_cache_state_budget', 0) or 0) <= 0
     ):

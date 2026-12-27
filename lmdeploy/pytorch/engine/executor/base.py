@@ -80,18 +80,15 @@ class ExecutorBase:
         dspark_bundled = (specdecode_config is not None and specdecode_config.method == 'dspark'
                           and bool(getattr(getattr(specdecode_config, 'dspark', None), 'bundled_draft', False)))
         if getattr(model_config, 'swa_alignment', 0):
-            if dspark_bundled and (cache_config.enable_prefix_caching or cache_config.use_mooncake_store):
-                # Hot replicas only contain target rows. A bundled draft must
-                # restore its own two-region ring at the same prefix boundary.
-                if cache_config.swa_recovery_policy != 'exact':
-                    logger.info('Using paired exact SWA checkpoints for bundled target and draft prefix reuse.')
-                cache_config.swa_recovery_policy = 'exact'
             cache_config.swa_require_exact |= bool(
                 getattr(backend_config, 'enable_deterministic', False)
                 or getattr(misc_config, 'enable_return_routed_experts', False)
                 or (getattr(cache_config.kv_transfer_config, 'kv_connector_extra_config', None)
                     or {}).get('store_routed_experts', False))
             self._adjust_block_size()
+            if dspark_bundled and (cache_config.enable_prefix_caching or cache_config.use_mooncake_store):
+                logger.info('Bundled draft prefix recovery uses %s with %s.', cache_config.swa_recovery_policy,
+                            'tail reconstruction' if cache_config.bounded_swa else 'paired state checkpoints')
         specs = getattr(model_config, 'state_cache_specs', None)
         if specs or (specs is not None and not getattr(model_config, 'states_shapes', ())):
             cache_config.bind_store_state_specs(specs)

@@ -2555,7 +2555,7 @@ class BaseModelAgent:
             state=[] if bounded else [asdict(spec) for spec in self.model_config.state_cache_specs],
         )
         draft_state = getattr(self.spec_agent, 'state_cache_engine', None)
-        if draft_state is not None:
+        if draft_state is not None and not bounded:
             spec = self.spec_agent.specdecode_config
             schema.update(
                 draft_state=[asdict(item) for item in spec.model_config.state_cache_specs],
@@ -2669,7 +2669,7 @@ class BaseModelAgent:
             if self.kv_connector is not None:
                 state_pools = self.state_cache_engine.connector_state_cache_pools
                 draft_state = getattr(self.spec_agent, 'state_cache_engine', None)
-                if draft_state is not None:
+                if draft_state is not None and not self.cache_config.bounded_swa:
                     if draft_state.cache_config.num_state_caches != self.cache_config.num_state_caches:
                         raise ValueError('Store target and draft must share the same checkpoint slot namespace.')
                     state_pools = (*state_pools, *draft_state.connector_state_cache_pools)
