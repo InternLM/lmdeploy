@@ -21,6 +21,7 @@ from ..adapter import (
 )
 from ..errors import create_error_response, create_request_error_response
 from ..protocol import CountTokensRequest, CountTokensResponse
+from .validation import validate_tool_choice_tools
 
 
 def _validate_headers(raw_request: Request):
@@ -46,13 +47,18 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
                 error_type='not_found_error',
             )
 
+        tool_choice_error = validate_tool_choice_tools(request)
+        if tool_choice_error is not None:
+            return tool_choice_error
+
         try:
             reasoning_effort, template_kwargs = resolve_thinking(request, server_context.async_engine)
             if reasoning_effort is not None:
                 template_kwargs = dict(template_kwargs or {}, reasoning_effort=reasoning_effort)
             messages = to_lmdeploy_messages(request, merge_inline_system=merge_inline_system)
             tools = render_count_tools(getattr(server_context, 'response_parser_cls', None),
-                                       to_openai_tools(enabled_tools(request)))
+                                       to_openai_tools(enabled_tools(request)),
+                                       request.tool_choice)
             input_tokens = count_input_tokens(
                 server_context.async_engine,
                 messages,

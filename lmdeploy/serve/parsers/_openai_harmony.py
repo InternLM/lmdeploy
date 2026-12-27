@@ -48,7 +48,21 @@ class GptOssResponseParser(ResponseParser):
     @classmethod
     def render_tools(cls, request: ChatCompletionRequest) -> list[dict] | None:
         """GPT-OSS templates read `tool.function`, so keep the wrappers."""
-        if request.tools is None or request.tool_choice == 'none':
+        if request.tool_choice == 'none':
+            return None
+        if not request.tools:
+            if isinstance(request.tool_choice, AllowedToolChoice):
+                allowed = [
+                    {
+                        'type': t.get('type', 'function'),
+                        'function': {'description': None, 'parameters': None, **func},
+                    }
+                    for t in request.tool_choice.allowed_tools.tools
+                    if isinstance(t, dict)
+                    and isinstance((func := t.get('function')), dict)
+                    and 'name' in func
+                ]
+                return allowed or None
             return None
         if getattr(request.tool_choice, 'type', None) == 'function':
             # ToolChoice (type='function'): keep only the selected tool.
@@ -430,7 +444,10 @@ class GptOssResponseParser(ResponseParser):
         - ``content``: assistant final-channel content fragment.
         - ``reasoning``: assistant analysis-channel reasoning fragment.
         """
-        allow_tools = getattr(self.request, 'tool_choice', 'auto') != 'none'
+        allow_tools = (
+            bool(getattr(self.request, 'tools', True))
+            and getattr(self.request, 'tool_choice', 'auto') != 'none'
+        )
         for token in token_ids:
             prev_recipient = self.parser.current_recipient
             self.parser.process(token)

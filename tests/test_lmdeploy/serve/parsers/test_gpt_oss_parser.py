@@ -5,7 +5,12 @@ import pytest
 pytest.importorskip('openai_harmony')
 
 from lmdeploy._guided_decoding import ensure_response_format_compilable
-from lmdeploy.serve.openai.protocol import ChatCompletionRequest, JsonSchema, ResponseFormat
+from lmdeploy.serve.openai.protocol import (
+    AllowedToolChoice,
+    ChatCompletionRequest,
+    JsonSchema,
+    ResponseFormat,
+)
 from lmdeploy.serve.parsers import _openai_harmony as openai_harmony_mod
 from lmdeploy.serve.parsers import gpt_oss_response_parser as gpt_oss_mod
 
@@ -192,6 +197,79 @@ class TestGptOssResponseParser:
         assert content == 'Result: sunny'
         assert reasoning == 'Need tool. '
         assert parser.reasoning_tokens == 1
+        assert tool_calls is not None
+        assert [call.function.name for call in tool_calls] == ['get_weather', 'get_time']
+        assert [call.function.arguments for call in tool_calls] == ['{"location":"Beijing"}', '{"tz":"UTC"}']
+
+    @pytest.mark.parametrize('tools', [None, []])
+    def test_no_tools_explicit_auto_treats_tool_channel_as_content(self, monkeypatch, tools):
+        monkeypatch.setattr(
+            openai_harmony_mod,
+            'StreamableParser',
+            lambda *args, **kwargs: _FakeStreamableParser(_scripted_events()),
+        )
+        request = ChatCompletionRequest(
+            model='openai/gpt-oss-20b',
+            messages=[],
+            tools=tools,
+            tool_choice='auto',
+        )
+        parser = gpt_oss_mod.GptOssResponseParser(request=request)
+        assert parser.request.tools is None
+
+        delta, tool_emitted = first_stream_delta(
+            parser.stream_chunk(delta_text='ignored', delta_token_ids=[1, 2, 3, 4, 5, 6, 7, 8]))
+        assert delta is not None
+        assert delta.tool_calls is None
+        assert tool_emitted is False
+        assert delta.reasoning_content == 'Need tool. '
+        assert delta.content == '{"location":"Beijing"}{"tz":"UTC"}Result: sunny'
+
+        parser = gpt_oss_mod.GptOssResponseParser(request=request)
+        content, tool_calls, reasoning = parser.parse_complete(text='', token_ids=[1, 2, 3, 4, 5, 6, 7, 8])
+        assert tool_calls is None
+        assert reasoning == 'Need tool. '
+        assert content == '{"location":"Beijing"}{"tz":"UTC"}Result: sunny'
+
+    @pytest.mark.parametrize('tools', [None, []])
+    @pytest.mark.parametrize('mode', ['auto', 'required'])
+    def test_allowed_tool_choice_without_top_level_tools_parses_tool_calls(self, monkeypatch, tools, mode):
+        monkeypatch.setattr(
+            openai_harmony_mod,
+            'StreamableParser',
+            lambda *args, **kwargs: _FakeStreamableParser(_scripted_events()),
+        )
+        request = ChatCompletionRequest(
+            model='openai/gpt-oss-20b',
+            messages=[],
+            tools=tools,
+            tool_choice=AllowedToolChoice(allowed_tools={
+                'mode': mode,
+                'tools': [
+                    {'type': 'function', 'function': {'name': 'get_weather'}},
+                    {'type': 'function', 'function': {'name': 'get_time'}},
+                ],
+            }),
+        )
+        parser = gpt_oss_mod.GptOssResponseParser(request=request)
+        assert parser.request.tools is not None
+        assert [t['function']['name'] for t in parser.request.tools] == ['get_weather', 'get_time']
+
+        delta, tool_emitted = first_stream_delta(
+            parser.stream_chunk(delta_text='ignored', delta_token_ids=[1, 2, 3, 4, 5, 6, 7, 8]))
+        assert delta is not None
+        assert tool_emitted is True
+        assert delta.tool_calls is not None
+        assert [tc.function.name for tc in delta.tool_calls if tc.function and tc.function.name] == [
+            'get_weather',
+            'get_time',
+        ]
+        assert delta.content == 'Result: sunny'
+
+        parser = gpt_oss_mod.GptOssResponseParser(request=request)
+        content, tool_calls, reasoning = parser.parse_complete(text='', token_ids=[1, 2, 3, 4, 5, 6, 7, 8])
+        assert content == 'Result: sunny'
+        assert reasoning == 'Need tool. '
         assert tool_calls is not None
         assert [call.function.name for call in tool_calls] == ['get_weather', 'get_time']
         assert [call.function.arguments for call in tool_calls] == ['{"location":"Beijing"}', '{"tz":"UTC"}']

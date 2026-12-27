@@ -368,3 +368,32 @@ def test_to_openai_messages_skips_empty_user_tool_result_block_message():
         'tool_call_id': 'toolu_123',
         'content': '',
     }]
+
+
+def test_to_lmdeploy_messages_preserves_user_tool_result_roles_and_boundaries():
+    request = _make_request(
+        messages=[{
+            'role': 'user',
+            'content': [
+                {
+                    'type': 'tool_result',
+                    'tool_use_id': 'toolu_123',
+                    'content': '24C sunny',
+                },
+                {
+                    'type': 'text',
+                    'text': 'Now summarize.',
+                },
+            ],
+        }])
+    assert to_lmdeploy_messages(request) == [
+        {
+            'role': 'tool',
+            'tool_call_id': 'toolu_123',
+            'content': '24C sunny',
+        },
+        {
+            'role': 'user',
+            'content': 'Now summarize.',
+        },
+    ]
