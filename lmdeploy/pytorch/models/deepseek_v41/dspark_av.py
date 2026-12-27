@@ -105,7 +105,11 @@ def packed_graph_shape(
     max_width: int,
 ) -> tuple[int, int]:
     """Return ``(batch_capacity, token_capacity)`` for packed AV CUDA graphs."""
-    req_sizes = packed_request_sizes(batch_buckets, max_width)
+    return _graph_shape_for_buckets(packed_request_sizes(batch_buckets, max_width), batch, tokens, max_width)
+
+
+def _graph_shape_for_buckets(req_sizes, batch, tokens, max_width):
+    """Use resolved capture sizes verbatim, without inserting uncaptured intermediate buckets."""
     batch_cap = padded_tokens(req_sizes, batch)
     if not batch <= tokens <= batch * max_width:
         raise ValueError(
@@ -420,15 +424,15 @@ def _default_analytical_cost_tables(
             table[tail] = ys[-1] + slope * (grid[tail] - xs[-1])
         return table
 
-    # Measured H200 TP8 DeepSeek-V4.1 DSpark + target verify (40L, FlashInfer AR + 8K ctx):
+    # H200 TP8, DeepSeek-V4.1 DSpark + target verify (bd135a35). KV reads are charged separately.
     tp8_draft_xs = np.array([0.0, 1.0, 8.0, 16.0, 32.0, 64.0, 128.0], dtype=np.float64)
-    tp8_draft_ys = np.array([0.85, 0.85, 0.92, 1.00, 1.15, 1.45, 2.20], dtype=np.float64)
+    tp8_draft_ys = np.array([0.75, 0.75, 0.85, 0.92, 1.05, 1.35, 2.00], dtype=np.float64)
     tp8_verify_xs = np.array(
         [0.0, 1.0, 4.0, 6.0, 8.0, 16.0, 32.0, 48.0, 64.0, 96.0, 128.0, 192.0, 256.0, 384.0, 768.0],
         dtype=np.float64,
     )
     tp8_verify_ys = np.array(
-        [5.38, 5.38, 6.20, 6.99, 7.50, 9.20, 11.20, 12.80, 14.20, 16.60, 18.60, 22.20, 25.80, 32.64, 53.40],
+        [5.20, 5.20, 5.52, 5.75, 6.00, 6.75, 7.80, 8.70, 9.80, 11.50, 13.10, 16.20, 19.30, 25.80, 44.00],
         dtype=np.float64,
     )
 
@@ -636,9 +640,10 @@ class DSparkAdaptiveVerification:
         self.max_slots = max(1, int(max_slots))
         self.device = torch.device(device)
         self.confidence_threshold = confidence_threshold
-        self.batch_buckets = tuple(batch_buckets) if batch_buckets is not None else (1, 2, 4, 6, 8, 12, 16, 32, 64, 128)
+        configured = tuple(sorted(set(batch_buckets))) if batch_buckets is not None else ()
+        self.batch_buckets = configured or (1, 2, 4, 6, 8, 12, 16, 32, 64, 128)
         self.attn_tp = max(1, int(attn_tp))
-        self.kv_cost_ms_per_token = 0.0
+        self.kv_cost_ms_per_token = 6.5e-6 if self.attn_tp >= 4 else 0.0
         self._custom_curves: tuple[list[tuple[int, float]], list[tuple[int, float]], int] | None = None
         self.cost_tables = _default_analytical_cost_tables(self.max_slots, self.num_spec_tokens, attn_tp=self.attn_tp)
         self.last_stop_threshold: float = 0.0
@@ -818,6 +823,12 @@ class DSparkAdaptiveVerification:
             if step > 1:
                 candidates = np.arange(0, max_draft_budget + 1, step, dtype=np.int64)
                 draft_budget = int(candidates[int(np.argmax(tokens_per_ms[candidates]))])
+                # The flatter TP8 curve can round a single useful prefix up to
+                # a full verification batch. Keep anchors if the unconstrained
+                # optimum cannot fill even the first batch-aligned increment.
+                if (draft_budget == step and self.attn_tp >= 4 and self._custom_curves is None
+                        and np.argmax(tokens_per_ms) < step):
+                    draft_budget = 0
             else:
                 draft_budget = int(np.argmax(tokens_per_ms))
             stop_threshold = float(draft_table[req_idx] / max(self.num_spec_tokens, 1) * tokens_per_ms[draft_budget])
@@ -881,7 +892,7 @@ class DSparkAdaptiveVerification:
                 cols = torch.arange(self.max_width, device=device)
                 offsets = torch.zeros(2, device=device, dtype=torch.long)
                 offsets[1:].fill_(width)
-                shape = packed_graph_shape(self.batch_buckets, 1, width, self.max_width)
+                shape = _graph_shape_for_buckets(self.batch_buckets, 1, width, self.max_width)
                 lengths = torch.full((1,), width, device=device, dtype=torch.long)
                 layout = VerificationLayout(cols[count:count + 1], lengths, offsets, torch.zeros_like(cols[:width]),
                                             cols[:width], cols.clamp_max(count)[None], not count, count,
@@ -935,8 +946,8 @@ class DSparkAdaptiveVerification:
             if dense_ids is not None:
                 packed_ids.view(-1).copy_(dense_ids[rows, columns])
 
-        batch_cap, tok_cap = packed_graph_shape(self.batch_buckets, max(batch_size, 1), max(total_tokens, 1),
-                                                self.max_width)
+        batch_cap, tok_cap = _graph_shape_for_buckets(
+            self.batch_buckets, max(batch_size, 1), max(total_tokens, 1), self.max_width)
         return VerificationLayout(
             verified=verified,
             q_seqlens=q_seqlens,
@@ -1435,8 +1446,14 @@ def maybe_build_dspark_av(
             attn_tp = int(get_tp_world_rank('attn')[0] or 1)
         except Exception:
             attn_tp = 1
+    buckets = getattr(cache_config, 'cudagraph_capture_batch_sizes', None) or None
+    if buckets:
+        from lmdeploy.pytorch.config import normalize_cudagraph_capture_batch_sizes
+
+        buckets = normalize_cudagraph_capture_batch_sizes(buckets, getattr(cache_config, 'max_batches', max(buckets)))
     return DSparkAdaptiveVerification(
         specdecode_config.num_speculative_tokens,
+        batch_buckets=buckets,
         max_slots=max_slots,
         device=device,
         confidence_threshold=None if dspark_cfg is None else dspark_cfg.confidence_threshold,

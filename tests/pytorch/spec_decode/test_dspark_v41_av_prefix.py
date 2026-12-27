@@ -769,8 +769,8 @@ def test_wave3_attn_tp_cost_tables_and_pure_greedy_fast_path(monkeypatch):
     d1, v1 = av_tp1.cost_tables
     d8, v8 = av_tp8.cost_tables
     assert v1[1] == pytest.approx(14.4) and v1[6] == pytest.approx(16.0) and v1[64] == pytest.approx(52.0)
-    assert v8[1] == pytest.approx(5.38) and v8[6] == pytest.approx(6.99) and v8[384] == pytest.approx(32.64)
-    assert d1[1] == pytest.approx(1.05) and d8[1] == pytest.approx(0.85)
+    assert v8[1] == pytest.approx(5.20) and v8[6] == pytest.approx(5.75) and v8[384] == pytest.approx(25.80)
+    assert d1[1] == pytest.approx(1.05) and d8[1] == pytest.approx(0.75)
     # Survives sync_cache_config expansion!
     cc_big = CacheConfig(max_batches=64, block_size=64, num_cpu_blocks=0, num_gpu_blocks=64, num_state_caches=512)
     av_tp1.sync_cache_config(cc_big)
@@ -2112,3 +2112,47 @@ def test_phase5_stack2_b10_lazy_host_rows_nonblocking_ring_and_attn_tp_fallback(
     monkeypatch.setattr('lmdeploy.pytorch.distributed.get_tp_world_rank', lambda *a, **kw: (2, 0))
     built = maybe_build_dspark_av(sc, cc, device='cpu', dist_ctx=None)
     assert built is not None and built.attn_tp == 2
+
+
+@pytest.mark.parametrize('batch,confidence,short_q,long_q', [
+    (1, .55, 6, 6), (8, .55, 4, 5), (32, .60, 3, 5), (64, .60, 3, 5),
+])
+def test_tp8_calibrated_budget(batch, confidence, short_q, long_q):
+    av = DSparkAdaptiveVerification(5, max_slots=batch, device='cpu', attn_tp=8)
+    slots = torch.arange(batch)
+    for _ in range(2):
+        av.record_confidences(torch.full((batch, 5), confidence), slots)
+    scheduled = np.full(batch, 5)
+    for context, width in ((8192, short_q), (91211, long_q)):
+        budget, _ = av.select_budget(scheduled, np.arange(batch), total_kv_tokens=batch * context, budget_step=batch)
+        assert budget == (width - 1) * batch
+        assert av.select_budget(scheduled, np.arange(batch), np.full(batch, context), budget_step=batch)[0] == budget
+    if batch >= 8:
+        av.kv_cost_ms_per_token = 0.
+        assert av.select_budget(scheduled, np.arange(batch), total_kv_tokens=91211 * batch,
+                                budget_step=batch)[0] == (short_q - 1) * batch
+
+
+@pytest.mark.parametrize('tp', [1, 4, 8])
+def test_cost_overrides_and_capture_buckets_survive_resize(tp):
+    from lmdeploy.pytorch.models.deepseek_v41.dspark_av import maybe_build_dspark_av
+
+    sc = SimpleNamespace(enable_adaptive_verification=True, method='dspark', num_speculative_tokens=5,
+                         dspark=None, dist_config=SimpleNamespace(attn_tp=tp))
+    cache = SimpleNamespace(max_batches=16, cudagraph_capture_batch_sizes=[8, 4, 4, 32])
+    av = maybe_build_dspark_av(sc, cache, device='cpu')
+    assert av.batch_buckets == (4, 8, 16)
+    assert av.build_layout(torch.arange(5), None, 0).batch_capacity == 8
+    cache.num_state_caches = 256
+    av.sync_cache_config(cache)
+    assert av.kv_cost_ms_per_token == (6.5e-6 if tp >= 4 else 0.)
+    draft, verify = av.cost_tables
+    assert (draft[32], verify[128]) == ((1.05, 13.10) if tp >= 4 else (2.10, 96.0))
+    av.set_cost_curves([(1, .25), (8, .5)], [(1, 4.), (16, 5.)], kv_cost_ms_per_token=2.e-5)
+    cache.num_state_caches = 512
+    av.sync_cache_config(cache)
+    assert av.kv_cost_ms_per_token == 2.e-5 and av.cost_tables[0][8] == .5
+    av.set_cost_curves([(1, .25)], [(1, 4.)])
+    assert av.kv_cost_ms_per_token == 0.
+    cache.cudagraph_capture_batch_sizes = []
+    assert maybe_build_dspark_av(sc, cache, device='cpu').batch_buckets[0] == 1
