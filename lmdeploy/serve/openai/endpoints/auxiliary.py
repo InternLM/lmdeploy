@@ -5,6 +5,7 @@ from http import HTTPStatus
 
 from fastapi import APIRouter, Depends, Request
 
+from lmdeploy.serve.core.async_engine import resolve_vocab_size, validate_token_ids
 from lmdeploy.serve.openai.errors import create_error_response
 from lmdeploy.serve.openai.protocol import (
     EmbeddingsRequest,
@@ -91,7 +92,7 @@ def register(router: APIRouter, server_context) -> None:
                 input_ids = [
                     async_engine.tokenizer.encode(p) for p in request_input
                 ]
-            elif isinstance(request_input[0], int):  # list[int]
+            elif isinstance(request_input[0], int) and not isinstance(request_input[0], bool):  # list[int]
                 input_ids = [request_input]
             elif isinstance(request_input[0], list):  # list[list[int]]
                 input_ids = request_input
@@ -103,7 +104,21 @@ def register(router: APIRouter, server_context) -> None:
             return create_error_response(HTTPStatus.BAD_REQUEST,
                                          'Input must be a string or a list.')
 
-        batch_scores = await async_engine.async_get_reward_score(input_ids)
+        vocab_size = resolve_vocab_size(async_engine)
+        for idx, seq in enumerate(input_ids):
+            if not isinstance(seq, list) or not seq:
+                return create_error_response(
+                    HTTPStatus.BAD_REQUEST,
+                    f'Input at index {idx} must be a non-empty list of token IDs.')
+            try:
+                validate_token_ids(seq, vocab_size=vocab_size)
+            except ValueError as e:
+                return create_error_response(HTTPStatus.BAD_REQUEST, str(e))
+
+        try:
+            batch_scores = await async_engine.async_get_reward_score(input_ids)
+        except ValueError as e:
+            return create_error_response(HTTPStatus.BAD_REQUEST, str(e))
         prompt_tokens = sum(len(ids) for ids in input_ids)
         usage = UsageInfo.build(prompt_tokens=prompt_tokens,
                                 completion_tokens=0,
@@ -143,6 +158,11 @@ def register(router: APIRouter, server_context) -> None:
         if not input_ids:
             return create_error_response(HTTPStatus.BAD_REQUEST,
                                          'Input must not be empty.')
+        try:
+            validate_token_ids(input_ids,
+                               vocab_size=resolve_vocab_size(async_engine))
+        except ValueError as e:
+            return create_error_response(HTTPStatus.BAD_REQUEST, str(e))
 
         try:
             ppl = await async_engine.async_get_ppl(input_ids)

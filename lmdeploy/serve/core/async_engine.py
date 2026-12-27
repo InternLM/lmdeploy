@@ -123,6 +123,48 @@ def _client_visible_preprocess_message(exc: Exception) -> str:
     return f'Request preprocessing failed: {exc}'
 
 
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+def resolve_vocab_size(async_engine: Any) -> int | None:
+    """Resolve the model's vocabulary size upper bound if available."""
+    if async_engine is None:
+        return None
+    engine = getattr(async_engine, 'engine', None)
+    if engine is not None:
+        for attr in ('vocab_size', '_vocab_size'):
+            size = _positive_int(getattr(engine, attr, None))
+            if size is not None:
+                return size
+    hf_cfg = getattr(async_engine, 'hf_cfg', None)
+    if hf_cfg is not None:
+        for cfg in (getattr(hf_cfg, 'text_config', None), getattr(hf_cfg, 'llm_config', None), hf_cfg):
+            if cfg is None:
+                continue
+            for attr in ('padded_vocab_size', 'vocab_size'):
+                size = _positive_int(getattr(cfg, attr, None))
+                if size is not None:
+                    return size
+    return None
+
+
+def validate_token_ids(input_ids: Any, vocab_size: int | None = None) -> None:
+    """Validate that ``input_ids`` contains valid non-negative integer token
+    IDs within ``[0, vocab_size)`` when ``vocab_size`` is known."""
+    if isinstance(input_ids, (str, bytes)) or not isinstance(input_ids, (list, tuple)):
+        raise ValueError(f'input_ids must be a list of integers, got {type(input_ids).__name__}.')
+    for idx, token_id in enumerate(input_ids):
+        if isinstance(token_id, bool) or not isinstance(token_id, int):
+            raise ValueError(f'input_ids[{idx}] must be an integer, got {token_id!r}.')
+        if token_id < 0:
+            raise ValueError(f'input_ids[{idx}] must be non-negative, got {token_id}.')
+        if vocab_size is not None and token_id >= vocab_size:
+            raise ValueError(f'input_ids[{idx}] ({token_id}) is out of range for vocab_size {vocab_size}.')
+
+
 class AsyncEngine:
     """Async inference engine. Maintaining a bunch of tm_model instances.
 
@@ -668,6 +710,7 @@ class AsyncEngine:
 
             if input_ids is None:
                 raise RequestError(ErrorCode.PREPROCESS_FAILED)
+            AsyncEngine._validate_token_ids(self, input_ids)
             input_len = len(input_ids)
             if input_len >= self.session_len:
                 raise RequestError(
@@ -1050,15 +1093,20 @@ class AsyncEngine:
 
     """ DistServe Async Engine API End """
 
+    def _validate_token_ids(self, input_ids: Any) -> None:
+        validate_token_ids(input_ids, vocab_size=resolve_vocab_size(self))
+
     async def async_get_reward_score(self, input_ids: list) -> list[float]:
         """Async version of get_reward_score."""
         supported_reward_models = ['InternLM2ForRewardModel', 'Qwen2ForRewardModel']
         if self.arch not in supported_reward_models:
             raise ValueError(f'{self.arch} is not in reward model list: {supported_reward_models}')
-        assert isinstance(input_ids, list)
-        assert all(isinstance(x, int) for x in input_ids) or all(isinstance(x, list) for x in input_ids)
-        # Make input_ids a list of token_id list
-        input_ids = [input_ids] if isinstance(input_ids[0], int) else input_ids
+        if not isinstance(input_ids, list) or not input_ids:
+            raise ValueError('input_ids must be a non-empty list.')
+        if all(isinstance(x, int) for x in input_ids):
+            input_ids = [input_ids]
+        elif not all(isinstance(x, list) for x in input_ids):
+            raise ValueError('input_ids must be a list of integers or a list of integer lists.')
 
         logits = await self.async_get_logits(input_ids=input_ids)
 
@@ -1069,7 +1117,12 @@ class AsyncEngine:
     async def async_get_logits(self,
                                input_ids,
                                sessions: list['Session'] | None = None) -> list[torch.Tensor]:
-        assert input_ids and all(isinstance(_, list) for _ in input_ids)
+        if not isinstance(input_ids, list) or not input_ids or not all(isinstance(seq, list) for seq in input_ids):
+            raise ValueError('input_ids must be a non-empty list of token ID lists.')
+        for seq in input_ids:
+            if not seq:
+                raise ValueError('input_ids entries must not be empty.')
+            AsyncEngine._validate_token_ids(self, seq)
         assert sessions is None or (len(sessions) == len(input_ids))
 
         logits = [None] * len(input_ids)
@@ -1117,6 +1170,7 @@ class AsyncEngine:
             raise ValueError('async_get_ppl is not supported when prefix caching is on.')
         if self.speculative_config is not None:
             raise ValueError('async_get_ppl is not supported when speculative decoding is on.')
+        AsyncEngine._validate_token_ids(self, input_ids)
         # position i predicts token i+1, so the last position has no target
         num_scored = len(input_ids) - 1
         if num_scored < 1:

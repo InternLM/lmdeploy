@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from lmdeploy.messages import PytorchEngineConfig
+from lmdeploy.serve.core.async_engine import resolve_vocab_size, validate_token_ids
 from lmdeploy.serve.openai.protocol import ChatCompletionRequest
 
 # Upper bound for `n` (number of choices). Each choice is a separate
@@ -103,6 +104,13 @@ def check_request(request: ChatCompletionRequest,
             return 'messages must not be empty unless input_ids is set.'
         if len(request.input_ids) == 0:
             return 'The input_ids must not be an empty list.'
+        try:
+            validate_token_ids(
+                request.input_ids,
+                vocab_size=resolve_vocab_size(getattr(server_context, 'async_engine', None)),
+            )
+        except ValueError as e:
+            return str(e)
 
     parser_cls = server_context.response_parser_cls
     if request.tool_choice == 'required' and not request.tools:

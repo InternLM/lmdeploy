@@ -5,7 +5,7 @@ import pytest
 
 from lmdeploy.messages import EngineOutput, GenerationConfig, ResponseType
 from lmdeploy.pytorch.disagg.conn.protocol import MigrationProtocol, MigrationRequest
-from lmdeploy.serve.core.async_engine import AsyncEngine, PreprocessedRequest
+from lmdeploy.serve.core.async_engine import AsyncEngine, PreprocessedRequest, resolve_vocab_size
 from lmdeploy.serve.core.exceptions import ErrorCode, RequestError
 from lmdeploy.serve.managers import SessionManager
 from lmdeploy.vl.media.base import MediaInputError
@@ -477,3 +477,100 @@ def test_pd_expanded_spans_reused_and_recomputed(expanded_image_case):
             assert torch.equal(got['pixel_values'], expected['pixel_values'])
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('bad_ids', [
+    [-1],
+    [1, -5],
+    [True],
+    [False],
+    [100],
+    [0, 101],
+])
+def test_preprocess_rejects_invalid_token_ids(bad_ids):
+
+    async def _run():
+        engine = _engine()
+        engine.engine = SimpleNamespace(vocab_size=100)
+        with pytest.raises(RequestError) as exc_info:
+            await engine.preprocess(None, 21, input_ids=bad_ids)
+
+        assert exc_info.value.code is ErrorCode.INVALID_REQUEST
+        assert engine.session_mgr.sessions == {}
+
+    asyncio.run(_run())
+
+
+def test_preprocess_accepts_valid_token_ids_with_and_without_vocab():
+
+    async def _run():
+        engine = _engine()
+        engine.engine = SimpleNamespace(vocab_size=100)
+        prepared = await engine.preprocess(None, 22, input_ids=[0, 99])
+        assert prepared.inputs['input_ids'] == [0, 99]
+
+        hf_engine = _engine()
+        hf_engine.hf_cfg = SimpleNamespace(vocab_size=50)
+        with pytest.raises(RequestError) as exc_info:
+            await hf_engine.preprocess(None, 23, input_ids=[50])
+        assert exc_info.value.code is ErrorCode.INVALID_REQUEST
+        assert hf_engine.session_mgr.sessions == {}
+
+        unbounded = _engine()
+        prepared_unbounded = await unbounded.preprocess(None, 24, input_ids=[0, 500000])
+        assert prepared_unbounded.inputs['input_ids'] == [0, 500000]
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize('bad_batch', [
+    [[-1]],
+    [[1, -2]],
+    [[True]],
+    [[100]],
+    [[1, 2], []],
+    [[]],
+    [],
+])
+def test_async_get_logits_rejects_invalid_token_ids(bad_batch):
+
+    async def _run():
+        engine = _engine()
+        engine.engine = SimpleNamespace(vocab_size=100)
+        with pytest.raises(ValueError):
+            await engine.async_get_logits(bad_batch)
+        assert engine.session_mgr.sessions == {}
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize('bad_ids', [
+    [-1],
+    [1, -1],
+    [True, 1],
+    [0, 100],
+])
+def test_async_get_ppl_rejects_invalid_token_ids(bad_ids):
+
+    async def _run():
+        engine = _engine()
+        engine.speculative_config = None
+        engine.engine = SimpleNamespace(vocab_size=100)
+        with pytest.raises(ValueError):
+            await engine.async_get_ppl(bad_ids)
+        assert engine.session_mgr.sessions == {}
+
+    asyncio.run(_run())
+
+
+def test_resolve_vocab_size_precedence():
+    assert resolve_vocab_size(None) is None
+    assert resolve_vocab_size(SimpleNamespace()) is None
+    assert resolve_vocab_size(SimpleNamespace(engine=SimpleNamespace(vocab_size=True))) is None
+    assert resolve_vocab_size(
+        SimpleNamespace(engine=SimpleNamespace(vocab_size=128), hf_cfg=SimpleNamespace(vocab_size=64))) == 128
+    assert resolve_vocab_size(SimpleNamespace(engine=SimpleNamespace(_vocab_size=96))) == 96
+    assert resolve_vocab_size(
+        SimpleNamespace(hf_cfg=SimpleNamespace(text_config=SimpleNamespace(vocab_size=256), vocab_size=64))) == 256
+    assert resolve_vocab_size(
+        SimpleNamespace(hf_cfg=SimpleNamespace(padded_vocab_size=65024, vocab_size=64798))) == 65024

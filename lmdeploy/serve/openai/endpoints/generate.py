@@ -10,6 +10,7 @@ from fastapi.responses import Response, StreamingResponse
 
 from lmdeploy.messages import PytorchEngineConfig
 from lmdeploy.pytorch.disagg.config import EngineRole
+from lmdeploy.serve.core.async_engine import resolve_vocab_size, validate_token_ids
 from lmdeploy.serve.core.exceptions import RequestError
 from lmdeploy.serve.observability.request_trace import trace_frame
 from lmdeploy.serve.openai.endpoints.common import build_serving_generation_config, validate_request
@@ -84,8 +85,16 @@ def check_request(request: GenerateReqInput, server_context) -> str:
     if request.prompt is not None and request.prompt == '':
         return 'The prompt must not be an empty string'
 
-    if request.input_ids is not None and len(request.input_ids) == 0:
-        return 'The input_ids must not be an empty list'
+    if request.input_ids is not None:
+        if len(request.input_ids) == 0:
+            return 'The input_ids must not be an empty list'
+        try:
+            validate_token_ids(
+                request.input_ids,
+                vocab_size=resolve_vocab_size(getattr(server_context, 'async_engine', None)),
+            )
+        except ValueError as e:
+            return str(e)
 
     if request.max_tokens is not None and request.max_tokens < 0:
         return f'The max_tokens {request.max_tokens!r} must be non-negative.'

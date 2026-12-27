@@ -54,6 +54,8 @@ def _request(**kwargs):
     [
         pytest.param({'messages': []}, 'messages', id='empty-messages'),
         pytest.param({'messages': [], 'input_ids': []}, 'input_ids', id='empty-input-ids'),
+        pytest.param({'messages': [], 'input_ids': [-1]}, 'input_ids', id='negative-input-ids'),
+        pytest.param({'messages': [], 'input_ids': [154880]}, 'input_ids', id='oob-input-ids'),
         pytest.param({'min_p': -0.1}, 'min_p', id='min-p-below-range'),
         pytest.param({'min_p': 1.1}, 'min_p', id='min-p-above-range'),
         pytest.param({'max_completion_tokens': 0}, 'max_completion_tokens', id='zero-max-completion-tokens'),
@@ -70,11 +72,22 @@ def test_chat_completions_rejects_invalid_request(request_kwargs, error_fragment
 
 def test_chat_completions_accepts_raw_input_ids_without_messages():
     error = check_request(
-        _request(messages=[], input_ids=[1, 2, 3]),
+        _request(messages=[], input_ids=[0, 1, 2, 154879]),
         _server_context(),
     )
 
     assert error == ''
+
+
+def test_chat_completions_rejects_bool_input_ids():
+    request = ChatCompletionRequest.model_construct(
+        model='fake-model',
+        messages=[],
+        input_ids=[True],
+    )
+    error = check_request(request, _server_context())
+
+    assert 'input_ids' in error
 
 
 def test_chat_completions_accepts_null_n_as_unspecified():
