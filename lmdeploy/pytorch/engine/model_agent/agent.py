@@ -3199,6 +3199,9 @@ class BaseModelAgent:
                 self._weight_round_aborted = False
                 try:
                     self._finalize_updated_modules()
+                    # Reset request state before collective warmup. Otherwise reset
+                    # discards the resources that warmup just negotiated.
+                    self._reset_live_weight_state()
                 except Exception as exc:
                     local_exc = exc
                     local_error = f'{type(exc).__name__}: {exc}'
@@ -3208,7 +3211,6 @@ class BaseModelAgent:
             if peer_error is None:
                 try:
                     self._refresh_updated_graphs()
-                    self._reset_live_weight_state()
                 except Exception as exc:
                     local_exc = exc
                     local_error = f'{type(exc).__name__}: {exc}'

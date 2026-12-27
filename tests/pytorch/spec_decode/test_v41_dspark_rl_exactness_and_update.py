@@ -505,6 +505,10 @@ def test_frozen_actor_only_refresh(worker, monkeypatch, entry):
     main = worker.patched_model.get_model()
     ids = torch.tensor([1, 2])
     x = torch.ones(2, 8, dtype=torch.bfloat16)
+    # The final request-state reset must not invalidate warmed resources.
+    av = spec.adaptive_verification
+    warm_channel = Mock()
+    worker.warmup.side_effect = lambda: setattr(av, '_budget_channel', warm_channel)
     old_logits = draft.compute_base_logits(x)
     old_embed = draft.embed_input_ids(ids)
     monkeypatch.setattr(draft, '_refresh_derived_weights', Mock(side_effect=AssertionError('frozen draft repacked')))
@@ -527,11 +531,14 @@ def test_frozen_actor_only_refresh(worker, monkeypatch, entry):
     assert spec.proposer.model.resets == worker.patched_model.resets == 1
     assert not worker._draft_weights_updated_in_round and not worker._bundled_update_pending
     worker.warmup.assert_called_once_with()
+    assert av._budget_channel is warm_channel
+    warm_channel.close.assert_not_called()
     # Rebind a tied replacement via the alternate HF head name.
     shared = torch.nn.Embedding(4, 8)
     head = torch.nn.Linear(8, 4, bias=False)
     head.weight = shared.weight
     spec.sync_shared_target_weights(SimpleNamespace(lm_head=head, get_input_embeddings=lambda: shared))
+    warm_channel.close.assert_called_once_with(notify_peers=False)
     assert draft.get_output_head().weight is draft.get_input_embeddings().weight
     assert torch.equal(draft.compute_base_logits(x), head(x.float()))
 
