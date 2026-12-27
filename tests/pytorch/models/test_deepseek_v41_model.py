@@ -4977,6 +4977,7 @@ class TestDeepseekV41TurboHotfixes:
             ctx.remaining_prompt_tokens = remaining
             ctx.has_state_save = False
             ctx.cache_config.enable_prefix_caching = enable_pc
+            ctx.cache_config.prefill_save_alignment = 64
             with torch.inference_mode(), ctx_mgr.context(ctx):
                 return model(**kw)
 
@@ -4991,9 +4992,10 @@ class TestDeepseekV41TurboHotfixes:
         monkeypatch.setattr(envs, 'v41_decoder_replay', True)
         monkeypatch.setattr(envs, 'v41_decoder_replay_min_dropped', 64)
         h_c1 = _run_chunk(st_on, bc_on, all_toks[:256], 0, 1, is_chunk=True, is_last_chunk=False, enable_pc=True)
-        # Both 44 and 64 remaining need the SWA tail. With 128 remaining only a placeholder survives.
+        # Exact prefix caching (prefill_save_last_only=False) requires >= 2*window_size (256) remaining
+        # so next-chunk internal checkpoints have a full 128-token SWA window; 128 and 64 keep the SWA tail.
         monkeypatch.setenv('LMDEPLOY_V41_NONFINAL_CUT_PLACEHOLDER', '1')
-        for remaining, keep in ((128, 1), (64, 128)):
+        for remaining, keep in ((256, 1), (128, 128), (64, 128)):
             st_safe, bc_safe = alloc(model, cfg, device, num_blocks=10, num_slots=3)
             cut = model._decoder_replay_cut
             windows = st_safe._data['v41_window_kv_fp8'][cut:].view(torch.uint8)
@@ -5115,16 +5117,21 @@ class TestDeepseekV41TurboHotfixes:
             _run_chunk(st_ev1, bc_ev1, all_toks[:320], 0, 1, is_chunk=True, is_last_chunk=False, enable_pc=True)
         assert list(model._replay_tail_graphs.keys()) == [first_key]
         assert model._replay_tail_graphs[first_key] is first_entry
-        # Reallocating persistent caches (e.g. sleep/wakeup) syncs, clears the whole pool, and recaptures
-        # under the exact same TP-rank-invariant key (no data_ptr in key).
+        # Reallocating persistent caches without lifecycle wakeup retires the whole pool to eager
+        # with ZERO live CUDA sync (even under LIVE_CAPTURE=1) so a single-rank rebind cannot diverge.
         evict_syncs.clear()
+        _run_chunk(st_ev2, bc_ev2, all_toks[:256], 0, 1, is_chunk=True, is_last_chunk=False, enable_pc=True)
+        assert len(model._replay_tail_graphs) == 0
+        assert len(evict_syncs) == 0
+        # After synchronized wakeup, recapture succeeds under the exact same TP-rank-invariant key.
+        model.on_wakeup()
         for _ in range(2):
             _run_chunk(st_ev2, bc_ev2, all_toks[:256], 0, 1, is_chunk=True, is_last_chunk=False, enable_pc=True)
         assert len(model._replay_tail_graphs) == 1
+        assert len(evict_syncs) >= 1
         second_key = next(iter(model._replay_tail_graphs))
         assert second_key == first_key
         assert model._replay_tail_graphs[second_key] is not first_entry
-        assert len(evict_syncs) >= 1
         monkeypatch.setattr(torch.cuda, 'synchronize', orig_sync)
         model._clear_replay_tail_graphs()
 
@@ -5957,8 +5964,7 @@ def test_replay_bucket_graph_reuse_eager_parity(monkeypatch):
         ctx.cache_config.enable_prefix_caching = True
         ctx.state_save_dst_slots = torch.tensor([1], device=device)
         ctx.state_save_offsets = torch.tensor([256], device=device)
-        if kept != 192:
-            ctx.state_save_offsets_host = [256]
+        ctx.state_save_offsets_host = [256]
         ctx.cache_config.prefill_save_alignment = 64
         return checked_forward(ctx, inputs)
 
@@ -6264,7 +6270,30 @@ def test_nonfinal_placeholder_needs_host_proof(monkeypatch):
     del ctx.prefill_layout
     ctx.cache_config.enable_prefix_caching = True
     ctx.cache_config.prefill_save_last_only = True
+    ctx.cache_config.prefill_save_alignment = 64
     assert not allowed()
+    # Exact prefix caching with align=64: 8192+128 saves at local offset 64 (<128) -> must reject!
+    ctx.prefill_layout = SimpleNamespace(remaining=(128,), final_rows=(), keys=())
+    assert not allowed()
+    # 8064+136 with prefill_save_last_only=True saves at local offset 128 (>=128) -> allowed.
+    ctx.prefill_layout = SimpleNamespace(remaining=(136,), final_rows=(), keys=())
+    assert allowed()
+    # With prefill_save_last_only=False (exact), require remaining >= 2*window_size (256).
+    ctx.cache_config.prefill_save_last_only = False
+    assert not allowed()
+    ctx.prefill_layout = SimpleNamespace(remaining=(256,), final_rows=(), keys=())
+    assert allowed()
+    # Multimodal chunk under exact prefix caching is rejected.
+    ctx.is_chunk_multimodal = True
+    assert not allowed()
+    ctx.is_chunk_multimodal = False
+    # Bounded SWA allows remaining >= window_size (128).
+    ctx.cache_config.bounded_swa = True
+    ctx.prefill_layout = SimpleNamespace(remaining=(128,), final_rows=(), keys=())
+    assert allowed()
+    ctx.cache_config.bounded_swa = False
+    ctx.cache_config.prefill_save_last_only = True
+    ctx.cache_config.prefill_save_alignment = 0
     ctx.prefill_layout = SimpleNamespace(remaining=(256,), final_rows=(), keys=((0, 128),))
     assert not allowed()
     ctx.prefill_layout = SimpleNamespace(remaining=(256,), final_rows=(0,), keys=())
@@ -6306,23 +6335,37 @@ def test_decoder_floor_short_ragged_and_slot_reuse(monkeypatch):
     meta = _gate2_replay_meta([136, 8, 1], [8064, 8192, 0])
     active = model._active_decoder_floor(ctx, meta, slots)
     assert active.tolist() == [8064, 8192, 0]
-    _, replay, count = model._build_local_decoder_replay(ctx, meta, slots, 1, active_decoder_kv_floor=active)
-    assert count == 137 and replay.kv_floor.tolist() == [8072, 8192, 0]
-    assert replay.prefill_shared.uncompressed_kv_lens.tolist() == [128, 8, 1]
-    model._finish_decoder_floor(slots, meta.kv_seqlens, active)
+    # Batched state_restore_plan clears ONLY restored dst slot (2), preserving continuation slot (0).
+    ctx_restore = SimpleNamespace(
+        is_chunk=True, is_first_chunk=False, is_last_chunk=True,
+        cache_inputs=SimpleNamespace(state_restore_plan=((9,), (2,))),
+    )
+    active_r = model._active_decoder_floor(ctx_restore, meta, slots)
+    assert active_r.tolist() == [8064, 0, 0]
+    # Multi-sequence batch with fresh row (start_pos==0) clears ONLY fresh slot (2), preserving slot (0).
+    model._store_decoder_floors(slots, torch.tensor([8064, 8192, 999]), 3)
+    meta_mixed = _gate2_replay_meta([136, 136, 1], [8064, 0, 0])
+    active_m = model._active_decoder_floor(SimpleNamespace(is_chunk=False, is_first_chunk=True), meta_mixed, slots)
+    assert active_m.tolist() == [8064, 0, 0]
+    # Unrelated 136-row continuation (active_floor==0) must NOT be trimmed when min_dropped=64!
+    m_136 = _gate2_replay_meta([136], [8064])
+    assert model._build_local_decoder_replay(
+        ctx, m_136, slots[1:2], 1, active_decoder_kv_floor=torch.tensor([0])) is None
+    # q=192 still trims to 128 and respects active_decoder_kv_floor.
+    model._store_decoder_floors(slots, torch.tensor([8064, 8192, 999]), 3)
+    m_192 = _gate2_replay_meta([192], [8200])
+    active_192 = model._active_decoder_floor(ctx, m_192, slots[1:2])
+    _, replay_192, count_192 = model._build_local_decoder_replay(
+        ctx, m_192, slots[1:2], 1, active_decoder_kv_floor=active_192)
+    assert count_192 == 128 and replay_192.kv_floor.item() == 8264
+    model._finish_decoder_floor(slots, meta.kv_seqlens, torch.tensor([8064, 8192, 0]))
     assert model._decoder_swa_valid_floor[:3].tolist() == [-1, -1, 8192]
-    for size in (1, 8, 127, 128, 136, 191, 192):
-        m = _gate2_replay_meta([size], [8200])
-        slot = slots[1:2]
-        active = model._active_decoder_floor(ctx, m, slot)
-        _, replay, count = model._build_local_decoder_replay(ctx, m, slot, 1, active_decoder_kv_floor=active)
-        assert count == min(size, 128)
-        assert replay.kv_floor.item() == (8192 if size <= 128 else 8200 + size - 128)
-        assert replay.prefill_shared.uncompressed_kv_lens.item() == (size + 8 if size <= 128 else 128)
-    for ctx.is_chunk, ctx.is_first_chunk in ((False, False), (True, True)):
-        model._store_decoder_floors(slots, torch.tensor([8064, 8192, 999]), 3)
-        assert model._active_decoder_floor(ctx, meta, slots) is None
-        assert (model._decoder_swa_valid_floor == -1).all()
+    # Single-sequence non-chunk / first-chunk clears its own slot.
+    for is_chunk, is_first in ((False, False), (True, True)):
+        model._store_decoder_floors(slots[:1], torch.tensor([8064]), 3)
+        c1 = SimpleNamespace(is_chunk=is_chunk, is_first_chunk=is_first)
+        assert model._active_decoder_floor(c1, _gate2_replay_meta([136], [0]), slots[:1]) is None
+        assert model._decoder_swa_valid_floor[0].item() == -1
     for hook in (model.on_sleep, model.on_wakeup, model.on_release):
         model._store_decoder_floors(slots, meta.kv_seqlens, 3)
         model._has_any_skipped_decoder_swa = True
@@ -6381,13 +6424,20 @@ def test_online_moe_abort_requires_all_touched_layers(monkeypatch, late_vote):
         model.load_weights(_gate2_expert_shards(model, lid))
     model.process_weights_after_loading()
     assert model._are_weights_materialized() and not (a._aborted_dirty or b._aborted_dirty)
+    # After global commit, a pre-begin abort (e.g. deserialization error) must NOT poison committed layers.
+    model.commit_weight_update()
+    assert not model._last_update_touched_moe_layers and not model._uncommitted_online_update
+    model.abort_weight_update()
+    assert model._are_weights_materialized() and not (a._aborted_dirty or b._aborted_dirty)
 
 
 def test_online_update_fences_forward_and_graph_fill(monkeypatch):
     from types import SimpleNamespace
 
-    model = _gate2_cpu_model()
+    dev = 'cuda' if torch.cuda.is_available() else 'cpu'
+    model = _gate2_cpu_model(device=dev)
     calls = []
+    hidden = torch.zeros(1, 1, model.args.dim, dtype=torch.bfloat16, device=dev)
     with model.ctx_mgr.context(SimpleNamespace(global_is_decoding=lambda: True)):
         assert model.support_cuda_graph(None, None, [])
         with monkeypatch.context() as mp:
@@ -6402,11 +6452,16 @@ def test_online_update_fences_forward_and_graph_fill(monkeypatch):
             model(None, None)
         with pytest.raises(RuntimeError, match='in progress'):
             model.fill_buffers_cudagraph(None, None, None, [], None, None)
+        with pytest.raises(RuntimeError, match='in progress'):
+            model.get_logits(hidden)
         model.process_weights_after_loading()
         assert model.support_cuda_graph(None, None, [])
+        assert model.get_logits(hidden).shape == (1, 1, model.args.vocab_size)
         model.begin_weight_update()
         assert model._online_update_tx_id == 2
         model.abort_weight_update()
+        with pytest.raises(RuntimeError, match='aborted'):
+            model.get_logits(hidden)
 
 
 def test_mixed_bucket_regular_failure_reaches_engram_vote(monkeypatch):
@@ -6418,10 +6473,45 @@ def test_mixed_bucket_regular_failure_reaches_engram_vote(monkeypatch):
         raise RuntimeError('vote failed')
 
     monkeypatch.setattr(model.layers[1].engram, 'load_online_embed_tensor', vote)
+    # Frozen default: regular-only bucket runs zero manifest collectives; embed tensor raises locally.
+    monkeypatch.setenv('LMDEPLOY_V41_ENGRAM_FROZEN', '1')
+    with monkeypatch.context() as mp:
+        mp.setattr(model, '_check_engram_manifest', lambda embeds: pytest.fail('unexpected frozen collective'))
+        model.begin_weight_update()
+        model.load_weights([])
+        with pytest.raises(RuntimeError, match='frozen'):
+            model.load_weights([('layers.1.engram.embed.weight', torch.empty(1))])
+        model.abort_weight_update()
+    # Unfrozen: regular failure propagates into Engram vote, and multi-node manifest selects world CPU group.
+    monkeypatch.setenv('LMDEPLOY_V41_ENGRAM_FROZEN', '0')
+    from lmdeploy.pytorch.models.deepseek_v41 import engram_loader as el_mod
+
+    used_pgs = []
+    local_pg, world_pg = object(), object()
+    model.layers[1].engram.store._shm_pg = local_pg
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.distributed, 'is_initialized', lambda: True)
+        mp.setattr(
+            torch.distributed,
+            'get_world_size',
+            lambda group=None: 16 if group is None else (8 if group is local_pg else 16),
+        )
+        mp.setattr(el_mod, '_get_world_cpu_group', lambda: world_pg)
+
+        def fake_gather(out, obj, group=None):
+            used_pgs.append(group)
+            for i in range(len(out)):
+                out[i] = obj
+
+        mp.setattr(torch.distributed, 'all_gather_object', fake_gather)
+        model._check_engram_manifest([('layers.1.engram.embed.weight', torch.empty(1))])
+    assert used_pgs == [world_pg]
+    model.layers[1].engram.store._shm_pg = None
+    monkeypatch.setattr(model, '_check_engram_manifest', lambda embeds: None)
     model.begin_weight_update()
     with pytest.raises(RuntimeError, match='vote failed'):
         model.load_weights([('layers.1.engram.embed.weight', torch.empty(1)), ('bad.weight', torch.empty(1))])
-    assert len(seen) == 1 and seen[0][0] == 1 and 'bad.weight' in seen[0][1]
+    assert len(seen) == 1 and seen[0][0] == 2 and 'bad.weight' in seen[0][1]
     model.abort_weight_update()
 
 
@@ -6430,6 +6520,7 @@ def _exercise_capability_vote(rank):
     from types import SimpleNamespace
     from unittest.mock import patch
 
+    from lmdeploy.pytorch import envs
     from lmdeploy.pytorch.config import TPMode
     from lmdeploy.pytorch.distributed import get_dist_manager
     from lmdeploy.pytorch.models.deepseek_v41.model import DeepseekV41ForCausalLM as Model
@@ -6446,10 +6537,14 @@ def _exercise_capability_vote(rank):
     with patch.dict(os.environ, {
             'LMDEPLOY_V41_PREFILL_SP_MIN_TOKENS': str(2048 + rank),
             'LMDEPLOY_V41_WQA_SP_MIN_TOKENS': str(4096 - rank),
-            'LMDEPLOY_V41_INDEX_TP_SHARD': str(rank)}):
+            'LMDEPLOY_V41_INDEX_TP_SHARD': str(rank),
+            'LMDEPLOY_V41_NONFINAL_CUT_PLACEHOLDER': str(rank)}), \
+         patch.object(envs, 'v41_decoder_replay_min_dropped', 32 + rank * 32):
         Model._sync_distributed_capabilities(model)
         assert model._synced_sp_min_tokens == 2049 and attn.wqa_sp_min_tokens == 4096
         assert not runner._tp_shard_allowed and not model._synced_replay_cg_enabled
+        assert model._synced_placeholder_enabled is False
+        assert model._synced_replay_min_dropped == 64
         os.environ['LMDEPLOY_V41_WQA_SP_MIN_TOKENS'] = str(rank)
         if rank:
             layer.engram = SimpleNamespace(placement='gpu', store=SimpleNamespace(has_peer=False))
@@ -6527,7 +6622,8 @@ def test_live_graph_miss_never_synchronizes_or_votes(monkeypatch):
     caches = SimpleNamespace(state_cache=lambda *a: window, block_caches={})
     state = V41SharedStepState(main_kv=torch.zeros(1), index_k=torch.zeros(1))
     h = torch.empty(1, 128, 4, 8)
-    for stale in (False, True):
+    for stale, live_cap in ((False, '0'), (True, '0'), (True, '1')):
+        monkeypatch.setenv('LMDEPLOY_V41_REPLAY_CG_LIVE_CAPTURE', live_cap)
         if stale:
             model._replay_tail_cache_ptrs = (1, 2, 3, 4, 5)
             model._replay_tail_graphs[('stale',)] = object()
@@ -6548,14 +6644,44 @@ def test_checkpoint_planning_host_mirrors_and_device_stride(monkeypatch):
     slots = torch.tensor([0])
     with monkeypatch.context() as mp:
         mp.setattr(torch.Tensor, 'tolist', lambda *a: pytest.fail('unexpected D2H'))
-        fixed = model._build_local_decoder_replay(ctx, meta, slots, 1, save_offsets=device_only)
+        # Missing host mirror must fall back to full prefill (never guess stride, which breaks MM pullback).
+        assert model._build_local_decoder_replay(ctx, meta, slots, 1, save_offsets=device_only) is None
         exact = model._build_local_decoder_replay(ctx, meta, slots, 1, save_offsets=device_only,
                                                  save_offsets_host=[8192])
-    assert fixed[2] == 192 and exact[2] == 132
+    assert exact[2] == 132
     ctx.prefill_layout = SimpleNamespace(lengths=(256, 44), remaining=(0, 0))
     ragged = model._build_local_decoder_replay(ctx, _gate2_replay_meta([256, 44], [0, 0]),
                                                torch.tensor([0, 1]), 1, save_offsets=torch.tensor([192, 0]))
     assert ragged[1].q_seqlens.tolist() == [192, 44]
+
+
+def test_multimodal_extract_and_host_start_pos_zero_sync(monkeypatch):
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.models.deepseek_v41.model import DeepseekV41ForCausalLM
+
+    mm = SimpleNamespace(
+        start=4,
+        end=10,
+        data=torch.empty(0),
+        meta={
+            'image_grid_thw': torch.empty(3, device='meta'),
+            'image_grid_thw_host': (1, 2, 3),
+            'token_types': torch.zeros(6, dtype=torch.long),
+        },
+    )
+    ctx = SimpleNamespace(
+        input_multimodals=[{'image': [mm]}],
+        swa_q_lengths=(16,),
+        swa_start_pos=(0,),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.Tensor, 'tolist', lambda *a: pytest.fail('unexpected multimodal D2H'))
+        spans = DeepseekV41ForCausalLM._extract_vision_items(
+            ctx, torch.empty(1, device='meta'), torch.empty(1, device='meta')
+        )
+    assert spans is not None and len(spans) == 1
+    assert (spans[0].n_h, spans[0].n_w, spans[0].dst_lo, spans[0].dst_hi) == (2, 3, 4, 10)
 
 
 @pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')

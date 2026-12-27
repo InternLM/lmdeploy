@@ -66,18 +66,18 @@ __device__ __forceinline__ void fill_int32_strided(
     int32_t* __restrict__ ptr, int count, int32_t val, int tid, int stride) {
   // Fast int4 bulk fill when 16-byte aligned (true for PyTorch allocations).
   if ((reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u) {
-    int vec_count = count >> 2;
+    int64_t vec_count = static_cast<int64_t>(count) >> 2;
     int4* vptr = reinterpret_cast<int4*>(ptr);
     int4 vval = make_int4(val, val, val, val);
-    for (int i = tid; i < vec_count; i += stride) {
+    for (int64_t i = tid; i < vec_count; i += stride) {
       vptr[i] = vval;
     }
-    int tail_start = vec_count << 2;
-    for (int i = tail_start + tid; i < count; i += stride) {
+    int64_t tail_start = vec_count << 2;
+    for (int64_t i = tail_start + tid; i < count; i += stride) {
       ptr[i] = val;
     }
   } else {
-    for (int i = tid; i < count; i += stride) {
+    for (int64_t i = tid; i < count; i += stride) {
       ptr[i] = val;
     }
   }
@@ -248,10 +248,10 @@ __global__ void moe_align_hist_fill_kernel(
   smem_cnt[tid + 256] = 0;
   __syncthreads();
 
-  const int chunk = (n + num_parts - 1) / num_parts;
-  const int start = p * chunk;
-  const int end = (start + chunk < n) ? (start + chunk) : n;
-  for (int i = start + tid; i < end; i += 256) {
+  const int64_t chunk = (static_cast<int64_t>(n) + num_parts - 1) / num_parts;
+  const int64_t start = static_cast<int64_t>(p) * chunk;
+  const int64_t end = (start + chunk < n) ? (start + chunk) : n;
+  for (int64_t i = start + tid; i < end; i += 256) {
     int e = __ldg(topk_ids + i);
     if (e >= 0 && e < num_experts) {
       atomicAdd(&smem_cnt[e], 1);
@@ -300,7 +300,9 @@ __global__ void moe_align_prefix_kernel(
     }
   }
 
-  const int ba = (tid < num_experts && total_e > 0) ? ((total_e + block_a - 1) / block_a) : 0;
+  const int ba = (tid < num_experts && total_e > 0)
+                     ? static_cast<int>((static_cast<int64_t>(total_e) + block_a - 1) / block_a)
+                     : 0;
   int total_ba = 0;
   const int pref_a = block_exclusive_scan_512(ba, warp_totals, total_ba);
 
@@ -313,12 +315,14 @@ __global__ void moe_align_prefix_kernel(
   if (tid == 0) {
     num_padded_a[0] = total_ba * block_a;
   }
-  for (int b = total_ba + tid; b < max_blk_a; b += 512) {
+  for (int64_t b = static_cast<int64_t>(total_ba) + tid; b < max_blk_a; b += 512) {
     expert_ids_a[b] = -1;
   }
 
   if constexpr (DUAL) {
-    const int bb = (tid < num_experts && total_e > 0) ? ((total_e + block_b - 1) / block_b) : 0;
+    const int bb = (tid < num_experts && total_e > 0)
+                       ? static_cast<int>((static_cast<int64_t>(total_e) + block_b - 1) / block_b)
+                       : 0;
     int total_bb = 0;
     const int pref_b = block_exclusive_scan_512(bb, warp_totals, total_bb);
     if (tid < num_experts) {
@@ -330,7 +334,7 @@ __global__ void moe_align_prefix_kernel(
     if (tid == 0) {
       num_padded_b[0] = total_bb * block_b;
     }
-    for (int b = total_bb + tid; b < max_blk_b; b += 512) {
+    for (int64_t b = static_cast<int64_t>(total_bb) + tid; b < max_blk_b; b += 512) {
       expert_ids_b[b] = -1;
     }
   }
@@ -366,17 +370,17 @@ __global__ void moe_align_scatter_kernel(
   }
   __syncthreads();
 
-  const int chunk = (n + num_parts - 1) / num_parts;
-  const int start = p * chunk;
-  const int end = (start + chunk < n) ? (start + chunk) : n;
-  for (int i = start + tid; i < end; i += 256) {
+  const int64_t chunk = (static_cast<int64_t>(n) + num_parts - 1) / num_parts;
+  const int64_t start = static_cast<int64_t>(p) * chunk;
+  const int64_t end = (start + chunk < n) ? (start + chunk) : n;
+  for (int64_t i = start + tid; i < end; i += 256) {
     int e = __ldg(topk_ids + i);
     if (e >= 0 && e < num_experts) {
       int pa = atomicAdd(&smem_off_a[e], 1);
-      sorted_ids_a[pa] = i;
+      sorted_ids_a[pa] = static_cast<int32_t>(i);
       if constexpr (DUAL) {
         int pb = atomicAdd(&smem_off_b[e], 1);
-        sorted_ids_b[pb] = i;
+        sorted_ids_b[pb] = static_cast<int32_t>(i);
       }
     }
   }
@@ -677,9 +681,8 @@ void moe_align_block_size(
     return;
   }
 
-  int num_parts = (n + 1023) / 1024;
-  if (num_parts > 64) num_parts = 64;
-  if (num_parts < 1) num_parts = 1;
+  const int64_t parts64 = (static_cast<int64_t>(n) + 1023) / 1024;
+  int num_parts = static_cast<int>(parts64 > 64 ? 64 : (parts64 < 1 ? 1 : parts64));
   TORCH_CHECK(workspace.is_cuda() && workspace.is_contiguous() && workspace.scalar_type() == torch::kInt32 &&
               workspace.numel() >= static_cast<int64_t>(num_parts + 2) * num_experts,
               "workspace too small for moe_align_block_size");
