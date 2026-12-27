@@ -1306,6 +1306,61 @@ def _finish_decode(scheduler, seq):
     return meta.save_requests if meta else ()
 
 
+@pytest.mark.parametrize('speculative', [False, True])
+@pytest.mark.parametrize('evict_history', [False, True])
+def test_store_load_extending_private_history_keeps_trie_blocks(speculative, evict_history):
+    from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker, _store_maker
+
+    maker, store = _store_maker(apc=True, role='kv_both', width=6 if speculative else 1)
+    scheduler = maker.scheduler
+    if speculative:
+        scheduler.seq_meta.strategy = ARSpecSequenceStrategy(recompute_blocks=0)
+    for config in (scheduler.seq_meta, scheduler.cache_config):
+        config.prefix_cache_token_lookahead = int(speculative)
+        config.prefill_save_last_only = True
+    _start_decode(maker, 0, 130)
+    scheduler.end_session(0)
+    maker.running_seqs = []
+
+    # The first page exists without a checkpoint at 64. Recomputing it
+    # leaves a writable private page while the trie retains its own copy.
+    seq, _ = _start_decode(maker, 1, 70)
+    private = seq.logical_blocks[0]
+    shared = seq.prefix_cache.trie_cursor.block_id
+    assert private != shared
+    seq.finish()
+    maker.running_seqs = []
+    # Diverge on the second page so the existing checkpoint cannot satisfy the load.
+    tokens = list(range(130))
+    tokens[100] += 1
+    seq.update_token_ids(tokens[seq.num_valid_ids:], mode=UpdateTokenMode.INPUTS)
+    seq.activate()
+
+    # Only the second page comes from the Store.
+    store.client.lookup.return_value = 128
+    assert not scheduler.schedule(is_prefill=True).running
+    load, = scheduler.build_connector_meta([]).load_requests
+    assert len(load.block_ids) == 1
+    if evict_history:
+        # A detached cursor forces allocation to rebuild the path from the root.
+        assert scheduler.block_trie.evict(2) == 2
+    scheduler.update_connector_output(KVConnectorOutput(finished_receiving={seq.seq_id}))
+    node = seq.prefix_cache.trie_cursor
+    blocks = node.state_checkpoint.exact_match_data.block_ids
+    assert blocks.tolist() == [private if evict_history else shared, node.block_id]
+    scheduler.end_session(1)
+    allocator = scheduler.block_manager.allocator
+    assert allocator.get_ref_count(blocks).tolist() == [1, 1]
+    if not evict_history:
+        assert allocator.get_ref_count(private) == 0
+
+    repeat = scheduler.add_session(2).add_sequence(tokens)
+    scheduler.block_trie.match(repeat)
+    assert repeat.num_history_ids == 128
+    assert repeat.logical_blocks.get_real_blocks().tolist() == blocks.tolist()
+    _finish_store_maker(maker)
+
+
 @pytest.mark.parametrize('last_only, queued', [(True, False), (True, True), (False, True)])
 def test_prefill_cannot_overwrite_a_decode_publication(monkeypatch, last_only, queued):
     from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker
