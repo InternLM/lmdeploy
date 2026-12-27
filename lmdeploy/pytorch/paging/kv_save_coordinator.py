@@ -76,8 +76,8 @@ class KVSaveCoordinator:
     def clear(self) -> None:
         """Release all leases after worker-side transfer queues have drained.
 
-        Engine sleep/shutdown can intentionally discard prefetched completion outputs. Once workers are drained they can
-        no longer read these blocks, so explicit per-operation completion is no longer required.
+        Saves can outlive the last forward. Once workers are drained they can no longer read these blocks, so explicit
+        per-operation completion is no longer required.
         """
         block_manager = self.block_manager
         for logical_block_ids in self._leases.values():

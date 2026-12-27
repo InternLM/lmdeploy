@@ -606,7 +606,7 @@ class Scheduler:
     def finish_kv_transfers_after_worker_drain(self) -> None:
         """Release paging ownership after worker transfer queues have drained.
 
-        Engine sleep may discard prefetched completion outputs. Worker drain is
+        A failed forward may leave outputs unconsumed. Worker drain is
         the alternate terminal proof: deferred ended loads can be removed and
         save leases can be released even without their normal output events.
         Full cache invalidation belongs to reset_cache_after_worker_drain,

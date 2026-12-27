@@ -633,8 +633,8 @@ class KVLoadCoordinator:
     def finish_deferred_loads_after_worker_drain(self) -> None:
         """Remove ended requests after workers can no longer write KV blocks.
 
-        Engine sleep intentionally discards prefetched connector outputs. The worker-side shutdown drains accepted loads
-        before releasing the cache, so deferred session removal becomes safe once that shutdown returns.
+        Accepted loads can outlive the last forward. Worker-side shutdown drains them before releasing the cache, so
+        deferred session removal becomes safe once that shutdown returns.
         """
         records = [
             record
