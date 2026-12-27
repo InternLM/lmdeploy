@@ -626,6 +626,7 @@ class DSparkAdaptiveVerification:
         self._custom_curves: tuple[list[tuple[int, float]], list[tuple[int, float]], int] | None = None
         self.cost_tables = _default_analytical_cost_tables(self.max_slots, self.num_spec_tokens, attn_tp=self.attn_tp)
         self.last_stop_threshold: float = 0.0
+        self._budget_group = self._budget_channel = None
         self._budget_packet = np.empty(2, dtype=np.float64)
         self._budget_tensor = torch.from_numpy(self._budget_packet)
         self._ring_depth = max(2, int(ring_depth))
@@ -687,7 +688,24 @@ class DSparkAdaptiveVerification:
         )
         self.kv_cost_ms_per_token = float(kv_cost_ms_per_token)
 
+    def close(self) -> None:
+        if self._budget_channel is not None:
+            self._budget_channel.close(notify_peers=False)
+        self._budget_group = self._budget_channel = None
+
+    def prepare_budget_broadcast(self, group) -> None:
+        if group is self._budget_group:
+            return
+        self.close()
+        try:
+            from lmdeploy.pytorch.engine.model_agent.shm_dist_gather import ShmBroadcastChannel
+        except ImportError:
+            ShmBroadcastChannel = None
+        self._budget_channel = None if ShmBroadcastChannel is None else ShmBroadcastChannel.create(group)
+        self._budget_group = group
+
     def reset_runtime_state(self) -> None:
+        self.close()
         self._ring.reset_all()
         self.last_stop_threshold = 0.0
 
@@ -723,8 +741,12 @@ class DSparkAdaptiveVerification:
             if owner:
                 self._budget_packet[0] = draft_budget
                 self._budget_packet[1] = stop_threshold
-            src = dist.get_global_rank(cpu_group, 0)
-            dist.broadcast(self._budget_tensor, src=src, group=cpu_group)
+            self.prepare_budget_broadcast(cpu_group)
+            if self._budget_channel is None:
+                src = dist.get_global_rank(cpu_group, 0)
+                dist.broadcast(self._budget_tensor, src=src, group=cpu_group)
+            else:
+                self._budget_channel.broadcast(self._budget_tensor)
             draft_budget, stop_threshold = int(self._budget_packet[0]), float(self._budget_packet[1])
         self.last_stop_threshold = stop_threshold
         return draft_budget, stop_threshold

@@ -678,6 +678,9 @@ class SpecModelAgent(BaseSpecModelAgent):
             if dist_config.dp > 1:
                 dist.barrier(group=self.draft_dist_ctx.cpu_group)
 
+            av = getattr(self, 'adaptive_verification', None)
+            if av is not None:
+                av.prepare_budget_broadcast(getattr(self.dist_ctx.attn_tp_group, 'cpu_group', None))
             capture_batch_sizes = self.proposer.model.get_capture_batch_sizes()
             capture_batch_sizes = sorted(capture_batch_sizes, reverse=True)
 
@@ -782,6 +785,8 @@ class SpecModelAgent(BaseSpecModelAgent):
             alloc_dspark_draft_probs_scratch(self)
 
     def release_shared_weights(self) -> None:
+        if (av := getattr(self, 'adaptive_verification', None)) is not None:
+            av.close()
         if self.shares_target_weights:
             self.proposer.model = None
             self.proposer.target_model = None
