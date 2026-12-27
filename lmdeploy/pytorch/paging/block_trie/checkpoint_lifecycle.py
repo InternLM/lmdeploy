@@ -496,6 +496,11 @@ class StateCheckpointLifecycle:
 
         if old_checkpoint.pin_count > 0:
             return False
+        if self._pending_decode(old_node) and old_checkpoint.decode_producer() is not seq:
+            # Advancing a borrower only drops its own handle. The producer
+            # can still save the pair unless normal eviction reclaims it.
+            prefix_cache.decode_checkpoint_node = None
+            return True
         logger.debug('Release previous decode SSM prefix-cache checkpoint: session_id=%s seq_id=%s '
                      'old_step=%s old_state_idx=%s new_step=%s', seq.session_id, seq.seq_id, old_checkpoint.step,
                      old_checkpoint.slot, new_step)

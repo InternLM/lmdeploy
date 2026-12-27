@@ -1727,6 +1727,45 @@ def test_borrowed_state_keeps_original_publication(monkeypatch, preempt, cancel_
 
 
 @pytest.mark.parametrize('speculative', [False, True])
+@pytest.mark.parametrize('finish_first', ['producer', 'borrower', 'evict'])
+def test_advancing_borrower_preserves_pending_decode_pair(speculative, finish_first):
+    from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker
+
+    maker = _decode_store_maker(speculative=speculative, requests=2, prefill_last_only=True)
+    scheduler = maker.scheduler
+    producer, _ = _start_decode(maker, 0, 190)
+    borrower, _ = _start_decode(maker, 1, 190)
+    for seq in (producer, borrower):
+        _advance_to_checkpoint(scheduler, seq, 192)
+    shared = producer.prefix_cache.decode_checkpoint_node
+    assert shared is borrower.prefix_cache.decode_checkpoint_node
+    original = shared.state_checkpoint
+    assert original.decode_producer() is producer
+    assert producer.logical_blocks[2] != borrower.logical_blocks[2]
+
+    # The borrower's private page cannot extend the shared pair in the Store.
+    _advance_to_checkpoint(scheduler, borrower, 256)
+    assert borrower.prefix_cache.decode_checkpoint_node.state_checkpoint.deferred_start_block is None
+    assert producer.prefix_cache.decode_checkpoint_node is shared
+    assert shared.state_checkpoint is original
+    if finish_first == 'evict':
+        # Preserving a pending save must not pin the checkpoint under pressure.
+        scheduler.state_checkpoints.evict(8)
+        assert shared.state_checkpoint is None
+        assert not _finish_decode(scheduler, producer)
+    else:
+        if finish_first == 'borrower':
+            assert not _finish_decode(scheduler, borrower)
+        save, = _finish_decode(scheduler, producer)
+        assert save.state.boundary_tokens == 192 and save.state.unit_id == original.slot
+        assert save.logical_block_ids == (producer.logical_blocks[2],)
+        scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
+    if finish_first != 'borrower':
+        assert not _finish_decode(scheduler, borrower)
+    _finish_store_maker(maker)
+
+
+@pytest.mark.parametrize('speculative', [False, True])
 @pytest.mark.parametrize('cancelled', [0, 1])
 def test_cancelled_deferred_owner_does_not_evict_prefill(speculative, cancelled):
     from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker
