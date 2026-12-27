@@ -51,9 +51,14 @@ _MAX_WORKSPACE_TOKENS = ((1 << 15) * 8 // 1920) * 1920
 _DEFAULT_MIN_CAPACITY = 16
 _DEFAULT_DECODE_CAPACITY = 128
 
-# Shared runner registry keyed by (id(ep_group), num_experts, top_k, hidden_dim, ffn_dim, capacity)
+# Shared runner registry keyed by (id(ep_group), num_experts, top_k, hidden_dim, ffn_dim, capacity, ...)
 # so all 40 target layers (or 3 DSpark layers) share one SymmBuffer instead of allocating 40x!
 _SHARED_RUNNERS: dict[tuple[Any, ...], weakref.ref] = {}
+
+
+def _adaptive_decode_block_m_enabled() -> bool:
+    raw = os.environ.get('LMDEPLOY_V41_MEGA_MOE_ADAPTIVE_DECODE_BLOCK_M', '1').strip().lower()
+    return raw not in ('0', 'false', 'off', 'no')
 
 
 @dataclass(frozen=True)
@@ -312,6 +317,8 @@ class Sm90V41FP4MegaMoE:
         dp_size: int = 1,
         attn_tp: int = 1,
         adaptive_block_m: bool = False,
+        max_decode_width: int = 1,
+        adaptive_decode_block_m: bool | None = None,
         provider: Any | None = None,
     ):
         ep_size = int(group.size())
@@ -333,6 +340,12 @@ class Sm90V41FP4MegaMoE:
         self.output_scale = float(config.output_scale)
         self.capacity = max(int(capacity), _DEFAULT_MIN_CAPACITY)
         self.adaptive_block_m = bool(adaptive_block_m)
+        self.max_decode_width = max(1, int(max_decode_width))
+        self.adaptive_decode_block_m = (
+            _adaptive_decode_block_m_enabled()
+            if adaptive_decode_block_m is None
+            else bool(adaptive_decode_block_m)
+        )
         self.prefill_runner: Sm90V41FP4MegaMoE | None = None
         self.workspace: Any = None
         self._chunk_g = 8 if (self.hidden_size // 128) % 8 == 0 else (4 if (self.hidden_size // 128) % 4 == 0 else 1)
@@ -394,11 +407,22 @@ class Sm90V41FP4MegaMoE:
         ctx: Any = None,
     ) -> int:
         """Compute an EP-uniform ``num_tokens_for_block_m`` across all ranks."""
-        # Under DP > 1, local_rows and local CUDA graph sizes can differ across ranks!
+        # Under DP > 1, local_rows and local AV query widths can differ across ranks!
         if self.dp_size > 1:
             dp_meta = getattr(ctx, 'dp_meta', None) if ctx is not None else None
             dp_counts = getattr(dp_meta, 'dp_token_counts', None) if dp_meta is not None else None
-            if self.adaptive_block_m and dp_counts:
+            cg_max_tokens = getattr(ctx, '_cudagraph_max_tokens', None)
+            cg_max_batches = getattr(ctx, '_cudagraph_max_batches', None)
+            if cg_max_tokens is not None or cg_max_batches is not None:
+                # Target, draft and non-speculative graphs can have different widths.
+                if self.adaptive_decode_block_m and ctx is not None and ctx.global_is_decoding():
+                    if cg_max_tokens is None:
+                        cg_max_tokens = int(cg_max_batches) * self.max_decode_width
+                    return max(1, min(self.capacity, int(cg_max_tokens)))
+                return self.capacity
+            if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+                return self.capacity
+            if (self.adaptive_block_m or self.adaptive_decode_block_m) and dp_counts:
                 return max(1, min(self.capacity, triton.cdiv(sum(dp_counts), len(dp_counts))))
             return self.capacity
         # Under TP == EP (dp == 1), max_rows_ep (split or unsplit) is identical on all ranks.
@@ -505,10 +529,10 @@ class Sm90V41FP4MegaMoE:
 
         # Determine EP-uniform maximum row count to guarantee identical chunk loop iterations across ranks.
         runner = self
+        dp_meta = getattr(ctx, 'dp_meta', None) if ctx is not None else None
+        dp_counts = getattr(dp_meta, 'dp_token_counts', None) if dp_meta is not None else None
         if max_rows_ep is None:
             max_rows_ep = rows
-            dp_meta = getattr(ctx, 'dp_meta', None) if ctx is not None else None
-            dp_counts = getattr(dp_meta, 'dp_token_counts', None) if dp_meta is not None else None
             if self.dp_size > 1 and dp_counts:
                 max_rows_ep = max(dp_counts)
             elif total_rows is not None:
@@ -554,7 +578,11 @@ class Sm90V41FP4MegaMoE:
                 w_slice = topk_weights[:0]
                 i_slice = topk_ids[:0]
                 chunk_dummy = True
-            chunk_hint = min(ws_limit, max_rows_ep - start)
+            if self.dp_size > 1 and dp_counts:
+                chunk_sum = sum(max(0, min(ws_limit, c - start)) for c in dp_counts)
+                chunk_hint = max(1, min(ws_limit, triton.cdiv(chunk_sum, len(dp_counts))))
+            else:
+                chunk_hint = max(1, min(ws_limit, max_rows_ep - start))
             chunk_out = runner._run_chunk(
                 h_slice,
                 w_slice,
@@ -578,20 +606,40 @@ def get_or_create_v41_mega_moe_runner(
     dp_size: int = 1,
     attn_tp: int = 1,
     prefill_capacity: int | None = None,
+    max_decode_width: int = 1,
+    adaptive_decode_block_m: bool | None = None,
 ) -> Sm90V41FP4MegaMoE:
     """Share one ``Sm90V41FP4MegaMoE`` symmetric workspace across sequential layers."""
     cap = min(max(int(capacity), _DEFAULT_MIN_CAPACITY), _MAX_WORKSPACE_TOKENS)
-    key = (id(group), config.num_experts, config.top_k, config.hidden_size, config.intermediate_size, cap)
+    decode_w = max(1, int(max_decode_width))
+    adapt_dec = _adaptive_decode_block_m_enabled() if adaptive_decode_block_m is None else bool(adaptive_decode_block_m)
+    key = (id(group), config.num_experts, config.top_k, config.hidden_size, config.intermediate_size, cap, decode_w,
+           adapt_dec)
     ref = _SHARED_RUNNERS.get(key)
     runner = ref() if ref is not None else None
     if runner is not None:
         return runner
-    runner = Sm90V41FP4MegaMoE(cap, group, config, dp_size=dp_size, attn_tp=attn_tp)
+    runner = Sm90V41FP4MegaMoE(
+        cap,
+        group,
+        config,
+        dp_size=dp_size,
+        attn_tp=attn_tp,
+        max_decode_width=decode_w,
+        adaptive_decode_block_m=adapt_dec,
+    )
     if prefill_capacity is not None:
         pcap = min(int(prefill_capacity), _MAX_WORKSPACE_TOKENS)
         if pcap > runner.capacity:
             runner.prefill_runner = Sm90V41FP4MegaMoE(
-                pcap, group, config, dp_size=dp_size, attn_tp=attn_tp, adaptive_block_m=True
+                pcap,
+                group,
+                config,
+                dp_size=dp_size,
+                attn_tp=attn_tp,
+                adaptive_block_m=True,
+                max_decode_width=decode_w,
+                adaptive_decode_block_m=adapt_dec,
             )
     _SHARED_RUNNERS[key] = weakref.ref(runner)
     return runner
@@ -603,6 +651,7 @@ class Sm90V41FP4MegaMoEImpl(FusedMoEV4FP4Impl):
     prefers_int32_topk_ids = True
     supports_partial_expert_repack = True
     requires_ep_all_reduce = False
+    requires_dp_equal_rows = False
     requires_weight_repack = True
 
     def __init__(
@@ -867,6 +916,7 @@ def build_v41_sm90_mega_moe_impl(
     swiglu_limit: float = 10.0,
     decode_capacity: int = _DEFAULT_DECODE_CAPACITY,
     prefill_capacity: int | None = None,
+    max_decode_width: int = 1,
     act_group_size: int = 128,
 ) -> Sm90V41FP4MegaMoEImpl:
     """Construct an :class:`Sm90V41FP4MegaMoEImpl` sharing one workspace per EP group/shape."""
@@ -894,6 +944,7 @@ def build_v41_sm90_mega_moe_impl(
         dp_size=dp_size,
         attn_tp=attn_tp,
         prefill_capacity=prefill_capacity,
+        max_decode_width=max_decode_width,
     )
     return Sm90V41FP4MegaMoEImpl(
         runner=runner,

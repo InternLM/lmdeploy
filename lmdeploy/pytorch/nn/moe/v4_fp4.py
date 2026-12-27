@@ -597,6 +597,7 @@ class FusedMoEV4FP4(nn.Module):
                     swiglu_limit=swiglu_limit,
                     decode_capacity=build_ctx.deep_ep_max_tokens_per_rank,
                     prefill_capacity=prefill_cap,
+                    max_decode_width=1 + max(0, int(getattr(build_ctx, 'num_spec_tokens', 0) or 0)),
                     act_group_size=act_group_size,
                 )
             else:

@@ -2772,3 +2772,124 @@ def test_humming_w13_adaptive_block_m_intervals(monkeypatch):
     assert tune() == adjusted
     monkeypatch.setenv(name, '1536')
     assert select(tune(), 1536) == 8 and select(tune(), 1537) == 16
+
+
+def test_v41_mega_moe_ep_uniform_adaptive_block_m_cpu(monkeypatch):
+    """EP-uniform token hint across DP CUDA graph buckets, eager DP steps, and multi-chunk loops."""
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.backends.cuda.moe import v41_mega_moe_fp4 as mega
+
+    assert mega.Sm90V41FP4MegaMoEImpl.requires_dp_equal_rows is False
+    fake_group = SimpleNamespace(size=lambda: 8, rank=lambda: 0)
+    cfg = mega.V41MegaMoEConfig(5120, 2304, 384, 6, 10.0)
+    runner = mega.Sm90V41FP4MegaMoE(
+        384, fake_group, cfg, dp_size=8, attn_tp=1, max_decode_width=6, adaptive_decode_block_m=True, provider=object()
+    )
+
+    # 1. Full CUDA graph warmup/capture: identical hint across heterogeneous query widths for the same bucket.
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    for capturing in (False, True):
+        monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda c=capturing: c)
+        ctx_q2 = SimpleNamespace(
+            _cudagraph_max_batches=4,
+            global_is_decoding=lambda: True,
+            dp_meta=SimpleNamespace(dp_token_counts=(8, 8, 8, 8, 8, 8, 8, 8)),
+        )
+        ctx_q6 = SimpleNamespace(
+            _cudagraph_max_batches=4,
+            global_is_decoding=lambda: True,
+            dp_meta=SimpleNamespace(dp_token_counts=(24, 24, 24, 24, 24, 24, 24, 24)),
+        )
+        assert runner._select_token_hint(8, ctx=ctx_q2) == 24
+        assert runner._select_token_hint(24, ctx=ctx_q6) == 24
+
+    # Non-decoding graph capture (e.g. replay-tail) falls back to capacity safely.
+    ctx_nondec = SimpleNamespace(
+        _cudagraph_max_batches=4,
+        global_is_decoding=lambda: False,
+        dp_meta=SimpleNamespace(dp_token_counts=(8, 8, 8, 8, 8, 8, 8, 8)),
+    )
+    assert runner._select_token_hint(8, ctx=ctx_nondec) == 384
+
+    # Raw CUDA graph capture without CUDASingleGraphRunner metadata falls back to capacity safely.
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: True)
+    ctx_raw = SimpleNamespace(
+        global_is_decoding=lambda: True,
+        dp_meta=SimpleNamespace(dp_token_counts=(6, 24, 6, 6, 6, 6, 6, 6)),
+    )
+    assert runner._select_token_hint(6, ctx=ctx_raw) == 384
+
+    # 2. Eager DP steps: EP-uniform cdiv(sum(dp_counts), len(dp_counts)) across all ranks.
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
+    ctx_uneven = SimpleNamespace(
+        global_is_decoding=lambda: False,
+        dp_meta=SimpleNamespace(dp_token_counts=(280, 24, 24, 24, 24, 24, 24, 24)),
+    )
+    ctx_even = SimpleNamespace(
+        global_is_decoding=lambda: False,
+        dp_meta=SimpleNamespace(dp_token_counts=(24, 24, 24, 24, 24, 24, 24, 24)),
+    )
+    assert runner._select_token_hint(280, ctx=ctx_uneven) == 56
+    assert runner._select_token_hint(24, ctx=ctx_uneven) == 56
+    assert runner._select_token_hint(24, ctx=ctx_even) == 24
+
+    # 3. Kill-switch reverts decode runner to fixed self.capacity.
+    runner_off = mega.Sm90V41FP4MegaMoE(
+        384, fake_group, cfg, dp_size=8, attn_tp=1, max_decode_width=6, adaptive_decode_block_m=False, provider=object()
+    )
+    assert runner_off._select_token_hint(24, ctx=ctx_even) == 384
+    assert runner_off._select_token_hint(24, ctx=ctx_q6) == 384
+
+    # 4. Multi-chunk prefill loop computes EP-uniform per-chunk hints from dp_token_counts.
+    seen_hints: list[int] = []
+    runner.workspace = SimpleNamespace(num_max_tokens_per_rank=128)
+    monkeypatch.setattr(
+        runner,
+        '_run_chunk',
+        lambda h, w, i, l1, l2, *, token_hint, valid_count=None, is_dummy=False: (
+            seen_hints.append(token_hint) or torch.zeros_like(h)
+        ),
+    )
+    ctx_multi = SimpleNamespace(
+        is_dummy=False,
+        moe_valid_token_count=None,
+        dp_meta=SimpleNamespace(dp_token_counts=(200, 8, 8, 8, 8, 8, 8, 8)),
+    )
+    monkeypatch.setattr(mega, 'get_step_ctx_manager', lambda: SimpleNamespace(current_context=lambda: ctx_multi))
+    out = runner.forward(
+        torch.zeros((8, 5120), dtype=torch.bfloat16),
+        torch.ones((8, 6), dtype=torch.float32),
+        torch.zeros((8, 6), dtype=torch.int32),
+        (None, None),
+        (None, None),
+    )
+    assert out.shape == (8, 5120)
+    # Chunk 0: (128 + 7*8)/8 = 23; Chunk 1: (72 + 0)/8 = 9.
+    assert seen_hints == [23, 9]
+
+
+@pytest.mark.parametrize('tokens', [24, 20, 4])
+def test_graph_bind_mega_moe_token_hint_cpu(tokens):
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.backends.cuda.graph_runner.full_graph import CUDASingleGraphRunner
+    from lmdeploy.pytorch.backends.cuda.moe import v41_mega_moe_fp4 as mega
+    from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta
+
+    ctx = SimpleNamespace(global_is_decoding=lambda: True, dp_meta=object(), is_dummy=False)
+    graph = CUDASingleGraphRunner.__new__(CUDASingleGraphRunner)
+    graph.meta = CudaGraphMeta(max_batchs=4, max_tokens=tokens, num_blocks=1, is_decoding=True,
+                               device=torch.device('cpu'))
+    graph._ctx_mgr = SimpleNamespace(current_context=lambda: ctx)
+    graph._moe_valid_token_count = None
+    graph.model = SimpleNamespace(fill_buffers_cudagraph=lambda meta, **kw: kw,
+                                  update_context_cudagraph=lambda meta, ctx: None)
+    graph._bind_inputs(input_ids=torch.zeros(2, dtype=torch.long))
+    assert (ctx._cudagraph_max_batches, ctx._cudagraph_max_tokens) == (4, tokens)
+    runner = mega.Sm90V41FP4MegaMoE(
+        384, SimpleNamespace(size=lambda: 8), mega.V41MegaMoEConfig(5120, 2304, 384, 6, 10.0),
+        dp_size=8, max_decode_width=6, adaptive_decode_block_m=True, provider=object())
+    assert runner._select_token_hint(2, ctx=ctx) == tokens
+    ctx.global_is_decoding = lambda: False
+    assert runner._select_token_hint(2, ctx=ctx) == runner.capacity
