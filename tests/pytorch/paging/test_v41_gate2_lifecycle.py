@@ -904,7 +904,7 @@ def test_p0d_zero_gen_scoring_row_does_not_mix_with_generation_row():
     first = scheduler.schedule(is_prefill=True).running
     assert first == [score_seq]
     score_seq.state.activate()
-    maker = _maker(scheduler)
+    _maker(scheduler)
     score_inputs = SimpleNamespace(
         seq_length=torch.tensor([32]), is_decoding=False,
         merge_into_decode=any(s.sampling_param.max_new_tokens > 0 for s in first))
@@ -916,7 +916,7 @@ def test_p0d_zero_gen_scoring_row_does_not_mix_with_generation_row():
 
 
 def test_p0b_p0c_p1b_dirty_empty_reload_dp_live_guard_and_unsupported_executor():
-    """P0-B / P0-C / P1-B: dirty blocks empty update_params; DP>1 blocks live writes; NotImplementedError keeps ready."""
+    """P0-B / P0-C / P1-B: dirty blocks empty reload; DP>1 blocks live writes; NotImplemented keeps ready."""
     from lmdeploy.pytorch.engine.executor.base import ExecutorBase
 
     scheduler = _scheduler()
@@ -978,9 +978,12 @@ def test_p1a_all_rank_zero_write_ipc_missing_handle_preserves_committed_store_ve
     assert agent.can_reuse_weight_version('v1')
 
 
-def test_p1c_ray_and_agent_sleep_drain_inflight_work():
+def test_p1c_ray_and_agent_sleep_drain_inflight_work(monkeypatch):
     """P1-C: RayExecutor.sleep drains _prev_out and BaseModelAgent.sleep awaits _step_idle & _postprocess_task."""
     from lmdeploy.pytorch.engine.executor.ray_executor import RayExecutor
+
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda *a, **kw: None)
+    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
 
     order = []
     loop = asyncio.new_event_loop()
@@ -1083,7 +1086,7 @@ def test_p2a_explicit_total_tokens_mismatch_rejected():
 
 
 def test_p0b_finalize_failure_retains_mutated_flag_and_forces_full_reload():
-    """P0-B: finalize failure after in-place writes leaves _online_weights_mutated=True so abort requires full reload."""
+    """P0-B: finalize failure after writes retains _online_weights_mutated=True so abort forces full reload."""
     from lmdeploy.pytorch.models.deepseek_v41.model import DeepseekV41ForCausalLM
 
     model = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)

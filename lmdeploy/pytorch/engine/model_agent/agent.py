@@ -2756,7 +2756,10 @@ class BaseModelAgent:
                             local_error = f'{type(e).__name__}: {e}'
                     if versioned:
                         try:
-                            self._advance_rl_store_weight_version(version=request.weight_version, local_error=local_error)
+                            self._advance_rl_store_weight_version(
+                                version=request.weight_version,
+                                local_error=local_error,
+                            )
                         except Exception:
                             self._abort_updated_models()
                             raise

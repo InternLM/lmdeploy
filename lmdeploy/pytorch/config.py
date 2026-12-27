@@ -1145,9 +1145,9 @@ class SpecDecodeConfig:
             if 'DFlash2DraftModel' in model_config.hf_config.architectures:
                 draft = model_config.hf_config
                 target = target_model_config.llm_config
-                for field in ('hidden_size', 'vocab_size'):
-                    if getattr(draft, field) != getattr(target, field):
-                        raise ValueError(f'DFlash2 target/draft {field} mismatch.')
+                for attr in ('hidden_size', 'vocab_size'):
+                    if getattr(draft, attr) != getattr(target, attr):
+                        raise ValueError(f'DFlash2 target/draft {attr} mismatch.')
                 if getattr(draft, 'quantization_config', None):
                     raise ValueError('DFlash2 quantized drafts are not supported.')
                 from lmdeploy.pytorch.spec_decode.dflash_utils import validate_dflash2_dist_config

@@ -3786,7 +3786,9 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         """Build ``_V41DecoderReplayPlan(cut, kept_rows, replay_meta, dp_updates)`` or ``None``."""
         cfg = getattr(context, 'cache_config', None)
         configured = getattr(cfg, 'decoder_swa_bounded_replay', None)
-        if configured in ('off', 'mask') or (not configured and not getattr(self, '_synced_replay_enabled', envs.v41_decoder_replay)):
+        if configured in ('off', 'mask') or (
+            not configured and not getattr(self, '_synced_replay_enabled', envs.v41_decoder_replay)
+        ):
             return None
         local_allowed = self._swa_modes(context, return_ce_loss)[1] == 'compact'
         if not local_allowed and getattr(context, 'dp_meta', None) is None:

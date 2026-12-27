@@ -785,7 +785,10 @@ class Engine(EngineBase):
         try:
             from .executor.base import ExecutorBase
             self._check_dflash2_weight_update()
-            if owner == ('params', None) and getattr(type(self.executor), 'update_params', None) is ExecutorBase.update_params:
+            if (
+                owner == ('params', None)
+                and getattr(type(self.executor), 'update_params', None) is ExecutorBase.update_params
+            ):
                 raise NotImplementedError('update_params is not supported by this executor.')
             if previous[0] == 'updating' and owner != previous[1]:
                 raise RuntimeError('Another source owns the unfinished weight update.')

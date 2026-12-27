@@ -254,7 +254,9 @@ class V41AttentionMetadata(V4AttentionMetadata):
 
         cu_q_seqlens = attn_metadata.cu_seqlens_q
         explicit_total_tokens = int(total_tokens) if total_tokens is not None else None
-        sum_q_seqlen = explicit_total_tokens if explicit_total_tokens is not None else getattr(step_ctx, 'sum_q_seqlen', None)
+        sum_q_seqlen = (
+            explicit_total_tokens if explicit_total_tokens is not None else getattr(step_ctx, 'sum_q_seqlen', None)
+        )
         if not is_decoding and total_tokens is None:
             # sum_q_seqlen alone may be an allocation bound, not the packed size.
             ids = getattr(step_ctx, 'input_ids', None)
@@ -325,7 +327,9 @@ class V41AttentionMetadata(V4AttentionMetadata):
                                             'Inconsistent total_tokens vs cu_q_seqlens[-1]')
                 elif int(cu_q_seqlens[-1]) != explicit_total_tokens:
                     raise ValueError(
-                        f'Inconsistent total_tokens={explicit_total_tokens} != cu_q_seqlens[-1]={int(cu_q_seqlens[-1])}')
+                        f'Inconsistent total_tokens={explicit_total_tokens} != '
+                        f'cu_q_seqlens[-1]={int(cu_q_seqlens[-1])}'
+                    )
             max_kv_seqlen = step_ctx.max_kv_seqlen
             if max_kv_seqlen is None:
                 max_kv_seqlen = int(kv_seqlens.max().item()) if bsz > 0 else 0

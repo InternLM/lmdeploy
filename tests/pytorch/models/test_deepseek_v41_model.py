@@ -6464,6 +6464,8 @@ def test_online_update_fences_forward_and_graph_fill(monkeypatch):
 
     dev = 'cuda' if torch.cuda.is_available() else 'cpu'
     model = _gate2_cpu_model(device=dev)
+    if dev == 'cpu':
+        monkeypatch.setattr(model, 'norm', torch.nn.Identity())
     calls = []
     hidden = torch.zeros(1, 1, model.args.dim, dtype=torch.bfloat16, device=dev)
     with model.ctx_mgr.context(SimpleNamespace(global_is_decoding=lambda: True)):
