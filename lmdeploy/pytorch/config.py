@@ -165,6 +165,8 @@ class ModelCapabilities:
     supports_stateful_mixed_prefill_decode: bool = False
     mixed_prefill_min_final_chunk_tokens: int = 0
     mixed_prefill_chunk_alignment: int = 0
+    mixed_prefill_reference_tokens: int = 512
+    mixed_prefill_sparse_kv_cap: int = 0
 
 
 @dataclass(kw_only=True)
@@ -198,11 +200,13 @@ class SchedulerConfig(MixedPrefillConfig):
 
     def compute_mixed_prefill_budget(self, num_decode_seqs: int, max_batch: int | None = None, *,
                                      active_decode_seqs=None, waiting_seq=None,
-                                     max_prefill_token_num: int | None = None, decode_width: int = 1) -> int:
+                                     max_prefill_token_num: int | None = None, decode_width: int = 1,
+                                     capabilities: ModelCapabilities | None = None) -> int:
         """Conservative starting policy, not a device-independent latency guarantee.
 
-        Charge the full verification width before admission. Scale a 512-token
-        reference chunk at 16 ms by free batch fraction and KV read pressure.
+        Charge the full verification width before admission. In automatic mode,
+        scale the model's 16 ms reference chunk by free batch fraction and KV
+        read pressure. Sparse models can bound the history read per sequence.
         The scheduler separately enforces actual KV and state availability.
         """
         capacity = self.max_batches if max_batch is None else max_batch
@@ -211,20 +215,32 @@ class SchedulerConfig(MixedPrefillConfig):
         room = limit - num_decode_seqs * width
         if num_decode_seqs >= capacity or room <= 0:
             return 0
-        history = sum(getattr(seq, 'num_history_ids', 0) for seq in (active_decode_seqs or ()))
-        prompt_history = getattr(waiting_seq, 'num_history_ids', 0)
+        if self.max_mixed_prefill_tokens > 0:
+            return max(0, min(room, self.max_mixed_prefill_tokens))
+        caps = self.capabilities if capabilities is None else capabilities
+        ref_tokens = max(1, getattr(caps, 'mixed_prefill_reference_tokens', 512) or 512)
+        kv_cap = max(0, getattr(caps, 'mixed_prefill_sparse_kv_cap', 0) or 0)
+
+        def history_cost(seq):
+            length = getattr(seq, 'num_history_ids', 0)
+            return min(length, kv_cap) if kv_cap else length
+
+        history = sum(history_cost(seq) for seq in (active_decode_seqs or ()))
+        prompt_history = history_cost(waiting_seq)
         pressure = 1 + history / 131072 + prompt_history / 32768 + num_decode_seqs * (width - 1) / capacity
-        estimate = 512 * (self.mixed_prefill_target_step_ms / 16) * (1 - num_decode_seqs / capacity) / pressure
-        return max(0, min(room, self.max_mixed_prefill_tokens or room, int(estimate)))
+        estimate = ref_tokens * (self.mixed_prefill_target_step_ms / 16) * (1 - num_decode_seqs / capacity) / pressure
+        return max(0, min(room, int(estimate)))
 
 
 def compute_mixed_prefill_budget(active_decode_seqs, waiting_seq=None, *, max_mixed_prefill_tokens: int = 0,
                                  max_prefill_token_num: int = 8192, max_batches: int = 64,
-                                 decode_width: int = 1, target_step_ms: float = 16.0) -> int:
+                                 decode_width: int = 1, target_step_ms: float = 16.0,
+                                 capabilities: ModelCapabilities | None = None) -> int:
     config = SchedulerConfig(max_batches, 0, max_mixed_prefill_tokens=max_mixed_prefill_tokens,
                              max_prefill_token_num=max_prefill_token_num, mixed_prefill_target_step_ms=target_step_ms)
     return config.compute_mixed_prefill_budget(len(active_decode_seqs), active_decode_seqs=active_decode_seqs,
-                                               waiting_seq=waiting_seq, decode_width=decode_width)
+                                               waiting_seq=waiting_seq, decode_width=decode_width,
+                                               capabilities=capabilities)
 
 
 @dataclass

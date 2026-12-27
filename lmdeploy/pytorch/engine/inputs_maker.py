@@ -697,7 +697,7 @@ class _ForwardInputsTask:
             decode, queue.rows[0] if queue else waiting[0], max_batches=cfg.max_batches,
             max_mixed_prefill_tokens=cfg.max_mixed_prefill_tokens,
             max_prefill_token_num=cfg.max_prefill_token_num, decode_width=delta.max_q_seqlen,
-            target_step_ms=cfg.mixed_prefill_target_step_ms)
+            target_step_ms=cfg.mixed_prefill_target_step_ms, capabilities=cfg.capabilities)
         if not budget:
             # The estimate can round to zero despite available physical room.
             maker._zero_budget_rounds += 1

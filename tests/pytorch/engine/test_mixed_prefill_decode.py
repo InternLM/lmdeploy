@@ -79,6 +79,28 @@ def test_budget(width):
     assert compute_mixed_prefill_budget(short) > compute_mixed_prefill_budget(short, NS(num_history_ids=100000))
 
 
+@pytest.mark.parametrize('override', [1024, 2048])
+def test_explicit_mixed_budget_reserves_decode_room(override):
+    seqs = [NS(num_history_ids=125000)] * 4
+    opts = dict(decode_width=6, max_mixed_prefill_tokens=override)
+    assert compute_mixed_prefill_budget(seqs, seqs[0], **opts) == override
+    assert compute_mixed_prefill_budget(seqs, max_prefill_token_num=1024, **opts) == 1000
+    assert compute_mixed_prefill_budget(seqs, max_prefill_token_num=24, **opts) == 0
+    assert compute_mixed_prefill_budget(seqs, max_batches=4, **opts) == 0
+
+
+def test_dynamic_mixed_budget_caps_each_sparse_history():
+    seqs = [NS(num_history_ids=125000)] * 4
+    caps = ModelCapabilities(mixed_prefill_reference_tokens=1536, mixed_prefill_sparse_kv_cap=4096)
+    cfg = SchedulerConfig(64, 131072, capabilities=caps)
+    opts = dict(active_decode_seqs=seqs, waiting_seq=seqs[0], decode_width=6)
+    assert cfg.compute_mixed_prefill_budget(4, **opts) == 921
+    assert compute_mixed_prefill_budget(seqs, seqs[0], decode_width=6, capabilities=caps) == 921
+    dense = int(512 * (1 - 4 / 64) / (1 + 500000 / 131072 + 125000 / 32768 + 20 / 64))
+    assert cfg.compute_mixed_prefill_budget(4, capabilities=ModelCapabilities(), **opts) == dense
+    assert compute_mixed_prefill_budget(seqs, seqs[0], decode_width=6) == dense
+
+
 def _maker(spec=False, budget=8, max_batches=12, limit=256, *, blocks=1024, prefix=False, floor=0,
            stateful=False, method='mtp', num_spec_tokens=3):
     model = NS(bos_token_id=0)
