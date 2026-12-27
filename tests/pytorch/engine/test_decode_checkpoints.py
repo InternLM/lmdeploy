@@ -1361,6 +1361,49 @@ def test_store_load_extending_private_history_keeps_trie_blocks(speculative, evi
     _finish_store_maker(maker)
 
 
+def test_store_load_after_local_hit_on_rebuilt_trie_path():
+    from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker, _store_maker
+
+    maker, store = _store_maker(apc=True, role='kv_both', requests=3)
+    scheduler = maker.scheduler
+    for config in (scheduler.seq_meta, scheduler.cache_config):
+        config.prefill_save_last_only = True
+    _start_decode(maker, 0, 130)
+    scheduler.end_session(0)
+    maker.running_seqs = []
+    seq, _ = _start_decode(maker, 1, 64)
+    old = seq.prefix_cache.trie_cursor.block_id
+    assert seq.logical_blocks[0] != old
+    seq.finish()
+    maker.running_seqs = []
+    assert scheduler.block_trie.evict(2) == 2
+
+    # Reuse the evicted pages for unrelated tokens, then rebuild the prefix.
+    other = scheduler.add_session(2).add_sequence([999] * 130)
+    _complete_store_prefill(maker, other, token=999)
+    scheduler.end_session(2)
+    maker.running_seqs = []
+    rebuilt, _ = _start_decode(maker, 3, 130)
+    shared = rebuilt.logical_blocks[0]
+    assert shared != old
+    scheduler.end_session(3)
+    maker.running_seqs = []
+
+    # Local matching jumps from the detached 64-token cursor to the new
+    # 128-token checkpoint. Only the third page is loaded from the Store.
+    seq.update_token_ids(list(range(seq.num_valid_ids, 200)), mode=UpdateTokenMode.INPUTS)
+    seq.activate()
+    store.client.lookup.return_value = 192
+    assert not scheduler.schedule(is_prefill=True).running
+    load, = scheduler.build_connector_meta([]).load_requests
+    assert seq.num_history_ids == 128 and len(load.block_ids) == 1
+    scheduler.update_connector_output(KVConnectorOutput(finished_receiving={seq.seq_id}))
+    node = seq.prefix_cache.trie_cursor
+    blocks = node.state_checkpoint.exact_match_data.block_ids
+    assert blocks.tolist() == [shared, node.parent.block_id, node.block_id]
+    _finish_store_maker(maker)
+
+
 @pytest.mark.parametrize('last_only, queued', [(True, False), (True, True), (False, True)])
 def test_prefill_cannot_overwrite_a_decode_publication(monkeypatch, last_only, queued):
     from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker
