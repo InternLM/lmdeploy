@@ -26,6 +26,27 @@ except Exception:  # pragma: no cover - non-ascend builds without triton
     fused_self_mudd_epilogue = None
     fused_cross_mudd_epilogue = None
 
+# it790: aclnn fp32 narrow-N GEMM ([M, D] @ [D, W], W = router width 8..36)
+# switches kernel at M > 256 (224-240/256 rows diverge at fp32-eps scale vs the
+# 256-row kernel; M-sweep onset > 256, W-invariant). The eager reference runs
+# M=256 (predictor) / M=1 (decode), while the in-graph trace layout is a
+# 1024-row zero-padded buffer, so the router mm1 diverges from eager under
+# bit-exact inputs (probe2 first recorded divergence a1 + x4). Chunk to the
+# eager row count (same pattern as residual_mlp._chunked_linear) so every
+# chunk hits the 256-row kernel. mm2 ([T, W] @ [W, W]) is bit-identical at all
+# M (it790) and is NOT chunked.
+_GEMM_EAGER_ROW_CHUNK = 256
+
+
+def _chunked_router_mm1(x_f: torch.Tensor, weight_f: torch.Tensor) -> torch.Tensor:
+    rows = x_f.shape[0]
+    if rows <= _GEMM_EAGER_ROW_CHUNK:
+        return x_f @ weight_f.transpose(-1, -2)
+    return torch.cat([
+        x_f[i:i + _GEMM_EAGER_ROW_CHUNK] @ weight_f.transpose(-1, -2)
+        for i in range(0, rows, _GEMM_EAGER_ROW_CHUNK)
+    ], 0)
+
 
 # Kill-switch for golden-gate attribution: ``NCP_MUDD_TRITON=0`` routes the
 # source mix back to the eager mul/add loop (default ON).
@@ -294,7 +315,7 @@ class DefaultSelfMuddImpl(SelfMuddImpl):
             self._router_w1_f32 = _cached_float(weights.router_w1, self._router_w1_f32)
             self._router_w2_f32 = _cached_float(weights.router_w2, self._router_w2_f32)
             router_w1_f, router_w2_f = self._router_w1_f32, self._router_w2_f32
-        hidden = (norm.float() @ router_w1_f.transpose(-1, -2)).to(dtype)
+        hidden = _chunked_router_mm1(norm.float(), router_w1_f).to(dtype)
         hidden = _gelu(hidden.float()).to(dtype)
         scores = (hidden.float() @ router_w2_f.transpose(-1, -2)).to(dtype).view(-1, compute_streams,
                                                                                  num_sources)
@@ -434,7 +455,7 @@ class DefaultCrossMuddImpl(CrossMuddImpl):
             self._router_w1_f32 = _cached_float(weights.router_w1, self._router_w1_f32)
             self._router_w2_f32 = _cached_float(weights.router_w2, self._router_w2_f32)
             router_w1_f, router_w2_f = self._router_w1_f32, self._router_w2_f32
-        hidden = (norm.float() @ router_w1_f.transpose(-1, -2)).to(dtype)
+        hidden = _chunked_router_mm1(norm.float(), router_w1_f).to(dtype)
         hidden = _gelu(hidden.float()).to(dtype)
         scores = (hidden.float() @ router_w2_f.transpose(-1, -2)).to(dtype).view(-1, 4, num_sources)
         if _HOSTCUT_ENABLED:

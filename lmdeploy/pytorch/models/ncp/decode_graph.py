@@ -1,6 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Shape selection and state bindings for whole-model NCP decode graphs."""
-
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import cache
@@ -123,7 +122,6 @@ class NCPDecodeGraphInputs:
 
     Only the request records cross from host to GPU.
     """
-
     step: tuple
     records: torch.Tensor
     schedulers: tuple[Callable | None, ...]
@@ -237,8 +235,8 @@ class NCPGraphMixin(CudaGraphMixin):
         """Ascend piecewise prefill stage graphs (NCP_PREFILL_PIECEWISE=1).
 
         Mirrors the CUDA factory without the CUDA-only cold-GDN pool;
-        ``NCP_PREFILL_STAGES`` selects which stacks get plans (default
-        encoder only).
+        ``NCP_PREFILL_STAGES`` selects which stacks get plans: all (default
+        since gate_stagesall_20261226) or encoder.
         """
         if get_backend().get_name() != 'ascend':
             return None
@@ -274,19 +272,15 @@ class NCPGraphMixin(CudaGraphMixin):
             return False
         if data is None or kwargs.get('is_dummy') or kwargs.get('inputs_embeds') is not None:
             return False
-        if get_backend().get_name() == 'ascend':
-            # Only the default compact MLA graph path reads a static
-            # graph_read_window(); it masks lanes past the fill-refreshed
-            # kv_seqlens inside the graph. Longer requests stay on the eager
-            # decode path. CUDA's compact MLA guards history per call and the
-            # FA3/FlashMLA paths keep the existing CUDA behaviour, so no
-            # session-length gate applies there.
-            from lmdeploy.pytorch.backends.default.graph_utils import graph_read_window
-            window = graph_read_window()
-            if max(data.text.history_lengths, default=0) + 1 > window:
-                return False
-            if max(data.concept.history_lengths, default=0) + 1 > window:
-                return False
+        # M2_G8b: the captured read window is static (graph_read_window());
+        # keep longer requests on the eager decode path (CUDA-graph-style
+        # session-length limit).
+        from lmdeploy.pytorch.backends.default.graph_utils import graph_read_window
+        window = graph_read_window()
+        if max(data.text.history_lengths, default=0) + 1 > window:
+            return False
+        if max(data.concept.history_lengths, default=0) + 1 > window:
+            return False
         return (kwargs['input_ids'].numel() == len(data.text.query_lengths)
                 and all(q == 1 for q in data.text.query_lengths)
                 and min(data.text.history_lengths, default=0) > 0

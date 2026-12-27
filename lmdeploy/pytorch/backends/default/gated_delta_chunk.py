@@ -118,11 +118,12 @@ from .graph_utils import stream_capturing
 # default is OFF and the aclnn chain stays the live path until debugged.
 # ``NCP_GDN_STATE_TRITON=1`` re-enables the fused path (graph mode only).
 _STATE_IO_TRITON_ENABLED = os.environ.get('NCP_GDN_STATE_TRITON', '1') == '1'
-# 2026-12-26 precision hardening: default 1 keeps the fused Q2 fast path after the
-# gdn_decode_batched_state conv taps were rewritten to pairwise order matching
-# torch `.sum(-1)`. Set =0 for the torch recurrent-math fallback in graph math
-# (keeps bit-exact state_io gather/scatter; 4-card LeetCode both paths = 35/180,
-# fast path 82.5s vs baseline 87.9s; fallback 112.1s).
+# 2026-12-26: default restored to the fused fast path after precision hardening.
+# gdn_decode_batched_state conv taps now accumulate pairwise like torch
+# `.sum(-1)` (fixing a 1-ulp conv-order drift that flipped LeetCode ::32/::60);
+# 4-card LeetCode: 35/180 (-0.56pp <1pp), 82.5s vs baseline 87.9s.
+# Set NCP_GDN_RECURRENT_MATH_TRITON=0 for the generic torch-math fallback
+# (keeps bit-exact state_io gather/scatter; 35/180 but ~112s on LeetCode).
 _RECURRENT_MATH_TRITON = os.environ.get('NCP_GDN_RECURRENT_MATH_TRITON', '1') == '1'
 try:
     from ...kernels.ascend.triton_ops.gdn_state_io import (
@@ -139,6 +140,10 @@ except ImportError:  # pragma: no cover - non-NPU / no-triton environments
     _gather_masked_rows = None
     _scatter_masked_rows = None
     _gdn_decode_fused_update = None
+
+# b32_bundled_tail_cleanup_20261226: skip the dead GtScalar+Clip mask
+# kernels on the fused batched decode fast path (slots are contractually >=0).
+_BUNDLED_TAIL = os.environ.get('NCP_BUNDLED_TAIL', '1') == '1'
 
 
 def _state_io_triton_enabled():
@@ -678,7 +683,7 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         # fla_npu consumes the bf16 GVA-expanded tensors directly (skipping
         # the fp32 detour is value-exact, see ``_fla_npu_recurrent``); the
         # pure-torch chunked path still requires fp32 inputs.
-        _to_fla = _CAST_ELIM_ENABLED and _fla_npu_available() and query.device.type == 'npu'
+        _to_fla = _CAST_ELIM_ENABLED and _fla_npu_available()
         query = query.unsqueeze(2).expand(-1, -1, ratio, -1).reshape(
             R * Tp, nv, kd)
         key = key.unsqueeze(2).expand(-1, -1, ratio, -1).reshape(
@@ -703,7 +708,7 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         if gather_rows:
             s0[g_idx] = recurrent_state[g_slot].float()
 
-        if _fla_npu_available() and query.device.type == 'npu':
+        if _fla_npu_available():
             core, final = self._fla_npu_recurrent_b(
                 query, key, value, beta_b.view(R * Tp, nv),
                 g_b.view(R * Tp, nv), s0, spec.key_head_dim ** -0.5,
@@ -725,7 +730,7 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
 
     def _prefill_chunked(self, raw, beta, decay_g, conv_weight, conv_state,
                          recurrent_state, slot, start, offset, count,
-                         core_rows, out_dtype, internal=None):
+                         core_rows, out_dtype):
         """Batched conv + chunked recurrent for one prefill (count > 1) request.
 
         The depthwise conv reproduces the eager per-token fp32 accumulation
@@ -798,7 +803,7 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         # fla_npu consumes the bf16 GVA-expanded tensors directly (skipping
         # the fp32 detour is value-exact, see ``_fla_npu_recurrent``); the
         # pure-torch chunked path still requires fp32 inputs.
-        _to_fla = _CAST_ELIM_ENABLED and _fla_npu_available() and query.device.type == 'npu'
+        _to_fla = _CAST_ELIM_ENABLED and _fla_npu_available()
         query = query.unsqueeze(2).expand(-1, -1, ratio, -1).reshape(
             count, nv, kd)
         key = key.unsqueeze(2).expand(-1, -1, ratio, -1).reshape(
@@ -809,28 +814,17 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
             key = key.float()
             value = value.float()
 
-        query_scale = spec.key_head_dim ** -0.5
-        beta_req = beta[offset:offset + count]
-        decay_req = decay_g[offset:offset + count]
-        recurrent_fn = (self._fla_npu_recurrent if _fla_npu_available() and query.device.type == 'npu'
-                        else self._chunked_recurrent)
-        if internal is not None and 0 < internal[1] < count:
-            dest, end = internal
-            core, final = recurrent_fn(
-                query[:end], key[:end], value[:end], beta_req[:end], decay_req[:end],
-                s0, query_scale, out_dtype)
-            core_rows[offset:offset + end] = core
-            if dest > 0:
-                recurrent_state[dest].copy_(final.to(recurrent_state.dtype))
-            core, final = recurrent_fn(
-                query[end:], key[end:], value[end:], beta_req[end:], decay_req[end:],
-                final, query_scale, out_dtype)
-            core_rows[offset + end:offset + count] = core
+        if _fla_npu_available():
+            core, final = self._fla_npu_recurrent(
+                query, key, value, beta[offset:offset + count],
+                decay_g[offset:offset + count], s0,
+                spec.key_head_dim ** -0.5, out_dtype)
         else:
-            core, final = recurrent_fn(
-                query, key, value, beta_req, decay_req, s0, query_scale,
-                out_dtype)
-            core_rows[offset:offset + count] = core
+            core, final = self._chunked_recurrent(
+                query, key, value, beta[offset:offset + count],
+                decay_g[offset:offset + count], s0,
+                spec.key_head_dim ** -0.5, out_dtype)
+        core_rows[offset:offset + count] = core
         if slot > 0:
             conv_state[slot].copy_(new_hist)
             recurrent_state[slot].copy_(final.to(recurrent_state.dtype))
@@ -861,10 +855,6 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         state_dtype = recurrent_state.dtype
 
         slots_t = metadata.slots
-        has_state = slots_t > 0
-        idx = slots_t.clamp_min(0)
-        row_mask = has_state[:, None, None]
-        state_mask = has_state[:, None, None, None]
 
         # Only reached from the graph-capture branch of forward().
         state_io_triton = _state_io_triton_enabled() and _gdn_decode_fused_update is not None
@@ -874,6 +864,18 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
                 and history_len == 3
                 and spec.key_head_dim == spec.value_head_dim
                 and q.dtype == torch.bfloat16):
+            if _BUNDLED_TAIL:
+                # Slots are contractually >= 0 (pad/concept rows borrow slot
+                # 0), so the GtScalar/Clip mask kernels below are dead on
+                # this path: the fused kernel only consumes the raw slot ids.
+                idx = slots_t
+            else:
+                # Baseline parity for the A/B-off path: dispatch the same
+                # (dead) mask kernels as the main tree.
+                has_state = slots_t > 0
+                idx = slots_t.clamp_min(0)
+                row_mask = has_state[:, None, None]
+                state_mask = has_state[:, None, None, None]
             # Single fused per-layer kernel: conv front-end + single-pass
             # recurrent state update + conv history write-back.
             beta_t = beta[:num_tokens]
@@ -887,6 +889,10 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
                 spec.num_key_heads, spec.num_value_heads,
                 spec.key_head_dim, spec.value_head_dim)
             return self._finish(core_rows, z, weights)
+        has_state = slots_t > 0
+        idx = slots_t.clamp_min(0)
+        row_mask = has_state[:, None, None]
+        state_mask = has_state[:, None, None, None]
         if state_io_triton:
             # Fused masked gather (bit-exact: slot-0 rows read as zeros).
             # The recurrent row is NOT gathered: the fused math kernel below
@@ -1093,17 +1099,13 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
             if request_index in batched_set:
                 continue
             internal = internal_targets.get(request_index)
-            if _CHUNK_PREFILL_ENABLED and count > 1:
-                # Chunked (BT=64) prefill: the conv front-end is bit-exact vs
-                # the eager branch; the recurrent part is the chunked delta
-                # rule with reordered fp32 accumulation (declared
-                # non-bit-exact). An internal prefix-cache checkpoint splits
-                # the recurrence at the checkpoint boundary instead of
-                # falling back to the per-token Python loop.
+            if _CHUNK_PREFILL_ENABLED and count > 1 and internal is None:
+                # E2b: chunked prefill (BT=64). Conv is bit-exact vs the
+                # eager branch; the recurrent part is the chunked delta rule
+                # with reordered fp32 accumulation (declared non-bit-exact).
                 self._prefill_chunked(raw, beta, decay_g, conv_weight,
                                       conv_state, recurrent_state, slot,
-                                      start, offset, count, core_rows, q.dtype,
-                                      internal=internal)
+                                      start, offset, count, core_rows, q.dtype)
                 continue
             # E2a-v2: dispatch-reduction (conv window cat+silu fusion, clone
             # removal, repeat_interleave -> expand) is applied ONLY to the

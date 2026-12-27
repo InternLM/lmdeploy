@@ -27,5 +27,21 @@ class MLAProjection:
             query, key, positions, inv_freq, factor, weights, content_key_weight,
             pages, scales, metadata, history_lengths, query_lengths, compact_plan=compact_plan)
 
+    def forward_compact_projection(self, query, key, positions, inv_freq, factor, weights,
+                                   content_key_weight=None):
+        """W2 projection downshift: graph-capturable pure projection/RoPE half
+        of ``forward_compact``."""
+        return self.impl.forward_compact_projection(query, key, positions, inv_freq, factor, weights,
+                                                    content_key_weight)
+
+    def forward_compact_page_attend(self, q_all, record_all, scale_new, positions, pages, scales,
+                                    metadata, history_lengths, query_lengths, weights,
+                                    content_key_weight):
+        """W2 projection downshift: eager page-write + attention-core half of
+        ``forward_compact``, consuming the three projection results."""
+        return self.impl.forward_compact_page_attend(
+            q_all, record_all, scale_new, positions, pages, scales, metadata, history_lengths,
+            query_lengths, weights, content_key_weight)
+
     def project_output(self, hidden, weight, *, decoding=False):
         return self.impl.project_output(hidden, weight, decoding=decoding)

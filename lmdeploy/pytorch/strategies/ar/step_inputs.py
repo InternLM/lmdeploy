@@ -14,6 +14,7 @@
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+import os
 import torch
 from torch.profiler import record_function
 
@@ -32,7 +33,13 @@ def step_sampling_delta(sampling_delta: SamplingInputsDelta,
     """Advance sampling delta for one decode step."""
     sampling_delta.num_ignore_eos = sampling_delta.num_ignore_eos - 1
     if sampling_delta.random_offsets is not None:
-        sampling_delta.random_offsets += random_offset_step
+        if _BUNDLED_TAIL:
+            # Out-of-place: reindex_sampling_delta may share this tensor with
+            # held rows / engine state when the identity fast-path is active;
+            # in-place += would corrupt the shared alias.
+            sampling_delta.random_offsets = sampling_delta.random_offsets + random_offset_step
+        else:
+            sampling_delta.random_offsets += random_offset_step
     all_ids = sampling_delta.all_ids
     if all_ids is not None:
         sampling_delta.all_ids = torch.cat([all_ids, next_token_ids[:, None]], 1)
@@ -43,7 +50,7 @@ _D3_DUMPED = [0]
 
 
 def _d3_alloc_dump(tag: str):
-    """OOM D3 allocator-stats dump.
+    """OOM D3 allocator-stats dump (OOM_ROOTCAUSE_BRIEF_20261224.md).
 
     Env-gated (NCP_D3_ALLOC_DUMP=1), host-only, first 2 merge calls per
     process: torch.npu.memory_stats() + snapshot-derived largest-free-block
@@ -125,7 +132,7 @@ def merge_sampling_delta(
         max_len1 = all_ids1.size(1) if all_ids1 is not None and all_ids1.size(0) else 0
         max_len = max(max_len0, max_len1)
         if max_len > 100_000 or batch_size > 64:
-            # OOM D3 shape guard:
+            # OOM D3 shape guard (OOM_D2_SHAPE_DERIVATION_20261224.md #5):
             # host print only; fires on the abnormal factorizations
             # [2, ~8.8M] / [4096, ~4288] observed 2026-12-24.
             print(f"[oom_shape_guard] batch={batch_size} max_len={max_len} "
@@ -174,12 +181,46 @@ def _select_sampling_delta_rows(
     )
 
 
+# b32_bundled_tail_cleanup_20261226: AR identity fast-paths (shared helper
+# below; consumers never mutate the shared tensors in place).
+_BUNDLED_TAIL = os.environ.get('NCP_BUNDLED_TAIL', '1') == '1'
+
+
+def identity_reindex(delta: ModelInputsDelta, batch_size: int | None = None) -> bool:
+    """True when delta.indices is the identity permutation of the full batch.
+
+    Host-side check only (numpy list compare, no device sync); mirrors the
+    guard already used in strategies/ar/model_inputs.py, including the
+    len(indice_cpu) == len(source batch) condition (a prefix subset such as
+    [0, 1] of a 6-row batch is NOT identity -- it must shrink the output).
+    """
+    indice_cpu = getattr(delta, 'indice_cpu', None)
+    if indice_cpu is None:
+        return False
+    n = len(indice_cpu)
+    if batch_size is None or n != batch_size:
+        return False
+    indices = getattr(delta, 'indices', None)
+    if indices is None or getattr(indices, 'ndim', None) != 1 or indices.numel() != n:
+        return False
+    return all(index == row for row, index in enumerate(indice_cpu))
+
 
 def reindex_sampling_delta(
     sampling_delta: SamplingInputsDelta,
     delta: ModelInputsDelta,
 ) -> SamplingInputsDelta:
     """Reindex sampling delta by delta.indices."""
+    batch_size = sampling_delta.num_ignore_eos.numel() if sampling_delta.num_ignore_eos is not None else None
+    if _BUNDLED_TAIL and identity_reindex(delta, batch_size):
+        # Identity reindex: skip the aten::index ops (the 2-D all_ids index
+        # alone lowers to 2x Index kernels); consumers never mutate in place
+        # (same sharing contract as ARStoppingCriteria.clone()).
+        return SamplingInputsDelta(
+            num_ignore_eos=sampling_delta.num_ignore_eos,
+            random_offsets=sampling_delta.random_offsets,
+            all_ids=sampling_delta.all_ids,
+        )
     indices = delta.indices
     num_ignore_eos = sampling_delta.num_ignore_eos[indices]
     if sampling_delta.random_offsets is not None:

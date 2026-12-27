@@ -9,17 +9,13 @@ import torch
 from torch import Tensor
 from torch.profiler import record_function
 
-from lmdeploy.pytorch import envs as _envs
-from lmdeploy.pytorch.backends.graph_runner import DecodeGraphCachePolicy, GraphRunner, is_preparing_prefill
+from lmdeploy.pytorch.backends.graph_runner import GraphRunner, is_preparing_prefill
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, ModelConfig
 from lmdeploy.pytorch.model_inputs import StepContext, get_step_ctx_manager
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta
 from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
-
-# Verbose graph-key logging for capture/replay diagnosis (off by default).
-_GRAPH_DEBUG = _envs.ncp_graph_debug
 BuffType = dict[str, Tensor]
 
 
@@ -386,7 +382,7 @@ class AscendSingleGraphRunner:
 
     @record_function('forward_cudagraph')
     def forward(self, **kwargs):
-        """Forward."""
+        """forward."""
         assert self._graph is not None
         self.model.fill_buffers_cudagraph(self.meta, **kwargs)
         context = self.ctx_mgr.current_context()
@@ -450,9 +446,6 @@ class AscendGraphRunner(GraphRunner):
         self._runner_map: dict[Any, AscendSingleGraphRunner] = dict()
         self.has_try_compile_model: bool = False
         self.is_mla = is_mla
-        limit = getattr(model, 'decode_graph_limit', None)
-        self._decode_cache = (DecodeGraphCachePolicy(limit, getattr(model, 'decode_graph_min_uses', 1))
-                              if limit is not None else None)
         # NCP piecewise prefill stage graphs (fail-soft: None unless
         # NCP_PREFILL_PIECEWISE=1 and the model provides an ascend factory).
         self._stage_graphs = _make_prefill_stage_graphs(model, cache_config, backend_config)
@@ -542,7 +535,7 @@ class AscendGraphRunner(GraphRunner):
         return (new_num_tokens, is_decoding, enable_microbatch, 1)
 
     def __call__(self, **kwargs):
-        """Call."""
+        """call."""
         # Graph capture/replay holds the MoE EP collective; gate on the DP-global
         # decode state so every DP rank enters or skips the graph together.
         context = get_step_ctx_manager().current_context()
@@ -568,58 +561,28 @@ class AscendGraphRunner(GraphRunner):
         is_decoding_or_multi_token_decoding = graph_key[1]
         max_q_seq_len = graph_key[3]
         max_tokens = max_batches * max_q_seq_len
-        decode_cache = getattr(self, '_decode_cache', None)
-        if graph_key in self._runner_map:
-            if decode_cache is not None:
-                decode_cache.hit(graph_key)
-            if _GRAPH_DEBUG:
-                logger.info(f'AscendGraphRunner forward key={graph_key}')
-            return self._runner_map[graph_key].forward(**kwargs)
-        is_warmup = is_preparing_prefill()
-        if decode_cache is not None:
-            if not is_warmup:
-                find_compatible = getattr(self.model, 'find_compatible_decode_graph', None)
-                if find_compatible is not None:
-                    compatible = find_compatible(graph_key, self._runner_map)
-                    if compatible is not None:
-                        decode_cache.hit(compatible)
-                        if _GRAPH_DEBUG:
-                            logger.info(f'AscendGraphRunner reuse key={graph_key} compatible={compatible}')
-                        return self._runner_map[compatible].forward(**kwargs)
-            admit, victim = decode_cache.admit(graph_key, len(self._runner_map), is_warmup)
-            if not admit:
-                with record_function('forward_eager'):
-                    ret = self.model(**kwargs)
-                    return self.model.make_output_buffers(ret)
-            if victim is not None:
-                torch.npu.synchronize()
-                del self._runner_map[victim]
-                decode_cache.evicted(victim)
-                if not self._runner_map:
-                    self.graph_pool_handle = None
-        if self.graph_pool_handle is None:
-            self.graph_pool_handle = torch.npu.graph_pool_handle()
-        runner = AscendSingleGraphRunner(
-            self.model,
-            max_batches=max_batches,
-            max_tokens=max_tokens,
-            num_blocks=self.num_blocks,
-            is_decoding=is_decoding_or_multi_token_decoding,
-            pool=self.graph_pool_handle,
-            model_config=self.model_config,
-            device=self.device,
-            is_mla=self.is_mla,
-        )
-        output = runner.capture(**kwargs)
-        self._runner_map[graph_key] = runner
-        if decode_cache is not None:
-            decode_cache.captured(graph_key, is_warmup)
-        if _GRAPH_DEBUG:
-            logger.info(f'AscendGraphRunner capture key={graph_key} warmup_phase={is_warmup}')
-        # The capture warmup forward has already advanced stateful model
-        # state (e.g. NCP GDN recurrent state) once. Return its output
-        # directly so the first call does not replay the graph and apply
-        # the state update a second time (mirrors the CUDA runner).
+        if graph_key not in self._runner_map:
+            runner = AscendSingleGraphRunner(
+                self.model,
+                max_batches=max_batches,
+                max_tokens=max_tokens,
+                num_blocks=self.num_blocks,
+                is_decoding=is_decoding_or_multi_token_decoding,
+                pool=self.graph_pool_handle,
+                model_config=self.model_config,
+                device=self.device,
+                is_mla=self.is_mla,
+            )
+            is_warmup = is_preparing_prefill()
+            runner.capture(**kwargs)
+            self._runner_map[graph_key] = runner
+            if os.environ.get('NCP_GRAPH_DEBUG'):
+                logger.info(f'AscendGraphRunner capture key={graph_key} warmup_phase={is_warmup}')
+        else:
+            runner = self._runner_map[graph_key]
+        if os.environ.get('NCP_GRAPH_DEBUG'):
+            logger.info(f'AscendGraphRunner forward key={graph_key}')
+        output = runner.forward(**kwargs)
         return output
 
     @record_function('prepare_inputs_for_generation')
@@ -646,14 +609,11 @@ class AscendGraphRunner(GraphRunner):
             except Exception as e:
                 logger.warning(f"AscendGraphRunner.reset: runner.reset error: {e!r}")
         self._runner_map.clear()
-        for stage in getattr(self, '_stage_graphs', None) or ():
+        for stage in self._stage_graphs or ():
             try:
                 stage.reset()
             except Exception as e:
                 logger.warning(f"AscendGraphRunner.reset: stage.reset error: {e!r}")
-        if getattr(self, '_decode_cache', None) is not None:
-            self._decode_cache.clear()
-        # Drop the released pool handle; the next capture lazily opens one.
         self.graph_pool_handle = None
         torch.npu.empty_cache()
 

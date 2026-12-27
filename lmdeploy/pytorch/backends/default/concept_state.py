@@ -38,10 +38,6 @@ def _pool_source(values, carry, rows, slots, width):
     count = rows.shape[0]
     if count == 0:
         return values.new_empty((0, width))
-    # Row encoding: rows >= 0 index fresh source rows, grouped 4 per concept;
-    # rows < 0 encode a carry position as -1 - carry_pos (carry holds the 3
-    # tail streams of the previous concept chunk). Each concept pools the 4
-    # selected streams with a plain mean (* 0.25).
     fresh_mask = rows >= 0
     fresh_indices = rows.clamp_min(0).reshape(-1)
     fresh = _gather_rows(values, fresh_indices).reshape(count, 4, width)
@@ -56,7 +52,7 @@ def _update_carry(values, carry, carry_rows, carry_slots, width):
     if carry_rows.shape[0] == 0:
         return
     valid_slot = carry_slots != 0
-    # Sync-free write shared by eager and graph capture: the former eager
+    # Sync-free write shared by eager and graph capture (E5): the former eager
     # path used `.any()` + boolean-mask indexing, i.e. up to three host syncs
     # per tail (~75 per decode step across pool+align). Writing every row via
     # tensor-index put instead; non-write rows and protected slot-0 rows write
@@ -89,7 +85,7 @@ def _align_source(values, latest, choices, width):
 def _update_latest(values, latest, last_rows, slots):
     if slots.numel() == 0:
         return
-    # Sync-free write shared by eager and graph capture, mirroring
+    # Sync-free write shared by eager and graph capture (E5), mirroring
     # _update_carry: slot-0 rows write their originals back (no-op), so the
     # result matches the former masked eager path exactly.
     idx = slots.clamp_min(0)

@@ -52,9 +52,7 @@ def create_cross_gelu_table(device: torch.device | str) -> torch.Tensor:
         return table
 
 
-# The contiguous index slice may start at an odd offset. Each program
-# loads only a scalar index, so its pointer alignment does not affect the tile.
-@triton.jit(do_not_specialize=['rows'], do_not_specialize_on_alignment=['SourceRows'])
+@triton.jit(do_not_specialize=['rows'])
 def _cross_route_full(Current, InvRms, RouterGain, W1, W2, Bias, Sources, Streams, SourceGain, PostGain, Gate,
                       GeluTable, Out, SourceRows, rows, SOURCES: tl.constexpr, HIDDEN: tl.constexpr,
                       BLOCK_K: tl.constexpr, ROUTER_PREPARED: tl.constexpr, SOURCE_PREPARED: tl.constexpr,

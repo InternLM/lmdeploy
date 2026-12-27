@@ -932,7 +932,8 @@ class InputsMakerAsync:
                 'and 177/500 vs 215/500 OFF (-38 questions, -7.6pp; arbitration cost band '
                 '-4.4..-6.0pp); b16 graph decode median '
                 'moves 43.5 -> 29.7 ms/step. Do not compare cross-era bench/eval JSON without '
-                'checking effective_decode_phase_scheduling.')
+                'checking effective_decode_phase_scheduling. '
+                'See harness/reports/precision_note_p0_align_default_off_20261225.md.')
         self._init_runtime_state()
 
     @property

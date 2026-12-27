@@ -110,8 +110,6 @@ def gdn_decode_batched_state_kernel(
     q1 = q1b.to(tl.float32)
     q2 = q2b.to(tl.float32)
     rq = tl.load(raw_row + q_off).to(tl.float32)
-    # Pairwise accumulation matches torch `.sum(-1)` order for 4 taps
-    # (left-assoc differs by ~1 ulp and flips LeetCode ::32/::60 on long greedy decode).
     accq = (q0 * tl.load(wt_ptr + q_off) + q1 * tl.load(wt_ptr + C + q_off)) \
         + (q2 * tl.load(wt_ptr + 2 * C + q_off) + rq * tl.load(wt_ptr + 3 * C + q_off))
     cq = (accq * tl.sigmoid(accq)).to(tl.bfloat16).to(tl.float32)

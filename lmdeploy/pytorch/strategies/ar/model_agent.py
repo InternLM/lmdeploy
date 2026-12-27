@@ -12,6 +12,7 @@ from lmdeploy.pytorch.messages import SchedulerSequence
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta
 
 from ..base.model_agent import ExtraInputs, ExtraOutputs, ModelAgentStrategy, StoppingCriteria
+from .step_inputs import _BUNDLED_TAIL, identity_reindex
 
 SeqList = list[SchedulerSequence]
 
@@ -41,6 +42,11 @@ class ARStoppingCriteria(StoppingCriteria):
 
     def update(self, delta: ModelInputsDelta):
         """Update stopping criteria."""
+        if _BUNDLED_TAIL and identity_reindex(delta, self.num_appendable_ids.numel()):
+            # Identity reindex: skip the aten::index dispatch; the tensor is
+            # shared read-only (clone() already shares it, and every consumer
+            # derives a new tensor instead of mutating in place).
+            return ARStoppingCriteria(num_appendable_ids=self.num_appendable_ids)
         indices = delta.indices
         new_num_appendable = self.num_appendable_ids[indices]
         return ARStoppingCriteria(num_appendable_ids=new_num_appendable)

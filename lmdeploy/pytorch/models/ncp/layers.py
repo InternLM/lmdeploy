@@ -1,6 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """NCP attention, normalization and MLP layers."""
-
 import sys
 from dataclasses import dataclass, replace
 from functools import cache
@@ -77,6 +76,12 @@ def refresh_buffer(module, name, value):
         module.register_buffer(name, detached.clone(), persistent=False)
     else:
         buffer.copy_(detached)
+
+
+# W2 projection downshift: capacity of the static positions buffer. Prefill
+# piecewise steps are bounded by the graph bucket (<< 64k); a larger step
+# one-way falls back to the monolithic boundary.
+_POSITIONS_BUFFER_CAPACITY = 1 << 16
 
 
 class NCPNorm(nn.Module):
@@ -183,7 +188,6 @@ class NCPCompactAttentionMetadata(AttentionMetadata):
 @dataclass(frozen=True)
 class NCPMLAMetadata:
     """Paged attention and rotary positions for one NCP clock."""
-
     attention: AttentionMetadata
     positions: torch.Tensor
     inv_freq: torch.Tensor
@@ -191,6 +195,10 @@ class NCPMLAMetadata:
     history_lengths: tuple[int, ...] = ()
     query_lengths: tuple[int, ...] = ()
     compact_plan: object | None = None
+    # W2 projection downshift (NCP_PREFILL_MLA_SPLIT): capacity-fixed static
+    # positions buffer refreshed per step by ``prepare_metadata`` so the
+    # in-graph projection reads one stable address. None -> monolithic path.
+    positions_buffer: torch.Tensor | None = None
 
 
 class NCPMLAttention(nn.Module):
@@ -221,10 +229,134 @@ class NCPMLAttention(nn.Module):
         self.k_pos_norm = NCPNorm(c.qk_pos_emb_head_dim, c.layernorm_epsilon, 'standard', dtype, device)
         self.out_proj = make_linear(c.num_attention_heads * c.v_head_dim, c.hidden_size, dtype, device)
         self._attention_forward = type(self)._forward
+        self._page_attend = None
+        self._forward_boundary = None
 
     def enable_piecewise_cuda_graph(self) -> None:
-        """Install the CUDA piecewise eager boundary lazily."""
+        """Install the CUDA piecewise eager boundary lazily.
+
+        With NCP_PREFILL_MLA_SPLIT=1 (W2 projection downshift) the boundary
+        moves DOWN into the layer: the pure projection/RoPE half executes
+        inside the captured piece and only the page write + attention core
+        stay an eager boundary (``_page_attend_eager``), bridged by the three
+        projection tensors (weak NPU views of captured storage) with a single
+        padded output tensor. Positions come from a capacity-fixed static
+        buffer refreshed per step by ``prepare_metadata``; the kernel prewarm
+        below keeps first execution of the projection kernels out of capture
+        (the stage warmup passes an all-None frame)."""
+        if self._split_available() and self._mla_split_enabled():
+            self._attention_forward = type(self)._forward_split
+            self._page_attend = _piecewise_boundary(type(self)._page_attend_eager)
+            # D1 whole-layer boundary, kept for the one-way capacity-overflow
+            # fallback (must stay a boundary: capturing the page write into
+            # the graph would replay stale caches).
+            self._forward_boundary = _piecewise_boundary(type(self)._forward)
+            if self.content_key_weight is None:
+                # keep the kv_up gather/allocation out of capture
+                self.prepare_key_projection()
+            self._warm_projection_kernels()
+            return
         self._attention_forward = _piecewise_boundary(type(self)._forward)
+
+    @staticmethod
+    def _mla_split_enabled() -> bool:
+        from lmdeploy.pytorch.backends.default.mla_projection import mla_split_enabled
+        return mla_split_enabled()
+
+    def _split_available(self) -> bool:
+        impl = getattr(self.mla_projection, 'impl', None)
+        return impl is not None and hasattr(impl, 'forward_compact_projection')
+
+    def _projection_weights(self):
+        return MLAProjectionWeights(self.q_down.weight, self.q_norm.weight, self.q_up.weight,
+                                    self.kv_down.weight, self.kv_norm.weight, self.kv_up.weight,
+                                    self.q_content_norm.weight, self.k_content_norm.weight,
+                                    self.q_pos_norm.weight, self.k_pos_norm.weight,
+                                    self.q_norm.gain, self.kv_norm.gain)
+
+    def _warm_projection_kernels(self) -> None:
+        """Execute the graph-bound projection kernels once eagerly so their
+        first execution (kernel load) never happens inside capture. Best
+        effort: a failure here only costs warm-in on first capture."""
+        try:
+            c = self.config
+            device = self.q_down.weight.device
+            q = torch.zeros(2, c.hidden_size, dtype=self.q_down.weight.dtype, device=device)
+            k = torch.zeros(2, c.hidden_size, dtype=self.kv_down.weight.dtype, device=device)
+            positions = torch.zeros(2, dtype=torch.long, device=device)
+            inv_freq = torch.zeros((c.qk_pos_emb_head_dim + 1) // 2,
+                                   dtype=torch.float32, device=device)
+            self.mla_projection.forward_compact_projection(q, k, positions, inv_freq, 1.0,
+                                                           self._projection_weights(),
+                                                           self.content_key_weight)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _refresh_static_positions(self, positions):
+        """Static positions buffer for the in-graph projection (W2 split,
+        variant B): fixed capacity so the captured kernels always read one
+        stable address. ``prepare_metadata`` refreshes it eagerly each step
+        BEFORE the stage graph call; the replay side stream waits the caller
+        stream, so the refresh is ordered ahead of the graph read. Tail rows
+        are kept 0 so padding rows feed the in-graph kernels legal (zero)
+        positions. Returns None (one-way fallback to the monolithic boundary)
+        when a step exceeds the capacity."""
+        buffer = getattr(self, 'static_positions', None)
+        if buffer is None:
+            buffer = torch.zeros(_POSITIONS_BUFFER_CAPACITY, dtype=torch.long,
+                                 device=positions.device)
+            self.register_buffer('static_positions', buffer, persistent=False)
+        if len(positions) > buffer.shape[0]:
+            return None
+        buffer[:len(positions)].copy_(positions)
+        if len(positions) < buffer.shape[0]:
+            buffer[len(positions):].zero_()
+        return buffer
+
+    def _page_attend_eager(self, q_all, record_all, scale_new, metadata, weights, latent, scale):
+        """Eager boundary of the W2 split: page/scale write + compact
+        attention core (exactly the monolithic ``forward_compact`` tail —
+        same eager arange(history) write positions and per-head scale
+        multiply after the fp32 dot, so bit-exactness contracts hold); the
+        following graph piece does out_proj. At replay ``metadata`` resolves
+        through frame identity, so positions/lengths are the current step's."""
+        return self.mla_projection.forward_compact_page_attend(
+            q_all, record_all, scale_new, metadata.positions, latent, scale, metadata.attention,
+            metadata.history_lengths, metadata.query_lengths, weights, self.content_key_weight)
+
+    def _forward_split(self, q_input, k_input, metadata, block_caches):
+        """Piecewise entry with the projection inside the graph (W2 downshift).
+        Falls back to the monolithic whole-layer boundary for every shape the
+        split does not cover (no piecewise execution, flag off, non-compact
+        cache, missing static positions buffer, warmup all-None frame), so
+        those keep exactly the D1 semantics."""
+        execution = _active_piecewise_execution()
+        if execution is None or not self._mla_split_enabled() or not self.compact_cache:
+            return type(self)._forward(self, q_input, k_input, metadata, block_caches)
+        if metadata is None:
+            return torch.zeros_like(q_input)  # stage warmup passes an all-None frame
+        if getattr(metadata, 'positions_buffer', None) is None:
+            # static positions capacity overflow: one-way fallback to the D1
+            # whole-layer boundary for this capture (page write stays eager)
+            return self._forward_boundary(self, q_input, k_input, metadata, block_caches)
+        n = execution.raw_tokens
+        q_input, k_input = q_input[:n], k_input[:n]
+        positions = metadata.positions
+        if len(q_input) != len(positions) or q_input.shape != k_input.shape:
+            raise ValueError('MLA inputs must match the selected clock positions.')
+        if not len(q_input):
+            return q_input.new_empty((0, self.config.hidden_size))
+        if self.content_key_weight is None:
+            self.prepare_key_projection()
+        latent, scale = self.get_kv_caches(block_caches)
+        weights = self._projection_weights()
+        q_all, record_all, scale_new = self.mla_projection.forward_compact_projection(
+            q_input, k_input, metadata.positions_buffer[:n], metadata.inv_freq,
+            metadata.attention_factor, weights, self.content_key_weight)
+        output = self._page_attend(self, q_all, record_all, scale_new, metadata, weights,
+                                   latent, scale)
+        return self.mla_projection.project_output(output.flatten(-2), self.out_proj.weight,
+                                                  decoding=metadata.attention.is_decoding)
 
     def _get_attention(self, device):
         """Resolve the optional CUDA backend without affecting parameter
@@ -276,6 +408,14 @@ class NCPMLAttention(nn.Module):
             pages = pages.index_select(0, requests)
         if decode_padding:
             positions = torch.nn.functional.pad(positions, (0, decode_padding))
+        positions_buffer = None
+        if self.compact_cache and self._mla_split_enabled():
+            # W2 split (variant B): refresh the static positions buffer for
+            # this step BEFORE the stage graph call. Padding rows keep the
+            # 0 written by the refresh. inv_freq needs no buffer: it is the
+            # rotary module's own never-reloaded buffer, already at a stable
+            # address the captured projection can keep reading.
+            positions_buffer = self._refresh_static_positions(positions)
         if self.compact_cache:
             attention = self._compact_attention_metadata(stage, pages, decode_padding)
         else:
@@ -283,7 +423,8 @@ class NCPMLAttention(nn.Module):
             attention = self.attention.build_paged_metadata(stage.history_lengths, stage.query_lengths, pages,
                                                             page_size, decode_padding=decode_padding)
         return NCPMLAMetadata(attention, positions, rotary.inv_freq, rotary.mscale,
-                              stage.history_lengths, stage.query_lengths)
+                              stage.history_lengths, stage.query_lengths,
+                              positions_buffer=positions_buffer)
 
     def prepare_compact_plan(self, metadata, block_caches):
         if metadata is None or not self.compact_cache:
@@ -308,11 +449,7 @@ class NCPMLAttention(nn.Module):
             raise ValueError('MLA inputs must match the selected clock positions.')
         if not len(q_input):
             return q_input.new_empty((0, self.config.hidden_size))
-        weights = MLAProjectionWeights(self.q_down.weight, self.q_norm.weight, self.q_up.weight,
-                                       self.kv_down.weight, self.kv_norm.weight, self.kv_up.weight,
-                                       self.q_content_norm.weight, self.k_content_norm.weight,
-                                       self.q_pos_norm.weight, self.k_pos_norm.weight,
-                                       self.q_norm.gain, self.kv_norm.gain)
+        weights = self._projection_weights()
         if self.compact_cache:
             if self.content_key_weight is None:
                 self.prepare_key_projection()

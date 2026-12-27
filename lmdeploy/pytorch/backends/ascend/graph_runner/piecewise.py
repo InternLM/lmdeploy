@@ -920,6 +920,16 @@ class PiecewiseGraphManager:
 
 
 # NCP prefill piecewise configuration (fail-soft env switches).
+#
+# Phase-2 switch contract (frozen 2026-12-25, piecewise_p2_contract_and_sg_refresh):
+#   NCP_PREFILL_PIECEWISE      default 1  (unchanged; 2026-12-24 ABBA)
+#   NCP_PREFILL_STAGES         default 'all' (2026-12-26 gate_stagesall_20261226 PASS;
+#                              encoder via env for revert; 'encoder'|'all')
+#   NCP_PREFILL_GRAPH_BUCKETS  default unset -> DEFAULT_GRAPH_BUCKETS=(1024,) (unchanged)
+#   NCP_PREFILL_GDN_GRAPH      default 0  (Phase-2 D1 GDN-in-graph static metadata path)
+#   NCP_PREFILL_MLA_SPLIT      default 0  (Phase-2 D2 MLA projection downshift)
+# New-path defaults only flip after their own gates pass (never inside a
+# worker direction).
 
 
 def piecewise_enabled() -> bool:
@@ -939,5 +949,178 @@ def graph_buckets() -> list[int] | None:
 
 
 def piecewise_stages() -> str:
-    """NCP_PREFILL_STAGES selects which stacks get plans: encoder|all."""
-    return os.environ.get('NCP_PREFILL_STAGES', 'encoder').strip().lower() or 'encoder'
+    """NCP_PREFILL_STAGES selects which stacks get plans: encoder|all.
+
+    Default 'all' (predictor + decoder stages join the captured prefill graphs)
+    since gate_stagesall_20261226 PASS (prefill_b1 -31.94%, worst other +1.38%,
+    free-run 16/16, golden real-b1 4093 / random-b1 4096). Set 'encoder' to
+    revert to the encoder-only plans.
+    """
+    return os.environ.get('NCP_PREFILL_STAGES', 'all').strip().lower() or 'all'
+
+
+def gdn_graph_enabled() -> bool:
+    """NCP_PREFILL_GDN_GRAPH: Phase-2 D1 GDN-in-graph static metadata path.
+
+    Default OFF. When on, GDN layers join the captured stage segments with
+    per-step padded metadata instead of the whole-``_forward`` eager boundary;
+    every replay must pass the :class:`StageLayoutKey` guard and miss -> eager.
+    """
+    return os.environ.get('NCP_PREFILL_GDN_GRAPH', '0') == '1'
+
+
+def mla_split_enabled() -> bool:
+    """NCP_PREFILL_MLA_SPLIT: Phase-2 D2 MLA projection downshift.
+
+    Default OFF. When on, ``forward_compact`` splits into an in-graph
+    projection/RoPE segment and an eager page-write/attention-core boundary;
+    per-head scale stays fp32-dot-then-multiply-sc (bit-identity contract).
+    """
+    return os.environ.get('NCP_PREFILL_MLA_SPLIT', '0') == '1'
+
+
+# Fail-soft degradation counters (six categories, Phase-2 contract).
+#
+# Counting never changes control flow: every counted site already falls back
+# to eager (capture/poison) or propagates (replay). Summaries are read via
+# failsoft_counts() for gate evidence and debug dumps.
+
+FAILSOFT_CATEGORIES = (
+    'no_plan',          # serving hit without a published plan
+    'bucket_mismatch',  # rows outside every bucket / over stage capacity
+    'layout_key_miss',  # StageLayoutKey guard mismatch (D1/D2 static metadata)
+    'capture_error',    # capture/build failure -> poison bucket + eager
+    'replay_error',     # replay failure (counted, then re-raised)
+    'oom',              # out-of-memory during capture or replay
+)
+
+_FAILSOFT_COUNTS: dict[str, int] = {name: 0 for name in FAILSOFT_CATEGORIES}
+_FAILSOFT_LAST: dict[str, str] = {}
+
+
+def count_failsoft(category: str, detail: str = '') -> None:
+    """Record one fail-soft degradation of `category` (best-effort, silent)."""
+    if category not in _FAILSOFT_COUNTS:
+        category = 'capture_error'
+    _FAILSOFT_COUNTS[category] += 1
+    if detail:
+        _FAILSOFT_LAST[category] = detail
+
+
+def failsoft_counts() -> dict[str, int]:
+    """Return a copy of the six-category degradation counters."""
+    return dict(_FAILSOFT_COUNTS)
+
+
+def failsoft_summary() -> str:
+    """One-line counter report for logs and gate evidence."""
+    counts = ' '.join(f'{name}={_FAILSOFT_COUNTS[name]}' for name in FAILSOFT_CATEGORIES)
+    return f'piecewise failsoft: {counts}'
+
+
+def _is_oom_error(exc: BaseException) -> bool:
+    oom = getattr(torch, 'OutOfMemoryError', None)
+    if oom is not None and isinstance(exc, oom):
+        return True
+    name = type(exc).__name__
+    return name in ('OutOfMemoryError', 'NPUOutOfMemoryError') or 'out of memory' in str(exc).lower()
+
+
+# StageStatic contract (frozen 2026-12-25 for Phase-2 D1/D2).
+#
+# Each static buffer is a fixed-shape, graph-visible tensor owned by the stage
+# graph. The per-step binder writes it before replay; padding rows must hold
+# legal, inert values (MLA positions 0, GDN counts 0) and padding rows must
+# never advance state or page writes. Buffer shapes participate in the layout
+# key, so a shape change is a guard miss -> eager, never a silent replay.
+
+
+@dataclass(frozen=True)
+class StageStaticMLABuffers:
+    """MLA static buffers written per step by the binder (D2 contract).
+
+    positions: long[bucket] rotary positions, padding rows = 0.
+    inv_freq: float[head_dim/2] rotary frequencies (step-invariant).
+    attention_factor: float[] mscale factor (step-invariant; refresh on
+        reload re-copies in place, never re-binds).
+    """
+
+    positions: torch.Tensor
+    inv_freq: torch.Tensor
+    attention_factor: torch.Tensor
+
+
+@dataclass(frozen=True)
+class StageStaticGDNBuffers:
+    """GDN static metadata buffers written per step by the binder (D1 contract).
+
+    Field names mirror ``GatedDeltaChunkMetadata`` (backends/gated_delta_chunk.py):
+    starts/counts per request, state_ids (device) + state_ids_cpu mirror,
+    input_slots/cu_seqlens packed-row plumbing, and the optional checkpoint
+    snapshot fields. All are padded to the bucket capacity; padding rows carry
+    count 0 and are excluded from state advance and page writes.
+    """
+
+    starts: torch.Tensor          # long[requests_cap] first chunk index
+    counts: torch.Tensor          # long[requests_cap] chunk count per request
+    state_ids: torch.Tensor       # long[state_cap] framework state slot ids
+    state_ids_cpu: torch.Tensor   # long[state_cap] host mirror of state_ids
+    input_slots: torch.Tensor | None
+    cu_seqlens: torch.Tensor      # int32[requests_cap + 1] row prefix sums
+    checkpoint_starts: torch.Tensor | None
+    checkpoint_state_ids: torch.Tensor | None
+
+
+@dataclass(frozen=True)
+class StageLayoutKey:
+    """Exact padded-layout identity for one static-metadata replay (Phase-2).
+
+    Replays may only reuse a captured plan when every component matches the
+    layout the plan was captured with. Anything else is a guard miss -> count
+    ``layout_key_miss`` and run eager (never re-capture while serving).
+    """
+
+    bucket: int
+    requests: int
+    chunk_counts: tuple[int, ...]
+    token_extents: tuple[int, ...]
+    batched: bool
+    exact: bool  # True when raw_tokens == bucket (no padding rows)
+
+    def mismatches(self, other: 'StageLayoutKey') -> tuple[str, ...]:
+        """Return the field names that differ (empty tuple = compatible)."""
+        if not isinstance(other, StageLayoutKey):
+            return ('type', )
+        return tuple(
+            field for field in (
+                'bucket', 'requests', 'chunk_counts', 'token_extents', 'batched', 'exact')
+            if getattr(self, field) != getattr(other, field))
+
+
+class StageLayoutGuard:
+    """Fail-soft guard comparing the live layout key against a plan's key."""
+
+    def __init__(self, captured: StageLayoutKey) -> None:
+        self.captured = captured
+
+    def check(self, live: StageLayoutKey) -> None:
+        """Raise PiecewiseGraphGuardError (counted) when `live` mismatches."""
+        fields = self.captured.mismatches(live)
+        if fields:
+            count_failsoft('layout_key_miss', f'fields={fields} captured={self.captured} live={live}')
+            raise PiecewiseGraphGuardError(
+                f'stage layout key mismatch on {fields}: captured={self.captured} live={live}')
+
+
+# Boundary adapter ABI (frozen 2026-12-25 for Phase-2 D2, 3-tensor MLA bridge).
+#
+#   * FixedOutputAdapter is THE multi-output ABI: its tensor-pytree
+#     _allocate_bridge/_copy_tree handles (q_all, record_all, scale_new)
+#     tuples and dicts, including view/alias-free fresh tensors.
+#   * PaddedTensorOutputAdapter stays single-tensor-only. It must never carry
+#     the MLA 3-tensor boundary: it raises UnsupportedBoundaryError on any
+#     non-tensor output (message below names the rule).
+#   * StageStatic fixed-buffer write-back is the alternative when the
+#     consumer is itself a captured segment reading a stage-owned buffer.
+#   * Padding-row semantics: padded rows are zeroed by the adapter copy and
+#     excluded from attention/state/page-write effects by the consumer.

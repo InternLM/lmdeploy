@@ -115,7 +115,7 @@ class Qwen3_5VisionMLP(nn.Module):
         )
 
     def forward(self, x):
-        """Forward."""
+        """forward."""
         return self.linear_fc2(self.act(self.linear_fc1(x)))
 
 
@@ -319,7 +319,7 @@ class Qwen3_5VisionModel(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor, cu_seqlens: torch.Tensor, rotary_pos_emb: torch.Tensor,
                 pos_embeds: torch.Tensor) -> torch.Tensor:
-        """Forward."""
+        """forward."""
         hidden_states = self.patch_embed(hidden_states)
         hidden_states = hidden_states + pos_embeds
         cu_seqlens = torch.nn.functional.pad(cu_seqlens, (1, 0), value=0)
@@ -333,7 +333,7 @@ class Qwen3_5VisionModel(nn.Module):
 
 
 class Qwen3_5MLP(nn.Module):
-    """Mlp."""
+    """mlp."""
 
     def __init__(self,
                  config: PretrainedConfig,
@@ -376,7 +376,7 @@ class Qwen3_5MLP(nn.Module):
         )
 
     def forward(self, x, all_routed_experts: torch.Tensor | None = None):
-        """Forward."""
+        """forward."""
         gate_up = self.gate_up_proj(x)
         act = self.act_fn(gate_up)
         return self.down_proj(act)
@@ -474,13 +474,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.gated_delta = GatedDelta()
         self.allow_fused_prefill = bool(
             _envs.fused_gdn_prefill and dtype == torch.bfloat16
-            # Exclude Ascend: the ascend runtime initializes
-            # torch_npu.contrib.transfer_to_npu, which keeps the engine's
-            # CUDA-shaped device API — so `device` here can still be
-            # CUDA-typed on an NPU, while the shimmed
-            # torch.cuda.get_device_capability returns None and the
-            # subscript below crashes.
-            and not is_ascend()
             and device is not None and torch.device(device).type == 'cuda'
             and torch.cuda.get_device_capability(device)[0] >= 8 and quantization_config is None
             and not get_build_model_context().enable_deterministic and self.conv1d.tp == 1
@@ -559,7 +552,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         past_key_value: tuple[torch.Tensor, torch.Tensor] | GatedDeltaReplayState,
         gated_delta_meta: GatedDeltaMeta,
     ) -> torch.Tensor:
-        """Forward."""
+        """forward."""
+
         # load states
         if isinstance(past_key_value, GatedDeltaReplayState):
             conv_state = past_key_value if past_key_value.shared_conv_state is not None else past_key_value.conv_state
@@ -909,6 +903,7 @@ class Qwen3_5TextModel(nn.Module):
         all_routed_experts: torch.Tensor | None = None,
     ):
         """Rewrite of LlamaModel.forward."""
+
         # token embedding
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
@@ -997,6 +992,7 @@ class Qwen3_5Model(nn.Module):
         ts_sr: torch.Tensor = None,
     ):
         """Model forward, return logits."""
+
         output_inputs_embeds = None
         if inputs_embeds is None:
             inputs_embeds = self.get_input_embeddings()(input_ids)
