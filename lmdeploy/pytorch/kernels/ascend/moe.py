@@ -642,18 +642,14 @@ def fused_moe_all2all(
         input_splits = combined_splits[:ep_size]
         output_splits = combined_splits[ep_size:]
         num_tokens_per_local_expert = num_global_tokens_per_local_expert.sum(dim=0)
-        if num_local_experts > 1:
-            if num_global_tokens_per_local_expert is None:
-                raise ValueError('num_global_tokens_per_local_expert must be set before operations.')
-            global_input_tokens_local_experts_indices = torch.repeat_interleave(
-                expert_ids_per_ep_rank, num_global_tokens_per_local_expert.ravel()
+        if num_out_tokens:
+            permutated_local_input_tokens, reversed_local_input_permutation_mapping = (
+                torch.ops.npu.npu_moe_token_permute(tokens=hidden_states, indices=topk_ids,
+                                                   num_out_tokens=num_out_tokens)
             )
-
-        permutated_local_input_tokens, reversed_local_input_permutation_mapping = torch.ops.npu.npu_moe_token_permute(
-            tokens=hidden_states,
-            indices=topk_ids,
-            num_out_tokens=num_out_tokens,
-        )
+        else:
+            permutated_local_input_tokens = hidden_states
+            reversed_local_input_permutation_mapping = None
 
         # dispatch
         global_input_tokens = permutated_local_input_tokens.new_empty(
@@ -673,13 +669,17 @@ def fused_moe_all2all(
         # permutated_local_input_tokens.untyped_storage().resize_(0)
         del permutated_local_input_tokens
 
-        # dispatch post-process
-        if num_local_experts <= 1:
-            return global_input_tokens, None
-
-        global_input_tokens, reversed_global_input_permutation_mapping = torch.ops.npu.npu_moe_token_permute(
-            global_input_tokens, global_input_tokens_local_experts_indices
-        )
+        # Empty ranks still participate in both collectives. A single local
+        # expert already receives its rows in the required order.
+        reversed_global_input_permutation_mapping = None
+        if global_input_tokens.size(0) and num_local_experts > 1:
+            expert_indices = torch.repeat_interleave(
+                expert_ids_per_ep_rank, num_global_tokens_per_local_expert.ravel(),
+                output_size=global_input_tokens.size(0)
+            )
+            global_input_tokens, reversed_global_input_permutation_mapping = torch.ops.npu.npu_moe_token_permute(
+                global_input_tokens, expert_indices
+            )
 
         context_metadata = {
             'hidden_shape_before_permute': hidden_shape_before_permute,
@@ -707,17 +707,17 @@ def fused_moe_all2all(
         reversed_local_input_permutation_mapping,
         reversed_global_input_permutation_mapping,
     ):
-        if hidden_states.shape[0] > 0 and gate_up_weights.shape[0] > 1:
+        if reversed_global_input_permutation_mapping is not None:
             hidden_states = torch.ops.npu.npu_moe_token_unpermute(
                 hidden_states, reversed_global_input_permutation_mapping
             )
-        gloabl_output_tokens = hidden_states.new_empty(
+        global_output_tokens = hidden_states.new_empty(
             size=[sum(input_splits)] + list(hidden_states.size()[1:]),
             dtype=hidden_states.dtype,
             device=torch.npu.current_device(),
         )
         unpermute1_ep_all_to_all_handle = torch.distributed.all_to_all_single(
-            gloabl_output_tokens,
+            global_output_tokens,
             hidden_states,
             output_split_sizes=input_splits,
             input_split_sizes=output_splits,
@@ -728,8 +728,10 @@ def fused_moe_all2all(
         # hidden_states.untyped_storage().resize_(0)
         del hidden_states
 
+        if reversed_local_input_permutation_mapping is None:
+            return global_output_tokens.view(hidden_shape_before_permute)
         output = torch.ops.npu.npu_moe_token_unpermute(
-            permuted_tokens=gloabl_output_tokens,
+            permuted_tokens=global_output_tokens,
             sorted_indices=reversed_local_input_permutation_mapping.to(torch.int32),
             probs=topk_weights,
             restore_shape=hidden_shape_before_permute,
@@ -755,7 +757,9 @@ def fused_moe_all2all(
 
         # MLP
         group_list = dispatched_outputs['group_list'].to(torch.int64)
-        if gate_up_scales is None:
+        if dispatched_outputs['hidden_states'].size(0) == 0:
+            mlp_output = dispatched_outputs['hidden_states']
+        elif gate_up_scales is None:
             mlp_output = apply_mlp(
                 dispatched_outputs['hidden_states'],
                 gate_up_weights,

@@ -166,7 +166,8 @@ def test_runai_selects_safetensors(tmp_path, filename):
     with patch.dict('sys.modules', {'runai_model_streamer': fake_runai}), patch(
             'lmdeploy.pytorch.weight_loader.model_weight_loader.get_runai_s3_credentials', return_value=None):
         model = _Model()
-        ModelWeightLoader(str(tmp_path)).load_model_weights(model)
+        method = 'modelslim' if filename.startswith('quant') else None
+        ModelWeightLoader(str(tmp_path), quant_method=method).load_model_weights(model)
     assert requested == [model_uri + '/' + filename]
     assert model.loaded['model.x'].tolist() == [1]
 

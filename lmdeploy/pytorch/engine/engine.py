@@ -196,15 +196,16 @@ class Engine(EngineBase):
                                                                        )
         _validate_runai_speculative_loading(self.specdecode_config, dist_config, engine_config.empty_init)
 
-        if engine_config.device_type in ('ascend', 'npu'):
-            # Bound KPool scoring with the same reservation used by the scheduler.
-            cache_config.decode_lookahead = scheduler_config.prefill_interval
-            if self.specdecode_config is not None and self.specdecode_config.method == 'deepseek_mtp':
+        # Mirror the scheduler reservation in both target and draft cache bounds.
+        cache_config.decode_lookahead = scheduler_config.prefill_interval
+        if self.specdecode_config is not None:
+            if self.specdecode_config.method == 'deepseek_mtp':
                 from lmdeploy.pytorch.strategies.ar_spec.engine import ARSpecEngineStrategy
 
                 strategy = ARSpecEngineStrategy(scheduler_config, cache_config,
                                                 self.specdecode_config.num_speculative_tokens)
                 cache_config.decode_lookahead = strategy.get_prealloc_size(True)
+            if self.specdecode_config.cache_config is not None:
                 self.specdecode_config.cache_config.decode_lookahead = cache_config.decode_lookahead
 
         # build model agent
@@ -372,20 +373,7 @@ class Engine(EngineBase):
 
     def _get_max_session_len(self):
         """Get max session len."""
-        session_len = self.scheduler_config.max_session_len
-        num_gpu_blocks = self.cache_config.num_gpu_blocks - self.cache_config.num_reserved_gpu_blocks
-        # Convert per-rank physical cache capacity to unsharded token capacity.
-        scheduler_block_size = self.cache_config.block_size * self.cache_config.dcp
-        max_tokens = num_gpu_blocks * scheduler_block_size
-        window_size = self.cache_config.window_size
-        if window_size > 0 and window_size <= max_tokens:
-            max_tokens = (1 << 63) - 1
-        max_tokens -= scheduler_block_size
-        if session_len is None:
-            session_len = max_tokens
-        else:
-            session_len = min(max_tokens, session_len)
-        return session_len
+        return self.cache_config.resolve_session_len(self.scheduler_config.max_session_len)
 
     def _on_add_session(self, reqs: list[Request], **kwargs):
         """On add session callback."""

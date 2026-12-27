@@ -12,6 +12,10 @@ class AscendHCPrePostImpl(HCPrePostImpl):
         self.sinkhorn_iters = sinkhorn_iters
         self.eps = eps
 
+    def try_scale_mixes(self, mixes, x, norm_eps):
+        """Keep RMS scaling in the captured Ascend graph."""
+        return mixes * torch.rsqrt(x.square().mean(-1, keepdim=True) + norm_eps)
+
     def pre(self, x, mixes, hc_scale, hc_base, out_dtype, norm_weight=None, norm_eps=1e-6):
         """Compute the layer input, output gates and residual mixing matrix."""
         pre, post, comb = mixes.float().split([self.hc_mult, self.hc_mult, self.hc_mult**2], dim=-1)
@@ -41,8 +45,8 @@ class AscendHCPrePostImpl(HCPrePostImpl):
         return (x.float() * pre.float().unsqueeze(-1)).sum(-2).to(out_dtype)
 
     def post_expand(self, x, residual, post, comb):
-        # comb[..., src, out] mixes the source residual streams.
         """Mix the residual streams and add the gated layer output to each
         stream."""
+        # comb[..., src, out] mixes the source residual streams.
         mixed = torch.matmul(comb.float().transpose(-1, -2), residual.float())
         return (mixed + post.float().unsqueeze(-1) * x.float().unsqueeze(-2)).to(residual.dtype)

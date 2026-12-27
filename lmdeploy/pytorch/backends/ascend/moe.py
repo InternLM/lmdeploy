@@ -59,6 +59,8 @@ class AscendFusedMoEImpl(FusedMoEImpl):
         self.expert_ids_per_ep_rank = None
         self.chunked_moe_layout = None
         if self.ep_size > 1:
+            if num_experts < ep_size or num_experts % ep_size:
+                raise ValueError(f'Ascend MoE requires {num_experts} experts to divide evenly over EP={ep_size}.')
             self.expert_ids_per_ep_rank = torch.tensor(
                 [i % (self.num_experts // self.ep_size) for i in range(num_experts)],
                 dtype=torch.int32,

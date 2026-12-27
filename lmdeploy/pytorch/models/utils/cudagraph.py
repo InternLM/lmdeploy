@@ -56,6 +56,7 @@ class CudaGraphMeta:
     use_mla_fp8_cache: bool = False
     use_flash_mla: bool = False
     mla_index_topk: int | None = None
+    uses_device_sparse_mla: bool = False
     decode_query_len: int = 1
     use_fa3_decoding: bool = False
     is_ssm: bool = False

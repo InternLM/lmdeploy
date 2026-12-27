@@ -72,7 +72,7 @@ def _rms_norm_fwd_kernel(
         Y_base = Y + offset * stride_y_row + group * N
         if HAS_Z:
             Z_base = Z + offset * stride_z_row + group * N
-        Rstd_base = Rstd + (i * BLOCK_ROWS) + group * M
+        Rstd_base = Rstd + (i * BLOCK_ROWS) + group.to(tl.int64) * M
         if HAS_WEIGHT:
             W_base = W + group * N
         if HAS_BIAS:

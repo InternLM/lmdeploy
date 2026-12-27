@@ -95,9 +95,6 @@ class HcPrePost(nn.Module):
         scaled_mixes = self.impl.try_scale_mixes(mixes, x, norm_eps)
         if scaled_mixes is not None:
             mixes = scaled_mixes
-        elif x.device.type == 'npu':
-            # Avoid tracing the CUDA-compiled helper during NPU graph capture.
-            mixes = mixes * torch.rsqrt(x.square().mean(-1, keepdim=True) + norm_eps)
         else:
             mixes = rms_scale(mixes, x, eps=norm_eps)
         return self.impl.pre(hidden_states, mixes, hc_scale, hc_base, dtype,

@@ -693,6 +693,10 @@ class ExecutorBase:
         free_mems = self._reserve_state_cache_mem(free_mems, cache_block_sizes)
         free_mems = self._reserve_runtime_mem(free_mems, cache_block_sizes, spec_cache_config)
         self._update_num_gpu_blocks(free_mems, cache_block_sizes, spec_cache_config)
+        if self.cache_config.max_session_len is None:
+            self.cache_config.max_session_len = self.cache_config.resolve_session_len(None)
+        if spec_cache_config is not None:
+            spec_cache_config.max_session_len = self.cache_config.max_session_len
 
         self.set_cache_config(self.cache_config, spec_cache_config)
         self.set_model_config(self.model_config, spec_model_config)

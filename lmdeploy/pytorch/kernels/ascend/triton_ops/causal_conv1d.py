@@ -121,6 +121,8 @@ def causal_conv1d_fn(
     for i in range(len(seqlens)):
         x_s = splits[i]
         if cache_indices[i] == PAD_SLOT_ID:
+            # Keep packed token positions intact for positive-length warmup rows.
+            out_chunks.append(torch.zeros_like(x_s))
             continue
 
         if has_initial_state[i]:

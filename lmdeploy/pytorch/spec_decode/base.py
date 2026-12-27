@@ -96,8 +96,7 @@ class BaseSpecModelAgent:
             config = getattr(self.model_config, 'llm_config', None)
             if config is None:
                 config = self.model_config.hf_config
-            if getattr(self.model_config.hf_config, 'model_type', None) == 'glm5_next':
-                draft_names = ('rot.weight', )
+            draft_names = getattr(self.model_config, 'draft_weight_names', ())
             start = config.num_hidden_layers
             count = getattr(config, 'num_nextn_predict_layers', 1)
             # GLM-5.3 checkpoints wrap the language model in a multimodal model.

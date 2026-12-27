@@ -98,6 +98,27 @@ def test_fill_glm_dsa_graph_buffers_pads_and_rebinds_metadata(monkeypatch):
     assert inputs['attn_metadata'] is metadata
 
 
+def test_single_token_graph_refreshes_ring_and_draft_mask(monkeypatch):
+    meta = _graph_meta(sparse=False)
+    meta.uses_device_sparse_mla = True
+    meta.is_ssm = True
+    meta.input_buffers = ascend_cudagraph.make_buffers_cudagraph(_model(), meta)
+    assert 'kv_seqlens_cpu' not in meta.input_buffers
+    context = SimpleNamespace(moe_metadata=SimpleNamespace(x_active_mask=None))
+    manager = SimpleNamespace(current_context=lambda: context)
+    monkeypatch.setattr(ascend_cudagraph, 'get_step_ctx_manager', lambda: manager)
+    for history, live in [(2, False), (15, True)]:
+        attn = SimpleNamespace(block_offsets=torch.tensor([[7]]), kv_seqlens=torch.tensor([history + 1]),
+                               kv_start_indices=torch.tensor([history]), cache_seqlens=torch.tensor([history]),
+                               cache_write_mask=torch.tensor([live]), is_multi_token_decoding=False)
+        ascend_cudagraph.fill_buffers_cudagraph(_model(), meta, torch.tensor([[10]]), torch.tensor([[history]]),
+                                               [], attn, None, state_ids=torch.tensor([1]))
+        assert attn.cache_seqlens is meta.input_buffers['cache_seqlens']
+        assert attn.cache_seqlens.tolist() == [history, 0, 0, 0]
+        assert attn.cache_write_mask is meta.input_buffers['cache_write_mask']
+        assert attn.cache_write_mask.tolist() == [live, False, False, False]
+
+
 def test_sparse_graph_replay_skips_cpu_metadata_update():
     class _Graph:
         replayed = False

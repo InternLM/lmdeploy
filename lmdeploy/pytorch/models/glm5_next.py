@@ -1693,7 +1693,7 @@ class Glm5NextModel(nn.Module):
         self.config = config
         spec_ctx = get_build_model_context().spec_model_ctx
         self.aux_hidden_state_layers = frozenset(spec_ctx.target_aux_hidden_state_layers)
-        self.gated_delta_meta_builder = GatedDeltaMetaBuilder()
+        self.gated_delta_meta_builder = GatedDeltaMetaBuilder(use_kda=True)
         self.embed_tokens = build_embedding(config.vocab_size,
                                             config.hidden_size,
                                             config.pad_token_id,
@@ -1744,12 +1744,8 @@ class Glm5NextModel(nn.Module):
             )
         kpool_metadata = None
         if hidden_states.device.type == 'npu':
-            from lmdeploy.pytorch.kernels.ascend.pool_key_indexer import build_pool_key_metadata
+            from lmdeploy.pytorch.backends.ascend.kpool import build_pool_key_metadata
 
-            if attn_metadata.is_decoding or attn_metadata.is_multi_token_decoding:
-                from lmdeploy.pytorch.backends.ascend.kda import prepare_kda_decode
-
-                prepare_kda_decode(kda_metadata, state_ids, attn_metadata.kv_seqlens)
             kpool_metadata = build_pool_key_metadata(
                 attn_metadata, hidden_states.size(1), self.config.index_kpool, self.config.index_topk)
         elif hidden_states.device.type == 'cuda' and (attn_metadata.is_decoding
@@ -2339,36 +2335,9 @@ class Glm5NextMTPAttention(Glm5NextSparseAttention):
                  if hasattr(caches, 'row') else
                  caches[binding.cache_name][binding.consumer_row])
         if cache.device.type == 'npu':
-            # Ascend: read this step's raw tail from the pageable token
-            # cache, update pools/tails eagerly, then persist the projected
-            # tokens.  Rejected positions are overwritten on their next visit.
-            block_size = cache.size(1)
-            history = (attn_metadata.kv_seqlens - attn_metadata.q_seqlens).long().clamp_min(0)
-            tail_length = history.remainder(self.index_kpool)
-            slots = torch.arange(self.index_kpool, device=history.device)
-            positions = history[:, None] - tail_length[:, None] + slots
-            block_offsets = attn_metadata.block_offsets.long()
-            blocks = block_offsets.gather(1, positions.div(block_size, rounding_mode='floor'))
-            tails = cache[blocks, positions.remainder(block_size)]
-            tails = tails.masked_fill((slots >= tail_length[:, None])[..., None, None], 0)
-            state_ids = torch.arange(history.numel(), device=history.device)
-            from lmdeploy.pytorch.backends.ascend.kpool import update_cache
+            from lmdeploy.pytorch.backends.ascend.kpool import update_mtp_cache
 
-            key = self.indexer.project_key(hidden_states)[0]
-            score = self.indexer.project_compress_score(hidden_states)[0]
-            tail_state = (tails[:, :, 0].contiguous(), tails[:, :, 1].contiguous())
-            result = update_cache(self.indexer, (key, score), tail_state, state_ids, attn_metadata)
-            total_tokens = hidden_states.size(1)
-            batch = state_ids.repeat_interleave(attn_metadata.q_seqlens,
-                                                output_size=total_tokens)
-            token_ids = torch.arange(total_tokens, device=history.device)
-            positions = history[batch] + token_ids - attn_metadata.cu_seqlens_q[batch]
-            blocks = block_offsets[batch, positions.div(block_size, rounding_mode='floor')]
-            from lmdeploy.pytorch.kernels.ascend.triton_ops.kda_state import store_slots
-
-            blocks = blocks.masked_fill(attn_metadata.kv_seqlens[batch] <= 0, -1)
-            store_slots(cache, blocks, positions.remainder(block_size), torch.stack((key, score), dim=1))
-            return result
+            return update_mtp_cache(self.indexer, cache, hidden_states, attn_metadata)
         if not cache.is_cuda:
             raise RuntimeError('GLM-5.3 KPool cache updates require CUDA tensors.')
         key = self.indexer.project_key(hidden_states)[0]
@@ -2418,9 +2387,8 @@ class Glm5NextMTPDecoderLayer(nn.Module):
         # Only the first draft selects indices. Later drafts still update
         # the cache but reuse the saved selection from the first window.
         kpool_metadata = None
-        if (hidden_states.device.type == 'npu' and not skip_topk and attn_metadata is not None
-                and (attn_metadata.is_decoding or attn_metadata.is_multi_token_decoding)):
-            from lmdeploy.pytorch.kernels.ascend.pool_key_indexer import build_pool_key_metadata
+        if hidden_states.device.type == 'npu' and not skip_topk and attn_metadata is not None:
+            from lmdeploy.pytorch.backends.ascend.kpool import build_pool_key_metadata
 
             kpool_metadata = build_pool_key_metadata(
                 attn_metadata, hidden_states.size(1), self.self_attn.index_kpool, self.self_attn.index_topk)
@@ -2476,6 +2444,8 @@ class Glm5NextMTPModel(GlmMoeDsaMTPModel):
                                  'quantization config sets is_rot_used.')
             if not self._draft_head_loaded:
                 raise ValueError('GLM-5.3 QuaRot MTP requires shared_head.head.weight.')
+            # ModelSlim exports a single target rotation. Recursive drafts
+            # reuse it as an approximation for the predictor hidden states.
             target_hidden_states = self.rot(target_hidden_states)
         kwargs.pop('moe_metadata', None)
         return super().forward(input_ids, position_ids, target_hidden_states,
@@ -2492,11 +2462,15 @@ class Glm5NextMTPModel(GlmMoeDsaMTPModel):
     _layer_idx = staticmethod(Glm5NextForConditionalGeneration._layer_idx)
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
-        # Run:ai filters shards before load_weights sees the top-level rotation.
         """Keep the top-level rotation and predictor weights needed for
         streamed loading."""
+        # Run:ai filters shards before load_weights sees the top-level rotation.
         if name == 'rot.weight':
             return self.rot is None
+        if name.endswith('.embed_tokens.weight'):
+            return True
+        if name.endswith('.shared_head.head.weight') and getattr(self, 'draft_head', None) is None:
+            return True
         return super().is_unused_checkpoint_weight(name)
 
     def load_weights(self, weights):

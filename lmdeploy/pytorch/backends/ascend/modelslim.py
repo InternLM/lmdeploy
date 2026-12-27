@@ -2,7 +2,7 @@
 """ModelSlim metadata and checkpoint adapters for the Ascend backend."""
 
 
-def get_modelslim_quant_method(self, prefix, module_kind):
+def get_modelslim_quant_method(self, prefix, module_kind, num_experts=None):
     """Resolve the common quantization method for all weights in a fused
     module."""
     if not prefix or module_kind == 'norm':
@@ -30,10 +30,18 @@ def get_modelslim_quant_method(self, prefix, module_kind):
             keys = [name for name in description if name.startswith(expert_prefix)
                     and name.endswith(('.gate_proj.weight', '.up_proj.weight', '.down_proj.weight'))]
             if keys:
+                if num_experts is not None:
+                    expected = {f'{candidate}.{idx}.{proj}.weight' for idx in range(num_experts)
+                                for proj in ('gate_proj', 'up_proj', 'down_proj')}
+                    if set(keys) != expected:
+                        raise ValueError(f'Incomplete ModelSlim expert weights for {prefix}: '
+                                         f'expected {num_experts} experts with gate, up and down projections.')
                 break
             continue
         keys = [f'{candidate}.{suffix}' for suffix in suffixes]
-        if all(key in description for key in keys):
+        if any(key in description for key in keys):
+            if not all(key in description for key in keys):
+                raise ValueError(f'Incomplete ModelSlim projections for {prefix}.')
             break
     else:
         return None

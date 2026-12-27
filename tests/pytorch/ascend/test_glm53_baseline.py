@@ -29,7 +29,27 @@ def test_modelslim_loader(tmp_path, sharded):
     assert ModelWeightLoader(str(tmp_path))._shard_paths == (str(standard),)
     (tmp_path / 'quant_model_description.json').write_text('{}')
     (tmp_path / 'model.safetensors.index.json').write_text(json.dumps({'weight_map': {'w': 'other.safetensors'}}))
-    assert ModelWeightLoader(str(tmp_path))._shard_paths == (str(tmp_path / filename),)
+    assert ModelWeightLoader(str(tmp_path))._shard_paths == (str(standard),)
+    loader = ModelWeightLoader(str(tmp_path), quant_method='modelslim')
+    assert loader._shard_paths == (str(tmp_path / filename),)
+    from unittest.mock import patch
+
+    with patch('lmdeploy.pytorch.weight_loader.model_weight_loader.get_runai_model_uri', return_value='s3://test'):
+        loader = ModelWeightLoader(str(tmp_path), quant_method='modelslim')
+        assert loader._runai_weight == 'quant_model_weights.safetensors'
+        assert loader._is_sharded == sharded
+        assert ModelWeightLoader(str(tmp_path))._runai_weight == 'model.safetensors'
+
+
+def test_modelslim_rejects_unresolved_index_or_missing_weights(tmp_path):
+    from lmdeploy.pytorch.weight_loader.model_weight_loader import _safetensors_names
+
+    (tmp_path / 'model.safetensors').touch()
+    with pytest.raises(ValueError, match='ModelSlim requires'):
+        ModelWeightLoader(str(tmp_path), quant_method='modelslim')
+    (tmp_path / 'quant_model_weights.safetensors.index.json').touch()
+    with pytest.raises(ValueError, match='Ambiguous'):
+        _safetensors_names(str(tmp_path), remote=True)
 
 
 def test_mixed_language_tower(tmp_path):
@@ -44,6 +64,8 @@ def test_mixed_language_tower(tmp_path):
     load_modelslim_config(hf, tmp_path)
     cfg = QuantizationConfig.from_config(hf)
     assert cfg.get_quant_method('model.layers.3.mlp.experts', 'moe') == 'smooth_quant'
+    with pytest.raises(ValueError, match='Incomplete ModelSlim expert'):
+        cfg.get_quant_method('model.layers.3.mlp.experts', 'moe', num_experts=2)
     cfg.hf_quant_config['quant_description'][prefix + 'mlp.experts.1.up_proj.weight'] = 'FLOAT'
     with pytest.raises(ValueError, match='mixes quant types'):
         cfg.get_quant_method('model.layers.3.mlp.experts', 'moe')
@@ -72,7 +94,10 @@ def test_fp32_vision_rope():
     angles = torch.arange(12).reshape(3, 4).float()
     cos, sin = angles.cos(), angles.sin()
     op = AscendApplyRotaryEmbImpl(enable_fp32_compute=True)
-    for x, out in zip((q, k), op.forward(q, k, cos, sin, inplace=False)):
+    expanded = op.forward(q.unsqueeze(0).expand(2, -1, -1, -1), k.unsqueeze(0).expand(2, -1, -1, -1),
+                          cos.unsqueeze(0), sin.unsqueeze(0), inplace=False)
+    for x, out, batch in zip((q, k), op.forward(q, k, cos, sin, inplace=False), expanded):
+        torch.testing.assert_close(batch, out.expand_as(batch), atol=0, rtol=0)
         a, b = x.float().chunk(2, dim=-1)
         expected = x.float() * cos[:, None] + torch.cat([-b, a], -1) * sin[:, None]
         torch.testing.assert_close(out, expected.bfloat16(), atol=0, rtol=0)
@@ -304,7 +329,7 @@ def test_mtp_sharded_rotation_filter():
     agent = BaseSpecModelAgent.__new__(BaseSpecModelAgent)
     agent.method = 'deepseek_mtp'
     agent._enabled = True
-    agent.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type='glm5_next'), llm_config=model.config)
+    agent.model_config = SimpleNamespace(draft_weight_names=('rot.weight',), llm_config=model.config)
     model.draft_head = torch.nn.Linear(2, 2, bias=False)
     head_name = 'model.language_model.layers.3.shared_head.head.weight'
     assert not model.is_unused_checkpoint_weight(head_name)
@@ -325,9 +350,11 @@ def test_mtp_sharded_rotation_filter():
 ])
 def test_ascend_glm_rejects_unsupported_layouts(monkeypatch, dtype, policy, error):
     from lmdeploy.pytorch.config import CacheConfig, DistConfig, MiscConfig, ModelConfig
+    from lmdeploy.pytorch.configurations.glm5_next import _validate_ascend_cache
     from lmdeploy.pytorch.engine.executor import build_executor
 
-    config = SimpleNamespace(dtype=dtype, hf_config=SimpleNamespace(model_type='glm5_next'))
+    config = SimpleNamespace(dtype=dtype, draft_weight_names=(), validate_cache_config_func=_validate_ascend_cache,
+                             hf_config=SimpleNamespace(model_type='glm5_next'))
     monkeypatch.setattr(ModelConfig, 'from_pretrained', lambda *args, **kwargs: config)
     cache = CacheConfig(max_batches=1, block_size=64, num_cpu_blocks=0, num_gpu_blocks=32,
                         device_type='ascend', quant_policy=policy)
@@ -423,10 +450,11 @@ def test_kpool_decode_skips_padding(ring):
 
 
 def test_kda_padding_and_prefill_advancement():
-    from lmdeploy.pytorch.backends.ascend.kda import _window_slots, prepare_kda_decode
+    from lmdeploy.pytorch.backends.ascend.gated_delta_rule import AscendGatedDeltaMeta
+    from lmdeploy.pytorch.backends.ascend.kda import _window_slots
 
     meta = SimpleNamespace(q_seqlens=torch.tensor([4, 4, 4]), cu_seqlens=torch.tensor([0, 4, 8, 12]))
-    prepare_kda_decode(meta, torch.tensor([2, 0, 0]), torch.tensor([13, 0, 0]))
+    AscendGatedDeltaMeta._prepare_kda_decode(meta, torch.tensor([2, 0, -1]), torch.tensor([13, 0, 4]))
     assert meta.cu_seqlens.tolist() == [0, 4, 4, 4]
     assert meta.conv_state_indices.tolist() == [2, -1, -1]
     assert meta.cache_seqlens.tolist() == [9, 0, 0]
@@ -533,9 +561,162 @@ def test_ascend_glm_rejects_fp16_draft(monkeypatch):
 
     hf = SimpleNamespace(model_type='glm5_next')
     target = SimpleNamespace(dtype=torch.bfloat16, hf_config=hf)
-    draft = SimpleNamespace(dtype=torch.float16, hf_config=hf)
+    from lmdeploy.pytorch.configurations.glm5_next import _validate_ascend_cache
+
+    draft = SimpleNamespace(dtype=torch.float16, hf_config=hf, draft_weight_names=('rot.weight',),
+                            validate_cache_config_func=_validate_ascend_cache)
     spec = SimpleNamespace(model_config=draft, method='deepseek_mtp', num_speculative_tokens=3)
     monkeypatch.setattr(ModelConfig, 'from_pretrained', lambda *args, **kwargs: target)
     cache = CacheConfig(max_batches=1, block_size=64, num_cpu_blocks=0, num_gpu_blocks=32, device_type='ascend')
     with pytest.raises(ValueError, match='MTP on Ascend requires bfloat16'):
         build_executor('glm', cache, None, DistConfig(), MiscConfig(), specdecode_config=spec, device_type='ascend')
+
+
+def test_nn_layout_partial_reload(monkeypatch):
+    from lmdeploy.pytorch.backends.ascend.qmodules import AscendLinearW8A8Impl
+    from lmdeploy.pytorch.nn.linear import w8a8
+    from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
+
+    impl = AscendLinearW8A8Impl(3, 2)
+    monkeypatch.setenv('DLINFER_LINEAR_USE_NN_LAYOUT', '1')
+    monkeypatch.setattr(w8a8, 'get_backend', lambda: SimpleNamespace(build_op=lambda *args, **kwargs: impl))
+    monkeypatch.setattr(w8a8, 'get_build_model_context', lambda: SimpleNamespace(enable_deterministic=False))
+    linear = w8a8.W8A8Linear(3, 2, False, dtype=torch.bfloat16, device='cpu')
+    weight = torch.arange(6, dtype=torch.int8).view(2, 3)
+    scale = torch.tensor([[0.5], [1.]])
+    with pytest.raises(TypeError, match='torch.int8'):
+        load_weight(linear.weight, weight.float())
+    load_weight(linear.weight, weight)
+    load_weight(linear.scale, scale)
+    linear.update_weights()
+    ptr = linear.weight.data_ptr()
+    linear.update_weights()
+    assert linear.weight.data_ptr() == ptr and linear.weight.t().is_contiguous()
+    load_weight(linear.weight, -weight)
+    linear.update_weights()
+    torch.testing.assert_close(linear.get_unquantized_weight(torch.float32), -weight * scale)
+
+
+def test_kpool_prefill_gathers_shared_keys_once(monkeypatch):
+    from lmdeploy.pytorch.backends.ascend import kpool
+
+    shapes = []
+
+    def score(q, gates, keys, scale):
+        shapes.append(keys.shape)
+        return q.new_zeros(q.size(0), keys.size(-2))
+
+    monkeypatch.setattr(kpool, 'kpool_score_bf16', score)
+    _select(torch.ones(128, 1, 1), torch.ones(128, 1), torch.ones(33, 16, 1, 1),
+            torch.arange(33), torch.full((128,), 2052), 4, 2048, 513, 1.0)
+    assert shapes == [(513, 1)]
+
+
+def test_mtp_dummy_skips_raw_and_pooled_cache():
+    from lmdeploy.pytorch.backends.ascend.kpool import update_mtp_cache
+
+    raw = torch.zeros(2, 64, 2, 2, dtype=torch.bfloat16)
+    pooled = torch.zeros(2, 16, 1, 2, dtype=raw.dtype)
+    x = torch.ones(1, 8, 2, dtype=raw.dtype)
+    indexer = SimpleNamespace(index_kpool=4, index_kpool_compress_ape=torch.zeros(4, 2), get_block_cache=lambda: pooled,
+                              project_key=lambda x: x, project_compress_score=lambda x: x)
+    meta = SimpleNamespace(q_seqlens=torch.tensor([4, 4]), kv_seqlens=torch.tensor([4, 4]), is_decoding=True,
+                           cu_seqlens_q=torch.tensor([0, 4, 8]), block_offsets=torch.tensor([[0], [1]]),
+                           cache_write_mask=torch.tensor([False, True]))
+    update_mtp_cache(indexer, raw, x, meta)
+    assert not raw[0].any() and not pooled[0].any()
+    assert raw[1, :4].all() and pooled[1, 0].all()
+
+
+def test_ep_capture_bucket_and_eager_sizes(monkeypatch):
+    from lmdeploy.pytorch.backends.ascend import graph_runner, op_backend
+    from lmdeploy.pytorch.kernels.ascend.types import MoECommType
+    from lmdeploy.pytorch.model_inputs import DPMeta
+
+    cfg = SimpleNamespace(cudagraph_capture_batch_sizes=[256], max_batches=256)
+    tokens = graph_runner.capture_batch_size(cfg, 2) * 4
+    monkeypatch.setattr(op_backend.SocVersion, 'is_A2', lambda: False)
+    monkeypatch.setattr(op_backend.SocVersion, 'is_A3', lambda: True)
+    route = op_backend._select_ep_dispatch(tokens, 512, 8, True)
+    assert tokens == 1024 and route == MoECommType.ALLTOALL
+    dp = DPMeta(tp_sizes=[4, 8], moe_tp_sizes=[4, 8], dp_is_decoding=True, dp_batches=[1, 2])
+    context = SimpleNamespace(dp_meta=dp, moe_metadata=SimpleNamespace(moe_comm_type=route),
+                              global_is_decoding=lambda: True)
+    monkeypatch.setattr(graph_runner, 'get_step_ctx_manager', lambda: SimpleNamespace(current_context=lambda: context))
+    runner = object.__new__(graph_runner.AscendGraphRunner)
+    runner._runner_map = {}
+    runner.model = torch.nn.Identity()
+    runner.model.make_output_buffers = lambda x: x
+    runner.backend_config = SimpleNamespace(eager_mode=False)
+    runner.cache_config = cfg
+    inputs = SimpleNamespace(dp_meta=dp, global_is_decoding=lambda: True)
+    assert runner.update_inputs(inputs) is inputs
+    assert runner(input=4) == 4
+    assert dp.tp_sizes == dp.moe_tp_sizes == [4, 8]
+
+
+@pytest.mark.parametrize('local_experts, receive', [(1, True), (1, False), (2, False)])
+def test_alltoall_sparse_rank(monkeypatch, local_experts, receive):
+    from lmdeploy.pytorch.backends.ascend.moe import AscendFusedMoEImpl
+    from lmdeploy.pytorch.kernels.ascend import moe
+
+    with pytest.raises(ValueError, match='divide evenly'):
+        AscendFusedMoEImpl(1, 3, ep_size=2)
+    # Simulate a rank sending one token and receiving either one or no rows.
+    hidden = torch.ones(1, 3)
+    ids = torch.tensor([[0 if receive else local_experts]])
+    calls = []
+
+    def exchange(out, x, **kwargs):
+        calls.append((x.size(0), out.size(0)))
+        if out.numel():
+            out.copy_(hidden)
+        return SimpleNamespace(wait=lambda: None)
+
+    def counts(out, local, group):
+        out.zero_()
+        out[:local.numel()].copy_(local)
+
+    monkeypatch.setattr(torch, 'npu', SimpleNamespace(current_device=lambda: 'cpu'), raising=False)
+    monkeypatch.setattr(torch.distributed, 'all_gather_into_tensor', counts)
+    monkeypatch.setattr(torch.distributed, 'all_to_all_single', exchange)
+    monkeypatch.setattr(torch, 'histc', lambda x, bins, **kw: torch.bincount(x.flatten(), minlength=bins))
+    monkeypatch.setattr(torch.ops.npu, 'npu_moe_token_permute',
+                        lambda tokens, indices, **kw: (tokens, indices), raising=False)
+    monkeypatch.setattr(torch.ops.npu, 'npu_moe_token_unpermute',
+                        lambda permuted_tokens, **kw: permuted_tokens, raising=False)
+
+    def mlp(x, *args, **kw):
+        assert receive and x.size(0) == 1
+        return x
+
+    monkeypatch.setattr(moe, 'apply_mlp_w8a8', mlp)
+    weights = torch.ones(local_experts, 2, 3)
+    result = moe.fused_moe_all2all(hidden, weights, weights, torch.ones(1, 1), ids, False, 2, 0, None,
+                                  torch.arange(local_experts).repeat(2), gate_up_scales=weights, down_scales=weights)
+    assert calls == [(1, int(receive)), (int(receive), 1)]
+    torch.testing.assert_close(result, hidden)
+
+
+@pytest.mark.parametrize('key, value', [('linear_head_dim', 64), ('qk_rope_head_dim', 32)])
+def test_ascend_glm_rejects_unsupported_geometry(key, value):
+    from lmdeploy.hf_configs.configuration_glm5_next import Glm5NextConfig
+    from lmdeploy.pytorch.configurations.glm5_next import Glm5NextModelConfigBuilder
+
+    hf = Glm5NextConfig()
+    setattr(hf.text_config, key, value)
+    with pytest.raises(ValueError, match='KDA head_dim=128'):
+        Glm5NextModelConfigBuilder.build(hf, device_type='ascend')
+
+
+def test_ascend_glm_cache_budget():
+    from lmdeploy.hf_configs.configuration_glm5_next import Glm5NextConfig
+    from lmdeploy.pytorch.config import CacheConfig
+    from lmdeploy.pytorch.configurations.glm5_next import Glm5NextModelConfigBuilder
+
+    model = Glm5NextModelConfigBuilder.build(Glm5NextConfig(), device_type='ascend')
+    assert model.uses_device_sparse_mla and model.mla_index_topk is None
+    assert model.cache_workspace_bytes_per_token == 128
+    cfg = CacheConfig(max_batches=1, block_size=64, num_cpu_blocks=0, num_gpu_blocks=32, num_reserved_gpu_blocks=1)
+    assert cfg.resolve_session_len(None) == 30 * 64
+    assert cfg.resolve_session_len(128) == 128

@@ -33,7 +33,8 @@ def _get_cpu_attention_metadata(cu_seqlens_q: torch.Tensor, kv_seqlens: torch.Te
 
 def _is_sparse_attention(model_config: ModelConfig) -> bool:
     """Whether all model attention layers use the NSA/DSA sparse path."""
-    return getattr(model_config, 'mla_index_topk', None) is not None
+    return (getattr(model_config, 'uses_device_sparse_mla', False)
+            or getattr(model_config, 'mla_index_topk', None) is not None)
 
 
 def _get_device_kv_start_indices(
@@ -198,7 +199,7 @@ class AscendOpsBackend(DefaultOpsBackend):
         if isinstance(spec, GatedDeltaMetaBuildSpec):
             from .gated_delta_rule import AscendGatedDeltaMetaImpl
 
-            return AscendGatedDeltaMetaImpl()
+            return AscendGatedDeltaMetaImpl(use_kda=spec.use_kda)
         if isinstance(spec, GatedDeltaRuleBuildSpec):
             from .gated_delta_rule import AscendGatedDeltaRuleImpl
 
@@ -404,7 +405,8 @@ class AscendOpsBackend(DefaultOpsBackend):
             is_decoding = not is_multi_token_decoding
 
         def get_total_slots():
-            if cls.total_slots is None:
+            if (cls.total_slots is None or cls.total_slots.device != step_context.block_offsets.device
+                    or cls.total_slots.shape != (block_num, block_size)):
                 cls.total_slots = torch.arange(
                     block_num * block_size, dtype=torch.int32, device=step_context.block_offsets.device
                 )
@@ -483,7 +485,7 @@ class AscendOpsBackend(DefaultOpsBackend):
             # get padded_tokens_current_rank
             is_graph = cls.enable_graph and global_is_decoding and (is_decoding or is_multi_token_decoding)
             if is_graph:
-                from lmdeploy.pytorch.backends.ascend.graph_runner import get_ascend_compatible_size
+                from lmdeploy.pytorch.backends.ascend.graph_runner import capture_batch_size
 
                 # The cudagraph is keyed/captured on the GLOBAL padded batch
                 # (max over all DP ranks), so every DP rank executes the MoE with
@@ -499,11 +501,11 @@ class AscendOpsBackend(DefaultOpsBackend):
                     global_batch = max(dp_meta.dp_batches)
                 else:
                     global_batch = step_context.q_seqlens.shape[0]
-                query_len = (num_spec_tokens + 1) if is_multi_token_decoding else 1
+                query_len = step_context.max_q_seqlen if is_multi_token_decoding else 1
                 # actual tokens: this rank's real (non-padded) token count, used to
                 # build x_active_mask so MC2 ignores the graph padding region.
                 actual_tokens_current_rank = step_context.input_ids.numel()
-                padded_tokens_current_rank = min(get_ascend_compatible_size(global_batch), cls.max_batches) * query_len
+                padded_tokens_current_rank = capture_batch_size(step_context.cache_config, global_batch) * query_len
             else:
                 actual_tokens_current_rank = step_context.input_ids.numel()
                 padded_tokens_current_rank = actual_tokens_current_rank
@@ -670,6 +672,10 @@ class AscendOpsBackend(DefaultOpsBackend):
             spec_state_offsets=spec_state_offsets,
             cache_seqlens=cache_seqlens,
         )
+        if getattr(step_context.model_config, 'uses_device_sparse_mla', False):
+            # Independent drafts carry is_dummy but do not have SSM state IDs.
+            attn_metadata.cache_write_mask = (torch.zeros_like(kv_seqlens, dtype=torch.bool)
+                                              if step_context.is_dummy else kv_seqlens > 0)
         step_context.attn_metadata = attn_metadata
 
         cls.dist_meta = get_dist_meta()

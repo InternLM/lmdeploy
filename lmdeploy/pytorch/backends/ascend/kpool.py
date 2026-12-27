@@ -4,6 +4,7 @@
 import torch
 from torch import Tensor
 
+from lmdeploy.pytorch.kernels.ascend.pool_key_indexer import prefill_lengths
 from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
 from lmdeploy.pytorch.nn.kpool import (
     _finish_compressed_pool,
@@ -12,6 +13,43 @@ from lmdeploy.pytorch.nn.kpool import (
     kpool_expand_selected_groups,
     kpool_partition_update,
 )
+
+
+def build_pool_key_metadata(meta, tokens, pool_size, topk):
+    """Prepare a single CANN selection plan per target or draft forward."""
+    from lmdeploy.pytorch.kernels.ascend.pool_key_indexer import build_pool_key_metadata as build
+
+    if meta is not None and not (meta.is_decoding or meta.is_multi_token_decoding):
+        meta.kpool_prefill_lengths = (meta.q_seqlens.tolist(), meta.kv_seqlens.tolist())
+    return build(meta, tokens, pool_size, topk)
+
+
+def update_mtp_cache(indexer, cache, hidden_states, attn_metadata):
+    """Reconstruct the draft pool tail and overwrite rejected token slots."""
+    block_size = cache.size(1)
+    history = (attn_metadata.kv_seqlens - attn_metadata.q_seqlens).long().clamp_min(0)
+    tail_length = history.remainder(indexer.index_kpool)
+    slots = torch.arange(indexer.index_kpool, device=history.device)
+    positions = history[:, None] - tail_length[:, None] + slots
+    block_offsets = attn_metadata.block_offsets.long()
+    blocks = block_offsets.gather(1, positions.div(block_size, rounding_mode='floor'))
+    valid = attn_metadata.cache_write_mask
+    blocks = blocks.masked_fill(~valid[:, None], 0)
+    tails = cache[blocks, positions.remainder(block_size)]
+    tails = tails.masked_fill((slots >= tail_length[:, None])[..., None, None], 0)
+    rows = torch.arange(history.numel(), device=history.device)
+    state_ids = rows.masked_fill(~valid, -1)
+    key = indexer.project_key(hidden_states)[0]
+    score = indexer.project_compress_score(hidden_states)[0]
+    tail_state = (tails[:, :, 0].contiguous(), tails[:, :, 1].contiguous())
+    result = update_cache(indexer, (key, score), tail_state, state_ids, attn_metadata)
+    total_tokens = hidden_states.size(1)
+    batch = rows.repeat_interleave(attn_metadata.q_seqlens, output_size=total_tokens)
+    token_ids = torch.arange(total_tokens, device=history.device)
+    positions = history[batch] + token_ids - attn_metadata.cu_seqlens_q[batch]
+    blocks = block_offsets[batch, positions.div(block_size, rounding_mode='floor')]
+    _store_slots(cache, blocks, positions.remainder(block_size), torch.stack((key, score), dim=1), valid[batch])
+    return result
 
 
 def kpool_compress_bf16(closed_keys: Tensor, closed_scores: Tensor, ape: Tensor) -> Tensor:
@@ -31,7 +69,7 @@ def _write_pools(cache, table, ids, keys):
 
 def _store_slots(cache, rows, slots, values, valid):
     if cache.device.type == 'npu':
-        from lmdeploy.pytorch.kernels.ascend.triton_ops.kda_state import store_slots
+        from lmdeploy.pytorch.kernels.ascend.triton_ops.cache_scatter import store_slots
 
         store_slots(cache, rows.masked_fill(~valid, -1), slots, values)
     else:
@@ -136,8 +174,7 @@ def update_cache(indexer, projections, tail_state, state_ids, attn_metadata):
         return indexer_k_cache
 
     # Unlike decode, prefill has ragged lengths and runs outside graph capture.
-    q_seqlens = attn_metadata.q_seqlens.tolist()
-    kv_seqlens = attn_metadata.kv_seqlens.tolist()
+    q_seqlens, kv_seqlens = prefill_lengths(attn_metadata)
     if len(q_seqlens) != len(kv_seqlens):
         raise RuntimeError('KPool query/KV batch lengths do not match.')
     if state_ids.numel() != len(q_seqlens):
@@ -167,7 +204,7 @@ def update_cache(indexer, projections, tail_state, state_ids, attn_metadata):
             tail_keys=previous_tail_k,
             tail_scores=previous_tail_score,
         )
-        if update.closed_group_ids.numel():
+        if state_id >= 0 and update.closed_group_ids.numel():
             pooled = kpool_compress_bf16(
                 update.closed_keys,
                 update.closed_scores,
@@ -211,7 +248,9 @@ def _select(query, gates, cache, table, lengths, pool_size, topk, num_groups, sc
             pages = table.index_select(-1, ids // cache.size(1))
             invalid = ids[None] >= group_lengths[:, None]
             # Padding columns in a replay table need not name allocated pages.
-            pages = pages.masked_fill(invalid, 0)
+            # During prefill a single, bounded table is shared by all queries.
+            if table.ndim == 2:
+                pages = pages.masked_fill(invalid, 0)
             keys = cache[pages.long(), ids % cache.size(1), 0]
             logits = kpool_score_bf16(query, gates, keys, scale)
             scores.append(logits.masked_fill(invalid, -torch.inf))
@@ -260,7 +299,7 @@ def select_indices(indexer, hidden_states, q_lora, cache, meta, topk, selection=
 
     results = []
     offset = 0
-    for i, (q, kv) in enumerate(zip(meta.q_seqlens.tolist(), meta.kv_seqlens.tolist())):
+    for i, (q, kv) in enumerate(zip(*prefill_lengths(meta))):
         for start in range(0, q, 128):
             end = min(start + 128, q)
             rows = slice(offset + start, offset + end)

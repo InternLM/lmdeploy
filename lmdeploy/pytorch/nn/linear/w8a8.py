@@ -66,6 +66,7 @@ class W8A8Linear(LinearBase):
         scale = torch.nn.Parameter(scale, requires_grad=False)
         if bias is not None:
             bias = torch.nn.Parameter(bias, requires_grad=False)
+        weight.require_matching_dtype = weight.dtype == torch.int8
         self.register_parameter('weight', weight)
         self.register_parameter('scale', scale)
         self.register_parameter('bias', bias)
@@ -198,6 +199,7 @@ class StaticW8A8Linear(W8A8Linear):
             'quant_bias', torch.nn.Parameter(torch.empty((out_features, ), dtype=torch.int32, device=device),
                                              requires_grad=False))
         self.bias = None
+        self.weight.require_matching_dtype = True
         for param in (self.weight, self.input_scale, self.input_offset, self.deq_scale, self.quant_bias):
             param.weight_loader = self.weight_loader
 

@@ -107,9 +107,9 @@ class AscendCausalConv1dImpl(CausalConv1dImpl):
         return_final_states: bool = False,
         activation: str | None = None,
     ):
+        """Convolve a channel-first sequence with an optional initial state."""
         # This entry point is not used by Qwen3.5's cache-aware forward, but
         # implements the common CausalConv1dImpl contract for backend callers.
-        """Convolve a channel-first sequence with an optional initial state."""
         return self.causal_conv1d_fn(
             x,
             self._weight_2d(weight),

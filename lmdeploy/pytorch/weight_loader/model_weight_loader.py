@@ -44,6 +44,8 @@ def _runai_option_environment(config):
 
 def load_weight(param: torch.nn.Parameter, loaded_weight: torch.Tensor, **kwargs):
     """Load weight."""
+    if getattr(param, 'require_matching_dtype', False) and loaded_weight.dtype != param.dtype:
+        raise TypeError(f'Expected {param.dtype} checkpoint weight, got {loaded_weight.dtype}.')
     if hasattr(param, 'weight_loader'):
         param.weight_loader(param, loaded_weight, **kwargs)
     else:
@@ -61,29 +63,29 @@ def default_weight_loader(param: torch.nn.Parameter, loaded_weight: torch.Tensor
         param.data.copy_(loaded_weight)
 
 
-def _safetensors_names(model_path: str, *, remote: bool = False):
+def _safetensors_names(model_path: str, *, quant_method: str | None = None, remote: bool = False):
     """Resolve the file and its index together, using only metadata for S3."""
     def exists(name):
         return osp.isfile(osp.join(model_path, name))
 
     quant = (QUANT_SAFE_WEIGHTS_NAME, QUANT_SAFE_WEIGHTS_INDEX_NAME)
     standard = (SAFE_WEIGHTS_NAME, SAFE_WEIGHTS_INDEX_NAME)
-    modelslim = exists('quant_model_description.json')
-    if remote:
-        # Run:ai downloads JSON metadata, but never the unsharded weights.
-        if exists(quant[1]) and (modelslim or not exists(standard[1])):
-            return quant
-        if modelslim and not exists(standard[1]):
-            return quant
-        return standard
-    if any(map(exists, quant)) and (modelslim or not any(map(exists, standard))):
+    # Run:ai only caches JSON metadata. An absent index can mean a single
+    # remote file, even if the directory contains the other format's index.
+    if quant_method == 'modelslim':
+        if not remote and not any(map(exists, quant)):
+            raise ValueError('ModelSlim requires quant_model_weights.safetensors or its index.')
+        return quant
+    if remote and exists(quant[1]) and not exists(standard[1]):
+        raise ValueError('Ambiguous Run:ai checkpoint: found a ModelSlim index without ModelSlim configuration.')
+    if not remote and not any(map(exists, standard)) and any(map(exists, quant)):
         return quant
     return standard
 
 
-def _get_weight_type(model_path: str, use_safetensors: bool = None):
+def _get_weight_type(model_path: str, use_safetensors: bool = None, *, names=None):
     """Get weight type."""
-    weight_name, index_name = _safetensors_names(model_path)
+    weight_name, index_name = names or _safetensors_names(model_path)
     if use_safetensors is not False and osp.isfile(osp.join(model_path, weight_name)):
         return 'safetensors', False
     if use_safetensors is not False and osp.isfile(osp.join(model_path, index_name)):
@@ -118,10 +120,10 @@ def _get_weight_map(model_path: str, weight_type: str, index_name: str | None = 
     return weight_map
 
 
-def _get_weight_path(model_path: str, weight_type: str):
+def _get_weight_path(model_path: str, weight_type: str, weight_name: str | None = None):
     """Get weight path."""
     if weight_type == 'safetensors':
-        weight_name, _ = _safetensors_names(model_path)
+        weight_name = weight_name or _safetensors_names(model_path)[0]
     elif weight_type == 'pytorch':
         weight_name = WEIGHTS_NAME
     else:
@@ -158,33 +160,34 @@ def _get_pt_weights_iterator(file: str, prefix: str):
 class ModelWeightLoader:
     """Model weight loader for sharded weights."""
 
-    def __init__(self, model_path: str, prefix: str = None):
+    def __init__(self, model_path: str, prefix: str = None, *, quant_method: str | None = None):
         self.model_path = model_path
         self._runai_uri = get_runai_model_uri(model_path)
+        names = _safetensors_names(model_path, quant_method=quant_method, remote=self._runai_uri is not None)
         if self._runai_uri is not None:
             self._weight_type = 'safetensors'
-            self._runai_weight, self._runai_index = _safetensors_names(model_path, remote=True)
+            self._runai_weight, self._runai_index = names
             self._is_sharded = osp.isfile(osp.join(model_path, self._runai_index))
             self._prefix = prefix
             self._shard_paths = ()
             return
-        weight_type, is_sharded = _get_weight_type(model_path)
+        weight_type, is_sharded = _get_weight_type(model_path, names=names)
 
         self._weight_type = weight_type
         self._is_sharded = is_sharded
         self._prefix = prefix
-        self._shard_paths = self._get_shard_paths(model_path, is_sharded, weight_type)
+        self._shard_paths = self._get_shard_paths(model_path, is_sharded, weight_type, names)
 
     @staticmethod
-    def _get_shard_paths(model_path: str, is_sharded: bool, weight_type: str):
+    def _get_shard_paths(model_path: str, is_sharded: bool, weight_type: str, names):
         """Get shard paths."""
         if is_sharded:
-            weight_map = _get_weight_map(model_path, weight_type)
+            weight_map = _get_weight_map(model_path, weight_type, names[1])
             paths = set(weight_map.values())
             paths = tuple(f'{model_path}/{path}' for path in paths)
             return paths
         else:
-            path, _ = _get_weight_path(model_path, weight_type)
+            path, _ = _get_weight_path(model_path, weight_type, names[0])
             return (path, )
 
     def _get_weights_iterator(self, path: str):
@@ -344,7 +347,10 @@ def load_model_weights(model: torch.nn.Module,
                        device: torch.device = None,
                        runai_config: dict | None = None):
     """Loading model weights."""
-    loader = ModelWeightLoader(checkpoint_path, prefix=prefix)
+    quant_config = getattr(model, 'quantization_config', None)
+    if quant_config is None:
+        quant_config = getattr(getattr(model, 'config', None), 'quantization_config', None)
+    loader = ModelWeightLoader(checkpoint_path, prefix=prefix, quant_method=(quant_config or {}).get('quant_method'))
     loader.load_model_weights(model, device=device, runai_config=runai_config)
     model.eval()
     process_weights_after_loading(model)

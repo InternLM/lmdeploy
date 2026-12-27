@@ -5,24 +5,13 @@ import torch
 
 from lmdeploy.pytorch.backends.kda import KdaImpl
 
-
-def prepare_kda_decode(metadata, state_ids, kv_seqlens):
-    """Give padded rows zero recurrent work without changing the attention
-    bucket."""
-    valid = kv_seqlens > 0
-    metadata.state_ids = state_ids.masked_fill(~valid, -1)
-    metadata.conv_state_indices = metadata.state_ids.int()
-    metadata.cache_seqlens = (kv_seqlens - metadata.q_seqlens).clamp_min(0).int()
-    # AscendC accepts empty sequences, but a negative slot aborts the batch.
-    # Graph padding always follows the live requests.
-    cu = metadata.cu_seqlens
-    total = metadata.q_seqlens.masked_fill(~valid, 0).sum(dtype=cu.dtype)
-    metadata.cu_seqlens = torch.minimum(cu, total)
+# fla_npu recurrent_kda.h validates each sequence before processing the batch.
+_MAX_RECURRENT_STEPS = 8
 
 
 def _store_ring(state, ids, slots, values):
     if state.device.type == 'npu' and state[0, 0].is_contiguous():
-        from lmdeploy.pytorch.kernels.ascend.triton_ops.kda_state import store_slots
+        from lmdeploy.pytorch.kernels.ascend.triton_ops.cache_scatter import store_slots
 
         store_slots(state, ids, slots, values)
     else:
@@ -167,7 +156,8 @@ class AscendKdaImpl(KdaImpl):
             steps = q.size(1) // state_ids.numel()
             ring = recurrent_state.size(1)
             flat, stride = _flat_state(recurrent_state)
-            if flat is not None and 1 < steps <= ring and steps * state_ids.numel() == q.size(1):
+            if flat is not None and 1 < steps <= min(ring, _MAX_RECURRENT_STEPS) and (
+                    steps * state_ids.numel() == q.size(1)):
                 from lmdeploy.pytorch.kernels.ascend.triton_ops.kda_state import copy_state_rows
 
                 slots = getattr(metadata, 'kda_window_slots', None)

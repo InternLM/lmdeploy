@@ -18,6 +18,15 @@ def _get_indexer():
         return None
 
 
+def prefill_lengths(meta):
+    """Copy ragged request lengths once per forward, shared by all sparse
+    layers."""
+    lengths = getattr(meta, 'kpool_prefill_lengths', None)
+    if lengths is None:
+        lengths = (meta.q_seqlens.tolist(), meta.kv_seqlens.tolist())
+    return lengths
+
+
 @dataclass(frozen=True)
 class PoolKeyMetadata:
     """Describe the visible pools and causal tail for each query in a packed
@@ -30,12 +39,11 @@ class PoolKeyMetadata:
 
     @classmethod
     def for_prefill(cls, meta, tokens, pool_size, topk):
-        # TND requires queries and at least one complete pool per request.
-        # Prefill runs outside graph capture. Inspect the ragged batch once.
         """Build ragged prefill metadata or return None for the fallback
         selector."""
-        q_lens = meta.q_seqlens.tolist()
-        kv_lens = meta.kv_seqlens.tolist()
+        # TND requires queries and at least one complete pool per request.
+        # Prefill runs outside graph capture. Inspect the ragged batch once.
+        q_lens, kv_lens = prefill_lengths(meta)
         if (not q_lens or len(q_lens) != len(kv_lens) or sum(q_lens) != tokens or max(kv_lens) <= topk
                 or any(q <= 0 or kv < max(q, pool_size) for q, kv in zip(q_lens, kv_lens))):
             return None
@@ -49,10 +57,10 @@ class PoolKeyMetadata:
 
     @classmethod
     def for_decode(cls, meta, width, pool_size):
-        # Use the live device buffers on every replay. CANN needs a nonempty
-        # pool even for dummy rows, but no dummy tokens may enter attention.
         """Prepare fixed-width decode metadata with empty attention for padding
         rows."""
+        # Use the live device buffers on every replay. CANN needs a nonempty
+        # pool even for dummy rows, but no dummy tokens may enter attention.
         lengths = meta.kv_seqlens.long()
         safe = lengths.clamp_min(pool_size)
         table = meta.block_offsets.masked_fill(lengths[:, None] < pool_size, 0)

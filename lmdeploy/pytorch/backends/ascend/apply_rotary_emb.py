@@ -36,8 +36,9 @@ class AscendApplyRotaryEmbImpl(ApplyRotaryEmbImpl):
                 out = x.float() * cos.float() + torch.cat((-right, left), dim=-1) * sin.float()
                 return x.copy_(out) if inplace else out.to(x.dtype)
 
-            shape = (*query.shape[:-2], 1, query.size(-1))
-            cos, sin = cos.reshape(shape), sin.reshape(shape)
+            from ..default.apply_rotary_emb import _prepare_cos_sin
+
+            cos, sin = _prepare_cos_sin(query, cos, sin, complex_mode)
             return rotate(query), rotate(key)
         if complex_mode:
             if inplace:

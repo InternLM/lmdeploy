@@ -31,7 +31,7 @@ def test_glm_mhc(n):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize('width', [2, 4])
+@pytest.mark.parametrize('width', [2, 4, 8, 9])
 def test_glm_kda_window(width):
     pytest.importorskip('fla_npu.ops.ascendc')
     from lmdeploy.pytorch.backends.ascend.kda import AscendKdaImpl, _flat_state
@@ -48,6 +48,8 @@ def test_glm_kda_window(width):
     initial = torch.randn(3, 2, width, 8, 128, 128, device='npu')
     flat, stride = _flat_state(initial[:, 1])
     rows = ids * stride + history.remainder(width)
+    rows = torch.stack((rows, torch.zeros_like(rows)), dim=1)[:, 0]
+    assert not rows.is_contiguous()
     dense = initial.new_empty((2, 8, 128, 128))
     copy_state_rows(flat, dense, src_ids=rows)
     torch.testing.assert_close(dense, flat[rows], atol=0, rtol=0)

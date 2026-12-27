@@ -35,6 +35,7 @@ class LinearWeightsW8A8(LinearWeights):
             device=device,
             expert_list=expert_list,
         )
+        self.weight.require_matching_dtype = quant_dtype == torch.int8
         scale = torch.empty((num_experts, out_features, 1), dtype=torch.float32, device=device)
         scale = torch.nn.Parameter(scale, requires_grad=False)
         self.register_parameter('scale', scale)
@@ -47,6 +48,7 @@ class LinearWeightsW8A8(LinearWeights):
     def update_weight(self, weight: torch.Tensor, scale: torch.Tensor):
         """Update weight."""
         super().update_weight(weight=weight)
+        self.weight.require_matching_dtype = self.weight.dtype == torch.int8
         weight_loader = self.scale.weight_loader
         scale = torch.nn.Parameter(scale, requires_grad=False)
         scale.weight_loader = weight_loader

@@ -277,6 +277,16 @@ def _check_env_glm5_next(device: str):
             'K=512 and K=2048.')
 
 
+def _validate_ascend_cache(config, cache_config):
+    """Check the resolved dtype and policy before cache layout selection."""
+    if config.dtype != torch.bfloat16:
+        component = 'MTP' if config.draft_weight_names else 'recurrent KDA'
+        raise ValueError(f'GLM-5.3 {component} on Ascend requires bfloat16, got {config.dtype}.')
+    if cache_config.quant_policy:
+        raise ValueError(f'GLM-5.3 MLA on Ascend does not support quant_policy={int(cache_config.quant_policy)}. '
+                         'Use quant_policy=0 for BF16 KV cache.')
+
+
 class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
     """Combine sparse-MLA KV cache and KDA recurrent-state resources."""
 
@@ -346,6 +356,13 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
         # DeepSeek-V3.2 token indexer selected by mla_index_topk.  Keeping this
         # unset avoids selecting the generic token indexer.
         config.mla_index_topk = None
+        if ascend:
+            if head_dim != 128 or text_config.qk_rope_head_dim != 0:
+                raise ValueError('Ascend GLM-5.3 requires KDA head_dim=128 and qk_rope_head_dim=0.')
+            config.validate_cache_config_func = _validate_ascend_cache
+            config.uses_device_sparse_mla = True
+            # The NoPE kernel retains one 64-channel zero RoPE tensor per KV allocation.
+            config.cache_workspace_bytes_per_token = 64 * torch.bfloat16.itemsize
         config.supports_mla_fp8_cache = not ascend
         config.reserve_dsa_score_workspace = True
         config.k_head_dim = text_config.kv_lora_rank
@@ -408,6 +425,7 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
         if is_draft_model:
             # The predictor has MLA/KPool but no KDA or mHC. Its unfinished
             # KPool tail is reconstructed from its own pageable token cache.
+            config.draft_weight_names = ('rot.weight',)
             hf_config.architectures = ['Glm5NextMTPModel']
             if hasattr(hf_config, 'auto_map'):
                 del hf_config.auto_map
