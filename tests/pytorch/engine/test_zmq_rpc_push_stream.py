@@ -1,11 +1,12 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
+import json
 import os
 import pickle
 from contextlib import asynccontextmanager
 from functools import wraps
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import zmq
@@ -1158,3 +1159,235 @@ async def test_disconnect_does_not_affect_other_clients():
             assert _empty(server, first) and _empty(server, second)
         finally:
             second.stop()
+
+
+async def _chat_stream_response(monkeypatch, request, chunks, prompt_text=None):
+    from fastapi import APIRouter
+
+    from lmdeploy.serve.openai.chat_completions import serving
+
+    async def stream():
+        for item in chunks:
+            yield item
+
+    runner = SimpleNamespace(request=request, stream=stream, close=AsyncMock(), session=SimpleNamespace(session_id=8),
+                             prompt_text=prompt_text, prompt_token_ids=[10, 11])
+    monkeypatch.setattr(serving.ChatRunner, 'prepare', AsyncMock(return_value=runner))
+    monkeypatch.setattr(serving, 'shortuuid', SimpleNamespace(random=lambda: 'test'))
+    monkeypatch.setattr(serving, 'time', SimpleNamespace(time=lambda: 123))
+    monkeypatch.setattr(serving, 'validate_request', lambda *args, **kwargs: None)
+    engine = SimpleNamespace(model_name=request.model, tokenizer=SimpleNamespace(model=SimpleNamespace(model=None)))
+    router = APIRouter()
+    serving.register(router, SimpleNamespace(async_engine=engine))
+    response = await router.routes[0].endpoint(request, SimpleNamespace(json=AsyncMock(return_value={})))
+    return response, runner
+
+
+@_run_async
+async def test_sse_rejects_invalid_finish_reason(monkeypatch):
+    from pydantic import ValidationError
+
+    from lmdeploy.serve.core.chat_runner import ChatStreamChunk
+    from lmdeploy.serve.openai.protocol import ChatCompletionRequest, DeltaMessage
+
+    request = ChatCompletionRequest(model='test', messages=[], stream=True)
+    delta = DeltaMessage(role='assistant', content='ok')
+    response, runner = await _chat_stream_response(
+        monkeypatch, request, [ChatStreamChunk(delta, False, 'eos', [1], None, 2, 1, 0)])
+    with pytest.raises(ValidationError) as error:
+        await anext(response.body_iterator)
+    assert error.value.errors()[0]['loc'] == ('finish_reason',)
+    assert error.value.errors()[0]['type'] == 'literal_error'
+    runner.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize('trace', [False, True])
+@pytest.mark.parametrize('include_usage', [False, True])
+@pytest.mark.parametrize('prompt, ids', [(False, False), (True, False), (False, True), (True, True)])
+@_run_async
+async def test_sse_matches_pydantic_wire_format(monkeypatch, trace, include_usage, prompt, ids):
+    from lmdeploy.serve.core.chat_runner import ChatStreamChunk
+    from lmdeploy.serve.observability import request_trace
+    from lmdeploy.serve.openai.chat_completions import serving
+    from lmdeploy.serve.openai.protocol import (
+        ChatCompletionRequest,
+        ChatCompletionResponseStreamChoice,
+        ChatCompletionStreamResponse,
+        DeltaMessage,
+        UsageInfo,
+    )
+
+    model = '模型 "x"\\\n'
+    text = '你好 🦊\n\t"café"\\\r\u2028'
+    request = ChatCompletionRequest(model=model, messages=[], stream=True, return_prompt_text=prompt,
+                                    return_token_ids=ids, stream_options={'include_usage': include_usage})
+    header = dict(id='chatcmpl-test', created=123, model=model)
+
+    def chunk(delta, tokens, finish_reason=None, **kwargs):
+        return ChatStreamChunk(delta, False, finish_reason, tokens, None, 2, 7, 1, reasoning_tokens=3, **kwargs)
+
+    chunks = [
+        chunk(DeltaMessage(role='assistant', content=''), []),
+        chunk(DeltaMessage(role='assistant', reasoning_content=text), [12]),
+        chunk(DeltaMessage(role='assistant', content=text), [13, 14]),
+        chunk(DeltaMessage(role='assistant', content='split'), [15], is_last_delta=False),
+        chunk(DeltaMessage(content='x', reasoning_content='y'), [15]),
+        chunk(DeltaMessage(role='assistant', content='coerce'), ['0015']),
+        chunk(DeltaMessage(role='assistant', content='cache'), [16], cache_block_ids=[3], pd_handoff={'id': 4}),
+        chunk(DeltaMessage(role='assistant', content='experts'), [17], routed_experts=[[[1, 2]]]),
+        chunk(DeltaMessage(tool_calls=[dict(index=0, id='tool')]), []),
+        chunk(DeltaMessage(role='assistant'), [], finish_reason='stop'),
+    ]
+
+    monkeypatch.setattr(request_trace, 'ENABLED', trace)
+    frames = Mock(wraps=serving.trace_frame)
+    monkeypatch.setattr(serving, 'trace_frame', frames)
+    response, runner = await _chat_stream_response(monkeypatch, request, chunks, text)
+    context_token = request_trace.request_outcome_context.set({'observe': True})
+    try:
+        actual = [frame async for frame in response.body_iterator]
+    finally:
+        request_trace.request_outcome_context.reset(context_token)
+    runner.close.assert_awaited_once()
+
+    # Rebuild every frame through the pre-optimization Pydantic path.
+    expected = []
+    for i, item in enumerate(chunks):
+        choice = ChatCompletionResponseStreamChoice(
+            index=0, delta=item.delta_message, finish_reason=item.finish_reason,
+            output_ids=item.token_ids if ids and item.is_last_delta else None, routed_experts=item.routed_experts)
+        payload = ChatCompletionStreamResponse(**header, choices=[choice]).model_dump(mode='json', exclude_none=True)
+        if include_usage:
+            payload['usage'] = None
+        if i == 0 and prompt:
+            payload['prompt_text'] = text
+        if i == 0 and ids:
+            payload['prompt_token_ids'] = [10, 11]
+        if item.cache_block_ids:
+            payload.update(cache_session_id=8, cache_block_ids=[3], remote_token_ids=[16], pd_handoff={'id': 4})
+        expected.append(f'data: {json.dumps(payload, ensure_ascii=False)}\n\n')
+    if include_usage:
+        usage = UsageInfo.build(2, 7, cached_tokens=1, reasoning_tokens=3)
+        final = ChatCompletionStreamResponse(**header, choices=[], usage=usage)
+        expected.append(f'data: {final.model_dump_json(exclude_none=True)}\n\n')
+    expected.append('data: [DONE]\n\n')
+    assert [f.encode() for f in actual] == [f.encode() for f in expected]
+    if trace:
+        assert frames.call_count == len(actual)
+        assert actual[1].trace_metadata.outputs == ((0, True, False, False),)
+        assert actual[2].trace_metadata.outputs == ((0, False, True, False),)
+        assert actual[-1].trace_metadata.terminal
+    else:
+        assert frames.call_count == len(actual) - 3 - int(not prompt and not ids) - int(not ids)
+
+
+@pytest.mark.parametrize('thinking', [False, True])
+@pytest.mark.parametrize('kind', ['tags', 'literal', 'unconfigured'])
+def test_parser_fast_and_buffered_parity(monkeypatch, thinking, kind):
+    from lmdeploy.serve.openai.protocol import ChatCompletionRequest
+    from lmdeploy.serve.parsers.reasoning_parser import ReasoningParser
+    from lmdeploy.serve.parsers.response_parser import BaseResponseParser
+
+    class Parser(BaseResponseParser):
+        reasoning_parser_cls = None if kind == 'unconfigured' else ReasoningParser
+        tokenizer = SimpleNamespace(get_vocab=lambda: {'<think>': 1, '</think>': 2})
+
+    request = ChatCompletionRequest(model='test', messages=[], chat_template_kwargs={'enable_thinking': thinking},
+                                    response_format={'type': 'json_object'} if kind == 'literal' else None)
+    fast, slow = Parser(request), Parser(request)
+    # An empty substring always matches, forcing the regular ParseBuffer path.
+    slow._plain_fast_chars = slow._reason_fast_chars = ('',)
+    append = Mock(wraps=fast._pending.append)
+    monkeypatch.setattr(fast._pending, 'append', append)
+    steps = [('', []), ('hello', [3]), ('<thi', [4]), ('nk>', [1]), ('想法', [5]),
+             ('</thi', [6]), ('nk>', [2]), ('plain', [7]), ('1 < 2', [8]), ('', [9]), ('final', [10])]
+    for i, (text, tokens) in enumerate(steps):
+        final = i == len(steps) - 1
+        append.reset_mock()
+        result = fast.stream_chunk(text, tokens, final=final)
+        reference = slow.stream_chunk(text, tokens, final=final)
+        assert result == reference
+        assert [d.model_fields_set for d, _ in result] == [d.model_fields_set for d, _ in reference]
+        assert fast._mode == slow._mode and fast._pending.text == slow._pending.text
+        assert fast._received_any_text == slow._received_any_text
+        assert fast._stream_final_received == final
+        assert fast.reasoning_tokens == slow.reasoning_tokens
+        if kind == 'tags':
+            if text in ('hello', '想法', 'plain', 'final'):
+                append.assert_not_called()
+            elif text in ('<thi', '</thi', '1 < 2') or i == 6:
+                append.assert_called_once()
+
+
+def test_parser_strict_spans_pending_and_mode_checks():
+    from lmdeploy.serve.openai.protocol import ChatCompletionRequest
+    from lmdeploy.serve.parsers.reasoning_parser import ReasoningParser
+    from lmdeploy.serve.parsers.response_parser import BaseResponseParser
+    from lmdeploy.serve.parsers.token_id_buffer import ControlSpan, LocatedText, ParseBuffer
+
+    class Parser(BaseResponseParser):
+        reasoning_parser_cls = ReasoningParser
+
+    parser = Parser(ChatCompletionRequest(model='test', messages=[]))
+    parser._after_tool_block = True
+    assert parser.stream_chunk('\n', [1]) == []
+    assert parser.stream_chunk('', [], final=True)[0][0].reasoning_content == '\n'
+    assert not parser._after_tool_block
+    parser._pending = ParseBuffer(token_id_terminals=('<think>', '</think>'))
+    parser._plain_fast_chars = parser._reason_fast_chars = ()
+    consume = parser._consume_located
+    with pytest.raises(ValueError, match='Cannot mix'):
+        consume(LocatedText('word'), [], final=False)
+    parser._pending.append(LocatedText('a</think>', (ControlSpan(1, 9, '</think>'),)))
+    parts = consume(LocatedText('b', ()), [], final=False)
+    assert [(d.content, d.reasoning_content) for d, _ in parts] == [(None, 'a'), ('b', None)]
+    assert not parser._pending and not parser._pending.boundaries.index.spans
+    assert not consume(LocatedText('<think>', (ControlSpan(0, 7, '<think>'),)), [], final=False)
+    assert consume(LocatedText('</think>', ()), [], final=True)[0][0].reasoning_content == '</think>'
+
+
+@pytest.mark.parametrize('mode', ['disabled', 'no_queue', 'enabled', 'patched', 'content_stop'])
+@_run_async
+async def test_engine_iteration_stats_only_when_consumed(monkeypatch, mode):
+    from lmdeploy.messages import GenerationConfig
+    from lmdeploy.serve.core import async_engine
+    from lmdeploy.serve.core.content_stop import ChatContentStop
+
+    processor = async_engine.metrics_processor
+    queue = asyncio.Queue()
+    monkeypatch.setattr(processor, 'enable_metrics', mode in ('enabled', 'no_queue'))
+    monkeypatch.setattr(processor, 'metrics_queue', None if mode == 'no_queue' else queue)
+    if mode == 'patched':
+        monkeypatch.setattr(processor, 'queue_update', queue.put_nowait)
+    stats, speculative = Mock(), Mock()
+    monkeypatch.setattr(async_engine, 'IterationStats', stats)
+    monkeypatch.setattr(async_engine, 'SpeculativeDecodingStats', speculative)
+
+    @asynccontextmanager
+    async def request_handle():
+        yield object()
+
+    @asynccontextmanager
+    async def safe_run(*args, **kwargs):
+        async def generate():
+            yield EngineOutput(ResponseType.SUCCESS, [1])
+            yield EngineOutput(ResponseType.FINISH, [2])
+
+        yield generate()
+
+    engine = async_engine.AsyncEngine.__new__(async_engine.AsyncEngine)
+    engine.num_spec_token = 3
+    engine.safe_run = safe_run
+    engine.session_mgr = Mock()
+    engine.request_logger = Mock()
+    engine.tokenizer = SimpleNamespace(detokenize_incrementally=lambda ids, state, **kwargs: ('a', state))
+    session = SimpleNamespace(session_id=1, epoch=None, request_handle=request_handle)
+    request = async_engine.PreprocessedRequest(session, {'input_ids': [0]}, 1, GenerationConfig(), None)
+    stop = ChatContentStop(['end'], False) if mode == 'content_stop' else None
+    results = [out async for out in engine.generate(request, content_stop=stop)]
+    assert results[-1].finish_reason == 'length'
+    expected_count = 0 if mode in ('disabled', 'no_queue') else 2
+    assert stats.call_count == speculative.call_count == expected_count
+    assert queue.qsize() == (2 if mode in ('patched', 'enabled') else 0)
+    while not queue.empty():
+        assert queue.get_nowait()[2:] == (stats.return_value, speculative.return_value)

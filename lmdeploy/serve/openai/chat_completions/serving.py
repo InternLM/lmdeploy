@@ -15,6 +15,7 @@ from lmdeploy.serve.core.chat_runner import (
 )
 from lmdeploy.serve.core.exceptions import RequestError
 from lmdeploy.serve.core.pd import parse_pd_request
+from lmdeploy.serve.observability import request_trace
 from lmdeploy.serve.observability.request_trace import trace_frame
 from lmdeploy.serve.openai.endpoints.common import validate_request
 from lmdeploy.serve.openai.errors import (
@@ -240,11 +241,30 @@ def register(router: APIRouter, server_context) -> None:
         def create_stream_response_json(
                 index: int,
                 delta_message: DeltaMessage,
+                simple_delta: bool,
                 finish_reason: str | None = None,
                 logprobs: ChoiceLogprobs | None = None,
                 output_token_logprobs: list[tuple[float, int]] | None = None,
                 routed_experts=None,
                 output_ids=None) -> dict:
+            # Terminal chunks must validate finish_reason against the protocol's Literal.
+            if simple_delta and finish_reason is None:
+                # Match model_dump(mode='json', exclude_none=True), including field order.
+                delta = {}
+                if delta_message.role is not None:
+                    delta['role'] = delta_message.role
+                if delta_message.content is not None:
+                    delta['content'] = delta_message.content
+                if delta_message.reasoning_content is not None:
+                    delta['reasoning_content'] = delta_message.reasoning_content
+                choice = {'index': index, 'delta': delta}
+                if output_ids is not None:
+                    choice['output_ids'] = output_ids
+                response_dict = {**stream_header, 'choices': [choice]}
+                if include_usage:
+                    response_dict['usage'] = None
+                return response_dict
+
             choice_data = ChatCompletionResponseStreamChoice(
                 index=index,
                 delta=delta_message,
@@ -280,8 +300,16 @@ def register(router: APIRouter, server_context) -> None:
         async def _completion_stream_generator() -> AsyncGenerator[str, None]:
             try:
                 final_usage = None
-                prompt_text_sent = False
-                prompt_token_ids_sent = False
+                prompt_text_sent = not request.return_prompt_text
+                prompt_token_ids_sent = not request.return_token_ids
+                trace_on = request_trace.enabled()
+                if not trace_on:
+                    # Serialize the invariant fields once. Only the delta text
+                    # and optional token IDs vary on ordinary streaming steps.
+                    _sse_head = ('data: ' + json.dumps(stream_header, ensure_ascii=False)[:-1]
+                                 + ', "choices": [{"index": 0, "delta": {"role": "assistant", ')
+                    _sse_tail = '}], "usage": null}\n\n' if include_usage else '}]}\n\n'
+
                 async for chunk in chat_runner.stream():
                     logprobs = None
                     output_token_logprobs = None
@@ -307,18 +335,43 @@ def register(router: APIRouter, server_context) -> None:
                     # accumulated delta text and token ids for this step are aligned.
                     stream_output_ids = chunk.token_ids if (request.return_token_ids and chunk.is_last_delta) else None
 
+                    delta = chunk.delta_message
+                    # Keep Pydantic coercion for non-native IDs. Only interpolate
+                    # a single ID directly when it is a Python integer.
+                    simple_delta = (logprobs is None and output_token_logprobs is None
+                                    and chunk.routed_experts is None and delta.tool_calls is None
+                                    and (stream_output_ids is None or all(type(i) is int for i in stream_output_ids)))
+                    if (simple_delta and not trace_on and prompt_text_sent and prompt_token_ids_sent
+                            and chunk.cache_block_ids is None and chunk.finish_reason is None
+                            and delta.role == 'assistant'
+                            and (delta.content is None) != (delta.reasoning_content is None)):
+                        if delta.content is not None:
+                            field, text = 'content', delta.content
+                        else:
+                            field, text = 'reasoning_content', delta.reasoning_content
+                        encoded = json.dumps(text, ensure_ascii=False)
+                        ids = ''
+                        if stream_output_ids is not None:
+                            if len(stream_output_ids) == 1:
+                                ids = f', "output_ids": [{stream_output_ids[0]}]'
+                            else:
+                                ids = f', "output_ids": {json.dumps(stream_output_ids)}'
+                        yield f'{_sse_head}"{field}": {encoded}}}{ids}{_sse_tail}'
+                        continue
+
                     response_json = create_stream_response_json(
                         index=0,
-                        delta_message=chunk.delta_message,
+                        delta_message=delta,
+                        simple_delta=simple_delta,
                         finish_reason=chunk.finish_reason,
                         logprobs=logprobs,
                         output_token_logprobs=output_token_logprobs,
                         routed_experts=chunk.routed_experts,
                         output_ids=stream_output_ids)
-                    if request.return_prompt_text and not prompt_text_sent:
+                    if not prompt_text_sent:
                         response_json['prompt_text'] = chat_runner.prompt_text
                         prompt_text_sent = True
-                    if request.return_token_ids and not prompt_token_ids_sent:
+                    if not prompt_token_ids_sent:
                         response_json['prompt_token_ids'] = chat_runner.prompt_token_ids
                         prompt_token_ids_sent = True
                     if chunk.cache_block_ids is not None and chunk.is_last_delta:
@@ -344,6 +397,7 @@ def register(router: APIRouter, server_context) -> None:
 
         # Streaming response
         if request.stream:
+            stream_header = dict(id=request_id, object='chat.completion.chunk', created=created_time, model=model_name)
             return ManagedStreamingResponse(
                 completion_stream_generator(),
                 cleanup_callbacks=[chat_runner.close],
