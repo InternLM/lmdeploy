@@ -197,59 +197,48 @@ if triton is not None:
             ties_left -= tl.sum(num_tied)
 
 
-    @triton.jit(do_not_specialize=['batch_size'])
-    def _pack_verified_rows_cols_kernel(
-        offsets_ptr,
-        q_seqlens_ptr,
-        rows_ptr,
-        cols_ptr,
-        batch_size,
-        BLOCK_W: tl.constexpr,
-    ):
-        b = tl.program_id(0).to(tl.int64)
-        if b >= batch_size:
-            return
-        start = tl.load(offsets_ptr + b).to(tl.int64)
-        q_len = tl.load(q_seqlens_ptr + b).to(tl.int64)
-        cols = tl.arange(0, BLOCK_W).to(tl.int64)
-        mask = cols < q_len
-        tl.store(rows_ptr + start + cols, b, mask=mask)
-        tl.store(cols_ptr + start + cols, cols, mask=mask)
+    @triton.jit(do_not_specialize=['batch', 'total'])
+    def _pack_layout_kernel(Caps, Storage, Dense, Packed, total,
+                            batch, WIDTH: tl.constexpr, BLOCK: tl.constexpr, TILE: tl.constexpr):
+        # One CTA scans all requests. Only live columns write to the packed outputs.
+        Verified = Storage
+        Lengths = Verified + batch
+        Offsets = Lengths + batch
+        Rows = Offsets + batch + 1
+        Columns = Rows + total
+        Restore = Columns + total
+        base = 0
+        cols = tl.arange(0, TILE)
+        for start in range(0, batch, BLOCK):
+            rows = start + tl.arange(0, BLOCK)
+            active = rows < batch
+            lengths = tl.load(Caps + rows, active, -1) + 1
+            offsets = base + tl.cumsum(lengths, 0) - lengths
+            tl.store(Verified + rows, lengths - 1, active)
+            tl.store(Lengths + rows, lengths, active)
+            tl.store(Offsets + rows, offsets, active)
+            dense = rows[:, None] * WIDTH + cols[None, :]
+            dest = offsets[:, None] + cols[None, :]
+            live = cols[None, :] < lengths[:, None]
+            restore = offsets[:, None] + tl.minimum(cols[None, :], lengths[:, None] - 1)
+            tl.store(Restore + dense, restore, active[:, None] & (cols[None, :] < WIDTH))
+            tl.store(Rows + dest, rows[:, None], live)
+            tl.store(Columns + dest, cols[None, :], live)
+            if Dense is not None:
+                tl.store(Packed + dest, tl.load(Dense + dense, live, 0), live)
+            base += tl.sum(lengths, 0)
+        tl.store(Offsets + batch, base)
 
 
-def _pack_verified_rows_cols(
-    offsets: torch.Tensor,
-    q_seqlens: torch.Tensor,
-    total_tokens: int,
-    max_width: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build packed ``(rows, columns)`` for variable ``q_seqlens`` without D2H sync."""
-    device = q_seqlens.device
-    batch_size = int(q_seqlens.numel())
-    if batch_size == 0 or total_tokens == 0:
-        return (
-            torch.empty((0,), dtype=torch.long, device=device),
-            torch.empty((0,), dtype=torch.long, device=device),
-        )
-    if q_seqlens.is_cuda and triton is not None:
-        rows = torch.empty((total_tokens,), dtype=torch.long, device=device)
-        columns = torch.empty((total_tokens,), dtype=torch.long, device=device)
-        block_w = triton.next_power_of_2(max(1, int(max_width)))
-        _pack_verified_rows_cols_kernel[(batch_size,)](
-            offsets.contiguous(),
-            q_seqlens.contiguous(),
-            rows,
-            columns,
-            batch_size,
-            BLOCK_W=block_w,
-            num_warps=1,
-        )
-        return rows, columns
-
-    tokens = torch.arange(total_tokens, dtype=torch.long, device=device)
-    rows = torch.searchsorted(offsets[1:], tokens, right=True)
-    columns = tokens - offsets.index_select(0, rows)
-    return rows, columns
+def _pack_layout(caps, width, total, dense=None, packed=None):
+    batch = caps.numel()
+    # A single allocation for all int64 layout views.
+    storage = caps.new_empty(3 * batch + 1 + 2 * total + batch * width, dtype=torch.long)
+    verified, lengths, offsets, rows, cols, restore = storage.split(
+        (batch, batch, batch + 1, total, total, batch * width))
+    _pack_layout_kernel[(1,)](caps, storage, dense, packed, total, batch,
+                              WIDTH=width, BLOCK=128, TILE=triton.next_power_of_2(width))
+    return verified, lengths, offsets, rows, cols, restore.view(batch, width)
 
 
 def warmup_dspark_av_kernels(device: torch.device | str, num_spec_tokens: int = 5) -> None:
@@ -264,10 +253,9 @@ def warmup_dspark_av_kernels(device: torch.device | str, num_spec_tokens: int = 
     caps = torch.full((2,), num_steps, dtype=torch.int32, device=dev)
     scratch = torch.empty((2 * num_steps,), dtype=torch.int32, device=dev)
     assign_draft_token_budget(conf, idx_map, caps, num_steps, scratch)
-    q_seqlens = caps.to(torch.long) + 1
-    offsets = torch.zeros((3,), dtype=torch.long, device=dev)
-    torch.cumsum(q_seqlens, dim=0, out=offsets[1:])
-    _pack_verified_rows_cols(offsets, q_seqlens, 2 + num_steps, max_width)
+    for dtype in (torch.long, torch.int32):
+        dense = torch.zeros((2, max_width), device=dev, dtype=dtype)
+        _pack_layout(caps, max_width, 2 + num_steps, dense, dense.new_empty(2 + num_steps))
 
 
 def assign_draft_token_budget(
@@ -626,6 +614,7 @@ class DSparkAdaptiveVerification:
         self._custom_curves: tuple[list[tuple[int, float]], list[tuple[int, float]], int] | None = None
         self.cost_tables = _default_analytical_cost_tables(self.max_slots, self.num_spec_tokens, attn_tp=self.attn_tp)
         self.last_stop_threshold: float = 0.0
+        self._single_layouts = {}
         self._budget_group = self._budget_channel = None
         self._budget_packet = np.empty(2, dtype=np.float64)
         self._budget_tensor = torch.from_numpy(self._budget_packet)
@@ -706,6 +695,7 @@ class DSparkAdaptiveVerification:
 
     def reset_runtime_state(self) -> None:
         self.close()
+        self._single_layouts.clear()
         self._ring.reset_all()
         self.last_stop_threshold = 0.0
 
@@ -811,12 +801,14 @@ class DSparkAdaptiveVerification:
     def build_layout(
         self,
         slot_ids: torch.Tensor,
-        scheduled_drafts: torch.Tensor,
+        scheduled_drafts: torch.Tensor | None,
         draft_budget: int,
         *,
         confidence_probs: torch.Tensor | None = None,
         exact_total_tokens: int | None = None,
         tp_group: Any = None,
+        dense_ids: torch.Tensor | None = None,
+        packed_ids: torch.Tensor | None = None,
     ) -> VerificationLayout:
         """Allocate per-request verified prefixes and assemble ``VerificationLayout``."""
         device = slot_ids.device
@@ -824,7 +816,8 @@ class DSparkAdaptiveVerification:
         max_spec = self.num_spec_tokens
         if isinstance(draft_budget, torch.Tensor) or isinstance(exact_total_tokens, torch.Tensor):
             raise TypeError('AV token counts must be host integers.')
-        if scheduled_drafts.device != device or scheduled_drafts.shape != (batch_size,):
+        if scheduled_drafts is not None and (
+                scheduled_drafts.device != device or scheduled_drafts.shape != (batch_size,)):
             raise ValueError('Draft capacities must match the slot vector and device.')
         if confidence_probs is not None and (confidence_probs.device != device
                                              or confidence_probs.shape != (batch_size, max_spec)):
@@ -835,11 +828,38 @@ class DSparkAdaptiveVerification:
             raise ValueError('Packed token count exceeds the rectangular verification capacity.')
         if slot_ids.is_cuda and draft_budget > 0 and exact_total_tokens is None:
             raise ValueError('CUDA verification requires exact_total_tokens from the host budget.')
-        capacities = scheduled_drafts.to(dtype=torch.int32, copy=True)
+        if dense_ids is not None and (dense_ids.shape != (batch_size, self.max_width)
+                                      or packed_ids is None or packed_ids.numel() != exact_total_tokens
+                                      or not packed_ids.is_contiguous() or dense_ids.device != device
+                                      or packed_ids.device != device or packed_ids.dtype != dense_ids.dtype):
+            raise ValueError('Invalid packed token buffers.')
+        if batch_size == 1:
+            # Host budget already determines every field. Cache immutable CUDA views.
+            count = min(max(0, draft_budget), max_spec)
+            if scheduled_drafts is not None and device.type == 'cpu' and exact_total_tokens is None:
+                count = min(count, int(scheduled_drafts[0]))
+            key = (device, count)
+            layout = self._single_layouts.get(key)
+            if layout is None:
+                width = count + 1
+                cols = torch.arange(self.max_width, device=device)
+                offsets = torch.zeros(2, device=device, dtype=torch.long)
+                offsets[1:].fill_(width)
+                shape = packed_graph_shape(self.batch_buckets, 1, width, self.max_width)
+                layout = VerificationLayout(cols[count:count + 1], offsets[1:], offsets, torch.zeros_like(cols[:width]),
+                                            cols[:width], cols.clamp_max(count)[None], not count, count,
+                                            max_spec, *shape)
+                if device.type == 'cuda':
+                    self._single_layouts[key] = layout
+            if dense_ids is not None:
+                packed_ids.view(-1).copy_(dense_ids[0, :count + 1])
+            return layout
 
         if draft_budget <= 0:
-            capacities.zero_()
+            capacities = torch.zeros(batch_size, device=device, dtype=torch.int32)
         else:
+            capacities = (torch.full((batch_size,), max_spec, dtype=torch.int32, device=device)
+                          if scheduled_drafts is None else scheduled_drafts.to(dtype=torch.int32, copy=True))
             scratch = self._get_survival_scratch(batch_size, device) if device.type == 'cuda' else None
             if confidence_probs is not None:
                 # Directly rank supplied per-batch confidences (shape [B, K]).
@@ -857,31 +877,26 @@ class DSparkAdaptiveVerification:
                 src_global = dist.get_global_rank(dev_tp_group, 0)
                 dist.broadcast(capacities, src=src_global, group=dev_tp_group)
 
-        verified = capacities.to(dtype=torch.long)
-        q_seqlens = verified + 1
-        offsets = torch.zeros((batch_size + 1,), dtype=torch.long, device=device)
-        if batch_size > 0:
-            torch.cumsum(q_seqlens, dim=0, out=offsets[1:])
         anchors_only = draft_budget <= 0
-
-        if anchors_only:
-            rows = torch.arange(batch_size, dtype=torch.long, device=device)
-            columns = torch.zeros((batch_size,), dtype=torch.long, device=device)
-            total_tokens = batch_size
+        if slot_ids.is_cuda and triton is not None and batch_size:
+            total_tokens = batch_size + max(0, draft_budget)
+            verified, q_seqlens, offsets, rows, columns, restore = _pack_layout(
+                capacities, self.max_width, total_tokens, None if dense_ids is None else dense_ids.contiguous(),
+                packed_ids)
         else:
-            if exact_total_tokens is not None:
-                total_tokens = int(exact_total_tokens)
-            else:
-                # Only standalone CPU callers may omit the packed count.
-                total_tokens = int(offsets[-1])
-            rows, columns = _pack_verified_rows_cols(offsets, q_seqlens, total_tokens, self.max_width)
-            total_tokens = int(rows.numel())
-
-        # Map dense [B, max_spec + 1] slots back to packed target rows.
-        # Unverified columns clamp safely to the request's bonus row (offsets[b+1] - 1).
-        cols = torch.arange(self.max_width, dtype=torch.long, device=device).unsqueeze(0)
-        clamped_cols = torch.minimum(cols, verified.unsqueeze(1))
-        restore = offsets[:-1].unsqueeze(1) + clamped_cols
+            verified = capacities.long()
+            q_seqlens = verified + 1
+            offsets = torch.zeros(batch_size + 1, dtype=torch.long, device=device)
+            torch.cumsum(q_seqlens, dim=0, out=offsets[1:])
+            total_tokens = (batch_size if anchors_only else
+                            int(offsets[-1]) if exact_total_tokens is None else exact_total_tokens)
+            tokens = torch.arange(total_tokens, device=device)
+            rows = torch.searchsorted(offsets[1:], tokens, right=True)
+            columns = tokens - offsets.index_select(0, rows)
+            cols = torch.arange(self.max_width, device=device)
+            restore = offsets[:-1, None] + torch.minimum(cols, verified[:, None])
+            if dense_ids is not None:
+                packed_ids.view(-1).copy_(dense_ids[rows, columns])
 
         batch_cap, tok_cap = packed_graph_shape(self.batch_buckets, max(batch_size, 1), max(total_tokens, 1),
                                                 self.max_width)
@@ -985,17 +1000,19 @@ class DSparkAdaptiveVerification:
             slot_ids = torch.arange(batch_size, dtype=torch.long, device=model_inputs.input_ids.device)
         # Current Markov confidences can encode earlier sampled draft IDs.
         # Both budget selection and allocation must precede that proposal.
-        scheduled_t = torch.full((batch_size,), self.num_spec_tokens, dtype=torch.int32, device=slot_ids.device)
+        dense_ids = model_inputs.input_ids.reshape(batch_size, max_width)
+        total = batch_size + draft_budget
+        packed_ids = dense_ids[:, :total] if batch_size == 1 else dense_ids.new_empty((1, total))
         layout = self.build_layout(
             slot_ids,
-            scheduled_t,
+            None,
             draft_budget,
-            exact_total_tokens=batch_size + max(0, int(draft_budget)),
+            exact_total_tokens=total,
             tp_group=gpu_tp_group if slot_ids.is_cuda else cpu_tp_group,
+            dense_ids=dense_ids if batch_size > 1 else None,
+            packed_ids=packed_ids if batch_size > 1 else None,
         )
 
-        dense_ids = model_inputs.input_ids.reshape(batch_size, max_width)
-        packed_ids = dense_ids[layout.rows, layout.columns].unsqueeze(0).contiguous()
         # Use max_q_seqlen = 1 for anchors-only (single-token decode fast path) and
         # max_width for variable-width verify so StepContext takes the ragged position
         # path, v41_spec_rollback snapshots full width, and DFlash._query_start_positions
