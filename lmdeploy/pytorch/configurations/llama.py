@@ -27,5 +27,7 @@ class LlamaModelConfigBuilder(AutoModelConfigBuilder):
                 num_layers = cfg.num_layers
                 hf_config.aux_hidden_state_layers = (2, num_layers // 2, num_layers - 3)
             cfg.model_paradigm = 'ar_spec'
+        # Dense, causal text attention supports packed queries with independent histories.
+        cfg.capabilities.supports_mixed_prefill_decode = not is_draft_model and cfg.sliding_window < 0
         cfg.hf_config = hf_config
         return cfg

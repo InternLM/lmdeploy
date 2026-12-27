@@ -223,6 +223,32 @@ class ModelInputsDelta:
         return ret
 
 
+@dataclass(frozen=True)
+class PrefillLayout:
+    """Small host mirror for shape decisions without synchronizing GPU masks."""
+    lengths: tuple[int, ...]
+    final_rows: tuple[int, ...]
+    remaining: tuple[int, ...]
+    keys: tuple[tuple[int, int], ...] = ()
+    active_keys: tuple[tuple[int, int], ...] = ()
+
+
+def _is_nonfinal_with_safe_tail(batch: 'ModelInputs | StepContext', floor: int = 0) -> bool:
+    """Only skip intermediate work when the host can prove the remaining tail is sufficient."""
+    if batch.is_mixed_batch or not batch.is_chunk or batch.is_last_chunk:
+        return False
+    if not floor:
+        floor = getattr(getattr(batch, 'cache_config', None), 'mixed_prefill_min_final_chunk_tokens', 0) or 128
+    if batch.prefill_layout is not None:
+        remaining = batch.prefill_layout.remaining
+    else:
+        tokens = batch.remaining_prompt_tokens
+        if tokens is None or tokens.is_cuda or tokens.device.type != 'cpu':
+            return False
+        remaining = tokens.tolist()
+    return bool(remaining) and all(r >= floor for r in remaining)
+
+
 @dataclass
 class ModelInputs:
     """Input of the model."""
@@ -266,10 +292,22 @@ class ModelInputs:
     # -1 keeps the cursor, 0 resets to zero state, >0 reads a checkpoint.
     ssm_source_state_ids: torch.Tensor | None = None
 
+    is_mixed_batch: bool = False
+    remaining_prompt_tokens: torch.LongTensor | None = None
+    prefill_layout: PrefillLayout | None = None
+
     def __post_init__(self):
         ids = self.ssm_source_state_ids
         if ids is not None and (ids.ndim != 1 or ids.dtype != torch.int64 or not ids.is_contiguous()):
             raise ValueError('Compact source binding requires contiguous per-request int64 IDs.')
+
+    @property
+    def is_nonfinal_with_safe_tail(self) -> bool:
+        return _is_nonfinal_with_safe_tail(self)
+
+    def has_safe_nonfinal_tail(self, floor: int) -> bool:
+        """Check the draft cache's configured floor against the same host metadata."""
+        return _is_nonfinal_with_safe_tail(self, floor)
 
     def step(self,
              input_ids: torch.Tensor,
@@ -299,6 +337,9 @@ class ModelInputs:
             history_lengths=self.history_lengths + step_seqlens,
             max_kv_seqlen=self.max_kv_seqlen + self.max_q_seqlen,
             sum_kv_seqlen=self.sum_kv_seqlen + self.max_q_seqlen * self.seq_length.numel(),
+            is_mixed_batch=False,
+            remaining_prompt_tokens=None,
+            prefill_layout=None,
             logits_indices=None,
             seq_logit_length=None,
             mrope_pos_ids=mrope_pos_ids,
@@ -417,6 +458,14 @@ class StepContext:
     # unpadded token count. Its address stays fixed while replay values change.
     moe_valid_token_count: torch.Tensor | None = None
 
+    is_mixed_batch: bool = False
+    remaining_prompt_tokens: torch.LongTensor | None = None
+    prefill_layout: PrefillLayout | None = None
+
+    @property
+    def is_nonfinal_with_safe_tail(self) -> bool:
+        return _is_nonfinal_with_safe_tail(self)
+
     @classmethod
     def new(
         cls,
@@ -491,6 +540,9 @@ class StepContext:
             is_chunk=inputs.is_chunk,
             is_first_chunk=inputs.is_first_chunk,
             is_last_chunk=inputs.is_last_chunk,
+            is_mixed_batch=inputs.is_mixed_batch,
+            remaining_prompt_tokens=inputs.remaining_prompt_tokens,
+            prefill_layout=inputs.prefill_layout,
         )
 
         ret = get_backend().update_step_context(ret)

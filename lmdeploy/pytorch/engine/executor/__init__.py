@@ -145,6 +145,13 @@ def build_executor(
         replayssm_buffer_len=cache_config.replayssm_buffer_len,
     )
 
+    capabilities = getattr(model_config, 'capabilities', None)
+    if capabilities is not None:
+        for config in (cache_config, misc_config):
+            config.resolve_mixed(capabilities, cache_config.mixed_explicit)
+        if specdecode_config is not None and specdecode_config.cache_config is not None:
+            specdecode_config.cache_config.mixed_prefill_min_final_chunk_tokens = (
+                capabilities.mixed_prefill_min_final_chunk_tokens)
     hf_config = getattr(model_config, 'hf_config', None)
     if getattr(hf_config, '_lmdeploy_task', None) == 'intern-decision':
         from lmdeploy.intern_decision_encoding import noncausal_attention_policy, validate_noncausal_backend

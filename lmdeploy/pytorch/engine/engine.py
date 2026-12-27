@@ -211,6 +211,8 @@ class Engine(EngineBase):
             trust_remote_code=trust_remote_code,
         )
         self.executor.init()
+        scheduler_config.resolve_mixed(self.model_config.capabilities, cache_config.mixed_explicit)
+        scheduler_config.max_prefill_token_num = self.executor.cache_config.max_prefill_token_num
 
         # strategies
         self.strategy_factory = build_strategy_factory(self.model_config, self.executor.misc_config,

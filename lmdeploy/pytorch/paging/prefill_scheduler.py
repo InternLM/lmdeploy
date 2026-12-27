@@ -847,6 +847,8 @@ class _PrefillScheduler:
         load_coordinator: KVLoadCoordinator,
     ) -> None:
         self.scheduler_config = scheduler_config
+        self.tail_floor = cache_config.mixed_prefill_min_final_chunk_tokens
+        self.chunk_alignment = cache_config.mixed_prefill_chunk_alignment
         self.cache_config = cache_config
         self.is_ssm = is_ssm
         self.block_manager = block_manager
@@ -883,6 +885,8 @@ class _PrefillScheduler:
             seq,
             max_prefill_num,
             include_multimodals=False,
+            min_final_chunk_tokens=self.tail_floor,
+            chunk_alignment=self.chunk_alignment,
         )
         return plan.chunk_end
 

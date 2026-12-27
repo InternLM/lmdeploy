@@ -18,6 +18,7 @@ from torch.profiler import record_function
 
 from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
+from lmdeploy.pytorch.config import MixedPrefillConfig, ModelCapabilities
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.long_context import (
     get_long_context_chunk_capacity,
@@ -29,7 +30,7 @@ from lmdeploy.pytorch.long_context import (
     sort_long_context_multimodals,
 )
 from lmdeploy.pytorch.messages import MessageStatus
-from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta, VisionModelInputs
+from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta, PrefillLayout, VisionModelInputs
 from lmdeploy.pytorch.trace import begin_prefill, discard_prefill
 from lmdeploy.trace import ENABLED as TRACE_ENABLED
 from lmdeploy.utils import get_logger
@@ -121,7 +122,7 @@ def fill_logits_indices(model_inputs: ModelInputs, messages: list['SchedulerSequ
 
 
 @dataclass
-class InputsMakerConfig:
+class InputsMakerConfig(MixedPrefillConfig):
     """Input maker config.
 
     This config is added for Dependency Injection
@@ -145,6 +146,9 @@ class InputsMakerConfig:
     interleaved_prefill_tokens: int = 0
     requires_single_prefill: bool = False
     dp_prefill_period: int = 0
+    max_active_prefills: int = 4
+    enable_microbatch: bool = False
+    model_paradigm: str = 'ar'
 
     @staticmethod
     def from_engine(engine: 'Engine'):
@@ -158,7 +162,23 @@ class InputsMakerConfig:
                 raise ValueError('engine.engine_config.prefill_interval must be a positive int '
                                 f'or None, but got {prefill_interval!r}')
             kwargs['prefill_interval'] = prefill_interval
+        capabilities = getattr(model_config, 'capabilities', ModelCapabilities())
+        enabled = (getattr(cache_config, 'enable_mixed_prefill_decode', False)
+                   or getattr(engine.engine_config, 'enable_mixed_prefill_decode', False)
+                   or (capabilities.default_mixed_prefill_decode
+                       and not getattr(engine.engine_config, '_mixed_explicit', False)))
         return InputsMakerConfig(
+            capabilities=capabilities,
+            enable_mixed_prefill_decode=(enabled and capabilities.supports_mixed_prefill_decode
+                                         and getattr(engine.dist_config, 'dcp', 1) == 1
+                                         and not getattr(engine.misc_config, 'memdecode_config', None)
+                                         and getattr(cache_config, 'device_type', 'cuda') == 'cuda'),
+            max_mixed_prefill_tokens=getattr(cache_config, 'max_mixed_prefill_tokens', 0),
+            mixed_prefill_target_step_ms=getattr(cache_config, 'mixed_prefill_target_step_ms', 16.0),
+            mixed_prefill_min_final_chunk_tokens=capabilities.mixed_prefill_min_final_chunk_tokens,
+            mixed_prefill_chunk_alignment=capabilities.mixed_prefill_chunk_alignment,
+            enable_microbatch=getattr(engine.dist_config, 'enable_microbatch', False),
+            model_paradigm=getattr(model_config, 'model_paradigm', 'ar'),
             spec_decoding=engine.specdecode_config is not None,
             max_batches=cache_config.max_batches,
             max_prefill_token_num=cache_config.max_prefill_token_num,
@@ -192,7 +212,9 @@ class LongContextChunker:
     chunked the same way as the no-cache path.
     """
 
-    def __init__(self, max_prefill_token_num: int):
+    def __init__(self, max_prefill_token_num: int, min_final_chunk_tokens: int = 0, chunk_alignment: int = 0):
+        self.tail_floor = min_final_chunk_tokens
+        self.tail_kwargs = dict(min_final_chunk_tokens=min_final_chunk_tokens, chunk_alignment=chunk_alignment)
         self.max_prefill_token_num = max_prefill_token_num
 
         # long prefill seq
@@ -205,9 +227,9 @@ class LongContextChunker:
     def is_long_context(self, seq: 'SchedulerSequence', token_budget: int | None = None):
         """Is long context."""
         capacity = self.max_prefill_token_num if token_budget is None else token_budget
-        limit = get_long_context_chunk_limit(seq, capacity)
+        limit = get_long_context_chunk_limit(seq, capacity, self.tail_floor)
         if seq._seq_meta.prefill_save_alignment:
-            plan = plan_long_context_chunk(seq, limit, include_multimodals=False)
+            plan = plan_long_context_chunk(seq, limit, include_multimodals=False, **self.tail_kwargs)
             return not plan.is_last_chunk
         return seq.num_token_ids > min(capacity, limit)
 
@@ -231,18 +253,18 @@ class LongContextChunker:
         if seq is None:
             return 0, None
 
-        limit = limit_long_context_checkpoint(seq, self.max_prefill_num)
-        plan = plan_long_context_chunk(seq, limit, self.multimodals)
+        limit = limit_long_context_checkpoint(seq, self.max_prefill_num, self.tail_floor)
+        plan = plan_long_context_chunk(seq, limit, self.multimodals, **self.tail_kwargs)
         return plan.chunk_size, plan.multimodals
 
     def is_last_chunk(self):
         """Is last chunk."""
         if self.seq is None:
             return True
-        limit = limit_long_context_checkpoint(self.seq, self.max_prefill_num)
+        limit = limit_long_context_checkpoint(self.seq, self.max_prefill_num, self.tail_floor)
         if self.seq._seq_meta.prefill_save_alignment:
             return plan_long_context_chunk(self.seq, limit, self.multimodals,
-                                           include_multimodals=False).is_last_chunk
+                                           include_multimodals=False, **self.tail_kwargs).is_last_chunk
         return self.seq.num_token_ids <= limit
 
     def clear(self):
@@ -849,7 +871,9 @@ class InputsMakerAsync:
         self.forward_inputs = None
         self.running_seqs: list[SchedulerSequence] = []
         self.to_evict_seqs: list[SchedulerSequence] = []
-        self.long_context_chunker = LongContextChunker(self.config.max_prefill_token_num)
+        self.long_context_chunker = LongContextChunker(
+            self.config.max_prefill_token_num, getattr(self.config, 'mixed_prefill_min_final_chunk_tokens', 0),
+            getattr(self.config, 'mixed_prefill_chunk_alignment', 0))
 
     def reset_runtime_state(self):
         """Discard request-local scheduling state after sleep cancels
@@ -1433,8 +1457,8 @@ class InputsMakerAsync:
                                          chunk_size: int,
                                          multimodals: 'MultiModalInputs|None' = None):
         """Create model inputs for long context messages."""
-        token_ids = seq.token_ids[:chunk_size]
-        input_ids = torch.as_tensor(token_ids)[None]
+        token_ids = seq.token_ids
+        input_ids = torch.as_tensor(token_ids[:chunk_size])[None]
         q_seqlens = torch.tensor([chunk_size])
         history_lens = torch.tensor([seq.num_history_ids])
 
@@ -1465,9 +1489,12 @@ class InputsMakerAsync:
             sum_kv_seqlen=sum_kv_seqlen,
             model_metas=model_metas,
             is_chunk=True,
-            prefill_next_token_ids=(torch.as_tensor(seq.token_ids[chunk_size:chunk_size + 1])
+            prefill_next_token_ids=(torch.as_tensor(token_ids[chunk_size:chunk_size + 1])
                                     if seq.prefill_input_shift else None),
         )
+        remaining = max(0, getattr(seq, 'num_token_ids', len(token_ids)) - chunk_size)
+        model_inputs.remaining_prompt_tokens = torch.tensor([remaining], dtype=torch.long)
+        model_inputs.prefill_layout = PrefillLayout((chunk_size,), (), (remaining,))
         model_inputs = fill_logits_indices(model_inputs, [seq], [chunk_size])
 
         # adapters

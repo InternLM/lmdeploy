@@ -813,6 +813,16 @@ class ArgumentHelper:
                                    '"default" for single-node inference and "deepep" for multi-node inference')
 
     @staticmethod
+    def mixed_prefill_decode(parser):
+        parser.add_argument('--enable-mixed-prefill-decode', action='store_true', default=False,
+                            help='Schedule compatible prompt chunks alongside decoding requests.')
+        parser.add_argument('--max-mixed-prefill-tokens', type=int, default=0,
+                            help='Soft prefill budget per mixed step (0 selects a dynamic budget). A protected '
+                                 'final chunk may raise it to min(available room, '
+                                 '2 * mixed_prefill_min_final_chunk_tokens - 1). Available room is '
+                                 'max_prefill_token_num minus decode verification tokens.')
+
+    @staticmethod
     def enable_microbatch(parser):
         """Add argument enable_microbatch to parser."""
 

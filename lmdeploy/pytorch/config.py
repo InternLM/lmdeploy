@@ -1,8 +1,9 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import dataclasses
 import enum
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from math import gcd
 from typing import Any, Literal
 
@@ -15,6 +16,7 @@ from lmdeploy.pytorch.utils import maybe_register_config_serialize_by_value
 from lmdeploy.utils import get_logger, is_bf16_supported
 
 logger = get_logger('lmdeploy')
+field = dataclasses.field
 
 
 def validate_replayssm_config(buffer_len: int, num_spec_tokens: int) -> None:
@@ -157,7 +159,33 @@ class BackendConfig:
 
 
 @dataclass
-class SchedulerConfig:
+class ModelCapabilities:
+    supports_mixed_prefill_decode: bool = False
+    default_mixed_prefill_decode: bool = False
+    supports_stateful_mixed_prefill_decode: bool = False
+    mixed_prefill_min_final_chunk_tokens: int = 0
+    mixed_prefill_chunk_alignment: int = 0
+
+
+@dataclass(kw_only=True)
+class MixedPrefillConfig:
+    enable_mixed_prefill_decode: bool = False
+    max_mixed_prefill_tokens: int = 0
+    mixed_prefill_target_step_ms: float = 16.0
+    mixed_prefill_min_final_chunk_tokens: int = 0
+    mixed_prefill_chunk_alignment: int = 0
+    capabilities: ModelCapabilities = field(default_factory=ModelCapabilities)
+
+    def resolve_mixed(self, capabilities: ModelCapabilities, explicit: bool):
+        self.capabilities = capabilities
+        requested = self.enable_mixed_prefill_decode or (not explicit and capabilities.default_mixed_prefill_decode)
+        self.enable_mixed_prefill_decode = requested and capabilities.supports_mixed_prefill_decode
+        self.mixed_prefill_min_final_chunk_tokens = capabilities.mixed_prefill_min_final_chunk_tokens
+        self.mixed_prefill_chunk_alignment = capabilities.mixed_prefill_chunk_alignment
+
+
+@dataclass
+class SchedulerConfig(MixedPrefillConfig):
     """Config of scheduler."""
 
     max_batches: int
@@ -166,10 +194,41 @@ class SchedulerConfig:
     eviction_type: str = 'recompute'
     prefill_interval: int = 16
     max_active_adapters: int = 64
+    max_prefill_token_num: int = 8192
+
+    def compute_mixed_prefill_budget(self, num_decode_seqs: int, max_batch: int | None = None, *,
+                                     active_decode_seqs=None, waiting_seq=None,
+                                     max_prefill_token_num: int | None = None, decode_width: int = 1) -> int:
+        """Conservative starting policy, not a device-independent latency guarantee.
+
+        Charge the full verification width before admission. Scale a 512-token
+        reference chunk at 16 ms by free batch fraction and KV read pressure.
+        The scheduler separately enforces actual KV and state availability.
+        """
+        capacity = self.max_batches if max_batch is None else max_batch
+        limit = self.max_prefill_token_num if max_prefill_token_num is None else max_prefill_token_num
+        width = max(1, decode_width)
+        room = limit - num_decode_seqs * width
+        if num_decode_seqs >= capacity or room <= 0:
+            return 0
+        history = sum(getattr(seq, 'num_history_ids', 0) for seq in (active_decode_seqs or ()))
+        prompt_history = getattr(waiting_seq, 'num_history_ids', 0)
+        pressure = 1 + history / 131072 + prompt_history / 32768 + num_decode_seqs * (width - 1) / capacity
+        estimate = 512 * (self.mixed_prefill_target_step_ms / 16) * (1 - num_decode_seqs / capacity) / pressure
+        return max(0, min(room, self.max_mixed_prefill_tokens or room, int(estimate)))
+
+
+def compute_mixed_prefill_budget(active_decode_seqs, waiting_seq=None, *, max_mixed_prefill_tokens: int = 0,
+                                 max_prefill_token_num: int = 8192, max_batches: int = 64,
+                                 decode_width: int = 1, target_step_ms: float = 16.0) -> int:
+    config = SchedulerConfig(max_batches, 0, max_mixed_prefill_tokens=max_mixed_prefill_tokens,
+                             max_prefill_token_num=max_prefill_token_num, mixed_prefill_target_step_ms=target_step_ms)
+    return config.compute_mixed_prefill_budget(len(active_decode_seqs), active_decode_seqs=active_decode_seqs,
+                                               waiting_seq=waiting_seq, decode_width=decode_width)
 
 
 @dataclass
-class CacheConfig:
+class CacheConfig(MixedPrefillConfig):
     """Config of key value cache."""
 
     max_batches: int
@@ -211,6 +270,7 @@ class CacheConfig:
     migration_backend: MigrationBackend = MigrationBackend.DLSlime
     kv_transfer_config: KVTransferConfig | None = None
     requires_single_prefill: bool = False
+    mixed_explicit: bool = field(default=False, kw_only=True)
 
     def __post_init__(self):
         """Post init."""
@@ -703,6 +763,12 @@ class ModelConfig:
     # Number of contiguous TP ranks that own the same logical KV-head shard.
     num_replicate_key_value_heads: int = 1
 
+    capabilities: ModelCapabilities = field(default_factory=ModelCapabilities)
+
+    @property
+    def supports_mixed_prefill_decode(self):
+        return self.capabilities.supports_mixed_prefill_decode
+
     @property
     def use_mla_fp8_cache(self):
         """Whether MLA uses the DeepSeek-V3.2 FP8 cache layout."""
@@ -951,7 +1017,7 @@ class DLLMConfig:
 
 
 @dataclass
-class MiscConfig:
+class MiscConfig(MixedPrefillConfig):
     prefill_interval: int = 16
     custom_module_map: str = None
     empty_init: bool = False
@@ -983,6 +1049,8 @@ class MiscConfig:
             dllm_config=dllm_config,
             enable_return_routed_experts=engine_config.enable_return_routed_experts,
             enable_chunked_prefill=False,
+            enable_mixed_prefill_decode=getattr(engine_config, 'enable_mixed_prefill_decode', False),
+            max_mixed_prefill_tokens=getattr(engine_config, 'max_mixed_prefill_tokens', 0),
         )
         return misc_config
 

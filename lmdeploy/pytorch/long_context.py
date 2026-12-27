@@ -102,7 +102,18 @@ def get_long_context_chunk_capacity(seq: 'SchedulerSequence', max_prefill_token_
     return max(max_prefill_token_num, max_span)
 
 
-def get_last_prefill_save_step(seq: 'SchedulerSequence') -> int | None:
+def _tail_safe_checkpoint(seq: 'SchedulerSequence', step: int, floor: int = 0) -> int:
+    """Apply the same absolute boundary in scheduling, chunking and checkpoint publication."""
+    floor = floor or getattr(seq._seq_meta, 'mixed_prefill_min_final_chunk_tokens', 0)
+    if floor > 0:
+        end = seq.num_history_ids + seq.num_token_ids
+        if 0 < end - step < floor:
+            alignment = seq._seq_meta.prefill_save_alignment
+            return max(0, (end - floor) // alignment * alignment)
+    return step
+
+
+def get_last_prefill_save_step(seq: 'SchedulerSequence', min_final_chunk_tokens: int = 0) -> int | None:
     """Return the last reusable aligned state boundary for the whole input
     turn.
 
@@ -113,7 +124,8 @@ def get_last_prefill_save_step(seq: 'SchedulerSequence') -> int | None:
     if not alignment:
         return None
     input_shift = max(seq.prefill_input_shift, seq._seq_meta.prefix_cache_token_lookahead)
-    step = (seq.input_end_pos - max(1, input_shift)) // alignment * alignment
+    floor = min_final_chunk_tokens or getattr(seq._seq_meta, 'mixed_prefill_min_final_chunk_tokens', 0)
+    step = (seq.input_end_pos - max(1, input_shift, floor)) // alignment * alignment
     if step <= 0:
         return None
 
@@ -199,13 +211,14 @@ def get_decode_save_step(seq: 'SchedulerSequence', min_step: int, max_step: int)
     return None
 
 
-def limit_long_context_checkpoint(seq: 'SchedulerSequence', limit: int) -> int:
+def limit_long_context_checkpoint(seq: 'SchedulerSequence', limit: int, min_final_chunk_tokens: int = 0) -> int:
     """Cut only when an internal checkpoint cannot be exported directly."""
     alignment = seq._seq_meta.prefill_save_alignment
     if alignment and seq._seq_meta.enable_prefix_caching and not seq._seq_meta.prefill_save_last_only:
         # Matching leaves at least one input for logits, so an identical prompt
         # can reuse the preceding aligned state instead of its final state.
         step = ((seq.input_end_pos - 1) // alignment) * alignment
+        step = _tail_safe_checkpoint(seq, step, min_final_chunk_tokens)
         if seq.num_history_ids < step and seq.is_prefix_cache_boundary_safe(step):
             stride = seq._seq_meta.compact_prefill_checkpoint_stride
             if not stride or (step - seq.num_history_ids) % stride:
@@ -213,9 +226,11 @@ def limit_long_context_checkpoint(seq: 'SchedulerSequence', limit: int) -> int:
     return limit
 
 
-def get_long_context_chunk_limit(seq: 'SchedulerSequence', max_prefill_token_num: int) -> int:
+def get_long_context_chunk_limit(seq: 'SchedulerSequence', max_prefill_token_num: int,
+                                 min_final_chunk_tokens: int = 0) -> int:
     """Apply the current checkpoint boundary to the static chunk capacity."""
-    return limit_long_context_checkpoint(seq, get_long_context_chunk_capacity(seq, max_prefill_token_num))
+    capacity = get_long_context_chunk_capacity(seq, max_prefill_token_num)
+    return limit_long_context_checkpoint(seq, capacity, min_final_chunk_tokens)
 
 
 def refresh_store_checkpoint_split(seq: 'SchedulerSequence', connector) -> None:
@@ -229,7 +244,9 @@ def refresh_store_checkpoint_split(seq: 'SchedulerSequence', connector) -> None:
 def plan_long_context_chunk(seq: 'SchedulerSequence',
                             chunk_limit: int,
                             multimodals: 'MultiModalInputs|None' = None,
-                            include_multimodals: bool = True) -> LongContextChunkPlan:
+                            include_multimodals: bool = True, *,
+                            min_final_chunk_tokens: int = 0,
+                            chunk_alignment: int = 0) -> LongContextChunkPlan:
     """Plan a model-safe chunk, optionally stopping at its last save boundary.
 
     With last-only saving, ordinary chunks need no alignment; only the turn's final checkpoint cuts a chunk. Otherwise,
@@ -258,7 +275,7 @@ def plan_long_context_chunk(seq: 'SchedulerSequence',
     save_alignment = seq._seq_meta.prefill_save_alignment
     save_end = None
     if seq._seq_meta.prefill_save_last_only:
-        save_end = get_last_prefill_save_step(seq)
+        save_end = get_last_prefill_save_step(seq, min_final_chunk_tokens)
     # Embedding-only inputs do not yet have a Store content identity.
     elif save_alignment and len(seq.history_embeddings) == 0:
         # An identical prompt still needs a logits token. Compact mode can
@@ -266,7 +283,8 @@ def plan_long_context_chunk(seq: 'SchedulerSequence',
         candidate_end = end
         if stride and seq._seq_meta.enable_prefix_caching and end == seq.input_end_pos:
             candidate_end -= 1
-        save_end = candidate_end // save_alignment * save_alignment
+        save_end = _tail_safe_checkpoint(seq, candidate_end // save_alignment * save_alignment,
+                                         min_final_chunk_tokens)
         for span_start, span_end in reversed(chunk_spans):
             if span_start < save_end < span_end:
                 save_end = span_start // save_alignment * save_alignment
@@ -295,6 +313,19 @@ def plan_long_context_chunk(seq: 'SchedulerSequence',
             and (not save_alignment or end % save_alignment == 0)):
         checkpoint_step = end
 
+    prompt_end = start + seq.num_token_ids
+    if min_final_chunk_tokens > 0 and 0 < prompt_end - end < min_final_chunk_tokens:
+        align = chunk_alignment if chunk_alignment > 0 else seq.block_size
+        bound = (prompt_end - min_final_chunk_tokens) // align * align
+        # Never split a shifted multimodal dependency or create an empty chunk.
+        for span_start, span_end in reversed(chunk_spans):
+            if span_start < bound < span_end:
+                bound = span_start
+        if start < bound < end:
+            end = bound
+            if checkpoint_step > end:
+                checkpoint_step = 0
+
     chunk_size = end - start
     out_multimodals = None
     if include_multimodals and spans:
@@ -306,6 +337,6 @@ def plan_long_context_chunk(seq: 'SchedulerSequence',
                                 chunk_start=start,
                                 chunk_end=end,
                                 chunk_size=chunk_size,
-                                is_last_chunk=chunk_size == seq.num_token_ids,
+                                is_last_chunk=end == prompt_end,
                                 multimodals=out_multimodals,
                                 checkpoint_step=checkpoint_step)
