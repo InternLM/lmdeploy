@@ -107,6 +107,10 @@ class BaseSpecProposer:
         # Set by SpecModelAgent after construction
         self.guided_helper = GuidedSpecHelper()
 
+    def _get_quant_config(self):
+        """Independent drafts may use a different checkpoint quantization."""
+        return self.specdecode_config.model_config.quant_config
+
     def build_model(self, empty_init: bool, target_model: torch.nn.Module = None, build_model_ctx=None):
         if self.specdecode_config is None:
             return
@@ -117,8 +121,7 @@ class BaseSpecProposer:
             update_custom_module_map(custom_module_map)
         logger.debug('build draft model')
         if build_model_ctx is not None:
-            # Independent drafts may use a different checkpoint quantization.
-            build_model_ctx = replace(build_model_ctx, quant_config=model_config.quant_config)
+            build_model_ctx = replace(build_model_ctx, quant_config=self._get_quant_config())
         patched_model = build_patched_model(
             model_config,
             device=self.device,

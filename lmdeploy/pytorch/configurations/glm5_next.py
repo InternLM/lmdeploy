@@ -277,6 +277,14 @@ def _check_env_glm5_next(device: str):
             'K=512 and K=2048.')
 
 
+def _validate_ascend_geometry(text_config):
+    """Check both native and legacy KDA dimensions after HF overrides."""
+    head_dim = text_config.linear_attn_config['head_dim']
+    native_dim = getattr(text_config, 'linear_head_dim', None)
+    if head_dim != 128 or native_dim not in (None, 128) or text_config.qk_rope_head_dim != 0:
+        raise ValueError('Ascend GLM-5.3 requires KDA head_dim=128 and qk_rope_head_dim=0.')
+
+
 def _validate_ascend_cache(config, cache_config):
     """Check the resolved dtype and policy before cache layout selection."""
     if config.dtype != torch.bfloat16:
@@ -285,6 +293,7 @@ def _validate_ascend_cache(config, cache_config):
     if cache_config.quant_policy:
         raise ValueError(f'GLM-5.3 MLA on Ascend does not support quant_policy={int(cache_config.quant_policy)}. '
                          'Use quant_policy=0 for BF16 KV cache.')
+    _validate_ascend_geometry(config.hf_config.text_config)
 
 
 class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
@@ -357,8 +366,7 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
         # unset avoids selecting the generic token indexer.
         config.mla_index_topk = None
         if ascend:
-            if head_dim != 128 or text_config.qk_rope_head_dim != 0:
-                raise ValueError('Ascend GLM-5.3 requires KDA head_dim=128 and qk_rope_head_dim=0.')
+            _validate_ascend_geometry(text_config)
             config.validate_cache_config_func = _validate_ascend_cache
             config.uses_device_sparse_mla = True
             # The NoPE kernel retains one 64-channel zero RoPE tensor per KV allocation.

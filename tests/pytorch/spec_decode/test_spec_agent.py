@@ -26,6 +26,33 @@ from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
 
 
+@pytest.mark.parametrize('key', ['ignored_layers', 'modules_to_not_convert'])
+def test_mtp_normalizes_own_quant_exclusions(monkeypatch, key):
+    from lmdeploy.pytorch.config import QuantizationConfig
+    from lmdeploy.pytorch.model_inputs import BuildModelContext
+    from lmdeploy.pytorch.spec_decode.proposers import base
+    from lmdeploy.pytorch.spec_decode.proposers.deepseek_mtp import DeepseekMTP
+
+    layers = ['mtp.layers.0.self_attn.q_proj', 'mtp.layers.0.mlp.shared_expert.gate_proj']
+    hf = SimpleNamespace(quantization_config={'quant_method': 'fp8', key: layers.copy()})
+    draft = QuantizationConfig.from_config(hf)
+    target = QuantizationConfig(quant_method='fp8', ignored_layers=['target.only'])
+    ctx = BuildModelContext(quant_config=target)
+    config = SimpleNamespace(custom_module_map=None, quant_config=draft)
+    proposer = DeepseekMTP(SimpleNamespace(model='mtp', model_config=config, num_speculative_tokens=3))
+    build = Mock(return_value=torch.nn.Module())
+    monkeypatch.setattr(base, 'build_patched_model', build)
+    for _ in range(2):
+        proposer.build_model(empty_init=True, build_model_ctx=ctx)
+        quant = build.call_args.kwargs['build_model_ctx'].quant_config
+        assert quant.get_quant_method('mtp.layers.0.self_attn.qkv_proj') is None
+        assert quant.get_quant_method('mtp.layers.0.mlp.shared_expert.gate_up_proj') is None
+        assert quant.get_quant_method('target.only') == 'fp8'
+        assert len(quant.ignored_layers) == 4
+    assert ctx.quant_config is target and target.ignored_layers == ['target.only']
+    assert draft.ignored_layers == layers and hf.quantization_config[key] == layers
+
+
 @pytest.mark.parametrize('method,expected,owns_proposer', [
     (None, None, False),
     ('qwen3_5_mtp', ProposalMethod.AUTOREGRESSIVE, False),

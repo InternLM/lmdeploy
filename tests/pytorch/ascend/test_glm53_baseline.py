@@ -41,10 +41,29 @@ def test_modelslim_loader(tmp_path, sharded):
         assert ModelWeightLoader(str(tmp_path))._runai_weight == 'model.safetensors'
 
 
+@pytest.mark.parametrize('sharded', [False, True])
+def test_standard_named_modelslim_and_pytorch_precedence(tmp_path, sharded):
+    def checkpoint(filename):
+        if sharded:
+            shard = 'shard-' + filename
+            (tmp_path / (filename + '.index.json')).write_text(json.dumps({'weight_map': {'w': shard}}))
+            filename = shard
+        (tmp_path / filename).touch()
+        return (str(tmp_path / filename),)
+
+    pt = checkpoint('pytorch_model.bin')
+    standard = checkpoint('model.safetensors')
+    assert ModelWeightLoader(str(tmp_path), quant_method='modelslim')._shard_paths == standard
+    assert ModelWeightLoader(str(tmp_path))._shard_paths == standard
+    (tmp_path / ('model.safetensors.index.json' if sharded else 'model.safetensors')).unlink()
+    quant = checkpoint('quant_model_weights.safetensors')
+    assert ModelWeightLoader(str(tmp_path))._shard_paths == pt
+    assert ModelWeightLoader(str(tmp_path), quant_method='modelslim')._shard_paths == quant
+
+
 def test_modelslim_rejects_unresolved_index_or_missing_weights(tmp_path):
     from lmdeploy.pytorch.weight_loader.model_weight_loader import _safetensors_names
 
-    (tmp_path / 'model.safetensors').touch()
     with pytest.raises(ValueError, match='ModelSlim requires'):
         ModelWeightLoader(str(tmp_path), quant_method='modelslim')
     (tmp_path / 'quant_model_weights.safetensors.index.json').touch()
@@ -707,6 +726,23 @@ def test_ascend_glm_rejects_unsupported_geometry(key, value):
     setattr(hf.text_config, key, value)
     with pytest.raises(ValueError, match='KDA head_dim=128'):
         Glm5NextModelConfigBuilder.build(hf, device_type='ascend')
+
+
+@pytest.mark.parametrize('overrides', [
+    {'linear_head_dim': 64}, {'linear_attn_config': {'head_dim': 64}}, {'qk_rope_head_dim': 32}
+])
+def test_ascend_glm_rechecks_geometry_after_overrides(overrides):
+    from lmdeploy.hf_configs.configuration_glm5_next import Glm5NextConfig
+    from lmdeploy.pytorch.config import override_hf_config
+    from lmdeploy.pytorch.configurations.glm5_next import Glm5NextModelConfigBuilder
+
+    model = Glm5NextModelConfigBuilder.build(Glm5NextConfig(), device_type='ascend')
+    model.dtype = torch.bfloat16
+    cache = SimpleNamespace(quant_policy=0)
+    model.validate_cache_config_func(model, cache)
+    override_hf_config(model.hf_config, {'text_config': overrides})
+    with pytest.raises(ValueError, match='KDA head_dim=128'):
+        model.validate_cache_config_func(model, cache)
 
 
 def test_ascend_glm_cache_budget():

@@ -14,7 +14,7 @@ from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME, WEIGH
 
 from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.distributed import get_world_rank
-from lmdeploy.utils import get_logger, get_runai_model_uri, get_runai_s3_credentials
+from lmdeploy.utils import get_logger, get_runai_model_source, get_runai_model_uri, get_runai_s3_credentials
 
 logger = get_logger('lmdeploy')
 
@@ -70,15 +70,29 @@ def _safetensors_names(model_path: str, *, quant_method: str | None = None, remo
 
     quant = (QUANT_SAFE_WEIGHTS_NAME, QUANT_SAFE_WEIGHTS_INDEX_NAME)
     standard = (SAFE_WEIGHTS_NAME, SAFE_WEIGHTS_INDEX_NAME)
-    # Run:ai only caches JSON metadata. An absent index can mean a single
-    # remote file, even if the directory contains the other format's index.
+    if remote and quant_method == 'modelslim':
+        if exists(quant[1]):
+            return quant
+        # A standard BF16 index can coexist with a single ModelSlim file.
+        if exists(standard[1]):
+            weight_map = _get_weight_map(model_path, 'safetensors', standard[1])
+            if any(name.endswith(('.weight_scale', '.deq_scale')) for name in weight_map):
+                return standard
+            return quant
+        # Older metadata caches did not record unsharded filenames.
+        files = (get_runai_model_source(model_path) or {}).get('single_files', ())
+        return standard if standard[0] in files and quant[0] not in files else quant
+    if remote:
+        if exists(quant[1]) and not exists(standard[1]):
+            raise ValueError('Ambiguous Run:ai checkpoint: found a ModelSlim index without ModelSlim configuration.')
+        return standard
     if quant_method == 'modelslim':
-        if not remote and not any(map(exists, quant)):
-            raise ValueError('ModelSlim requires quant_model_weights.safetensors or its index.')
-        return quant
-    if remote and exists(quant[1]) and not exists(standard[1]):
-        raise ValueError('Ambiguous Run:ai checkpoint: found a ModelSlim index without ModelSlim configuration.')
-    if not remote and not any(map(exists, standard)) and any(map(exists, quant)):
+        if any(map(exists, quant)):
+            return quant
+        if any(map(exists, standard)):
+            return standard
+        raise ValueError('ModelSlim requires a safetensors checkpoint or its index.')
+    if not any(map(exists, (*standard, WEIGHTS_NAME, WEIGHTS_INDEX_NAME))) and any(map(exists, quant)):
         return quant
     return standard
 
