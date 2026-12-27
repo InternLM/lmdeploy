@@ -1,11 +1,13 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import argparse
 import asyncio
+import logging
 import sys
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+import torch
 
 from lmdeploy.cli.serve import SubCliServe
 from lmdeploy.messages import PytorchEngineConfig
@@ -13,6 +15,9 @@ from lmdeploy.pytorch.config import CacheConfig, DistConfig, MiscConfig, ModelCo
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.engine.executor import build_executor
 from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync, InputsMakerConfig
+from lmdeploy.pytorch.engine.model_agent import agent as agent_module
+from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, BatchedOutputs
+from lmdeploy.pytorch.engine.model_agent.dp_utils import DPForwardMeta, GatheredDPForwardMeta
 from lmdeploy.pytorch.messages import MessageStatus, SequenceMeta
 from lmdeploy.pytorch.paging.scheduler import Scheduler
 from lmdeploy.pytorch.strategies.ar.engine import AREngineStrategy
@@ -137,3 +142,138 @@ def test_period_without_interleaving(make_maker):
     assert maker._decode_count == 1
     maker.running_seqs = [SimpleNamespace(status=MessageStatus.STOPPED)]
     assert not maker.protect_decode_turn()
+
+
+@pytest.mark.parametrize('spec,block,micro', [(False, False, False), (True, False, True), (True, True, True)])
+@pytest.mark.parametrize('dummy,sleeping', [(False, False), (True, False), (False, True)])
+def test_delayer_schema_and_masking(spec, block, micro, dummy, sleeping):
+    flags = dict(is_spec_enabled=spec, is_block_spec_enabled=block, is_microbatch_enabled=micro)
+    row = DPForwardMeta(True, dummy, 3, sleeping, 1, 7, has_waiting_prefill=True, must_prefill=True)
+    names = DPForwardMeta.field_names(**flags)
+    values = row.values(**flags)
+    assert len(values) == len(names) == 6 + spec + block + micro
+    assert values == row.values(**flags, is_prefill_delayer_enabled=False)
+    baseline = GatheredDPForwardMeta.from_values(torch.tensor([values]), **flags)
+    assert baseline.has_waiting_prefill is baseline.must_prefill is None
+
+    flags['is_prefill_delayer_enabled'] = True
+    signal = int(not dummy and not sleeping)
+    assert DPForwardMeta.field_names(**flags) == names + ('has_waiting_prefill', 'must_prefill')
+    assert row.values(**flags) == values + [signal, signal]
+    result = GatheredDPForwardMeta.from_values(torch.tensor([row.values(**flags)]), **flags)
+    assert result.has_waiting_prefill.tolist() == result.must_prefill.tolist() == [signal]
+
+
+def _workers(dp=8, attn_tp=1, threshold=None):
+    workers = []
+    for rank in range(dp * attn_tp):
+        worker = BaseModelAgent.__new__(BaseModelAgent)
+        worker.rank = rank
+        worker.dist_config = DistConfig(dp=dp, tp=dp * attn_tp)
+        worker.dist_ctx = SimpleNamespace(cpu_group=None)
+        worker.misc_config = MiscConfig(enable_prefill_delayer=True, prefill_delayer_min_trigger_ranks=threshold)
+        worker._init_dp_schedule()
+        worker._out_que = asyncio.Queue()
+        worker.state = SimpleNamespace(is_sleeping=False)
+        worker.enable_microbatch = False
+        worker.spec_agent = SimpleNamespace(is_enabled=lambda: False, get_proposal_method=lambda: None,
+                                            get_padding_batch_size=lambda size: size)
+        worker.patched_model = SimpleNamespace(get_meta=SimpleNamespace, update_inputs=lambda inputs: inputs)
+        workers.append(worker)
+    return workers
+
+
+def _group_step(workers, payloads):
+    """Run every worker's real metadata path. Only the collective transport and CUDA event are mocked."""
+    rows = []
+    buffers = []
+
+    def gather(output, local, group, async_op):
+        assert async_op and local.device.type == 'cpu'
+        rows.append(local)
+        buffers.append(output)
+        if len(rows) == len(workers):
+            gathered = torch.cat(rows)
+            for buffer in buffers:
+                buffer.copy_(gathered)
+        return SimpleNamespace(is_completed=lambda: len(rows) == len(workers), wait=lambda: None)
+
+    async def step(worker):
+        payload = payloads[worker.rank // worker.dist_config.attn_tp]
+        model_inputs = payload.get('inputs')
+        one = torch.ones(1, dtype=torch.long)
+        inputs = SimpleNamespace(is_decoding=model_inputs is None or model_inputs.is_decoding,
+                                 is_dummy=payload.get('dummy', False), is_chunk=False, logits_indices=None,
+                                 input_ids=one, seq_length=one, max_kv_seqlen=1,
+                                 build_dp_meta=Mock(), dp_meta=SimpleNamespace())
+        await worker._prepare_dp_v1(inputs, dp_has_waiting_prefill=payload.get('dp_has_waiting_prefill', False),
+                                    dp_must_prefill=payload.get('dp_must_prefill', False))
+        worker._push_output(BatchedOutputs.connector_only(None))
+        output, _ = worker._out_que.get_nowait()
+        return output.to_cpu().to_numpy().to_tensor()
+
+    async def run():
+        return await asyncio.wait_for(asyncio.gather(*(step(w) for w in workers)), timeout=5)
+
+    with patch('torch.distributed.all_gather_into_tensor', gather), patch('torch.cuda.Event', Mock):
+        outputs = asyncio.run(run())
+    assert len(rows) == len(workers)
+    assert len({(o.dp_schedule_round, o.dp_prefill_target_round) for o in outputs}) == 1
+    return outputs[0]
+
+
+@pytest.mark.parametrize('dp,attn_tp,threshold', [(8, 1, 8), (8, 1, 3), (4, 2, 3)])
+def test_early_trigger_counts_engines_and_skips_inflight_step(dp, attn_tp, threshold, monkeypatch, caplog):
+    monkeypatch.setattr(agent_module._envs, 'dp_prefill_period', 0)
+    monkeypatch.setattr(agent_module, 'logger', logging.getLogger(__name__))
+    caplog.set_level(logging.DEBUG, logger=__name__)
+    workers = _workers(dp, attn_tp, threshold)
+    waiting = dict(dp_has_waiting_prefill=True)
+    payloads = [waiting] * (threshold - 1) + [{}] * (dp - threshold + 1)
+    assert _group_step(workers, payloads).dp_prefill_target_round == 0
+    payloads[threshold - 1] = waiting
+    out = _group_step(workers, payloads)
+    assert (out.dp_schedule_round, out.dp_prefill_target_round) == (2, 4)
+    assert f'waiting_ranks={threshold} any_must=False target_round=4' in caplog.text
+    urgent = dict(waiting, dp_must_prefill=True)
+    assert _group_step(workers, [urgent] * dp).dp_prefill_target_round == 4
+    # A prefill anywhere ends the decode streak and prevents re-arming on the target.
+    payloads = [urgent] * (dp - 1) + [dict(inputs=SimpleNamespace(is_decoding=False))]
+    assert _group_step(workers, payloads).dp_prefill_target_round == 4
+    assert all(w._dp_pure_decode_rounds == 0 for w in workers)
+
+
+def test_idle_workers_share_round_but_do_not_trigger():
+    workers = _workers(dp=4)
+    workers[0].state.is_sleeping = True
+    dummy = dict(dummy=True, dp_has_waiting_prefill=True, dp_must_prefill=True)
+    assert _group_step(workers, [dummy] * 4).dp_schedule_round == 0
+    out = _group_step(workers, [dict(dummy, dummy=False), dummy, {}, {}])
+    assert (out.dp_schedule_round, out.dp_prefill_target_round) == (1, 0)
+    out = _group_step(workers, [dummy, dummy, dict(dummy, dummy=False), {}])
+    assert (out.dp_schedule_round, out.dp_prefill_target_round) == (2, 4)
+    out = _group_step(workers, [dummy] * 4)
+    assert (out.dp_schedule_round, out.dp_prefill_target_round) == (2, 4)
+    assert not _workers(dp=1)[0]._prefill_delayer_enabled
+
+
+def test_reset_and_sleep_drop_target_without_rewinding_clock(monkeypatch):
+    worker = _workers(dp=2)[0]
+    worker._dp_schedule_round = 10
+    worker._dp_prefill_target_round = 12
+    worker.strategy_factory = Mock()
+    worker.spec_agent = Mock(get_model=Mock(return_value=None))
+    worker.reset_runtime_state()
+    assert worker._dp_prefill_target_round == 0
+
+    worker._dp_prefill_target_round = 12
+    worker.state.to_sleep = asyncio.Event()
+    worker.state.to_sleep.set()
+    worker.memdecode_agent = worker.pd_runtime = None
+    worker.shutdown_kv_connector = worker.reset_graph_runner = Mock()
+    worker._advance_rl_store_weight_version = Mock()
+    worker.patched_model = Mock()
+    monkeypatch.setattr(torch.cuda, 'synchronize', Mock())
+    monkeypatch.setattr(torch.cuda, 'empty_cache', Mock())
+    asyncio.run(worker.sleep())
+    assert (worker._dp_schedule_round, worker._dp_prefill_target_round) == (10, 0)
