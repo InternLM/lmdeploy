@@ -138,23 +138,27 @@ __global__ void moe_align_small_kernel(
   __shared__ int starts_a[kMaxExperts];
   __shared__ int starts_b[kMaxExperts];
   __shared__ int warp_totals[16];
+  __shared__ __align__(16) unsigned char warp_counts[16][kMaxExperts];
 
   const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
   counts[tid] = 0;
   __syncthreads();
-
   for (int i = tid; i < n; i += 512) {
     int e = __ldg(topk_ids + i);
-    if (e >= 0 && e < num_experts) {
-      atomicAdd(&counts[e], 1);
-    }
+    if ((unsigned)e < (unsigned)num_experts) atomicAdd(&counts[e], 1);
   }
   __syncthreads();
 
-  const int c = (tid < num_experts) ? counts[tid] : 0;
-  const int ba = (c > 0) ? ((c + block_a - 1) / block_a) : 0;
-  int total_ba = 0;
-  const int pref_a = block_exclusive_scan_512(ba, warp_totals, total_ba);
+  // Both block counts fit in 16 bits (each sum <= n). One scan serves both.
+  const int c = counts[tid];
+  const int ba = (c + block_a - 1) / block_a;
+  const int bb = DUAL ? (c + block_b - 1) / block_b : 0;
+  int totals;
+  const int pref = block_exclusive_scan_512(ba | (bb << 16), warp_totals, totals);
+  const int pref_a = pref & 65535;
+  const int total_ba = totals & 65535;
 
   if (tid < num_experts) {
     starts_a[tid] = pref_a * block_a;
@@ -171,9 +175,8 @@ __global__ void moe_align_small_kernel(
   fill_int32_strided(sorted_ids_a, max_padded_a, n, tid, 512);
 
   if constexpr (DUAL) {
-    const int bb = (c > 0) ? ((c + block_b - 1) / block_b) : 0;
-    int total_bb = 0;
-    const int pref_b = block_exclusive_scan_512(bb, warp_totals, total_bb);
+    const int pref_b = pref >> 16;
+    const int total_bb = totals >> 16;
     if (tid < num_experts) {
       starts_b[tid] = pref_b * block_b;
       for (int b = 0; b < bb; ++b) {
@@ -188,17 +191,36 @@ __global__ void moe_align_small_kernel(
     }
     fill_int32_strided(sorted_ids_b, max_padded_b, n, tid, 512);
   }
-  __syncthreads();
-
-  for (int i = tid; i < n; i += 512) {
-    int e = __ldg(topk_ids + i);
-    if (e >= 0 && e < num_experts) {
-      int pa = atomicAdd(&starts_a[e], 1);
-      sorted_ids_a[pa] = i;
-      if constexpr (DUAL) {
-        int pb = atomicAdd(&starts_b[e], 1);
-        sorted_ids_b[pb] = i;
+  // One match per warp/expert, then count earlier warps and earlier lanes.
+  // The same rank serves both layouts. For >512 slots advance both bases
+  // between tiles, after all readers have consumed the previous bases.
+  for (int base = 0; base < n; base += 512) {
+    const int i = base + tid;
+    const int e = i < n ? __ldg(topk_ids + i) : -1;
+    reinterpret_cast<int4*>(warp_counts)[tid] = make_int4(0, 0, 0, 0);
+    const unsigned peers = __match_any_sync(0xffffffffu, e);
+    __syncthreads();
+    const bool valid = (unsigned)e < (unsigned)num_experts;
+    int rank = __popc(peers & ((1u << lane) - 1));
+    if (valid && !rank) warp_counts[warp][e] = __popc(peers);
+    __syncthreads();
+    if (valid) {
+      #pragma unroll
+      for (int w = 0; w < 15; ++w)
+        if (w < warp) rank += warp_counts[w][e];
+      sorted_ids_a[starts_a[e] + rank] = i;
+      if constexpr (DUAL) sorted_ids_b[starts_b[e] + rank] = i;
+    }
+    if (base + 512 < n) {
+      int advance = 0;
+      #pragma unroll
+      for (int w = 0; w < 16; ++w) advance += warp_counts[w][tid];
+      __syncthreads();
+      if (tid < num_experts) {
+        starts_a[tid] += advance;
+        if constexpr (DUAL) starts_b[tid] += advance;
       }
+      __syncthreads();
     }
   }
 }
@@ -767,7 +789,54 @@ void v41_fused_gate_router_launch(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// 128 threads consume 1024 contiguous features per CTA. Accumulate in slot
+// order, masking invalid routes before reading potentially unwritten rows.
+template<bool SHARED>
+__global__ void weighted_sum_bf16(const uint4* x, const float* weights, const int* ids,
+                                  const uint4* shared, uint4* out, int experts, int width) {
+  const int row = blockIdx.y;
+  const int col = blockIdx.x * 128 + threadIdx.x;
+  float acc[8] = {};
+  #pragma unroll
+  for (int k = 0; k < 6; ++k) {
+    const int slot = row * 6 + k;
+    if ((unsigned)ids[slot] < (unsigned)experts) {
+      uint4 v = x[slot * width + col];
+      const float w = weights[slot];
+      #pragma unroll
+      for (int j = 0; j < 8; ++j)
+        acc[j] = fmaf(__bfloat162float(reinterpret_cast<__nv_bfloat16*>(&v)[j]), w, acc[j]);
+    }
+  }
+  uint4 result;
+  if constexpr (SHARED) result = shared[row * width + col];
+  auto* vals = reinterpret_cast<__nv_bfloat16*>(&result);
+  #pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    if constexpr (SHARED) acc[j] += __bfloat162float(vals[j]);
+    vals[j] = __float2bfloat16_rn(acc[j]);
+  }
+  out[row * width + col] = result;
+}
+
+void weighted_sum(torch::Tensor x, torch::Tensor w, torch::Tensor ids, torch::Tensor sh,
+                  torch::Tensor out, int experts, bool has_shared) {
+  c10::cuda::CUDAGuard guard(x.device());
+  auto stream = c10::cuda::getCurrentCUDAStream(x.device().index()).stream();
+  dim3 grid(x.size(2) / 1024, x.size(0));
+  const int width = x.size(2) / 8;
+  auto* xp = reinterpret_cast<uint4*>(x.data_ptr());
+  auto* sp = reinterpret_cast<uint4*>(sh.data_ptr());
+  auto* op = reinterpret_cast<uint4*>(out.data_ptr());
+  if (has_shared)
+    weighted_sum_bf16<true><<<grid,128,0,stream>>>(xp,w.data_ptr<float>(),ids.data_ptr<int>(),sp,op,experts,width);
+  else
+    weighted_sum_bf16<false><<<grid,128,0,stream>>>(xp,w.data_ptr<float>(),ids.data_ptr<int>(),sp,op,experts,width);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("weighted_sum", &weighted_sum);
   m.def("moe_align_block_size", &moe_align_block_size, "Fused CUDA MoE block alignment (single/dual)");
   m.def("v41_fused_gate_router_launch", &v41_fused_gate_router_launch, "Fused CUDA V4.1 gate GEMV + router");
 }
@@ -1048,6 +1117,22 @@ def warmup_v41_router_cuda(device: torch.device | str | int | None = None) -> bo
     return True
 
 
+def try_weighted_sum_cuda(x, w, ids, shared, out, num_experts) -> bool:
+    t, k, h = x.shape
+    sh = out if shared is None else shared
+    if (not x.is_cuda or k != 6 or not 128 <= t <= 65535 or not h or h % 1024
+            or x.numel() // 8 >= 2**31 or w.shape != (t, k) or ids.shape != (t, k)
+            or out.shape != (t, h) or w.dtype != torch.float32 or ids.dtype != torch.int32
+            or any(a.dtype != torch.bfloat16 or a.data_ptr() % 16 for a in (x, out, sh))
+            or any(a.device != x.device or not a.is_contiguous() for a in (x, w, ids, out, sh))):
+        return False
+    ext = _load_extension(x.device, allow_build=not torch.cuda.is_current_stream_capturing())
+    if ext is None:
+        return False
+    ext.weighted_sum(x, w, ids, sh, out, num_experts, shared is not None)
+    return True
+
+
 def try_moe_align_block_size_cuda(
     topk_flat: torch.Tensor,
     num_experts: int,
@@ -1075,26 +1160,23 @@ def try_moe_align_block_size_cuda(
 
     max_blk_a = min(n, num_experts) + n // block_a
     max_padded_a = max_blk_a * block_a
-    sorted_ids_a = torch.empty((max_padded_a,), dtype=torch.int32, device=dev)
-    expert_ids_a = torch.empty((max_blk_a,), dtype=torch.int32, device=dev)
-    num_padded_a = torch.empty((1,), dtype=torch.int32, device=dev)
-
+    max_blk_b = min(n, num_experts) + n // block_b if dual else 0
+    max_padded_b = max_blk_b * block_b
+    # Round each start to int4 alignment. The views share storage but never overlap.
+    ea = (max_padded_a + 3) & ~3
+    na = ea + ((max_blk_a + 3) & ~3)
+    sb = na + 4
+    eb = sb + ((max_padded_b + 3) & ~3)
+    nb = eb + ((max_blk_b + 3) & ~3)
+    end = nb + 4 if dual else sb
+    scratch = (min(64, (n + 1023) // 1024) + 2) * num_experts if n > _SMALL_ALIGN_MAX_N else 0
+    buf = torch.empty(end + scratch, dtype=torch.int32, device=dev)
+    sorted_ids_a, expert_ids_a, num_padded_a = buf[:max_padded_a], buf[ea:ea + max_blk_a], buf[na:na + 1]
     if dual:
-        max_blk_b = min(n, num_experts) + n // block_b
-        max_padded_b = max_blk_b * block_b
-        sorted_ids_b = torch.empty((max_padded_b,), dtype=torch.int32, device=dev)
-        expert_ids_b = torch.empty((max_blk_b,), dtype=torch.int32, device=dev)
-        num_padded_b = torch.empty((1,), dtype=torch.int32, device=dev)
+        sorted_ids_b, expert_ids_b, num_padded_b = buf[sb:sb + max_padded_b], buf[eb:eb + max_blk_b], buf[nb:nb + 1]
     else:
-        sorted_ids_b = sorted_ids_a
-        expert_ids_b = expert_ids_a
-        num_padded_b = num_padded_a
-
-    if n > _SMALL_ALIGN_MAX_N:
-        num_parts = min(64, max(1, (n + 1023) // 1024))
-        workspace = torch.empty((num_parts + 2, num_experts), dtype=torch.int32, device=dev)
-    else:
-        workspace = num_padded_a  # unused on small path
+        sorted_ids_b, expert_ids_b, num_padded_b = sorted_ids_a, expert_ids_a, num_padded_a
+    workspace = buf[end:] if scratch else num_padded_a
 
     ext.moe_align_block_size(
         topk_flat,

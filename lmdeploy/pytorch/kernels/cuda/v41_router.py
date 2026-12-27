@@ -11,6 +11,7 @@ from triton.language.extra.cuda import libdevice
 from .v41_router_cuda import (
     try_moe_align_block_size_cuda,
     try_v41_fused_gate_router_cuda,
+    try_weighted_sum_cuda,
     warmup_v41_router_cuda,
 )
 
@@ -479,11 +480,11 @@ def v41_dual_route_layouts(
     """Compute block-aligned indexed-MoE layouts for W13 (``block_a``) and W2 (``block_b``).
 
     Dispatches across three zero-sync CUDA-graph-safe paths:
-    1. Single-CTA Triton kernel for ``0 < n <= 192``, ``num_experts <= 512``,
-       ``block_a, block_b in {8, 16, 32}``.
-    2. Fused C++ CUDA block alignment (``try_moe_align_block_size_cuda``: 1-CTA
+    1. Fused C++ CUDA block alignment (``try_moe_align_block_size_cuda``: 1-CTA
        for ``n <= 4096``, 3-kernel multi-CTA partitioned align for ``n > 4096``)
        for any positive ``block_a, block_b`` and ``num_experts <= 512``.
+    2. Single-CTA Triton fallback for ``0 < n <= 192``, ``num_experts <= 512``,
+       ``block_a, block_b in {8, 16, 32}``.
     3. General zero-sync PyTorch GPU fallback if the CUDA extension is
        unavailable or ``num_experts > 512``.
     """
@@ -621,6 +622,8 @@ def v41_moe_weighted_sum(
     else:
         sh = out  # Never loaded when HAS_SHARED=False.
         stride_sh_t = 0
+    if try_weighted_sum_cuda(x, w, ids, shared_out, out, num_experts):
+        return out
     block_h = 256 if hidden <= 1024 else 512
     grid = (num_tokens, triton.cdiv(hidden, block_h))
     _v41_moe_weighted_sum_kernel[grid](
