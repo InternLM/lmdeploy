@@ -1114,6 +1114,10 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         object.__setattr__(self, '_draft_probs_scratch', None)
         self._sample_work_f32 = None
         self._sample_probs_f32 = None
+        self._proposal_z = None
+        self._proposal_seed = torch.initial_seed()
+        # Reserve a Philox namespace above the AR/acceptance/recovery streams.
+        self._proposal_counter = 1 << 48
 
         self._load_buffers: dict[str, torch.Tensor] = {}
         self._loaded_checkpoint_keys: set[str] = set()
@@ -1783,11 +1787,13 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         self,
         sample_hidden: torch.Tensor,
     ) -> tuple[torch.Tensor | None, int, int, Any, bool] | None:
-        """Compute TP-local base logits ``[B, K, valid_local_v]`` when sharded greedy fits."""
+        """Compute TP-local base logits ``[B, K, valid_local_v]`` for compatible plain heads."""
         if self.markov_head.head_type != 'vanilla':
             return None
         w2 = self.markov_head.markov_w2
         if not isinstance(w2, ParallelLMHead):
+            return None
+        if w2.tp > 1 and not w2.all_reduce:
             return None
         vocab_size = int(w2.vocab_size)
         if vocab_size <= 0 or vocab_size >= (1 << _VOCAB_ID_BITS):
@@ -1859,6 +1865,9 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Run sequential Markov sampling + FP32 confidence head on pre-norm collapsed hidden.
 
+        All TP participants must agree on ``return_draft_probs``. Only the
+        owner receives the full distribution after normalization.
+
         Matches ``meta/inference/model.py:1140-1159``:
         - Base logits use ``head(norm(x))``.
         - Position ``i`` feeds INPUT token ``i`` (anchor for ``i=0``, previously
@@ -1883,21 +1892,26 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         markov_embeds: list[torch.Tensor] = []
         use_probabilistic = temperature is not None
 
-        sharded = None if (use_probabilistic or return_draft_probs) else self._compute_sharded_local_base_logits(
-            sample_hidden
-        )
+        can_shard = (generator is None and sample_hidden.is_cuda and triton is not None and batch_size > 0
+                     if use_probabilistic else not return_draft_probs)
+        sharded = self._compute_sharded_local_base_logits(sample_hidden) if can_shard else None
         if sharded is not None:
             local_base, vocab_start, valid_local_v, tp_group, needs_all_reduce = sharded
             w2 = self.markov_head.markov_w2
+            sampler = None
+            if use_probabilistic:
+                from .dspark_sampling import ShardedProposal
+                sampler = ShardedProposal(self, w2, proposal_ids, temperature, is_greedy, return_draft_probs)
             for idx in range(num_spec):
                 m_embed = self.markov_head.markov_w1(prev.long())
                 if self.confidence_head is not None and self.confidence_head.with_markov:
                     markov_embeds.append(m_embed)
-                if valid_local_v > 0 and local_base is not None:
-                    local_bias = w2.get_local_logits(m_embed)[..., :valid_local_v]
-                    packed_i64 = fused_add_argmax_vocab_i64(
-                        local_base[:, idx], local_bias, vocab_start, valid_local_v
-                    )
+                local_bias = w2.get_local_logits(m_embed)[..., :valid_local_v] if valid_local_v else None
+                base = local_base[:, idx] if valid_local_v else None
+                if sampler is not None:
+                    packed_i64 = sampler.draw(base, local_bias, idx, vocab_start, valid_local_v)
+                elif valid_local_v:
+                    packed_i64 = fused_add_argmax_vocab_i64(base, local_bias, vocab_start, valid_local_v)
                 else:
                     packed_i64 = torch.zeros((batch_size,), dtype=torch.int64, device=sample_hidden.device)
                 if needs_all_reduce:
@@ -1907,7 +1921,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
                 prev = sampled_i
             stacked_markov = torch.stack(markov_embeds, dim=1) if markov_embeds else None
             confidences = self.compute_confidence(sample_hidden, stacked_markov)
-            return proposal_ids, confidences, None
+            probs = sampler.probabilities(valid_local_v, draft_probs_out) if sampler is not None else None
+            return proposal_ids, confidences, probs
 
         tp_world, tp_rank = get_tp_world_rank('attn')
         tp_group = None
@@ -2354,6 +2369,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
             object.__setattr__(self, '_draft_probs_scratch', None)
             self._sample_work_f32 = None
             self._sample_probs_f32 = None
+            self._proposal_z = None
         for layer in self.layers:
             fn = getattr(layer.attn.wo_a, 'on_sleep', None)
             if fn is not None:
@@ -2395,6 +2411,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         object.__setattr__(self, '_draft_probs_scratch', None)
         self._sample_work_f32 = None
         self._sample_probs_f32 = None
+        self._proposal_z = None
         self._weights_materialized = False
         self._has_completed_initial_load = False
         if hasattr(self, '_loaded_checkpoint_keys'):
@@ -2569,6 +2586,11 @@ def alloc_dspark_draft_probs_scratch(agent: Any) -> None:
         or not hasattr(draft_model, 'sample_proposal')
     ):
         return
+    if isinstance(draft_model, DeepseekV41DSparkModel) and torch.device(agent.device).type == 'cuda':
+        w2 = draft_model.markov_head.markov_w2
+        if isinstance(w2, ParallelLMHead) and triton is not None:
+            draft_model._sampling_buffer('_proposal_z', agent.cache_config.max_batches * agent.num_spec_tokens,
+                                         w2.vocab_size_padded, torch.device(agent.device))
     if get_tp_world_rank('attn')[1] == 0:
         if agent._draft_probs_scratch is None:
             agent._draft_probs_scratch = torch.zeros(
@@ -2685,7 +2707,8 @@ def sample_dspark_from_inputs(
         ids_local,
         temperature=temp,
         is_greedy=greedy,
-        return_draft_probs=want_probs,
+        # Normalization is collective. Only the group owner retains the result.
+        return_draft_probs=True,
         draft_probs_out=probs_out,
     )
     return sampled, confidences, draft_probs
