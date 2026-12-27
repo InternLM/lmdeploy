@@ -799,6 +799,7 @@ class BuildModelContext:
     replayssm_buffer_len: int = 16
     moe_backend: str = 'default'
     max_prefill_token_num: int = 0
+    has_adapters: bool = False
 
     @property
     def deep_ep_max_tokens_per_rank(self) -> int:

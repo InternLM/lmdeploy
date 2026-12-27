@@ -53,9 +53,10 @@ from lmdeploy.pytorch.model_inputs import DPMeta, StepContext, StepContextManage
 from lmdeploy.pytorch.models.deepseek_v4 import DeepseekV4BMM, V4Caches, _load_vector_shard
 from lmdeploy.pytorch.models.patch import get_build_model_context
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta, CudaGraphMixin
-from lmdeploy.pytorch.models.utils.model import DeployModelMixinV1, build_embedding
+from lmdeploy.pytorch.models.utils.model import DeployModelMixinV1
 from lmdeploy.pytorch.multimodal.data_type import MultiModalData
 from lmdeploy.pytorch.nn import ApplyRotaryEmb, HcPrePost, RMSNorm, SiluAndMul
+from lmdeploy.pytorch.nn.embedding import DEFAULT_VOCAB_PADDING_SIZE, ParallelEmbedding, ParallelLMHead, pad_vocab_size
 from lmdeploy.pytorch.nn.linear import (
     build_colwise_linear,
     build_merged_colwise_linear,
@@ -110,6 +111,7 @@ _V41_WO_A_FP8_DEFAULT_MAX_TOKENS = 24
 _V41_REPLAY_TAIL_GRAPH_MAX_ENTRIES = 32
 _V41_REPLAY_TAIL_GRAPH_MAX_KV_SEQLEN = 65536
 # Candidate-only WGMMA is selected at >=32768, not >32768.
+_V41_LONG_PREFILL_WARMUP = 8192
 _V41_REPLAY_KV_BUCKETS = (512, 2048, 4096, 8704, 16384, 32767, 33280, 65536)
 _V41_FLASHINFER_MAX_TOKEN_NUM = 2048
 _V41_WINDOW_VAL_BYTES = V4_FLASHMLA_D_NOPE + 2 * V4_FLASHMLA_D_ROPE  # 576 bytes/token
@@ -2578,14 +2580,26 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             )
 
         tie_word_embeddings = bool(getattr(self.config, 'tie_word_embeddings', False))
-        self.embed = build_embedding(
-            args.vocab_size,
-            args.dim,
-            None,
-            device=self.device,
-            dtype=self.dtype,
-            is_tp=tie_word_embeddings,
+        fp32_head_env = (
+            envs.env_to_bool('LMDEPLOY_V41_FP32_LM_HEAD', False)
+            if 'LMDEPLOY_V41_FP32_LM_HEAD' in os.environ
+            else envs.v41_fp32_lm_head
         )
+        use_fp32_lm_head = bool(
+            getattr(build_ctx, 'fp32_lm_head', False)
+            or getattr(config, 'fp32_lm_head', False)
+            or getattr(getattr(config, 'text_config', config), 'fp32_lm_head', False)
+            or fp32_head_env
+        )
+        head_dtype = torch.float32 if use_fp32_lm_head else self.dtype
+        # Quantization applies to the backbone. The checkpoint head is dense,
+        # and its partition must match both tied embeddings and Markov logits.
+        tp, _ = get_tp_world_rank('attn')
+        can_partition = (not build_ctx.has_adapters and head_dtype in _DENSE_FLOAT_DTYPES
+                         and pad_vocab_size(args.vocab_size, DEFAULT_VOCAB_PADDING_SIZE) % tp == 0)
+        self.embed = ParallelEmbedding(args.vocab_size, args.dim, None, device=self.device, dtype=self.dtype,
+                                       is_tp=tie_word_embeddings and can_partition,
+                                       force_dtype=head_dtype if tie_word_embeddings else None)
         self.layers = nn.ModuleList([
             V41Block(
                 config,
@@ -2599,25 +2613,11 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             for layer_idx in range(args.n_layers)
         ])
         self.norm = RMSNorm(args.dim, args.norm_eps, dtype=self.dtype, device=self.device)
-        fp32_head_env = (
-            envs.env_to_bool('LMDEPLOY_V41_FP32_LM_HEAD', False)
-            if 'LMDEPLOY_V41_FP32_LM_HEAD' in os.environ
-            else envs.v41_fp32_lm_head
-        )
-        use_fp32_lm_head = bool(
-            getattr(build_ctx, 'fp32_lm_head', False)
-            or getattr(config, 'fp32_lm_head', False)
-            or getattr(getattr(config, 'text_config', config), 'fp32_lm_head', False)
-            or fp32_head_env
-        )
-        head_dtype = torch.float32 if use_fp32_lm_head else self.dtype
-        self.head = self.build_lm_head(
-            args.dim,
-            args.vocab_size,
-            bias=False,
-            dtype=head_dtype,
-            device=self.device,
-        )
+        if tp > 1 and can_partition:
+            self.head = ParallelLMHead(args.vocab_size, args.dim, bias=False, dtype=head_dtype,
+                                       device=self.device, is_tp=True, layer_type='attn')
+        else:
+            self.head = self.build_lm_head(args.dim, args.vocab_size, bias=False, dtype=head_dtype, device=self.device)
         if self.has_vision:
             assert self.vision_args is not None
             self.vision: V41VisionModel | None = V41VisionModel(
@@ -2874,6 +2874,9 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             if max_pf > 0:
                 cap = min(cap, max_pf)
         shapes: list[tuple[int, int]] = []
+        # Exercise long-prefill dispatch only when a full 8K chunk is admitted.
+        if cap >= _V41_LONG_PREFILL_WARMUP:
+            shapes.append((1, _V41_LONG_PREFILL_WARMUP))
         # 1536 (>512 even after r=2 compression) warms sparse topk/MQA/FlashMLA/Humming/BF16 GEMM;
         # 32/24/16/8/4 warm CuTe MXFP8 GEMV, Humming small-M tiles, router/r=2 compressor/engram
         # across unaligned tail chunks (e.g. T=4 on 8K/32K prompts, T=8..32 on multi-turn prefill).
@@ -4106,7 +4109,10 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         if self._in_online_weight_update:
             self._sync_distributed_capabilities()
         if getattr(self.config, 'tie_word_embeddings', False):
-            self.head.weight = self.embed.weight
+            if isinstance(self.head, ParallelLMHead):
+                self.head.tie_weights(self.embed)
+            else:
+                self.head.weight = self.embed.weight
         # Child modules are visited individually by model_weight_loader.process_weights_after_loading;
         # avoid re-running their update_weights() here (standalone process_weights_after_loading()
         # still refreshes all children when _updated_since_load is False).
@@ -4126,6 +4132,8 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         self._clear_replay_tail_graphs()
         if level >= 1:
             self._l0_hc_attn_fn_sum = self._l0_hc_attn_fn_sum_hilo = None
+            if isinstance(self.head, ParallelLMHead):
+                self.head.release_gather_workspace()
             self._reset_decoder_floors()
         if level >= 1 and (self._in_online_weight_update or self._load_buffers):
             self.abort_weight_update(force=False)
@@ -4151,6 +4159,8 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                     release_ws()
 
     def on_wakeup(self) -> None:
+        if isinstance(self.head, ParallelLMHead):
+            self.head.prepare_gather_workspace()
         self._reset_decoder_floors()
         self._clear_replay_tail_graphs()
         if self._l0_hc_attn_fn_sum is None:
@@ -4173,6 +4183,8 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         self._reset_decoder_floors()
         self._reset_online_update()
         self._clear_replay_tail_graphs()
+        if isinstance(self.head, ParallelLMHead):
+            self.head.release_gather_workspace()
         self._weights_materialized = False
         self._load_buffers.clear()
         self._auto_quantized_scale_keys.clear()
@@ -4684,6 +4696,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             replay_cut = self._decoder_replay_cut
 
         aux_layers = self._get_target_aux_layers()
+        # Use the same adapter-free dummy context for the TP dispatch gates.
         sp = self._prefill_sp(replay_context, v41_meta, h_emb, replay_cut, aux_layers, all_routed_experts,
                               reference_prefill, use_fused_mhc)
         full_image_mask = image_mask
@@ -4701,7 +4714,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         # the next interior boundary when shifted_mhc_post_proj_norm is active.
         pending_post: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         shared_state = V41SharedStepState(
-            allow_tp_shard=not _has_lora(context),
+            allow_tp_shard=not _has_lora(replay_context),
             internal_save_dst_slots=save_dst_slots,
             internal_save_offsets=save_offsets,
             internal_win_save=(
@@ -5336,8 +5349,12 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
 
     def _warmup_replay_tail(self, **kwargs):
         """Prime the common prefix, internal checkpoint and intermediate chunk shapes."""
-        self._prepare_replay_graphs = False
         meta = kwargs['v41_meta']
+        # Run the long dummy eagerly, reserving one-shot graph preparation
+        # for the 1536-token dummy. A live 8K length would skip 2K/4K buckets.
+        if meta.max_kv_seqlen == _V41_LONG_PREFILL_WARMUP:
+            return None
+        self._prepare_replay_graphs = False
         if (_V41ReplayBucket.select(self.args, meta) is None or meta.max_kv_seqlen > 8704
                 or meta.max_q_seqlen != 128):
             return self._maybe_run_replay_tail_cudagraph(**kwargs)
@@ -6383,6 +6400,11 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         if self.engram_layout is not None:
             self._ensure_engram_stream(dev)
 
+    @classmethod
+    def rename_weight(cls, name: str) -> str:
+        """Canonicalize the HF output head before manifest and duplicate checks."""
+        return 'head.weight' if name == 'lm_head.weight' else name
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
         """Strictly load Pass-1 checkpoint weights (no ``model.`` prefix)."""
         try:
@@ -6474,7 +6496,15 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
 
     def _load_regular_weights(self, weights):
         params_dict = dict(self.named_parameters())
+        # A tied parameter appears only once in named_parameters().
+        params_dict['head.weight'] = self.head.weight
         for name, loaded_weight in weights:
+            if name == 'lm_head.weight':
+                name = self.rename_weight(name)
+            if name == 'head.weight' and isinstance(self.head, ParallelLMHead) and not self._in_online_weight_update:
+                # Online updates validate in _load_checkpoint_tensor. Validate
+                # initial streams too, before slicing could hide a short shard.
+                self._validate_destination(name, self.head.weight, loaded_weight, None)
             if name in self._engram_embed_names:
                 continue
             if self.is_unused_checkpoint_weight(name):

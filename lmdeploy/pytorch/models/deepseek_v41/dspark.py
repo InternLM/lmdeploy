@@ -1115,6 +1115,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         self._sample_work_f32 = None
         self._sample_probs_f32 = None
         self._proposal_z = None
+        self._proposal_gather = None
         self._proposal_seed = torch.initial_seed()
         # Reserve a Philox namespace above the AR/acceptance/recovery streams.
         self._proposal_counter = 1 << 48
@@ -1859,9 +1860,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
             local_base = head.get_local_logits(normed)[..., :valid_local_v] if valid_local_v > 0 else None
             return local_base, start_idx, valid_local_v, tp_group, needs_all_reduce
 
-        # Case 2: Target head is replicated unquantized linear (DeepseekV41ForCausalLM.head
-        # uses BaseLinear(..., is_tp=False), weight [vocab_size, dim]). Slicing a zero-copy
-        # shard view cuts LM-head weight HBM read & FLOPs by attn_tp (8x on TP8).
+        # Case 2: A dense weight slice is valid only if no adapter
+        # contributes to the projection. Otherwise use the module forward.
         head_w = getattr(head, 'weight', None)
         if (
             isinstance(head_w, torch.Tensor)
@@ -1870,6 +1870,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
             and head_w.size(1) == self.args.dim
             and head_w.dtype in (torch.bfloat16, torch.float16, torch.float32)
             and not getattr(head, 'is_tp', False)
+            and not getattr(head, 'lora_adapters', None)
         ):
             normed = self.norm(sample_hidden)
             if valid_local_v <= 0:
@@ -2410,6 +2411,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
             self._sample_work_f32 = None
             self._sample_probs_f32 = None
             self._proposal_z = None
+            self._proposal_gather = None
         for layer in self.layers:
             fn = getattr(layer.attn.wo_a, 'on_sleep', None)
             if fn is not None:
@@ -2452,6 +2454,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         self._sample_work_f32 = None
         self._sample_probs_f32 = None
         self._proposal_z = None
+        self._proposal_gather = None
         self._weights_materialized = False
         self._has_completed_initial_load = False
         if hasattr(self, '_loaded_checkpoint_keys'):

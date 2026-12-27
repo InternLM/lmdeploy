@@ -78,6 +78,7 @@ class ShardedProposal:
     def __init__(self, model, head, ids, temperature, greedy, want_probs):
         self.batch, self.steps = ids.shape
         self.head = head
+        self.model = model
         self.shard = head.vocab_size_padded  # ParallelLMHead already divided by TP.
         if isinstance(temperature, torch.Tensor):
             self.temp = temperature.float().expand(self.batch).contiguous()
@@ -125,7 +126,11 @@ class ShardedProposal:
         gathered = None
         if head.all_reduce:
             if head.rank == 0:
-                gathered = local.new_empty((head.tp, *local.shape))
+                # Only the owner needs a receive buffer. View the active prefix
+                # before splitting by rank so smaller batches remain contiguous.
+                buf = self.model._sampling_buffer('_proposal_gather', head.tp * self.batch * self.steps,
+                                                  self.shard, local.device)
+                gathered = buf.view(head.tp, *local.shape)
             dist.gather(local, list(gathered.unbind()) if gathered is not None else None,
                         dst=dist.get_global_rank(head.tp_group, 0), group=head.tp_group)
             if gathered is None:

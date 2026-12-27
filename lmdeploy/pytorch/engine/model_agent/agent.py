@@ -2340,6 +2340,7 @@ class BaseModelAgent:
         validate_moe_backend(self.model_config, moe_backend)
 
         build_model_ctx = BuildModelContext(language_model_only=self.misc_config.language_model_only,
+                                            has_adapters=bool(adapters),
                                             state_cache_is_indexed=self.model_config.state_cache_is_indexed,
                                             enable_deterministic=self.backend_config.enable_deterministic,
                                             dllm_config=self.misc_config.dllm_config,

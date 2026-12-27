@@ -33,8 +33,13 @@ def _check_group(rank, world, uri):
     model.dspark_sample_from_anchor = True
     model.confidence_head = None
     model.norm = torch.nn.Identity()
-    b, k = 4, 5
-    for vocab in (31, 23):  # last rank partly and then entirely padded
+    model.layers = torch.nn.ModuleList()
+    model._in_online_weight_update = False
+    model._load_buffers = {}
+    previous = None
+    k = 5
+    # Partial/empty last shard, smaller batches, capacity growth and reuse.
+    for b, vocab in ((4, 31), (2, 23), (5, 31), (5, 31)):
         model.args = SimpleNamespace(dim=8, vocab_size=vocab)
         head = torch.nn.Linear(8, vocab)
         model.set_output_head(head)
@@ -49,8 +54,8 @@ def _check_group(rank, world, uri):
         model.markov_head = SimpleNamespace(markov_w1=w1, markov_w2=w2, head_type='vanilla')
         x = torch.randn(b, k, 8)
         ids = torch.zeros(b, k, dtype=torch.long)
-        temp = torch.tensor([1., .6, 2., .3])
-        greedy = torch.tensor([True, False, False, True])
+        temp = torch.tensor([1., .6, 2., .3, .8])[:b]
+        greedy = torch.tensor([True, False, False, True, False])[:b]
         out = torch.empty(b + 1, k, vocab)
         with patch.object(torch.Tensor, 'is_cuda', property(lambda self: True)), \
                 patch.object(dist, 'all_gather', side_effect=AssertionError), \
@@ -66,11 +71,25 @@ def _check_group(rank, world, uri):
         logits = head(x) + bias(w1(prev))
         assert torch.equal(tokens[greedy], logits[greedy].argmax(-1))
         if rank == 0:
+            storage = model._proposal_gather
+            assert storage.shape[0] >= world * b * k
+            if previous is not None:
+                assert (storage is previous) == (previous.size(0) >= world * b * k)
+            previous = storage
+            shards = gather.call_args.args[1]
+            assert all(t.is_contiguous() and t.shape == (b, k, 4) for t in shards)
+            assert shards[0].data_ptr() == storage.data_ptr() != out.data_ptr()
             assert probs.data_ptr() == out.data_ptr()
             torch.testing.assert_close(probs, (logits / temp[:, None, None]).softmax(-1), atol=2e-7, rtol=2e-6)
             torch.testing.assert_close(probs.sum(-1), torch.ones(b, k), atol=3e-7, rtol=0)
         else:
-            assert probs is None
+            assert probs is None and getattr(model, '_proposal_gather', None) is None
+    model.on_sleep(1)
+    assert model._proposal_gather is None
+    model.on_wakeup()
+    model._sampling_buffer('_proposal_gather', 2, 4, torch.device('cpu'))
+    model.on_release()
+    assert model._proposal_gather is None
     dist.destroy_process_group()
 
 

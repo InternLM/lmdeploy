@@ -4810,6 +4810,7 @@ class TestDeepseekV41TurboHotfixes:
         with build_model_context(bm_ctx):
             model = DeepseekV41ForCausalLM(cfg, StepContextManager(bm_ctx), dtype=torch.bfloat16, device='cpu')
         assert model.get_extra_prefill_warmup_shapes(SimpleNamespace(max_prefill_token_num=8192)) == (
+            (1, 8192),
             (1, 1536),
             (1, 32),
             (1, 24),
