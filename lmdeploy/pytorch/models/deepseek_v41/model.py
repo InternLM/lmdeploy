@@ -2815,9 +2815,15 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         self._replay_tail_graph_blacklist.clear()
         self._replay_tail_graph_pool = None
         self._replay_tail_cache_ptrs = None
+
+    def clear_spec_cudagraph_state(self) -> None:
+        """Release captured speculative rollback snapshots paired with decode CUDA graphs."""
         self._pending_spec_tx = None
         self._pending_spec_verify_input_ids = None
-        self._graph_spec_txs.clear()
+        self._expect_spec_tx = False
+        graph_txs = getattr(self, '_graph_spec_txs', None)
+        if graph_txs is not None:
+            graph_txs.clear()
 
     def _iter_unique_moe_workspace_owners(self):
         """Yield deduplicated MegaMoE runners/impls owning shared symmetric workspaces."""
@@ -2990,6 +2996,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             self._weights_materialized = self._pre_update_materialized
             return
         self._clear_replay_tail_graphs()
+        self.clear_spec_cudagraph_state()
         self._in_online_weight_update = False
         self._weights_materialized = False
         self._online_update_aborted = True
@@ -3418,12 +3425,18 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             graph_meta, input_ids, position_ids, past_key_values, attn_metadata, inputs_embeds,
             decode_staging=fill_v41_dspark_decode_graph_inputs, **kwargs
         )
-        if self._graph_spec_txs:
-            in_ids_buf = new_inputs.get('input_ids')
-            if in_ids_buf is not None:
-                saved_tx = self._graph_spec_txs.get(int(in_ids_buf.data_ptr()))
-                if saved_tx is not None:
-                    self._pending_spec_tx, self._pending_spec_verify_input_ids = saved_tx
+        in_ids_buf = new_inputs.get('input_ids')
+        if in_ids_buf is not None:
+            saved_tx = self._graph_spec_txs.get(int(in_ids_buf.data_ptr()))
+            if saved_tx is not None:
+                self._pending_spec_tx, self._pending_spec_verify_input_ids = saved_tx
+                self._expect_spec_tx = True
+            elif in_ids_buf.numel() > graph_meta.max_batchs and (
+                self.args.window_size > 0 or self._has_r2_layers or self.engram_layout is not None
+            ):
+                raise RuntimeError(
+                    'DeepSeek-V4.1 multi-token decode CUDA graph is missing its speculative rollback snapshot.'
+                )
         return new_inputs
 
     def get_outputs_cudagraph(
@@ -4188,6 +4201,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
 
     def on_sleep(self, level: int = 1) -> None:
         self._clear_replay_tail_graphs()
+        self.clear_spec_cudagraph_state()
         if level >= 1:
             self._l0_hc_attn_fn_sum = self._l0_hc_attn_fn_sum_hilo = None
             if isinstance(self.head, ParallelLMHead):
@@ -4221,6 +4235,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             self.head.prepare_gather_workspace()
         self._reset_decoder_floors()
         self._clear_replay_tail_graphs()
+        self.clear_spec_cudagraph_state()
         if self._l0_hc_attn_fn_sum is None:
             self._refresh_l0_hc_presum()
         for layer in self.layers:
@@ -4241,6 +4256,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         self._reset_decoder_floors()
         self._reset_online_update()
         self._clear_replay_tail_graphs()
+        self.clear_spec_cudagraph_state()
         if isinstance(self.head, ParallelLMHead):
             self.head.release_gather_workspace()
         self._weights_materialized = False
@@ -4542,6 +4558,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             else:
                 self._pending_spec_tx = spec_tx
                 self._pending_spec_verify_input_ids = input_ids
+                self._expect_spec_tx = True
 
         if (
             self.has_vision
@@ -5989,13 +6006,21 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         ``r2`` parity, ``engram_history``, and negative padded ``state_offsets``.
         """
         if snapshot is None:
+            expected = getattr(self, '_expect_spec_tx', False)
+            self._expect_spec_tx = False
             snapshot = self._pending_spec_tx
             self._pending_spec_tx = None
             if verify_input_ids is None and verify_compressed_ids is None:
                 verify_input_ids = self._pending_spec_verify_input_ids
             self._pending_spec_verify_input_ids = None
             if snapshot is None:
+                if expected and seq_length.numel() > 0 and bool((seq_length > 1).any().item()):
+                    raise RuntimeError(
+                        'DeepSeek-V4.1 multi-token speculative verification is missing its rollback snapshot.'
+                    )
                 return False
+        else:
+            self._expect_spec_tx = False
 
         if not isinstance(snapshot, Mapping):
             win_t = self._resolve_stacked_state_cache(state_caches, V41_WINDOW_KV_CACHE_NAME, expected_ndim=4)

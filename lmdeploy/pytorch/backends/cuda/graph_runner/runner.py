@@ -341,6 +341,10 @@ class CUDAGraphRunner(GraphRunner):
         """Remove all graphs to prevent hanging on exit."""
         super().reset()
         self._full_graph_runners.clear()
+        model = self.get_model() if hasattr(self, 'get_model') else getattr(self, 'model', None)
+        clear_spec = getattr(model, 'clear_spec_cudagraph_state', None)
+        if clear_spec is not None:
+            clear_spec()
         if self._piecewise_graph_manager is not None:
             self._piecewise_graph_manager.reset()
         _destroy_deepep_buffer()

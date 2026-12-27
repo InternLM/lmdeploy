@@ -81,9 +81,11 @@ class WeightManifest:
     def extend(self, model, weights):
         normalize = getattr(model, 'local_weight_update_key', None)
         self._digest = None
-        for name, _ in weights:
-            self.keys.append(name)
-            self.local_keys.append(normalize(name) if normalize else name)
+        for name, tensor in weights:
+            dtype_name = str(getattr(tensor, 'dtype', ''))
+            self.keys.append((name, dtype_name))
+            local_name = normalize(name) if normalize else name
+            self.local_keys.append(None if local_name is None else (local_name, dtype_name))
 
     def digest(self):
         if not self.keys:

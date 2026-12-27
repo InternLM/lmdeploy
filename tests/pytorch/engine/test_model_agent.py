@@ -3817,6 +3817,7 @@ def _exercise_non_store_graph_refresh_failure_skips_commit(rank, rendezvous):
         model = _Model()
         agent.patched_model = SimpleNamespace(get_model=lambda: model)
         agent.spec_agent = SimpleNamespace(get_model=lambda: None)
+        agent._target_weights_touched = True
 
         def _fail_refresh_rank1():
             if rank == 1:

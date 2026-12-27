@@ -484,3 +484,295 @@ def test_target_peer_write_veto_after_local_prevalidation(worker):
     target.begin_weight_update()
     with pytest.raises(RuntimeError, match='Missing'):
         target.process_weights_after_loading()
+
+
+def test_p1_s2_1_and_2_spec_cudagraph_state_lifecycle_and_fail_closed(monkeypatch):
+    """P1-S2-1 & P1-S2-2: zero-write reject preserves _graph_spec_txs, runner.reset() clears it, commit fails closed."""
+    from lmdeploy.pytorch.backends.cuda.graph_runner.runner import CUDAGraphRunner
+
+    target = _loaded(False)
+    buf = torch.zeros((1, 6), dtype=torch.long)
+    fake_tx = object()
+    target._graph_spec_txs[int(buf.data_ptr())] = (fake_tx, buf)
+
+    # Zero-write validation rejection must NOT wipe _graph_spec_txs while decode CUDA graphs survive.
+    target.begin_weight_update()
+    with pytest.raises(ValueError, match='[Ss]hape'):
+        target.load_weights([('embed.weight', torch.ones(1, 1))])
+    target.abort_weight_update(force=False)
+    assert target._weights_materialized is True
+    assert target._graph_spec_txs[int(buf.data_ptr())] == (fake_tx, buf)
+
+    # CUDAGraphRunner.reset() (e.g. draft-only refresh) must clear _graph_spec_txs so stale GPU snapshots never leak.
+    runner = CUDAGraphRunner.__new__(CUDAGraphRunner)
+    runner.model = target
+    runner._runner_meta = SimpleNamespace(padding_batch_size=1)
+    runner._full_graph_runners = {1: object()}
+    runner._piecewise_graph_manager = None
+    monkeypatch.setattr('lmdeploy.pytorch.backends.cuda.graph_runner.runner._destroy_deepep_buffer', lambda: None)
+    runner.reset()
+    assert not runner._full_graph_runners and not target._graph_spec_txs
+
+    # Fail-closed when expected multi-token verify snapshot is missing; single-token AR returns False cleanly.
+    zeros = torch.zeros(1, dtype=torch.long)
+    assert target.commit_spec_state({}, zeros, zeros, torch.tensor([1]), torch.tensor([1])) is False
+    target._expect_spec_tx = True
+    with pytest.raises(RuntimeError, match='missing its rollback snapshot'):
+        target.commit_spec_state({}, zeros, zeros, torch.tensor([6]), torch.tensor([2]))
+
+
+def _exercise_p1_s2_3_validate_before_tp_finalize(rank, rendezvous):
+    from contextlib import nullcontext
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_mod
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+
+    dist.init_process_group('gloo', init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=20))
+    tp_pg = dist.new_group(backend='gloo')
+    try:
+        agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+        agent.kv_connector = None
+        agent.dist_config = SimpleNamespace(world_size=2)
+        agent.dist_ctx = SimpleNamespace(
+            rank=rank,
+            cpu_group=dist.group.WORLD,
+            tp_group=SimpleNamespace(rank=rank, cpu_group=tp_pg),
+            attn_tp_group=SimpleNamespace(rank=rank, cpu_group=tp_pg),
+        )
+        agent.all_context = nullcontext
+        agent.state = SimpleNamespace(is_sleeping=True)
+        agent._clear_weight_round()
+        tp_finalizes = 0
+        aborts = 0
+
+        class _Model(torch.nn.Module):
+            def begin_weight_update(self):
+                pass
+
+            def validate_weight_update(self):
+                if rank == 1:
+                    raise RuntimeError('Unpaired FP8 scale on rank 1')
+
+            def abort_weight_update(self, **kw):
+                nonlocal aborts
+                aborts += 1
+
+        model = _Model()
+        agent.patched_model = SimpleNamespace(get_model=lambda: model)
+        agent.spec_agent = SimpleNamespace(
+            get_model=lambda: None,
+            shares_target_weights=False,
+            allows_frozen_weight_skip=lambda: True,
+        )
+        agent._target_weights_touched = True
+
+        def _tp_finalize(_target):
+            nonlocal tp_finalizes
+            tp_finalizes += 1
+            out = [None, None]
+            dist.all_gather_object(out, rank, group=tp_pg)
+
+        with (
+            patch.object(torch.cuda, 'synchronize'),
+            patch.object(agent_mod, 'process_weights_after_loading', _tp_finalize),
+        ):
+            with pytest.raises(RuntimeError, match='Unpaired FP8 scale on rank 1'):
+                agent._finalize_updated_weights()
+        assert tp_finalizes == 0 and aborts == 1
+    finally:
+        dist.destroy_process_group()
+
+
+def test_p1_s2_3_weight_manifest_includes_dtype_and_validates_before_tp_finalize(tmp_path):
+    """P1-S2-3: WeightManifest hashes tensor dtype and local validate_weight_update() votes before TP finalize."""
+    import torch.distributed as dist
+    import torch.multiprocessing as mp
+
+    from lmdeploy.pytorch.engine.weight_update import WeightManifest
+
+    m0, m1 = WeightManifest(), WeightManifest()
+    m0.extend(None, [('layers.0.attn.wq_b.weight', torch.zeros(2, 2, dtype=torch.bfloat16))])
+    m1.extend(None, [('layers.0.attn.wq_b.weight', torch.zeros(2, 2, dtype=torch.float8_e4m3fn))])
+    assert not WeightManifest.agree([m0.digest(), m1.digest()])
+    m2 = WeightManifest()
+    m2.extend(None, [('layers.0.attn.wq_b.weight', torch.zeros(2, 2, dtype=torch.bfloat16))])
+    assert WeightManifest.agree([m0.digest(), m2.digest()])
+
+    if not dist.is_gloo_available():
+        pytest.skip('requires Gloo')
+    mp.spawn(
+        _exercise_p1_s2_3_validate_before_tp_finalize,
+        args=((tmp_path / 'gloo_p1_s2_3').as_uri(),),
+        nprocs=2,
+    )
+
+
+def _exercise_p1_s2_4_unfrozen_engram_ipc_and_update_params(rank, rendezvous):
+    import base64
+    import os
+    import pickle
+    from contextlib import nullcontext
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_mod
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+    from lmdeploy.serve.openai.protocol import UpdateParamsRequest, UpdateWeightsFromIPCRequest
+
+    os.environ['LMDEPLOY_V41_ENGRAM_FROZEN'] = '0'
+    dist.init_process_group('gloo', init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=20))
+    engram_pg = dist.new_group(backend='gloo')
+    try:
+        agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+        agent.kv_connector = None
+        agent.dist_config = SimpleNamespace(world_size=2)
+        agent.dist_ctx = SimpleNamespace(
+            rank=rank,
+            cpu_group=dist.group.WORLD,
+            tp_group=SimpleNamespace(rank=rank),
+        )
+        agent.all_context = nullcontext
+        agent.state = SimpleNamespace(is_sleeping=True)
+        agent._checkpoint_engine_zmq_ctx = object()
+        agent._update_params_ipc_tensor = None
+        agent._update_params_ipc_event = None
+        agent.reset_graph_runner = lambda: None
+        agent._clear_weight_round()
+
+        engram_loads: list[list[str]] = []
+
+        class _EngramTarget(torch.nn.Module):
+            _engram_embed_names = frozenset({'layers.1.engram.embed.weight', 'layers.1.engram.embed.scale'})
+
+            def __init__(self):
+                super().__init__()
+                self._online_write_generation = 0
+
+            def begin_weight_update(self):
+                pass
+
+            def load_weights(self, weights):
+                items = list(weights)
+                embeds = [k for k, _ in items if k in self._engram_embed_names]
+                if embeds:
+                    # Simulate shared Engram collective: must be reached identically by both ranks!
+                    gathered = [None, None]
+                    dist.all_gather_object(gathered, embeds, group=engram_pg)
+                    assert gathered[0] == gathered[1] == embeds
+                    engram_loads.append(embeds)
+                if items:
+                    self._online_write_generation += 1
+
+            def abort_weight_update(self, **kw):
+                pass
+
+            def commit_weight_update(self):
+                pass
+
+        class _Draft(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self._online_write_generation = 0
+
+            def load_weights(self, weights):
+                if list(weights):
+                    self._online_write_generation += 1
+
+        model = _EngramTarget()
+        draft = _Draft()
+        agent.patched_model = SimpleNamespace(get_model=lambda: model)
+        agent.spec_agent = SimpleNamespace(
+            get_model=lambda: draft,
+            shares_target_weights=False,
+            allows_frozen_weight_skip=lambda: True,
+            split_updated_weights=lambda ws: (
+                [(k, v) for k, v in ws if not k.startswith('mtp.')],
+                [(k, v) for k, v in ws if k.startswith('mtp.')],
+            ),
+        )
+
+        # 1. Rank-asymmetric IPC buckets (different splits + ordering): deferred Engram applies uniformly!
+        w_eng = torch.ones(2, 2, dtype=torch.float8_e4m3fn)
+        s_eng = torch.ones(2, 1, dtype=torch.uint8)
+        w_main = torch.ones(2, 2, dtype=torch.bfloat16)
+        w_mtp = torch.ones(2, 2, dtype=torch.bfloat16)
+        buckets_by_rank = {
+            0: [[('a.weight', w_main), ('b.weight', w_main)],
+                [('mtp.w', w_mtp), ('layers.1.engram.embed.scale', s_eng), ('layers.1.engram.embed.weight', w_eng)]],
+            1: [[('a.weight', w_main), ('layers.1.engram.embed.weight', w_eng)],
+                [('b.weight', w_main), ('mtp.w', w_mtp), ('layers.1.engram.embed.scale', s_eng)]],
+        }
+
+        def _ipc_run(_ctx, _h, *, device_id, run, post_hook):
+            for bucket in buckets_by_rank[rank]:
+                run(bucket)
+
+        ipc_req = UpdateWeightsFromIPCRequest(zmq_handles={'GPU-0': 'ep0', 'GPU-1': 'ep1'})
+        with (
+            patch.object(agent_mod.importlib, 'import_module',
+                         return_value=SimpleNamespace(update_weights_from_ipc=_ipc_run)),
+            patch.object(agent_mod, 'process_weights_after_loading', lambda _t: None),
+            patch.object(torch.cuda, 'current_device', return_value=rank),
+            patch.object(torch.cuda, 'get_device_properties', return_value=SimpleNamespace(uuid=rank)),
+            patch.object(torch.cuda, 'synchronize'),
+            patch.object(torch.cuda, 'empty_cache'),
+        ):
+            ok, msg = agent.update_weights_from_ipc(ipc_req)
+            assert ok, msg
+            assert engram_loads == [['layers.1.engram.embed.scale', 'layers.1.engram.embed.weight']]
+
+            # 2. Asymmetric IPC missing Engram on rank 1 -> rejected in pre-vote BEFORE Engram collective!
+            engram_loads.clear()
+            asym = {
+                0: [[('a.weight', w_main), ('layers.1.engram.embed.weight', w_eng)]],
+                1: [[('a.weight', w_main)]],
+            }
+
+            def _ipc_asym(_ctx, _h, *, device_id, run, post_hook):
+                for bucket in asym[rank]:
+                    run(bucket)
+
+            with patch.object(agent_mod.importlib, 'import_module',
+                              return_value=SimpleNamespace(update_weights_from_ipc=_ipc_asym)):
+                ok, msg = agent.update_weights_from_ipc(ipc_req)
+            assert not ok and 'manifest' in msg and not engram_loads
+
+            # 3. update_params deserialization failure on rank 1 while rank 0 has Engram -> no deadlock!
+            agent._dirty_weight_roles = set()
+            agent._clear_weight_round()
+            engram_loads.clear()
+            good_payload = base64.b64encode(pickle.dumps([('layers.1.engram.embed.weight', None)])).decode()
+            bad_payload = 'corrupted-base64!!!'
+            req = UpdateParamsRequest(serialized_named_tensors=[good_payload, bad_payload], finished=True)
+            with patch.object(agent_mod, 'ForkingPickler') as mock_fp:
+                if rank == 0:
+                    mock_fp.loads.return_value = [('layers.1.engram.embed.weight', (lambda *a: w_eng, [0] * 7))]
+                else:
+                    mock_fp.loads.side_effect = ValueError('bad rank 1 pickle')
+                with pytest.raises(Exception):
+                    agent.update_params(req)
+            assert not engram_loads
+    finally:
+        dist.destroy_process_group()
+
+
+def test_p1_s2_4_unfrozen_engram_ipc_asymmetric_buckets_and_update_params_preflight(tmp_path):
+    """P1-S2-4: Unfrozen Engram over rank-asymmetric IPC & failed update_params never deadlocks collectives."""
+    import torch.distributed as dist
+    import torch.multiprocessing as mp
+
+    if not dist.is_gloo_available():
+        pytest.skip('requires Gloo')
+    mp.spawn(
+        _exercise_p1_s2_4_unfrozen_engram_ipc_and_update_params,
+        args=((tmp_path / 'gloo_p1_s2_4').as_uri(),),
+        nprocs=2,
+    )

@@ -2824,6 +2824,7 @@ class BaseModelAgent:
         self._started_weight_roles = set()
         self._aborted_roles = set()
         self._weight_streams_drained = False
+        self._deferred_engram_embeds: list[tuple[str, torch.Tensor]] = []
 
     def _bind_weight_source(self, transport: str, group_name: str | None = None,
                             group_token: tuple[int, int] | None = None):
@@ -2914,7 +2915,14 @@ class BaseModelAgent:
         if before is not None and confirmed:
             self._rl_store_needs_commit = before or self.has_dirty_weight_update()
 
-    def _load_updated_weight_bucket(self, weights: list[tuple[str, torch.Tensor]], op_name: str, *, ipc_event=None):
+    def _load_updated_weight_bucket(
+        self,
+        weights: list[tuple[str, torch.Tensor]],
+        op_name: str,
+        *,
+        ipc_event=None,
+        record_manifest: bool = True,
+    ):
         """Load one externally supplied bucket into the target and draft
         models."""
         self._begin_rl_store_weight_update()
@@ -2955,7 +2963,7 @@ class BaseModelAgent:
                             self._target_weights_touched = True
                         else:
                             self._draft_weights_touched = True
-                if self._has_distributed_error_vote():
+                if record_manifest and self._has_distributed_error_vote():
                     if not hasattr(self, '_weight_manifests'):
                         self._weight_manifests = (WeightManifest(), WeightManifest())
                     self._weight_manifests[int(tag == 'draft')].extend(target, renamed)
@@ -3087,14 +3095,17 @@ class BaseModelAgent:
             self._abort_updated_models()
             raise
 
-    def _finalize_updated_modules(self):
-        """Finalize refreshed target and draft weights before graph reuse."""
-        model = self.patched_model.get_model() if self.patched_model is not None else None
-        spec_model = self.spec_agent.get_model()
+    def _select_updated_modules(self):
+        patched = getattr(self, 'patched_model', None)
+        model = patched.get_model() if patched is not None and hasattr(patched, 'get_model') else patched
+        spec_agent = getattr(self, 'spec_agent', None)
+        spec_model = spec_agent.get_model() if spec_agent is not None and hasattr(spec_agent, 'get_model') else None
         bundled = self._shares_target_weights()
         started = getattr(self, '_started_weight_roles', ())
-        frozen = (bundled and self.spec_agent.allows_frozen_weight_skip()
+        allow_skip = getattr(spec_agent, 'allows_frozen_weight_skip', None)
+        frozen = (bundled and callable(allow_skip) and allow_skip()
                   and 1 not in started and not getattr(self, '_draft_weights_touched', False))
+        targets = []
         for target in (model, spec_model):
             if target is None:
                 continue
@@ -3103,11 +3114,29 @@ class BaseModelAgent:
             if (bundled and target is model and 0 not in started and not self._touched_models()[0]
                     and getattr(model, '_weights_materialized', False) is True):
                 continue
+            targets.append(target)
+        return model, spec_model, bundled, targets
+
+    def _prepare_and_validate_updated_modules(self):
+        """Run pure-local begin + pair/completeness validation before cross-rank load voting."""
+        _, _, _, targets = self._select_updated_modules()
+        for target in targets:
             begin_upd = getattr(target, 'begin_weight_update', None)
             if begin_upd is not None:
                 begin_upd()
             # Validate transient pairs before the generic two-pass finalizer
-            # can refresh (or repack) child modules.
+            # can refresh (or repack) child modules or run TP collectives.
+            validate = getattr(target, 'validate_weight_update', None)
+            if validate is not None:
+                validate()
+
+    def _finalize_updated_modules(self):
+        """Finalize refreshed target and draft weights before graph reuse."""
+        model, spec_model, bundled, targets = self._select_updated_modules()
+        for target in targets:
+            begin_upd = getattr(target, 'begin_weight_update', None)
+            if begin_upd is not None:
+                begin_upd()
             validate = getattr(target, 'validate_weight_update', None)
             if validate is not None:
                 validate()
@@ -3191,6 +3220,14 @@ class BaseModelAgent:
                         name = ('target', 'draft')[role]
                         local_error = f'Missing {name} reload after a failed in-place update'
                         break
+            # Run pure-local begin + pair/completeness validation BEFORE Phase-1 voting so a
+            # rank-local validation error never splits TP finalize vs world error collectives.
+            if local_error is None:
+                try:
+                    self._prepare_and_validate_updated_modules()
+                except Exception as exc:
+                    local_exc = exc
+                    local_error = f'{type(exc).__name__}: {exc}'
             if self._has_distributed_error_vote():
                 error = self._gather_first_rank_error(local_error)
                 if error is not None:
