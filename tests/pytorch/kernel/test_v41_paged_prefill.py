@@ -17,9 +17,12 @@ from lmdeploy.pytorch.kernels.cuda import v4_sparse_indices as sparse
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 
 
-@pytest.fixture(params=['cpu', pytest.param('cuda', marks=cuda)])
+_KERNEL_DEVICES = ['cuda'] if torch.cuda.is_available() else ['cpu']
+
+
+@pytest.fixture(params=_KERNEL_DEVICES)
 def kernel_device(request):
-    """Exercise the actual Triton programs on CPU as well as native CUDA."""
+    """Exercise the actual Triton programs on CUDA when available, else CPU interpreter."""
     if request.param == 'cpu':
         request.getfixturevalue('cpu_interpreter')
     return request.param
@@ -27,6 +30,8 @@ def kernel_device(request):
 
 @pytest.fixture
 def cpu_interpreter(monkeypatch):
+    if torch.cuda.is_available():
+        pytest.skip('Triton CPU interpreter globally patches triton.language and conflicts with CUDA JIT')
     from triton.runtime.interpreter import InterpretedFunction
 
     for module, names in (
