@@ -46,6 +46,7 @@ class PDWorkerRuntime:
         """Register local cache pools and return the worker's transfer
         endpoint."""
         request = request.model_copy(update=dict(rank=self.rank))
+        self.remote_endpoints.pop(request.remote_engine_id, None)
         self.backend.p2p_initialize(request)
         for key, pool in enumerate(self.pools):
             if pool.nbytes:
@@ -55,12 +56,15 @@ class PDWorkerRuntime:
         self.local_endpoint = DistServeKVTransferEndpointInfo(
             protocol=request.protocol, endpoint_info=json.dumps(
                 self.backend.endpoint_info(request.remote_engine_id, request.protocol)),
-            version=2, cache_schema=self.schema, cache_pools=self.pool_infos)
+            version=2, cache_schema=self.schema, cache_pools=self.pool_infos,
+            tp_rank=self.tp_rank, engine_epoch=request.local_engine_config.engine_epoch)
         return self.local_endpoint
 
     def p2p_connect(self, remote_engine_id, endpoints):
         """Validate and connect to the peer endpoint for this attention TP
         rank."""
+        if len(endpoints) != self.attn_tp:
+            raise ValueError('PD needs one remote endpoint per attention TP rank.')
         remote = endpoints[self.tp_rank]
         validate_pd_peer(self.local_endpoint, remote)
         self.backend.p2p_connect(remote_engine_id, remote)
@@ -104,7 +108,7 @@ class PDWorkerRuntime:
             prepared = perf_counter()
             result = await self.backend.p2p_migrate(MigrationAssignment(
                 protocol=batch.protocol, remote_engine_id=receive.remote_engine_id, batch=plan,
-                transfer_id=handoff.transfer_id, deadline=receive.deadline))
+                transfer_id=handoff.transfer_id, remote_engine_epoch=handoff.engine_epoch, deadline=receive.deadline))
             logger.info('PD %s: %d segments, %d bytes, plan %.3f ms, transfer %.3f ms, %s',
                          handoff.transfer_id, sum(t.num_segments for t in plan), sum(t.length for t in plan),
                          (prepared - begin) * 1000, (perf_counter() - prepared) * 1000, result.status)

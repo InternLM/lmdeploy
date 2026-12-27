@@ -122,16 +122,23 @@ def test_dflash2_pd_worker_copies_rank_local_kv_and_state(dp, tp, pages, cached)
                for i, width in enumerate(widths)]
         dst = [torch.full((2, 5 * width, 3), -1, dtype=torch.int32) for width in widths]
         runtime.pool_infos = pools(dst)
-        runtime.local_endpoint = SimpleNamespace(cache_pools=runtime.pool_infos, cache_schema='schema')
+        runtime.local_endpoint = SimpleNamespace(cache_pools=runtime.pool_infos, cache_schema='schema',
+                                                 tp_rank=runtime.tp_rank)
         runtime.remote_endpoints = {}
         runtime.backend = SimpleNamespace(p2p_connect=Mock(), p2p_migrate=AsyncMock(
             return_value=PDTransferResult(transfer_id='x', status='completed')))
-        endpoints = [SimpleNamespace(version=2, cache_schema='schema', cache_pools=pools(src)) for _ in range(tp)]
+        endpoints = [SimpleNamespace(version=2, cache_schema='schema', cache_pools=pools(src), tp_rank=i)
+                     for i in range(tp)]
+        if tp > 1:
+            with pytest.raises(ValueError, match='rank mismatch'):
+                runtime.p2p_connect('p', endpoints[::-1])
+            runtime.backend.p2p_connect.assert_not_called()
         runtime.p2p_connect('p', endpoints)
         assert runtime.remote_endpoints['p'] is endpoints[rank % tp]
         result, = asyncio.run(runtime.migrate(batch))
         assert result.status == 'completed'
         tasks = runtime.backend.p2p_migrate.call_args.args[0].batch
+        assert runtime.backend.p2p_migrate.call_args.args[0].remote_engine_epoch == handoff.engine_epoch
         # Two rows per pool, two disjoint KV runs and two independent state slots.
         assert len(tasks) == (4 if cached else 12)
         for task in tasks:

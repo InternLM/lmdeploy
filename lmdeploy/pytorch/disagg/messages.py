@@ -81,6 +81,8 @@ class MigrationAssignment(BaseModel):
     remote_engine_id: str
     batch: list[AssignmentInstruct | PoolRunAssignment]
     transfer_id: str = ''
+    # Internal handoff identity. Legacy block-only transfers have no epoch.
+    remote_engine_epoch: str | None = None
     deadline: float = 0.0
 
 
