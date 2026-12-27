@@ -1910,3 +1910,43 @@ def test_v5_zero_room_drains_active_mixed_chunk_then_admits_exclusive():
                 admitted_excl = True
                 break
     assert drained and admitted_excl and not maker.mixed_chunks
+
+
+def test_dp_prefill_period_aligns_mixed_admission_and_bounds_deferral():
+    maker, _, _ = _maker(budget=16, max_batches=12, limit=256)
+    maker.config.dp_prefill_period = 4
+    _start(maker, 2)
+    seq = _add(maker, 99, 32)
+    maker.observe_dp_round(0)  # upcoming = 1
+
+    # Rounds 1, 2, 3 stay in pure decode; round 4 admits chunk 1 (16 tokens);
+    # rounds 5, 6, 7 stay in pure decode; round 8 finishes chunk 2 (16 tokens).
+    kinds = []
+    for _ in range(8):
+        batch = maker._make_forward_inputs(False)
+        inputs = batch['inputs']
+        kind = maker._forward_kind(inputs, batch['delta'])
+        kinds.append(kind)
+        _dispatch(maker, batch)
+        maker._last_forward_kind = kind
+        maker._record_dp_mixed_dispatch(inputs)
+    assert kinds == ['decode', 'decode', 'decode', 'mixed', 'decode', 'decode', 'decode', 'mixed']
+    assert seq in maker.running_seqs and not maker.mixed_chunks
+
+    # Anti-starvation bound: even if observed round never aligns to 0 mod period,
+    # deferral caps at dp_prefill_period rounds.
+    seq2 = _add(maker, 100, 16)
+    maker._deferred_prefill_rounds = 0
+    for step in range(5):
+        maker.observe_dp_round(0)  # always keeps upcoming == 1 (off-phase)
+        batch = maker._make_forward_inputs(False)
+        inputs = batch['inputs']
+        kind = maker._forward_kind(inputs, batch['delta'])
+        _dispatch(maker, batch)
+        maker._last_forward_kind = kind
+        maker._record_dp_mixed_dispatch(inputs)
+        if kind == 'mixed':
+            assert step == 4 and seq2 in maker.running_seqs
+            break
+    else:
+        pytest.fail('Mixed prefill starved beyond dp_prefill_period bound')

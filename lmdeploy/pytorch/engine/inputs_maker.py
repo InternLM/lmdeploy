@@ -577,6 +577,9 @@ class _ForwardInputsTask:
         if not compat_due and queue.deferred_waiter is None and maker._mixed_rounds >= max(1, cfg.prefill_interval - 1):
             queue.deferred_waiter = next((s for s in waiting if not mixed_prefill_eligible(s)), None)
         if not compat_due and queue.deferred_waiter is not None and not queue:
+            if live and maker._dp_mixed_phase_deferred():
+                self._try_decode()
+                return True
             self.result = self._schedule_prefill(priority_seq=queue.deferred_waiter)
             if self.result.running:
                 queue.deferred_waiter = None
@@ -599,7 +602,7 @@ class _ForwardInputsTask:
         if not all(map(mixed_prefill_eligible, live)):
             if not queue:
                 return False
-            if self.state.prefill or maker._last_forward_kind == 'decode':
+            if not maker._dp_mixed_phase_deferred() and (self.state.prefill or maker._last_forward_kind == 'decode'):
                 if self._drain_mixed_chunk():
                     return True
             self._try_decode()
@@ -691,6 +694,8 @@ class _ForwardInputsTask:
             maker._zero_budget_rounds += 1
             if room <= 0:
                 maker._mixed_rounds += 1
+            return 0, 0
+        if maker._dp_mixed_phase_deferred():
             return 0, 0
         maker._mixed_rounds += 1
         budget = compute_mixed_prefill_budget(
@@ -2074,6 +2079,14 @@ class InputsMakerAsync:
         else:
             self._next_dp_round = round_id + 1 + int(prefetched_running is not None)
 
+    def _dp_mixed_phase_deferred(self) -> bool:
+        """Align mixed P+D admissions across DP ranks onto shared periodic rounds."""
+        period = getattr(self.config, 'dp_prefill_period', 0)
+        upcoming = getattr(self, '_next_dp_round', None)
+        if period <= 1 or upcoming is None:
+            return False
+        return upcoming % period != 0 and self._deferred_prefill_rounds < period
+
     def protect_decode_turn(self) -> bool:
         """Keep a submitted prompt or prefix chunk from repeatedly displacing
         decode."""
@@ -2171,6 +2184,9 @@ class InputsMakerAsync:
         self._last_forward_kind = self._forward_kind(inputs, forward_inputs['delta'])
         if self._interleaved_prefill_enabled():
             self._record_interleaved_dispatch(inputs)
+        elif (getattr(self.config, 'dp_prefill_period', 0) > 1
+              and getattr(self.config, 'enable_mixed_prefill_decode', False)):
+            self._record_dp_mixed_dispatch(inputs)
         self.scheduler.tick()
         self.forward_inputs = forward_inputs
         if trace_batch is not None:
@@ -2178,6 +2194,18 @@ class InputsMakerAsync:
             # observer state to model workers.
             forward_inputs = dict(forward_inputs, prefill_trace=trace_batch)
         return forward_inputs, next_running
+
+    def _record_dp_mixed_dispatch(self, inputs: ModelInputs | None):
+        """Track shared DP schedule phase for periodic mixed-batch alignment."""
+        if self._last_forward_kind is None or (inputs is not None and inputs.is_dummy):
+            self._next_dp_round = None
+            return
+        if self._next_dp_round is not None:
+            self._next_dp_round += 1
+        if self._last_forward_kind == 'decode' and (self.scheduler.has_waiting() or bool(self.mixed_chunks)):
+            self._deferred_prefill_rounds += 1
+        else:
+            self._deferred_prefill_rounds = 0
 
     def _record_interleaved_dispatch(self, inputs: ModelInputs | None):
         """Charge real work only after the executor accepts the forward."""
@@ -2194,7 +2222,8 @@ class InputsMakerAsync:
             waiting = self.scheduler.has_waiting()
             if waiting:
                 self._decode_count += 1
-            if self.config.dp_prefill_period > 1 and (waiting or self.long_context_chunker.enabled()):
+            if self.config.dp_prefill_period > 1 and (
+                    waiting or self.long_context_chunker.enabled() or bool(self.mixed_chunks)):
                 self._deferred_prefill_rounds += 1
             else:
                 self._deferred_prefill_rounds = 0
