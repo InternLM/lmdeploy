@@ -1069,11 +1069,12 @@ def test_indexer_runner_decode_zero_sync_and_cuda_graph():
 
 @requires_sm90
 def test_can_use_shifted_mhc_5120():
-    assert SHIFTED_MHC_5120_MAX_TOKENS == 128
+    assert SHIFTED_MHC_5120_MAX_TOKENS == 192
     assert can_use_shifted_mhc_5120(1, 4, 5120, 20, torch.bfloat16, 'cuda')
     assert can_use_shifted_mhc_5120(128, 4, 5120, 20, torch.bfloat16, torch.device('cuda:0'))
     assert not can_use_shifted_mhc_5120(0, 4, 5120, 20, torch.bfloat16, 'cuda')
-    assert not can_use_shifted_mhc_5120(129, 4, 5120, 20, torch.bfloat16, 'cuda')
+    assert can_use_shifted_mhc_5120(192, 4, 5120, 20, torch.bfloat16, 'cuda')
+    assert not can_use_shifted_mhc_5120(193, 4, 5120, 20, torch.bfloat16, 'cuda')
     assert not can_use_shifted_mhc_5120(4, 2, 5120, 20, torch.bfloat16, 'cuda')
     assert not can_use_shifted_mhc_5120(4, 4, 4096, 20, torch.bfloat16, 'cuda')
     assert not can_use_shifted_mhc_5120(4, 4, 5120, 10, torch.bfloat16, 'cuda')
@@ -1083,7 +1084,7 @@ def test_can_use_shifted_mhc_5120():
 
 
 @requires_sm90
-@pytest.mark.parametrize('num_tokens', [1, 4, 8, 15, 16, 32, 64, 128])
+@pytest.mark.parametrize('num_tokens', [1, 4, 8, 15, 16, 32, 64, 128, 132, 192])
 def test_shifted_mhc_5120_parity(num_tokens: int):
     inputs = _make_mhc_inputs((1, num_tokens), seed=2000 + num_tokens)
     out, res, prev_pre, prev_post, prev_comb, fn, hc_scale, hc_base, nw = inputs
@@ -1188,7 +1189,7 @@ def test_warmup_and_tilelang_cache_bounded(monkeypatch: pytest.MonkeyPatch):
     cuda_cache_before = len(hc5120_mod._CUDA_EXT_CACHE)
     assert cuda_cache_before >= 1
 
-    m_values = (1, 2, 4, 7, 15, 16, 32, 64, 128)
+    m_values = (1, 2, 4, 7, 15, 16, 32, 64, 128, 132, 192)
     for layer_idx in range(80):
         m = m_values[layer_idx % len(m_values)]
         inputs = _make_mhc_inputs((1, m), seed=2300 + layer_idx)
@@ -1257,7 +1258,7 @@ def test_shifted_mhc_5120_backend_wrapper():
     assert not impl.supports_shifted_mhc_5120(res, nw.float())  # wrong dtype
     assert not impl.supports_shifted_mhc_5120(res, nw[:4096])  # wrong shape
     assert not impl.supports_shifted_mhc_5120(
-        torch.empty((1, 129, 4, 5120), dtype=torch.bfloat16, device='cuda'), nw)
+        torch.empty((1, 193, 4, 5120), dtype=torch.bfloat16, device='cuda'), nw)
     assert not impl.supports_shifted_mhc_5120(
         torch.empty((1, 8, 4, 4096), dtype=torch.bfloat16, device='cuda'),
         torch.ones(4096, dtype=torch.bfloat16, device='cuda'))
@@ -1271,7 +1272,7 @@ def test_shifted_mhc_5120_backend_wrapper():
 
 
 @requires_sm90
-@pytest.mark.parametrize('num_tokens', [4, 32])
+@pytest.mark.parametrize('num_tokens', [4, 32, 132, 192])
 def test_shifted_mhc_5120_cuda_graph_zero_sync(num_tokens: int):
     warmup_shifted_mhc_5120('cuda', rms_norm_eps=1e-20, hc_eps=1e-6)
     out, res, prev_pre, prev_post, prev_comb, fn, hc_scale, hc_base, nw = _make_mhc_inputs(

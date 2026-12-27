@@ -1539,9 +1539,9 @@ class TestDeepseekV41C8cPerfAndCudaGraph:
             # 4 layers with Engram on L1: 4 attn->ffn + 3 ffn->attn - 1 (L0->L1 Engram) = 6 interior boundaries.
             _compare_run([7], is_decoding=True, expected_fused=6)  # tile_n=2
             _compare_run(list(range(1, 17)), is_decoding=False, expected_fused=6)  # tile_n=6
-            # M > 128 skips shifted_mhc_post_proj_norm while keeping l0_hc_mixes (allow tiny top-k tie drift).
+            # The shifted kernel also covers internal checkpoint tails above 128 rows.
             toks_129 = [i % 200 + 3 for i in range(129)]
-            _compare_run(toks_129, is_decoding=False, expected_fused=0, min_cos=0.995, max_abs_tol=0.05)
+            _compare_run(toks_129, is_decoding=False, expected_fused=6, min_cos=0.995, max_abs_tol=0.05)
             # Without l0_hc_mixes or hc_mixes_prefill splits, M > 128 mHC matches deterministic 7-kernel bitwise.
             saved_l0_sum = model._l0_hc_attn_fn_sum
             saved_hc_splits = [(ly._hc_attn_fn_hi, ly._hc_ffn_fn_hi) for ly in model.layers]
@@ -1654,7 +1654,7 @@ class TestDeepseekV41C8cPerfAndCudaGraph:
                 return res
 
             def _spy_fwd(self_eng, *args, **kwargs):
-                if kwargs.get('prefetched') is not None:
+                if kwargs.get('prefetched') is not None or kwargs.get('prefetched_kv') is not None:
                     fwd_had_pf.append(self_eng.layer_id)
                 return orig_fwd(self_eng, *args, **kwargs)
 
@@ -1718,9 +1718,11 @@ class TestDeepseekV41C8cPerfAndCudaGraph:
                 assert torch.equal(out_l_pf['hidden_states'], out_l_in['hidden_states'])
                 assert torch.equal(out_l_pf['all_routed_experts'], out_l_in['all_routed_experts'])
 
-                # has_uva=False (LMDEPLOY_ENGRAM_CPU_UVA=0) still disables prefetch cleanly.
+                # Pinned DMA runs on a background worker for large eager prefill only.
                 monkeypatch.setattr(type(model.layers[1].engram.store), 'has_uva', property(lambda _self: False))
-                assert model._can_prefetch_engram(model.layers[1], 1025, False, False) is False
+                assert model._can_prefetch_engram(model.layers[1], 1025, False, False)
+                assert not model._can_prefetch_engram(model.layers[1], 1025, False, True)
+                assert not model._can_prefetch_engram(model.layers[1], 8, True, False)
         finally:
             _close_model_engram_tables(model)
 
@@ -2715,6 +2717,13 @@ class TestDeepseekV41C8dPerf:
             model.load_external_weights(str(ckpt_dir), device=device)
             assert model.layers[0]._hc_attn_fn_hi is not None
             assert model.layers[1]._hc_ffn_fn_lo is not None
+            for layer in model.layers:
+                for kind in ('attn', 'ffn'):
+                    packed = getattr(layer, f'_hc_{kind}_fn_hilo')
+                    hi, lo = packed.chunk(2)
+                    assert packed.shape == (48, 20480) and packed.is_contiguous()
+                    assert hi.data_ptr() == getattr(layer, f'_hc_{kind}_fn_hi').data_ptr()
+                    assert lo.data_ptr() == getattr(layer, f'_hc_{kind}_fn_lo').data_ptr()
             counts = {'prefill': 0, 'decode_fused': 0}
             orig_prefill = v41_model_mod.hc_mixes_prefill
             orig_fused = v41_model_mod.shifted_mhc_post_proj_norm
@@ -3423,9 +3432,38 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
 
         # Baseline normal prefill enables replay.
         assert model._build_decoder_replay_plan(_ctx(), meta, slot, 1) is not None
-        # Both final and non-final chunks enable replay (preserving W=128 SWA ring buffers).
+        # Non-final chunks may suppress decoder SWA only with a safe final tail.
         assert model._build_decoder_replay_plan(_ctx(is_chunk=True, is_last_chunk=True), meta, slot, 1) is not None
-        assert model._build_decoder_replay_plan(_ctx(is_chunk=True, is_last_chunk=False), meta, slot, 1) is not None
+        ctx = _ctx(is_chunk=True, is_last_chunk=False)
+        monkeypatch.setenv('LMDEPLOY_V41_NONFINAL_CUT_PLACEHOLDER', '1')
+        for remaining, safe, keep in ((None, None, 128), (128, None, 1), ([64], None, 128),
+                                      (129, False, 128), (None, True, 1)):
+            ctx.remaining_prompt_tokens = remaining
+            ctx.is_nonfinal_with_safe_tail = safe
+            plan = model._build_decoder_replay_plan(ctx, meta, slot, 1)
+            assert plan.rows.tolist() == list(range(256 - keep, 256))
+            assert plan.replay_meta.q_seqlens.tolist() == [keep]
+            assert plan.replay_meta.prefill_window.slot.tolist() == ([-1] if keep == 1 else [0] * keep)
+        save_plan = model._build_decoder_replay_plan(ctx, meta, slot, 1, save_offsets=torch.tensor([256]))
+        assert save_plan.rows.numel() == 128
+        ctx.is_nonfinal_with_safe_tail = None
+        ctx.remaining_prompt_tokens = [128, 64]
+        assert not model._nonfinal_placeholder(ctx, None, 256, 128, 2)
+        ctx.remaining_prompt_tokens = None
+        assert model._nonfinal_placeholder(ctx, None, 2048, 128, 1)
+        assert not model._nonfinal_placeholder(ctx, None, 2047, 128, 1)
+        assert not model._nonfinal_placeholder(ctx, None, 20480, 128, 2)
+        ctx.cache_config.enable_prefix_caching = True
+        assert not model._nonfinal_placeholder(ctx, None, 20480, 128, 1)
+        ctx.cache_config.prefill_save_last_only = True
+        assert model._nonfinal_placeholder(ctx, None, 20480, 128, 1)
+        ctx.cache_config.prefill_save_last_only = False
+        for policy in ('hot_swa_plus_bounded_replay', 'always_bounded_replay'):
+            ctx.cache_config.swa_recovery_policy = policy
+            assert model._nonfinal_placeholder(ctx, None, 20480, 128, 1)
+        monkeypatch.setenv('LMDEPLOY_V41_NONFINAL_CUT_PLACEHOLDER', '0')
+        assert not model._nonfinal_placeholder(ctx, None, 20480, 128, 1)
+        assert model._build_decoder_replay_plan(ctx, meta, slot, 1).rows.numel() == 128
         # Prefix caching enables replay; Mooncake Store still disables replay.
         assert model._build_decoder_replay_plan(_ctx(enable_prefix_caching=True), meta, slot, 1) is not None
         mc = SimpleNamespace(kv_connector='MooncakeStoreConnector')
@@ -4686,6 +4724,9 @@ class TestDeepseekV41TurboHotfixes:
         cfg_tp8 = _make_engram_v41_config(hidden_size=256, hc_sinkhorn_iters=5, engram_layer_ids=[1])
         cfg_tp8.num_attention_heads = 64
         cfg_tp8.text_config.num_attention_heads = 64
+        if not HAS_CUDA:
+            # Exercise communication policy on CPU without probing the host GPU.
+            monkeypatch.setattr('lmdeploy.pytorch.config.is_bf16_supported', lambda device: device == 'auto')
         dc_e2e = DistConfig(tp=8, dp=1, ep=1)
         ModelConfig.from_hf_config(cfg_tp8, dist_config=dc_e2e)
         assert getattr(dc_e2e, '_v41_auto_flashinfer_allreduce', False) is True
@@ -4756,7 +4797,7 @@ class TestDeepseekV41TurboHotfixes:
         # P0-3 / Wave-3: default envs for replay (ON), replay CG (ON, guarded for NCCL TP>1), warmup_max_len=262144.
         assert envs.v41_decoder_replay is True or 'LMDEPLOY_V41_DECODER_REPLAY' in os.environ
         assert envs.v41_decoder_replay_cudagraph is True or 'LMDEPLOY_V41_DECODER_REPLAY_CUDAGRAPH' in os.environ
-        assert v41_model_mod._V41_REPLAY_TAIL_GRAPH_MAX_ENTRIES == 16
+        assert v41_model_mod._V41_REPLAY_TAIL_GRAPH_MAX_ENTRIES == 24
         assert v41_model_mod._V41_REPLAY_TAIL_GRAPH_MAX_KV_SEQLEN == 65536
         assert envs.v41_cudagraph_warmup_max_len == 262144 or 'LMDEPLOY_V41_CUDAGRAPH_WARMUP_MAX_LEN' in os.environ
         if engram_mod.triton is not None:
@@ -4817,8 +4858,14 @@ class TestDeepseekV41TurboHotfixes:
             lambda dev: called.append('router'),
             raising=False,
         )
+        monkeypatch.setattr(
+            v41_model_mod._v41_indexer_mod, 'warmup_v41_indexer_prefill',
+            lambda dev, heads: called.append(f'indexer:{heads}'))
+        if not HAS_CUDA:
+            monkeypatch.setattr(model, '_has_r2_layers', False)  # C2 warmup allocates real CUDA tensors.
         model.warmup_kernels(torch.device('cuda:0'))
-        assert called == [f'attn:({model.layers[0].attn.n_local_heads},)', 'router']
+        assert called == [f'attn:({model.layers[0].attn.n_local_heads},)', f'indexer:{model.args.index_n_heads}',
+                          'router']
 
         # P1: StepContext cached ones & arange & non-cloning decode position_ids.
         inp = ModelInputs(
@@ -4907,7 +4954,7 @@ class TestDeepseekV41TurboHotfixes:
         all_toks = [(i * 17) % 240 + 3 for i in range(300)]
         blocks = list(range(1, 7))
 
-        def _run_chunk(st, bc, toks, start_pos, state_id, *, is_chunk, is_last_chunk, enable_pc):
+        def _run_chunk(st, bc, toks, start_pos, state_id, *, is_chunk, is_last_chunk, enable_pc, remaining=44):
             q_len = len(toks)
             kv_len = start_pos + q_len
             ctx, kw = _make_batch_step(
@@ -4917,6 +4964,7 @@ class TestDeepseekV41TurboHotfixes:
             ctx.is_chunk = is_chunk
             ctx.is_first_chunk = start_pos == 0
             ctx.is_last_chunk = is_last_chunk
+            ctx.remaining_prompt_tokens = remaining
             ctx.cache_config.enable_prefix_caching = enable_pc
             with torch.inference_mode(), ctx_mgr.context(ctx):
                 return model(**kw)
@@ -4932,6 +4980,23 @@ class TestDeepseekV41TurboHotfixes:
         monkeypatch.setattr(envs, 'v41_decoder_replay', True)
         monkeypatch.setattr(envs, 'v41_decoder_replay_min_dropped', 64)
         h_c1 = _run_chunk(st_on, bc_on, all_toks[:256], 0, 1, is_chunk=True, is_last_chunk=False, enable_pc=True)
+        # Both 44 and 64 remaining need the SWA tail. With 128 remaining only a placeholder survives.
+        monkeypatch.setenv('LMDEPLOY_V41_NONFINAL_CUT_PLACEHOLDER', '1')
+        for remaining, keep in ((128, 1), (64, 128)):
+            st_safe, bc_safe = alloc(model, cfg, device, num_blocks=10, num_slots=3)
+            cut = model._decoder_replay_cut
+            windows = st_safe._data['v41_window_kv_fp8'][cut:].view(torch.uint8)
+            windows.fill_(0x5a)
+            hs = _run_chunk(st_safe, bc_safe, all_toks[:256], 0, 1, is_chunk=True, is_last_chunk=False,
+                            enable_pc=True, remaining=remaining)
+            assert not hs[0, :-keep].any() and hs[0, -keep:].isfinite().all()
+            assert hs[0, -keep:].abs().sum(-1).gt(0).all()
+            if keep == 1:
+                assert (windows == 0x5a).all()
+            else:
+                assert (windows[:, 1] != 0x5a).flatten(1).any(1).all()
+            for name in ('v41_compressed_kv_r1_fp8', 'v41_index_kv_r1'):
+                assert torch.equal(bc_safe[name].view(torch.uint8), bc_on[name].view(torch.uint8))
         # Non-final chunk activated replay (first 128 tokens trimmed to 0).
         assert (h_c1[0, :128] == 0).all()
 
@@ -5736,3 +5801,377 @@ class TestDeepseekV41Wave3InternalCheckpoint:
                 ), f'CG replay widened internal window mismatch at layer {lid}'
             assert h_cg.shape == (1, turn1_end, cfg.hidden_size)
             model._clear_replay_tail_graphs()
+
+
+def test_replay_bucket_preserves_live_lengths_and_branch_boundaries():
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.backends.cuda.attention.v41 import V41AttentionMetadata
+    from lmdeploy.pytorch.models.deepseek_v41.model import DeepseekV41ForCausalLM, V41SharedStepState
+
+    model = SimpleNamespace(args=SimpleNamespace(
+        window_size=128, index_topk=512, candidate_topk_blocks=2048, candidate_block_size=8))
+    keys = {}
+    shared = V41SharedStepState(main_kv=torch.empty(1), index_k=torch.empty(1))
+    for length, expected in ((512, 512), (513, 2048), (4096, 4096), (4100, 8704), (8182, 8704), (8192, 8704),
+                             (8196, 8704), (8704, 8704), (8705, 16384), (16384, 16384), (16385, 32767),
+                             (32768, 33280), (33280, 33280), (33281, 65536)):
+        pages = (length + 63) // 64
+        kv = torch.tensor([length])
+        q = torch.tensor([128])
+        raw = V41AttentionMetadata(
+            is_decoding=False, block_offsets=torch.arange(pages, dtype=torch.int32).view(1, -1),
+            kv_seqlens=kv, q_seqlens=q, max_q_seqlen=128, max_kv_seqlen=length,
+            cu_q_seqlens=torch.tensor([0, 128], dtype=torch.int32), block_size=64,
+            sum_kv_seqlen=length, start_pos=kv - q)
+        meta = V41AttentionMetadata.build_replay(raw, q, kv - q, torch.tensor([0]),
+                                                max_q_seqlen=128, sum_uncompressed_kv=128)
+        padded = DeepseekV41ForCausalLM._bucket_replay_meta(model, meta)
+        assert padded.sum_kv_seqlen == padded.max_kv_seqlen == expected
+        assert meta.max_kv_seqlen == length and padded.kv_seqlens is kv
+        assert padded.block_offsets.shape == (1, (expected + 63) // 64)
+        assert not padded.block_offsets[:, pages:].any()
+        r1 = padded.get_ratio_meta(1)
+        assert r1.prefill.flat_kv_lens.item() == length + 128
+        assert r1.prefill.total_flat_kv_tokens == r1.prefill.max_flat_kv_len == expected + 128
+        assert r1.index_score_meta.max_k_seqlen == expected
+        assert r1.index_score_meta.topk_seqlens[-1] == length
+        assert r1.index_score_meta.block_offsets.size(1) == padded.block_offsets.size(1)
+        key = DeepseekV41ForCausalLM._build_replay_tail_graph_key(
+            cut=20, h=torch.empty((1, 128, 4, 1)), v41_meta=padded, shared_state=shared,
+            aux_layers=(), use_fused_mhc=True)
+        assert key is not None and keys.setdefault(expected, key) == key
+    assert len(set(keys.values())) == len(keys)
+
+
+@pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
+def test_replay_bucket_graph_reuse_eager_parity(monkeypatch):
+    from lmdeploy.pytorch import envs
+
+    device = torch.device('cuda')
+    cfg = _make_engram_v41_config(hidden_size=256, hc_sinkhorn_iters=5, engram_layer_ids=[])
+    for config in (cfg, cfg.text_config):
+        config.index_n_heads = 32
+        config.index_topk = 512
+        config.candidate_topk_blocks = 2048
+        config.candidate_block_size = 8
+    helper = TestDeepseekV41TinyForward()
+    model, mgr = helper._init_deterministic_tiny_model(
+        cfg, device, enable_return_routed_experts=False, weight_std=0.02, expert_scale_exp=118)
+    monkeypatch.setattr(envs, 'v41_decoder_replay', True)
+    monkeypatch.setattr(envs, 'v41_decoder_replay_min_dropped', 64)
+    state, caches = helper._allocate_caches(model, cfg, device, num_blocks=132, num_slots=2)
+
+    def run(length, graph):
+        monkeypatch.setattr(envs, 'v41_decoder_replay_cudagraph', graph)
+        ctx, inputs = _make_batch_step(
+            [(i + length) % 240 + 3 for i in range(256)], [256], [length], [0],
+            [list(range(1, 1 + math.ceil(length / 64)))], state, caches, device,
+            is_decoding=False, num_gpu_blocks=132)
+        with torch.inference_mode(), mgr.context(ctx):
+            return model(**inputs)
+
+    # Exercise startup capture, including the wider dummy page table and masked slot.
+    monkeypatch.setattr(envs, 'v41_decoder_replay_cudagraph', True)
+    model._prepare_replay_graphs = True
+    ctx, inputs = _make_batch_step(
+        [9] * 1536, [1536], [1536], [-1], [[0] * 1536], state, caches, device,
+        is_decoding=False, num_gpu_blocks=132)
+    ctx.is_dummy = True
+    with torch.inference_mode(), mgr.context(ctx):
+        model(**inputs)
+    graphs = dict(model._replay_tail_graphs)
+    assert len(graphs) == 8
+    assert {(k[2].q, k[2].kv) for k in graphs} == {
+        (128, 8704), (128, 16384), (1, 32767),
+        (192, 8704), (192, 16384), (192, 32767), (192, 33280), (192, 65536),
+    }
+
+    def reset():
+        for buf in caches.values():
+            buf.zero_()
+        state._data['v41_window_kv_fp8'].zero_()
+        for val in state._data['v41_compress_state_r2'].values():
+            val.zero_()
+
+    def window_values(slot=0):
+        from lmdeploy.pytorch.kernels.cuda.v4_pack_window import _split_pack_window_views
+
+        window = state._data['v41_window_kv_fp8'][:, slot].contiguous()
+        nope, rope, scales, _ = _split_pack_window_views(window, 448, 64, 7)
+        values = nope.float() * torch.exp2(scales.float() - 127).repeat_interleave(64, -1)
+        return torch.cat((values, rope.float()), dim=-1)
+
+    for length in (8192, 4100, 8182, 8196):
+        reset()
+        expected = run(length, False)
+        expected_window = window_values()
+        reset()
+        got = run(length, True)
+        # FlashMLA / parallel top-k also varies across repeated eager executions.
+        assert F.cosine_similarity(got.float().flatten(), expected.float().flatten(), dim=0) > 0.999
+        assert (got.float() - expected.float()).abs().max() <= 2e-2
+        windows = window_values()
+        assert F.cosine_similarity(windows.flatten(1), expected_window.flatten(1), dim=1).min() > 0.999
+        if length == 4100:
+            entry = next(e for k, e in graphs.items() if k[2].q == 128 and k[2].kv == 8704)
+            for name in ('block_offsets', 'r1_idx_block_offsets'):
+                assert not entry.inputs[name][:, math.ceil(length / 64):].any()
+        assert all(model._replay_tail_graphs[k] is v for k, v in graphs.items())
+    checkpoint = next(e for k, e in graphs.items() if k[2].q == 192 and k[2].kv == 8704)
+    ptrs = {k: v.data_ptr() for k, v in checkpoint.inputs.items()}
+
+    def internal(kept, graph):
+        monkeypatch.setattr(envs, 'v41_decoder_replay_cudagraph', graph)
+        q = 128 + kept
+        length = 7936 + q
+        ctx, inputs = _make_batch_step(
+            [(i + kept) % 240 + 3 for i in range(q)], [q], [length], [0],
+            [list(range(1, 1 + math.ceil(length / 64)))], state, caches, device,
+            is_decoding=False, num_gpu_blocks=132)
+        ctx.cache_config.enable_prefix_caching = True
+        ctx.state_save_dst_slots = torch.tensor([1], device=device)
+        ctx.state_save_offsets = torch.tensor([256], device=device)
+        with torch.inference_mode(), mgr.context(ctx):
+            return model(**inputs)
+
+    for kept in (132, 148, 171, 192, 132):
+        reset()
+        expected = internal(kept, False)
+        windows = [window_values(i) for i in range(2)]
+        reset()
+        got = internal(kept, True)
+        assert checkpoint.inputs['q_seqlens'].tolist() == [kept, 192 - kept]
+        assert checkpoint.inputs['safe_state_ids'].tolist() == [0, -1]
+        assert (checkpoint.inputs['int_save_slot'][kept:] == -1).all()
+        assert (checkpoint.inputs['pw_slot'][kept:] == -1).all()
+        assert not got[:, :-kept].any()
+        assert (got.float() - expected.float()).abs().max() <= 2e-2
+        assert F.cosine_similarity(got.flatten().float(), expected.flatten().float(), dim=0) > 0.999
+        for slot, ref in enumerate(windows):
+            assert ref.flatten(1).norm(dim=1).min() > 0
+            assert F.cosine_similarity(window_values(slot).flatten(1), ref.flatten(1), dim=1).min() > 0.999
+        assert ptrs == {k: v.data_ptr() for k, v in checkpoint.inputs.items()}
+    assert len(model._replay_tail_graphs) == len(graphs)
+    assert all(model._replay_tail_graphs[k] is v for k, v in graphs.items())
+
+
+def test_checkpoint_bucket_dynamic_rows_and_inplace_refresh():
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.backends.cuda.attention.v41 import V41AttentionMetadata
+    from lmdeploy.pytorch.models.deepseek_v41.model import (
+        _replay_meta_inputs,
+        _static_replay_meta,
+        _V41ReplayBucket,
+    )
+
+    args = SimpleNamespace(index_topk=512, window_size=128, candidate_topk_blocks=2048, candidate_block_size=8)
+    buffers = None
+    for q, kv in ((132, 8196), (148, 8704), (171, 4100), (191, 8255), (192, 8192), (129, 8193)):
+        length = torch.tensor([kv], dtype=torch.int32)
+        kept = torch.tensor([q], dtype=torch.int32)
+        pages = (kv + 63) // 64
+        raw = V41AttentionMetadata(
+            is_decoding=False, block_offsets=torch.arange(1, pages + 1, dtype=torch.int32).view(1, -1),
+            cu_q_seqlens=torch.tensor([0, q], dtype=torch.int32), q_seqlens=kept, kv_seqlens=length,
+            max_kv_seqlen=kv, max_q_seqlen=q, sum_kv_seqlen=kv, block_size=64, start_pos=length - kept)
+        meta = V41AttentionMetadata.build_replay(raw, kept, length - kept, torch.tensor([3]),
+                                                 max_q_seqlen=q, sum_uncompressed_kv=q)
+        bucket = _V41ReplayBucket.select(args, meta)
+        assert bucket == (8704, 192, True)
+        live = _replay_meta_inputs(meta)
+        live.update(h=torch.full((1, q, 4, 16), 3.), safe_state_ids=torch.tensor([3]),
+                    pre_mix=torch.ones(1, q, 4), pre_attn_in=torch.ones(1, q, 16),
+                    cos_c=torch.ones(q, 32), int_save_slot=torch.full((q,), 4), int_save_pos=torch.arange(q))
+        if buffers is None:
+            buffers = bucket.copy_inputs(live, kv)
+            ptrs = {k: t.data_ptr() for k, t in buffers.items()}
+            padded = _static_replay_meta(meta, buffers, bucket)
+        else:
+            bucket.copy_inputs(live, kv, buffers)
+            assert {k: t.data_ptr() for k, t in buffers.items()} == ptrs
+        pad = 192 - q
+        assert padded.q_seqlens.tolist() == [q, pad]
+        assert padded.kv_seqlens.tolist() == [kv, pad]
+        assert padded.start_pos.tolist() == padded.kv_floor.tolist() == [kv - q, 0]
+        assert padded.cu_q_seqlens.tolist() == [0, q, 192]
+        assert padded.cu_seqlens_k.tolist() == [0, kv, kv + pad]
+        assert padded.max_q_seqlen == padded.sum_q_seqlen == 192
+        assert padded.sum_kv_seqlen == 8704 + 64
+        assert padded.block_offsets.shape == (2, 136)
+        assert padded.block_offsets[1, 0] == 1 and not padded.block_offsets[:, pages:].any()
+        assert padded.prefill_shared.uncompressed_kv_lens.tolist() == [q, pad]
+        assert padded.prefill_shared.token_seq.tolist() == [0] * q + [1] * pad
+        assert padded.prefill_shared.token_pos.tolist() == list(range(q)) + list(range(pad))
+        flat = padded.get_ratio_meta(1).prefill
+        assert flat.flat_kv_lens.tolist() == [kv + q, 2 * pad]
+        assert flat.cu_seqlens_k.tolist() == [0, kv + q, kv + q + 2 * pad]
+        assert flat.max_flat_kv_len == 8704 + 192 and flat.total_flat_kv_tokens == 8704 + 256
+        idx = padded.get_ratio_meta(1).index_score_meta
+        assert idx.block_offsets.shape == (192, 136)
+        assert not idx.block_offsets[:, pages:].any()
+        assert idx.topk_seqlens.tolist() == list(range(kv - q + 1, kv + 1)) + [0] * pad
+        assert (idx.context_lens[q:] == 1).all()
+        assert buffers['safe_state_ids'].tolist() == [3, -1]
+        for key in ('pw_slot', 'pw_ring_pos', 'int_save_slot', 'int_save_pos'):
+            assert (buffers[key][q:] == -1).all()
+        for key in ('h', 'pre_mix', 'pre_attn_in'):
+            assert torch.equal(buffers[key][:, :q], live[key]) and not buffers[key][:, q:].any()
+        assert not buffers['cos_c'][q:].any()
+
+
+def _exercise_sp_gloo(rank):
+    """Compare real TP2 collectives with replicated computation, including non-uniform tail owners."""
+    import os
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from lmdeploy.pytorch.config import TPMode
+    from lmdeploy.pytorch.models.deepseek_v41.engram import EngramLayout, V41Engram
+    from lmdeploy.pytorch.models.deepseek_v41.model import DeepseekV41ForCausalLM, V41MoE
+
+    group = dist.group.WORLD
+    torch.manual_seed(402)
+    layout = EngramLayout(2, (1,), (32,), (((32,),),), 1, 32)
+    eng = V41Engram(1, 0, layout, 16, 4, dtype=torch.float32, device='cpu', placement='cpu')
+    eng.wkv = torch.nn.Linear(32, 80, bias=False)
+    eng.store.set_tables(torch.randint(0, 64, (32, 32), dtype=torch.uint8),
+                         torch.full((32, 1), 125, dtype=torch.uint8), 0, 32)
+
+    def gate(x, mask, *, ids_dtype, **kwargs):
+        return x[:, :2].contiguous(), (mask[:, None].int() + torch.arange(2)).to(ids_dtype)
+
+    class Experts:
+        tp_group = group
+
+        def __call__(self, x, weights, ids, shared_out, all_reduce=True):
+            assert ids.dtype == moe._gate_ids_dtype
+            out = shared_out + (rank + 1) * x * (weights * ids).sum(-1, keepdim=True)
+            if all_reduce:
+                dist.all_reduce(out)
+            return out
+
+    moe = SimpleNamespace(dim=16, gate=gate, _gate_ids_dtype=torch.int32, layer_id=0, _fuse_shared_ar=True,
+                          shared_experts=lambda x: x * (rank + 2), experts=Experts())
+    wo = SimpleNamespace(tp_group=group, all_reduce=True, tp_mode=TPMode.DEFAULT,
+                         lora_adapters={}, tp_reduce_dtype=None)
+    attn = SimpleNamespace(wo_b=wo, is_kv_source=False, is_index_source=False, wq_a_wkv=lambda x: x[..., :8] * 2)
+    layer = SimpleNamespace(attn=attn, ffn=moe, engram=None)
+    model = SimpleNamespace(layers=[layer, layer], enable_deterministic=False, _any_rank_return_routed_experts=False)
+    for tokens in (12, 13):
+        x = torch.randn(1, tokens, 4, 16)
+        ids = torch.arange(tokens)[:, None]
+        mask = torch.arange(tokens) % 2 == 1
+        for use_engram in (False, True):
+            layer.engram = eng if use_engram else None
+            for cut in (None, 1):
+                # Only substitute the hardware check. Tensor operations and collectives run on Gloo.
+                device_check = SimpleNamespace(is_cuda=True, size=x.size)
+                with patch.object(torch.cuda, 'is_current_stream_capturing', return_value=False):
+                    args = (model, None, SimpleNamespace(is_decoding=False), device_check, cut, (), None, False, False)
+                    os.environ['LMDEPLOY_V41_PREFILL_SP_MIN_TOKENS'] = '0'
+                    assert DeepseekV41ForCausalLM._prefill_sp(*args) is None
+                    os.environ['LMDEPLOY_V41_PREFILL_SP_MIN_TOKENS'] = '8'
+                    sp = DeepseekV41ForCausalLM._prefill_sp(*args)
+                    assert sp is not None
+                local = sp.shard(x[0])[None]
+                full = x
+                if use_engram:
+                    full = eng(x, ids)
+                    local = eng(local, sp.shard(ids))
+                for source in (False, True):
+                    attn.is_index_source = source
+                    x_full, qkv = sp.project_attention(attn, local.mean(2))
+                    torch.testing.assert_close(qkv, attn.wq_a_wkv(full.mean(2)))
+                    if source:
+                        torch.testing.assert_close(x_full, full.mean(2))
+                moe._gate_ids_dtype = torch.int32 if cut else torch.int64
+                expected = V41MoE.forward(moe, full.mean(2), image_mask=mask)
+                got = V41MoE.forward(moe, local.mean(2), image_mask=sp.shard(mask), sp=sp)
+                if cut:
+                    rows = torch.tensor([tokens - 1, 1, tokens // 2, tokens - 2])
+                    torch.testing.assert_close(sp.replay_rows(local, rows), full[:, rows])
+                    torch.testing.assert_close(sp.replay_rows(got, rows), expected[:, rows])
+                else:
+                    torch.testing.assert_close(sp.gather(got[0]), expected[0])
+
+
+def _sp_tp2_worker(rank, rendezvous, backend, path):
+    import os
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from lmdeploy.pytorch.config import DistConfig
+    from lmdeploy.pytorch.distributed import DistContext, DistGroup, get_dist_manager
+
+    if backend == 'nccl':
+        torch.cuda.set_device(rank)
+    dist.init_process_group(backend, init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=180))
+    try:
+        cpu = dist.new_group(backend='gloo') if backend == 'nccl' else dist.group.WORLD
+        tp = DistGroup(rank=rank, gpu_group=dist.group.WORLD, cpu_group=cpu)
+        ctx = DistContext(rank=rank, tp_group=tp, attn_tp_group=tp, moe_tp_group=tp, mlp_tp_group=tp,
+                          dcp_group=DistGroup(), cpu_group=cpu, dist_config=DistConfig(tp=2))
+        with get_dist_manager().context(ctx), torch.no_grad():
+            if backend == 'gloo':
+                _exercise_sp_gloo(rank)
+                return
+            from lmdeploy.pytorch import envs
+
+            envs.v41_decoder_replay_cudagraph = False
+            envs.v41_decoder_replay_min_dropped = 1
+            envs.v41_moe_backend = 'triton'
+            os.environ['LMDEPLOY_V41_MOE_BACKEND'] = 'triton'
+            os.environ['LMDEPLOY_ENGRAM_PLACEMENT'] = 'cpu'
+            device = torch.device('cuda', rank)
+            helper = TestDeepseekV41TinyForward()
+            for use_engram in (False, True):
+                cfg = _make_engram_v41_config(engram_layer_ids=[1] if use_engram else [])
+                cfg.text_config.moe_intermediate_size = 256
+                model, mgr = helper._init_deterministic_tiny_model(
+                    cfg, device, enable_return_routed_experts=False, weight_std=.01, expert_scale_exp=116)
+                if use_engram:
+                    _load_model_engram_tables(model, path, path / 'shm', device)
+                try:
+                    for layer in model.layers:
+                        layer.ffn.gate.bias[0] = 10.
+                    observed = []
+                    model.layers[0].ffn.gate.register_forward_pre_hook(
+                        lambda module, inputs: observed.append(inputs[0].size(0)))
+                    for n, replay in ((12, False), (13, False), (260, True), (261, True)):
+                        envs.v41_decoder_replay = replay
+                        outputs = []
+                        for threshold in ('0', '8'):
+                            os.environ['LMDEPLOY_V41_PREFILL_SP_MIN_TOKENS'] = threshold
+                            state, caches = helper._allocate_caches(model, cfg, device, num_blocks=8, num_slots=2)
+                            step, inputs = _make_batch_step(
+                                [i % 200 + 3 for i in range(n)], [n], [n], [0], [list(range(1, 6))],
+                                state, caches, device, is_decoding=False)
+                            with mgr.context(step), torch.inference_mode():
+                                outputs.append(model(**inputs))
+                        assert observed[-2:] == [n, (n + 1) // 2]
+                        ref, got = outputs
+                        if replay:
+                            assert not got[:, :-128].any() and got[:, -128:].abs().sum() > 0
+                        assert F.cosine_similarity(got.float().flatten(), ref.float().flatten(), dim=0) > 0.999
+                        assert (got.float() - ref.float()).abs().max() <= 2e-2
+                finally:
+                    _close_model_engram_tables(model)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize('backend', ['gloo', 'nccl'])
+def test_v41_prefill_sp_tp2(tmp_path, backend):
+    if not torch.distributed.is_gloo_available():
+        pytest.skip('Gloo required')
+    if backend == 'nccl':
+        if torch.cuda.device_count() < 2 or not torch.distributed.is_nccl_available():
+            pytest.skip('Two CUDA devices and NCCL required')
+        _write_tiny_engram_ckpt(tmp_path, _make_engram_v41_config(engram_layer_ids=[1]))
+    torch.multiprocessing.spawn(_sp_tp2_worker, args=((tmp_path / 'sp-init').as_uri(), backend, tmp_path),
+                                nprocs=2, join=True)

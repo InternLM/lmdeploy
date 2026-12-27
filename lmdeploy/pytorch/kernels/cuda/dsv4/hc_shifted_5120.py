@@ -16,6 +16,7 @@ evaluates ``@T.prim_func`` parameter annotations via ``get_type_hints()``
 against closure locals (``hidden``, ``hc``, ``splits``).
 """
 
+import functools
 import hashlib
 import importlib.util
 import logging
@@ -63,7 +64,7 @@ logger = logging.getLogger(__name__)
 SHIFTED_MHC_5120_DIM = 5120
 SHIFTED_MHC_5120_HC = 4
 SHIFTED_MHC_5120_SINKHORN = 20
-SHIFTED_MHC_5120_MAX_TOKENS = 128
+SHIFTED_MHC_5120_MAX_TOKENS = 192
 _SPLITS = 8  # 5120 // 8 == 640 == 5 * 128 threads
 
 _CUDA_MHC_ENV = 'LMDEPLOY_V41_MHC_CUDA'
@@ -428,6 +429,8 @@ void launch_shifted_mhc_5120(
     if (tokens <= 0) {
         return;
     }
+    TORCH_CHECK(reduced_scratch.size(0) >= tokens && partials_scratch.size(0) >= tokens &&
+                barriers.numel() >= tokens, "shifted mHC scratch capacity exceeded");
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream(x.get_device()).stream();
     const auto* x_p = reinterpret_cast<const __nv_bfloat16*>(x.data_ptr());
     const auto* res_p = reinterpret_cast<const __nv_bfloat16*>(residual.data_ptr());
@@ -1025,6 +1028,13 @@ def l0_hc_mixes(
 
     squeezed = h_emb.dim() == 2
     x = h_emb.unsqueeze(0) if squeezed else h_emb
+    if x.is_cuda and x.dtype == torch.bfloat16 and x.numel() // x.size(-1) > 128 and hc_mult == 4:
+        fast = _prefill_projection(x.reshape(-1, x.size(-1)), hc_fn_sum, None, None,
+                                   hc_scale, hc_base, rms_norm_eps, hc_eps, sinkhorn_iters)
+        if fast is not None:
+            pre, post, comb = fast
+            lead = h_emb.shape[:-1]
+            return pre.view(*lead, 4), post.view(*lead, 4), comb.view(*lead, 4, 4)
     x_f32 = x.float()
     fn_f32 = hc_fn_sum if hc_fn_sum.dtype == torch.float32 else hc_fn_sum.float()
     mixes = F.linear(x_f32, fn_f32)
@@ -1055,7 +1065,7 @@ def warmup_shifted_mhc_5120(
         scale = torch.zeros((3, ), dtype=torch.float32, device=dev)
         base = torch.zeros((24, ), dtype=torch.float32, device=dev)
         nw = torch.ones((SHIFTED_MHC_5120_DIM, ), dtype=torch.bfloat16, device=dev)
-        for m in (1, 4, 16, 64, 128):
+        for m in (1, 4, 16, 64, 128, 192):
             out = torch.zeros((1, m, SHIFTED_MHC_5120_DIM), dtype=torch.bfloat16, device=dev)
             res = torch.zeros((1, m, SHIFTED_MHC_5120_HC, SHIFTED_MHC_5120_DIM), dtype=torch.bfloat16, device=dev)
             pre = torch.full((1, m, SHIFTED_MHC_5120_HC), 0.25, dtype=torch.float32, device=dev)
@@ -1212,6 +1222,119 @@ if _HAS_TRITON:
         tl.store(out_ptr + row * CHANNELS + offs_c, tl.sum(vals, axis=0) * inv_r, mask=mask_c)
 
 
+    @triton.jit
+    def _prenorm_sinkhorn_kernel(Mix, Norm, Scale, Base, Pre, Post, Comb, rows, norm_eps, eps,
+                                  DIM: tl.constexpr, ITERS: tl.constexpr, SPLIT: tl.constexpr,
+                                  BLOCK: tl.constexpr):
+        r = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        i = tl.arange(0, 4)
+        live = r < rows
+        inv = tl.load(Norm + r, live, 0.)
+        if not SPLIT:
+            inv = tl.rsqrt(inv / DIM + norm_eps)
+        for branch in tl.static_range(2):
+            col = i + 4 * branch
+            loc = r[:, None] * (48 if SPLIT else 24) + col[None, :]
+            x = tl.load(Mix + loc, live[:, None], 0.)
+            if SPLIT:
+                x += tl.load(Mix + loc + 24, live[:, None], 0.)
+            x = x * inv[:, None] * tl.load(Scale + branch) + tl.load(Base + col)[None, :]
+            if branch == 0:
+                tl.store(Pre + r[:, None] * 4 + i[None, :], tl.sigmoid(x) + eps, live[:, None])
+            else:
+                tl.store(Post + r[:, None] * 4 + i[None, :], 2. * tl.sigmoid(x), live[:, None])
+        c = 4 * i[:, None] + i[None, :]
+        loc_c = r[:, None, None] * (48 if SPLIT else 24) + 8 + c[None, :, :]
+        mat = tl.load(Mix + loc_c, live[:, None, None], 0.)
+        if SPLIT:
+            mat += tl.load(Mix + loc_c + 24, live[:, None, None], 0.)
+        mat = mat * inv[:, None, None] * tl.load(Scale + 2) + tl.load(Base + 8 + c)[None, :, :]
+        mat = tl.exp(mat - tl.max(mat, 2)[:, :, None])
+        mat = mat / tl.sum(mat, 2)[:, :, None] + eps
+        mat = mat / (tl.sum(mat, 1)[:, None, :] + eps)
+        for _ in range(ITERS - 1):
+            mat = mat / (tl.sum(mat, 2)[:, :, None] + eps)
+            mat = mat / (tl.sum(mat, 1)[:, None, :] + eps)
+        tl.store(Comb + r[:, None, None] * 16 + c[None, :, :], mat, live[:, None, None])
+
+
+@functools.cache
+def _validated_prenorm(device: torch.device, dim: int):
+    """Probe the installed DeepGEMM ABI and accuracy once per device and input width."""
+    try:
+        import deep_gemm
+        op = deep_gemm.tf32_hc_prenorm_gemm
+        gen = torch.Generator(device=device).manual_seed(41)
+        x = torch.randn((256, dim), device=device, dtype=torch.bfloat16, generator=gen)
+        w = torch.randn((24, dim), device=device, dtype=torch.float32, generator=gen) * (dim**-0.5)
+        mix = w.new_empty((256, 24))
+        sq = w.new_empty(256)
+        op(x, w, mix, sq)
+        # Avoid depending on the serving process's TF32 matmul precision setting.
+        ref = (x.double() @ w.double().T).float()
+        err = (mix - ref).abs().amax().item()
+        sq_err = (sq / x.float().square().sum(1) - 1).abs().amax().item()
+        logger.info('V4.1 mHC K=%d max_abs=%g sq_max_rel=%g', dim, err, sq_err)
+        if err <= 2e-3 and sq_err <= 1e-5:
+            return op
+        logger.warning('V4.1 mHC prenorm failed accuracy check for K=%d', dim)
+    except (ImportError, AttributeError, RuntimeError, TypeError, AssertionError) as exc:
+        logger.info('DeepGEMM mHC prenorm unavailable for K=%d (%s)', dim, exc)
+    return None
+
+
+_PRENORM_OPS = {}
+
+
+def warmup_mhc_prefill(device: torch.device):
+    if (os.environ.get('LMDEPLOY_V41_MHC_PREFILL_BACKEND', 'auto').strip().lower() == 'deepgemm'
+            and torch.cuda.get_device_capability(device) == (9, 0)):
+        dev = torch.device('cuda', torch.cuda.current_device()) if device.index is None else device
+        for dim in (5120, 20480):
+            _PRENORM_OPS[dev, dim] = _validated_prenorm(dev, dim)
+
+
+def _prefill_projection(x, fn, hi, lo, scale, base, norm_eps, eps, iters, hilo=None, inv_rms=None):
+    backend = os.environ.get('LMDEPLOY_V41_MHC_PREFILL_BACKEND', 'auto').strip().lower()
+    if backend not in ('auto', 'deepgemm', 'router_gemm', 'triton'):
+        raise ValueError(f'Invalid LMDEPLOY_V41_MHC_PREFILL_BACKEND={backend}')
+    rows, dim = x.shape
+    if (backend == 'triton' or not _HAS_TRITON or dim not in (5120, 20480)
+            or torch.cuda.get_device_capability(x.device) != (9, 0)):
+        return None
+    op = _PRENORM_OPS.get((x.device, dim)) if backend == 'deepgemm' else None
+    if backend == 'deepgemm' and (x.device, dim) not in _PRENORM_OPS and not torch.cuda.is_current_stream_capturing():
+        warmup_mhc_prefill(x.device)
+        op = _PRENORM_OPS.get((x.device, dim))
+    if op is not None and fn is not None and fn.dtype == torch.float32 and x.is_contiguous():
+        mix = fn.new_empty((rows, 24))
+        norm = fn.new_empty(rows)
+        try:
+            op(x, fn.reshape(24, dim).contiguous(), mix, norm)
+        except (RuntimeError, TypeError, AssertionError):
+            op = None
+    else:
+        op = None
+    if op is None:
+        if hilo is None:
+            if hi is None:
+                hi, lo = split_hc_fn_bf16x2(fn)
+            hilo = torch.cat((hi, lo))
+        try:
+            # Same cuBLAS FP32 epilogue as CudaRouterGemmImpl, both halves in one GEMM.
+            mix = torch.mm(x, hilo.T, out_dtype=torch.float32)
+        except (RuntimeError, TypeError):
+            return None
+        norm = inv_rms if inv_rms is not None else fused_bf16_rms_scale(x, norm_eps)
+    pre = mix.new_empty((rows, 4))
+    post = torch.empty_like(pre)
+    comb = mix.new_empty((rows, 4, 4))
+    _prenorm_sinkhorn_kernel[(triton.cdiv(rows, 16),)](
+        mix, norm, scale, base, pre, post, comb, rows, norm_eps, eps, DIM=dim, ITERS=iters,
+        SPLIT=op is None, BLOCK=16, num_warps=2)
+    return pre, post, comb
+
+
 def hc_mixes_prefill(
     x_bf16: torch.Tensor,
     hc_fn_hi_bf16: torch.Tensor,
@@ -1222,12 +1345,15 @@ def hc_mixes_prefill(
     hc_eps: float = 1e-6,
     hc_mult: int = SHIFTED_MHC_5120_HC,
     sinkhorn_iters: int = SHIFTED_MHC_5120_SINKHORN,
+    hc_fn_f32: torch.Tensor | None = None,
+    hc_fn_hilo: torch.Tensor | None = None,
+    inv_rms: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fast prefill ``(pre, post, comb)`` for ``M > 128`` without ``x.float()``.
 
-    Uses a split-K BF16x2 tensor-core Triton projection with FP32 accumulation
-    and FP32 output (avoiding BF16 output rounding of ``F.linear``) paired with
-    :func:`fused_bf16_rms_scale` and :func:`hc_split_sinkhorn`.
+    On SM90 use a single BF16x2 cuBLAS projection with FP32 output.
+    DeepGEMM TF32 prenorm is opt-in. Both fuse rescaling into Sinkhorn.
+    The portable path uses a split-K BF16x2 tensor-core Triton projection.
     """
     lead = x_bf16.shape[:-2]
     hc, dim = x_bf16.shape[-2:]
@@ -1255,7 +1381,21 @@ def hc_mixes_prefill(
     if not lo_2d.is_contiguous():
         lo_2d = lo_2d.contiguous()
 
-    inv_rms = fused_bf16_rms_scale(x_2d, eps=rms_norm_eps)
+    if inv_rms is not None:
+        if inv_rms.device != device or inv_rms.numel() != num_tokens or inv_rms.dtype != torch.float32:
+            raise ValueError('inv_rms must contain one FP32 value per token on the input device')
+        inv_rms = inv_rms.reshape(num_tokens, 1).contiguous()
+    if hc_fn_hilo is not None and (hc_fn_hilo.shape != (2 * channels, flat_dim)
+                                   or hc_fn_hilo.device != device or hc_fn_hilo.dtype != torch.bfloat16):
+        raise ValueError('invalid cached mHC BF16x2 projection')
+    if hc == 4 and x_2d.is_cuda and x_2d.dtype == torch.bfloat16 and num_tokens > 128:
+        result = _prefill_projection(x_2d, hc_fn_f32, hi_2d, lo_2d, hc_scale, hc_base,
+                                     rms_norm_eps, hc_eps, sinkhorn_iters, hc_fn_hilo, inv_rms)
+        if result is not None:
+            pre, post, comb = result
+            return pre.view(*lead, hc), post.view(*lead, hc), comb.view(*lead, hc, hc)
+    if inv_rms is None:
+        inv_rms = fused_bf16_rms_scale(x_2d, eps=rms_norm_eps)
     if _HAS_TRITON and x_2d.is_cuda and x_2d.dtype == torch.bfloat16 and flat_dim >= 16 and channels <= 64:
         split_k = 16 if (num_tokens <= 1024 and flat_dim >= 2048) else (8 if flat_dim >= 1024 else 1)
         block_m = 64
@@ -1355,7 +1495,7 @@ if _HAS_TRITON:
 
         tl.store(aux_ptr + row * stride_a_r + offs, (mean_acc * 0.25).to(tl.bfloat16), mask=mask)
 
-    @triton.jit(do_not_specialize=['num_rows', 'stride_o_r', 'stride_res_r', 'stride_u_r', 'stride_n_r', 'stride_a_r'])
+    @triton.jit(do_not_specialize=['num_rows'])
     def _hc_post_expand_rms_norm_kernel(
         out_ptr,
         res_ptr,
@@ -1366,19 +1506,14 @@ if _HAS_TRITON:
         updated_ptr,
         normed_ptr,
         aux_ptr,
-        stride_o_r,
-        stride_res_r,
-        stride_res_h: tl.constexpr,
-        stride_u_r,
-        stride_u_h: tl.constexpr,
-        stride_n_r,
-        stride_a_r,
+        inv_h_ptr,
         num_rows,
         eps,
         DIM: tl.constexpr,
         HC: tl.constexpr,
         BLOCK_D: tl.constexpr,
         EMIT_AUX: tl.constexpr,
+        EMIT_INV: tl.constexpr,
     ):
         """Fused ``hc_post_expand`` + ``hc_pre_reduce`` + ``RMSNorm`` (+ optional ``aux_mean``)."""
         row = tl.program_id(0).to(tl.int64)
@@ -1416,44 +1551,52 @@ if _HAS_TRITON:
         c33 = tl.load(c_base + 15).to(tl.float32)
 
         sq = tl.zeros((BLOCK_D, ), dtype=tl.float32)
-        for start in range(0, DIM, BLOCK_D):
+        sq_h = tl.zeros((BLOCK_D,), dtype=tl.float32)
+        # Retain the BF16-rounded reduction in registers across the RMS barrier.
+        reduced = ()
+        for start in tl.static_range(0, DIM, BLOCK_D):
             offs = start + tl.arange(0, BLOCK_D)
             mask = offs < DIM
-            xv = tl.load(out_ptr + row * stride_o_r + offs, mask=mask, other=0.0).to(tl.float32)
-            r0 = tl.load(res_ptr + row * stride_res_r + 0 * stride_res_h + offs, mask=mask, other=0.0).to(tl.float32)
-            r1 = tl.load(res_ptr + row * stride_res_r + 1 * stride_res_h + offs, mask=mask, other=0.0).to(tl.float32)
-            r2 = tl.load(res_ptr + row * stride_res_r + 2 * stride_res_h + offs, mask=mask, other=0.0).to(tl.float32)
-            r3 = tl.load(res_ptr + row * stride_res_r + 3 * stride_res_h + offs, mask=mask, other=0.0).to(tl.float32)
+            xv = tl.load(out_ptr + row * DIM + offs, mask=mask, other=0.0).to(tl.float32)
+            r0 = tl.load(res_ptr + row * (HC * DIM) + 0 * DIM + offs, mask=mask, other=0.0).to(tl.float32)
+            r1 = tl.load(res_ptr + row * (HC * DIM) + 1 * DIM + offs, mask=mask, other=0.0).to(tl.float32)
+            r2 = tl.load(res_ptr + row * (HC * DIM) + 2 * DIM + offs, mask=mask, other=0.0).to(tl.float32)
+            r3 = tl.load(res_ptr + row * (HC * DIM) + 3 * DIM + offs, mask=mask, other=0.0).to(tl.float32)
 
             u0 = (p0 * xv + c00 * r0 + c10 * r1 + c20 * r2 + c30 * r3).to(tl.bfloat16)
             u1 = (p1 * xv + c01 * r0 + c11 * r1 + c21 * r2 + c31 * r3).to(tl.bfloat16)
             u2 = (p2 * xv + c02 * r0 + c12 * r1 + c22 * r2 + c32 * r3).to(tl.bfloat16)
             u3 = (p3 * xv + c03 * r0 + c13 * r1 + c23 * r2 + c33 * r3).to(tl.bfloat16)
 
-            tl.store(updated_ptr + row * stride_u_r + 0 * stride_u_h + offs, u0, mask=mask)
-            tl.store(updated_ptr + row * stride_u_r + 1 * stride_u_h + offs, u1, mask=mask)
-            tl.store(updated_ptr + row * stride_u_r + 2 * stride_u_h + offs, u2, mask=mask)
-            tl.store(updated_ptr + row * stride_u_r + 3 * stride_u_h + offs, u3, mask=mask)
+            tl.store(updated_ptr + row * (HC * DIM) + 0 * DIM + offs, u0, mask=mask)
+            tl.store(updated_ptr + row * (HC * DIM) + 1 * DIM + offs, u1, mask=mask)
+            tl.store(updated_ptr + row * (HC * DIM) + 2 * DIM + offs, u2, mask=mask)
+            tl.store(updated_ptr + row * (HC * DIM) + 3 * DIM + offs, u3, mask=mask)
 
             u0f = u0.to(tl.float32)
             u1f = u1.to(tl.float32)
             u2f = u2.to(tl.float32)
             u3f = u3.to(tl.float32)
+            if EMIT_INV:
+                # Use the actual rounded residual seen by the next GEMM.
+                sq_h += (u0f * u0f + u1f * u1f) + (u2f * u2f + u3f * u3f)
             if EMIT_AUX:
-                tl.store(aux_ptr + row * stride_a_r + offs, ((u0f + u1f + u2f + u3f) * 0.25).to(tl.bfloat16), mask=mask)
+                tl.store(aux_ptr + row * DIM + offs, ((u0f + u1f + u2f + u3f) * 0.25).to(tl.bfloat16), mask=mask)
 
             red_bf16 = (pre0 * u0f + pre1 * u1f + pre2 * u2f + pre3 * u3f).to(tl.bfloat16)
-            tl.store(normed_ptr + row * stride_n_r + offs, red_bf16, mask=mask)
+            reduced += (red_bf16,)
             rf = red_bf16.to(tl.float32)
             sq += tl.where(mask, rf * rf, 0.0)
 
+        if EMIT_INV:
+            tl.store(inv_h_ptr + row, tl.rsqrt(tl.sum(sq_h, axis=0) * (1.0 / (HC * DIM)) + eps))
         inv_r = tl.rsqrt(tl.sum(sq, axis=0) * (1.0 / DIM) + eps)
-        for start in range(0, DIM, BLOCK_D):
+        for start in tl.static_range(0, DIM, BLOCK_D):
             offs = start + tl.arange(0, BLOCK_D)
             mask = offs < DIM
-            rf = tl.load(normed_ptr + row * stride_n_r + offs, mask=mask, other=0.0).to(tl.float32)
+            rf = reduced[start // BLOCK_D].to(tl.float32)
             nw = tl.load(nw_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-            tl.store(normed_ptr + row * stride_n_r + offs, (rf * inv_r * nw).to(tl.bfloat16), mask=mask)
+            tl.store(normed_ptr + row * DIM + offs, (rf * inv_r * nw).to(tl.bfloat16), mask=mask)
 
 
 def hc_post_expand_aux_mean(
@@ -1527,6 +1670,7 @@ def hc_post_expand_rms_norm(
     hc_mult: int = SHIFTED_MHC_5120_HC,
     *,
     return_aux_mean: bool = False,
+    return_inv_rms: bool = False,
 ):
     """Single-launch flushed boundary fusion: ``hc_post_expand`` + ``hc_pre_reduce`` + ``RMSNorm``.
 
@@ -1537,6 +1681,8 @@ def hc_post_expand_rms_norm(
     Returns:
         ``(updated, normed)`` when ``return_aux_mean=False``, or
         ``(updated, normed, aux_mean)`` when ``return_aux_mean=True``.
+        With ``return_inv_rms``, append the FP32 inverse RMS of the updated
+        HC streams flattened together, shape ``[tokens, 1]``.
     """
     hc, dim = residual.shape[-2:]
     if hc != hc_mult:
@@ -1555,10 +1701,13 @@ def hc_post_expand_rms_norm(
         rf = reduced.float()
         inv_r = torch.rsqrt(rf.pow(2).mean(dim=-1, keepdim=True) + rms_norm_eps)
         normed = (rf * inv_r * norm_weight.float()).to(out.dtype)
+        result = (updated, normed)
         if return_aux_mean:
-            aux_mean = updated.float().mean(dim=-2).to(out.dtype)
-            return updated, normed, aux_mean
-        return updated, normed
+            result += (updated.float().mean(dim=-2).to(out.dtype),)
+        if return_inv_rms:
+            sq_h = updated.float().square().mean(dim=(-2, -1))
+            result += (torch.rsqrt(sq_h + rms_norm_eps).view(tokens, 1),)
+        return result
 
     x_2d = out.reshape(tokens, dim).contiguous()
     res_3d = residual.reshape(tokens, hc, dim).contiguous()
@@ -1574,7 +1723,10 @@ def hc_post_expand_rms_norm(
     norm_2d = normed.view(tokens, dim)
     aux_2d = aux_mean.view(tokens, dim)
 
-    block_d = min(1024, triton.next_power_of_2(max(dim, 16)))
+    inv_h = out.new_empty((tokens, 1), dtype=torch.float32) if return_inv_rms else normed
+    # 256 threads x 8 BF16 values per vector. The last half tile is masked.
+    wide = dim == 5120 and tokens > 128
+    block_d = 2048 if wide else min(1024, triton.next_power_of_2(max(dim, 16)))
     _hc_post_expand_rms_norm_kernel[(tokens, )](
         x_2d,
         res_3d,
@@ -1585,21 +1737,15 @@ def hc_post_expand_rms_norm(
         upd_3d,
         norm_2d,
         aux_2d,
-        x_2d.stride(0),
-        res_3d.stride(0),
-        res_3d.stride(1),
-        upd_3d.stride(0),
-        upd_3d.stride(1),
-        norm_2d.stride(0),
-        aux_2d.stride(0),
+        inv_h,
         tokens,
         float(rms_norm_eps),
         DIM=dim,
         HC=hc,
         BLOCK_D=block_d,
         EMIT_AUX=return_aux_mean,
-        num_warps=4,
+        EMIT_INV=return_inv_rms,
+        num_warps=8 if wide else 4,
     )
-    if return_aux_mean:
-        return updated, normed, aux_mean
-    return updated, normed
+    result = (updated, normed, aux_mean) if return_aux_mean else (updated, normed)
+    return (*result, inv_h) if return_inv_rms else result

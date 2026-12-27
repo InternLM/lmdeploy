@@ -25,6 +25,7 @@ Differences vs DeepSeek-V4:
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import TYPE_CHECKING
 
@@ -119,6 +120,24 @@ def deep_gemm_prefill_mqa_supported(device: torch.device | int,
     return cc_major in (9, 10)
 
 
+def warmup_v41_indexer_prefill(device: torch.device, num_heads: int = 32) -> None:
+    """Compile contiguous MQA (including a partial last Q tile) outside graph capture."""
+    if not deep_gemm_prefill_mqa_supported(device, num_heads) or torch.cuda.is_current_stream_capturing():
+        return
+    try:
+        with torch.cuda.device(device):
+            q = torch.zeros((129, num_heads, 128), dtype=torch.float8_e4m3fn, device=device)
+            w = torch.ones((129, num_heads), dtype=torch.float32, device=device)
+            start = torch.zeros(129, dtype=torch.int32, device=device)
+            for width in (4096, 8192, 16384, 32768):
+                k = torch.zeros((width, 128), dtype=q.dtype, device=device)
+                scale = torch.ones(width, dtype=torch.float32, device=device)
+                end = start + width
+                _deep_gemm.fp8_mqa_logits(q, (k, scale), w, start, end, False, width)
+    except (RuntimeError, AssertionError, TypeError) as exc:
+        logging.getLogger(__name__).warning('DeepGEMM prefill MQA warmup skipped (%s)', exc)
+
+
 def _get_indexer_tp_shard_group() -> tuple[int, int, dist.ProcessGroup | None]:
     """Return ``(tp_world, tp_rank, gpu_group)`` for attention TP row sharding."""
     raw = os.environ.get(_INDEX_TP_SHARD_ENV)
@@ -150,7 +169,7 @@ def _all_gather_interleaved_rows(
     """Gather interleaved ``r::tp_world`` rows from all TP ranks back into ``[total_tokens, ...]``."""
     tail_shape = tuple(local_tensor.shape[1:])
     if local_tensor.size(0) < padded_local:
-        send = torch.empty((padded_local, *tail_shape), dtype=local_tensor.dtype, device=local_tensor.device)
+        send = torch.zeros((padded_local, *tail_shape), dtype=local_tensor.dtype, device=local_tensor.device)
         if local_tensor.size(0) > 0:
             send[:local_tensor.size(0)].copy_(local_tensor)
     else:
@@ -269,8 +288,9 @@ def gather_paged_index_k(
         alloc_k = int(cu_k[-1].item()) if bsz > 0 else 0
     alloc_k = max(alloc_k, 1)
 
-    k_fp8 = torch.empty((alloc_k, head_dim), dtype=torch.float8_e4m3fn, device=device)
-    k_scale = torch.empty((alloc_k, ), dtype=torch.float32, device=device)
+    alloc = torch.zeros if device.type == 'cuda' and torch.cuda.is_current_stream_capturing() else torch.empty
+    k_fp8 = alloc((alloc_k, head_dim), dtype=torch.float8_e4m3fn, device=device)
+    k_scale = alloc((alloc_k, ), dtype=torch.float32, device=device)
     if bsz == 0 or max_k_seqlen <= 0 or max_pages == 0 or num_pages == 0:
         if num_pages == 0 and bsz > 0 and max_k_seqlen > 0:
             k_fp8.zero_()
@@ -639,6 +659,37 @@ class V41IndexerRunner:
         self.max_score_bytes = max_score_bytes
         self.deterministic = bool(deterministic)
 
+    def _scoring_paths(self, meta, total_tokens, device, max_k, entries_per_block, cand_width):
+        candidate = (
+            cand_width > 0 and max_k > cand_width
+            and self.candidate_block_size == 8 and entries_per_block % self.candidate_block_size == 0
+            and (meta.is_decoding or max_k >= V41_CAND_MQA_PREFILL_MIN_SEQ)
+            and sm90_wgmma_mqa_supported(device, self.head_dim, self.num_heads)
+        )
+        shared = getattr(meta, 'prefill_shared', None)
+        contiguous = (not candidate and not meta.is_decoding and shared is not None
+                      and shared.token_seq.numel() == total_tokens
+                      and deep_gemm_prefill_mqa_supported(device, self.num_heads))
+        return candidate, contiguous
+
+    def get_prefill_tp_shard_spec(self, total_tokens, meta, device, candidate_blocks=None):
+        """Project only local rows if scoring will gather interleaved results."""
+        if (self.deterministic or meta.is_decoding or total_tokens < V41_INDEX_TP_SHARD_MIN_TOKENS
+                or device.type != 'cuda' or torch.cuda.is_current_stream_capturing()):
+            return None
+        score = meta.get_ratio_meta(self.compress_ratio).index_score_meta
+        if (score is None or not score.max_k_seqlen or not score.block_offsets.size(1)
+                or score.max_k_seqlen <= self.index_topk):
+            return None
+        if candidate_blocks is not None and not candidate_blocks.size(-1):
+            return None
+        width = 0 if candidate_blocks is None else candidate_blocks.size(-1) * self.candidate_block_size
+        if not any(self._scoring_paths(meta, total_tokens, device, score.max_k_seqlen,
+                                       score.entries_per_block, width)):
+            return None
+        spec = _get_indexer_tp_shard_group()
+        return spec if spec[0] > 1 and spec[2] is not None else None
+
     def _score_chunk_triton(
         self,
         q_fp8: torch.Tensor,
@@ -680,6 +731,8 @@ class V41IndexerRunner:
         index_k_cache: torch.Tensor,
         meta: V41AttentionMetadata,
         candidate_blocks: torch.Tensor | None = None,
+        *,
+        pre_sharded: bool = False,
     ) -> tuple[V4IndexerOutput, torch.Tensor | None]:
         """Run DeepSeek-V4.1 index scoring and top-k selection.
 
@@ -713,6 +766,8 @@ class V41IndexerRunner:
         score_meta = meta.get_ratio_meta(self.compress_ratio).index_score_meta
         if score_meta is None:
             raise RuntimeError(f'Missing index_score_meta for compress_ratio={self.compress_ratio}.')
+        if pre_sharded:
+            total_tokens = score_meta.topk_seqlens.numel()
         max_k_seqlen = score_meta.max_k_seqlen or 0
 
         cand_cap = self.candidate_topk_blocks * self.candidate_block_size
@@ -766,7 +821,7 @@ class V41IndexerRunner:
             out_len = topk_seqlens.clamp(min=0, max=min(self.index_topk, max_k_seqlen))
             return V4IndexerOutput(indices_in_kvcache=out_idx, topk_length=out_len), None
 
-        weights_2d = weights.reshape(total_tokens, num_heads)
+        weights_2d = weights.reshape(q_3d.size(0), num_heads)
         entries_per_block = index_k_cache.size(1)
         context_lens_2d = score_meta.context_lens
         page_table = score_meta.block_offsets
@@ -783,25 +838,13 @@ class V41IndexerRunner:
             tp_world, tp_rank, tp_group = _get_indexer_tp_shard_group()
 
         cand_width = cand_2d.size(1) * self.candidate_block_size if cand_2d is not None else 0
-        use_cand_mqa = (
-            cand_2d is not None
-            and wgmma_ok
-            and self.candidate_block_size == 8
-            and entries_per_block % self.candidate_block_size == 0
-            and (max_k_seqlen > cand_width if meta.is_decoding
-                 else (max_k_seqlen >= V41_CAND_MQA_PREFILL_MIN_SEQ and max_k_seqlen > cand_width))
-        )
         prefill_shared = getattr(meta, 'prefill_shared', None)
-        use_contig_prefill = (
-            not use_cand_mqa
-            and not meta.is_decoding
-            and prefill_shared is not None
-            and prefill_shared.token_seq.numel() == total_tokens
-            and deep_gemm_prefill_mqa_supported(device, num_heads)
-        )
-
-        # Quantize only the local rank's interleaved rows when prefill TP sharding is active.
-        if tp_world > 1 and tp_group is not None and (use_cand_mqa or use_contig_prefill):
+        use_cand_mqa, use_contig_prefill = self._scoring_paths(
+            meta, total_tokens, device, max_k_seqlen, entries_per_block, cand_width)
+        shard = tp_world > 1 and tp_group is not None and (use_cand_mqa or use_contig_prefill)
+        if pre_sharded and (not shard or q_3d.size(0) != len(range(tp_rank, total_tokens, tp_world))):
+            raise RuntimeError('V41Indexer pre-sharded projection disagrees with scoring TP layout.')
+        if shard and not pre_sharded:
             q_src = q_3d[tp_rank::tp_world].contiguous()
             w_src = weights_2d[tp_rank::tp_world].contiguous()
         else:

@@ -640,3 +640,199 @@ def test_v41_moe_weighted_sum_fused_shared_out_and_cg():
     torch.cuda.synchronize()
     out_ref = v41_moe_weighted_sum(x, w, ids, e, shared_out=sh_cg)
     assert torch.equal(out_cg, out_ref)
+
+
+@pytest.mark.parametrize('slots', [1, 192, 512, 513, 4096])
+def test_dual_layout_stable_slots_and_disjoint_storage(slots):
+    from lmdeploy.pytorch.kernels.cuda.v41_router_cuda import try_moe_align_block_size_cuda
+
+    ids = torch.randint(-1, 385, (slots,), device='cuda', dtype=torch.int32)
+    ids[::7] = 5
+    layouts = try_moe_align_block_size_cuda(ids, 384, 8, 16)
+    assert layouts is not None
+    views = [v for layout in layouts for v in layout]
+    assert len({v.untyped_storage().data_ptr() for v in views}) == 1
+    assert all(v.data_ptr() % 16 == 0 for v in views)
+    assert all(a.data_ptr() + a.nbytes <= b.data_ptr() for a, b in zip(views, views[1:]))
+    cpu_ids = ids.cpu()
+    for block, (order, experts, count) in zip((8, 16), layouts):
+        expected = []
+        blocks = []
+        for e in range(384):
+            rows = (cpu_ids == e).nonzero().flatten().tolist()
+            expected.extend(rows + [slots] * (-len(rows) % block))
+            blocks.extend([e] * math.ceil(len(rows) / block))
+        assert count.item() == len(expected)
+        assert order.tolist() == expected + [slots] * (order.numel() - len(expected))
+        assert experts.tolist() == blocks + [-1] * (experts.numel() - len(blocks))
+    for _ in range(5):
+        for prev, cur in zip(layouts, v41_dual_route_layouts(ids, 384, 8, 16)):
+            assert all(torch.equal(a, b) for a, b in zip(prev, cur))
+
+
+def test_dual_layout_sm90_32x6_latency():
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip('SM90 timing target')
+    assert warmup_v41_router_cuda(torch.device('cuda'))
+    ids = torch.randint(384, (32, 6), dtype=torch.int32, device='cuda')
+    v41_dual_route_layouts(ids, 384, 8, 16)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        for _ in range(128):
+            v41_dual_route_layouts(ids, 384, 8, 16)
+    graph.replay()
+    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    samples = []
+    for _ in range(7):
+        start.record()
+        graph.replay()
+        end.record()
+        end.synchronize()
+        samples.append(start.elapsed_time(end) * 1000 / 128)
+    assert sorted(samples)[3] < 3.5, samples
+
+
+@pytest.mark.parametrize('shared', [True, False])
+def test_weighted_sum_uint4_vs_triton(monkeypatch, shared):
+    from lmdeploy.pytorch.kernels.cuda import v41_router as router
+
+    x = torch.randn((257, 6, 5120), device='cuda', dtype=torch.bfloat16)
+    sh = torch.randn_like(x[:, 0]) if shared else None
+    w = torch.rand((257, 6), device='cuda')
+    ids = torch.randint(-1, 385, (257, 6), device='cuda', dtype=torch.int32)
+    ids[0, :] = -1
+    x[(ids < 0) | (ids >= 384)] = float('nan')
+    got = torch.empty_like(x[:, 0].contiguous())
+    assert router.try_weighted_sum_cuda(x, w, ids, sh, got, 384)
+    monkeypatch.setattr(router, 'try_weighted_sum_cuda', lambda *args: False)
+    ref = router.v41_moe_weighted_sum(x, w, ids, 384, shared_out=sh)
+    assert torch.equal(got, ref)
+
+
+@pytest.mark.parametrize('backend', ['deepgemm', 'router_gemm', 'triton'])
+def test_hc_prenorm_backend_against_fp32(monkeypatch, backend):
+    from lmdeploy.pytorch.kernels.cuda.dsv4 import hc_shifted_5120 as mhc
+
+    monkeypatch.setenv('LMDEPLOY_V41_MHC_PREFILL_BACKEND', backend)
+    x = torch.randn((257, 4, 5120), device='cuda', dtype=torch.bfloat16)
+    w = torch.randn((24, 20480), device='cuda') / math.sqrt(20480)
+    scale = torch.full((3,), 0.1, device='cuda')
+    base = torch.randn(24, device='cuda')
+    pre, post, comb = hc_mixes_prefill(x, *split_hc_fn_bf16x2(w), scale, base, hc_fn_f32=w)
+    if backend == 'deepgemm' and not mhc._PRENORM_OPS.get((x.device, 20480)):
+        pytest.skip('No validated DeepGEMM prenorm on this device')
+    xf = x.flatten(1).float()
+    mix = (xf.double() @ w.double().T).float() * torch.rsqrt(xf.square().mean(-1, keepdim=True))
+    ref = hc_split_sinkhorn(mix.unsqueeze(0), scale, base, 4, 20, 1e-6)
+    for got, want in zip((pre, post, comb), ref):
+        torch.testing.assert_close(got, want.squeeze(0), rtol=0, atol=2e-4 if backend == 'deepgemm' else 1e-5)
+
+
+def test_wqa_sp_uneven_tp8_local_projection(monkeypatch):
+    from lmdeploy.pytorch.models.deepseek_v41 import model as mod
+
+    group = object()
+    ctx = SimpleNamespace(attn_tp_group=SimpleNamespace(gpu_group=group))
+    monkeypatch.setattr(mod, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: ctx))
+    x = torch.randn((1, 2051, 128), dtype=torch.bfloat16, device='cuda')
+    weight = torch.randn((64, 128), dtype=x.dtype, device='cuda')
+    ref = F.linear(x, weight)
+    padded = F.pad(ref[0], (0, 0, 0, 5))
+    for rank in (0, 3, 7):
+        layer = SimpleNamespace(attn_tp=8, attn_rank=rank, enable_deterministic=False, wqa_sp_min_tokens=2048,
+                                wq_a_wkv=lambda t: F.linear(t, weight))
+
+        def gather(dst, src, group, rank=rank):
+            assert group is ctx.attn_tp_group.gpu_group
+            assert torch.equal(src, padded.chunk(8)[rank])
+            dst.copy_(padded)
+
+        monkeypatch.setattr(mod.torch_dist, 'all_gather_into_tensor', gather)
+        got = mod.V41Attention._project_q_kv(layer, x, SimpleNamespace(is_decoding=False))
+        assert torch.equal(got, ref)
+
+
+def test_indexer_pre_shard_interleaved_projections(monkeypatch):
+    from lmdeploy.pytorch.kernels.cuda import v41_indexer as idx
+    from lmdeploy.pytorch.models.deepseek_v41 import model as mod
+
+    runner = idx.V41IndexerRunner()
+    score = SimpleNamespace(max_k_seqlen=8192, block_offsets=torch.empty(259, 128), entries_per_block=64)
+    meta = SimpleNamespace(is_decoding=False, get_ratio_meta=lambda _: SimpleNamespace(index_score_meta=score),
+                           prefill_shared=SimpleNamespace(token_seq=torch.arange(259)))
+    monkeypatch.setattr(idx, 'deep_gemm_prefill_mqa_supported', lambda *args: True)
+    monkeypatch.setattr(idx, '_get_indexer_tp_shard_group', lambda: (8, 7, object()))
+    x = torch.randn(1, 259, 32, device='cuda')
+    qr = torch.randn(1, 259, 32 * 128, device='cuda')
+    cos = torch.randn(259, 64, device='cuda')
+    sin = torch.randn_like(cos)
+
+    def rotary(_, q, c, s):
+        assert torch.equal(c, cos[7::8]) and torch.equal(s, sin[7::8])
+        assert q.shape[1] == 32
+
+    class CheckRunner:
+        get_prefill_tp_shard_spec = runner.get_prefill_tp_shard_spec
+
+        def __call__(self, q, weights, *args, pre_sharded, **kwargs):
+            assert pre_sharded and torch.equal(q.flatten(-2), qr[:, 7::8])
+            assert torch.equal(weights, x[:, 7::8] * (128**-0.5 * 32**-0.5))
+            return True, None
+
+    monkeypatch.setattr(mod, '_apply_rotary_single_inplace', rotary)
+    layer = SimpleNamespace(runner=CheckRunner(), n_heads=32, head_dim=128, rope_head_dim=64, owns_k=False,
+                            uses_candidates=False, is_candidate_source=False, apply_rotary=None,
+                            wq_b=torch.nn.Identity(), weights_proj=torch.nn.Identity())
+    assert mod.V41Indexer.forward(layer, x, qr, None, None, meta, (cos, sin, None), None, None)
+    score.max_k_seqlen = 512
+    assert runner.get_prefill_tp_shard_spec(259, meta, x.device) is None
+
+
+def test_block32_opt_in_large_m_matches_quantized_reference(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda.blockedf8_modules import Block32BF16DequantLinearBlockedF8Impl
+    from lmdeploy.pytorch.kernels.cuda.blocked_gemm_fp8 import quant_fp8
+
+    monkeypatch.setenv('LMDEPLOY_V41_B32_FP8_MIN_TOKENS', '1024')
+    op = Block32BF16DequantLinearBlockedF8Impl(256, 128, 32)
+    x = torch.randn((1031, 256), dtype=torch.bfloat16, device='cuda')
+    w = torch.randn((128, 256), device='cuda').to(torch.float8_e4m3fn)
+    s = torch.exp2(torch.randint(-3, 0, (4, 8), device='cuda').float())
+    got = op._gemm(x, w, s)
+    xq, xs = quant_fp8(x, 32, scale_fmt='ue8m0')
+    ref = F.linear(xq.float() * xs.repeat_interleave(32, 1), op._dequantize(w, s).float())
+    torch.testing.assert_close(got.float(), ref, atol=0.005, rtol=0.005)
+
+
+@pytest.mark.parametrize('aux', [False, True])
+def test_prefill_inverse_rms_reuses_rounded_hc(monkeypatch, aux):
+    if torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip('SM90 BF16x2 path')
+    from lmdeploy.pytorch.kernels.cuda.dsv4 import hc_shifted_5120 as mhc
+
+    monkeypatch.setenv('LMDEPLOY_V41_MHC_PREFILL_BACKEND', 'auto')
+    x = torch.randn(1, 257, 5120, device='cuda', dtype=torch.bfloat16)
+    res = torch.randn(1, 257, 4, 5120, device='cuda', dtype=x.dtype)
+    pre, post = torch.rand(2, 1, 257, 4, device='cuda')
+    comb = torch.rand(1, 257, 4, 4, device='cuda')
+    result = mhc.hc_post_expand_rms_norm(x, res, post, comb, pre, torch.ones_like(x[0, 0]),
+                                         return_aux_mean=aux, return_inv_rms=True)
+    h, normed = result[:2]
+    inv = result[-1]
+    assert len(result) == 3 + int(aux)
+    assert normed.isfinite().all()
+    ref = torch.rsqrt(h.float().reshape(257, -1).square().mean(-1, keepdim=True) + 1e-20)
+    torch.testing.assert_close(inv, ref, atol=1e-6, rtol=1e-6)
+    w = torch.randn((24, 20480), device='cuda') * .01
+    hilo = torch.cat(mhc.split_hc_fn_bf16x2(w))
+    scale = torch.full((3,), 0.05, device='cuda')
+    base = torch.zeros(24, device='cuda')
+    reference = mhc.hc_mixes_prefill(h, *hilo.chunk(2), scale, base)
+
+    def fail(*args, **kwargs):
+        raise AssertionError('Cached BF16x2 projection should not concatenate or reread h')
+
+    monkeypatch.setattr(mhc, 'fused_bf16_rms_scale', fail)
+    monkeypatch.setattr(torch, 'cat', fail)
+    got = mhc.hc_mixes_prefill(h, *hilo.chunk(2), scale, base, hc_fn_hilo=hilo, inv_rms=inv)
+    for a, b in zip(got, reference):
+        torch.testing.assert_close(a, b, atol=5e-6, rtol=5e-6)

@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
 import functools
+import os
 from abc import abstractmethod
 
 import torch
@@ -115,6 +116,9 @@ class Block32BF16DequantLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
         self._needs_refresh: bool = False
         self._gemv_mod = None
         self._cute_gemv_mod = None
+        # A/B only. Group-32 activation quantization changes rounding, and
+        # scaling every K=32 MMA may lose to the cached BF16 cuBLAS path.
+        self._fp8_min_tokens = int(os.environ.get('LMDEPLOY_V41_B32_FP8_MIN_TOKENS', '0'))
 
     def _get_gemv_module(self):
         if self._gemv_mod is None:
@@ -212,6 +216,12 @@ class Block32BF16DequantLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
     def _gemm(self, x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor):
         if not self.enable_deterministic and self.block_size == 32 and self.out_dtype in (None, torch.bfloat16):
             rows = x.size(0)
+            if (0 < self._fp8_min_tokens <= rows and x.is_cuda and x.dtype == torch.bfloat16
+                    and weight.dtype == torch.float8_e4m3fn and weight.size(1) % 32 == weight.size(0) % 32 == 0
+                    and scale.dtype == torch.float32 and scale.shape == (weight.size(0) // 32, weight.size(1) // 32)
+                    and not torch.cuda.is_current_stream_capturing()):
+                xq, xs = quant_fp8(x, 32, dtype=weight.dtype, trans_scale=True, scale_fmt='ue8m0')
+                return blocked_gemm_fp8(xq, xs, weight.t(), scale.t(), out_dtype=x.dtype)
             gemv_mod = self._get_gemv_module()
             # Empirically on SM90 H200: C++ CUDA fp8_b32_gemv wins at M=1 (15-23% faster than CuTe),
             # while CuTe BF16-MMA wins M=2..32 (1.09x-1.58x vs cuBLAS); BF16 cuBLAS wins M>32.
