@@ -8,10 +8,16 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import APIRouter, FastAPI
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from lmdeploy.messages import PytorchEngineConfig
 from lmdeploy.serve.openai.endpoints import auxiliary, generate
-from lmdeploy.serve.openai.protocol import GenerateReqInput, PoolingRequest, PPLRequest
+from lmdeploy.serve.openai.protocol import (
+    ChatCompletionRequest,
+    GenerateReqInput,
+    PoolingRequest,
+    PPLRequest,
+)
 
 
 class _SessionManager:
@@ -159,3 +165,66 @@ def test_get_ppl_endpoint_rejects_bool_and_accepts_valid_token_ids():
     assert response.status_code == 200
     assert response.json() == {'ppl': 1.25}
     context.async_engine.async_get_ppl.assert_awaited_once_with([0, 99])
+
+
+@pytest.mark.parametrize('bad_json', [
+    '{"input_ids": [true]}',
+    '{"input_ids": ["1"]}',
+    '{"input_ids": [1.0]}',
+])
+def test_generate_req_input_rejects_coerced_token_ids(bad_json):
+    with pytest.raises(ValidationError):
+        GenerateReqInput.model_validate_json(bad_json)
+
+
+@pytest.mark.parametrize('bad_json', [
+    '{"model": "m", "messages": [], "input_ids": [true]}',
+    '{"model": "m", "messages": [], "input_ids": ["1"]}',
+    '{"model": "m", "messages": [], "input_ids": [1.0]}',
+])
+def test_chat_completion_request_rejects_coerced_token_ids(bad_json):
+    with pytest.raises(ValidationError):
+        ChatCompletionRequest.model_validate_json(bad_json)
+
+
+@pytest.mark.parametrize('bad_json', [
+    '{"input": [true]}',
+    '{"input": [1.0]}',
+    '{"input": [[true]]}',
+])
+def test_pooling_request_rejects_coerced_token_ids(bad_json):
+    with pytest.raises(ValidationError):
+        PoolingRequest.model_validate_json(bad_json)
+
+
+def test_pooling_request_preserves_list_of_strings():
+    req = PoolingRequest.model_validate_json('{"input": ["123"]}')
+    assert req.input == ['123']
+
+
+@pytest.mark.parametrize('bad_json', [
+    '{"input": [true]}',
+    '{"input": ["1"]}',
+    '{"input": [1.0]}',
+])
+def test_ppl_request_rejects_coerced_token_ids(bad_json):
+    with pytest.raises(ValidationError):
+        PPLRequest.model_validate_json(bad_json)
+
+
+def test_pooling_and_ppl_http_endpoints_reject_bool_via_json():
+    context = _make_context(vocab_size=100)
+    app, router = FastAPI(), APIRouter()
+    auxiliary.register(router, context)
+    app.include_router(router)
+
+    with TestClient(app) as client:
+        assert client.post('/pooling', json={'model': 'fake-model', 'input': [True]}).status_code == 422
+        assert client.post('/pooling', json={'model': 'fake-model', 'input': [-1]}).status_code == 400
+        assert client.post('/pooling', json={'model': 'fake-model', 'input': [100]}).status_code == 400
+        assert client.post('/pooling', json={'model': 'fake-model', 'input': [0, 99]}).status_code == 200
+
+        assert client.post('/get_ppl', json={'input': [True, 1]}).status_code == 422
+        assert client.post('/get_ppl', json={'input': [-1]}).status_code == 400
+        assert client.post('/get_ppl', json={'input': [100]}).status_code == 400
+        assert client.post('/get_ppl', json={'input': [0, 99]}).status_code == 200
