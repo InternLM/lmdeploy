@@ -4,7 +4,10 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+# Dummy captures copy a full block table. Live steps can reuse it or
+# append columns, and their token counts/strides vary within a graph key.
+@triton.jit(do_not_specialize=['BLOCK_COPY_MODE', 'copy_col_start', 'copy_cols', 'block_row_stride',
+                               'num_tokens', 'batch_size', 'num_blocks', 'q_batch_size'])
 def _fill_graph_common_inputs_kernel(
     input_ids,
     position_ids,
@@ -42,7 +45,7 @@ def _fill_graph_common_inputs_kernel(
     state_stride,
     copy_col_start,
     copy_cols,
-    BLOCK_COPY_MODE: tl.constexpr,
+    BLOCK_COPY_MODE,
     PAD_VOCAB: tl.constexpr,
     MAX_TOKENS: tl.constexpr,
     MAX_BATCHES: tl.constexpr,
@@ -55,8 +58,6 @@ def _fill_graph_common_inputs_kernel(
 ):
     tl.static_assert(MAX_TOKENS > 0, 'MAX_TOKENS must be positive')
     tl.static_assert(MAX_BATCHES > 0, 'MAX_BATCHES must be positive')
-    tl.static_assert(0 <= BLOCK_COPY_MODE and BLOCK_COPY_MODE <= 2, 'invalid block copy mode')
-    tl.static_assert(BLOCK_COPY_MODE == 0 or MAX_BLOCKS > 0, 'missing graph block table')
     tl.static_assert(PAD_QUERY_LEN > 0, 'PAD_QUERY_LEN must be positive')
     tl.static_assert(BLOCK_COPY > 0, 'BLOCK_COPY must be positive')
     tl.static_assert(BLOCK_BATCHES >= MAX_BATCHES,
@@ -146,7 +147,9 @@ def _fill_graph_common_inputs_kernel(
         tl.store(graph_input_ids + copy_offsets * graph_input_ids_stride, tokens, mask=token_mask)
         tl.store(graph_position_ids + copy_offsets * graph_position_ids_stride, positions, mask=token_mask)
 
-        if BLOCK_COPY_MODE != 0:
+        if MAX_BLOCKS > 0:
+            if BLOCK_COPY_MODE == 0:
+                return
             if BLOCK_COPY_MODE == 2:
                 rows = copy_offsets // MAX_BLOCKS
                 cols = copy_offsets % MAX_BLOCKS
