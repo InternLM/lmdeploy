@@ -14,6 +14,7 @@ from torch import distributed as dist
 from torch import nn
 
 from lmdeploy.pytorch import envs
+from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.cuda.attention.sparse_mla import build_sparse_decode_impl
 from lmdeploy.pytorch.backends.cuda.kpool import (
     CudaKPoolAttention,
@@ -115,6 +116,12 @@ def _glm_swiglu_impl(intermediate: torch.Tensor,
                      precise_mul: bool = False,
                      masked_m: torch.Tensor | None = None) -> torch.Tensor:
     """GLM/DeepSeek-V4 clamped SwiGLU used by dense and routed experts."""
+    if intermediate.device.type == 'npu':
+        gate, up = intermediate.chunk(2, dim=-1)
+        gate = gate.float().clamp_max(swiglu_limit)
+        up = up.float().clamp(min=-swiglu_limit, max=swiglu_limit)
+        return (F.silu(gate) * up).to(intermediate.dtype)
+
     from lmdeploy.pytorch.kernels.cuda.activation import silu_and_mul, silu_and_mul_moe_ep
     if masked_m is not None:
         return silu_and_mul_moe_ep(intermediate, masked_m, swiglu_limit=swiglu_limit, precise_mul=precise_mul)
@@ -509,6 +516,13 @@ class Glm5NextNoauxTCRouter(nn.Module):
         correction_bias: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return normalized weights and expert ids."""
+        if router_logits.device.type == 'npu':
+            # The correction bias affects selection only. Scale the combined experts once.
+            scores = torch.sigmoid(router_logits.float())
+            ids = torch.topk(scores + correction_bias.float().view(1, -1), self.top_k, dim=-1).indices
+            weights = scores.gather(-1, ids)
+            return weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-20), ids
+
         from lmdeploy.pytorch.kernels.cuda.moe.route_noaux_tc import (
             fused_noaux_tc_routing,
         )
@@ -540,6 +554,9 @@ class Glm5NextMoE(DeepseekV2MoE):
     shared_expert_cls = Glm5NextMLP
 
     def __init__(self, config: Any, layer_idx: int, *args, mega_moe: Sm90MegaMoE | None = None, **kwargs):
+        if get_backend().get_name() == 'ascend':
+            # The public Ascend W8A8 operator owns the routed reduction.
+            self.fused_moe_fp32_acc = False
         kwargs.setdefault('prefix', f'model.layers.{layer_idx}.mlp')
         super().__init__(config, layer_idx, *args, **kwargs)
         dist_config = get_dist_manager().current_config()
@@ -649,6 +666,8 @@ class Glm5NextMoE(DeepseekV2MoE):
         if self.mega_moe is not None:
             runner = self.mega_moe.for_step(get_step_ctx_manager().current_context())
         if runner is None:
+            if hidden_states.device.type == 'npu':
+                topk_weights = topk_weights.to(hidden_states.dtype)
             return super()._forward_experts(hidden_states, topk_weights, topk_ids)
         weights = self.mega_moe_weights
         if weights is None:
@@ -964,19 +983,19 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                 f'GLM-5.3 full-attention layer {layer_idx} is missing from '
                 'the compact cache map.') from error
 
-        # Keep the checkpoint's BF16 KV-B projection alongside the absorbed
-        # KC/VC views. Short prefill uses the former to reproduce SGLang's
-        # decompressed dense MHA; decode continues to use KC/VC. Both must
-        # shard by attention TP, including when attention DP is enabled.
-        self.kv_b_proj = build_colwise_linear(
-            self.kv_lora_rank,
-            self.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
-            bias=False,
-            dtype=dtype,
-            device=device,
-            is_tp=True,
-            quant_config=None,
-        )
+        # Ascend keeps the parent's ModelSlim-aware projection. Its post-load
+        # hook absorbs the dequantized local weight into KC and VC.
+        if not self.is_ascend:
+            # CUDA short prefill uses the original BF16 projection.
+            self.kv_b_proj = build_colwise_linear(
+                self.kv_lora_rank,
+                self.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
+                bias=False,
+                dtype=dtype,
+                device=device,
+                is_tp=True,
+                quant_config=None,
+            )
         self.prefill_attn_fwd = FlashAttention(
             self.num_heads,
             self.q_head_dim,
@@ -984,6 +1003,10 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
             v_head_dim=self.v_head_dim,
             causal=True,
         )
+        if get_backend().get_name() == 'ascend':
+            self.indexer.paged_bf16_cache = True
+            self._piecewise_forward = None
+            return
         self.kpool_attention = CudaKPoolAttention(self._forward_attention)
         dense_mla_impl = self.attn_fwd.impl
         self.decode_attn_fwd = build_sparse_decode_impl(
@@ -1056,6 +1079,9 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         if self.q_lora_rank is None:
             q_a_states = hidden_states
             key_states = self.kv_a_proj_with_mqa(hidden_states[0, :, None])
+        elif self.is_ascend:
+            q_a_states = self.q_a_proj(hidden_states)
+            key_states = self.kv_a_proj_with_mqa(hidden_states[0, :, None])
         else:
             q_a_states, key_states = self.fused_qkv_a_proj(
                 hidden_states).split([self.q_lora_rank, nope_size + pe_size],
@@ -1087,6 +1113,11 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         tail."""
         if tail_state is None or len(tail_state) != 2 or state_ids is None:
             raise RuntimeError('GLM-5.3 KPool requires raw key/score rings and stable state ids.')
+        if self.indexer.paged_bf16_cache:
+            from lmdeploy.pytorch.backends.ascend.kpool import update_cache
+            projections = (self.indexer.project_key(hidden_states)[0],
+                           self.indexer.project_compress_score(hidden_states)[0])
+            return update_cache(self.indexer, projections, tail_state, state_ids, attn_metadata)
         if not tail_state[0].is_cuda:
             raise RuntimeError('GLM-5.3 KPool cache updates require CUDA tensors.')
         if attn_metadata.is_decoding:
@@ -1133,6 +1164,10 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         kpool_metadata: Any = None,
     ) -> torch.Tensor:
         """Score/select on rank 0; expand decode group ids on each TP rank."""
+        if self.indexer.paged_bf16_cache:
+            from lmdeploy.pytorch.backends.ascend.kpool import select_indices
+            return select_indices(self.indexer, hidden_states, q_lora, indexer_k_cache, attn_metadata,
+                                  self.index_topk, kpool_metadata)
         if attn_metadata.is_decoding and kpool_metadata is not None and kpool_metadata.dense_indices is not None:
             return kpool_metadata.dense_indices
         if (hidden_states.is_cuda and not attn_metadata.is_decoding
@@ -1400,6 +1435,17 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         (unabsorbed_query, key_states, value_states,
          q_lora) = self._qkv_proj_unabsorbed(
              hidden_states, num_heads=num_heads)
+        if self.indexer.paged_bf16_cache:
+            indices = self._kpool_indices(hidden_states, q_lora, kpool_tail_state, state_ids, attn_metadata,
+                                          True, topk_indices_buffer, skip_topk, kpool_metadata)
+            query = self._absorbed_query(unabsorbed_query, num_heads)
+            latent = self.attn_fwd(query, key_states, key_states[..., :self.kv_lora_rank],
+                                   past_key_value[0], past_key_value[0][..., :self.kv_lora_rank],
+                                   attn_metadata, nsa_indices=indices)
+            output = latent.new_empty(query.size(0), num_heads, self.v_head_dim)
+            self.vc(latent, output)
+            return self.o_proj(output.flatten(-2, -1)[None])
+
         attn_output = self.kpool_attention.forward(
             hidden_states, q_lora, unabsorbed_query, key_states, value_states,
             past_key_value=past_key_value, attn_metadata=attn_metadata,
@@ -1647,7 +1693,7 @@ class Glm5NextModel(nn.Module):
         self.config = config
         spec_ctx = get_build_model_context().spec_model_ctx
         self.aux_hidden_state_layers = frozenset(spec_ctx.target_aux_hidden_state_layers)
-        self.gated_delta_meta_builder = GatedDeltaMetaBuilder()
+        self.gated_delta_meta_builder = GatedDeltaMetaBuilder(use_kda=True)
         self.embed_tokens = build_embedding(config.vocab_size,
                                             config.hidden_size,
                                             config.pad_token_id,
@@ -1697,8 +1743,13 @@ class Glm5NextModel(nn.Module):
                 f'GLM-5.3 expects {len(self.layers)} layer caches, got {len(past_key_values)}.'
             )
         kpool_metadata = None
-        if hidden_states.is_cuda and (attn_metadata.is_decoding
-                                      or attn_metadata.max_kv_seqlen > self.config.index_topk):
+        if hidden_states.device.type == 'npu':
+            from lmdeploy.pytorch.backends.ascend.kpool import build_pool_key_metadata
+
+            kpool_metadata = build_pool_key_metadata(
+                attn_metadata, hidden_states.size(1), self.config.index_kpool, self.config.index_topk)
+        elif hidden_states.device.type == 'cuda' and (attn_metadata.is_decoding
+                                                     or attn_metadata.max_kv_seqlen > self.config.index_topk):
             first_full_layer = next(layer for layer in self.layers if not layer.is_linear_attention)
             page_size = first_full_layer.self_attn.indexer.get_block_cache().size(1)
             if attn_metadata.is_decoding:
@@ -1713,8 +1764,9 @@ class Glm5NextModel(nn.Module):
                     self.config.index_kpool, page_size=page_size)
         hc_state = None
         num_tokens = hidden_states.size(0) * hidden_states.size(1)
-        small_cuda_batch = hidden_states.is_cuda and num_tokens <= 32
-        fuse_mhc = (hidden_states.is_cuda and self.layers[0].hc_prepost.can_fuse_decode(
+        is_cuda = hidden_states.device.type == 'cuda'
+        small_cuda_batch = is_cuda and num_tokens <= 32
+        fuse_mhc = (is_cuda and self.layers[0].hc_prepost.can_fuse_decode(
             hidden_states, self.norm.weight, attn_metadata.is_decoding))
         prepare_hc_fp32 = small_cuda_batch and not fuse_mhc
         aux_hidden_states = []
@@ -2005,7 +2057,7 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
         return (kpool_all_fit,)
 
     def _kpool_all_fit(self, context: StepContext) -> bool:
-        if not context.is_decoding or not context.input_ids.is_cuda:
+        if not context.is_decoding or context.input_ids.device.type != 'cuda':
             return False
         # DP ranks must capture/replay the same graph variant, including dummy
         # ranks. An unknown bound takes the normal selection path.
@@ -2156,7 +2208,18 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
             ])
 
         params_dict = dict(self.named_parameters())
+        quant_config = getattr(self, 'quantization_config', None)
+        modelslim = (quant_config or {}).get('quant_method') == 'modelslim'
         for checkpoint_name, loaded_weight in weights:
+            if modelslim:
+                if checkpoint_name == 'rot.weight' or checkpoint_name.endswith('.weight_offset'):
+                    continue
+                if checkpoint_name.endswith('.weight_scale'):
+                    checkpoint_name = checkpoint_name.removesuffix('.weight_scale') + '.scale'
+                checkpoint_name = checkpoint_name.replace('.self_attn.forget_gate.', '.self_attn.')
+                checkpoint_name = re.sub(r'\.(attn|ffn)_hc\.(fn|base|scale)$', r'.hc_\1_\2', checkpoint_name)
+                if is_mtp and '.embed_tokens.' in checkpoint_name:
+                    continue
             is_visual_weight = checkpoint_name.startswith('model.visual.')
             if checkpoint_name.startswith('model.visual.'):
                 if getattr(self.visual, '_is_dummy_mod', False):
@@ -2184,6 +2247,10 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
                 load_weight(param, query, shard_id='q')
                 load_weight(param, key, shard_id='k')
                 load_weight(param, value, shard_id='v')
+                continue
+
+            if modelslim and ('.q_a_proj.' in name or '.kv_a_proj_with_mqa.' in name):
+                load_weight(params_dict[name], loaded_weight)
                 continue
 
             if '.experts.' in name:
@@ -2267,6 +2334,10 @@ class Glm5NextMTPAttention(Glm5NextSparseAttention):
         cache = (caches.row(binding.cache_name, binding.consumer_row)
                  if hasattr(caches, 'row') else
                  caches[binding.cache_name][binding.consumer_row])
+        if cache.device.type == 'npu':
+            from lmdeploy.pytorch.backends.ascend.kpool import update_mtp_cache
+
+            return update_mtp_cache(self.indexer, cache, hidden_states, attn_metadata)
         if not cache.is_cuda:
             raise RuntimeError('GLM-5.3 KPool cache updates require CUDA tensors.')
         key = self.indexer.project_key(hidden_states)[0]
@@ -2313,9 +2384,17 @@ class Glm5NextMTPDecoderLayer(nn.Module):
                 skip_topk=False, **kwargs):
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
+        # Only the first draft selects indices. Later drafts still update
+        # the cache but reuse the saved selection from the first window.
+        kpool_metadata = None
+        if hidden_states.device.type == 'npu' and not skip_topk and attn_metadata is not None:
+            from lmdeploy.pytorch.backends.ascend.kpool import build_pool_key_metadata
+
+            kpool_metadata = build_pool_key_metadata(
+                attn_metadata, hidden_states.size(1), self.self_attn.index_kpool, self.self_attn.index_topk)
         hidden_states = self.self_attn(
             hidden_states, past_key_value, attn_metadata,
-            topk_indices_buffer=topk_indices_buffer, skip_topk=skip_topk)
+            topk_indices_buffer=topk_indices_buffer, skip_topk=skip_topk, kpool_metadata=kpool_metadata)
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         return self.mlp(hidden_states), residual
 
@@ -2341,17 +2420,77 @@ class Glm5NextMTPModel(GlmMoeDsaMTPModel):
         self.topk_indices_buffer = (
             DSATopKIndicesBuffer(self.config.index_topk + self.config.index_kpool - 1)
             if self.uses_dsa_topk_buffer else None)
+        self.is_rot_used = bool((self.quantization_config or {}).get(
+            'quant_description', {}).get('is_rot_used', False))
+        self.rot = (nn.Linear(self.config.hidden_size, self.config.hidden_size,
+                              bias=False, dtype=dtype, device=device)
+                    if self.is_rot_used else None)
+        self._rot_loaded = self.rot is None
+        # QuaRot folds distinct final norm weights into the target and draft
+        # projections. Only the embedding table is still shared.
+        self.draft_head = (ParallelLMHead(self.config.vocab_size, self.config.hidden_size,
+                                          bias=False, dtype=dtype, device=device)
+                           if self.is_rot_used else None)
+        self._draft_head_loaded = self.draft_head is None
         self._load_buffers = {}
+
+    def forward(self, input_ids, position_ids, target_hidden_states, *args,
+                **kwargs):
+        """Rotate target features when required by the checkpoint and run the
+        predictor."""
+        if self.rot is not None:
+            if not self._rot_loaded:
+                raise ValueError('GLM-5.3 MTP requires rot.weight when the '
+                                 'quantization config sets is_rot_used.')
+            if not self._draft_head_loaded:
+                raise ValueError('GLM-5.3 QuaRot MTP requires shared_head.head.weight.')
+            # ModelSlim exports a single target rotation. Recursive drafts
+            # reuse it as an approximation for the predictor hidden states.
+            target_hidden_states = self.rot(target_hidden_states)
+        kwargs.pop('moe_metadata', None)
+        return super().forward(input_ids, position_ids, target_hidden_states,
+                               *args, **kwargs)
 
     def prepare_inputs_for_generation(self, past_key_values, inputs_embeds=None,
                                       context=None):
+        """Reuse target embeddings when the generation context provides
+        them."""
         if context.target_inputs_embeds is not None:
             inputs_embeds = context.target_inputs_embeds
         return super().prepare_inputs_for_generation(past_key_values, inputs_embeds, context)
 
     _layer_idx = staticmethod(Glm5NextForConditionalGeneration._layer_idx)
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        """Keep the top-level rotation and predictor weights needed for
+        streamed loading."""
+        # Run:ai filters shards before load_weights sees the top-level rotation.
+        if name == 'rot.weight':
+            return self.rot is None
+        if name.endswith('.embed_tokens.weight'):
+            return True
+        if name.endswith('.shared_head.head.weight') and getattr(self, 'draft_head', None) is None:
+            return True
+        return super().is_unused_checkpoint_weight(name)
+
     def load_weights(self, weights):
-        weights = ((name, weight) for name, weight in weights
-                   if self._layer_idx(name) == self.config.num_hidden_layers)
-        Glm5NextForConditionalGeneration.load_weights(self, weights, is_mtp=True)
+        """Load the predictor layer and any separate QuaRot projection and
+        rotation weights."""
+        def _mtp_weights():
+            for name, weight in weights:
+                if name == 'rot.weight':
+                    if self.rot is not None:
+                        load_weight(self.rot.weight, weight)
+                        self._rot_loaded = True
+                    continue
+                if self._layer_idx(name) != self.config.num_hidden_layers:
+                    continue
+                if name.endswith('.shared_head.head.weight'):
+                    if self.draft_head is not None:
+                        load_weight(self.draft_head.weight, weight)
+                        self._draft_head_loaded = True
+                    continue
+                yield name, weight
+
+        Glm5NextForConditionalGeneration.load_weights(self, _mtp_weights(),
+                                                      is_mtp=True)

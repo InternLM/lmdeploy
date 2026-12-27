@@ -32,10 +32,16 @@ class AscendLinearW8A8Impl(LinearW8A8Impl):
 
     def update_weights(self, weight: torch.Tensor, scale: torch.Tensor, bias: torch.Tensor | None = None):
         """Update weights."""
+        # Keep the logical [out, in] shape for (partial) checkpoint reloads.
+        # The kernel consumes weight.t(), which is now contiguous. Repeated
+        # updates reuse the layout, including for square matrices.
         if os.getenv('DLINFER_LINEAR_USE_NN_LAYOUT', '0') == '1':
-            weight = weight.data.t().contiguous()
-            scale = scale.data.t().contiguous()
+            weight = weight.t().contiguous().t()
         return weight, scale, bias
+
+    def get_unquantized_weight(self, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+        """Recover the local weight without quantizing an identity matrix."""
+        return weight.float() * scale.float()
 
     def forward(
         self,
