@@ -120,9 +120,49 @@ def _rebuild_tensor_from_numpy(arr: np.ndarray, is_bf16: bool = False) -> torch.
 
 def _rebuild_tensor_from_raw(arr: np.ndarray, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
     """Reconstruct a writable CPU torch.Tensor from a pickled uint8 byte array."""
-    if not arr.flags.writeable:
-        arr = arr.copy()
+    if arr.dtype != np.uint8:
+        raise ValueError(f'Expected uint8 raw tensor buffer, got {arr.dtype}')
+    if not arr.flags.writeable or not arr.flags.c_contiguous:
+        arr = np.ascontiguousarray(arr).copy()
     return torch.from_numpy(arr).view(dtype).reshape(shape)
+
+
+def _tensor_reducer_override(obj: torch.Tensor):
+    """Reduce strided CPU tensors via NumPy or raw uint8 bytes to avoid UntypedStorage.dtype failures."""
+    if (obj.device.type == 'cpu' and obj.layout == torch.strided and not obj.is_quantized
+            and not obj.requires_grad and not obj.is_conj() and not obj.is_neg()):
+        dtype = obj.dtype
+        if obj.is_contiguous():
+            if dtype in _NUMPY_SUPPORTED_DTYPES:
+                return _rebuild_tensor_from_numpy, (obj.numpy(), False)
+            raw = obj.reshape(-1).view(torch.uint8).numpy()
+            return _rebuild_tensor_from_raw, (raw, tuple(obj.shape), dtype)
+        # Newer dtypes (uint16/uint32/uint64/float8_*/float4_*) lack TypedStorage
+        # and fail stdlib pickle.loads() with UntypedStorage.dtype AttributeError.
+        if dtype not in _LEGACY_TYPED_DTYPES:
+            raw = obj.contiguous().reshape(-1).view(torch.uint8).numpy()
+            return _rebuild_tensor_from_raw, (raw, tuple(obj.shape), dtype)
+    return NotImplemented
+
+
+_CLOUD_PICKLER_CLS = None
+
+
+def _get_cloud_pickler_cls():
+    global _CLOUD_PICKLER_CLS
+    if _CLOUD_PICKLER_CLS is None:
+        import cloudpickle
+
+        class _CloudFastPickler(cloudpickle.CloudPickler):
+            """CloudPickler preserving fast/safe CPU tensor reduction for newer dtypes."""
+
+            def reducer_override(self, obj: Any):
+                if type(obj) is torch.Tensor:
+                    return _tensor_reducer_override(obj)
+                return super().reducer_override(obj)
+
+        _CLOUD_PICKLER_CLS = _CloudFastPickler
+    return _CLOUD_PICKLER_CLS
 
 
 def _configure_socket_buffers(sock: socket.socket) -> int:
@@ -144,20 +184,7 @@ class _FastPickler(pickle.Pickler):
     def reducer_override(self, obj: Any):
         obj_type = type(obj)
         if obj_type is torch.Tensor:
-            if (obj.device.type == 'cpu' and obj.layout == torch.strided and not obj.is_quantized
-                    and not obj.requires_grad and not obj.is_conj() and not obj.is_neg()):
-                dtype = obj.dtype
-                if obj.is_contiguous():
-                    if dtype in _NUMPY_SUPPORTED_DTYPES:
-                        return _rebuild_tensor_from_numpy, (obj.numpy(), False)
-                    raw = obj.reshape(-1).view(torch.uint8).numpy()
-                    return _rebuild_tensor_from_raw, (raw, tuple(obj.shape), dtype)
-                # Newer dtypes (uint16/uint32/uint64/float8_*/float4_*) lack TypedStorage
-                # and fail stdlib pickle.loads() with UntypedStorage.dtype AttributeError.
-                if dtype not in _LEGACY_TYPED_DTYPES:
-                    raw = obj.contiguous().reshape(-1).view(torch.uint8).numpy()
-                    return _rebuild_tensor_from_raw, (raw, tuple(obj.shape), dtype)
-            return NotImplemented
+            return _tensor_reducer_override(obj)
         if obj_type in _FAST_SKIP_TYPES:
             return NotImplemented
         # Standard pickle serializes __main__-defined callables/classes by reference,
@@ -176,9 +203,9 @@ def _fast_dumps_buffer(obj: Any) -> tuple[bytes | memoryview, io.BytesIO | None]
         return buf.getbuffer(), buf
     except (pickle.PicklingError, TypeError, AttributeError, RuntimeError):
         buf.close()
-        import cloudpickle
-
-        return cloudpickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL), None
+        cbuf = io.BytesIO()
+        _get_cloud_pickler_cls()(cbuf, protocol=pickle.HIGHEST_PROTOCOL).dump(obj)
+        return cbuf.getbuffer(), cbuf
 
 
 def fast_dumps(obj: Any) -> bytes:
@@ -188,9 +215,10 @@ def fast_dumps(obj: Any) -> bytes:
         _FastPickler(buf, protocol=pickle.HIGHEST_PROTOCOL).dump(obj)
         return buf.getvalue()
     except (pickle.PicklingError, TypeError, AttributeError, RuntimeError):
-        import cloudpickle
-
-        return cloudpickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+        buf.close()
+        cbuf = io.BytesIO()
+        _get_cloud_pickler_cls()(cbuf, protocol=pickle.HIGHEST_PROTOCOL).dump(obj)
+        return cbuf.getvalue()
 
 
 def fast_loads(data: bytes | bytearray | memoryview | mmap.mmap) -> Any:
@@ -595,10 +623,10 @@ class LocalIPCServer:
                 ch.attach_loop(loop)
 
     def _on_worker_frame(self, rank: int, kind: int, epoch: int, payload: Any) -> None:
+        if epoch != self.epoch:
+            return
         if kind == _KIND_ERROR:
             self._mark_failed(RuntimeError(f'Worker rank {rank} failed: {payload}'))
-            return
-        if epoch != self.epoch:
             return
         if self._queues is not None:
             self._queues[rank].put_nowait(payload)
@@ -715,6 +743,7 @@ class LocalIPCWorker:
         self._on_input = on_input
         self._get_output = get_output
         self._paused = False
+        self._outputs_paused = False
         self._closed = False
         self._output_task: asyncio.Task | None = None
 
@@ -744,7 +773,7 @@ class LocalIPCWorker:
         return self._epoch
 
     def _start_output_loop(self, loop: asyncio.AbstractEventLoop) -> None:
-        if self._closed or self._paused:
+        if self._closed or self._paused or self._outputs_paused:
             return
         if self._output_task is not None and not self._output_task.done():
             return
@@ -776,9 +805,9 @@ class LocalIPCWorker:
 
     async def _output_push_loop(self) -> None:
         try:
-            while not self._closed and not self._paused:
+            while not self._closed and not self._paused and not self._outputs_paused:
                 output = await self._get_output()
-                if self._closed or self._paused:
+                if self._closed or self._paused or self._outputs_paused:
                     break
                 raw, buf = _fast_dumps_buffer(output)
                 try:
@@ -796,9 +825,9 @@ class LocalIPCWorker:
             logger.exception('LocalIPCWorker rank[%d] output push loop failed.', self.rank)
             self._send_error(exc)
 
-    async def pause(self) -> None:
-        """Stop pushing outputs and ignore incoming inputs until ``resume``."""
-        self._paused = True
+    async def pause_outputs(self) -> None:
+        """Stop pushing outputs while still delivering current-epoch inputs until sleep settles."""
+        self._outputs_paused = True
         task = self._output_task
         self._output_task = None
         if task is not None and not task.done():
@@ -806,18 +835,26 @@ class LocalIPCWorker:
             with contextlib.suppress(asyncio.CancelledError, BaseException):
                 await task
 
+    async def pause(self) -> None:
+        """Stop pushing outputs and ignore incoming inputs until ``resume``."""
+        self._paused = True
+        await self.pause_outputs()
+        self._channel.clear_pending()
+
     async def resume(self, epoch: int) -> None:
         """Resume accepting inputs and pushing outputs under a new epoch."""
         if self._closed:
             return
         self._epoch = epoch
         self._paused = False
+        self._outputs_paused = False
         self._start_output_loop(asyncio.get_running_loop())
 
     async def close(self) -> None:
         """Close the socket and cancel the background output push task."""
         self._closed = True
         self._paused = True
+        self._outputs_paused = True
         self._channel.close()
         task = self._output_task
         self._output_task = None
@@ -830,6 +867,7 @@ class LocalIPCWorker:
         """Best-effort synchronous close for teardown paths without an await."""
         self._closed = True
         self._paused = True
+        self._outputs_paused = True
         self._channel.close()
         task = self._output_task
         self._output_task = None

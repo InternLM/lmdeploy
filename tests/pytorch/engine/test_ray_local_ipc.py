@@ -365,10 +365,10 @@ def test_local_ipc_worker_pause_and_resume_epoch():
 @pytest.mark.skipif(not is_local_ipc_supported(), reason='Linux AF_UNIX SOCK_SEQPACKET + /dev/shm required')
 def test_local_ipc_on_input_error_and_stale_epoch_error():
     async def _run():
+        # 1. Error frame from the active epoch must surface to waiters.
         server = LocalIPCServer(1)
         sock_path, token = server.prepare_listen()
         out_q: asyncio.Queue = asyncio.Queue()
-        worker_holder = {}
 
         def _bad_input(payload):
             raise RuntimeError(f'bad input: {payload}')
@@ -376,18 +376,43 @@ def test_local_ipc_on_input_error_and_stale_epoch_error():
         loop = asyncio.get_running_loop()
         fut = loop.run_in_executor(None, server.accept_all, token, lambda: None, 5.0)
         await asyncio.sleep(0.02)
-        worker_holder['w'] = LocalIPCWorker(sock_path, 0, token, 1, on_input=_bad_input, get_output=out_q.get)
+        w = LocalIPCWorker(sock_path, 0, token, 1, on_input=_bad_input, get_output=out_q.get)
         await fut
-        w = worker_holder['w']
         try:
-            # Error frame from epoch 1 must still surface even if driver bumps to epoch 2 right after.
             server.send_all('poison')
-            server.bump_epoch()
             with pytest.raises(RuntimeError, match='bad input: poison'):
                 await asyncio.wait_for(server.get(0), timeout=2.0)
         finally:
             await w.close()
             server.close()
+
+        # 2. Stale-epoch error frames must be ignored after epoch bump (e.g. sleep/wakeup).
+        server2 = LocalIPCServer(1)
+        sock_path2, token2 = server2.prepare_listen()
+        out_q2: asyncio.Queue = asyncio.Queue()
+        received2 = []
+
+        def _maybe_bad_input(payload):
+            if payload == 'poison':
+                raise RuntimeError('stale poison')
+            received2.append(payload)
+
+        fut2 = loop.run_in_executor(None, server2.accept_all, token2, lambda: None, 5.0)
+        await asyncio.sleep(0.02)
+        w2 = LocalIPCWorker(sock_path2, 0, token2, 1, on_input=_maybe_bad_input, get_output=out_q2.get)
+        await fut2
+        try:
+            server2.send_all('poison')
+            new_epoch = server2.bump_epoch()
+            await asyncio.sleep(0.05)
+            await w2.resume(new_epoch)
+            server2.send_all('ok_after_bump')
+            out_q2.put_nowait('res_epoch2')
+            assert await asyncio.wait_for(server2.get(0), timeout=2.0) == 'res_epoch2'
+            assert received2 == ['ok_after_bump']
+        finally:
+            await w2.close()
+            server2.close()
 
     asyncio.run(_run())
 
@@ -412,15 +437,16 @@ def test_ray_executor_failed_sleep_keeps_epoch():
     assert len(ex._output_steps) == 1
 
 
-def test_ray_worker_wrapper_sleep_resumes_local_ipc_on_early_failure():
+def test_ray_worker_wrapper_sleep_pauses_outputs_then_inputs_and_recovers():
     pytest.importorskip('ray')
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
     from lmdeploy.pytorch.engine.executor.ray_executor import RayWorkerWrapper
 
+    # 1. Early failure before sleeping resumes local IPC without pausing inputs.
     wrapper = RayWorkerWrapper.__new__(RayWorkerWrapper)
-    ipc = SimpleNamespace(epoch=4, pause=AsyncMock(), resume=AsyncMock())
+    ipc = SimpleNamespace(epoch=4, pause_outputs=AsyncMock(), pause=AsyncMock(), resume=AsyncMock())
     wrapper._local_ipc = ipc
     wrapper.model_agent = SimpleNamespace(
         state=SimpleNamespace(is_sleeping=False),
@@ -429,8 +455,35 @@ def test_ray_worker_wrapper_sleep_resumes_local_ipc_on_early_failure():
 
     with pytest.raises(NotImplementedError, match='memdecode unsupported'):
         asyncio.run(wrapper.sleep(1))
-    ipc.pause.assert_awaited_once_with()
+    ipc.pause_outputs.assert_awaited_once_with()
+    ipc.pause.assert_not_awaited()
     ipc.resume.assert_awaited_once_with(4)
+
+    # 2. Normal sleep calls pause_outputs() BEFORE super().sleep() and pause() AFTER.
+    events = []
+
+    async def _pause_outputs():
+        events.append('pause_outputs')
+
+    async def _agent_sleep(level):
+        events.append(f'agent_sleep:{level}')
+
+    async def _pause():
+        events.append('pause')
+
+    wrapper2 = RayWorkerWrapper.__new__(RayWorkerWrapper)
+    wrapper2._local_ipc = SimpleNamespace(
+        epoch=5,
+        pause_outputs=_pause_outputs,
+        pause=_pause,
+        resume=AsyncMock(),
+    )
+    wrapper2.model_agent = SimpleNamespace(
+        state=SimpleNamespace(is_sleeping=True),
+        sleep=_agent_sleep,
+    )
+    asyncio.run(wrapper2.sleep(2))
+    assert events == ['pause_outputs', 'agent_sleep:2', 'pause']
 
 
 @pytest.mark.skipif(not is_local_ipc_supported(), reason='Linux AF_UNIX SOCK_SEQPACKET + /dev/shm required')
@@ -539,6 +592,14 @@ def test_local_ipc_routed_experts_uint16_inline_and_shm():
             assert out2['tensor'].shape == big_re.shape
             assert torch.equal(out2['tensor'].view(torch.uint8), big_re.view(torch.uint8))
 
+            # Large uint16 + lambda in one SHM payload (exercises _CloudFastPickler end-to-end across processes)
+            pytest.importorskip('cloudpickle')
+            server.send_all({'seq': 3, 'fn': lambda x: x + 1, 'tensor': big_re})
+            out3 = await asyncio.wait_for(server.get(0), timeout=5.0)
+            assert out3['seq'] == 3
+            assert out3['tensor'].dtype == torch.uint16
+            assert torch.equal(out3['tensor'].view(torch.uint8), big_re.view(torch.uint8))
+
         asyncio.run(_run())
     finally:
         server.close()
@@ -546,3 +607,132 @@ def test_local_ipc_routed_experts_uint16_inline_and_shm():
         if p.is_alive():
             p.kill()
             p.join(timeout=2)
+
+
+def test_fast_dumps_cloudpickle_mixed_with_uint_and_fp8_tensors():
+    """Verify cloudpickle fallback (lambda/__main__) still handles uint16/32/64 & FP8/FP4 tensors."""
+    pytest.importorskip('cloudpickle')
+    from lmdeploy.pytorch.engine.executor.ray_local_ipc import (
+        _fast_dumps_buffer,
+        _rebuild_tensor_from_raw,
+    )
+
+    class _MainLogitsProc:
+
+        def __init__(self, table):
+            self.table = table
+
+        def __call__(self, x):
+            return x + int(self.table.reshape(-1)[0].to(torch.int64))
+
+    _MainLogitsProc.__module__ = '__main__'
+
+    tensors = {
+        'bf16_scalar': torch.tensor(2.5, dtype=torch.bfloat16),
+        'quantized': torch.quantize_per_tensor(torch.tensor([1.0, -2.0]), 0.1, 10, torch.quint8),
+    }
+    for name in ('uint16', 'uint32', 'uint64'):
+        dt = getattr(torch, name, None)
+        if dt is not None:
+            t = torch.arange(12, dtype=torch.int64).to(dt).reshape(3, 4)
+            tensors[f'{name}_contig'] = t
+            tensors[f'{name}_noncontig'] = t.t()
+    for name in ('float8_e4m3fn', 'float8_e5m2', 'float8_e4m3fnuz', 'float8_e5m2fnuz', 'float8_e8m0fnu',
+                 'float4_e2m1fn_x2'):
+        dt = getattr(torch, name, None)
+        if dt is not None:
+            t = torch.arange(12, dtype=torch.uint8).view(dt).reshape(3, 4)
+            tensors[f'{name}_contig'] = t
+            tensors[f'{name}_noncontig'] = t.t()
+
+    payload = {
+        'fn': lambda x: x * 3,
+        'proc': _MainLogitsProc(tensors.get('uint16_contig', torch.tensor([5], dtype=torch.int64))),
+        'tensors': tensors,
+    }
+
+    for use_buffer in (False, True):
+        if use_buffer:
+            raw, buf = _fast_dumps_buffer(payload)
+            try:
+                restored = fast_loads(raw)
+            finally:
+                if isinstance(raw, memoryview):
+                    raw.release()
+                if buf is not None:
+                    buf.close()
+        else:
+            restored = fast_loads(fast_dumps(payload))
+
+        assert restored['fn'](4) == 12
+        assert restored['proc'](10) == 10
+        for key, expected in tensors.items():
+            actual = restored['tensors'][key]
+            assert actual.dtype == expected.dtype, key
+            assert actual.shape == expected.shape, key
+            if expected.is_quantized:
+                assert torch.equal(actual.dequantize(), expected.dequantize()), key
+            else:
+                assert torch.equal(
+                    actual.contiguous().reshape(-1).view(torch.uint8),
+                    expected.contiguous().reshape(-1).view(torch.uint8),
+                ), key
+
+    # Read-only raw buffer and invalid dtype checks on _rebuild_tensor_from_raw.
+    ro = np.array([1, 0, 2, 0], dtype=np.uint8)
+    ro.setflags(write=False)
+    rebuilt = _rebuild_tensor_from_raw(ro, (2,), torch.uint16 if hasattr(torch, 'uint16') else torch.int16)
+    assert rebuilt.shape == (2,)
+    with pytest.raises(ValueError, match='Expected uint8'):
+        _rebuild_tensor_from_raw(np.array([1, 2], dtype=np.int16), (2,), torch.int16)
+
+
+@pytest.mark.skipif(not is_local_ipc_supported(), reason='Linux AF_UNIX SOCK_SEQPACKET + /dev/shm required')
+def test_local_ipc_pause_outputs_allows_inflight_input_before_pause():
+    """Verify pause_outputs() keeps delivering current-epoch inputs until pause() after sleep settles."""
+    async def _run():
+        server = LocalIPCServer(1)
+        sock_path, token = server.prepare_listen()
+        received = []
+        in_event = asyncio.Event()
+        out_q: asyncio.Queue = asyncio.Queue()
+
+        def _on_input(payload):
+            received.append(payload)
+            in_event.set()
+
+        loop = asyncio.get_running_loop()
+        fut = loop.run_in_executor(None, server.accept_all, token, lambda: None, 5.0)
+        await asyncio.sleep(0.02)
+        w = LocalIPCWorker(sock_path, 0, token, 1, on_input=_on_input, get_output=out_q.get)
+        await fut
+        try:
+            # Pause outputs before sleep: output push stops, but committed step N+1 still arrives.
+            await w.pause_outputs()
+            out_q.put_nowait('suppressed_output')
+            server.send_all('inflight_step_n_plus_1')
+            await asyncio.wait_for(in_event.wait(), timeout=2.0)
+            assert received == ['inflight_step_n_plus_1']
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(server.get(0), timeout=0.05)
+
+            # After sleep settles, pause() drops further inputs until resume(new_epoch).
+            await w.pause()
+            server.send_all('dropped_while_sleeping')
+            await asyncio.sleep(0.03)
+            assert received == ['inflight_step_n_plus_1']
+
+            # Wakeup resumes both input delivery and output pushing under epoch 2.
+            new_epoch = server.bump_epoch()
+            while not out_q.empty():
+                out_q.get_nowait()
+            await w.resume(new_epoch)
+            server.send_all('post_wakeup_step')
+            out_q.put_nowait('post_wakeup_out')
+            assert await asyncio.wait_for(server.get(0), timeout=2.0) == 'post_wakeup_out'
+            assert received == ['inflight_step_n_plus_1', 'post_wakeup_step']
+        finally:
+            await w.close()
+            server.close()
+
+    asyncio.run(_run())

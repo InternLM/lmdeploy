@@ -290,10 +290,10 @@ class RayWorkerWrapper(WorkerWrapperBase):
             await local_ipc.close()
 
     async def sleep(self, level: int = 1):
-        """Pause local IPC output push before putting the model agent to sleep."""
+        """Pause local IPC output push before sleep, then pause inputs after sleep settles."""
         local_ipc = self._local_ipc
         if local_ipc is not None:
-            await local_ipc.pause()
+            await local_ipc.pause_outputs()
         try:
             await super().sleep(level)
         except BaseException:
@@ -302,6 +302,8 @@ class RayWorkerWrapper(WorkerWrapperBase):
                 with contextlib.suppress(BaseException):
                     await local_ipc.resume(local_ipc.epoch)
             raise
+        if local_ipc is not None and self._local_ipc is local_ipc:
+            await local_ipc.pause()
 
     async def stop_async(self):
         """Close local IPC before cancelling model agent tasks."""
