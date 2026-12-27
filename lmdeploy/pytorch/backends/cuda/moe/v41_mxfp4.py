@@ -1101,6 +1101,13 @@ def resolve_v41_tp_pad_ffn_dim(ffn_dim: int, tp: int, align: int = 64) -> tuple[
     return valid_local, padded_local
 
 
+def humming_w13_pad_align() -> int:
+    align = int(os.environ.get('LMDEPLOY_V41_HUMMING_W13_PAD_ALIGN', '64'))
+    if align not in (64, 128):
+        raise ValueError('LMDEPLOY_V41_HUMMING_W13_PAD_ALIGN must be 64 or 128')
+    return align
+
+
 def should_use_v41_humming_indexed(
     backend: str | None = None,
     *,
@@ -1124,12 +1131,13 @@ def should_use_v41_humming_indexed(
     sm90_ok = is_sm90_cuda(cuda_dev)
     hum_ok = is_humming_kernels_available()
 
+    align = humming_w13_pad_align()
     if tp > 1:
-        pad_info = resolve_v41_tp_pad_ffn_dim(ffn_dim, tp, align=64)
+        pad_info = resolve_v41_tp_pad_ffn_dim(ffn_dim, tp, align=align)
         valid_local, padded_local = pad_info if pad_info is not None else (None, None)
     else:
         valid_local = ffn_dim if (ffn_dim > 0 and ffn_dim % 32 == 0) else None
-        padded_local = ((valid_local + 63) // 64) * 64 if valid_local is not None else None
+        padded_local = ((valid_local + align - 1) // align) * align if valid_local is not None else None
 
     if explicit:
         if not sm90_ok:
@@ -1173,7 +1181,7 @@ class HummingIndexedV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
     """
 
     prefers_int32_topk_ids = True
-    supports_partial_expert_repack = False
+    supports_partial_expert_repack = True
     supports_fused_shared_out = True
     requires_ep_all_reduce = False
     requires_weight_repack = True
@@ -1403,7 +1411,7 @@ class HummingIndexedV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
             shape_n_stacks=[rows],
             shape_k_stacks=[cols],
             param_dtype=torch.bfloat16,
-            num_experts=self.num_experts,
+            num_experts=weight.shape[0],
         )
         if self.use_w4a16:
             in_schema = HummingInputSchema(a_dtype=hd.bfloat16)
@@ -1415,11 +1423,15 @@ class HummingIndexedV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
                 input_quant_mode=InputQuantizationMode.DynamicGroup,
             )
         cfg_kwargs: dict[str, Any] = dict(
-            num_experts=self.num_experts,
+            num_experts=weight.shape[0],
             torch_dtype=torch.bfloat16,
             device=weight.device,
             tensors=conv,
         )
+        if is_gate_up and rows % 256 == 128:
+            if w_u8.shape[1:] != (rows, cols // 2) or s_u8.shape[1:] != (rows, cols // 32):
+                raise ValueError(f'Invalid W13 canonical data or scale layout for N={rows}, K={cols}')
+            cfg_kwargs['pad_n_to_multiple'] = 128
         if pad_k_to_multiple > 0:
             cfg_kwargs['pad_k_to_multiple'] = pad_k_to_multiple
         cfg = prepare_layer_config(
@@ -1429,8 +1441,13 @@ class HummingIndexedV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
             in_schema,
             **cfg_kwargs,
         )
+        if is_gate_up and rows % 256 == 128 and cfg.shape_n != rows:
+            raise RuntimeError(f'Humming W13 expected N={rows}, got {cfg.shape_n}')
         transformed = transform_tensors(cfg, conv)
-        tuning = get_heuristics_config(layer_config=cfg, gemm_type='indexed', device=weight.device)
+        # Subset configs only describe the transform, never a GEMM launch.
+        tuning = None
+        if weight.size(0) == self.num_experts:
+            tuning = get_heuristics_config(layer_config=cfg, gemm_type='indexed', device=weight.device)
         return cfg, transformed['weight'], transformed['weight_scale'], transformed.get('weight_scale_2'), tuning
 
     @staticmethod
@@ -1449,43 +1466,88 @@ class HummingIndexedV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
         gate_up_scale: torch.Tensor,
         down_weight: torch.Tensor,
         down_scale: torch.Tensor,
+        gate_up_dirty_experts: list[int] | None = None,
+        down_dirty_experts: list[int] | None = None,
+        gate_up_staged: tuple[torch.Tensor, torch.Tensor] | None = None,
+        down_staged: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
         device = gate_up_weight.device
+        live = (gate_up_weight, gate_up_scale, down_weight, down_scale)
+        if self._repacked and not gate_up_dirty_experts and not down_dirty_experts:
+            return live
         if device.type != 'cuda':
-            if not self._repacked:
-                self._needs_repack = True
-            return gate_up_weight, gate_up_scale, down_weight, down_scale
+            self._needs_repack = True
+            return live
 
-        self._import_humming()
-        if not self._gate_up_repacked:
-            self._cfg1, gate_up_weight, gate_up_scale, self._ws2_1, self._w13_tuning = self._transform_pair(
-                gate_up_weight,
-                gate_up_scale,
-                2 * self.ffn_dim,
-                self.hidden_dim,
-                self.act_group_size_w13,
-                is_gate_up=True,
-            )
-            self._w13_tuning_str = json.dumps(self._w13_tuning)
-            self._gate_up_repacked = True
-        if not self._down_repacked:
-            w2_pad_k = self._use_w2_pad_k()
-            w2_cols = self.valid_ffn_dim if w2_pad_k else self.ffn_dim
-            self._cfg2, down_weight, down_scale, self._ws2_2, self._w2_tuning = self._transform_pair(
-                down_weight,
-                down_scale,
-                self.hidden_dim,
-                w2_cols,
-                self.act_group_size_w2,
-                is_gate_up=False,
-                pad_k_to_multiple=128 if w2_pad_k else 0,
-            )
-            self._w2_tuning_str = json.dumps(self._w2_tuning)
-            self._down_repacked = True
+        # Deferred offload reloads may still have CPU-resident secondary scales.
+        self.ensure_buffers(device)
+        return self._repack_pairs(live, gate_up_dirty_experts, down_dirty_experts, gate_up_staged, down_staged)
 
+    def _repack_pairs(self, live, gate_up_dirty_experts, down_dirty_experts, gate_up_staged, down_staged):
+        gate_up_weight, gate_up_scale, down_weight, down_scale = live
+        device = gate_up_weight.device
+        # Validate both transforms before committing either one. A subset config has
+        # num_experts=len(dirty) and must never replace the full runtime config.
+        plans = []
+        for gate, packed, dirty, staged, weight, scale, cfg, ws2 in (
+            (True, self._gate_up_repacked, gate_up_dirty_experts, gate_up_staged,
+             gate_up_weight, gate_up_scale, self._cfg1, self._ws2_1),
+            (False, self._down_repacked, down_dirty_experts, down_staged,
+             down_weight, down_scale, self._cfg2, self._ws2_2),
+        ):
+            if packed and not dirty:
+                continue
+            w, s = weight, scale
+            if packed:
+                if (staged is None or dirty != sorted(set(dirty)) or dirty[0] < 0
+                        or dirty[-1] >= self.num_experts or any(t.size(0) != len(dirty) for t in staged)):
+                    raise RuntimeError('Expected sorted dirty IDs and matching staged canonical Humming experts.')
+                w, s = (t.to(device) for t in staged)
+            pad_k = not gate and self._use_w2_pad_k()
+            new_cfg, nw, ns, nw2, tuning = self._transform_pair(
+                w, s, 2 * self.ffn_dim if gate else self.hidden_dim,
+                self.hidden_dim if gate else (self.valid_ffn_dim if pad_k else self.ffn_dim),
+                self.act_group_size_w13 if gate else self.act_group_size_w2,
+                is_gate_up=gate, pad_k_to_multiple=128 if pad_k else 0,
+            )
+            pairs = ((weight, nw), (scale, ns), (ws2, nw2))
+            compatible = packed and cfg.weight_scale_2_type == new_cfg.weight_scale_2_type and all(
+                (dst is None and src is None) or (
+                    dst is not None and src is not None and dst.dtype == src.dtype
+                    and dst.shape == (self.num_experts, *src.shape[1:]) and src.size(0) == len(dirty)
+                ) for dst, src in pairs
+            )
+            if packed and not compatible and len(dirty) != self.num_experts:
+                raise RuntimeError(
+                    f'Incompatible Humming weight_scale_2_type ({cfg.weight_scale_2_type} -> '
+                    f'{new_cfg.weight_scale_2_type}) or packed shape/dtype change. Reload all experts.'
+                )
+            plans.append((gate, dirty, compatible, pairs, new_cfg, tuning))
+
+        for gate, dirty, compatible, pairs, new_cfg, tuning in plans:
+            if compatible:
+                idx = None if len(dirty) == self.num_experts else torch.tensor(dirty, device=device, dtype=torch.long)
+                for dst, src in pairs:
+                    if dst is not None:
+                        # Byte view also supports FP8 scale tensors without index_copy kernels.
+                        if idx is None:
+                            dst.copy_(src)
+                        else:
+                            # Preserve dimension zero even for scalar-per-expert FP32 ws2.
+                            dst.unsqueeze(-1).view(torch.uint8).index_copy_(
+                                0, idx, src.unsqueeze(-1).view(torch.uint8))
+            elif gate:
+                self._cfg1, self._w13_tuning = new_cfg, tuning
+                gate_up_weight, gate_up_scale, self._ws2_1 = (src for _, src in pairs)
+                self._w13_tuning_str = json.dumps(tuning)
+                self._gate_up_repacked = True
+            else:
+                self._cfg2, self._w2_tuning = new_cfg, tuning
+                down_weight, down_scale, self._ws2_2 = (src for _, src in pairs)
+                self._w2_tuning_str = json.dumps(tuning)
+                self._down_repacked = True
         self._needs_repack = False
         self._warned_unrepacked = False
-        self.ensure_buffers(device)
         return gate_up_weight, gate_up_scale, down_weight, down_scale
 
     def forward(
@@ -1577,6 +1639,8 @@ class HummingIndexedV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
             tuning_config=self._w13_tuning_str,
         )
 
+        if gate_up.size(-1) != 2 * self.ffn_dim or gate_up.stride(-2) != 2 * self.ffn_dim:
+            raise RuntimeError('Unexpected Humming gate/up output width or row stride.')
         if self.use_w4a16:
             act_in = v41_swiglu_clamp(gate_up, limit=self.swiglu_limit if self.swiglu_limit > 0 else None)
             act_s = None

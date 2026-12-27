@@ -1692,6 +1692,8 @@ def test_humming_indexed_tp8_n128_end_to_end_and_lifecycle(monkeypatch):
     w2_d, w2_i8, s2_e8 = _make_mxfp4(num_experts, hidden_dim, ffn_dim, seed=82)
     _load_layer_weights(layer, w1_i8, s1_e8, w2_i8, s2_e8)
     layer.update_weights()
+    assert layer.impl._cfg1.shape_n == 640
+    assert layer.gate_up.weight.nbytes == num_experts * 640 * hidden_dim // 2
     assert layer.impl._cfg2.shape_k == 384
     assert layer.impl._cfg2.pad_shape_k == 96
     assert layer.impl._cfg2.use_packed_k_layout is True
@@ -1728,6 +1730,12 @@ def test_humming_indexed_tp8_n128_end_to_end_and_lifecycle(monkeypatch):
             torch.cuda.set_sync_debug_mode('default')
     g.replay()
     torch.cuda.synchronize()
+    # Large-M and decode use the very same repack and tuning metadata.
+    ptrs = tuple(p.data_ptr() for p in (layer.gate_up.weight, layer.gate_up.scale, layer.down.weight, layer.down.scale))
+    pf = layer(x.repeat(64, 1), ws.repeat(64, 1), ids.repeat(64, 1), all_reduce=False)
+    assert _cos_diff(pf, ref.repeat(64, 1)) < 5e-3
+    assert ptrs == tuple(p.data_ptr() for p in (
+        layer.gate_up.weight, layer.gate_up.scale, layer.down.weight, layer.down.scale))
     # Humming Stream-K uses non-deterministic inter-CTA K reduction (~3e-5 cosine jitter);
     # verify CG replay and sleep/wakeup agree tightly with both eager and FP32 reference.
     assert _cos_diff(out_cg, out_sh) < 5e-4
@@ -2546,3 +2554,134 @@ def test_a14_stream_keyed_scratch_caches_cpu(monkeypatch):
     c_cap = gemv_mod._shared_counters(0, 16, device='cpu')
     assert c_cap.shape == (gemv_mod.COUNTERS,)
     assert (0, 3003) not in gemv_mod._SHARED_COUNTERS_CACHE
+
+
+def test_humming_w13_byte_budget_and_staged_reload(monkeypatch):
+    from lmdeploy.pytorch.nn.moe.v4_fp4 import FusedMoEV4FP4, V4ExpertTPWeights
+
+    _patch_dist(monkeypatch, attn_tp=8, moe_tp=8, moe_tp_rank=3)
+    monkeypatch.setattr(v41, 'is_sm90_cuda', lambda *_: True)
+    monkeypatch.setattr(v41, 'is_humming_kernels_available', lambda: True)
+    sizes = []
+    for align, width in ((64, 640), (128, 768)):
+        monkeypatch.setenv('LMDEPLOY_V41_HUMMING_W13_PAD_ALIGN', str(align))
+        assert v41.should_use_v41_humming_indexed(
+            'auto', ep_size=1, tp=8, hidden_dim=5120, ffn_dim=2304, enable_deterministic=False
+        ) == (True, 288, width // 2)
+        pair = V4ExpertTPWeights(4, 5120, 2304, 'gate_up', torch.device('meta'), align)
+        sizes.append(pair.weight.nbytes + pair.scale.nbytes)
+    assert sizes[0] * 6 == sizes[1] * 5
+
+    layer = FusedMoEV4FP4(128, 2304, 4, 2, device='cpu')
+    layer.impl = v41.HummingIndexedV41MXFP4MoEImpl(
+        top_k=2, num_experts=4, hidden_dim=128, ffn_dim=320, valid_ffn_dim=288)
+    for name in ('gate_up', 'down'):
+        pair = V4ExpertTPWeights(4, 128, 2304, name, torch.device('cpu'), 64)
+        pair.set_partial_repack_staging(True)
+        pair.update(torch.zeros(4, 32, dtype=torch.int32), torch.zeros(4, 8, dtype=torch.uint8), repacked=True)
+        setattr(layer, name, pair)
+    layer.impl._gate_up_repacked = layer.impl._down_repacked = True
+    gu = layer.gate_up
+    ptr = gu.weight.data_ptr()
+    w = torch.ones(2304, 64, dtype=torch.int8)
+    scale = torch.full((2304, 4), 127, dtype=torch.uint8)
+    gu.weight_loader(gu.weight, w, 2, 'gate')
+    with pytest.raises(RuntimeError, match='Incomplete canonical reload'):
+        layer.update_weights()
+    gu.weight_loader(gu.weight, w * 2, 2, 'up')
+    for shard in ('gate', 'up'):
+        gu.scale_loader(gu.scale, scale, 2, shard)
+    assert gu.get_dirty_experts() == [2]
+    sw, ss = gu.staged_pair([2])
+    assert sw.shape == (1, 640, 64) and ss.shape == (1, 640, 4)
+    assert (sw[0, :288] == 1).all() and (sw[0, 320:608] == 2).all()
+    for t in (sw, ss.view(torch.uint8)):
+        assert not t.view(2, 320, -1)[:, 288:].any()
+    assert gu.weight.data_ptr() == ptr and not gu.weight.any() and not gu.scale.any()
+    layer.abort_weight_update()
+    assert not gu._staged_w and not gu._staged_s
+    with pytest.raises(RuntimeError, match='aborted'):
+        layer.update_weights()
+    with pytest.raises(RuntimeError, match='aborted'):
+        layer(None, None, None)
+
+
+def test_humming_dirty_pair_transaction_and_scalar_ws2(monkeypatch):
+    impl = v41.HummingIndexedV41MXFP4MoEImpl(top_k=2, num_experts=4, hidden_dim=128, ffn_dim=320, valid_ffn_dim=288)
+    calls = []
+    channel = False
+
+    def transform(w, scale, rows, cols, group, *, is_gate_up, pad_k_to_multiple):
+        calls.append((len(w), rows, cols, pad_k_to_multiple))
+        is_channel = channel and not is_gate_up
+        cfg = SimpleNamespace(weight_scale_2_type='CHANNEL' if is_channel else 'TENSOR')
+        ws2 = w[:, 0].float()
+        if is_channel:
+            ws2 = ws2[:, None].expand(-1, 128).contiguous()
+        return cfg, w.int() * 2, scale.clone(), ws2, []
+
+    monkeypatch.setattr(impl, '_transform_pair', transform)
+    tensors = tuple(torch.zeros(4, 4, dtype=torch.uint8) for _ in range(4))
+    packed = impl._repack_pairs(tensors, None, None, None, None)
+    assert calls == [(4, 640, 128, 0), (4, 128, 288, 128)]
+    ptrs = [t.data_ptr() for t in (*packed, impl._ws2_1, impl._ws2_2)]
+    impl.update_weights(*packed, gate_up_dirty_experts=[], down_dirty_experts=[])
+    assert len(calls) == 2
+    for dirty in ([2], [0, 3], [0, 1, 2, 3]):
+        staged = (torch.full((len(dirty), 4), len(dirty), dtype=torch.uint8),) * 2
+        packed = impl._repack_pairs(packed, dirty, dirty, staged, staged)
+        assert calls[-2:] == [(len(dirty), 640, 128, 0), (len(dirty), 128, 288, 128)]
+        assert [t.data_ptr() for t in (*packed, impl._ws2_1, impl._ws2_2)] == ptrs
+        assert (impl._ws2_2[dirty] == len(dirty)).all()
+        assert (packed[0][dirty] == 2 * len(dirty)).all()
+    channel = True
+    with pytest.raises(RuntimeError, match='weight_scale_2_type.*Reload all experts'):
+        impl._repack_pairs(packed, [1], [1], [t[:1] for t in tensors[:2]], [t[:1] for t in tensors[2:]])
+    assert (packed[0] == 8).all()  # incompatible W2 did not partially commit W13
+    impl._repack_pairs(packed, [], list(range(4)), None, tensors[2:])
+    assert impl._ws2_2.shape == (4, 128)
+
+
+@pytest.mark.skipif(not (_HAS_SM90 and _HAS_HUMMING), reason='Requires SM90 + Humming')
+@torch.inference_mode()
+def test_humming_indexed_dirty_parity_with_full_transform(monkeypatch):
+    from lmdeploy.pytorch.nn.moe.v4_fp4 import FusedMoEV4FP4
+
+    _patch_dist(monkeypatch, attn_tp=8, moe_tp=8, moe_tp_rank=1, share_tp_group=True)
+    monkeypatch.setenv('LMDEPLOY_V41_MOE_BACKEND', 'humming_indexed')
+    monkeypatch.setenv('LMDEPLOY_V41_HUMMING_W13_PAD_ALIGN', '64')
+
+    def make_layer():
+        return FusedMoEV4FP4(5120, 2304, 4, 2, device='cuda', enable_v41_mxfp4=True)
+
+    def weights(seed):
+        return (*_make_mxfp4(4, 4608, 5120, seed=seed, need_dense=False)[1:],
+                *_make_mxfp4(4, 5120, 2304, seed=seed + 1, need_dense=False)[1:])
+
+    def live(layer):
+        return [t for t in (layer.gate_up.weight, layer.gate_up.scale, layer.down.weight, layer.down.scale,
+                            layer.impl._ws2_1, layer.impl._ws2_2) if t is not None]
+
+    layer = make_layer()
+    canonical = weights(41)
+    _load_layer_weights(layer, *canonical)
+    layer.update_weights()
+    ptrs = [t.data_ptr() for t in live(layer)]
+    for dirty in ([1], [0, 3], list(range(4))):
+        old = [t.clone() for t in live(layer)]
+        new = weights(44 + len(dirty))
+        for i in dirty:
+            for dst, src in zip(canonical, new):
+                dst[i].copy_(src[i])
+            target = SimpleNamespace(expert_offset=i, gate_up=layer.gate_up, down=layer.down)
+            _load_layer_weights(target, *(t[i:i + 1] for t in new))
+        assert all(torch.equal(a.view(torch.uint8), b.view(torch.uint8)) for a, b in zip(old, live(layer)))
+        layer.update_weights()
+        layer.update_weights()
+        assert [t.data_ptr() for t in live(layer)] == ptrs
+        assert not layer.gate_up._staged_w and not layer.down._staged_s
+        ref = make_layer()
+        _load_layer_weights(ref, *canonical)
+        ref.update_weights()
+        for a, b in zip(live(layer), live(ref)):
+            assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
