@@ -437,6 +437,32 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
                     return False
         return True
 
+    def publish_loaded_checkpoint(self, seq, step):
+        """Retain an all-TP completed Store checkpoint for later local hits.
+
+        Publishing KV alone is insufficient for hybrid models. In particular, a short suffix may produce only a later
+        checkpoint whose overlap is not reusable by a repetition of the original request.
+        """
+        if not self._prefix_cache_enabled or not self._state_checkpoints_enabled or step % self._block_size:
+            return False
+        node = self._find_checkpoint_node(seq, step)
+        if node is None or node.state_checkpoint is not None:
+            return False
+        owner = self._state_manager
+        bank = owner.bank_for(seq)
+        if bank.loaded_input is None or bank.loaded_input[1] != step:
+            return False
+        reference = owner.freeze_loaded_input(bank)
+        if reference is None:
+            return False
+        node.state_checkpoint = NodeStateCheckpoint(slot=reference.unit_id, step=step, state_reference=reference)
+        try:
+            self._publish_checkpoint(node, seq)
+        except Exception:
+            self.release_checkpoint(node)
+            raise
+        return True
+
     def prepare_restore_batch(self, seqs):
         raise NotImplementedError('Compact restore binds physical references; it cannot produce state-copy plans.')
 

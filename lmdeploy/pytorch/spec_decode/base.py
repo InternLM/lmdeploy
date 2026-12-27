@@ -65,6 +65,20 @@ class BaseSpecModelAgent:
     def is_enabled(self):
         return self._enabled
 
+    def get_proposal_method(self):
+        """Return the proposal protocol, including on proposer-less followers.
+
+        Resolve the registered class rather than a rank-local instance so DP participants agree on the metadata schema.
+        Disabled spec returns None.
+        """
+        if self.method is None:
+            return None
+        from .proposers.base import SPEC_PROPOSERS
+        proposer_cls = SPEC_PROPOSERS.get(self.method)
+        if proposer_cls is None:
+            raise ValueError(f'{self.method} not found in {SPEC_PROPOSERS.module_dict.keys()}')
+        return proposer_cls.proposal_method
+
     def split_updated_weights(self, weights: list[tuple[str, torch.Tensor]]):
         """Route HF-named update tensors before model-specific renaming."""
         if not self.is_enabled():
@@ -172,9 +186,15 @@ class BaseSpecModelAgent:
         if not is_decoding:
             logits_indices = model_inputs.seq_length.cumsum(0) - 1
             hidden_states = hidden_states[:, logits_indices]
-        if 'aux_hidden_states' in output:
-            # replace with aux
-            output['hidden_states'] = output.pop('aux_hidden_states')
+        aux = output.pop('aux_hidden_states', None)
+        layers = self.specdecode_config.target_layer_ids
+        if layers:
+            expected = (*model_inputs.input_ids.shape, len(layers) * hidden_states.size(-1))
+            if aux is None or aux.shape != expected:
+                actual = None if aux is None else tuple(aux.shape)
+                raise RuntimeError(f'{self.method} expected aux_hidden_states of shape {expected}, got {actual}.')
+        if aux is not None:
+            output['hidden_states'] = aux
         return hidden_states, output
 
     def get_model(self):

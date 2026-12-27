@@ -13,6 +13,7 @@ from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.disagg.conn.protocol import MigrationRequest
 
 from .tokenizer import Tokenizer
+from .trace import PrefillMetrics
 from .utils import get_logger
 
 logger = get_logger('lmdeploy')
@@ -230,6 +231,7 @@ class GenerationConfig:
     # for disaggregation
     with_cache: bool = False
     preserve_cache: bool = False
+    pd_prefill: bool = False
     migration_request: MigrationRequest | None = None
 
     # router replay
@@ -487,6 +489,16 @@ class TurbomindEngineConfig:
             'invalid moe_a2a_backend'
 
 
+def validate_sm90_mega_moe_topology(dp: int, ep: int, tp: int, device_type: str | None, *,
+                                    moe_tp_size: int | None) -> None:
+    """Validate the requested or resolved SM90 MegaMoE topology."""
+    if device_type != 'cuda' or (dp, ep, tp) not in ((4, 4, 1), (8, 8, 1)):
+        raise ValueError('SM90 MegaMoE requires CUDA and either DP4 + EP4 + TP1 or DP8 + EP8 + TP1.')
+    # EP partitions whole routed experts. Their FP8 scales cannot be TP-sharded.
+    if moe_tp_size not in (None, 1):
+        raise ValueError('SM90 MegaMoE requires moe_tp_size=1 for unsharded routed experts.')
+
+
 @dataclass
 class PytorchEngineConfig:
     """PyTorch Engine Config.
@@ -542,6 +554,10 @@ class PytorchEngineConfig:
             prefill_save_alignment boundary at or after each prompt, once the
             accepted decode history satisfies its dependencies. Defaults to
             False. With interval 0, save only this first decode checkpoint.
+        prefix_cache_decode_store_last_only: Keep decode checkpoints local
+            during generation. On normal completion, try to save the latest
+            checkpoint and matching blocks through its boundary to Mooncake Store.
+            Requires the compact state layout.
         prefill_save_alignment: Token alignment for prefill state checkpoints,
             also used for the first decode checkpoint with prefix_cache_decode_save_first.
             Shared by local prefix caching and Mooncake Store. Defaults to
@@ -566,6 +582,8 @@ class PytorchEngineConfig:
             substituted by the mapping ones
         download_dir: Directory to download and load the weights,
             default to the default cache directory of huggingface.
+        model_loader_extra_config: Run:ai S3 loader options (distributed,
+            concurrency, memory_limit). distributed=true shares reads across GPU ranks.
         revision: The specific model version to use.
             It can be a branch name, a tag name, or a commit id.
             If unspecified, will use the default version.
@@ -578,6 +596,12 @@ class PytorchEngineConfig:
             it to True if you want to update weights after create the pipeline
         enable_microbatch: enable microbatch for specified model
         enable_eplb: enable eplb for specified model
+        moe_backend: Routed MoE backend for GLM-5.3-Flash on SM90.
+            DeepGEMM MegaMoE supports TP1 with DP4 + EP4 or DP8 + EP8 on one node.
+            Keep moe_tp_size unset or set it to 1. All participating GPUs need
+            mutual CUDA peer access. DP4 was tested on four H200 GPUs (141 GB each).
+            It places 72 routed experts per GPU, twice as many as DP8. Size the KV
+            cache for the available memory.
         enable_metrics: enable metrics system
         role: role of engin, options: ['Hybrid', 'Prefill',
             'Decode']. Default to `EngineRole.Hybrid`.
@@ -637,6 +661,7 @@ class PytorchEngineConfig:
     prefix_cache_state_budget: int = 0
     prefix_cache_decode_state_interval: int = 0
     prefix_cache_decode_save_first: bool = False
+    prefix_cache_decode_store_last_only: bool = field(default=False, kw_only=True)
     prefill_save_alignment: int = 1024
     prefill_save_last_only: bool = False
     mooncake_state_save_slots: int = 8
@@ -646,6 +671,7 @@ class PytorchEngineConfig:
     eager_mode: bool = False
     custom_module_map: dict[str, str] = None
     download_dir: str = None
+    model_loader_extra_config: dict[str, Any] | None = field(default=None, kw_only=True)
     revision: str = None
     quant_policy: QuantPolicy = QuantPolicy.NONE
     distributed_executor_backend: str = None
@@ -674,15 +700,21 @@ class PytorchEngineConfig:
     kv_transfer_config: KVTransferConfig | dict[str, Any] | None = None
     piecewise_cudagraph_max_tokens: int | None = None
     communication_backend: Literal['nccl', 'auto'] = 'nccl'
+    moe_backend: Literal['default', 'deepgemm_mega_moe'] = 'default'
 
     def __post_init__(self):
         """Check input validation."""
+        if self.moe_backend not in ('default', 'deepgemm_mega_moe'):
+            raise ValueError(f'Unsupported PyTorch MoE backend: {self.moe_backend!r}.')
+        if self.moe_backend != 'default':
+            validate_sm90_mega_moe_topology(self.dp, self.ep, self.tp, self.device_type,
+                                            moe_tp_size=self.moe_tp_size)
         if self.kernel_block_size == -1:
             self.kernel_block_size = self.block_size
         assert self.dtype in ['auto', 'float16', 'bfloat16']
         assert self.tp >= 1, 'invalid tp'
         assert self.dcp >= 1, 'invalid dcp'
-        assert self.tp % self.dcp == 0, 'tp must be divisible by dcp'
+        # DistConfig checks DCP divisibility once the attention TP size is known.
         if self.dcp > 1:
             assert self.device_type == 'cuda', 'DCP requires CUDA'
             assert self.kv_transfer_config is None, 'DCP does not support KV-cache connectors'
@@ -941,6 +973,16 @@ class ScheduleMetrics:
     external_prefix_cache_hit_rate: float | None = None
     external_prefix_cache_queries: int = 0
     external_prefix_cache_hits: int = 0
+    # Cumulative number of prefix-cache blocks evicted so far (monotonic total).
+    num_evicted_blocks: int = 0
+    external_prefix_cache_loaded_tokens: int = 0
+    external_prefix_cache_load_failures: int = 0
+    external_prefix_cache_save_failures: int = 0
+
+    # PD receive states are subsets of waiting_seqs, not additional requests.
+    pd_queued_seqs: int = 0
+    pd_receiving_seqs: int = 0
+    pd_ready_seqs: int = 0
 
 
 @dataclass
@@ -957,6 +999,9 @@ class RequestMetrics:
     spec_info: dict[str, Any] | None = None
     cached_tokens: int = 0
     first_token_timestamp: float = 0.0
+    # Keep absent summaries out of per-token pickle payloads. The first API
+    # read after an accepted prefill attaches the summary only once.
+    prefill: PrefillMetrics | None = field(default=None, init=False)
 
 
 @dataclass
@@ -983,9 +1028,14 @@ class EngineOutput:
     logits: torch.Tensor = None
     last_hidden_state: torch.Tensor = None
     cache_block_ids: list[int] | None = None
+    pd_handoff: dict | None = None
     req_metrics: RequestMetrics | None = None
     routed_experts: torch.Tensor = None
     ce_loss: float = None
+    # Internal request to materialize a PD prompt for this sequence before recomputation.
+    input_multimodals_request: int | None = None
+    # Original engine error detail, retained for server-side diagnostics.
+    error_msg: str = ''
 
 
 @dataclass

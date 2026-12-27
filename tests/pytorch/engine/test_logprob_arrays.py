@@ -33,14 +33,13 @@ def _msg(session_id, num_logprobs, logprobs_format='dict', num_tokens=1):
         status=MessageStatus.RUNNING,
         num_token_ids=4,
         generated_ids=np.arange(num_tokens, dtype=np.int64),
-        resp=SimpleNamespace(data=None,
-                             _input_logprobs=None,
-                             is_done=False,
-                             type=ResponseType.SUCCESS,
+        resp=SimpleNamespace(data=None, _input_logprobs=None, is_done=False, type=ResponseType.SUCCESS,
                              first_token_timestamp=None),
+        prefill_trace=None,
         resp_cache=False,
         sampling_param=SamplingParam(num_logprobs=num_logprobs, logprobs_format=logprobs_format),
         cached_tokens=0,
+        remote_prefill_cached_tokens=None,
         engine_events=[],
         routed_experts=None,
         return_ce_loss=False,
@@ -180,12 +179,17 @@ def test_engine_instance_concatenates_popped_parts():
     instance = EngineInstance.__new__(EngineInstance)
     instance.max_input_len = 100
     instance.engine = SimpleNamespace(vocab_size=1000, req_manager=SimpleNamespace(senders={}))
-    instance._get_extra_outputs = lambda *args: {}
+    async def no_extra_outputs(*args):
+        return {}
+
+    instance._get_extra_outputs = no_extra_outputs
     a, b, c = _rows([7]), _rows([8]), _rows([9])
     instance.req_sender = _ReqSender([
         SimpleNamespace(type=ResponseType.SUCCESS,
+                        prefill_summary=None,
                         data=dict(token_ids=np.array([7, 8]), logprobs=[a, b])),
         SimpleNamespace(type=ResponseType.FINISH,
+                        prefill_summary=None,
                         data=dict(token_ids=np.array([7, 8, 9]), logprobs=[c])),
     ])
 

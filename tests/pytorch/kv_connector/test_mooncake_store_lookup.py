@@ -72,6 +72,18 @@ def lookup_pair_factory():
         server.close()
 
 
+def test_prefetch_preserves_covered_state_below_maximum_hit(lookup_pair_factory):
+    from unittest.mock import Mock
+    worker = Mock()
+    worker.lookup.return_value = (768, 256)
+    client, _, _ = lookup_pair_factory(worker)
+    hashes = [b'a' * 32] * 12
+    client.submit(7, 768, hashes, coverage_limit=512)
+    assert client.lookup(7, 768, hashes, non_block=False, coverage_limit=512) == (768, 256)
+    worker.lookup.assert_called_once()
+    assert worker.lookup.call_args.kwargs == dict(recompute_blocks=0, coverage_limit=512)
+
+
 def _poll_lookup(client, req_id, token_len, block_hashes, timeout=2):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:

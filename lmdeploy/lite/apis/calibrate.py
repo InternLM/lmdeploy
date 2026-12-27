@@ -9,7 +9,10 @@ from transformers import AutoTokenizer
 from lmdeploy.archs import get_model_arch
 from lmdeploy.lite.quantization import CalibrationContext, CalibrationContextV2
 from lmdeploy.lite.utils import collect_target_modules, get_calib_loaders, load_hf_from_pretrained
+from lmdeploy.utils import get_logger
 from lmdeploy.vl.model.builder import load_vl_model
+
+logger = get_logger('lmdeploy')
 
 LAYER_TYPE_MAP = {
     'InternLM2ForCausalLM': 'InternLM2DecoderLayer',
@@ -172,12 +175,12 @@ def _prepare_for_calibrate(model: nn.Module,
         # head name, move it to CPU, otherwise move it to the specified device
         if is_layer or is_head:
             child.to('cpu')
-            print(f'Move {mod_name} to CPU.')
+            logger.info('Move %s to CPU.', mod_name)
         elif contain_layer:
             _prepare_for_calibrate(child, layer_type, head_name, device, mod_name)
         else:
             child.to(device)
-            print(f'Move {mod_name} to GPU.')
+            logger.info('Move %s to GPU.', mod_name)
 
 
 # TODO to be removed
@@ -338,7 +341,7 @@ def calibrate(model: str,
 
     _prepare_for_calibrate(model, layer_type, HEAD_NAME_MAP[type(model).__name__], device)
 
-    print('Loading calibrate dataset ...')
+    logger.info('Loading calibrate dataset ...')
     calib_loader = get_calib_loaders(calib_dataset, tokenizer, nsamples=calib_samples, seqlen=calib_seqlen)
 
     # Initialize calibration context

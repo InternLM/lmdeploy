@@ -9,6 +9,8 @@ use big-endian encoding. The worker applies the rewind before selecting a hybrid
 """
 
 LOOKUP_MSG = b'lookup'
+# Extra u32 request frame: deepest internal target. Response: normal hit, predecessor (two u32s).
+LOOKUP_COVERAGE_MSG = b'lookup-coverage'
 RESP_ERR = b'\x00'
 
-__all__ = ['LOOKUP_MSG', 'RESP_ERR']
+__all__ = ['LOOKUP_MSG', 'LOOKUP_COVERAGE_MSG', 'RESP_ERR']

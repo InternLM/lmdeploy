@@ -1,0 +1,57 @@
+{
+  "pypi_rendered": [
+    {
+      "path": "README.md",
+      "reason": "PyPI project long_description renders this file; relative destinations would 404 on pypi.org, so all links must be absolute"
+    }
+  ],
+  "policy_allow": [
+    {
+      "pattern": "^https://github\\.com/BestAnHongjun/LMDeploy-Jetson",
+      "reason": "third-party Jetson port listed under README 'Third-party projects'"
+    },
+    {
+      "pattern": "^https://github\\.com/silencelamb/lmdeploy/",
+      "reason": "Ascend validation evidence hosted on contributor fork branch; not merged into this repo"
+    },
+    {
+      "pattern": "^https://github\\.com/zzwwrr/lmdeploy-working/",
+      "reason": "intern_decision.md versioned evidence bundle, intentionally pinned to a fork commit"
+    }
+  ],
+  "external_ignore": [
+    {
+      "pattern": "^https://www.reddit.com/"
+    },
+    {
+      "pattern": "^https://developer.nvidia.com/"
+    },
+    {
+      "pattern": "^https://docs.openvino.ai/"
+    },
+    {
+      "pattern": "^https://developer.android.com/"
+    },
+    {
+      "pattern": "^https://developer.qualcomm.com/"
+    },
+    {
+      "pattern": "^http://localhost"
+    },
+    {
+      "pattern": "^https://twitter.com"
+    },
+    {
+      "pattern": "^https://platform.openai.com"
+    },
+    {
+      "pattern": "^http://0.0.0.0"
+    },
+    {
+      "pattern": "^https://kexue.fm"
+    },
+    {
+      "pattern": "^https://wiki.python.org/moin/DebuggingWithGdb"
+    }
+  ]
+}

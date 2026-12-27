@@ -17,20 +17,46 @@ DEEP_EP_VERSION=9af0e0d  # v1.2.1
 DEEP_GEMM_VERSION=88965b0
 FLASH_MLA_VERSION=9241ae3
 FAST_HADAMARD_TRANSFORM_VERSION=v1.1.0.post2
+FLASH_KDA_VERSION=d7e3b3a9f448500630fa60fb5200f4f9c9b1fc72
 
 # DeepEP
 if [[ "${CUDA_VERSION_SHORT}" = "cu130" ]]; then
     export CPLUS_INCLUDE_PATH="/usr/local/cuda/include/cccl":${CPLUS_INCLUDE_PATH}
     pip install nvidia-nvshmem-cu13==3.4.5
-    pip install mooncake-transfer-engine-cuda13==0.3.12.post1
+    pip install -r /tmp/requirements/docker/mooncake-cu13.txt || exit 1
 else
     pip install nvidia-nvshmem-cu12==3.4.5
-    pip install mooncake-transfer-engine==0.3.12.post1
+    pip install -r /tmp/requirements/docker/mooncake-cu12.txt || exit 1
 fi
 pip wheel -v --no-build-isolation --no-deps -w /wheels "git+https://github.com/deepseek-ai/DeepEP.git@${DEEP_EP_VERSION}"
 
 # DeepGEMM
-pip wheel -v --no-build-isolation --no-deps -w /wheels "git+https://github.com/deepseek-ai/DeepGEMM.git@${DEEP_GEMM_VERSION}"
+deepgemm_cache_args=()
+if [[ "${DG_FORCE_BUILD:-0}" == 1 ]]; then
+    deepgemm_cache_args+=(--no-cache-dir)
+fi
+# PyTorch 2.14 requires C++20, but DeepGEMM appends -std=c++17 after CXXFLAGS.
+# Override only the host compiler for this wheel, keeping the pinned checkout clean.
+(
+    cxx=$(mktemp) || exit 1
+    trap 'rm -- "$cxx"' EXIT
+    cat > "$cxx" <<'EOF'
+#!/bin/bash
+exec g++ "${@/-std=c++17/-std=c++20}"
+EOF
+    chmod +x "$cxx" || exit 1
+    CXX="$cxx" pip wheel -v "${deepgemm_cache_args[@]}" --no-build-isolation --no-deps -w /wheels \
+        "git+https://github.com/deepseek-ai/DeepGEMM.git@${DEEP_GEMM_VERSION}"
+) || exit 1
+
+# Optional SM90 indexed KDA provider for the CUDA 13 runtime and dev images.
+if [[ "${CUDA_VERSION_SHORT}" == "cu130" ]]; then
+    # FLA's Python backend (#5073) and the independently importable indexed provider.
+    FLASH_KDA_CUDA_ARCHS=all NVCC_THREADS=2 MAX_JOBS=2 \
+        pip wheel -v --no-build-isolation --no-deps -w /wheels \
+        "git+https://github.com/MoonshotAI/FlashKDA.git@${FLASH_KDA_VERSION}" || exit 1
+    bash "$(dirname "$0")/flashkda/build.sh" /wheels || exit 1
+fi
 
 # FlashMLA
 # sm100 compilation for Flash MLA requires NVCC 12.9 or higher
@@ -51,13 +77,9 @@ pip download --no-deps --only-binary=:all: -d /wheels \
     "flash-attn-3==3.0.0" \
     --index-url "https://download.pytorch.org/whl/${FA3_CUDA_VERSION}"
 
-# Pin the stable router wheel so builds can download it without a release API lookup.
-ROUTER_VERSION=0.0.9
-ROUTER_WHEEL="lmdeploy_router-${ROUTER_VERSION}-py3-none-linux_x86_64.whl"
-curl -fsSL --retry 3 -o "/wheels/${ROUTER_WHEEL}" \
-    "https://github.com/DeepLink-org/router/releases/download/v${ROUTER_VERSION}/${ROUTER_WHEEL}" || exit 1
-echo "e51426a546e655e26651537fe1c0ac77955f5a7bfad27cb6b2256d37c846fd56  /wheels/${ROUTER_WHEEL}" \
-    | sha256sum --check - || exit 1
+# Download and check the pinned Router wheel before the runtime stage installs it.
+pip download --no-index --no-deps --only-binary=:all: --require-hashes -d /wheels \
+    -r /tmp/requirements/docker/router.txt || exit 1
 
 # GDRCopy debs
 apt-get update -y \

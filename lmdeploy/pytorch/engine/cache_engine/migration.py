@@ -1,13 +1,16 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """PD cache-pool description and byte-transfer planning."""
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from math import prod
 
 from lmdeploy.pytorch.disagg.conn.protocol import DistServeCachePoolInfo
-from lmdeploy.pytorch.disagg.messages import AssignmentInstruct
+from lmdeploy.pytorch.disagg.messages import AssignmentInstruct, EntryRuns, PoolRunAssignment
 
 from .layout import CachePool
+
+# Below this size, expanding NumPy arrays costs more than small scalar plans.
+_MIN_PACKED_SEGMENTS = 32
 
 
 def describe_cache_pools(pools: Sequence[CachePool], num_blocks: int) -> tuple[DistServeCachePoolInfo, ...]:
@@ -65,18 +68,81 @@ def validate_cache_pool_layouts(local_pools: Sequence[DistServeCachePoolInfo],
 
 def build_cache_pool_assignments(
         local_pools: Sequence[DistServeCachePoolInfo], remote_pools: Sequence[DistServeCachePoolInfo],
-        block_pairs: Sequence[tuple[int, int]]) -> list[AssignmentInstruct]:
-    """Map source and target block entries into contiguous byte assignments."""
+        block_pairs: Sequence[tuple[int, int]], *,
+        group_pairs: Mapping[str, Sequence[tuple[int, int]]] | None = None,
+        pack_runs: bool = False) -> list[AssignmentInstruct | PoolRunAssignment]:
+    """Map source and target block entries into contiguous byte assignments.
+
+    Without explicit group_pairs, both endpoints must contain only target cache pools. With pack_runs, fragmented pools
+    are expanded in the transfer worker.
+    """
     if len(local_pools) != len(remote_pools):
         raise RuntimeError('PD endpoints must expose the same number of cache pools.')
+    if group_pairs is None and any(
+            pool.group != 'target' for pools in (local_pools, remote_pools) for pool in pools):
+        raise RuntimeError('PD non-target cache pools require explicit group_pairs.')
 
+    pairs_by_group = group_pairs if group_pairs is not None else dict(target=block_pairs)
+    # A full handoff maps target and draft pools with the very same
+    # sequence of admitted blocks. Share runs but check each distinct shape.
+    shared_kv = pairs_by_group.get('draft') is pairs_by_group.get('target')
+    runs_by_group = {}
+    checked = set()
+    packed = {}
     assignments = []
     for pool_id, (local, remote) in enumerate(zip(local_pools, remote_pools)):
-        for target_block, source_block in block_pairs:
-            source_segments = _entry_segments(local, source_block, pool_id, 'source')
-            target_segments = _entry_segments(remote, target_block, pool_id, 'target')
-            assignments.extend(_pair_segments(pool_id, source_segments, target_segments))
+        group = 'target' if shared_kv and local.group == 'draft' else local.group
+        if group not in runs_by_group:
+            runs_by_group[group] = _paired_runs(pairs_by_group.get(group, ()))
+        runs = runs_by_group[group]
+        if not runs:
+            continue
+        if local.entry_axis != remote.entry_axis:
+            # Legacy layouts may split one entry differently on each side.
+            for remote_start, local_start, count in runs:
+                for offset in range(count):
+                    assignments.extend(_pair_segments(
+                        pool_id, _entry_segments(local, local_start + offset, pool_id, 'source'),
+                        _entry_segments(remote, remote_start + offset, pool_id, 'target')))
+            continue
+        local_count = local.shape[local.entry_axis]
+        remote_count = remote.shape[remote.entry_axis]
+        bounds = (group, remote_count, local_count)
+        if bounds not in checked:
+            if any(src < 0 or src + n > remote_count or dst < 0 or dst + n > local_count for src, dst, n in runs):
+                raise RuntimeError(f'PD entry run is outside cache pool {pool_id}.')
+            checked.add(bounds)
+        if _payload_shape(local) != _payload_shape(remote) or local.element_size != remote.element_size:
+            raise RuntimeError(f'PD cache pool {pool_id} payload sizes differ.')
+        entry_bytes = prod(local.shape[local.entry_axis + 1:]) * local.element_size
+        rows = prod(local.shape[:local.entry_axis])
+        if not entry_bytes or not rows:
+            continue
+        if pack_runs and len(runs) > 1 and len(runs) * rows >= _MIN_PACKED_SEGMENTS:
+            if group not in packed:
+                packed[group] = EntryRuns(ranges=runs)
+            assignments.append(PoolRunAssignment(
+                mr_key=pool_id, rows=rows, local_entries=local_count, remote_entries=remote_count,
+                entry_bytes=entry_bytes, runs=packed[group]))
+            continue
+        for remote_start, local_start, count in runs:
+            for row in range(rows):
+                assignments.append(AssignmentInstruct(
+                    mr_key=pool_id, source_offset=(row * local_count + local_start) * entry_bytes,
+                    target_offset=(row * remote_count + remote_start) * entry_bytes, length=count * entry_bytes))
     return assignments
+
+
+def _paired_runs(pairs: Sequence[tuple[int, int]]) -> list[tuple[int, int, int]]:
+    """Coalesce indices before expanding layers or allocating descriptors."""
+    runs = []
+    for remote, local in pairs:
+        if runs and remote == runs[-1][0] + runs[-1][2] and local == runs[-1][1] + runs[-1][2]:
+            start_remote, start_local, count = runs[-1]
+            runs[-1] = (start_remote, start_local, count + 1)
+        else:
+            runs.append((int(remote), int(local), 1))
+    return runs
 
 
 def _validate_cache_pool(pool: DistServeCachePoolInfo, num_blocks: int, pool_id: int, endpoint: str) -> None:

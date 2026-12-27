@@ -59,13 +59,6 @@ class Glm4MoeMTPModel(DeepseekMTPModel):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         """Load weights."""
-
-        def __skip_nextn(name, nextn_keys):
-            for nextn_key in nextn_keys:
-                if nextn_key in name:
-                    return True
-            return False
-
         stacked_params_mapping = [
             # (param_name, shard_name, shard_id)
             ('.qkv_proj', '.q_proj', 'q'),
@@ -74,11 +67,6 @@ class Glm4MoeMTPModel(DeepseekMTPModel):
             ('.gate_up_proj', '.gate_proj', 0),
             ('.gate_up_proj', '.up_proj', 1),
         ]
-
-        num_hidden_layers = self.config.num_hidden_layers
-
-        num_nextn_predict_layers = getattr(self.config, 'num_nextn_predict_layers', 1)
-        nextn_keys = [f'.layers.{num_hidden_layers+i}' for i in range(num_nextn_predict_layers)]
 
         # expert map
         num_experts = self.config.n_routed_experts
@@ -93,7 +81,7 @@ class Glm4MoeMTPModel(DeepseekMTPModel):
 
         for name, loaded_weight in weights:
             # keep nextn
-            if not __skip_nextn(name, nextn_keys):
+            if self.is_unused_checkpoint_weight(name):
                 continue
             if '.layers' in name:
                 layer_idx = int(name.split('layers.')[1].split('.')[0])

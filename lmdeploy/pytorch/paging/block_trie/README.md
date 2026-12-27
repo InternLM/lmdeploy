@@ -83,10 +83,15 @@ owns one instance:
 | `restore`                                  | Published SSM checkpoint selected by matching; pinning happens later        |
 | `pending_save`                             | Unpublished checkpoint slot reserved for a forward result                   |
 | `producer_save_pin`                        | Published save destination protected until its producer forward is safe     |
-| `decode_checkpoint_node`                   | Latest replaceable decode checkpoint owned by the sequence                  |
+| `decode_checkpoint_node`                   | Latest confirmed decode checkpoint tracked by the sequence                  |
 | `match_start_step`                         | Step before a tentative match, used by chunking and cached-token accounting |
 | `recompute_overlap`                        | Cached suffix deliberately recomputed into fresh sequence-owned KV          |
 | `suppress_match_stats`                     | Excludes replay work from user-visible hit-rate statistics                  |
+
+For deferred Store writes, a sequence can refer to a verified checkpoint
+without pinning it. Replacement invalidates the reference. The Store reads
+the checkpoint and its original trie blocks together, and holds them only
+until the asynchronous transfer completes.
 
 ## Tentative Match Transaction
 

@@ -316,3 +316,27 @@ def test_async_engine_validates_input_logprob_start_after_preprocess():
 
     assert exc_info.value.code is ErrorCode.INVALID_REQUEST
     assert 'processed input_ids length(3)' in exc_info.value.message
+
+
+def test_pd_handles_bypass_full_model_pool_but_remain_bounded_and_counted(monkeypatch):
+    from lmdeploy.pytorch import envs
+
+    monkeypatch.setattr(envs, 'pd_max_pending_receives', 1)
+
+    async def run():
+        mgr = SessionManager()
+        mgr.build_request_handle_pool(_FakeEngine(), 1)
+        regular, pd, rejected = (mgr.get() for _ in range(3))
+        async with regular.request_handle():
+            async with pd.request_handle(pd_receive=True):
+                assert mgr.request_handle_pool.num_dispatched == 2
+                with pytest.raises(RequestError, match='PD request handle limit'):
+                    async with rejected.request_handle(pd_receive=True):
+                        pytest.fail('The PD handle limit must reject without waiting')
+            assert mgr.request_handle_pool.num_dispatched == 1
+            async with rejected.request_handle(pd_receive=True):
+                raise SafeRunException('cancelled')
+            assert not mgr.request_handle_pool.pd_handles
+        assert mgr.request_handle_pool.num_dispatched == 0
+
+    asyncio.run(run())

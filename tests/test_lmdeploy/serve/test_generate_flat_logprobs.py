@@ -12,7 +12,6 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from fastapi import APIRouter
-from fastapi.encoders import jsonable_encoder
 from pydantic import ValidationError
 
 from lmdeploy.messages import LogprobArrays, PytorchEngineConfig, TurbomindEngineConfig
@@ -132,7 +131,7 @@ def _call(chunks, k, fmt, stream, **request_kwargs):
         if stream:
             body = ''.join([chunk async for chunk in result.body_iterator])
             return body
-        return result
+        return json.loads(result.body)
 
     return asyncio.run(run()), engine
 
@@ -208,15 +207,15 @@ def test_nonstream_flat_equals_nested_and_keeps_token_logprobs():
     nested, engine = _call(chunks, 3, 'nested', stream=False)
     assert engine.gen_config.logprobs_format == 'dict'
 
-    assert flat.output_ids == nested.output_ids == [5, 6, 7, 8, 9]
-    assert flat.meta_info.output_token_logprobs == nested.meta_info.output_token_logprobs
-    assert flat.meta_info.output_top_logprobs is None
-    meta = jsonable_encoder(flat)['meta_info']
+    assert flat['output_ids'] == nested['output_ids'] == [5, 6, 7, 8, 9]
+    assert flat['meta_info']['output_token_logprobs'] == nested['meta_info']['output_token_logprobs']
+    assert flat['meta_info']['output_top_logprobs'] is None
+    meta = flat['meta_info']
     ids, vals = _decode(meta)
     assert ids.shape == (5, 3)
-    for row_ids, row_vals, row in zip(ids, vals, nested.meta_info.output_top_logprobs):
+    for row_ids, row_vals, row in zip(ids, vals, nested['meta_info']['output_top_logprobs']):
         assert list(zip(row_vals.tolist(), row_ids.tolist())) == [tuple(item) for item in row]
-    assert all(key not in jsonable_encoder(nested)['meta_info'] for key in FLAT_KEYS)
+    assert all(key not in nested['meta_info'] for key in FLAT_KEYS)
 
 
 def test_stream_chunks_concatenate_to_the_full_array():
@@ -243,15 +242,15 @@ def test_stream_chunks_concatenate_to_the_full_array():
 def test_flat_without_top_k_returns_only_token_logprobs():
     rows = _rows([5, 6], k=1)
     result, _ = _call([([5, 6], rows)], 0, 'flat', stream=False)
-    meta = jsonable_encoder(result)['meta_info']
+    meta = result['meta_info']
     assert meta['output_token_logprobs'] == [[v, t] for v, t in zip(rows.vals[:, 0].tolist(), [5, 6])]
     assert all(meta[key] is None for key in FLAT_KEYS)
 
 
 def test_empty_response():
     result, _ = _call([([], None)], 4, 'flat', stream=False)
-    meta = jsonable_encoder(result)['meta_info']
-    assert result.output_ids == []
+    meta = result['meta_info']
+    assert result['output_ids'] == []
     assert meta['output_token_logprobs'] is None
     assert all(meta[key] is None for key in FLAT_KEYS)
 

@@ -1,8 +1,10 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
 import builtins
+import logging
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
@@ -86,6 +88,7 @@ def _bare_model_agent():
     from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 
     agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.pd_runtime = None
     agent.all_context = nullcontext
     agent.compact_state_plan = None
     agent.cache_config = _enabled_config()
@@ -97,6 +100,7 @@ def _bare_model_agent():
     agent.dist_config = SimpleNamespace(attn_tp=8)
     agent.memdecode_agent = None
     agent._checkpoint_engine_zmq_ctx = None
+    agent.spec_agent = SimpleNamespace(cache_engine=None)
     return agent
 
 
@@ -107,8 +111,8 @@ def test_build_cache_engine_replaces_connector_and_registers_row_mapping(monkeyp
     target_rows = {'kv': object(), 'index': object()}
     mtp_rows = {'kv': object(), 'index': object()}
     state_pools = (object(), )
-    cache_engine = SimpleNamespace(connector_kv_caches=target_rows)
-    mtp_cache_engine = SimpleNamespace(connector_kv_caches=mtp_rows)
+    cache_engine = SimpleNamespace(routed_experts_cache=None, connector_kv_caches=target_rows)
+    mtp_cache_engine = SimpleNamespace(routed_experts_cache=None, connector_kv_caches=mtp_rows)
     state_cache_engine = SimpleNamespace(compact_plan=None, connector_state_cache_pools=state_pools)
 
     class _OldConnector:
@@ -195,7 +199,7 @@ def test_build_cache_engine_registers_state_pools_with_connector(monkeypatch):
     events = []
     row_mapping = {'kv': object()}
     state_pools = (object(), )
-    cache_engine = SimpleNamespace(connector_kv_caches=row_mapping)
+    cache_engine = SimpleNamespace(routed_experts_cache=None, connector_kv_caches=row_mapping)
     state_cache_engine = SimpleNamespace(compact_plan=None, connector_state_cache_pools=state_pools)
 
     class _Connector:
@@ -254,7 +258,7 @@ def test_build_cache_engine_propagates_registration_error(monkeypatch):
         specdecode_config=None,
         build_cache_engine=lambda stream: events.append('spec'),
     )
-    cache_engine = SimpleNamespace(connector_kv_caches={'kv': object()})
+    cache_engine = SimpleNamespace(routed_experts_cache=None, connector_kv_caches={'kv': object()})
     dist_ctx = SimpleNamespace(attn_tp_group=SimpleNamespace(rank=3))
     monkeypatch.setattr(agent_module, 'CacheEngine', lambda *args, **kwargs: cache_engine)
     monkeypatch.setattr(agent_module, 'StateCacheEngine',
@@ -287,7 +291,7 @@ def test_build_cache_engine_propagates_later_initialization_error(monkeypatch):
         specdecode_config=None,
         build_cache_engine=fail_spec_cache_build,
     )
-    cache_engine = SimpleNamespace(connector_kv_caches={'kv': object()})
+    cache_engine = SimpleNamespace(routed_experts_cache=None, connector_kv_caches={'kv': object()})
     dist_ctx = SimpleNamespace(attn_tp_group=SimpleNamespace(rank=3))
     monkeypatch.setattr(agent_module, 'CacheEngine', lambda *args, **kwargs: cache_engine)
     monkeypatch.setattr(agent_module, 'StateCacheEngine', lambda *args, **kwargs: SimpleNamespace(compact_plan=None))
@@ -330,7 +334,8 @@ def test_build_cache_engine_rejects_mismatched_mtp_parallel_config(monkeypatch):
     assert agent.kv_connector is None
 
 
-def test_sleep_shuts_down_connector_before_dropping_cache(monkeypatch):
+@pytest.mark.parametrize('level', [1, 2])
+def test_sleep_shuts_down_connector_before_dropping_cache(monkeypatch, level):
     from lmdeploy.pytorch.engine.model_agent import agent as agent_module
 
     events = []
@@ -349,7 +354,8 @@ def test_sleep_shuts_down_connector_before_dropping_cache(monkeypatch):
     agent.dist_config = SimpleNamespace(dp=1)
     agent.state = SimpleNamespace(is_sleeping=False,
                                   to_sleep=SimpleNamespace(clear=lambda: events.append('sleep-clear')))
-    model = SimpleNamespace(to=lambda **kwargs: events.append('model-to'))
+    mega_moe = SimpleNamespace(release_workspaces=lambda: events.append('release-workspaces'))
+    model = SimpleNamespace(to=lambda **kwargs: events.append(kwargs['device']), mega_moe=mega_moe)
     spec_model = SimpleNamespace(to=lambda **kwargs: events.append('spec-model-to'))
     agent.patched_model = SimpleNamespace(get_model=lambda: model)
     agent.spec_agent = SimpleNamespace(get_model=lambda: spec_model, cache_engine=object())
@@ -362,7 +368,7 @@ def test_sleep_shuts_down_connector_before_dropping_cache(monkeypatch):
     monkeypatch.setattr(agent_module.torch.cuda, 'synchronize', lambda: events.append('cuda-sync'))
     monkeypatch.setattr(agent_module.torch.cuda, 'empty_cache', lambda: events.append('empty-cache'))
 
-    asyncio.run(agent.sleep())
+    asyncio.run(agent.sleep(level))
 
     assert events == [
         'drain',
@@ -370,9 +376,10 @@ def test_sleep_shuts_down_connector_before_dropping_cache(monkeypatch):
         'release-h2d',
         'shutdown',
         'reset-graph',
-        'model-to',
+        'cpu' if level == 1 else 'meta',
         'spec-model-to',
         'cuda-sync',
+        'release-workspaces',
         'reset-runtime',
         'empty-cache',
         'sleep-clear',
@@ -706,6 +713,7 @@ def test_model_agent_restores_both_caches_and_saves_after_speculative_forward(mo
     agent.rank = 0
     agent.kv_connector = _Connector()
     agent.spec_agent = SimpleNamespace(is_enabled=lambda: True,
+                                       get_proposal_method=lambda: None,
                                        cache_engine=SimpleNamespace(copy_logical_blocks=copy_mtp_blocks))
     agent.need_output = False
     agent.memdecode_agent = None
@@ -747,6 +755,59 @@ def test_model_agent_restores_both_caches_and_saves_after_speculative_forward(mo
         [] if scoring else ['mtp', 'decode_snapshot', 'mtp_save']) + ['save', 'poll', 'clear']
 
 
+@pytest.mark.parametrize('period', [0, 4])
+@pytest.mark.parametrize('log_level', [logging.INFO, logging.DEBUG])
+def test_scoring_and_connector_replies_report_last_nonempty_dp_round(monkeypatch, caplog, period, log_level):
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_module
+
+    agent = agent_module.BaseModelAgent.__new__(agent_module.BaseModelAgent)
+    agent.dist_config = SimpleNamespace(attn_tp=1, dp=2, world_size=2)
+    agent.dist_ctx = SimpleNamespace(cpu_group=None)
+    agent.rank = 0
+    agent._dp_schedule_round = 0
+    agent._out_que = asyncio.Queue()
+    agent.state = SimpleNamespace(is_sleeping=False)
+    agent.enable_microbatch = False
+    agent.spec_agent = SimpleNamespace(is_enabled=lambda: False, get_proposal_method=lambda: None)
+    agent.kv_connector = Mock(get_finished=Mock(return_value=KVConnectorOutput()))
+    agent.need_output = True
+    agent.memdecode_agent = agent.cache_engine = agent.ssm_state_cursor = None
+    agent.patched_model = SimpleNamespace(update_inputs=lambda inputs: inputs)
+    agent._prepare_inputs_prefill = lambda inputs, delta: inputs
+    agent._async_model_forward = AsyncMock(return_value={})
+    agent._get_outputs_with_logprobs = lambda *args, **kwargs: agent_module.BatchedOutputs(None, None)
+    monkeypatch.setattr(agent_module, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: agent))
+    monkeypatch.setattr(agent_module._envs, 'dp_prefill_period', period)
+    monkeypatch.setattr(agent_module, 'logger', logging.getLogger(__name__))
+    caplog.set_level(log_level, logger=agent_module.logger.name)
+    monkeypatch.setattr(torch.cuda, 'Event', Mock)
+
+    # The local rank scores, polls twice, then scores again. Only the
+    # second poll shares a model forward with the other rank.
+    for local_dummy, peer_dummy, expected in [(False, True, 1), (True, True, 1),
+                                              (True, False, 2), (False, False, 3)]:
+        def gather(local, size, device, group):
+            peer = agent_module.DPForwardMeta(is_decoding=False, is_dummy=peer_dummy, num_tokens=1,
+                                              is_sleeping=False, batch_size=1, max_kv_seqlen=1)
+            values = [local, peer.values(is_spec_enabled=False, is_microbatch_enabled=False)]
+            return SimpleNamespace(async_wait=AsyncMock(return_value=torch.tensor(values)))
+
+        monkeypatch.setattr(agent_module, 'DistGatherScalar', gather)
+        one = torch.ones(1, dtype=torch.long)
+        inputs = SimpleNamespace(is_dummy=local_dummy, is_decoding=local_dummy, is_chunk=False,
+                                 is_first_chunk=False, is_last_chunk=False, input_ids=one, seq_length=one,
+                                 max_kv_seqlen=1, build_dp_meta=Mock(), dp_meta=SimpleNamespace(), ssm_state_meta=None,
+                                 logits_indices=one, seq_logit_length=one)
+        sampling = SimpleNamespace(max_num_logprobs=1, logprob_extra_token_ids=None)
+        asyncio.run(agent._async_step(inputs, sampling_inputs=sampling, kv_connector_metadata=KVConnectorMetadata()))
+        reply, _ = agent._out_que.get_nowait()
+        assert reply.dp_schedule_round == (expected if period else None)
+        assert agent._dp_schedule_round == (expected if period or log_level == logging.DEBUG else 0)
+
+    traced = [(r.args[0], r.args[2]) for r in caplog.records if r.msg.startswith('DP admission round=')]
+    assert traced == ([(1, 1), (2, 1), (3, 2)] if log_level == logging.DEBUG else [])
+
+
 def test_release_shuts_down_connector_before_dropping_cache(monkeypatch):
     from lmdeploy.pytorch.engine.model_agent import agent as agent_module
 
@@ -786,12 +847,14 @@ def test_wakeup_rebuilds_connector_with_kv_cache():
     agent = _bare_model_agent()
     agent.state = SimpleNamespace(is_sleeping=True)
     agent.dist_config = SimpleNamespace(dp=1)
+    mega_moe = SimpleNamespace(restore_workspaces=lambda: events.append('restore-workspaces'))
+    agent.patched_model = SimpleNamespace(get_model=lambda: SimpleNamespace(mega_moe=mega_moe))
     agent.build_cache_engine = lambda: events.append('build-cache')
     agent.warmup = lambda: events.append('warmup')
 
     agent.wakeup(tags=['kv_cache'])
 
-    assert events == ['build-cache', 'warmup']
+    assert events == ['restore-workspaces', 'build-cache', 'warmup']
     assert agent.state.is_sleeping is False
 
 

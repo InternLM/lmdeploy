@@ -112,7 +112,8 @@ def test_indexed_full_chunk_pipeline(kind, packed, dtype):
     )
 
     torch.manual_seed(912)
-    lengths = [1, 72, 137] if packed else [72, 72]
+    # Cover short tails and both sides of the 64-token state boundary.
+    lengths = [1, 63, 64, 65, 72, 127, 128, 129, 137] if packed else [72, 72]
     batch, length = (1, sum(lengths)) if packed else (2, 72)
     heads, dim = 2, 128
     q, k, v = [torch.randn(batch, length, heads, dim, device='cuda', dtype=torch.bfloat16) for _ in range(3)]
@@ -132,9 +133,10 @@ def test_indexed_full_chunk_pipeline(kind, packed, dtype):
         legacy, indexed = chunk_kda, indexed_chunk_kda
     src = torch.tensor([2] * len(lengths), device='cuda', dtype=torch.int32)
     dst = torch.arange(4, 4 + len(lengths), device='cuda', dtype=torch.int32)
-    cp = torch.arange(8, 8 + len(lengths), device='cuda', dtype=torch.int32)
+    cp_start = 4 + len(lengths)
+    cp = torch.arange(cp_start, cp_start + len(lengths), device='cuda', dtype=torch.int32)
     cp_offsets = torch.tensor([min(64, x) for x in lengths], device='cuda', dtype=torch.int32)
-    backing = torch.randn(12, 3, heads, dim, dim, device='cuda', dtype=dtype) / 16
+    backing = torch.randn(cp_start + len(lengths), 3, heads, dim, dim, device='cuda', dtype=dtype) / 16
     pool = backing[:, 1]
     before = backing.clone()
     extra = {}
@@ -153,15 +155,28 @@ def test_indexed_full_chunk_pipeline(kind, packed, dtype):
                        **options, **extra)
     for a, e in ((actual, expected), (pool[dst], final.to(dtype)), (actual, observed), (pool[dst], saved_final)):
         torch.testing.assert_close(a, e, rtol=0, atol=0)
-    # Compare each checkpoint with the complete legacy pipeline stopped there.
-    for row, length in enumerate(lengths):
-        offset = min(64, length)
-        start = sum(lengths[:row]) if packed else 0
-        tensors = [t[0:1, start:start + offset].contiguous() if packed else t[row:row + 1, :offset].contiguous()
-                   for t in (q, k, v, g, beta)]
-        single = {key: value for key, value in options.items() if key != 'cu_seqlens'}
-        _, ref = legacy(*tensors, initial_state=before[2:3, 1].contiguous().float(), output_final_state=True, **single)
-        torch.testing.assert_close(pool[cp[row]], ref[0].to(dtype), rtol=0, atol=0)
+    # End each reference sequence at its checkpoint. For packed inputs, keep all
+    # tokens at their original offsets: unpacking each prefix into a fixed-length
+    # launch can change KDA preprocessing roundoff even for the same tokens.
+    initial = before[:, 1][src].float()
+    if packed:
+        boundaries = [0]
+        rows, prefixes = [], []
+        for row, length in enumerate(lengths):
+            start = boundaries[-1]
+            prefixes.append(len(rows))
+            boundaries.append(start + min(64, length))
+            rows.append(row)
+            if length > 64:
+                boundaries.append(start + length)
+                rows.append(row)
+        ref_options = dict(options, cu_seqlens=options['cu_seqlens'].new_tensor(boundaries))
+        _, ref = legacy(q, k, v, g, beta, initial_state=initial[rows], output_final_state=True, **ref_options)
+        ref = ref[prefixes]
+    else:
+        tensors = [t[:, :64].contiguous() for t in (q, k, v, g, beta)]
+        _, ref = legacy(*tensors, initial_state=initial, output_final_state=True, **options)
+    torch.testing.assert_close(pool[cp], ref.to(dtype), rtol=0, atol=0)
     untouched = torch.ones(len(pool), dtype=torch.bool, device='cuda')
     untouched[torch.cat((dst, cp))] = False
     torch.testing.assert_close(pool[untouched], before[:, 1][untouched], rtol=0, atol=0)

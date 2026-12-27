@@ -8,7 +8,7 @@ from http import HTTPStatus
 
 import numpy as np
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 
 from lmdeploy.messages import LogprobArrays, PytorchEngineConfig
 from lmdeploy.pytorch.disagg.config import EngineRole
@@ -110,6 +110,8 @@ def check_request(request: GenerateReqInput, server_context) -> str:
     if (request.prompt is not None) ^ (request.input_ids is None):
         return 'You must specify exactly one of prompt or input_ids'
 
+    if request.image_tokens_expanded and (not request.input_ids or not request.image_data):
+        return 'image_tokens_expanded requires non-empty input_ids and image_data only'
     if request.prompt is not None and request.prompt == '':
         return 'The prompt must not be an empty string'
 
@@ -198,26 +200,19 @@ def register(router: APIRouter, server_context) -> None:
                 gen_config=gen_config,
                 do_preprocess=False,
                 media_io_kwargs=request.media_io_kwargs,
+                image_tokens_expanded=request.image_tokens_expanded,
                 mm_processor_kwargs=request.mm_processor_kwargs)
         except RequestError as e:
             return create_request_error_response(e)
         result_generator = server_context.async_engine.generate(prepared_request, stream_response=True)
 
-        def create_generate_response(res,
-                                          text,
-                                          output_ids,
-                                          logprobs,
-                                          input_logprobs,
-                                          top_logprobs,
-                                          input_top_logprobs,
-                                          finish_reason,
-                                          routed_experts=None,
-                                          flat_top_logprobs=None):
-            # only output router experts in last chunk
-            routed_experts = None if finish_reason is None else routed_experts
+        prompt_ids = prepared_request.inputs['input_ids'] if request.image_tokens_expanded else None
+
+        def create_generate_response(res, text, output_ids, logprobs, input_logprobs, top_logprobs,
+                                     input_top_logprobs, routed_experts, prompt_token_ids, flat_top_logprobs):
             meta = meta_cls(
                 finish_reason=dict(
-                    type=finish_reason) if finish_reason else None,
+                    type=res.finish_reason) if res.finish_reason else None,
                 output_token_logprobs=logprobs,
                 input_token_logprobs=input_logprobs,
                 output_top_logprobs=top_logprobs,
@@ -227,12 +222,11 @@ def register(router: APIRouter, server_context) -> None:
                 completion_tokens=res.generate_token_len,
                 **(flat_top_logprobs or {}))
 
-            response = GenerateReqOutput(text=text,
-                                         output_ids=output_ids,
-                                         meta_info=meta)
-            return response
+            return GenerateReqOutput(text=text, output_ids=output_ids, meta_info=meta,
+                                     prompt_token_ids=prompt_token_ids)
 
         async def generate_stream_generator():
+            first = True
             try:
                 async for res in result_generator:
                     text = res.response or ''
@@ -267,10 +261,11 @@ def register(router: APIRouter, server_context) -> None:
                         input_logprobs,
                         top_logprobs,
                         input_top_logprobs,
-                        res.finish_reason,
-                        routed_experts=routed_experts,
+                        routed_experts=routed_experts if res.finish_reason is not None else None,
+                        prompt_token_ids=prompt_ids if first else None,
                         flat_top_logprobs=flat_top_logprobs)
-                    yield trace_frame(f'data: {response_json.model_dump_json()}\n\n', response_json)
+                    first = False
+                    yield trace_frame(f'data: {response_json.to_wire_json()}\n\n', response_json)
             except RequestError as e:
                 error_payload = {'error': request_error_payload(e)}
                 yield trace_frame(f'data: {json.dumps(error_payload, ensure_ascii=False)}\n\n', error_payload)
@@ -332,19 +327,10 @@ def register(router: APIRouter, server_context) -> None:
                                                            request.top_logprobs_num)
                                       if request.top_logprobs_num else None)
 
-            meta = meta_cls(
-                finish_reason=dict(
-                    type=res.finish_reason) if res.finish_reason else None,
-                output_token_logprobs=output_token_logprobs or None,
-                input_token_logprobs=input_token_logprobs,
-                output_top_logprobs=output_top_logprobs,
-                input_top_logprobs=input_top_logprobs,
-                prompt_tokens=res.input_token_len,
-                routed_experts=res.routed_experts,
-                completion_tokens=res.generate_token_len,
-                **(flat_top_logprobs or {}))
-            return GenerateReqOutput(text=text,
-                                     output_ids=output_ids,
-                                     meta_info=meta)
+            response = create_generate_response(
+                res, text, output_ids, output_token_logprobs or None, input_token_logprobs, output_top_logprobs,
+                input_top_logprobs, routed_experts=res.routed_experts, prompt_token_ids=prompt_ids,
+                flat_top_logprobs=flat_top_logprobs)
+            return Response(content=response.to_wire_json(), media_type='application/json')
 
         return await _inner_call()

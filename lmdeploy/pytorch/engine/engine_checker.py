@@ -7,7 +7,8 @@ from ..check_env.dist import DistChecker
 from ..check_env.model import ModelChecker
 from ..check_env.torch import TorchChecker
 from ..check_env.transformers import TransformersChecker
-from ..disagg.config import EngineRole
+from ..config import DistConfig
+from ..disagg.config import EngineRole, MigrationBackend
 
 
 class EngineChecker(BaseChecker):
@@ -17,11 +18,15 @@ class EngineChecker(BaseChecker):
                  model_path: str,
                  engine_config: PytorchEngineConfig,
                  trust_remote_code: bool = True,
-                 logger=None):
+                 logger=None,
+                 *,
+                 dist_config: DistConfig | None = None):
         super().__init__(logger)
         logger = self.get_logger()
 
         self.engine_config = engine_config
+        if dist_config is None:
+            dist_config = DistConfig.from_engine_config(engine_config)
 
         dtype = engine_config.dtype
         device_type = engine_config.device_type
@@ -67,9 +72,7 @@ class EngineChecker(BaseChecker):
                 self.register_required_checker(adapter_checker)
 
         # dist
-        dist_checker = DistChecker(engine_config.tp,
-                                   engine_config.dp,
-                                   engine_config.ep,
+        dist_checker = DistChecker(dist_config,
                                    engine_config.distributed_executor_backend,
                                    device_type=engine_config.device_type,
                                    logger=logger)
@@ -99,6 +102,7 @@ class EngineChecker(BaseChecker):
                               'determine the number of GPU blocks based on the model size and device memory.')
 
         if (engine_config.role != EngineRole.Hybrid
+                and engine_config.migration_backend != MigrationBackend.Mooncake
                 and engine_config.block_size != engine_config.kernel_block_size):
             self.log_and_exit(mod_name='Engine',
                               message='PD migration does not support block_size != kernel_block_size, '
@@ -117,7 +121,7 @@ class EngineChecker(BaseChecker):
             return
 
         current_proc = mp.current_process()
-        if not current_proc.daemon and self.engine_config.device_type == 'cuda':
+        if not current_proc.daemon and self.engine_config.device_type in ('cuda', 'maca'):
             mp_ctx = mp.get_context('spawn')
             with ProcessPoolExecutor(mp_context=mp_ctx) as executor:
                 try:

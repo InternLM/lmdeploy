@@ -284,6 +284,8 @@ class HYV3MTP(nn.Module, CudaGraphMixin):
 
     def _map_checkpoint_weight(self, name: str) -> tuple[str, dict[str, Any]] | None:
         """Map one Hy3 checkpoint key to the draft model parameter."""
+        if any(part in name for part in ('rotary_emb.inv_freq', 'rotary_emb.cos_cached', 'rotary_emb.sin_cached')):
+            return None
         if name in ('model.embed_tokens.weight', 'lm_head.weight'):
             return None
 
@@ -338,16 +340,15 @@ class HYV3MTP(nn.Module, CudaGraphMixin):
 
         return None
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        """Skip target and shared weights before streaming the MTP draft."""
+        return self._map_checkpoint_weight(name) is None
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         """Load the shared weights and checkpoint MTP layers."""
         params_dict = dict(self.named_parameters())
 
         for name, loaded_weight in weights:
-            if 'rotary_emb.inv_freq' in name:
-                continue
-            if 'rotary_emb.cos_cached' in name or 'rotary_emb.sin_cached' in name:
-                continue
-
             mapped_weight = self._map_checkpoint_weight(name)
             if mapped_weight is None:
                 continue

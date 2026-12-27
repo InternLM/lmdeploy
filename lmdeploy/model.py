@@ -852,12 +852,25 @@ class HFChatTemplate(BaseChatTemplate):
             kwargs.pop('enable_thinking')
         if 'reasoning_effort' in kwargs and kwargs['reasoning_effort'] is None:
             kwargs.pop('reasoning_effort')
+        if self.is_gpt_oss:
+            gpt_oss_messages = []
+            for message in messages:
+                reasoning = message.get('reasoning_content')
+                if message['role'] == 'assistant' and reasoning and 'thinking' not in message:
+                    content = message.get('content') or ''
+                    if message.get('tool_calls') and content:
+                        # The GPT-OSS template uses one analysis slot for a tool-call turn.
+                        reasoning, content = f'{reasoning}\n\n{content}', ''
+                    message = {**message, 'content': content, 'thinking': reasoning}
+                gpt_oss_messages.append(message)
+            messages = gpt_oss_messages
+        preserve_end = kwargs.pop('preserve_assistant_end', False)
         add_generation_prompt = messages[-1]['role'] != 'assistant'
         prompt = self.tokenizer.apply_chat_template(messages,
                                                     tokenize=False,
                                                     add_generation_prompt=add_generation_prompt,
                                                     **kwargs)
-        if messages[-1]['role'] == 'assistant' and len(self.assistant_end) > 0:
+        if not preserve_end and messages[-1]['role'] == 'assistant' and self.assistant_end:
             prompt = prompt[:-len(self.assistant_end)]  # prefix of response to let the model complete the response
         if self.is_gpt_oss and not kwargs.get('tools'):
             # for gpt-oss model, remove this seems more conducive to instruction following.

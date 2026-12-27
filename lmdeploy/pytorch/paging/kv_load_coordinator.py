@@ -144,6 +144,8 @@ class KVLoadCoordinator:
         self.sessions = sessions
         self.state_manager = state_manager
         self.prefix_cache_stats = PrefixCacheStats()
+        self.num_loaded_tokens = 0
+        self.num_failed_loads = 0
         # Active load lifecycle. Records survive the LOADING -> READY ->
         # PREFILLING transitions so stop/end and preemption can find the owner.
         self._loads: dict[int, _LoadRecord] = {}
@@ -457,16 +459,32 @@ class KVLoadCoordinator:
             record = self._loads.get(int(result.request_id))
             if record is None or record.phase is not _LoadPhase.LOADING:
                 continue
-            if (record.deferred_cleanup is not _DeferredLoadCleanup.NONE
-                    or not result.success):
+            cancelled = record.deferred_cleanup is not _DeferredLoadCleanup.NONE
+            if cancelled or not result.success:
                 if TRACE_ENABLED:
-                    event = (EventType.KV_LOAD_CANCELLED
-                             if record.deferred_cleanup is not _DeferredLoadCleanup.NONE else EventType.KV_LOAD_FAILED)
+                    event = EventType.KV_LOAD_CANCELLED if cancelled else EventType.KV_LOAD_FAILED
                     record.seq.record_event(event)
                 self._rollback(record)
                 self._finish_cancelled_or_failed(record)
+                if not cancelled:
+                    self.num_failed_loads += 1
             else:
+                if record.seq.return_routed_experts:
+                    routes = result.routed_experts
+                    start = record.load_start_step
+                    if (routes is None or routes.ndim != 3 or len(routes) != record.remote_step - start
+                            or len(record.seq.all_routed_experts) < start):
+                        if self.connector is not None:
+                            self.connector.reject_load_result(result.request_id)
+                        if TRACE_ENABLED:
+                            record.seq.record_event(EventType.KV_LOAD_FAILED)
+                        self._rollback(record)
+                        self._finish_cancelled_or_failed(record)
+                        continue
+                    record.seq.all_routed_experts.resize(start)
+                    record.seq.append_routed_experts(routes)
                 self._publish(record)
+                self.num_loaded_tokens += record.remote_step - record.load_start_step
                 if TRACE_ENABLED:
                     record.seq.record_event(EventType.KV_LOAD_FINISHED)
 
@@ -486,6 +504,10 @@ class KVLoadCoordinator:
         seq.kv_token_limit = record.remote_step
         if self.block_trie.enabled:
             self.block_trie.allocate(seq)
+            from .block_trie.compact_checkpoint import SSMStateCheckpointLifecycle
+            checkpoints = self.block_trie.state_checkpoints
+            if isinstance(checkpoints, SSMStateCheckpointLifecycle):
+                checkpoints.publish_loaded_checkpoint(seq, record.remote_step)
             # The connector excluded the overlap from its reusable boundary.
             # Keep that suffix private when allocating the remaining prefill:
             # another request may have published matching target blocks while
@@ -498,6 +520,12 @@ class KVLoadCoordinator:
         if seq.prefix_cache.match_start_step < 0:
             seq.prefix_cache.match_start_step = record.match_start_step
         self.block_trie.finalize_match(seq)
+        trace = seq.prefill_trace
+        if trace is not None and not trace.dispatched:
+            # One accepted interval per admission, after all TP ranks complete.
+            # Initial reuse excludes later reloads after prefill dispatch.
+            trace.external_start = record.load_start_step
+            trace.external_end = record.remote_step
         seq.state.finish_remote_load()
         record.phase = _LoadPhase.READY
 
@@ -510,6 +538,11 @@ class KVLoadCoordinator:
         """
         seq = record.seq
         if self.state_manager is not None:
+            # A failed Store load invalidates the checkpoint coverage used
+            # to size the remaining prefill. Clear it before the admission
+            # gates run. Clearing it only at the next lookup can turn an
+            # admitted short request into a second active chunk chain.
+            seq.prefix_cache.store_prefill_predecessor = 0
             seq.state.release_paging_resources()
             return
         load_start_blocks = record.load_start_step // seq.block_size

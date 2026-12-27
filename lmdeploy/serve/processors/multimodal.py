@@ -242,6 +242,7 @@ class MultimodalProcessor:
                                chat_template_kwargs: dict | None = None,
                                media_io_kwargs: dict[str, Any] | None = None,
                                mm_processor_kwargs: dict[str, Any] | None = None,
+                               image_tokens_expanded: bool = False,
                                **kwargs):
         """Process prompt and return prompt string and input_ids.
 
@@ -303,6 +304,7 @@ class MultimodalProcessor:
                                                            chat_template_kwargs=chat_template_kwargs,
                                                            media_io_kwargs=media_io_kwargs,
                                                            mm_processor_kwargs=mm_processor_kwargs,
+                                                           image_tokens_expanded=image_tokens_expanded,
                                                            **kwargs)
         else:
             raise RuntimeError(f'unsupported prompt type: {type(prompt)}')
@@ -452,6 +454,7 @@ class MultimodalProcessor:
                                            chat_template_kwargs: dict | None = None,
                                            media_io_kwargs: dict[str, Any] | None = None,
                                            mm_processor_kwargs: dict[str, Any] | None = None,
+                                           image_tokens_expanded: bool = False,
                                            **kwargs):
         """Process multimodal prompt and return processed data for inference
         engines."""
@@ -461,6 +464,12 @@ class MultimodalProcessor:
         chat_template_kwargs = dict(chat_template_kwargs or {})
         if reasoning_effort is not None:
             chat_template_kwargs['reasoning_effort'] = reasoning_effort
+        if image_tokens_expanded:
+            model = self.vl_encoder.model
+            if (self.backend != 'pytorch' or not getattr(model, 'supports_expanded_image_tokens', False)
+                    or not model.has_input_ids(messages)):
+                raise ValueError('image_tokens_expanded requires a supported PyTorch raw-ID image processor')
+            supplied_ids = messages[0]['content'][0]['text']
         # Mixed modalities retain the processor's existing eager media path.
         defer_image_decode = self.defer_image_decode and all(
             item.get('type') in ('text', 'image', 'image_url', 'image_data')
@@ -491,6 +500,7 @@ class MultimodalProcessor:
                                                                 tools=tools,
                                                                 chat_template_kwargs=chat_template_kwargs)
         elif self.backend == 'pytorch':
+            expanded_kwargs = {'image_tokens_expanded': True} if image_tokens_expanded else {}
             if self.vl_encoder._uses_new_preprocess:
                 input_prompt = self.vl_encoder.model.get_input_prompt(messages=messages,
                                                                       chat_template=chat_template,
@@ -498,7 +508,10 @@ class MultimodalProcessor:
                                                                       chat_template_kwargs=chat_template_kwargs)
                 results = await self.vl_encoder.preprocess(messages,
                                                            input_prompt=input_prompt,
-                                                           mm_processor_kwargs=mm_processor_kwargs)
+                                                           mm_processor_kwargs=mm_processor_kwargs,
+                                                           **expanded_kwargs)
+                if image_tokens_expanded and results['input_ids'] != supplied_ids:
+                    raise RuntimeError('Expanded image preprocessing changed the submitted token IDs.')
             else:
                 results = await self.vl_encoder.preprocess(messages,
                                                            mm_processor_kwargs=mm_processor_kwargs)

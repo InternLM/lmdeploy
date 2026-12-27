@@ -1,5 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
+from unittest.mock import patch
+
 import pytest
 
 from lmdeploy.messages import EngineOutput, RequestMetrics, ResponseType, ScheduleMetrics
@@ -64,23 +66,63 @@ def test_scheduler_timestamp_advances_only_on_updates(monkeypatch):
     assert _get_sample_value(name, labels) == 120
 
 
+@patch('lmdeploy.metrics.loggers.logger.info')
+def test_pd_waiting_is_visible_without_tokens_and_logs_once_on_drain(info):
+    logger = LoggingStatLogger(dp_rank=1)
+    prometheus = PrometheusStatLogger('test-model', max_model_len=16, dp_rank=1)
+    stats = SchedulerStats(num_total_reqs=46, num_api_routed_reqs=46)
+    stats.update_from_schedule_metrics(ScheduleMetrics(
+        active_seqs=16, waiting_seqs=30, pd_queued_seqs=27, pd_receiving_seqs=2, pd_ready_seqs=1))
+    logger.record_schedule(stats)
+    prometheus.record_schedule(stats)
+    for _ in range(2):
+        info.reset_mock()
+        logger.log()
+        info.assert_called_once()
+        output = info.call_args.args[0]
+        assert 'Engine (running/waiting): 16 / 30' in output
+        assert 'PD (queued/receiving/ready): 27 / 2 / 1' in output
+    labels = {'model_name': 'test-model', 'engine': '1'}
+    assert _get_sample_value('lmdeploy:num_requests_waiting', labels) == 30
+    for phase, count in [('queued', 27), ('receiving', 2), ('ready', 1)]:
+        assert _get_sample_value(f'lmdeploy:num_pd_requests_{phase}', labels) == count
+
+    # The shared stats object is updated in place by MetricsProcessor.
+    stats.num_succeeded_reqs = 46
+    stats.num_api_routed_reqs = 0
+    stats.update_from_schedule_metrics(ScheduleMetrics())
+    prometheus.record_schedule(stats)
+    info.reset_mock()
+    logger.log()
+    info.assert_called_once()
+    assert 'Engine (running/waiting): 0 / 0' in info.call_args.args[0]
+    info.reset_mock()
+    logger.log()
+    info.assert_not_called()
+    assert _get_sample_value('lmdeploy:num_pd_requests_queued', labels) == 0
+
+
 @pytest.mark.parametrize('external_hit_rate', [None, 0.0, 12 / 17])
-def test_logging_stat_logger_separates_local_and_enabled_external_cache(capsys, external_hit_rate):
+def test_logging_stat_logger_separates_local_and_enabled_external_cache(external_hit_rate):
     logger = LoggingStatLogger(dp_rank=2)
     stats = SchedulerStats()
     stats.update_from_schedule_metrics(ScheduleMetrics(
-        prefix_cache_hit_rate=4 / 21, external_prefix_cache_hit_rate=external_hit_rate))
+        prefix_cache_hit_rate=4 / 21, external_prefix_cache_hit_rate=external_hit_rate,
+        external_prefix_cache_loaded_tokens=8, external_prefix_cache_load_failures=1,
+        external_prefix_cache_save_failures=2))
     logger.record_schedule(stats)
     logger.total_generation_tokens = 1
-    logger.log()
-
-    output = capsys.readouterr().out
+    with patch('lmdeploy.metrics.loggers.logger.info') as info:
+        logger.log()
+    output = info.call_args.args[0]
     assert 'DP2' in output
     assert 'Prefix cache hit rate: 19.0%' in output
     if external_hit_rate is None:
         assert 'External prefix cache hit rate' not in output
+        assert 'External KV' not in output
     else:
         assert f'External prefix cache hit rate: {external_hit_rate * 100:.1f}%' in output
+        assert 'External KV (loaded tokens/load failures/save failures): 8 / 1 / 2' in output
 
 
 def test_prometheus_external_cache_counters_use_snapshot_deltas():
@@ -89,13 +131,20 @@ def test_prometheus_external_cache_counters_use_snapshot_deltas():
     labels = {'model_name': 'test-model', 'engine': '2'}
 
     # Reading the same cumulative scheduler snapshot twice must not add tokens.
-    for queries, hits in [(17, 12), (17, 12), (38, 12)]:
+    for queries, hits, loaded, load_failures, save_failures in [
+        (17, 0, 0, 0, 0), (17, 12, 8, 0, 1), (17, 12, 8, 0, 1), (38, 12, 12, 2, 3),
+    ]:
         stats.update_from_schedule_metrics(ScheduleMetrics(
             prefix_cache_hit_rate=4 / 42, external_prefix_cache_queries=queries,
-            external_prefix_cache_hits=hits, external_prefix_cache_hit_rate=hits / queries))
+            external_prefix_cache_hits=hits, external_prefix_cache_hit_rate=hits / queries,
+            external_prefix_cache_loaded_tokens=loaded, external_prefix_cache_load_failures=load_failures,
+            external_prefix_cache_save_failures=save_failures))
         logger.record_schedule(stats)
         assert _get_sample_value('lmdeploy:external_prefix_cache_queries_total', labels) == queries
         assert _get_sample_value('lmdeploy:external_prefix_cache_hits_total', labels) == hits
+        assert _get_sample_value('lmdeploy:external_prefix_cache_loaded_tokens_total', labels) == loaded
+        assert _get_sample_value('lmdeploy:external_prefix_cache_load_failures_total', labels) == load_failures
+        assert _get_sample_value('lmdeploy:external_prefix_cache_save_failures_total', labels) == save_failures
         assert _get_sample_value('lmdeploy:external_prefix_cache_hit_rate', labels) == pytest.approx(hits / queries)
     assert _get_sample_value('lmdeploy:prefix_cache_hit_rate', labels) == pytest.approx(4 / 42)
     exposition = prometheus_client.generate_latest().decode()
@@ -106,10 +155,14 @@ def test_prometheus_external_cache_counters_use_snapshot_deltas():
     # API process's Prometheus counters.
     stats.update_from_schedule_metrics(ScheduleMetrics(
         external_prefix_cache_queries=21, external_prefix_cache_hits=16,
+        external_prefix_cache_loaded_tokens=16, external_prefix_cache_save_failures=1,
         external_prefix_cache_hit_rate=16 / 21))
     logger.record_schedule(stats)
     assert _get_sample_value('lmdeploy:external_prefix_cache_queries_total', labels) == 59
     assert _get_sample_value('lmdeploy:external_prefix_cache_hits_total', labels) == 28
+    assert _get_sample_value('lmdeploy:external_prefix_cache_loaded_tokens_total', labels) == 28
+    assert _get_sample_value('lmdeploy:external_prefix_cache_load_failures_total', labels) == 2
+    assert _get_sample_value('lmdeploy:external_prefix_cache_save_failures_total', labels) == 4
 
 
 def test_zero_token_finish_records_request_reason():
@@ -129,3 +182,17 @@ def test_zero_token_finish_records_request_reason():
     assert req_stats.decode_time_interval == 0
     assert iteration_stats.prompt_tokens == 4
     assert iteration_stats.ttft is None
+
+
+def test_evicted_blocks_counter_increments_by_delta():
+    """The eviction counter must track the cumulative eviction total by its
+    delta, not by re-adding the cumulative value on every poll."""
+    logger = PrometheusStatLogger('test-model', max_model_len=16, dp_rank=0)
+    labels = {'model_name': 'test-model', 'engine': '0'}
+
+    # schedule_metrics is polled with the cumulative eviction total; the
+    # counter must equal that total, not the sum of every polled value.
+    for cumulative in (0, 5, 12, 12):
+        stats = SchedulerStats(num_evicted_blocks=cumulative)
+        logger.record_schedule(stats)
+        assert _get_sample_value('lmdeploy:evicted_blocks_total', labels) == cumulative

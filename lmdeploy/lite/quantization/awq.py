@@ -2,6 +2,10 @@
 
 import torch
 
+from lmdeploy.utils import get_logger
+
+logger = get_logger('lmdeploy')
+
 # Maps that describe the structure of your model.
 NORM_FCS_MAP = {
     'LlamaDecoderLayer': {
@@ -149,7 +153,7 @@ def get_weight_scale(weight, q_group_size=-1):
     abs_weight = weight.abs()
     abs_weight_amax = abs_weight.amax(dim=1, keepdim=True)
     if abs_weight_amax.min().item() == 0:
-        print('weight.amax.min is zero, clamping weight.amax to 1e-4')
+        logger.warning('weight.amax.min is zero, clamping weight.amax to 1e-4')
         abs_weight_amax = abs_weight_amax.clamp(min=1e-4)
     scale = abs_weight / abs_weight_amax
     scale = scale.view(org_shape)
@@ -186,8 +190,8 @@ def smooth_ln_fcs(ln: torch.nn.Module,
 
     w_scales_pow = w_scales.pow(1 - alpha)
     if w_scales_pow.min().item() == 0:
-        print('w_scales.pow(1 - alpha).min is zero, '
-              'clamping w_scales.pow(1 - alpha) to 1e-4')
+        logger.warning('w_scales.pow(1 - alpha).min is zero, '
+                       'clamping w_scales.pow(1 - alpha) to 1e-4')
         w_scales_pow = w_scales_pow.clamp(min=1e-4)
     scales = (act_scales.pow(alpha) / w_scales_pow).clamp(min=1e-4).to(device).to(dtype)
 
@@ -240,8 +244,8 @@ def smooth_fc_fcs(pre_fc: torch.nn.Module,
 
     w_scales_pow = w_scales.pow(1 - alpha)
     if w_scales_pow.min().item() == 0:
-        print('w_scales.pow(1 - alpha).min is zero, '
-              'clamping w_scales.pow(1 - alpha) to 1e-4')
+        logger.warning('w_scales.pow(1 - alpha).min is zero, '
+                       'clamping w_scales.pow(1 - alpha) to 1e-4')
         w_scales_pow = w_scales_pow.clamp(min=1e-4)
     scales = (act_scales.pow(alpha) / w_scales_pow).clamp(min=1e-4).to(device).to(dtype)
     # prevent scales.max() * scales.min() == inf
@@ -341,7 +345,7 @@ def quant_weights(model, fcs, bits, symmetry, arch, group_size=-1, device='cuda'
         fc.to('cpu')
         torch.cuda.empty_cache()
 
-        print(f'{name} weight {pack_or_skip}.')
+        logger.info('%s weight %s.', name, pack_or_skip)
 
     return skipped_modules
 
@@ -370,8 +374,7 @@ def smooth_layers(layers, fc2fcs, norm2fcs, a_scales, group_size=-1, device='cud
         layer.to('cpu')
         torch.cuda.empty_cache()
         max_memory = torch.cuda.max_memory_allocated(device=device) / 1024 / 1024 / 1024
-        print(f'{l_name} smooth weight done.'
-              f' max gpu memory: {max_memory:.2f} GB')
+        logger.info('%s smooth weight done. max gpu memory: %.2f GB', l_name, max_memory)
 
 
 def pseudo_quantize_tensor(w, w_bit=8, w_group_size=-1, return_scale_zeros=False):
@@ -431,5 +434,4 @@ def awq_layers(layers, fc2fcs, norm2fcs, a_scales, a_ratios=None, group_size=-1,
         layer.to('cpu')
         torch.cuda.empty_cache()
         max_memory = torch.cuda.max_memory_allocated(device=device) / 1024 / 1024 / 1024
-        print(f'{l_name} smooth weight done.'
-              f' max gpu memory: {max_memory:.2f} GB')
+        logger.info('%s smooth weight done. max gpu memory: %.2f GB', l_name, max_memory)

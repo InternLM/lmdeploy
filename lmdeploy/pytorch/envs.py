@@ -2,6 +2,9 @@
 import contextlib
 import os
 
+# Ordered node-local devices passed from the DP launcher to its child frontend.
+CUDA_PEER_DEVICES_ENV = 'LMDEPLOY_EP_CUDA_VISIBLE_DEVICES'
+
 
 def env_to_bool(
     env_var: str,
@@ -110,8 +113,15 @@ def set_envs():
 
 
 with set_envs():
+    # Bound remote Prefill holds while Decode waits for execution capacity.
+    pd_max_pending_receives = env_to_int('LMDEPLOY_PD_MAX_PENDING_RECEIVES', 1024)
+    pd_queue_timeout = env_to_float('LMDEPLOY_PD_QUEUE_TIMEOUT', 14400.0)
+
     # loader
     random_load_weight = env_to_bool('LMDEPLOY_RANDOM_LOAD_WEIGHT', True)
+
+    # R3 transport (requires upgraded consumers and a live producer).
+    r3_direct_transfer = env_to_bool('LMDEPLOY_R3_DIRECT_TRANSFER', False)
 
     # profile
     ray_nsys_enable = env_to_bool('LMDEPLOY_RAY_NSYS_ENABLE', False)
@@ -126,6 +136,13 @@ with set_envs():
 
     # executor
     executor_backend = os.getenv('LMDEPLOY_EXECUTOR_BACKEND', None)
+
+    # PD transfer - passed to Ray workers
+    os.getenv('LMDEPLOY_PD_TRANSFER_THREADS', None)
+    # Mooncake's fabric whitelist applies to both PD and Store engines.
+    os.getenv('MC_TE_FILTERS', None)
+    mooncake_store_selective_lease = env_to_bool('LMDEPLOY_MOONCAKE_STORE_SELECTIVE_LEASE', True)
+    mooncake_store_strict_state_publication = env_to_bool('LMDEPLOY_MOONCAKE_STORE_STRICT_STATE_PUBLICATION')
 
     # torch profiler
     torch_profile_cpu = env_to_bool('LMDEPLOY_PROFILE_CPU', False)
@@ -191,6 +208,7 @@ with set_envs():
     skip_warmup = env_to_bool('LMDEPLOY_SKIP_WARMUP', False)
 
     # kernel optimizations
+    fused_mhc_decode = env_to_bool('LMDEPLOY_FUSED_MHC_DECODE', False)
     router_single_group_fused = env_to_bool(
         'LMDEPLOY_ROUTER_SINGLE_GROUP_FUSED',
         False,
@@ -240,13 +258,20 @@ with set_envs():
 
     # sparse MLA attention
     sparse_mla_backend = env_to_choice('LMDEPLOY_SPARSE_MLA_BACKEND', 'flashmla',
-                                       {'flashmla', 'tilelang'})
+                                       {'flashmla', 'tilelang', 'flashinfer'})
 
     # Disable dense prefill for sparse MLA; set before startup.
     mla_disable_dense_prefill = env_to_bool('LMDEPLOY_MLA_DISABLE_DENSE_PREFILL', False)
 
     # Set before startup: use unrotated BF16 KPool queries/cache instead of FP8.
     glm53_kpool_bf16 = env_to_bool('LMDEPLOY_GLM53_KPOOL_BF16', False)
+    fla_flash_kda = os.getenv('FLA_FLASH_KDA') == '1' and os.getenv('FLA_DISABLE_BACKEND_DISPATCH') != '1'
+    # Preserve the opt-in and path override used by earlier FlashKDA images.
+    flash_kda_lib_path = os.getenv('LMDEPLOY_FLASH_KDA_LIB_PATH', os.getenv('LMDEPLOY_GLM53_FLASHKDA_LIBRARY', ''))
+    if 'LMDEPLOY_FLASH_KDA_LIB' in os.environ:
+        flash_kda_lib = env_to_bool('LMDEPLOY_FLASH_KDA_LIB')
+    else:
+        flash_kda_lib = env_to_bool('LMDEPLOY_GLM53_FLASHKDA', bool(flash_kda_lib_path))
 
     # cudagraph
     # fake capture flag for debug cudagraph padding behavior
@@ -259,6 +284,13 @@ with set_envs():
     # NCCL remains the default; launch and small-token policies are internal.
     enable_symm_mem_lmhead = env_to_bool('LMDEPLOY_ENABLE_SYMM_MEM_LMHEAD', False)
     symm_mem_lmhead_max_mb = max(1, env_to_int('LMDEPLOY_SYMM_MEM_LMHEAD_MAX_MB', 64))
+
+    store_checkpoint_interval = env_to_int('LMDEPLOY_STORE_CHECKPOINT_INTERVAL', 0)
+    store_checkpoint_keep = env_to_int('LMDEPLOY_STORE_CHECKPOINT_KEEP', 2)
+
+    # Hybrid-engine latency control: bound prefill service while decode is runnable.
+    interleaved_prefill_tokens = env_to_int('LMDEPLOY_INTERLEAVED_PREFILL_TOKENS', 0)
+    dp_prefill_period = env_to_int('LMDEPLOY_DP_PREFILL_PERIOD', 0)
 
     # opt-ttft
     opt_ttft_policy = env_to_choice('LMDEPLOY_PT_TTFT_POLICY', 'size', {'fifo', 'size'})

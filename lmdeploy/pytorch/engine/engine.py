@@ -4,6 +4,7 @@ import ctypes
 import gc
 import os
 import sys
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -19,7 +20,7 @@ from lmdeploy.pytorch.disagg.conn.protocol import (
     DistServeDropConnectionRequest,
     DistServeInitRequest,
 )
-from lmdeploy.utils import get_logger, get_model
+from lmdeploy.utils import configure_runai_streamer, get_logger, get_model, is_runai_model
 
 from ..adapter.adapter import AdapterManager
 from ..config import CacheConfig, ModelConfig
@@ -56,6 +57,7 @@ class InferOutput:
     # send cache blocks back for migration in Disaggregated LLM Serving
     # when Prefill Engine is Done.
     cache_block_ids: list[int] = None
+    pd_handoff: dict | None = None
 
     # for logging
     req_metrics: RequestMetrics = None
@@ -65,6 +67,7 @@ class InferOutput:
 
     # summed, unnormalized cross-entropy (NLL) of the input prompt
     ce_loss: float = None
+    input_multimodals_request: int | None = None
 
 
 def _build_seq_meta(model_config: ModelConfig, cache_config: CacheConfig, seq_strategy: Any, sampling_strategy: Any):
@@ -91,6 +94,16 @@ def response_reqs(req_manager: RequestManager,
     req_manager.response(resp)
 
 
+def _validate_runai_speculative_loading(specdecode_config, dist_config, empty_init: bool):
+    """Reject S3 draft loads that only a subset of target TP ranks enter."""
+    if (not empty_init and specdecode_config is not None and specdecode_config.model
+            and is_runai_model(specdecode_config.model) and dist_config.tp > 1
+            and specdecode_config.dist_config.tp == 1):
+        raise ValueError('Run:ai 0.17.0 S3 draft loading requires every target TP rank to participate; '
+                         'a TP=1 draft with target TP>1 loads only on the leader and can deadlock. '
+                         'Use target TP=1 or a draft method that loads on all target ranks.')
+
+
 class Engine(EngineBase):
     """The inference engine of lmdeploy pytorch.
 
@@ -107,8 +120,8 @@ class Engine(EngineBase):
         trust_remote_code: bool = False,
         speculative_config: SpeculativeConfig = None,
     ) -> None:
-        # make sure engine config exist
         engine_config = ConfigBuilder.update_engine_config(engine_config)
+        dist_config = ConfigBuilder.build_dist_config(engine_config)
 
         # frequently gc would cause latency spike
         # default threshold (700, 10, 10)
@@ -116,9 +129,16 @@ class Engine(EngineBase):
         gc.set_threshold(10000, 100, 100)
 
         # dist args
+        logger.info('PyTorch parallel configuration: requested_tp=%d, world_size=%d, dp=%d, '
+                    'attn_tp=%d, mlp_tp=%d, moe_tp=%d, ep=%d, dcp=%d',
+                    engine_config.tp, dist_config.world_size, dist_config.dp, dist_config.attn_tp,
+                    dist_config.mlp_tp, dist_config.moe_tp, dist_config.ep, dist_config.dcp)
         self.tp = engine_config.tp
         self.dp = engine_config.dp
         self.dp_rank = engine_config.dp_rank
+
+        if is_runai_model(model_path):
+            configure_runai_streamer(engine_config.model_loader_extra_config or {})
 
         # download models and adapters
         if not os.path.exists(model_path):
@@ -131,6 +151,7 @@ class Engine(EngineBase):
         # check environment
         checker = EngineChecker(model_path=model_path,
                                 engine_config=engine_config,
+                                dist_config=dist_config,
                                 trust_remote_code=trust_remote_code,
                                 logger=logger)
         checker.handle()
@@ -139,7 +160,6 @@ class Engine(EngineBase):
         scheduler_config = ConfigBuilder.build_scheduler_config(engine_config)
         cache_config = ConfigBuilder.build_cache_config(engine_config)
         backend_config = ConfigBuilder.build_backend_config(engine_config)
-        dist_config = ConfigBuilder.build_dist_config(engine_config)
         distributed_executor_backend = engine_config.distributed_executor_backend
         transfer_config = cache_config.kv_transfer_config
         if (distributed_executor_backend is None and transfer_config is not None
@@ -174,6 +194,7 @@ class Engine(EngineBase):
                                                                        dist_config,
                                                                        trust_remote_code=trust_remote_code,
                                                                        )
+        _validate_runai_speculative_loading(self.specdecode_config, dist_config, engine_config.empty_init)
 
         # build model agent
         self.executor = build_executor(
@@ -231,6 +252,7 @@ class Engine(EngineBase):
         self.max_session_len = self._get_max_session_len()
         self.engine_config.num_cpu_blocks = self.cache_config.num_cpu_blocks
         self.engine_config.num_gpu_blocks = self.cache_config.num_gpu_blocks
+        self.engine_config.max_prefill_token_num = self.cache_config.max_prefill_token_num
 
         self.req_manager = self._bind_request_manager()
         # Empty init deliberately omits weights and KV cache readiness. Keep
@@ -278,6 +300,16 @@ class Engine(EngineBase):
             trust_remote_code (bool): Trust remote code
         """
         if engine_config is not None and engine_config.enable_mp_engine:
+            # Reject an invalid layout in the caller before launching an engine process.
+            engine_config = ConfigBuilder.normalize_dp(engine_config)
+            dist_config = ConfigBuilder.build_dist_config(engine_config)
+            if (speculative_config is not None and speculative_config.model
+                    and is_runai_model(speculative_config.model)):
+                cache_config = ConfigBuilder.build_cache_config(engine_config)
+                specdecode_config = ConfigBuilder.build_specdecode_config(
+                    pretrained_model_name_or_path, speculative_config, engine_config,
+                    cache_config, dist_config, trust_remote_code=trust_remote_code)
+                _validate_runai_speculative_loading(specdecode_config, dist_config, engine_config.empty_init)
             from .mp_engine import build_mp_engine
             backend = engine_config.mp_engine_backend
             return build_mp_engine(
@@ -320,6 +352,7 @@ class Engine(EngineBase):
         req_manager.bind_func(RequestType.STOP_SESSION, self._on_stop_session)
         req_manager.bind_func(RequestType.END_SESSION, self._on_end_session)
         req_manager.bind_func(RequestType.ADD_MESSAGE, self._on_add_message)
+        req_manager.bind_func(RequestType.RESUME_MULTIMODAL, self._on_resume_multimodal)
         return req_manager
 
     def _response(self, resp: Response, resp_type: ResponseType, data: Any = None, err_msg: str = ''):
@@ -420,7 +453,8 @@ class Engine(EngineBase):
             if session is not None:
                 msgs = list(session.sequences.values())
                 if len(msgs) > 0 and msgs[0].preserve_cache:
-                    msgs[0].finish()
+                    if not self.scheduler.pd_coordinator.holds(msgs[0]):
+                        msgs[0].finish()
                 else:
                     self.end_session(session_id)
                 resp_type = ResponseType.SUCCESS
@@ -432,10 +466,28 @@ class Engine(EngineBase):
         valid_reqs = []
         for req in reqs:
             req_data = req.data
+            sampling_param = req_data['sampling_param']
+            if self.specdecode_config is not None and getattr(sampling_param, 'logprob_start_len', -1) >= 0:
+                self._response(req.resp, ResponseType.NOT_SUPPORTED,
+                               err_msg='logprob_start_len is not supported with speculative decoding.')
+                continue
+            if self._is_dflash2():
+                from lmdeploy.pytorch.spec_decode.dflash_utils import validate_dflash2_sampling
+                try:
+                    validate_dflash2_sampling(sampling_param)
+                except ValueError as exc:
+                    self._response(req.resp, ResponseType.NOT_SUPPORTED, err_msg=str(exc))
+                    continue
             session_id = req_data['session_id']
             if self.scheduler and self.scheduler.get_session(session_id) is None:
                 self._response(req.resp, ResponseType.SESSION_NOT_EXIST)
                 continue
+            if self.specdecode_config is not None and self.specdecode_config.method in ('dflash', 'dspark'):
+                fmt = sampling_param.response_format
+                if fmt and (not isinstance(fmt, dict) or fmt.get('type', 'text') != 'text'):
+                    self._response(req.resp, ResponseType.NOT_SUPPORTED,
+                                   err_msg=f'{self.specdecode_config.method} does not support guided decoding.')
+                    continue
             valid_reqs.append(req)
             if req_data.get('input_multimodals', None) is None:
                 continue
@@ -467,6 +519,29 @@ class Engine(EngineBase):
         if len(valid_reqs) > 0:
             self._add_message(valid_reqs)
 
+    def _on_resume_multimodal(self, reqs: list[Request], **kwargs):
+        """Install deferred PD media on the original sequence, then allow local
+        recomputation."""
+        for req in reqs:
+            data = req.data
+            session = self.scheduler.get_session(data['session_id'])
+            seq = session.sequences.get(data['seq_id']) if session is not None else None
+            if seq is None or seq.status != MessageStatus.WAITING_FOR_MULTIMODALS:
+                self._response(req.resp, ResponseType.SESSION_NOT_EXIST)
+                continue
+            try:
+                result = self.input_processor.preprocess_input(data['input_ids'], data['multimodal'])
+                seq.restore_pd_multimodals(result.input_ids, result.input_multimodals)
+            except (ValueError, RuntimeError) as error:
+                self._response(seq.resp, ResponseType.INTERNAL_ENGINE_ERROR, err_msg=str(error))
+                self.scheduler.end_session(seq.session_id)
+                self._response(req.resp, ResponseType.INTERNAL_ENGINE_ERROR, err_msg=str(error))
+                continue
+            seq.state.activate()
+            logger.info('PD multimodal recompute ready: session=%s seq=%s generated=%s',
+                        seq.session_id, seq.seq_id, seq.num_new_tokens)
+            self._response(req.resp, ResponseType.SUCCESS)
+
     def _add_message(self, reqs: list[Request]):
 
         def __update_max_new_tokens(msg):
@@ -475,7 +550,7 @@ class Engine(EngineBase):
             sampling_param = msg.sampling_param
             max_new_tokens = sampling_param.max_new_tokens
             num_all_tokens = msg.num_valid_ids
-            if self.engine_config.role == EngineRole.Prefill:
+            if self.engine_config.role == EngineRole.Prefill and msg.pd_prompt_tokens is None:
                 sampling_param.max_new_tokens = 1
             elif max_new_tokens + num_all_tokens > max_session_len:
                 logger.warning(
@@ -492,6 +567,15 @@ class Engine(EngineBase):
                 continue
             # TODO: support 1 session n sequence
             sampling_param = req.data['sampling_param']
+            # Check the expanded prompt before allocating a sequence, including for direct Engine callers.
+            if self.cache_config.requires_single_prefill and (
+                    sess.sequences or sampling_param.max_new_tokens != 0
+                    or len(req.data['token_ids']) > self.cache_config.max_prefill_token_num
+                    or req.data.get('migration_request') is not None or req.data.get('preserve_cache')
+                    or req.data.get('with_cache')):
+                self._response(req.resp, ResponseType.NOT_SUPPORTED,
+                               err_msg='Noncausal Decision requires a single prefill without history or decoding.')
+                continue
             if len(sess.sequences) == 0:
                 migration_request = req.data.get('migration_request')
                 assert len(req.data['token_ids']) > 0, ('Empty input is not allowed.')
@@ -504,7 +588,37 @@ class Engine(EngineBase):
                                   resp_cache=req.data.get('with_cache'),
                                   preserve_cache=req.data.get('preserve_cache'))
                 msg = next(iter(sess.sequences.values()))
+                if req.data.get('pd_prefill'):
+                    if sampling_param.max_new_tokens == 0:
+                        scheduler.end_session(session_id)
+                        self._response(req.resp, ResponseType.INTERNAL_ENGINE_ERROR,
+                                       err_msg='PD handoff requires at least one generated token.')
+                        continue
+                    if (self.engine_config.role != EngineRole.Prefill or not msg.preserve_cache
+                            or not self.engine_conn.cache_schema):
+                        scheduler.end_session(session_id)
+                        self._response(req.resp, ResponseType.INTERNAL_ENGINE_ERROR,
+                                       err_msg='pd_prefill requires a preserving Prefill request and v2 handshake.')
+                        continue
+                    msg.prepare_pd_prefill()
                 if migration_request:
+                    if migration_request.handoff is not None:
+                        try:
+                            scheduler.pd_coordinator.validate_receive(
+                                msg, self.engine_conn.cache_schema, attn_tp=self.dist_config.attn_tp)
+                            num_drafts = self.engine_strategy.get_num_decode_tokens() - 1
+                            if len(migration_request.handoff.draft_token_ids) != num_drafts:
+                                raise ValueError('PD draft count does not match the decode strategy.')
+                            self._engine_loop.start_pd_receive(msg)
+                        except (ValueError, RuntimeError) as error:
+                            scheduler.end_session(session_id)
+                            self._response(req.resp, ResponseType.INTERNAL_ENGINE_ERROR, err_msg=str(error))
+                            continue
+                        logger.info('PD receive queued: transfer_id=%s session_id=%s seq_id=%s '
+                                    'remote_engine_id=%s migration_waiting=%s running=%s',
+                                    migration_request.handoff.transfer_id, session_id, msg.seq_id,
+                                    migration_request.remote_engine_id, len(scheduler.migration_waiting),
+                                    scheduler.num_running())
                     self.migration_event.set()
             else:
                 msg = next(iter(sess.sequences.values()))
@@ -537,6 +651,26 @@ class Engine(EngineBase):
     def p2p_initialize(self, init_request: DistServeInitRequest):
         return self.engine_conn.p2p_initialize(init_request)
 
+    def get_pd_engine_info(self):
+        from lmdeploy.pytorch.disagg.config import DistServeEngineConfig, MigrationBackend
+        cache, dist = self.cache_config, self.dist_config
+        return DistServeEngineConfig(
+            tp_size=dist.attn_tp, dp_size=dist.dp, ep_size=dist.ep, pp_size=None, dp_rank=dist.dp_rank,
+            block_size=cache.block_size, num_cpu_blocks=cache.num_cpu_blocks, num_gpu_blocks=cache.num_gpu_blocks,
+            engine_epoch=self.scheduler.pd_coordinator.epoch,
+            control_batch_version=1,
+            control_peers=self.engine_conn.connected_peer_epochs(),
+            protocol_version=2 if cache.migration_backend == MigrationBackend.Mooncake else 1).model_dump()
+
+    def pd_control(self, request):
+        # Expected control conflicts must survive MP RPC, which otherwise
+        # flattens remote exceptions and loses their HTTP status mapping.
+        try:
+            self.engine_conn.apply_control(request)
+        except ValueError as error:
+            return dict(status='CONFLICT', error=str(error))
+        return dict(status='SUCCESS')
+
     def p2p_connect(self, conn_request: DistServeConnectionRequest):
         return self.engine_conn.p2p_connect(conn_request)
 
@@ -545,6 +679,7 @@ class Engine(EngineBase):
 
     def _loop_finally(self):
         """Finally process for dist."""
+        self.scheduler.pd_coordinator.require_drained()
         logger.info('Cleanup executor.')
         self.migration_event = None
         try:
@@ -558,8 +693,22 @@ class Engine(EngineBase):
         else:
             self.executor.release()
 
+    def _is_dflash2(self):
+        """Return whether the configured draft uses the DFlash2
+        architecture."""
+        from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2
+        spec = getattr(self, 'specdecode_config', None)
+        return spec is not None and is_dflash2(spec.model_config.hf_config)
+
+    def _check_dflash2_weight_update(self):
+        """Reject live weight replacement for DFlash2; it requires engine
+        recreation."""
+        if self._is_dflash2():
+            raise ValueError('DFlash2 live weight replacement is not supported; recreate the engine.')
+
     def update_params(self, request: Any):
         """Update params."""
+        self._check_dflash2_weight_update()
         self.executor.update_params(request)
 
     def _get_weights_update_lock(self):
@@ -570,12 +719,18 @@ class Engine(EngineBase):
 
     async def _run_weights_update(self, func, *args):
         """Run one serialized disaggregated weights-update operation."""
+        self._check_dflash2_weight_update()
         async with self._get_weights_update_lock():
             return await asyncio.to_thread(func, *args)
 
     async def get_checkpoint_engine_status(self):
         """Get checkpoint-engine readiness from all local model workers."""
-        return await asyncio.to_thread(self.executor.get_checkpoint_engine_status)
+        statuses = await asyncio.to_thread(self.executor.get_checkpoint_engine_status)
+        try:
+            self._check_dflash2_weight_update()
+        except ValueError as exc:
+            statuses = [dict(status, ready=False, message=str(exc)) for status in statuses]
+        return statuses
 
     async def update_weights_from_ipc(self, request: Any, reject_reason: str | None = None):
         """Receive weights through checkpoint-engine CUDA IPC."""
@@ -628,20 +783,53 @@ class Engine(EngineBase):
         logger.info('PyTorch engine sleep cleanup cancelled %s active responses and ended %s sessions.',
                     num_cancelled, len(session_ids))
 
-    async def sleep(self, level: int = 1):
+    async def get_sleep_error(self, level: int = 1) -> str | None:
+        """Return an unsupported sleep reason without changing engine state."""
+        if level != 1 and self._is_dflash2():
+            return 'DFlash2 supports only level-1 sleep; level-2 storage replacement is not supported.'
+        return None
+
+    async def can_reuse_weight_version(self, weight_version: str) -> bool:
+        """Check whether the executor can reuse the requested Store version."""
+        return await self.executor.can_reuse_weight_version(weight_version)
+
+    async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
+        if error := await self.get_sleep_error(level):
+            raise ValueError(error)
         logger.info('PyTorch engine sleep requested: level=%s.', level)
+        previous_tags = self._sleeping_tags.copy()
+        newly_blocked = {kind for kind in _INPUT_REQUEST_TYPES if not self.req_manager.is_request_blocked(kind)}
         # log sleep tags so we can resume at the right condition in wakeup.
+        if weight_version is not None:
+            if level != 1 or not weight_version:
+                raise ValueError('Committed-weight reuse requires level 1 and a non-empty weight_version')
+            if not await self.can_reuse_weight_version(weight_version):
+                raise ValueError('Expected weight version is not committed on every worker')
         self._sleeping_tags = _SLEEPING_TAGS.copy()
         # block ADD_MESSAGE and ADD_SESSION
         self._block_new_inputs()
-        if self._engine_loop is not None:
-            await self._engine_loop.drain_for_sleep()
-            logger.info('PyTorch engine loop drained for sleep.')
-        # cancel all remain sessions
-        self._cancel_and_end_all_sessions()
-        await self.executor.sleep(level)
+        try:
+            if self._engine_loop is not None:
+                await self._engine_loop.drain_for_sleep()
+                logger.info('PyTorch engine loop drained for sleep.')
+            # cancel all remain sessions
+            self._cancel_and_end_all_sessions()
+            self.scheduler.pd_coordinator.require_drained()
+        except BaseException:
+            # Workers are still awake. A rejected drain must not leave an awake
+            # engine permanently paused; existing PD holds remain authoritative.
+            self._sleeping_tags = previous_tags
+            self.req_manager.unblock_request_types(newly_blocked)
+            if self._engine_loop is not None and not previous_tags:
+                self._engine_loop.resume_from_sleep()
+            raise
+        if weight_version is None:
+            await self.executor.sleep(level)
+        else:
+            await self.executor.sleep(level, weight_version=weight_version)
         self.scheduler.reset_cache_after_worker_drain()
+        self.engine_conn.reset()
         if self._engine_loop is not None:
             self._engine_loop.reset_runtime_state()
         logger.info('PyTorch engine entered sleep: level=%s, sleeping_tags=%s.', level, sorted(self._sleeping_tags))
@@ -695,20 +883,30 @@ class Engine(EngineBase):
             original_error = sys.exc_info()[1]
             try:
                 try:
-                    if engine_loop is not None:
-                        engine_loop.stop()
-                    if (self.cache_config.compact_state_capacity is not None
-                            and self.cache_config.use_mooncake_store):
-                        self._block_new_inputs()
-                        self._cancel_and_end_all_sessions()
+                    needs_drain = self.scheduler.pd_coordinator.has_pending() or self.cache_config.use_mooncake_store
+                    try:
+                        if needs_drain:
+                            self._block_new_inputs()
+                            self._cancel_and_end_all_sessions()
+                            if engine_loop is not None and self.scheduler.pd_coordinator.has_pending():
+                                await engine_loop.drain_pd_transfers()
+                            self.scheduler.pd_coordinator.require_drained()
+                    finally:
+                        if engine_loop is not None:
+                            engine_loop.stop()
+                    if needs_drain:
                         await self.executor.drain_for_shutdown()
                         self.scheduler.finish_kv_transfers_after_worker_drain()
                 except BaseException:
-                    # Do not turn a failed drain into a terminal ownership proof.
+                    # A failed drain is not proof that scheduler leases can
+                    # be released. Leave them intact while stopping workers.
                     try:
-                        self._loop_finally()
+                        if self.scheduler.pd_coordinator.has_pending():
+                            self.executor.terminate()
+                        else:
+                            self.executor.release()
                     except BaseException:
-                        logger.exception('Additional cleanup failure after shutdown drain failed.')
+                        logger.exception('Executor release also failed after shutdown drain failed.')
                     raise
                 else:
                     self._loop_finally()
@@ -800,6 +998,7 @@ class Engine(EngineBase):
         Scheduler metrics alone can still be readable after runtime failure, so this also checks Engine-owned loop tasks
         before returning metrics.
         """
+        pd = self.scheduler.pd_coordinator.snapshot()
         if not self.req_manager.is_loop_alive():
             return dict(alive=False,
                         message='PyTorch engine request loop is not alive.',
@@ -812,6 +1011,12 @@ class Engine(EngineBase):
                             schedule_metrics=None)
 
         if self._engine_loop is not None:
+            started = self._engine_loop.forward_started_at
+            # PD transfer deadlines do not bound Hybrid model execution.
+            if (self.engine_config.role != EngineRole.Hybrid and started is not None
+                    and time.monotonic() - started >= self.scheduler.pd_coordinator.transfer_timeout):
+                return dict(alive=False, message='PyTorch model execution has stopped making progress.',
+                            schedule_metrics=None, pd=pd)
             engine_loop_ok, done_tasks = self._health_check_tasks(self._engine_loop.tasks)
             if not engine_loop_ok:
                 return dict(alive=False,
@@ -820,7 +1025,8 @@ class Engine(EngineBase):
 
         return dict(alive=True,
                     message='PyTorch engine is healthy.',
-                    schedule_metrics=self.get_schedule_metrics())
+                    schedule_metrics=self.get_schedule_metrics(), pd=pd,
+                    sleeping_tags=sorted(self._sleeping_tags))
 
     async def get_health_status(self) -> dict:
         """Get backend health status."""

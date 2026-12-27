@@ -127,7 +127,7 @@ def test_real_allocation_preserves_model_view_order_and_forbids_payload_conversi
     context = SimpleNamespace(state_caches=engine.state_caches, named_state_caches=engine.named_state_caches,
                               input_ids=None, position_ids=None, attn_metadata=None, input_multimodals=None,
                               input_embeddings=None, input_embedding_indexing=None, state_offsets=None,
-                              is_decoding=False, is_chunk_multimodal=False)
+                              is_decoding=False, global_is_decoding=lambda: False, is_chunk_multimodal=False)
     full_kv = [(object(), object()), (object(), object())]
     if family == 'qwen':
         from lmdeploy.pytorch.models.qwen3_5 import Qwen3_5ForConditionalGeneration
@@ -135,9 +135,12 @@ def test_real_allocation_preserves_model_view_order_and_forbids_payload_conversi
         outputs = Qwen3_5ForConditionalGeneration.prepare_inputs_for_generation(fake_model, full_kv, context=context)
     else:
         from lmdeploy.pytorch.models.glm5_next import Glm5NextForConditionalGeneration
-        fake_model = SimpleNamespace(
-            config=hf.text_config, ctx_mgr=SimpleNamespace(build_ctx=SimpleNamespace(num_spec_tokens=3)))
-        outputs = Glm5NextForConditionalGeneration.prepare_inputs_for_generation(fake_model, full_kv, context=context)
+        glm = Glm5NextForConditionalGeneration.__new__(Glm5NextForConditionalGeneration)
+        torch.nn.Module.__init__(glm)
+        glm.config = hf.text_config
+        glm.ctx_mgr = SimpleNamespace(build_ctx=SimpleNamespace(num_spec_tokens=3))
+        outputs = glm.prepare_inputs_for_generation(full_kv, context=context)
+        assert outputs['kpool_all_fit'] is False
     interleaved = outputs['past_key_values']
     assert len(interleaved) == 4
     for row, layer in enumerate((0, 2)):

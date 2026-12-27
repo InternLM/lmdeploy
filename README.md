@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="docs/en/_static/image/lmdeploy-logo.svg" width="450"/>
+  <img src="https://raw.githubusercontent.com/InternLM/lmdeploy/main/docs/en/_static/image/lmdeploy-logo.svg" width="450"/>
 
 [![PyPI](https://img.shields.io/pypi/v/lmdeploy)](https://pypi.org/project/lmdeploy)
 ![PyPI - Downloads](https://img.shields.io/pypi/dm/lmdeploy)
@@ -11,7 +11,7 @@
 [🛠️Quick Start](https://lmdeploy.readthedocs.io/en/latest/get_started/get_started.html) |
 [🤔Reporting Issues](https://github.com/InternLM/lmdeploy/issues/new/choose)
 
-English | [简体中文](README_zh-CN.md) | [日本語](README_ja.md)
+English | [简体中文](https://github.com/InternLM/lmdeploy/blob/main/README_zh-CN.md) | [日本語](https://github.com/InternLM/lmdeploy/blob/main/README_ja.md)
 
 </div>
 
@@ -25,7 +25,7 @@ ______________________________________________________________________
 - \[2026/08\] Our paper, “[LMDeploy Accelerates Mixed-Precision LLM Inference with TurboMind](https://arxiv.org/pdf/2508.15601),” has been accepted to [EuroSys 2027](https://2027.eurosys.org/).
 - \[2026/04\] PyPI has expanded the storage quota for LMDeploy and wheel uploads have resumed. `v0.12.3` is now available on PyPI, so you can install it directly via `pip install lmdeploy`.
 - \[2026/02\] Support [Qwen3.5](https://huggingface.co/collections/Qwen/qwen35)
-- \[2026/02\] Support [vllm-project/llm-compressor](https://github.com/vllm-project/llm-compressor) 4bit symmetric/asymmetric quantization. Refer [here](./docs/en/quantization/llm_compressor.md) for a detailed guide
+- \[2026/02\] Support [vllm-project/llm-compressor](https://github.com/vllm-project/llm-compressor) 4bit symmetric/asymmetric quantization. Refer [here](https://github.com/InternLM/lmdeploy/blob/main/docs/en/quantization/llm_compressor.md) for a detailed guide
 
 </details>
 
@@ -45,24 +45,24 @@ ______________________________________________________________________
 
 - \[2024/11\] Support Mono-InternVL with PyTorch engine
 - \[2024/10\] PyTorchEngine supports graph mode on ascend platform, doubling the inference speed
-- \[2024/09\] LMDeploy PyTorchEngine adds support for [Huawei Ascend](./docs/en/get_started/ascend/get_started.md). See supported models [here](docs/en/supported_models/supported_models.md)
+- \[2024/09\] LMDeploy PyTorchEngine adds support for [Huawei Ascend](https://github.com/InternLM/lmdeploy/blob/main/docs/en/get_started/ascend/get_started.md). See supported models [here](https://github.com/InternLM/lmdeploy/blob/main/docs/en/supported_models/supported_models.md)
 - \[2024/09\] LMDeploy PyTorchEngine achieves 1.3x faster on Llama3-8B inference by introducing CUDA graph
 - \[2024/08\] LMDeploy is integrated into [modelscope/swift](https://github.com/modelscope/swift) as the default accelerator for VLMs inference
 - \[2024/07\] Support Llama3.1 8B, 70B and its TOOLS CALLING
-- \[2024/07\] Support [InternVL2](docs/en/multi_modal/internvl.md) full-series models, InternLM-XComposer2.5 and [function call](docs/en/llm/api_server_tools.md) of InternLM2.5
+- \[2024/07\] Support [InternVL2](https://github.com/InternLM/lmdeploy/blob/main/docs/en/multi_modal/internvl.md) full-series models, InternLM-XComposer2.5 and [function call](https://github.com/InternLM/lmdeploy/blob/main/docs/en/llm/api_server_tools.md) of InternLM2.5
 - \[2024/06\] PyTorch engine support DeepSeek-V2 and several VLMs, such as CogVLM2, Mini-InternVL, LlaVA-Next
 - \[2024/05\] Balance vision model when deploying VLMs with multiple GPUs
 - \[2024/05\] Support 4-bit weight-only quantization and inference on VLMs, such as InternVL v1.5, LLaVa, InternLMXComposer2
 - \[2024/04\] Support Llama3 and more VLMs, such as InternVL v1.1, v1.2, MiniGemini, InternLMXComposer2.
-- \[2024/04\] TurboMind adds online int8/int4 KV cache quantization and inference for all supported devices. Refer [here](docs/en/quantization/kv_quant.md) for detailed guide
+- \[2024/04\] TurboMind adds online int8/int4 KV cache quantization and inference for all supported devices. Refer [here](https://github.com/InternLM/lmdeploy/blob/main/docs/en/quantization/kv_quant.md) for detailed guide
 - \[2024/04\] TurboMind latest upgrade boosts GQA, rocketing the [internlm2-20b](https://huggingface.co/internlm/internlm2-20b) model inference to 16+ RPS, about 1.8x faster than vLLM.
 - \[2024/04\] Support Qwen1.5-MOE and dbrx.
 - \[2024/03\] Support DeepSeek-VL offline inference pipeline and serving.
 - \[2024/03\] Support VLM offline inference pipeline and serving.
 - \[2024/02\] Support Qwen 1.5, Gemma, Mistral, Mixtral, Deepseek-MOE and so on.
-- \[2024/01\] [OpenAOE](https://github.com/InternLM/OpenAOE) seamless integration with [LMDeploy Serving Service](docs/en/llm/api_server.md).
-- \[2024/01\] Support for multi-model, multi-machine, multi-card inference services. For usage instructions, please refer to [here](docs/en/llm/proxy_server.md)
-- \[2024/01\] Support [PyTorch inference engine](./docs/en/inference/pytorch.md), developed entirely in Python, helping to lower the barriers for developers and enable  rapid experimentation with new features and technologies.
+- \[2024/01\] [OpenAOE](https://github.com/InternLM/OpenAOE) seamless integration with [LMDeploy Serving Service](https://github.com/InternLM/lmdeploy/blob/main/docs/en/llm/api_server.md).
+- \[2024/01\] Support for multi-model, multi-machine, multi-card inference services. For usage instructions, please refer to [here](https://github.com/InternLM/lmdeploy/blob/main/docs/en/llm/proxy_server.md)
+- \[2024/01\] Support [PyTorch inference engine](https://github.com/InternLM/lmdeploy/blob/main/docs/en/inference/pytorch.md), developed entirely in Python, helping to lower the barriers for developers and enable  rapid experimentation with new features and technologies.
 
 </details>
 
@@ -70,16 +70,16 @@ ______________________________________________________________________
 <summary><b>2023</b></summary>
 
 - \[2023/12\] Turbomind supports multimodal input.
-- \[2023/11\] Turbomind supports loading hf model directly. Click [here](docs/en/inference/load_hf.md) for details.
+- \[2023/11\] Turbomind supports loading hf model directly. Click [here](https://github.com/InternLM/lmdeploy/blob/main/docs/en/inference/load_hf.md) for details.
 - \[2023/11\] TurboMind major upgrades, including: Paged Attention, faster attention kernels without sequence length limitation, 2x faster KV8 kernels, Split-K decoding (Flash Decoding), and W4A16 inference for sm_75
 - \[2023/09\] TurboMind supports Qwen-14B
 - \[2023/09\] TurboMind supports InternLM-20B
-- \[2023/09\] TurboMind supports all features of Code Llama: code completion, infilling, chat / instruct, and python specialist. Click [here](./docs/en/llm/codellama.md) for deployment guide
+- \[2023/09\] TurboMind supports all features of Code Llama: code completion, infilling, chat / instruct, and python specialist. Click [here](https://github.com/InternLM/lmdeploy/blob/main/docs/en/llm/codellama.md) for deployment guide
 - \[2023/09\] TurboMind supports Baichuan2-7B
 - \[2023/08\] TurboMind supports flash-attention2.
 - \[2023/08\] TurboMind supports Qwen-7B, dynamic NTK-RoPE scaling and dynamic logN scaling
 - \[2023/08\] TurboMind supports Windows (tp=1)
-- \[2023/08\] TurboMind supports 4-bit inference, 2.4x faster than FP16, the fastest open-source implementation. Check [this](docs/en/quantization/w4a16.md) guide for detailed info
+- \[2023/08\] TurboMind supports 4-bit inference, 2.4x faster than FP16, the fastest open-source implementation. Check [this](https://github.com/InternLM/lmdeploy/blob/main/docs/en/quantization/w4a16.md) guide for detailed info
 - \[2023/08\] LMDeploy has launched on the [HuggingFace Hub](https://huggingface.co/lmdeploy), providing ready-to-use 4-bit models.
 - \[2023/08\] LMDeploy supports 4-bit quantization using the [AWQ](https://arxiv.org/abs/2306.00978) algorithm.
 - \[2023/07\] TurboMind supports Llama-2 70B with GQA.
@@ -100,7 +100,7 @@ LMDeploy is a toolkit for compressing, deploying, and serving LLM, developed by 
 
 - **Effortless Distribution Server**: Leveraging the request distribution service, LMDeploy facilitates an easy and efficient deployment of multi-model services across multiple machines and cards.
 
-- **Excellent Compatibility**: LMDeploy supports [KV Cache Quant](docs/en/quantization/kv_quant.md), [AWQ](docs/en/quantization/w4a16.md) and [Automatic Prefix Caching](docs/en/inference/turbomind_config.md) to be used simultaneously.
+- **Excellent Compatibility**: LMDeploy supports [KV Cache Quant](https://github.com/InternLM/lmdeploy/blob/main/docs/en/quantization/kv_quant.md), [AWQ](https://github.com/InternLM/lmdeploy/blob/main/docs/en/quantization/w4a16.md) and [Automatic Prefix Caching](https://github.com/InternLM/lmdeploy/blob/main/docs/en/inference/turbomind_config.md) to be used simultaneously.
 
 # Performance
 
@@ -203,9 +203,9 @@ LMDeploy is a toolkit for compressing, deploying, and serving LLM, developed by 
 </tbody>
 </table>
 
-LMDeploy has developed two inference engines - [TurboMind](./docs/en/inference/turbomind.md) and [PyTorch](./docs/en/inference/pytorch.md), each with a different focus. The former strives for ultimate optimization of inference performance, while the latter, developed purely in Python, aims to decrease the barriers for developers.
+LMDeploy has developed two inference engines - [TurboMind](https://github.com/InternLM/lmdeploy/blob/main/docs/en/inference/turbomind.md) and [PyTorch](https://github.com/InternLM/lmdeploy/blob/main/docs/en/inference/pytorch.md), each with a different focus. The former strives for ultimate optimization of inference performance, while the latter, developed purely in Python, aims to decrease the barriers for developers.
 
-They differ in the types of supported models and the inference data type. Please refer to [this table](./docs/en/supported_models/supported_models.md) for each engine's capability and choose the proper one that best fits your actual needs.
+They differ in the types of supported models and the inference data type. Please refer to [this table](https://github.com/InternLM/lmdeploy/blob/main/docs/en/supported_models/supported_models.md) for each engine's capability and choose the proper one that best fits your actual needs.
 
 # Quick Start [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1Dh-YlSwg78ZO3AlleO441NF_QP2shs95#scrollTo=YALmXnwCG1pQ)
 
@@ -239,28 +239,28 @@ with lmdeploy.pipeline("internlm/internlm3-8b-instruct") as pipe:
 >
 > `export LMDEPLOY_USE_OPENMIND_HUB=True`
 
-For more information about inference pipeline, please refer to [here](docs/en/llm/pipeline.md).
+For more information about inference pipeline, please refer to [here](https://github.com/InternLM/lmdeploy/blob/main/docs/en/llm/pipeline.md).
 
 # Tutorials
 
-Please review [getting_started](docs/en/get_started/get_started.md) section for the basic usage of LMDeploy.
+Please review [getting_started](https://github.com/InternLM/lmdeploy/blob/main/docs/en/get_started/get_started.md) section for the basic usage of LMDeploy.
 
 For detailed user guides and advanced guides, please refer to our [tutorials](https://lmdeploy.readthedocs.io/en/latest/):
 
 - User Guide
-  - [LLM Inference pipeline](docs/en/llm/pipeline.md) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1Dh-YlSwg78ZO3AlleO441NF_QP2shs95#scrollTo=YALmXnwCG1pQ)
-  - [VLM Inference pipeline](docs/en/multi_modal/vl_pipeline.md) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1nKLfnPeDA3p-FMNw2NhI-KOpk7-nlNjF?usp=sharing)
-  - [LLM Serving](docs/en/llm/api_server.md)
-  - [VLM Serving](docs/en/multi_modal/api_server_vl.md)
-  - [Quantization](docs/en/quantization)
+  - [LLM Inference pipeline](https://github.com/InternLM/lmdeploy/blob/main/docs/en/llm/pipeline.md) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1Dh-YlSwg78ZO3AlleO441NF_QP2shs95#scrollTo=YALmXnwCG1pQ)
+  - [VLM Inference pipeline](https://github.com/InternLM/lmdeploy/blob/main/docs/en/multi_modal/vl_pipeline.md) [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1nKLfnPeDA3p-FMNw2NhI-KOpk7-nlNjF?usp=sharing)
+  - [LLM Serving](https://github.com/InternLM/lmdeploy/blob/main/docs/en/llm/api_server.md)
+  - [VLM Serving](https://github.com/InternLM/lmdeploy/blob/main/docs/en/multi_modal/api_server_vl.md)
+  - [Quantization](https://github.com/InternLM/lmdeploy/blob/main/docs/en/quantization)
 - Advanced Guide
-  - [Inference Engine - TurboMind](docs/en/inference/turbomind.md)
-  - [Inference Engine - PyTorch](docs/en/inference/pytorch.md)
-  - [Customize chat templates](docs/en/advance/chat_template.md)
-  - [Add a new model](docs/en/advance/pytorch_new_model.md)
+  - [Inference Engine - TurboMind](https://github.com/InternLM/lmdeploy/blob/main/docs/en/inference/turbomind.md)
+  - [Inference Engine - PyTorch](https://github.com/InternLM/lmdeploy/blob/main/docs/en/inference/pytorch.md)
+  - [Customize chat templates](https://github.com/InternLM/lmdeploy/blob/main/docs/en/advance/chat_template.md)
+  - [Add a new model](https://github.com/InternLM/lmdeploy/blob/main/docs/en/advance/pytorch_new_model.md)
   - gemm tuning
-  - [Long context inference](docs/en/advance/long_context.md)
-  - [Multi-model inference service](docs/en/llm/proxy_server.md)
+  - [Long context inference](https://github.com/InternLM/lmdeploy/blob/main/docs/en/advance/long_context.md)
+  - [Multi-model inference service](https://github.com/InternLM/lmdeploy/blob/main/docs/en/llm/proxy_server.md)
 
 # Third-party projects
 
@@ -270,7 +270,7 @@ For detailed user guides and advanced guides, please refer to our [tutorials](ht
 
 # Contributing
 
-We appreciate all contributions to LMDeploy. Please refer to [CONTRIBUTING.md](.github/CONTRIBUTING.md) for the contributing guideline.
+We appreciate all contributions to LMDeploy. Please refer to [CONTRIBUTING.md](https://github.com/InternLM/lmdeploy/blob/main/.github/CONTRIBUTING.md) for the contributing guideline.
 
 # Acknowledgement
 
@@ -301,4 +301,4 @@ We appreciate all contributions to LMDeploy. Please refer to [CONTRIBUTING.md](.
 
 # License
 
-This project is released under the [Apache 2.0 license](LICENSE).
+This project is released under the [Apache 2.0 license](https://github.com/InternLM/lmdeploy/blob/main/LICENSE).

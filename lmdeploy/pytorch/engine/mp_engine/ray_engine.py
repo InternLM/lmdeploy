@@ -6,6 +6,7 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from lmdeploy.messages import PytorchEngineConfig
 from lmdeploy.pytorch import envs as _envs
+from lmdeploy.pytorch.engine.config_builder import ConfigBuilder
 from lmdeploy.pytorch.ray import RayContext, get_device_str, get_resource_kwargs
 from lmdeploy.utils import get_logger
 
@@ -13,6 +14,20 @@ from .base import MPEngine
 from .base_worker import EngineOutputGather, EngineWorkerBase, StreamMailbox, StreamPollResult, iter_stream_poll_outputs
 
 logger = get_logger('lmdeploy')
+
+
+async def _discard_abandoned_poll(ref):
+    """Observe the original RPC, not a second poll of the already drained
+    mailbox."""
+    try:
+        result = await ref
+        key = getattr(result.output, 'routed_experts', None)
+        if isinstance(key, str):
+            from ..engine_instance import discard_routed_experts
+            store = await asyncio.to_thread(ray.get_actor, 'shared_store', namespace='lmdeploy')
+            discard_routed_experts(key, store)
+    except Exception:
+        logger.exception('Ray MP abandoned stream poll cleanup failed.')
 
 
 class RayEngineWorker(EngineWorkerBase):
@@ -122,6 +137,11 @@ class RayEngineWorker(EngineWorkerBase):
             except Exception:
                 logger.exception(f'Ray MP abandoned stream task failed during drop: stream_id={stream_id}.')
         if stream_out is not None:
+            # Registration may already have finished, but the caller never polled the terminal output.
+            key = getattr(stream_out.output, 'routed_experts', None)
+            if isinstance(key, str):
+                from ..engine_instance import discard_routed_experts
+                discard_routed_experts(key)
             stream_out.finish()
         self._stream_aiter.pop(stream_id, None)
         self._stream_task.pop(stream_id, None)
@@ -155,11 +175,8 @@ class RayMPEngine(MPEngine):
         if engine_config is None:
             engine_config = PytorchEngineConfig()
 
-        device_type = engine_config.device_type if engine_config else 'cuda'
-        dp = engine_config.dp if engine_config else 1
-        world_size = engine_config.tp if dp <= 1 else 1
-
-        ray_ctx = RayContext(world_size, dp=dp, device_type=device_type)
+        dist_config = ConfigBuilder.build_dist_config(engine_config)
+        ray_ctx = RayContext(dist_config.attn_tp, dp=dist_config.dp, device_type=engine_config.device_type)
         return ray_ctx
 
     def _create_worker(self, model_path: str, engine_config: PytorchEngineConfig = None, **kwargs):
@@ -192,7 +209,14 @@ class RayMPEngine(MPEngine):
     async def _collective_rpc_async(self, func, *args, **kwargs):
         """Collective rpc call."""
         method = getattr(self.worker, func)
-        return await method.remote(*args, **kwargs)
+        ref = method.remote(*args, **kwargs)
+        try:
+            return await ref
+        except asyncio.CancelledError:
+            # Ray cancels the local waiter, not the RPC. The worker may already have removed the stream.
+            if func == 'get_stream_task_result':
+                asyncio.create_task(_discard_abandoned_poll(ref))
+            raise
 
     async def _collective_rpc_streaming_async(self, func: str, init_done: asyncio.Event, *args, **kwargs):
         """Collective rpc call."""

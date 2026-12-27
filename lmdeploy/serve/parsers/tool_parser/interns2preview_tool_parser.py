@@ -14,6 +14,9 @@ if TYPE_CHECKING:
 class InternS2PreviewToolParser(Qwen3CoderToolParser):
     """Reuse the Qwen XML grammar with InternS2 request rendering policy."""
 
+    # InternS1Tokenizer uses custom Python decoding rather than a fast backend.
+    token_id_terminals = ()
+
     def adjust_request(self, request: ChatCompletionRequest) -> ChatCompletionRequest:
         """Disable spaces between special tokens before common adjustments."""
         request.spaces_between_special_tokens = False

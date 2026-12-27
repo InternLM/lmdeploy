@@ -11,8 +11,8 @@ from http import HTTPStatus
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 
-from lmdeploy.pytorch.disagg.conn.protocol import MigrationRequest
 from lmdeploy.serve.core.exceptions import ErrorCode, RequestError
+from lmdeploy.serve.core.pd import parse_pd_request, prefill_response
 from lmdeploy.serve.observability.request_trace import trace_frame
 from lmdeploy.serve.openai.endpoints.common import build_serving_generation_config, validate_request
 from lmdeploy.serve.openai.errors import (
@@ -242,12 +242,21 @@ def register(router: APIRouter, server_context) -> None:
         if error_check_ret is not None:
             return error_check_ret
         json_request = await raw_request.json()
-        migration_request = json_request.pop('migration_request', None)
-        with_cache = json_request.pop('with_cache', False)
-        preserve_cache = json_request.pop('preserve_cache', False)
-        if migration_request:
-            migration_request = MigrationRequest.model_validate(
-                migration_request)
+        try:
+            pd_options = parse_pd_request(json_request, server_context.async_engine, allow_legacy=True)
+        except RequestError as error:
+            return create_request_error_response(error)
+        migration_request = pd_options['migration_request']
+        with_cache = pd_options['with_cache']
+        pd_prefill = pd_options['pd_prefill']
+        if (pd_prefill or migration_request) and (request.n != 1 or
+                isinstance(request.prompt, list) and len(request.prompt) != 1):
+            return create_error_response(HTTPStatus.BAD_REQUEST,
+                                         'PD requests require one prompt and n=1.')
+        input_ids = None
+        if migration_request is not None and migration_request.handoff is not None:
+            input_ids = migration_request.prompt_token_ids
+            migration_request.prompt_token_ids = None
 
         model_name = request.model
         adapter_name = None
@@ -270,13 +279,12 @@ def register(router: APIRouter, server_context) -> None:
             server_context,
             stop_words=request.stop,
             random_seed=request.seed,
-            migration_request=migration_request,
-            with_cache=with_cache,
-            preserve_cache=preserve_cache,
+            **pd_options,
         )
         prepared_requests = await asyncio.gather(*[
-            server_context.async_engine.preprocess(prompt,
+            server_context.async_engine.preprocess(prompt if input_ids is None else None,
                                                    session,
+                                                   input_ids=input_ids,
                                                    gen_config=gen_config,
                                                    do_preprocess=False,
                                                    adapter_name=adapter_name,
@@ -300,6 +308,23 @@ def register(router: APIRouter, server_context) -> None:
             server_context.async_engine.generate(prepared_request, stream_response=True)
             for prepared_request in prepared_requests
         ]
+
+        if pd_prefill:
+            prepared = prepared_requests[0]
+            prompt_ids = list(prepared.inputs['input_ids'])
+            handoff = None
+            try:
+                async with aclosing(with_request_cleanup(
+                        generators[0], generators, sessions, server_context.session_manager)) as generator:
+                    async for result in generator:
+                        if await raw_request.is_disconnected():
+                            await sessions[0].async_abort()
+                            raise RequestError(ErrorCode.REQUEST_CANCELLED, 'Client disconnected')
+                        if result.pd_handoff is not None:
+                            handoff = result.pd_handoff
+                return prefill_response(handoff, prompt_ids)
+            except RequestError as error:
+                return create_request_error_response(error)
 
         include_usage = bool(request.stream_options
                              and request.stream_options.include_usage)
@@ -371,6 +396,7 @@ def register(router: APIRouter, server_context) -> None:
                             response_json['cache_session_id'] = sessions[gen_index].session_id
                             response_json['cache_block_ids'] = res.cache_block_ids
                             response_json['remote_token_ids'] = res.token_ids
+                            response_json['pd_handoff'] = res.pd_handoff
                         yield trace_frame(f'data: {json.dumps(response_json, ensure_ascii=False)}\n\n', response_json)
             except RequestError as e:
                 error_payload = {'error': request_error_payload(e)}
@@ -400,11 +426,12 @@ def register(router: APIRouter, server_context) -> None:
         choices = [None] * len(generators)
         cache_block_ids = []
         remote_token_ids = []
+        pd_handoff = None
         counters = _build_reasoning_counters(_resolve_reasoning_tags(server_context),
                                              prepared_requests)
 
         async def _inner_call(i, generator, session, counter=None):
-            nonlocal cache_block_ids, remote_token_ids, cached_tokens
+            nonlocal cache_block_ids, remote_token_ids, cached_tokens, pd_handoff
             final_logprobs = []
             final_token_ids = []
             final_res = None
@@ -426,6 +453,7 @@ def register(router: APIRouter, server_context) -> None:
                         text += res.response
                         cache_block_ids.append(res.cache_block_ids)
                         remote_token_ids.append(res.token_ids)
+                        pd_handoff = res.pd_handoff
                         if res.token_ids:
                             final_token_ids.extend(res.token_ids)
                         if res.logprobs:
@@ -444,7 +472,7 @@ def register(router: APIRouter, server_context) -> None:
 
             if with_cache:
                 cache_block_ids = cache_block_ids[0]
-                remote_token_ids = [remote_token_ids[0][-1]]
+                remote_token_ids = remote_token_ids[-1][-1:] if remote_token_ids else []
 
             total_tokens = sum(
                 [final_res.input_token_len, final_res.generate_token_len])
@@ -481,5 +509,6 @@ def register(router: APIRouter, server_context) -> None:
             response['cache_session_id'] = sessions[0].session_id
             response['cache_block_ids'] = cache_block_ids
             response['remote_token_ids'] = remote_token_ids
+            response['pd_handoff'] = pd_handoff
 
         return response

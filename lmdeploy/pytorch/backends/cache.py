@@ -48,6 +48,9 @@ class BlockCacheCopy(ABC):
 class CacheBackend(ABC):
     """Build backend-specific cache layouts and local primitives."""
 
+    # Requires both get_decode_save_mask and copy_decode_slots.
+    supports_decode_snapshots = False
+
     @classmethod
     @abstractmethod
     def build_block_layout(cls, tensor_specs, num_layers: int):

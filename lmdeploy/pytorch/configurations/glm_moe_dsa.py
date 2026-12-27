@@ -36,11 +36,19 @@ class GlmMoeDsaModelConfigBuilder(DeepseekV32ModelConfigBuilder):
             hf_config.qk_rope_head_dim = hf_config.qk_head_dim - hf_config.qk_nope_head_dim
         hf_config.head_dim = hf_config.qk_rope_head_dim
 
+        external_dflash = kwargs.get('spec_method') == 'dflash' and not is_draft_model
+        if external_dflash:
+            # The inherited DeepSeek builder only recognizes native MTP. GLM
+            # external drafting keeps the ordinary full target cache geometry.
+            kwargs = dict(kwargs, spec_method=None)
         config = super().build(hf_config, model_path=model_path, **kwargs)
         if is_ascend:
             config.k_head_dim = hf_config.qk_rope_head_dim
             config.v_head_dim = hf_config.kv_lora_rank
             config.split_mla_kv_cache = True
+
+        if external_dflash:
+            config.model_paradigm = 'ar_spec'
         if is_draft_model:
             hf_config.architectures[0] = 'GlmMoeDsaMTPModel'
         return config

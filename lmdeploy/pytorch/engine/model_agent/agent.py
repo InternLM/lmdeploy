@@ -2,6 +2,7 @@
 import asyncio
 import importlib
 import json
+import logging
 import time
 from collections import deque
 from collections.abc import Mapping
@@ -11,14 +12,17 @@ from functools import partial
 from multiprocessing.reduction import ForkingPickler
 from os import getenv
 from typing import Any
+from uuid import uuid4
 
 import numpy as np
 import pybase64
 import torch
 import torch.distributed as dist
+import zmq
 from torch.profiler import record_function
 from tqdm.auto import tqdm
 
+from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.graph_runner import prefill_preparation_scope
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, MiscConfig, ModelConfig, SpecDecodeConfig
@@ -37,6 +41,7 @@ from lmdeploy.pytorch.memdecode import build_memdecode_agent
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta, step_ctx_manager
 from lmdeploy.pytorch.models.patch import BuildModelContext, add_adapters, build_patched_model, update_custom_module_map
 from lmdeploy.pytorch.spec_decode import build_spec_agent
+from lmdeploy.pytorch.spec_decode.proposers.base import ProposalMethod
 from lmdeploy.pytorch.strategies import build_strategy_factory
 from lmdeploy.pytorch.strategies.base.model_agent import ExtraInputs, ExtraOutputs, StoppingCriteria
 from lmdeploy.pytorch.utils import get_gpu_memory, monkey_patch_hf_modules_cache, wait_for_async_tasks
@@ -66,6 +71,33 @@ logger = get_logger('lmdeploy')
 _H2D_TRANSFER_KEY = '_h2d_transfer'
 _H2D_INPUT_KEYS = ('inputs', 'delta', 'cache_inputs', 'sampling_inputs', 'stopping_criteria', 'extra_inputs')
 _MTP_CACHE_PREFIX = 'mtp.'
+
+
+class _CheckpointReplyMonitor:
+    """Observe CE bucket acknowledgments without changing its ZMQ handshake."""
+
+    def __init__(self, context):
+        """Scope errors to this one update, not the reusable worker context."""
+        self.context = context
+        self.error = None
+
+    def socket(self, socket_type):
+        """Keep the first error even if the parameter server ignores the last
+        reply."""
+        monitor = self
+
+        class ReplySocket(zmq.Socket):
+            """CE acknowledges success with empty bytes and failure with a
+            traceback."""
+
+            def send(self, data, *args, **kwargs):
+                """Forward the reply, including failures before the load
+                callback."""
+                if data and monitor.error is None:
+                    monitor.error = bytes(data).decode(errors='replace')
+                return super().send(data, *args, **kwargs)
+
+        return self.context.socket(socket_type, socket_class=ReplySocket)
 
 
 @dataclass
@@ -129,6 +161,9 @@ class BatchedOutputs:
     kv_connector_output: KVConnectorOutput | None = None
     decode_checkpoint_mask: torch.Tensor | None = None
     ssm_state_access_id: int | None = None
+    pd_state_ids: torch.Tensor | None = None
+    dp_schedule_round: int | None = None
+    pd_forward_id: int | None = None
 
     @classmethod
     def connector_only(cls, output: KVConnectorOutput | None) -> 'BatchedOutputs':
@@ -233,6 +268,8 @@ def model_forward(
     state_cache_engine: StateCacheEngine,
     stream: torch.cuda.Stream = None,
     cache_inputs: CacheCheckpointInputs | None = None,
+    *,
+    decode_warmup_kwargs: dict | None = None,
 ):
     """Perform model forward."""
     compact = inputs.ssm_state_meta
@@ -300,6 +337,8 @@ def model_forward(
                 past_key_values=cache_engine.gpu_cache,
                 context=context,
             )
+            if decode_warmup_kwargs:
+                input_dict.update(decode_warmup_kwargs)
             output = model(**input_dict)
             if replay_enabled:
                 from lmdeploy.pytorch.kernels.cuda.gated_delta_replayssm import (
@@ -316,6 +355,17 @@ def model_forward(
                         force_flush=context.replayssm_force_flush)
             if not isinstance(output, dict):
                 output = dict(hidden_states=output)
+            routed_cache = cache_engine.routed_experts_cache
+            if routed_cache is not None and not inputs.is_dummy:
+                from lmdeploy.pytorch.kernels.cuda.routed_experts import scatter_routed_experts
+                # Like KV, speculative rows remain private until acceptance.
+                # Checkpoint copies and Store fences must follow this write.
+                # Graph replay pads context lengths, but history and block
+                # tables still describe only the real input sequences.
+                scatter_routed_experts(output['all_routed_experts'], routed_cache,
+                                      context.q_start_loc, inputs.seq_length, inputs.history_lengths,
+                                      inputs.block_offsets, inputs.max_q_seqlen,
+                                      cache_engine.cache_config.kernel_block_size)
             # InternVL-3.5-Flash will change the seqlen, model_metas during forward
             if getattr(context, 'is_model_meta_updated', False):
                 model_metas = context.model_metas
@@ -410,6 +460,7 @@ class BaseModelAgent:
         self.cache_stream = torch.cuda.Stream()
 
         self.dist_ctx = dist_ctx
+        self._dp_schedule_round = 0
         self.device_ctx = device_ctx
 
         device = 'cuda'
@@ -431,6 +482,7 @@ class BaseModelAgent:
 
         self.patched_model = None
         self.cache_engine = None
+        self.pd_runtime = None
         self.block_cache_plan = None
         self.compact_state_plan = None
         # Exact target/draft bytes used when cache capacity was calculated.
@@ -448,9 +500,11 @@ class BaseModelAgent:
         # update_params_ipc_buffer
         self._update_params_ipc_tensor: torch.Tensor | None = None
         self._update_params_ipc_event: torch.cuda.Event | None = None
+        self._rl_store_needs_commit = misc_config.empty_init and self._rl_store_versioning_enabled()
         self._checkpoint_engine_zmq_ctx: Any = None
 
         # disaggregated weight-update process groups, keyed by group_name
+        self._pending_weight_group: str | None = None
         self._model_update_group: dict[str, dist.ProcessGroup] = {}
 
         # microbatch
@@ -518,6 +572,19 @@ class BaseModelAgent:
 
     def set_cache_config(self, cache_config: CacheConfig, spec_cache_config: CacheConfig = None):
         """Set all cache config."""
+        old_transfer = self.cache_config.kv_transfer_config
+        new_transfer = cache_config.kv_transfer_config
+        if (old_transfer is not None and new_transfer is not None
+                and old_transfer.kv_connector == new_transfer.kv_connector == 'MooncakeStoreConnector'):
+            old_extra = old_transfer.kv_connector_extra_config
+            new_extra = new_transfer.kv_connector_extra_config
+            if (old_extra.get('rl_weight_versioning', False) and new_extra.get('rl_weight_versioning', False)
+                    and old_extra.get('weight_version') is not None
+                    and all(old_extra.get(key) == new_extra.get(key) for key in ('cache_prefix', 'model_name'))
+                    and bool(old_extra.get('rl_share_across_engines', False))
+                    == bool(new_extra.get('rl_share_across_engines', False))):
+                # Driver layout refreshes must not roll back the worker's committed epoch.
+                new_extra['weight_version'] = old_extra['weight_version']
         self.cache_config = cache_config
         self.spec_agent.set_cache_config(spec_cache_config)
         if self.memdecode_agent is not None:
@@ -544,11 +611,6 @@ class BaseModelAgent:
         inputs = self.inputs_strategy.make_dummy(batch_size, is_decoding=False, device='cuda',
                                                  vocab_size=self.model_config.vocab_size,
                                                  max_q_seqlen=max_q_seqlen, meta=self.make_dummy_meta)
-        if inputs.ssm_state_meta is not None:
-            from lmdeploy.pytorch.compact_state import SSMPrefillMetadata
-            # Dummy lengths are host-known; never read device lengths back.
-            prefill = SSMPrefillMetadata.from_lengths([max_q_seqlen] * batch_size, [0] * batch_size)
-            inputs.ssm_prefill_meta = prefill.to_device(inputs.input_ids.device)
         return inputs
 
     def _warmup_prefill(self) -> None:
@@ -558,6 +620,8 @@ class BaseModelAgent:
             with prefill_preparation_scope():
                 for num_tokens in tqdm(token_sizes, desc='Warming up prefill', disable=self.rank != 0):
                     inputs = self._make_prefill_warmup_inputs(1, num_tokens)
+                    if self.dist_config.dp > 1 and self.backend_config.moe_backend == 'deepgemm_mega_moe':
+                        inputs.build_dp_meta([inputs.input_ids.numel()] * self.dist_config.world_size)
                     start = time.perf_counter()
                     logger.debug('Warmup prefill num_tokens=%d start.', num_tokens)
                     self._forward_impl(inputs)
@@ -565,7 +629,10 @@ class BaseModelAgent:
                     logger.debug('Warmup prefill num_tokens=%d done in %.2f seconds.', num_tokens,
                                  time.perf_counter() - start)
         else:
-            inputs = self._make_prefill_warmup_inputs(self.cache_config.max_batches)
+            batch_size = self.cache_config.max_batches
+            if self.dist_config.dp > 1 and self.backend_config.moe_backend == 'deepgemm_mega_moe':
+                batch_size = min(batch_size, self.cache_config.max_prefill_token_num)
+            inputs = self._make_prefill_warmup_inputs(batch_size)
             if self.dist_config.dp > 1:
                 num_tokens = inputs.input_ids.numel()
                 inputs.build_dp_meta([num_tokens] * self.dist_config.world_size)
@@ -615,7 +682,8 @@ class BaseModelAgent:
                     inputs.build_dp_meta([num_tokens] * world_size)
                     inputs.dp_meta.dp_is_decoding = True
                 logger.debug(f'Warmup decoding num_tokens={num_tokens} start.')
-                self._forward_impl(inputs)
+                for overrides in self.patched_model.get_decode_warmup_variants():
+                    self._forward_impl(inputs, decode_warmup_kwargs=overrides)
                 torch.cuda.synchronize()
                 logger.debug(f'Warmup decoding num_tokens={num_tokens} done.')
 
@@ -767,13 +835,13 @@ class BaseModelAgent:
                 logprobs_mode=self.misc_config.logprobs_mode,
                 guided_decoding_manager=self.guided_decoding_manager,
             )
-            origin_logits = logits
-            logits, raw_logprobs = await logits_processor(origin_logits)
+            emits_token = not inputs.is_chunk or inputs.is_last_chunk
+            logits, raw_logprobs = await logits_processor(logits, apply_custom_processors=emits_token)
             next_token_ids = logits_processor.sampling(logits)
             # A non-final prefill chunk generates nothing: committing its sampled
             # token would advance the guided-decoding grammar and constrain the
             # real last chunk. Compact-state paths never sample a mid chunk.
-            if not (inputs.is_chunk and not inputs.is_last_chunk):
+            if emits_token:
                 await logits_processor.accept_guided_tokens(next_token_ids)
             logprobs = logits_processor.compute_logprobs(raw_logprobs, next_token_ids)
             if logprobs is not None:
@@ -788,6 +856,10 @@ class BaseModelAgent:
 
     def _push_output(self, output: BatchedOutputs):
         """Push output."""
+        if _envs.dp_prefill_period > 1 and self.dist_config.dp > 1:
+            # Last nonempty collective, including when this reply only
+            # reports connector progress. All-dummy polls leave it unchanged.
+            output.dp_schedule_round = self._dp_schedule_round
         event = torch.cuda.Event()
         event.record()
         self._out_que.put_nowait((output, event))
@@ -819,6 +891,7 @@ class BaseModelAgent:
         # gather dp forward metadata
         batch_size = inputs.seq_length.numel()
         is_sleeping = self.state.is_sleeping
+        is_block_spec_enabled = self.spec_agent.get_proposal_method() == ProposalMethod.DIFFUSION
         draft_num_tokens = num_tokens if is_spec_enabled else None
 
         dp_forward_meta = DPForwardMeta(is_decoding=is_decoding,
@@ -826,7 +899,11 @@ class BaseModelAgent:
                                         num_tokens=num_tokens,
                                         is_sleeping=is_sleeping,
                                         batch_size=batch_size,
-                                        draft_num_tokens=draft_num_tokens)
+                                        max_kv_seqlen=inputs.max_kv_seqlen,
+                                        draft_num_tokens=draft_num_tokens,
+                                        block_query_ready=(not is_dummy
+                                                           and not self._is_prefill_input_logprobs(inputs)
+                                                           and (not inputs.is_chunk or inputs.is_last_chunk)))
         # check enable_microbatch
         if is_microbatch_enabled:
             tokens_num = inputs.input_ids.numel()
@@ -844,6 +921,7 @@ class BaseModelAgent:
             dp_forward_meta.values(
                 is_spec_enabled=is_spec_enabled,
                 is_microbatch_enabled=is_microbatch_enabled,
+                is_block_spec_enabled=is_block_spec_enabled,
             ),
             world_size,
             device=device,
@@ -853,6 +931,7 @@ class BaseModelAgent:
             (await gathered_meta.async_wait()).cpu(),
             is_spec_enabled=is_spec_enabled,
             is_microbatch_enabled=is_microbatch_enabled,
+            is_block_spec_enabled=is_block_spec_enabled,
         )
 
         # check is_decoding
@@ -868,6 +947,15 @@ class BaseModelAgent:
 
         # pad batch size for decoding
         all_num_tokens = gathered_meta.all_num_tokens
+        trace_admission = self.rank == 0 and logger.isEnabledFor(logging.DEBUG)
+        if _envs.dp_prefill_period > 1 or trace_admission:
+            # Alignment counts the same collective on every rank, including
+            # locally dummy ranks. Rank zero can also trace a baseline run.
+            self._dp_schedule_round += 1
+            if trace_admission and not global_is_decoding:
+                prefill = (~gathered_meta.is_dummy.bool() & ~gathered_meta.is_decoding.bool()).tolist()
+                logger.debug('DP admission round=%d time=%.6f prefill_ranks=%d tokens=%s',
+                             self._dp_schedule_round, time.time(), sum(prefill), all_num_tokens)
         if global_is_decoding:
             padding_batch_size = max(all_num_tokens)
             padding_batch_size = self.spec_agent.get_padding_batch_size(padding_batch_size)
@@ -883,8 +971,14 @@ class BaseModelAgent:
         inputs.build_dp_meta(all_num_tokens)
         inputs.dp_meta.dp_batches = all_batch_sizes
         inputs.dp_meta.dp_is_decoding = global_is_decoding
+        inputs.dp_meta.max_kv_seqlen = int(gathered_meta.max_kv_seqlen.max())
         if is_spec_enabled:
             inputs.dp_meta.dp_draft_num_tokens = gathered_meta.all_draft_num_tokens
+        if is_block_spec_enabled:
+            from lmdeploy.pytorch.spec_decode.block_parallel import BlockDraftStepPlan
+            inputs.dp_meta.block_plan = BlockDraftStepPlan(
+                tuple(all_batch_sizes),
+                tuple(gathered_meta.block_query_ready.tolist()), global_is_decoding)
         inputs = self.patched_model.update_inputs(inputs)
         return inputs, is_all_sleeping
 
@@ -908,9 +1002,10 @@ class BaseModelAgent:
     ):
         """Prepare prefill inputs."""
 
-        if delta is not None:
-            # update decoding inputs with delta
-            # for second round chat
+        # delta shrinks the retained decoding state of the previous turn; skip
+        # when no state exists (a chunked prefill can be aborted before the
+        # first merge_prefill, leaving a delta but nothing to reindex).
+        if delta is not None and self.step_inputs.model_inputs is not None:
             self.step_inputs.reindex(delta)
 
         if inputs.is_first_chunk:
@@ -1113,6 +1208,7 @@ class BaseModelAgent:
         dp = dist_config.dp
         need_update_inputs = False
         ssm_state_access_id = cache_inputs.ssm_state_access_id if cache_inputs is not None else None
+        pd_forward_id = cache_inputs.pd_forward_id if cache_inputs is not None else None
         if ssm_state_access_id is not None and inputs is None and delta is None:
             raise ValueError('Compact access completion requires model work, not a connector-only step.')
         # Connector metadata can describe either work for this forward or a
@@ -1151,7 +1247,6 @@ class BaseModelAgent:
                 inputs,
                 delta,
             )
-
         if ssm_state_access_id is not None:
             if inputs.is_dummy or inputs.ssm_state_meta is None:
                 raise ValueError('Compact access identity requires real compact model inputs.')
@@ -1214,6 +1309,8 @@ class BaseModelAgent:
                 self._push_output(BatchedOutputs.connector_only(connector_output))
             return
 
+        all_routed_experts = output.get('all_routed_experts') if self.need_output and return_routed_experts else None
+
         # input-logprob mode is scoring-only: this branch emits compact
         # logprob rows, and falling through would wrongly run sampling /
         # sequence-update on a max_tokens=0 request.
@@ -1221,9 +1318,16 @@ class BaseModelAgent:
             cursor = self.ssm_state_cursor
             if cursor is not None and inputs.ssm_state_meta is not None:
                 cursor.advance(inputs.ssm_state_meta, inputs.state_offsets, (inputs.seq_length > 0).long(), width=1)
-            # Scoring-only forwards do not run the speculative model.  Record
-            # the target KV writes here instead of waiting for a postprocess
-            # hook that is intentionally skipped on this path.
+            if inputs.dp_meta is not None and self.spec_agent.get_proposal_method() == ProposalMethod.DIFFUSION:
+                from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
+                dummy_extra = ARSpecExtraInputs(
+                    next_token_ids=inputs.input_ids.new_zeros(inputs.seq_length.numel()),
+                    # Scoring returns before update_main_model_outputs swaps in aux.
+                    target_hidden_states=output['aux_hidden_states'])
+                await self.spec_agent.async_model_forward(inputs.clone(is_dummy=True), dummy_extra, None)
+            # Scoring-only requests do not publish proposals. Collective-only
+            # dummy participation above still bypasses normal postprocessing,
+            # so record target KV writes here rather than in that hook.
             start_kv_connector_save(self.kv_connector, connector_step)
             model_metas = output.get('model_metas')
             connector_output = finish_kv_connector_step(self.kv_connector, connector_step)
@@ -1231,11 +1335,14 @@ class BaseModelAgent:
                 output = self._get_outputs_with_logprobs(output.get('logits'), inputs,
                                                          sampling_inputs.max_num_logprobs, model_metas,
                                                          logprob_extra_token_ids=sampling_inputs.logprob_extra_token_ids)
+                output.all_routed_experts = all_routed_experts
             else:
                 output = BatchedOutputs(next_token_ids=None, stopped=None)
-            if self.need_output or connector_output is not None or ssm_state_access_id is not None:
+            if (self.need_output or connector_output is not None or ssm_state_access_id is not None
+                    or pd_forward_id is not None):
                 output.kv_connector_output = connector_output
                 output.ssm_state_access_id = ssm_state_access_id
+                output.pd_forward_id = pd_forward_id
                 self._push_output(output)
             if inputs.is_chunk and not inputs.is_last_chunk:
                 self._prev_chunk_output = {'model_metas': model_metas}
@@ -1244,17 +1351,12 @@ class BaseModelAgent:
 
         logits = output['logits'][0]  # [bs, seq, prob] -> [seq, prob]
         seq_length = output.get('seq_length', inputs.seq_length)
-        last_logits = self._slice_outs(logits, seq_length)  # [bs, 1, prob] -> [bs, prob]
+        last_logits = self._slice_outs(logits, seq_length)
         extra_inputs = self.agent_strategy.slice_extra_inputs(extra_inputs, inputs, output)
         model_metas = output.get('model_metas')
 
         if self.need_output:
             logger.debug(f'<ForwardTask> rank[{rank}]: Sampling.')
-            # for router replay
-            if return_routed_experts:
-                all_routed_experts = output.get('all_routed_experts', None)
-            else:
-                all_routed_experts = None
 
             (
                 inputs,
@@ -1318,11 +1420,18 @@ class BaseModelAgent:
         # connector output together; other TP ranks emit a connector-only
         # envelope so the executor can wait for all-rank completion.
         connector_output = finish_kv_connector_step(self.kv_connector, connector_step)
-        if batched_output is None and (connector_output is not None or ssm_state_access_id is not None):
+        pd_export = cache_inputs is not None and cache_inputs.pd_export
+        if batched_output is None and (connector_output is not None or ssm_state_access_id is not None or pd_export
+                                       or pd_forward_id is not None):
             batched_output = BatchedOutputs(next_token_ids=None, stopped=None)
         if batched_output is not None:
             batched_output.kv_connector_output = connector_output
             batched_output.ssm_state_access_id = ssm_state_access_id
+            batched_output.pd_forward_id = pd_forward_id
+            if pd_export:
+                ids = (inputs.ssm_state_meta.output_state_ids[:, 0] if inputs.ssm_state_meta is not None
+                       else torch.empty(0, dtype=torch.long, device=self.device))
+                batched_output.pd_state_ids = ids.unsqueeze(0)
             if ssm_state_access_id is None:
                 self._push_output(batched_output)
 
@@ -1561,9 +1670,16 @@ class BaseModelAgent:
             update_custom_module_map(custom_module_map)
         logger.debug(msg_with_rank(rank, 'build model.'))
         # for router replay
-        enable_return_routed_experts = self.misc_config.enable_return_routed_experts and self.need_output
+        transfer = self.cache_config.kv_transfer_config
+        store_routes = transfer is not None and transfer.kv_connector_extra_config.get('store_routed_experts', False)
+        enable_return_routed_experts = ((self.misc_config.enable_return_routed_experts or store_routes)
+                                       and self.need_output)
 
         spec_model_ctx = self.spec_agent.build_model_context()
+
+        moe_backend = self.backend_config.moe_backend
+        if moe_backend != 'default' and self.model_config.hf_config.model_type != 'glm5_next':
+            raise ValueError('SM90 MegaMoE is supported for GLM-5.3-Flash block-FP8 weights.')
 
         build_model_ctx = BuildModelContext(language_model_only=self.misc_config.language_model_only,
                                             state_cache_is_indexed=self.model_config.state_cache_is_indexed,
@@ -1576,12 +1692,15 @@ class BaseModelAgent:
                                             tie_word_embeddings=self.model_config.tie_word_embeddings,
                                             num_spec_tokens=self.spec_agent.num_spec_tokens,
                                             max_batch_size=self.cache_config.max_batches,
+                                            moe_backend=moe_backend,
+                                            max_prefill_token_num=self.cache_config.max_prefill_token_num,
                                             spec_model_ctx=spec_model_ctx,
                                             replayssm_buffer_len=self.model_config.replayssm_buffer_len)
         patched_model = build_patched_model(self.model_config, device=device, build_model_ctx=build_model_ctx)
         logger.debug(msg_with_rank(rank, 'loading weights.'))
         if not self.misc_config.empty_init:
-            load_model_weights(patched_model, model_path, device=device)
+            load_model_weights(patched_model, model_path, device=device,
+                               runai_config=self.backend_config.model_loader_extra_config)
         if adapters is not None:
             logger.debug(msg_with_rank(rank, 'loading adapters.'))
             add_adapters(patched_model, adapters, dtype=self.model_config.dtype, device=device)
@@ -1617,11 +1736,16 @@ class BaseModelAgent:
             if not isinstance(cache_request_model, torch.nn.Module):
                 cache_request_model = cache_request_model.get_model()
             request_collector = partial(collect_block_cache_requests, cache_request_model)
+            transfer = cache_config.kv_transfer_config
+            store_routes = (transfer is not None
+                            and transfer.kv_connector_extra_config.get('store_routed_experts', False))
+            routed_shape = cache_request_model.routed_experts_shape if store_routes and self.need_output else None
             self.block_cache_plan = build_block_cache_plan(
                 self.model_config,
                 cache_config,
                 tp,
                 request_collector=request_collector,
+                routed_experts_shape=routed_shape,
             )
             target_nbytes = self.block_cache_plan.logical_block_nbytes
             spec_nbytes = self.spec_agent.build_cache_plan(spec_cache_config)
@@ -1682,12 +1806,17 @@ class BaseModelAgent:
         self.kv_connector.shutdown()
         self.kv_connector = None
 
+    def _close_pd_runtime(self):
+        if self.pd_runtime is not None:
+            self.pd_runtime.close()
+            self.pd_runtime = None
+
     def _validate_mtp_parallel_config(self) -> None:
-        """Validate the target and MTP topology used by Mooncake Store."""
+        """Validate target and draft shards used by Store and PD."""
         transfer_config = self.cache_config.kv_transfer_config
-        if (transfer_config is None
+        if (self.cache_config.role == EngineRole.Hybrid and (transfer_config is None
                 or transfer_config.kv_connector != 'MooncakeStoreConnector'
-                or not transfer_config.is_kv_transfer_instance):
+                or not transfer_config.is_kv_transfer_instance)):
             return
 
         specdecode_config = self.spec_agent.specdecode_config
@@ -1710,7 +1839,7 @@ class BaseModelAgent:
         )
         if target_parallel != mtp_parallel:
             raise ValueError(
-                'Mooncake Store requires target and MTP parallel configs to match: '
+                'Mooncake cache transfer requires target and MTP parallel configs to match: '
                 f'target=(attn_tp={target_parallel[0]}, dp={target_parallel[1]}, '
                 f'ep={target_parallel[2]}, world_size={target_parallel[3]}), '
                 f'mtp=(attn_tp={mtp_parallel[0]}, dp={mtp_parallel[1]}, '
@@ -1732,11 +1861,25 @@ class BaseModelAgent:
         pools."""
         engines = (self.cache_engine, self.spec_agent.cache_engine)
         schema = dict(
-            block=[[asdict(spec) for spec in engine.block_cache_plan.tensor_specs]
+            # R3 is transferred under its own key and is allocated only on the output rank.
+            block=[[asdict(spec) for spec in engine.block_cache_plan.tensor_specs if spec.name != 'routed_experts']
                    if engine is not None else None for engine in engines],
             state=[asdict(spec) for spec in self.model_config.state_cache_specs],
         )
         return json.dumps(schema, sort_keys=True, default=str)
+
+    def _get_connector_kv_head_replica_num(self) -> int:
+        """A Flash/DFlash2 Store object contains a rank's *joint* KV rows.
+
+        Target MLA is replicated, but draft GQA heads differ across attention TP ranks. Deduplicating the joint object
+        as MLA would lose draft shards. Only the connector's ownership changes; target tensor layouts do not.
+        """
+        if not self.cache_config.use_mooncake_store:
+            return self.model_config.num_replicate_key_value_heads
+        from lmdeploy.pytorch.spec_decode.dflash_utils import uses_paired_dflash2_store
+        if uses_paired_dflash2_store(self.model_config, self.cache_config, self.spec_agent.specdecode_config):
+            return 1
+        return self.model_config.num_replicate_key_value_heads
 
     def _get_compact_store_schema(self) -> str | None:
         """Fingerprint retained layouts and execution contracts, not weights.
@@ -1752,13 +1895,24 @@ class BaseModelAgent:
 
         spec = self.spec_agent.specdecode_config
         plans = [self.block_cache_plan]
-        contract = dict(target_config=self.model_config.hf_config.to_dict(),
+        def config_identity(config):
+            fields = config.to_dict()
+            # Only opt into mount-independent keys with a caller-owned weight
+            # namespace. Keep nested configs, revisions and all execution fields.
+            if cache.kv_transfer_config.kv_connector_extra_config.get('cache_prefix'):
+                fields = {k: v for k, v in fields.items() if k != '_name_or_path'}
+            return fields
+
+        contract = dict(target_config=config_identity(self.model_config.hf_config),
                         target_dtype=str(self.model_config.dtype), method='ar')
         if spec is not None:
             contract.update(method=spec.method, width=spec.num_speculative_tokens,
-                            draft_config=spec.model_config.hf_config.to_dict(),
+                            draft_config=config_identity(spec.model_config.hf_config),
                             draft_dtype=str(spec.model_config.dtype))
             plans.append(self.spec_agent.cache_engine.block_cache_plan)
+        from lmdeploy.pytorch.spec_decode.dflash_utils import uses_paired_dflash2_store
+        if uses_paired_dflash2_store(self.model_config, cache, spec):
+            contract['paired_layout'] = 'paired-by-attn-rank-v1'
         spec_identity = json.dumps(contract, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
         return build_compact_store_schema(self.state_cache_engine.compact_plan.unit_specs, block_plans=plans,
                                            spec_identity=spec_identity,
@@ -1770,6 +1924,7 @@ class BaseModelAgent:
         with self.all_context():
             self._validate_mtp_parallel_config()
             self._shutdown_kv_connector()
+            self._close_pd_runtime()
             dist_ctx = get_dist_manager().current_context()
             dist_cfg = self.dist_config
             tp = dist_cfg.attn_tp
@@ -1798,6 +1953,12 @@ class BaseModelAgent:
                 self.make_dummy_meta.compact_bank_width = plan.capacity.bank_width
                 self.make_dummy_meta.compact_auxiliary_runtime = plan.capacity.runtime_is_auxiliary
             self.spec_agent.build_cache_engine(self.cache_stream)
+            from lmdeploy.pytorch.disagg.config import MigrationBackend
+            if self.cache_config.migration_backend == MigrationBackend.Mooncake:
+                from lmdeploy.pytorch.disagg.runtime import PDWorkerRuntime
+                self.pd_runtime = PDWorkerRuntime(self.cache_engine, self.spec_agent.cache_engine,
+                                                  self.state_cache_engine, self.model_config, self.dist_config,
+                                                  self.spec_agent.specdecode_config)
             schema = self._get_compact_store_schema()
 
             self.kv_connector = build_kv_connector(
@@ -1806,7 +1967,7 @@ class BaseModelAgent:
                 global_rank=self.rank,
                 tp_rank=tp_rank,
                 tp_size=tp,
-                kv_head_replica_num=self.model_config.num_replicate_key_value_heads,
+                kv_head_replica_num=self._get_connector_kv_head_replica_num(),
             )
             if self.kv_connector is not None:
                 self.kv_connector.register_kv_caches(
@@ -1815,13 +1976,16 @@ class BaseModelAgent:
                     **({'cache_schema': self._get_connector_cache_schema()}
                        if self.model_config.enable_replayssm else {}),
                     **({'state_cache_schema': schema} if schema is not None else {}),
+                    **({'routed_experts_cache': self.cache_engine.routed_experts_cache}
+                       if self.cache_engine.routed_experts_cache is not None else {}),
                 )
 
             if self.memdecode_agent is not None:
                 self.memdecode_agent.set_cache_config(self.cache_config)
                 self.memdecode_agent.build_cache_engine(self.cache_stream)
 
-    def _forward_impl(self, inputs: ModelInputs, cache_inputs: CacheCheckpointInputs | None = None):
+    def _forward_impl(self, inputs: ModelInputs, cache_inputs: CacheCheckpointInputs | None = None,
+                      *, decode_warmup_kwargs: dict | None = None):
         output = model_forward(
             self.patched_model,
             inputs,
@@ -1830,6 +1994,7 @@ class BaseModelAgent:
             state_cache_engine=self.state_cache_engine,
             stream=self.stream,
             cache_inputs=cache_inputs,
+            decode_warmup_kwargs=decode_warmup_kwargs,
         )
         return output
 
@@ -1870,9 +2035,67 @@ class BaseModelAgent:
         """Route HF-named update tensors before model-specific renaming."""
         return self.spec_agent.split_updated_weights(weights)
 
+    def _rl_store_versioning_enabled(self) -> bool:
+        transfer = self.cache_config.kv_transfer_config
+        return (transfer is not None and transfer.kv_connector == 'MooncakeStoreConnector'
+                and transfer.kv_connector_extra_config.get('rl_weight_versioning', False))
+
+    def _check_rl_store_weights_update(self):
+        """Reject writes before a drained Store worker has released its
+        caches."""
+        if self._rl_store_versioning_enabled() and self.kv_connector is not None:
+            raise RuntimeError('RL Mooncake Store weight updates require sleep before updating weights')
+
+    def _advance_rl_store_weight_version(self, reason: str = 'weights', version: str | None = None,
+                                         local_error: str | None = None) -> None:
+        """Publish only if every rank finalized successfully and agreed on the
+        version."""
+        if not self._rl_store_versioning_enabled():
+            return
+        if local_error is None:
+            self._check_rl_store_weights_update()
+        transfer = self.cache_config.kv_transfer_config
+        shared = transfer.kv_connector_extra_config.get('rl_share_across_engines', False)
+        if reason == 'weights':
+            vote = (version, local_error)
+            votes = [vote] * self.dist_config.world_size
+            if self.dist_config.world_size > 1:
+                dist.all_gather_object(votes, vote, group=self.dist_ctx.cpu_group)
+            for rank, (_, error) in enumerate(votes):
+                if error is not None:
+                    raise RuntimeError(f'RL Store weight update failed on rank {rank}: {error}')
+            versions = [v for v, _ in votes]
+            # Include None in consensus so every rank takes the same commit path.
+            if any(value != versions[0] for value in versions):
+                raise ValueError('RL Store final weight versions disagree within the engine')
+            version = versions[0]
+            if version is not None and (not isinstance(version, str) or not version):
+                raise ValueError('RL Store weight_version must be a non-empty string or None')
+        if reason != 'weights' or version is None:
+            # Sleep and unversioned updates use a fresh engine-private generation.
+            values = [uuid4().hex if self.dist_ctx.rank == 0 else None]
+            if self.dist_config.world_size > 1:
+                dist.broadcast_object_list(values, src=0, group=self.dist_ctx.cpu_group)
+            version = values[0]
+        transfer.kv_connector_extra_config['weight_version'] = version
+        # Rotating the namespace on sleep does not finish a partial update.
+        if reason == 'weights':
+            self._rl_store_needs_commit = False
+        elif shared:
+            self._rl_store_needs_commit = True
+        logger.info('RL Mooncake Store namespace invalidated: reason=%s version=%s', reason, version)
+
+    def _begin_rl_store_weight_update(self):
+        """Block KV reuse until the next commit, even for engine-private
+        namespaces."""
+        self._check_rl_store_weights_update()
+        if self._rl_store_versioning_enabled():
+            self._rl_store_needs_commit = True
+
     def _load_updated_weight_bucket(self, weights: list[tuple[str, torch.Tensor]], op_name: str):
         """Load one externally supplied bucket into the target and draft
         models."""
+        self._begin_rl_store_weight_update()
         model = self.patched_model.get_model() if self.patched_model is not None else None
         spec_model = self.spec_agent.get_model()
         main_weights, draft_weights = self._split_updated_weights(weights)
@@ -1884,13 +2107,16 @@ class BaseModelAgent:
             logger.info(f'{op_name}: {tag}_num_tensors={len(renamed)}')
             target.load_weights(iter(renamed))
 
-    def _finalize_updated_weights(self):
-        """Finalize module-specific weights and invalidate captured graphs."""
+    def _finalize_updated_modules(self):
+        """Finalize refreshed target and draft weights before graph reuse."""
         model = self.patched_model.get_model() if self.patched_model is not None else None
         spec_model = self.spec_agent.get_model()
         for target in filter(None, [model, spec_model]):
             process_weights_after_loading(target)
             torch.cuda.synchronize()
+
+    def _refresh_updated_graphs(self):
+        """Reset stale graphs and warm active prefill plans when needed."""
         # FusedMoE finalization may replace Parameter objects, so captured
         # graphs must not retain pointers to the previous weights.
         self.reset_graph_runner()
@@ -1899,6 +2125,18 @@ class BaseModelAgent:
         # warmed by KV-cache wakeup instead.
         if not self.state.is_sleeping and self.patched_model.get_prefill_warmup_token_sizes():
             self.warmup()
+
+    def _finalize_updated_weights(self, weight_version: str | None = None):
+        """Finalize module-specific weights and invalidate captured graphs."""
+        local_error = None
+        try:
+            self._finalize_updated_modules()
+            self._refresh_updated_graphs()
+        except Exception as exc:
+            if not self._rl_store_versioning_enabled():
+                raise
+            local_error = f'{type(exc).__name__}: {exc}'
+        self._advance_rl_store_weight_version(version=weight_version, local_error=local_error)
 
     def get_checkpoint_engine_status(self) -> dict[str, Any]:
         """Return local readiness for checkpoint-engine CUDA IPC updates."""
@@ -1942,6 +2180,64 @@ class BaseModelAgent:
                 'rank': self.rank,
             }
 
+    def _receive_checkpoint_weights(self, request: UpdateWeightsFromIPCRequest, local_error: str | None,
+                                    versioned: bool):
+        """Complete this worker's CE handshake and finalization before the rank
+        vote."""
+        if versioned and local_error is None:
+            try:
+                self._begin_rl_store_weight_update()
+                self._pending_weight_group = None
+            except RuntimeError as exc:
+                local_error = str(exc)  # Reject the write, but finish the handshake.
+
+        worker = importlib.import_module('checkpoint_engine.worker')
+        if self._checkpoint_engine_zmq_ctx is None:
+            self._checkpoint_engine_zmq_ctx = zmq.Context()
+
+        device_id = torch.cuda.current_device()
+        device_uuid = f'GPU-{torch.cuda.get_device_properties(device_id).uuid!s}'
+        try:
+            zmq_handle = request.zmq_handles[device_uuid]
+        except KeyError as e:
+            raise ValueError(
+                f'No checkpoint-engine ZMQ handle for local device {device_uuid}. '
+                f'Available devices: {sorted(request.zmq_handles)}') from e
+
+        ctx = self._checkpoint_engine_zmq_ctx
+        if versioned:
+            ctx = _CheckpointReplyMonitor(ctx)
+
+        received_tensors = 0
+
+        def _load_weights(weights):
+            nonlocal local_error, received_tensors
+            if local_error is not None:
+                raise RuntimeError(local_error)
+            try:
+                self._load_updated_weight_bucket(weights, 'update_weights_from_ipc')
+                received_tensors += len(weights)
+            except Exception as exc:
+                local_error = f'{type(exc).__name__}: {exc}'
+                raise
+
+        worker.update_weights_from_ipc(
+            ctx,
+            zmq_handle,
+            device_id=device_id,
+            run=_load_weights,
+            post_hook=None if versioned else self._finalize_updated_weights,
+        )
+        if versioned:
+            local_error = local_error or ctx.error
+        if local_error is not None:
+            raise RuntimeError(local_error)
+        if versioned:
+            if not received_tensors:
+                raise RuntimeError('Checkpoint-engine refresh received no tensors')
+            self._finalize_updated_modules()
+            self._refresh_updated_graphs()
+
     @torch.inference_mode()
     def update_weights_from_ipc(self,
                                 request: UpdateWeightsFromIPCRequest,
@@ -1949,35 +2245,19 @@ class BaseModelAgent:
         """Receive weight buckets through checkpoint-engine CUDA IPC."""
         with self.all_context():
             try:
-                zmq = importlib.import_module('zmq')
-                worker = importlib.import_module('checkpoint_engine.worker')
-                if self._checkpoint_engine_zmq_ctx is None:
-                    self._checkpoint_engine_zmq_ctx = zmq.Context()
-
-                device_id = torch.cuda.current_device()
-                device_uuid = f'GPU-{torch.cuda.get_device_properties(device_id).uuid!s}'
+                versioned = self._rl_store_versioning_enabled()
+                local_error = None
                 try:
-                    zmq_handle = request.zmq_handles[device_uuid]
-                except KeyError as e:
-                    raise ValueError(
-                        f'No checkpoint-engine ZMQ handle for local device {device_uuid}. '
-                        f'Available devices: {sorted(request.zmq_handles)}') from e
+                    self._receive_checkpoint_weights(request, reject_reason, versioned)
+                except Exception as exc:
+                    if not versioned:
+                        raise
+                    local_error = f'{type(exc).__name__}: {exc}'
 
-                def _load_weights(weights: list[tuple[str, torch.Tensor]]):
-                    if reject_reason is not None:
-                        raise RuntimeError(reject_reason)
-                    self._load_updated_weight_bucket(weights, 'update_weights_from_ipc')
-
-                def _post_hook():
-                    self._finalize_updated_weights()
-
-                worker.update_weights_from_ipc(
-                    self._checkpoint_engine_zmq_ctx,
-                    zmq_handle,
-                    device_id=device_id,
-                    run=_load_weights,
-                    post_hook=_post_hook,
-                )
+                if versioned:
+                    # Vote after the IPC handshake: a rank whose transfer failed may
+                    # never enter CE's post_hook. The HTTP callback still waits for commit.
+                    self._advance_rl_store_weight_version(version=request.weight_version, local_error=local_error)
                 torch.cuda.empty_cache()
                 return True, 'Succeeded to update weights from checkpoint-engine IPC.'
             except Exception as e:  # noqa: BLE001
@@ -2028,7 +2308,9 @@ class BaseModelAgent:
                 return list(bucket.reconstruct_tensors())
             return [(k, _construct(v)) for k, v in weights]
 
-        with self.all_context():
+        def _apply_bucket():
+            self._begin_rl_store_weight_update()
+            self._pending_weight_group = None
             # After deserialization, weights is a dict with following keys:
             # - metadata: List[FlattenedTensorMetadata]
             # - flattened_tensor: the flattened tensor for weights, optional
@@ -2056,14 +2338,28 @@ class BaseModelAgent:
                     self._update_params_ipc_event.record()
 
             if request.finished:
-                for m in filter(None, [model, spec_model]):
-                    process_weights_after_loading(m)
-
-                    torch.cuda.synchronize()
+                try:
+                    for m in filter(None, [model, spec_model]):
+                        process_weights_after_loading(m)
+                        torch.cuda.synchronize()
+                finally:
                     self._update_params_ipc_event = None
                     self._update_params_ipc_tensor = None
 
             torch.cuda.empty_cache()
+
+        with self.all_context():
+            local_error = None
+            try:
+                _apply_bucket()
+            except Exception as e:
+                if not (request.finished and self._rl_store_versioning_enabled() and self.dist_config.world_size > 1):
+                    raise
+                # Peers may already be waiting to commit. Vote even if this rank
+                # failed before loading a tensor (e.g. malformed per-rank IPC).
+                local_error = f'{type(e).__name__}: {e}'
+            if request.finished:
+                self._advance_rl_store_weight_version(version=request.weight_version, local_error=local_error)
 
     def init_weights_update_group(self, request: InitWeightsUpdateGroupRequest):
         """Create a NCCL process group with an external trainer for the
@@ -2112,6 +2408,8 @@ class BaseModelAgent:
 
             device = torch.cuda.current_device()
             try:
+                # The trainer may already be broadcasting. Drain its bucket before
+                # checking Store admission, but never write rejected tensors.
                 if request.names:
                     named_tensors = []
                     for name, dtype_str, shape in zip(request.names, request.dtypes, request.shapes):
@@ -2133,10 +2431,25 @@ class BaseModelAgent:
                 else:
                     weights = []
 
-                self._load_updated_weight_bucket(weights, 'update_weights_from_distributed')
+                try:
+                    if request.weight_version == '':
+                        raise ValueError('weight_version must be a non-empty string or None')
+                    # XTuner ends a refresh with a separate empty marker.
+                    if (request.finished and not weights and self._rl_store_versioning_enabled()
+                            and self._pending_weight_group != group_name):
+                        raise ValueError('Cannot commit a Store refresh without distributed weights')
+                    self._load_updated_weight_bucket(weights, 'update_weights_from_distributed')
+                    if weights:
+                        self._pending_weight_group = group_name
+                except Exception as exc:
+                    if request.finished and self._rl_store_versioning_enabled() and self.dist_config.world_size > 1:
+                        # Peers that loaded successfully will vote after finalization.
+                        self._advance_rl_store_weight_version(version=request.weight_version,
+                                                              local_error=f'{type(exc).__name__}: {exc}')
+                    raise
 
                 if request.finished:
-                    self._finalize_updated_weights()
+                    self._finalize_updated_weights(weight_version=request.weight_version)
 
                 torch.cuda.empty_cache()
                 return True, 'Succeeded to update parameter online.'
@@ -2144,7 +2457,11 @@ class BaseModelAgent:
                 msg = (f'Failed to update parameter online: {e}. The model weights are partially updated; '
                        'please discard them and reload.')
                 logger.exception(msg)
+                self._pending_weight_group = None
                 return False, msg
+            finally:
+                if request.finished:
+                    self._pending_weight_group = None
 
     def destroy_weights_update_group(self, request: DestroyWeightsUpdateGroupRequest):
         """Destroy a previously initialized weights-update process group."""
@@ -2155,41 +2472,69 @@ class BaseModelAgent:
         try:
             dist.destroy_process_group(pg)
             self._model_update_group.pop(group_name)
+            if self._pending_weight_group == group_name:
+                self._pending_weight_group = None
             return True, f'Succeeded to destroy group {group_name!r}.'
         except Exception as e:
             msg = f'Failed to destroy weights update group {group_name!r}: {e}'
             logger.exception(msg)
             return False, msg
 
-    @torch.inference_mode()
-    async def sleep(self, level: int = 1):
+    def can_reuse_weight_version(self, weight_version: str) -> bool:
+        """Check for a matching Store version with no pending commit."""
+        if not self._rl_store_versioning_enabled() or getattr(self, '_rl_store_needs_commit', False):
+            return False
+        extra = self.cache_config.kv_transfer_config.kv_connector_extra_config
+        return bool(weight_version) and extra.get('weight_version') == weight_version
+
+    async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
         if self.memdecode_agent is not None:
             raise NotImplementedError('MemDecode sleep/wakeup is not supported yet.')
+        if weight_version is not None:
+            if level != 1 or not isinstance(weight_version, str) or not weight_version:
+                raise ValueError('Committed-weight reuse requires level 1 and a non-empty weight_version')
+            if not self.can_reuse_weight_version(weight_version):
+                raise RuntimeError('Committed-weight reuse requires a successful Store weight commit')
+        self._pending_weight_group = None
         self.state.is_sleeping = True
         if self.dist_config.dp > 1:
             await self.state.to_sleep.wait()
-        device = 'cpu' if level == 1 else 'meta'
-        # Stop producers of GPU work and wait for queued work before closing the
-        # connector threads that still reference registered cache addresses.
-        self.shutdown_kv_connector()
-        self.cache_engine = None
-        self.state_cache_engine = None
-        self.reset_graph_runner()
-        self.patched_model.get_model().to(device=device, non_blocking=True)
+        # Inference mode is thread-local, so enter it only after the last await.
+        with torch.inference_mode():
+            device = 'cpu' if level == 1 else 'meta'
+            # Stop producers of GPU work and wait for queued work before closing the
+            # connector threads that still reference registered cache addresses.
+            self.shutdown_kv_connector()
+            self._close_pd_runtime()
+            if weight_version is None:
+                self._advance_rl_store_weight_version(reason='sleep')
+            self.cache_engine = None
+            self.pd_runtime = None
+            self.state_cache_engine = None
+            self.reset_graph_runner()
+            model = self.patched_model.get_model()
+            spec_model = self.spec_agent.get_model()
+            # Nonblocking D2H uses pinned host allocations. Their power-of-two
+            # rounding can exceed host capacity for the full GLM DFlash2 pair even
+            # when exact parameter bytes fit. This delivery uses pageable offload;
+            # the existing path for other models and level-2 meta moves is unchanged.
+            non_blocking = not (level == 1 and getattr(spec_model, 'prefer_pageable_cpu_offload', False))
+            model.to(device=device, non_blocking=non_blocking)
+            if spec_model is not None:
+                self.spec_agent.cache_engine = None
+                spec_model.to(device=device, non_blocking=non_blocking)
 
-        spec_model = self.spec_agent.get_model()
-        if spec_model is not None:
-            self.spec_agent.cache_engine = None
-            spec_model.to(device=device, non_blocking=True)
-
-        torch.cuda.synchronize()
-        self.reset_runtime_state()
-        # force clean _update_params_ipc tensor and event after all gpu jobs done
-        self._update_params_ipc_tensor = None
-        self._update_params_ipc_event = None
-        torch.cuda.empty_cache()
-        self.state.to_sleep.clear()
+            torch.cuda.synchronize()
+            mega_moe = getattr(model, 'mega_moe', None)
+            if mega_moe is not None:
+                mega_moe.release_workspaces()
+            self.reset_runtime_state()
+            # force clean _update_params_ipc tensor and event after all gpu jobs done
+            self._update_params_ipc_tensor = None
+            self._update_params_ipc_event = None
+            torch.cuda.empty_cache()
+            self.state.to_sleep.clear()
 
     def _rebuild_models_after_level2_sleep(self):
         """Rebuild models, cache bindings, and graph runners in that order."""
@@ -2219,6 +2564,9 @@ class BaseModelAgent:
         if tags is None:
             tags = ['weights', 'kv_cache']
 
+        if 'kv_cache' in tags and getattr(self, '_rl_store_needs_commit', False):
+            raise RuntimeError('RL Store KV wakeup requires a successful full weight commit')
+
         if 'weights' in tags:
             device = next(self.patched_model.get_model().parameters()).device
             assert device.type in ['cpu', 'meta']
@@ -2233,6 +2581,9 @@ class BaseModelAgent:
                 self._rebuild_models_after_level2_sleep()
 
         if 'kv_cache' in tags:
+            mega_moe = getattr(self.patched_model.get_model(), 'mega_moe', None)
+            if mega_moe is not None:
+                mega_moe.restore_workspaces()
             self.build_cache_engine()
             self.warmup()
             self.state.is_sleeping = False
@@ -2243,6 +2594,7 @@ class BaseModelAgent:
     def release(self):
         """release."""
         self._shutdown_kv_connector()
+        self._close_pd_runtime()
         self.reset_graph_runner()
         if self._checkpoint_engine_zmq_ctx is not None:
             self._checkpoint_engine_zmq_ctx.destroy(linger=0)
@@ -2251,8 +2603,10 @@ class BaseModelAgent:
             self.memdecode_agent.release()
         self.patched_model = None
         self.cache_engine = None
+        self.pd_runtime = None
         self.block_cache_plan = None
         self.state_cache_engine = None
+        self.spec_agent.cache_engine = None
         self.compact_state_plan = None
         self.ssm_state_cursor = None
         if self.cache_config.compact_state_capacity is not None:

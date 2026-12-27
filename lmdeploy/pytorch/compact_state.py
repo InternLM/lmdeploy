@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Compact state execution tables, worker cursors and prefill metadata."""
-from dataclasses import dataclass, fields
+from copy import copy
+from dataclasses import dataclass, field, fields
 
 import torch
 
@@ -147,6 +148,7 @@ class SSMPrefillMetadata:
     is_init_token: torch.Tensor
     checkpoint_ids: torch.Tensor | None = None
     checkpoint_offsets: torch.Tensor | None = None
+    needs_interior_checkpoint: bool = field(init=False, default=True)
 
     def __post_init__(self):
         if self.cu_seqlens.ndim != 1 or not self.cu_seqlens.numel():
@@ -168,6 +170,15 @@ class SSMPrefillMetadata:
         for tensor in (self.checkpoint_ids, self.checkpoint_offsets):
             if tensor is not None and tensor.shape != (batch,):
                 raise ValueError('Checkpoint metadata must match prefill rows.')
+
+        # Recompute after the scheduler replaces placeholder IDs with actual reservations.
+        # Device-only construction keeps the conservative default without reading GPU lengths.
+        if self.checkpoint_ids is None:
+            object.__setattr__(self, 'needs_interior_checkpoint', False)
+        elif self.cu_seqlens.device.type == 'cpu':
+            interior = (self.checkpoint_ids > 0) & (self.checkpoint_offsets > 0) & (
+                self.checkpoint_offsets < self.cu_seqlens.diff())
+            object.__setattr__(self, 'needs_interior_checkpoint', bool(interior.any()))
 
     @classmethod
     def from_lengths(cls, lengths: list[int], histories: list[int], *,
@@ -202,14 +213,16 @@ class SSMPrefillMetadata:
                    None if checkpoint_offsets is None else torch.tensor(checkpoint_offsets, dtype=torch.int64))
 
     def to_device(self, device, non_blocking=False):
-        values = {}
-        for field in fields(self):
-            value = getattr(self, field.name)
-            values[field.name] = value.to(device, non_blocking=non_blocking) if value is not None else None
-        return type(self)(**values)
+        # Preserve the host decision when moving the already validated plan.
+        moved = copy(self)
+        for f in fields(self):
+            value = getattr(self, f.name)
+            if isinstance(value, torch.Tensor):
+                object.__setattr__(moved, f.name, value.to(device, non_blocking=non_blocking))
+        return moved
 
     def record_stream(self, stream):
-        for field in fields(self):
-            value = getattr(self, field.name)
-            if value is not None and value.is_cuda:
+        for f in fields(self):
+            value = getattr(self, f.name)
+            if isinstance(value, torch.Tensor) and value.is_cuda:
                 value.record_stream(stream)

@@ -33,9 +33,9 @@ from lmdeploy.pytorch.disagg.conn.protocol import (
     DistServeInitRequest,
 )
 from lmdeploy.serve.managers import Session, SessionManager
+from lmdeploy.serve.observability import otel_trace
 from lmdeploy.serve.observability.request_trace import (
     RequestTrace,
-    get_writer,
     supported_engine,
     trace_generate,
     trace_preprocess,
@@ -47,6 +47,7 @@ from lmdeploy.vl.media.base import MediaInputError
 
 from .content_stop import BufferedEngineStream, ChatContentStop
 from .exceptions import ErrorCode, RequestError, SafeRunException
+from .generation_config import validate_reasoning_effort
 
 logger = get_logger('lmdeploy')
 
@@ -63,6 +64,7 @@ class GenOut:
     logits: Any = None
     last_hidden_state: Any = None
     cache_block_ids: list[int] | None = None  # for disaggregation
+    pd_handoff: dict | None = None
     routed_experts: Any = None  # for RL router replay
     cached_tokens: int = 0
     # Token ids aligned 1:1 with input-scoring logprobs rows.
@@ -99,6 +101,8 @@ class PreprocessedRequest:
     adapter_name: str | None
     consumed: bool = False
     trace: RequestTrace | None = None
+    # Frontend-owned processor arguments, used only if PD loses its prompt cache.
+    recompute_prompt: dict[str, Any] | None = None
 
 
 # class AsyncEngine(LogitsMixin):
@@ -165,7 +169,7 @@ class AsyncEngine:
                  **kwargs) -> None:
         self.request_trace_enabled = enable_request_trace and supported_engine(backend, backend_config)
         if self.request_trace_enabled:
-            get_writer()
+            otel_trace.initialize()
         logger.info(f'input backend={backend}, backend_config={backend_config}')
         logger.info(f'speculative_config={speculative_config}')
         backend_config = backend_config or (TurbomindEngineConfig()
@@ -200,6 +204,10 @@ class AsyncEngine:
             raise ValueError(f'unsupported backend {backend}')
         self.backend_config = self.engine.engine_config
         self.speculative_config = speculative_config
+        # Empty init blocks inference but still builds the model on device.
+        # Only a completed sleep can be retried without offloading again.
+        self._initial_offload_pending = backend_config.empty_init
+        self._sleep_request: tuple[int, str | None] | None = None
         self.is_sleeping = backend_config.empty_init
         self.sleeping_tags: set[str] = set() if not backend_config.empty_init else {'weights', 'kv_cache'}
         logger.info(f'updated backend_config={self.backend_config}')
@@ -394,18 +402,53 @@ class AsyncEngine:
         await self.session_mgr.async_abort_all()
         logger.info('stopped all sessions')
 
-    async def sleep(self, level: int = 1):
+    async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep the model.
 
         Args:
             level (int): The sleep level. Level 1 sleep will offload the model
                 weights and discard the kv cache. Level 2 sleep will
                 discard both the model weights and the kv cache.
+            weight_version (str): Expected committed Store version to retain at level 1.
         """
+        if weight_version is not None:
+            if level != 1 or not weight_version:
+                raise RequestError(ErrorCode.INVALID_REQUEST, 'weight_version requires level 1 and a non-empty value.')
+            if self.backend != 'pytorch' or not await self.engine.can_reuse_weight_version(weight_version):
+                raise RequestError(ErrorCode.REQUEST_CONFLICT,
+                                   'Expected weight version is not committed on every worker.')
+        if self.backend == 'pytorch':
+            if error := await self.engine.get_sleep_error(level):
+                raise RequestError(ErrorCode.UNSUPPORTED_FEATURE, error)
+            # DP workers wait for wakeup after a successful sleep. A retry
+            # must not wait for a second sleep signal under the lifecycle lock.
+            if self.sleeping_tags == {'weights', 'kv_cache'} and not self._initial_offload_pending:
+                if self._sleep_request == (level, weight_version):
+                    return
+                raise RequestError(ErrorCode.REQUEST_CONFLICT, 'Wake up before changing the sleep request.')
+            if self.sleeping_tags == {'kv_cache'} and self.backend_config.dp > 1:
+                raise RequestError(ErrorCode.REQUEST_CONFLICT, 'Wake up the DP KV cache before sleeping again.')
+        self._initial_offload_pending = False
         self.is_sleeping = True
         self.sleeping_tags = {'weights', 'kv_cache'}
-        await self.stop_all_session()
-        await self.engine.sleep(level)
+        try:
+            await self.stop_all_session()
+            if weight_version is None:
+                await self.engine.sleep(level)
+            else:
+                await self.engine.sleep(level, weight_version=weight_version)
+            self._sleep_request = (level, weight_version)
+        except BaseException:
+            # RPC errors do not preserve the backend exception type. Only its
+            # authoritative state can distinguish a rejected drain from partial sleep.
+            try:
+                state = await asyncio.wait_for(self.engine.get_health_status(), timeout=5)
+                if state['alive'] and 'sleeping_tags' in state:
+                    self.sleeping_tags = set(state['sleeping_tags'])
+                    self.is_sleeping = bool(self.sleeping_tags)
+            except Exception:
+                logger.warning('Could not recover backend state after failed sleep.', exc_info=True)
+            raise
 
     def wakeup(self, tags: list[str] | None = None):
         """Wake up the model.
@@ -422,6 +465,7 @@ class AsyncEngine:
             logger.warning(f'some tag in {tags} not in sleeping tags {self.sleeping_tags}')
             return
         self.engine.wakeup(tags)
+        self._sleep_request = None
         # for TM backend, sleep/wakeup will reset gateway, therefore we need to rebuild instances
         if self.backend == 'turbomind' and 'kv_cache' in tags:
             self.session_mgr.build_request_handle_pool(self.engine, self.backend_config.max_batch_size)
@@ -459,11 +503,30 @@ class AsyncEngine:
             gen_config.max_new_tokens = max(0, self.session_len - len(input_ids))
         return gen_config
 
+    async def _stream_with_multimodal_recompute(self, generator, handle, session, prompt):
+        """Consume internal media requests before parser lookahead or output
+        buffering."""
+        async for output in generator:
+            seq_id = output.input_multimodals_request
+            if seq_id is None:
+                yield output
+                continue
+            # A slow frontend may receive accepted tokens and the control event together.
+            # Deliver those tokens before waiting for media I/O.
+            if output.token_ids:
+                yield dataclasses.replace(output, input_multimodals_request=None)
+            if prompt is None:
+                raise ValueError('PD recomputation requires the original multimodal request.')
+            inputs = await self.prompt_processor.get_prompt_input(**prompt)
+            await handle.async_resume_multimodal(session.session_id, seq_id, inputs)
+            prompt = None
+
     @asynccontextmanager
-    async def safe_run(self, handle, session, **kwargs):
+    async def safe_run(self, handle, session, recompute_prompt=None, **kwargs):
         generator = handle.async_stream_infer(session.session_id, **kwargs)
         # async_stream_infer captured its own kwargs; do not retain large multimodal data here.
         kwargs.pop('multimodal', None)
+        resumed_generator = self._stream_with_multimodal_recompute(generator, handle, session, recompute_prompt)
 
         async def cleanup_after_exception():
             # Use asyncio.shield to protect cleanup coroutines from being cancelled.
@@ -478,7 +541,7 @@ class AsyncEngine:
 
         try:
             metrics_processor.increase_api_routed_requests()
-            yield generator
+            yield resumed_generator
         except (asyncio.CancelledError, GeneratorExit) as e:
             logger.info(f'[safe_run] session {session.session_id} cancelled: {type(e).__name__}')
             metrics_processor.increase_failed_requests('cancel')
@@ -495,6 +558,7 @@ class AsyncEngine:
             await cleanup_after_exception()
             raise RequestError(ErrorCode.INTERNAL_ERROR) from e
         finally:
+            await resumed_generator.aclose()
             await generator.aclose()
             metrics_processor.decrease_api_routed_requests()
 
@@ -513,6 +577,7 @@ class AsyncEngine:
             chat_template_kwargs: dict | None = None,
             media_io_kwargs: dict[str, Any] | None = None,
             mm_processor_kwargs: dict[str, Any] | None = None,
+            image_tokens_expanded: bool = False,
             **kwargs) -> PreprocessedRequest:
         """Validate and prepare one request before generation starts.
 
@@ -534,8 +599,12 @@ class AsyncEngine:
             if session is not None and remove_session_on_error:
                 self.session_mgr.remove(session)
 
+        migration = gen_config.migration_request if gen_config is not None else None
+        deferred_media = (migration is not None and migration.handoff is not None
+                          and bool(migration.handoff.multimodal_spans))
         try:
-            if (messages is not None) ^ (input_ids is None):
+            if ((messages is not None) ^ (input_ids is None)) and not (
+                    deferred_media and messages is not None and input_ids is not None):
                 raise RequestError(ErrorCode.INVALID_REQUEST,
                                    'You must specify exactly one of messages or input_ids.')
             if gen_config is not None and gen_config.response_format is not None:
@@ -555,15 +624,8 @@ class AsyncEngine:
                     f'Session {session.session_id} already has an active request.')
 
             chat_template_kwargs = chat_template_kwargs or {}
-            if self.arch == 'Glm5NextForConditionalGeneration':
-                effort = (reasoning_effort if reasoning_effort is not None
-                          else chat_template_kwargs.get('reasoning_effort'))
-                if effort is not None and effort not in ('low', 'high', 'max'):
-                    model_label = f' for {self.model_name}' if self._has_configured_model_name else ''
-                    raise RequestError(
-                        ErrorCode.INVALID_REQUEST,
-                        f'Unsupported reasoning_effort {effort!r}{model_label}. '
-                        'Supported efforts are low, high and max.')
+            effort = reasoning_effort if reasoning_effort is not None else chat_template_kwargs.get('reasoning_effort')
+            validate_reasoning_effort(self, effort)
             if enable_thinking is not None:
                 logger.warning('enable_thinking is deprecated, use chat_template_kwargs["enable_thinking"] instead')
                 if chat_template_kwargs.get('enable_thinking') is None:
@@ -572,9 +634,10 @@ class AsyncEngine:
                     logger.warning('chat_template_kwargs["enable_thinking"] is already set, '
                                    'the value will not be overwritten by enable_thinking')
 
+            recompute_prompt = None
             if messages is not None:
                 self.request_logger.log_prompt(session, prompt=messages)
-                prompt_input = await self.prompt_processor.get_prompt_input(
+                processor_args = dict(
                     prompt=messages,
                     do_preprocess=do_preprocess,
                     adapter_name=adapter_name,
@@ -584,11 +647,25 @@ class AsyncEngine:
                     media_io_kwargs=media_io_kwargs,
                     mm_processor_kwargs=mm_processor_kwargs,
                     **kwargs)
-                prompt = prompt_input.get('prompt')
-                input_ids = prompt_input.get('input_ids')
-            else:
+                if image_tokens_expanded:
+                    if not isinstance(self.backend_config, PytorchEngineConfig):
+                        raise ValueError('image_tokens_expanded requires a PyTorch engine')
+                    processor_args['image_tokens_expanded'] = True
+                if deferred_media:
+                    # Keep raw IDs/placeholders and media options; never expand P's IDs again.
+                    recompute_prompt = deepcopy(processor_args)
+                else:
+                    prompt_input = await self.prompt_processor.get_prompt_input(**processor_args)
+                    prompt = prompt_input.get('prompt')
+                    input_ids = prompt_input.get('input_ids')
+            if messages is None or deferred_media:
                 prompt = None
+                if gen_config is not None and gen_config.migration_request is not None:
+                    prompt = gen_config.migration_request.prompt_text
+                    gen_config.migration_request.prompt_text = None
                 prompt_input = dict(input_ids=input_ids)
+                if prompt is not None:
+                    prompt_input['prompt'] = prompt
 
             if input_ids is None:
                 raise RequestError(ErrorCode.PREPROCESS_FAILED)
@@ -634,7 +711,8 @@ class AsyncEngine:
                                        inputs=prompt_input,
                                        input_token_len=input_len,
                                        gen_config=gen_config,
-                                       adapter_name=adapter_name)
+                                       adapter_name=adapter_name,
+                                       recompute_prompt=recompute_prompt)
         except (asyncio.CancelledError, GeneratorExit):
             metrics_processor.increase_total_requests()
             metrics_processor.increase_failed_requests('cancel')
@@ -719,7 +797,10 @@ class AsyncEngine:
             return
         session._remove_on_request_exit = True
         runtime_error = None
-        async with session.request_handle() as handle:
+        migration = gen_config.migration_request
+        pd_receive = migration is not None and migration.handoff is not None
+        handle_scope = session.request_handle(pd_receive=True) if pd_receive else session.request_handle()
+        async with handle_scope as handle:
             if request.trace is not None:
                 request.trace.handle_ready = time.monotonic()
             if session.epoch is not None and session.epoch != self.epoch:
@@ -733,9 +814,13 @@ class AsyncEngine:
                              finish_reason='abort',
                              token_ids=[])
                 return
-            token_ids = input_ids.copy()
+            # Only the detokenizer may use a suffix. The model, PD validation,
+            # usage accounting and logprobs still see the original input.
+            token_ids = (self.tokenizer.detokenize_context(input_ids, gen_config.skip_special_tokens)
+                         if pd_receive and isinstance(self.tokenizer, Tokenizer) else input_ids.copy())
+            context_len = len(token_ids)
             gen_len = 0
-            state = DetokenizeState(input_len, emitted_prefix_chars=0 if content_stop is not None else None)
+            state = DetokenizeState(context_len, emitted_prefix_chars=0 if content_stop is not None else None)
             response = ''
             response_chunks = []
             finish_reason = None
@@ -745,7 +830,7 @@ class AsyncEngine:
                 nonlocal state, response, gen_len
                 ids_offset = state.ids_offset
                 token_ids.extend(batch.token_ids if rows is None else batch.token_ids[rows])
-                gen_len = len(token_ids) - input_len
+                gen_len = len(token_ids) - context_len
                 response, state = self.tokenizer.detokenize_incrementally(
                     token_ids, state, skip_special_tokens=gen_config.skip_special_tokens,
                     spaces_between_special_tokens=gen_config.spaces_between_special_tokens)
@@ -753,7 +838,8 @@ class AsyncEngine:
                 out = GenOut(response, input_len, gen_len, token_ids=token_ids[ids_offset:],
                              logprob_token_ids=logprob_token_ids, logprobs=batch.logprobs, logits=batch.logits,
                              last_hidden_state=batch.last_hidden_state, routed_experts=batch.routed_experts,
-                             cache_block_ids=batch.cache_block_ids, cached_tokens=cached_tokens)
+                             cache_block_ids=batch.cache_block_ids, pd_handoff=batch.pd_handoff,
+                             cached_tokens=cached_tokens)
                 if rows is not None:
                     if out.logprobs is not None:
                         out.logprobs = out.logprobs[rows]
@@ -766,6 +852,7 @@ class AsyncEngine:
             text_stop = None
             async with self.safe_run(handle,
                                      session=session,
+                                     recompute_prompt=request.recompute_prompt,
                                      **prompt_input,
                                      gen_config=gen_config,
                                      adapter_name=adapter_name,
@@ -878,16 +965,13 @@ class AsyncEngine:
                     # router replay
                     routed_experts = outputs.routed_experts
                     if routed_experts is not None:
-                        if text_stop:
+                        if text_stop or (not gen_config.include_stop_str_in_output and finish_reason == 'stop'):
                             # The backend already removed the rows before routed_experts_start_len.
-                            num_rows = input_len + gen_len - 1 - gen_config.routed_experts_start_len
+                            num_rows = max(0, input_len + gen_len - 1 - gen_config.routed_experts_start_len)
                             if isinstance(routed_experts, str):
                                 routed_experts = await handle.trim_routed_experts(routed_experts, num_rows)
                             else:
                                 routed_experts = routed_experts[:num_rows]
-                        elif (not isinstance(routed_experts, str) and not gen_config.include_stop_str_in_output
-                              and finish_reason == 'stop'):
-                            routed_experts = routed_experts[:-1]
 
                     logger.info(f'session {session_id} finished, reason '
                                 f'"{finish_reason}", input_tokens '
@@ -910,11 +994,12 @@ class AsyncEngine:
                                  last_hidden_state=last_hidden_state,
                                  routed_experts=routed_experts,
                                  cache_block_ids=outputs.cache_block_ids,
+                                 pd_handoff=outputs.pd_handoff,
                                  cached_tokens=cached_tokens,
                                  stop_sequence=stop_sequence)
                 else:
-                    logger.error(f'session {session_id} finished, {outputs.status}, '
-                                 'reason "error"')
+                    logger.error('session %s finished with status %s: %s', session_id, outputs.status,
+                                 outputs.error_msg or 'engine returned no error detail')
                     metrics_processor.increase_failed_requests('error')
                     runtime_error = self._request_error_from_status(outputs.status)
         remove_session_once()
