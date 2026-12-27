@@ -17,6 +17,16 @@ class Parser(BaseResponseParser):
     tokenizer = SimpleNamespace(get_vocab=lambda: {'<think>': 1, '</think>': 2})
 
 
+def test_reasoning_ids_without_scanner_or_vocab_copy(monkeypatch):
+    ids = {'<think>': 0, '</think>': 2}
+    tokenizer = SimpleNamespace(backend_tokenizer=SimpleNamespace(token_to_id=ids.get))
+    monkeypatch.setattr(Parser, 'tokenizer', tokenizer)
+    parser = Parser(ChatCompletionRequest(model='fake', messages=[{'role': 'user', 'content': 'Hello'}]))
+    assert parser._scanner is None
+    assert parser._reasoning_start_token_id == 0
+    assert parser._reasoning_end_token_id == 2
+
+
 FORMATS = [
     {'type': 'json_object'},
     {'type': 'json_schema', 'json_schema': {'name': 'answer', 'schema': {'type': 'object'}}},

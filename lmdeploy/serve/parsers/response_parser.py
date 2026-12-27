@@ -851,30 +851,20 @@ class BaseResponseParser(ResponseParser):
             return
 
         self.reasoning_tokens = 0
-        if self._scanner is not None:
-            vocab = {tag: token_id for token_id, tag in self._scanner.profile.controls.items()}
-            # A partial declaration may cover only tool tags. Reasoning usage
-            # still needs its own IDs; avoid exporting the whole vocabulary.
+        backend = getattr(tokenizer, 'backend_tokenizer', None)
+        if backend is None:
+            vocab = tokenizer.get_vocab()
+        else:
+            vocab = {}
+            if self._scanner is not None:
+                vocab = {tag: token_id for token_id, tag in self._scanner.profile.controls.items()}
+            # Scanner controls may cover only tool tags. Look up missing IDs without copying the vocabulary.
             for tag in (self._reasoning_open_tag, self._reasoning_close_tag):
                 if tag and tag not in vocab:
-                    token_id = tokenizer.backend_tokenizer.token_to_id(tag)
+                    token_id = backend.token_to_id(tag)
                     if token_id is None:
                         raise ValueError(f'Missing reasoning token: {tag!r}')
                     vocab[tag] = token_id
-        else:
-            backend = getattr(tokenizer, 'backend_tokenizer', None)
-            if backend is None:
-                vocab = tokenizer.get_vocab()
-            else:
-                # Building the whole vocabulary map per parser instance is O(vocab);
-                # only the two reasoning ids are needed.
-                vocab = {}
-                for tag in (self._reasoning_open_tag, self._reasoning_close_tag):
-                    if tag:
-                        token_id = backend.token_to_id(tag)
-                        if token_id is None:
-                            raise ValueError(f'Missing reasoning token: {tag!r}')
-                        vocab[tag] = token_id
         if self._reasoning_open_tag:
             self._reasoning_start_token_id = vocab[self._reasoning_open_tag]
         assert self._reasoning_close_tag is not None
