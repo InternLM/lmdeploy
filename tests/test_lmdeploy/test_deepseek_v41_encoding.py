@@ -1943,6 +1943,7 @@ def test_phase5_a02_spec_verify_capture_preserves_pending_spec_tx(monkeypatch) -
         staticmethod(
             lambda *a, **kw: SimpleNamespace(
                 is_decoding=True,
+                decode_part=None,
                 max_q_seqlen=4,
                 start_pos=torch.tensor([10], dtype=torch.int32),
                 q_seqlens=torch.tensor([4], dtype=torch.int32),
@@ -1955,6 +1956,7 @@ def test_phase5_a02_spec_verify_capture_preserves_pending_spec_tx(monkeypatch) -
     )
 
     fake_ctx = SimpleNamespace(
+        is_decoding=True,
         is_dummy=False,
         named_state_caches={},
         block_caches={},
@@ -1987,7 +1989,9 @@ def test_phase5_a02_spec_verify_capture_preserves_pending_spec_tx(monkeypatch) -
     with ctx_mgr.context(fake_ctx), pytest.raises(_StopAfterSnap):
         model.forward(cap_ids, pos, attn_metadata=None, state_ids=torch.tensor([0], dtype=torch.long))
     assert model._pending_spec_tx is eager_tx
-    assert model._pending_spec_verify_input_ids is cap_ids
+    # Eager verification retains a view of the decode prefix.
+    assert model._pending_spec_verify_input_ids.data_ptr() == cap_ids.data_ptr()
+    assert torch.equal(model._pending_spec_verify_input_ids, cap_ids)
 
 
 def test_phase5_a03_a12_a15_lifecycle_materialization_abort_and_megamoe_workspaces(monkeypatch) -> None:
@@ -2002,6 +2006,7 @@ def test_phase5_a03_a12_a15_lifecycle_materialization_abort_and_megamoe_workspac
     assert model._are_weights_materialized() is False
 
     dec_ctx = SimpleNamespace(
+        is_decoding=True,
         is_dummy=False,
         global_is_decoding=lambda: True,
         named_state_caches={},
@@ -2009,6 +2014,7 @@ def test_phase5_a03_a12_a15_lifecycle_materialization_abort_and_megamoe_workspac
         cache_config=None,
     )
     dummy_ctx = SimpleNamespace(
+        is_decoding=True,
         is_dummy=True,
         global_is_decoding=lambda: True,
         named_state_caches={},
@@ -2030,6 +2036,7 @@ def test_phase5_a03_a12_a15_lifecycle_materialization_abort_and_megamoe_workspac
         staticmethod(
             lambda *a, **kw: SimpleNamespace(
                 is_decoding=True,
+                decode_part=None,
                 max_q_seqlen=1,
                 start_pos=torch.tensor([0], dtype=torch.int32),
                 q_seqlens=torch.tensor([1], dtype=torch.int32),
@@ -2070,7 +2077,7 @@ def test_phase5_a03_a12_a15_lifecycle_materialization_abort_and_megamoe_workspac
             runner=fake_runner,
             update_weights=lambda w1, s1, w2, s2, **kw: (w1, s1, w2, s2),
         )
-        layer.ffn.experts.abort_weight_update = lambda lid=lid: abort_calls.append(lid)
+        layer.ffn.experts.abort_weight_update = lambda lid=lid, **kw: abort_calls.append(lid)
 
     with ctx_mgr.context(dec_ctx):
         assert model.support_cuda_graph(ids, pos, []) is True
@@ -2118,6 +2125,7 @@ def test_phase5_a03_a12_a15_lifecycle_materialization_abort_and_megamoe_workspac
     # A12: abort_weight_update clears replay graphs/blacklist, resets materialized flag, and aborts every expert layer.
     model.process_weights_after_loading()
     assert model._weights_materialized is True
+    model.begin_weight_update()
     model._replay_tail_graph_blacklist.add(('dummy_key',))
     model._replay_tail_graph_seen.add(('dummy_key',))
     model.abort_weight_update()
@@ -2184,8 +2192,15 @@ def test_phase5_a05_replay_tail_cudagraph_tp_vote_and_blacklist(monkeypatch) -> 
     monkeypatch.setattr(torch.cuda, 'graph', _fake_cuda_graph)
     monkeypatch.setattr(model, '_run_replay_tail_eager', lambda **kw: (torch.zeros((1, 4, 256)), None))
 
-    r1_meta = SimpleNamespace(
-        prefill=SimpleNamespace(
+    from lmdeploy.pytorch.backends.cuda.attention.v4 import (
+        _V4PrefillRatioMeta,
+        _V4PrefillSharedMeta,
+        _V4PrefillWindowMeta,
+        _V4RatioMeta,
+    )
+
+    r1_meta = _V4RatioMeta(
+        prefill=_V4PrefillRatioMeta(
             cu_seqlens_k=torch.tensor([0, 4], dtype=torch.int32),
             flat_kv_lens=torch.tensor([4], dtype=torch.int32),
             total_flat_kv_tokens=4,
@@ -2198,10 +2213,10 @@ def test_phase5_a05_replay_tail_cudagraph_tp_vote_and_blacklist(monkeypatch) -> 
     )
     meta = SimpleNamespace(
         get_ratio_meta=lambda r: r1_meta,
-        prefill_window=SimpleNamespace(
+        prefill_window=_V4PrefillWindowMeta(
             slot=torch.tensor([0], dtype=torch.long), ring_pos=torch.tensor([0], dtype=torch.long)
         ),
-        prefill_shared=SimpleNamespace(
+        prefill_shared=_V4PrefillSharedMeta(
             token_seq=torch.tensor([0], dtype=torch.long),
             token_pos=torch.tensor([0], dtype=torch.long),
             uncompressed_kv_lens=torch.tensor([4], dtype=torch.int32),
@@ -2238,6 +2253,7 @@ def test_phase5_a05_replay_tail_cudagraph_tp_vote_and_blacklist(monkeypatch) -> 
     sids = torch.tensor([0], dtype=torch.long)
 
     res1 = model._maybe_run_replay_tail_cudagraph(
+        allow_capture=True,
         cut=3,
         h=h,
         pre_mix=pre_mix,
@@ -2258,6 +2274,7 @@ def test_phase5_a05_replay_tail_cudagraph_tp_vote_and_blacklist(monkeypatch) -> 
 
     # Second call with same key must short-circuit via blacklist without re-attempting capture.
     res2 = model._maybe_run_replay_tail_cudagraph(
+        allow_capture=True,
         cut=3,
         h=h,
         pre_mix=pre_mix,
@@ -2557,3 +2574,70 @@ def test_phase5_neon_p1_3_hc_shifted_5120_missing_import_graceful_fallback(monke
     pre, post, comb = l0.compute_hc_mixes(x, l0.hc_attn_fn, None, None, l0.hc_attn_scale, l0.hc_attn_base)
     assert fallback_called['count'] == 1
     assert pre.shape == (1, 4, 4) and post.shape == (1, 4, 4) and comb.shape == (1, 4, 4, 4)
+
+
+@pytest.mark.parametrize('prefix,middle,suffix', [
+    ('', '', ''), ('', '', 'tail'), ('prefix', '', ''), ('', '中', ''), ('prefix', '', 'tail'),
+    ('leading', '🙂 <think>', 'trailing'),
+])
+def test_literal_batch_matches_scalar_and_skips_empty(prefix, middle, suffix):
+    calls = []
+
+    class BatchBackend(_MockFastBackend):
+        def encode_batch(self, texts, *, add_special_tokens):
+            assert add_special_tokens is False
+            calls.append(texts)
+            return [self.encode(text) for text in texts]
+
+    scalar = _make_mock_tokenizer()
+    batched = SimpleNamespace(backend_tokenizer=BatchBackend(scalar.backend_tokenizer._added))
+    prompt = enc._join_prompts([prefix, enc._special(bos_token), middle, enc._special(eos_token), suffix])
+    assert tokenize_prompt(prompt, batched) == tokenize_prompt(prompt, scalar)
+    literals = [part for part in (prefix, middle, suffix) if part]
+    assert calls == ([literals] if len(literals) > 1 else [])
+    assert tokenize_prompt(enc._Prompt(''), batched) == []
+    assert tokenize_prompt(enc._Prompt(prefix), batched) == tokenize_prompt(enc._Prompt(prefix), scalar)
+    with pytest.raises(ValueError, match='does not define control token'):
+        tokenize_prompt(enc._join_prompts(['a', enc._special('<missing>'), 'b']), batched)
+
+
+def test_threaded_literal_batch_preserves_tool_boundaries():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tokenizers import Tokenizer, models, pre_tokenizers
+
+    backend = Tokenizer(models.WordLevel({'<unk>': 0, 'lookup': 1, 'user': 2, 'result': 3}, unk_token='<unk>'))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    backend.add_special_tokens(list(_make_mock_tokenizer().backend_tokenizer._added))
+    backend.enable_padding(length=20)
+    backend.enable_truncation(max_length=2)
+    tok = SimpleNamespace(backend_tokenizer=backend)
+    template = DeepseekV41ChatTemplate()
+    messages = [
+        dict(role='user', content='user <think>'),
+        dict(role='assistant', content='', tool_calls=[dict(
+            id='c1', type='function', function=dict(name='lookup', arguments='{"text":"<think>"}'))]),
+        dict(role='tool', tool_call_id='c1', content='result <｜Assistant｜>'),
+        dict(role='user', content='another user turn'),
+    ]
+    before = copy.deepcopy(messages)
+    prompt = template.messages2prompt(messages)
+    plain = Tokenizer.from_str(backend.to_str())
+    plain.no_padding()
+    plain.no_truncation()
+    # Independent scalar reference with all template tokens removed from the literal vocabulary.
+    data = json.loads(plain.to_str())
+    data['added_tokens'] = []
+    plain = Tokenizer.from_str(json.dumps(data))
+    expected = []
+    cursor = 0
+    for start, end in prompt.special_spans:
+        expected.extend(plain.encode(prompt[cursor:start], add_special_tokens=False).ids)
+        expected.append(backend.token_to_id(prompt[start:end]))
+        cursor = end
+    expected.extend(plain.encode(prompt[cursor:], add_special_tokens=False).ids)
+    raw = backend.to_str()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: tokenize_prompt(template.messages2prompt(messages), tok), range(32)))
+    assert results == [expected] * 32
+    assert messages == before and backend.to_str() == raw

@@ -413,7 +413,13 @@ class MultimodalProcessor:
                                      reasoning_effort: str | int | None = None,
                                      chat_template_kwargs: dict | None = None,
                                      **kwargs):
-        """Process text-only prompt and return prompt string and input_ids."""
+        """Keep small strings inline and move chat rendering and encoding off the event loop."""
+        args = (prompt, do_preprocess, adapter_name, tools, reasoning_effort, chat_template_kwargs)
+        if isinstance(prompt, list) or len(prompt) >= 2048 or tools or chat_template_kwargs:
+            return await asyncio.to_thread(self._encode_text_prompt, *args)
+        return self._encode_text_prompt(*args)
+
+    def _encode_text_prompt(self, prompt, do_preprocess, adapter_name, tools, reasoning_effort, chat_template_kwargs):
         if do_preprocess:
             # use adapter's chat template if possible
             chat_template = self.chat_template
@@ -484,12 +490,13 @@ class MultimodalProcessor:
                                                           defer_image_decode=defer_image_decode)
         messages = chat_template.prepare_multimodal_messages(messages)
 
+        if self.vl_encoder._uses_new_preprocess:
+            input_prompt = await asyncio.to_thread(
+                self.vl_encoder.model.get_input_prompt, messages=messages, chat_template=chat_template,
+                tools=tools, chat_template_kwargs=chat_template_kwargs)
+
         if self.backend == 'turbomind':
             if self.vl_encoder._uses_new_preprocess:
-                input_prompt = self.vl_encoder.model.get_input_prompt(messages=messages,
-                                                                      chat_template=chat_template,
-                                                                      tools=tools,
-                                                                      chat_template_kwargs=chat_template_kwargs)
                 results = await self.vl_encoder.preprocess(messages,
                                                            input_prompt=input_prompt,
                                                            mm_processor_kwargs=mm_processor_kwargs)
@@ -505,10 +512,6 @@ class MultimodalProcessor:
         elif self.backend == 'pytorch':
             expanded_kwargs = {'image_tokens_expanded': True} if image_tokens_expanded else {}
             if self.vl_encoder._uses_new_preprocess:
-                input_prompt = self.vl_encoder.model.get_input_prompt(messages=messages,
-                                                                      chat_template=chat_template,
-                                                                      tools=tools,
-                                                                      chat_template_kwargs=chat_template_kwargs)
                 results = await self.vl_encoder.preprocess(messages,
                                                            input_prompt=input_prompt,
                                                            mm_processor_kwargs=mm_processor_kwargs,

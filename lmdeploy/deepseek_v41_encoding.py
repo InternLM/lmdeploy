@@ -27,6 +27,7 @@ import re
 from collections.abc import Iterable
 from functools import lru_cache
 from string import Formatter
+from threading import Lock
 from typing import Any
 
 # ============================================================
@@ -147,6 +148,11 @@ def _strip_input_spans(value: Any) -> Any:
     return value
 
 
+# lru_cache protects its entries but can execute a cold factory more than
+# once. Avoid building a full vocabulary snapshot per concurrent request.
+_snapshot_lock = Lock()
+
+
 @lru_cache(maxsize=8)
 def _literal_tokenizer(backend: Any, _model_vocab_size: int, _added_token_count: int,
                        tokenizer_cls=None) -> tuple[Any, dict[str, int]]:
@@ -187,29 +193,46 @@ def tokenize_prompt(prompt: str, tokenizer: Any, *, add_bos: bool = True) -> lis
         from lmdeploy.deepseek_recipe_adapter import recipe, recipe_enabled
         if recipe_enabled():
             tokenizer_cls = recipe.Tokenizer
-    plain, special_ids = _literal_tokenizer(
-        backend,
-        backend.get_vocab_size(with_added_tokens=False),
-        len(backend.get_added_tokens_decoder()),
-        tokenizer_cls,
-    )
+    with _snapshot_lock:
+        plain, special_ids = _literal_tokenizer(
+            backend,
+            backend.get_vocab_size(with_added_tokens=False),
+            len(backend.get_added_tokens_decoder()),
+            tokenizer_cls,
+        )
 
-    def encode(text):
-        return plain.encode(text) if tokenizer_cls else plain.encode(text, add_special_tokens=False).ids
-
-    token_ids: list[int] = []
+    # None consumes the next literal encoding. Never concatenate across a
+    # control span, even when its spelling also occurs in the literal text.
+    parts: list[int | None] = []
+    literals: list[str] = []
     cursor = 0
     for start, end in prompt.special_spans:
         if start > cursor:
-            token_ids.extend(encode(prompt[cursor:start]))
+            literals.append(prompt[cursor:start])
+            parts.append(None)
         token = prompt[start:end]
         if token not in special_ids:
             raise ValueError(f'Tokenizer does not define control token {token!r}')
         if add_bos or start or token != bos_token:
-            token_ids.append(special_ids[token])
+            parts.append(special_ids[token])
         cursor = end
     if cursor < len(prompt):
-        token_ids.extend(encode(prompt[cursor:]))
+        literals.append(prompt[cursor:])
+        parts.append(None)
+
+    # The snapshot has no padding/truncation and is read-only across workers.
+    if tokenizer_cls is not None:
+        encoded_literals = (plain.encode(text) for text in literals)
+    elif len(literals) >= 2 and hasattr(plain, 'encode_batch'):
+        encoded_literals = (enc.ids for enc in plain.encode_batch(literals, add_special_tokens=False))
+    else:
+        encoded_literals = (plain.encode(text, add_special_tokens=False).ids for text in literals)
+    token_ids: list[int] = []
+    for part in parts:
+        if part is None:
+            token_ids.extend(next(encoded_literals))
+        else:
+            token_ids.append(part)
     return token_ids
 
 

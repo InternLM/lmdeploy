@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from __future__ import annotations
 
+import asyncio
 from http import HTTPStatus
 
 from fastapi import APIRouter, Depends, Request
@@ -39,25 +40,16 @@ def register(router: APIRouter, server_context) -> None:
         - **add_bos**: Whether to add a BOS token when encoding. Default to True.
         """
 
-        def encode(prompt: str, do_preprocess: bool, add_bos: bool):
-            if do_preprocess:
-                prompt = server_context.async_engine.chat_template.get_prompt(
-                    prompt)
-            input_ids = server_context.async_engine.tokenizer.encode(
-                prompt, add_bos=add_bos)
-            return input_ids
+        def encode_one(prompt):
+            if request.do_preprocess:
+                prompt = server_context.async_engine.chat_template.get_prompt(prompt)
+            return server_context.async_engine.tokenizer.encode(prompt, add_bos=request.add_bos)
 
         if isinstance(request.input, str):
-            encoded = encode(request.input, request.do_preprocess,
-                             request.add_bos)
+            encoded = await asyncio.to_thread(encode_one, request.input)
             return EncodeResponse(input_ids=encoded, length=len(encoded))
-        else:
-            encoded, length = [], []
-            for prompt in request.input:
-                ids = encode(prompt, request.do_preprocess, request.add_bos)
-                encoded.append(ids)
-                length.append(len(ids))
-            return EncodeResponse(input_ids=encoded, length=length)
+        encoded = await asyncio.to_thread(lambda: [encode_one(p) for p in request.input])
+        return EncodeResponse(input_ids=encoded, length=[len(ids) for ids in encoded])
 
     @router.post('/pooling', dependencies=[Depends(validate_json_request)])
     async def pooling(request: PoolingRequest, raw_request: Request = None):
@@ -82,15 +74,13 @@ def register(router: APIRouter, server_context) -> None:
 
         # Normalize all inputs to be a batch (List[List[int]])
         if isinstance(request_input, str):
-            input_ids = [async_engine.tokenizer.encode(request_input)]
+            input_ids = [await asyncio.to_thread(async_engine.tokenizer.encode, request_input)]
         elif isinstance(request_input, list):
             if not request_input:
                 return create_error_response(HTTPStatus.BAD_REQUEST,
                                              'Input list cannot be empty.')
             if isinstance(request_input[0], str):  # list[str]
-                input_ids = [
-                    async_engine.tokenizer.encode(p) for p in request_input
-                ]
+                input_ids = await asyncio.to_thread(lambda: [async_engine.tokenizer.encode(p) for p in request_input])
             elif isinstance(request_input[0], int):  # list[int]
                 input_ids = [request_input]
             elif isinstance(request_input[0], list):  # list[list[int]]
@@ -137,7 +127,7 @@ def register(router: APIRouter, server_context) -> None:
         # pydantic already validated `input` as `str | list[int]`; text ->
         # tokenizer.encode, otherwise the token ids are used as-is
         if isinstance(request_input, str):
-            input_ids = async_engine.tokenizer.encode(request_input)
+            input_ids = await asyncio.to_thread(async_engine.tokenizer.encode, request_input)
         else:
             input_ids = request_input
         if not input_ids:
