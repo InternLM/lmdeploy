@@ -176,8 +176,11 @@ class ChatCompletionRequest(BaseModel):
     temperature: float | None = None
     top_p: float | None = None
     tools: list[Tool] | None = Field(default=None, examples=[None])
-    tool_choice: ToolChoice | AllowedToolChoice | Literal[
-        'auto', 'required', 'none'] = Field(default='auto', examples=['none'])
+    tool_choice: ToolChoice | AllowedToolChoice | Literal['auto', 'required', 'none'] = Field(
+        default_factory=lambda data: 'auto' if data.get('tools') else 'none',
+        examples=['none'],
+        description='Defaults to auto when tools are present, otherwise none.',
+    )
     parallel_tool_calls: bool | None = True
     logprobs: bool | None = False
     top_logprobs: int | None = None
@@ -261,6 +264,7 @@ class ChatCompletionRequest(BaseModel):
         description=('Token IDs as input. Only used when messages is empty. '
                      'Mutually exclusive with non-empty messages.'),
     )
+    image_tokens_expanded: bool = Field(default=False, strict=True)
     image_data: ImageDataFormat | None = Field(
         default=None,
         examples=[None],
@@ -565,11 +569,13 @@ class UpdateParamsRequest(BaseModel):
     serialized_named_tensors: str | list[str] | dict
     load_format: str | None = None  # 'flattened_bucket' or None
     finished: bool = False
+    weight_version: str | None = Field(default=None, min_length=1)
 
 
 class UpdateWeightsFromIPCRequest(BaseModel):
     """Receive checkpoint-engine CUDA IPC handles keyed by device UUID."""
     zmq_handles: dict[str, str]
+    weight_version: str | None = Field(default=None, min_length=1)
 
 
 class UpdateWeightsFromIPCStatus(BaseModel):
@@ -606,6 +612,9 @@ class UpdateWeightsFromDistributedRequest(BaseModel):
     load_format: str | None = None  # 'flattened_bucket' or None
     finished: bool = False  # trigger mod.update_weights() finalization when True
 
+    # The trainer can already be broadcasting. Validate after receiving the bucket.
+    weight_version: str | None = None
+
 
 class DestroyWeightsUpdateGroupRequest(BaseModel):
     """Tear down a previously initialized weights-update process group."""
@@ -617,6 +626,7 @@ class GenerateReqInput(BaseModel):
     session_id: int | None = -1
     prompt: str | None = None
     input_ids: list[int] | None = None
+    image_tokens_expanded: bool = Field(default=False, strict=True)
     image_data: ImageDataFormat | None = None
     return_logprob: bool | None = None
     top_logprobs_num: int | None = None
@@ -666,6 +676,11 @@ class GenerateReqOutput(BaseModel):
     text: str
     output_ids: list[int]
     meta_info: GenerateReqMetaOutput
+    prompt_token_ids: list[int] | None = None
+
+    def to_wire_json(self) -> str:
+        # Exclude only the absent extension; serialize large scoring arrays directly to JSON.
+        return self.model_dump_json(exclude={'prompt_token_ids'} if self.prompt_token_ids is None else None)
 
 
 class AbortRequest(BaseModel):

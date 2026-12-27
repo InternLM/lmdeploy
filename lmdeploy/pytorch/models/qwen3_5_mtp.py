@@ -174,6 +174,10 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
 class Qwen3_5MTPModel(nn.Module, CudaGraphMixin):
     """ModelForCausalLM."""
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        """Skip target weights when streaming the bundled MTP draft."""
+        return not name.startswith('mtp.')
+
     packed_modules_mapping = {
         'qkv_proj': [
             'q_proj',
@@ -388,7 +392,7 @@ class Qwen3_5MTPModel(nn.Module, CudaGraphMixin):
 
         params_dict = dict(self.named_parameters())
         for name, loaded_weight in weights:
-            if not name.startswith('mtp.'):
+            if self.is_unused_checkpoint_weight(name):
                 continue
             name, skip = self._rename_interns2_preview(name, interns2_preview_names)
             if skip:

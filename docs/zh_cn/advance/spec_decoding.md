@@ -6,6 +6,10 @@
 请注意，这是lmdeploy中的实验性功能。
 :::
 
+在 PyTorch CUDA 后端，`GenerationConfig.random_seed`（或 OpenAI API 的 `seed`）控制 draft 接受判定、拒绝后的重采样和 bonus token 采样。随机数由每个请求的 seed 和 token 位置确定，不受其他请求影响。logits 和 draft tokens 相同时，同 seed 可复现采样结果；batch、硬件或模型计算变化仍可能改变输出。开启投机解码不保证与相同 seed 的普通自回归解码逐 token 一致。
+
+如需对输入打分（`logprob_start_len >= 0`），请关闭投机解码。
+
 ## 示例
 
 请参考如下使用示例。
@@ -105,6 +109,8 @@ deepseek-ai/DeepSeek-V3 \
 
 ### DFlash
 
+DFlash 支持 DP/EP 并行推理。
+
 对于 DFlash，block size 表示完整的草稿查询/目标验证窗口，其中包含一个当前
 目标 token。因此 block size 为 8 时会提出 7 个新的草稿 token。运行时 block
 size 不能超过草稿模型 checkpoint 中声明的最大值。
@@ -141,6 +147,73 @@ Qwen/Qwen3.5-35B-A3B \
 
 设置 DFlash block size 后，它会覆盖 `--speculative-num-draft-tokens`，
 并将新提出的 token 数设置为 `block_size - 1`。
+
+### DSpark
+
+DSpark 使用 DFlash 风格的并行草稿骨干网络，并通过轻量的从左到右 Markov
+校正引入块内依赖。LMDeploy 的首个实现使用固定验证窗口。草稿 token 采用确定性
+生成，目标验证则通过通用拒绝采样器同时支持贪心和非贪心采样。Qwen3.5 使用独立的
+DSpark 草稿 checkpoint。
+
+```python
+from lmdeploy import PytorchEngineConfig, pipeline
+from lmdeploy.messages import SpeculativeConfig
+
+def main():
+    model = 'Qwen/Qwen3.5-35B-A3B'
+    pipe = pipeline(
+        model,
+        backend_config=PytorchEngineConfig(tp=2),
+        speculative_config=SpeculativeConfig(
+            method='dspark',
+            model='jinzex/Qwen3.5-35B-A3B-DSpark',
+            num_speculative_tokens=3,
+        ),
+    )
+
+
+if __name__ == '__main__':
+    main()
+```
+
+```shell
+lmdeploy serve api_server Qwen/Qwen3.5-35B-A3B \
+  --backend pytorch \
+  --tp 2 \
+  --speculative-algorithm dspark \
+  --speculative-draft-model jinzex/Qwen3.5-35B-A3B-DSpark \
+  --speculative-num-draft-tokens 3
+```
+
+DSpark 默认启用 CUDA Graph，支持 DP/EP 并行推理。
+Qwen3.5 搭配 `Qwen3DSparkModel` 草稿模型时，还支持本地前缀缓存，
+可与 DP/EP 组合使用。
+
+DSpark 的本地前缀缓存仅复用对齐的 prefill checkpoint。设置
+`enable_prefix_caching=True`（或 `--enable-prefix-caching`）可启用，并通过
+`prefix_cache_state_budget` 预留额外的 checkpoint 容量。
+
+DSpark 支持在 EP > 1 时使用 Mooncake Store，要求主模型与草稿模型的 KV head
+复制倍数一致。要复用周期性 decode checkpoint，请在 Store 的生产端和消费端设置
+相同的 `prefill_save_alignment` 和非零的 `prefix_cache_decode_state_interval`。
+只读消费端无需启用本地前缀缓存。
+
+GLM-5.3-Flash 使用独立草稿模型 `RedHatAI/GLM-5.3-Flash-speculator.dspark`（每轮最多 8 个提议）。
+本地前缀缓存由每个 attention TP rank 复用自己的对齐 prefill checkpoint，不要求 TP=1。
+Mooncake Store 仍要求主模型与草稿模型的 KV head 复制倍数相同。这组模型在 attention TP4、TP8 下复制倍数不同，请只开本地缓存，不开 Store。
+attention TP1（含 DP/EP）可同时开启两者。该模型启用本地前缀缓存或 Mooncake Store 时，请关闭 decode checkpoint。
+
+对于该 checkpoint，`PytorchEngineConfig(hf_overrides={"fp32_lm_head": True})` 同时启用主模型和草稿模型的 FP32 输出投影。
+草稿仍使用自身 checkpoint 的输出头，无需为 `SpeculativeConfig` 额外设置精度；草稿主干和 vanilla Markov head 的 W1 嵌入保持原精度，W2 输出投影及其产生的 Markov 偏置使用 FP32。
+
+仅加载原生 FP8 主模型时，发布的 BF16 草稿保持 BF16。显式设置 `model_format="fp8"` 在线量化时，
+草稿仅量化五层 attention 和 MLP 的 35 个投影矩阵，辅助投影 `fc` 保持 BF16。
+加载已量化的草稿 checkpoint 时，仍使用 checkpoint 自己的权重与 scale 布局。
+
+GLM 草稿的因果滑窗当前需要 CUDA paged FA3：同一提议块的各行共享历史左界，各行只能看到块内的因果前缀。
+跨挂载路径复用相同 checkpoint 时，在生产端和消费端的 `kv_connector_extra_config` 中设置相同的两项，
+例如 `{"model_name":"glm53-flash","cache_prefix":"target-r1-dspark-r1"}`。这里的 `model_name` 是 connector 的名称，
+不是 HTTP 模型名；默认取目标模型真实路径的最后一级目录名。任一权重变更时都要更换 prefix，目标和草稿模型的配置及缓存布局也必须匹配。
 
 ## 投机解码与结构化输出
 
@@ -231,3 +304,89 @@ if __name__ == '__main__':
   )
   print(response)
 ```
+
+### DFlash2（PyTorch，实验性）
+
+公开接口仍为 `method='dflash'` / `--speculative-algorithm dflash`。
+`DFlash2DraftModel` checkpoint 启用块内动态卷积和条件候选选择器；
+`DFlashDraftModel` 保持原实现。block size 包含 anchor，8 表示 7 个 draft token。
+
+请选择对应的 target/draft 配对；两个 GLM-5.3 版本不能混用：
+
+| Target                  | DFlash2 draft                  | 并行方式                       | Prefix 复用                              |
+| ----------------------- | ------------------------------ | ------------------------------ | ---------------------------------------- |
+| `zai-org/GLM-5.3`       | `incoai/GLM-5.3-DFlash2`       | TP；不支持 DP/EP               | 不支持                                   |
+| `zai-org/GLM-5.3-Flash` | `incoai/GLM-5.3-Flash-DFlash2` | TP、DP2/EP4/TP2 或 DP4/EP4/TP1 | 本地及 Mooncake Store prefill checkpoint |
+
+#### GLM-5.3
+
+使用 `zai-org/GLM-5.3`（revision
+`e0b07fd2751b42d5efa199cc02c2b271deadc516`）与 `incoai/GLM-5.3-DFlash2`
+（revision `425aa615ce320caac34400208b30808c8f14f76c`），请使用固定的本地 snapshot。
+Target 为原生 block-128 FP8，动态 activation 量化，embedding/head 为 BF16；draft 为 BF16。
+Target 的 model format / HF overrides 不会污染外部 draft；两者 RoPE theta 分别为
+8,000,000 和 1,000,000。
+
+```shell
+lmdeploy serve api_server /path/to/pinned/GLM-5.3 \
+  --backend pytorch --tp 8 --dtype bfloat16 \
+  --speculative-algorithm dflash \
+  --speculative-draft-model /path/to/pinned/GLM-5.3-DFlash2 \
+  --speculative-dflash-block-size 8 \
+  --session-len 8192 --max-batch-size 8 --max-prefill-token-num 1024 \
+  --cache-max-entry-count 0.65
+```
+
+8 张 H200 是初始全模型验证拓扑，并非无条件的容量/加速保证。需测量可用显存和实际
+context/concurrency 上限。Draft 的非因果滑窗 attention 要求 FA3，target 仍为 MLA/DSA。
+`--eager-mode` 可关闭图执行。允许 runtime block 从 2 到 checkpoint 最大值。
+采样验证使用实际条件 proposal q，而非把采样 draft 当作贪心 point mass。
+
+此非 Flash 配对不支持 DP/EP、prefix caching、Mooncake Store、KV/draft/head 量化、PD、
+grammar、自定义/依赖历史的
+logit processor、非默认 repetition penalty、`min_new_tokens`、level-2 sleep 和在线换权重。
+Level-1 sleep 清理请求状态，本配对使用 pageable CPU offload，避免 pinned 分配取整带来的
+内存膨胀。必须核算**容器** host-memory 上限，而非仅查看整机空闲内存：TP8 全部 rank
+的权重/buffer 精确大小合计约 730 GiB，此外还需进程与临时内存余量。
+Level-1 sleep 不保证释放每一项 GPU 分配。
+Temperature/top-p/target top-k 不会改变 checkpoint 的 selector K。
+
+固定 GLM 模板总以 `<think>` 开始，支持 `reasoning_effort=low/high/max`（默认 max），
+不支持 `enable_thinking=false`；不能把被忽略的参数称为非思考模式验证。
+本特性不承诺 VLM 或 1M context；全模型正确性、GSM8K 准确率/接受率与性能须分别实测。
+
+#### GLM-5.3-Flash
+
+使用 `zai-org/GLM-5.3-Flash`（revision
+`3f1971b7b5f7a528c9c4ef6212c8785298a8c24a`）与
+`incoai/GLM-5.3-Flash-DFlash2`（revision
+`bf582e4eacc1810f76656d1811693ff6c6737d2a`）。保持原生 FP8 target、
+BF16 activation 和 BF16 draft。Flash 可接收文本和图片输入。
+以下示例启用本地 prefix caching：
+
+```shell
+lmdeploy serve api_server /path/to/pinned/GLM-5.3-Flash \
+  --backend pytorch --tp 4 --dtype bfloat16 \
+  --speculative-algorithm dflash \
+  --speculative-draft-model /path/to/pinned/GLM-5.3-Flash-DFlash2 \
+  --speculative-dflash-block-size 4 \
+  --enable-prefix-caching --prefix-cache-state-budget 8 \
+  --prefill-save-alignment 1024 \
+  --session-len 32768 --max-batch-size 8 --max-prefill-token-num 1024
+```
+
+本地 prefix caching 与 `MooncakeStoreConnector` 可以独立或同时启用。
+本地复用需要正数的 `prefix_cache_state_budget`。当前只支持 prefill checkpoint：
+`prefill_save_alignment` 必须是 1024 的整数倍，保持
+`prefix_cache_decode_state_interval=0`、`prefix_cache_decode_save_first=False`。
+使用 Store 时，显式设置 `kv_connector_extra_config.cache_prefix`，标识 target/draft
+revision 与权重代次，producer 和 consumer 的身份配置必须一致。
+Store 要求 `kv_head_replica_num=1`。
+Compact Store 会自动隔离 `store_routed_experts` ON/OFF 的命名空间。
+从 publication-v1 升级后，远端缓存从冷态重新建立；旧对象不会被删除或修复，
+producer 和 consumer 应使用相同协议版本。
+
+DP/EP 使用 DP2/EP4/TP2 或 DP4/EP4/TP1，dense MLP TP 必须等于 attention TP
+（`mlp_tp_size` 分别为 2 或 1）。DCP 保持为 1。不支持 PCG、prefill microbatch、
+EPLB、ReplaySSM、KV/draft/head 量化、PD 和在线换权重。
+上文的采样策略及 level-2 sleep 限制也适用于 Flash；不要向该服务发送 level-2 sleep 请求。

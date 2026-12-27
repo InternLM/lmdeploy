@@ -2,11 +2,17 @@ name: lint
 
 on: [push, pull_request]
 
+concurrency:
+  group: lint-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v2
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Set up Python 3.12
         uses: actions/setup-python@v4
         with:
@@ -17,22 +23,20 @@ jobs:
           pre-commit install
       - name: Linting
         run: pre-commit run --all-files
-      - name: Check markdown link
-        uses: gaurav-nelson/github-action-markdown-link-check@v1
-        with:
-          use-quiet-mode: 'yes'
-          use-verbose-mode: 'yes'
-#          check-modified-files-only: 'yes'
-          config-file: '.github/md-link-config.json'
-          file-path: './README.md, ./LICENSE, ./README_zh-CN.md'
+      - name: Check markdown links (policy + relative targets, no network)
+        run: |
+          python .github/scripts/md_link_check.py policy --all
+          python .github/scripts/md_link_check.py local --all
+      - name: Checker self test
+        run: python .github/scripts/md_link_check.py selftest
+      - name: Check added external links (incremental, throttled)
+        if: github.event_name == 'pull_request'
+        run: |
+          python .github/scripts/md_link_check.py external --changed --base origin/${{ github.base_ref }} --soft-5xx
       - name: Check module init files
         run: |
           python -m pip install fire
           python .github/scripts/check_lmdeploy.py check_module_init lmdeploy
-      - name: Check doc link
-        run: |
-          python .github/scripts/doc_link_checker.py --target README_zh-CN.md
-          python .github/scripts/doc_link_checker.py --target README.md
       - name: Check docstring coverage
         run: |
           python -m pip install interrogate

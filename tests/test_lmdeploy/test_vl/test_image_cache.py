@@ -53,6 +53,18 @@ def native_glm_model(glm_model):
     return glm_model
 
 
+def test_glm_expanded_images_reject_raw_video_token(native_glm_model):
+    model = native_glm_model
+    # Native GLM expands video frames to image tokens, but accepts a distinct raw video placeholder.
+    model.image_token_id = model.video_token_id = 154854
+    model.input_video_token_id = 154855
+    messages = [dict(role='user', content=[dict(type='image', data=Image.new('RGB', (112, 112)))])]
+    ids = model.preprocess(messages, [42, model.image_token_id])['input_ids']
+    assert model.preprocess(messages, ids, image_tokens_expanded=True)['input_ids'] == ids
+    with pytest.raises(ValueError, match='video token'):
+        model.preprocess(messages, ids + [model.input_video_token_id], image_tokens_expanded=True)
+
+
 def test_image_placeholder_mismatch_reports_counts(glm_model):
     image = Image.new('RGB', (4, 4))
     with pytest.raises(ValueError) as error:
@@ -265,6 +277,13 @@ def test_glm_image_cache_respects_request_processor_options(native_glm_model, op
     item = custom['multimodal'][0]
     num_tokens = int(reference['image_grid_thw'].prod()) // model.processor.image_processor.merge_size**2
     assert custom['input_ids'] == [9] * num_tokens
+    expanded = model._preprocess_images([image], [42] + [9] * num_tokens, {'image': options},
+                                        image_tokens_expanded=True)
+    assert expanded['input_ids'] == [42] + custom['input_ids']
+    assert expanded['multimodal'][0]['offset'] == (1, num_tokens + 1)
+    assert expanded['multimodal'][0]['pixel_values'] is item['pixel_values']
+    with pytest.raises(ValueError, match=r'image\[0\].*expected'):
+        model._preprocess_images([image], [9] * (num_tokens + 1), {'image': options}, image_tokens_expanded=True)
     assert item['offset'] == (0, num_tokens)
     assert torch.equal(item['pixel_values'], reference['pixel_values'].to(model.mm_feature_dtype))
     assert torch.equal(item['image_grid_thw'], reference['image_grid_thw'][0])

@@ -32,11 +32,11 @@ lmdeploy serve api_server internlm/Intern-S1 --tp 8 --cp 2
 lmdeploy serve api_server Qwen/Qwen3-235B-A22B --tp 8 --cp 2
 ```
 
-## PyTorch decode context parallelism
+## Decode context parallelism (PyTorch)
 
-PyTorch DCP distributes replicated KV cache across existing TP ranks, increasing
-effective cache capacity without additional GPUs. It supports FlashMLA-backed
-dense MLA, sparse DSA, and GQA with replicated KV heads.
+Decode context parallelism (DCP) shards a request’s KV cache along the sequence dimension within each attention replica. The `dcp` parameter sets the **number of GPUs per DCP group**. The default value, `dcp=1`, disables DCP.
+
+PyTorch DCP supports FlashMLA-backed dense MLA, sparse DSA, and GQA with replicated KV heads. Sharding previously replicated KV cache increases effective cache capacity.
 
 ```bash
 lmdeploy serve api_server <mla-model> --backend pytorch --tp 4 --dcp 2
@@ -44,23 +44,57 @@ lmdeploy serve api_server <mla-model> --backend pytorch --tp 4 --dcp 2
 # Both Qwen3 models have four KV heads; TP=8 replicates each head twice.
 lmdeploy serve api_server Qwen/Qwen3-30B-A3B --backend pytorch --tp 8 --dcp 2
 lmdeploy serve api_server Qwen/Qwen3-235B-A22B --backend pytorch --tp 8 --dcp 2
+
+# DCP groups sit inside each DP replica's attention TP group (attn_tp=4 here).
+lmdeploy serve api_server <mla-moe-model> --backend pytorch --tp 8 --dp 2 --ep 8 --dcp 4
 ```
 
-For Python, use `PytorchEngineConfig(tp=4, dcp=2)`. The default `dcp=1`
-disables DCP.
+For Python, use `PytorchEngineConfig(tp=4, dcp=2)`.
+
+### DCP groups within an attention replica
+
+Each attention replica uses `attn_tp` GPUs. DCP partitions those GPUs into `attn_tp / dcp` groups, so `attn_tp` must be divisible by `dcp`. DCP reuses the GPUs already assigned to the replica.
+
+For example, `tp=8, dp=2, ep=8, dcp=2` uses eight GPUs. Each of the two attention replicas contains four GPUs and forms two DCP groups.
+
+| Attention replica | GPU IDs in the attention TP group | GPU IDs in each DCP group |
+| ----------------- | --------------------------------- | ------------------------- |
+| Replica 0         | `[0, 1, 2, 3]`                    | `[0, 1]` and `[2, 3]`     |
+| Replica 1         | `[4, 5, 6, 7]`                    | `[4, 5]` and `[6, 7]`     |
+
+### KV-head replication requirements for GQA
+
+In grouped-query attention (GQA), multiple query heads share a KV head. To use DCP, the GPUs in a DCP group must be assigned to the **same logical KV head**. Each GPU then stores the keys and values for that head at a different set of token positions.
+
+Let `num_kv_heads` be the model’s KV-head count before tensor parallelism, and let `R` be the replication factor of each KV head within one attention replica. For a valid attention TP configuration, `R = attn_tp / num_kv_heads` when `attn_tp > num_kv_heads`. Otherwise, `R = 1`. GQA requires both `attn_tp` and `R` to be divisible by `dcp`.
+
+Consider replica 0 in the table above and a model with two KV heads. With `attn_tp=4`, GPUs 0 and 1 are assigned to KV head 0, and GPUs 2 and 3 are assigned to KV head 1. Each KV head therefore has a replication factor of two.
+
+- **`dcp=2` is valid.** GPUs `[0, 1]` shard the cache for KV head 0 along the sequence dimension. GPUs `[2, 3]` do the same for KV head 1.
+- **`dcp=4` is invalid.** A group containing all four GPUs would span two different KV heads. Each head has only two replicas, so a DCP group of four exceeds its replication factor.
+
+Qwen3-235B-A22B has four KV heads. At `--tp 8 --dp 2`, `attn_tp=4` and each KV head has a single copy, so use `dcp=1`.
 
 ### Requirements and supported features
 
+- The MoE layers in Hy3 and Qwen2-MoE reduce routed and shared expert outputs together.
+  With DCP, these layers require matching attention and routed-expert TP widths to avoid counting the routed output more than once.
 - MLA requires NVIDIA Hopper/SM90 GPUs, FlashMLA, and BF16 activations.
   Sparse DSA also requires compatible DeepGEMM and TileLang top-k kernels
-  (top-k 512 or 2048).
+  (top-k 512 or 2048). Use `--dcp 1` for GLM-5.3-Flash, whose KPool
+  attention reads an unsharded KV cache.
 - GQA uses Triton for decode and FlashAttention-3, when available, for prefill,
   with a Triton prefill fallback. It supports BF16/FP16 activations and
   unquantized or per-tensor FP8 KV cache (`--quant-policy fp8` for E4M3,
   `--quant-policy fp8_e5m2` for E5M2). Cached-prefix chunks are dequantized
   before gathering. INT8, INT4, TurboQuant, ALiBi, and attention sinks are not supported.
-- `dcp` must divide the attention TP size and replicated KV-head count;
-  `dp=1` and `ep=1` are required.
+- With `dp > 1` and `dcp > 1`, leave `--enable-microbatch` off for models
+  that split the input to their MoE layers into two microbatches, including
+  DeepSeek V2/V3, V3.2, GLM-4.7-Flash and the Kimi-K2 language model.
+  Each microbatch gets the block table rows and global KV lengths for its
+  requests. The rank-local KV lengths still cover every request in the full batch.
+  GLM models using `GlmMoeDsaModel` run one forward pass on the full batch
+  with shared top-k indices.
 - Prefix caching and `deepseek_mtp` are supported for compatible MLA models,
   including DeepSeek V3/V3.1, DeepSeek V3.2, and GLM DSA.
 - GQA prefill retains local query heads and gathers cached K/V in bounded

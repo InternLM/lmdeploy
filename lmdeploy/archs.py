@@ -2,7 +2,7 @@
 from typing import Literal
 
 from .messages import PytorchEngineConfig, TurbomindEngineConfig
-from .utils import get_logger
+from .utils import get_logger, is_runai_model
 
 logger = get_logger('lmdeploy')
 
@@ -23,10 +23,15 @@ def autoget_backend(model_path: str, trust_remote_code: bool = False):
                     on huggingface.co, such as "internlm/internlm2-chat-7b",
                     "Qwen/Qwen2.5-7B-Instruct"
                     and so on.
+                - iv) An S3 URI or its Run:ai metadata cache directory.
 
     Returns:
         str: the backend type.
     """
+
+    if is_runai_model(model_path):
+        logger.info('Select PyTorch engine for S3 Run:ai model %r.', model_path)
+        return 'pytorch'
 
     from lmdeploy import turbomind
 
@@ -62,6 +67,9 @@ def autoget_backend_config(
 
     if isinstance(backend_config, PytorchEngineConfig):
         return 'pytorch', backend_config
+
+    if isinstance(backend_config, TurbomindEngineConfig) and is_runai_model(model_path):
+        raise ValueError('S3 model paths are supported only by the PyTorch engine; use PytorchEngineConfig.')
 
     backend = autoget_backend(model_path, trust_remote_code=trust_remote_code)
     config = PytorchEngineConfig() if backend == 'pytorch' else TurbomindEngineConfig()

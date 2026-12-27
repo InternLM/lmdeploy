@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from lmdeploy.messages import RequestMetrics, ResponseType
+from lmdeploy.trace import PrefillMetrics
 from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
@@ -21,6 +22,7 @@ class RequestType(enum.Enum):
     END_SESSION = enum.auto()
     STOP_ENGINE = enum.auto()
     RESUME_ENGINE = enum.auto()
+    RESUME_MULTIMODAL = enum.auto()
 
 
 @dataclass
@@ -35,6 +37,7 @@ class Response:
     is_done: bool = False
     req_metrics: RequestMetrics = None
     first_token_timestamp: float = 0.0
+    prefill_summary: PrefillMetrics | None = None
     # Raw rows in InferOutput.logprobs format, accumulated across scoring
     # prefill chunks until the terminal response.
     _input_logprobs: list[tuple[list[float], list[int]]] | None = None
@@ -180,7 +183,7 @@ class RequestManager:
         self.senders: dict[int, RequestSender] = dict()
         self.callbacks: dict[RequestType, Callable] = dict()
         self.request_priority: list[RequestType] = [
-            RequestType.STOP_ENGINE, RequestType.ADD_SESSION, RequestType.ADD_MESSAGE,
+            RequestType.STOP_ENGINE, RequestType.ADD_SESSION, RequestType.ADD_MESSAGE, RequestType.RESUME_MULTIMODAL,
             RequestType.STOP_SESSION, RequestType.END_SESSION,
         ]
         self.requests: asyncio.Queue = None

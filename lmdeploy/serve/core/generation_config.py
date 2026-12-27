@@ -13,8 +13,44 @@ from pydantic import BaseModel
 from lmdeploy.messages import GenerationConfig
 from lmdeploy.utils import get_logger
 
+from .exceptions import ErrorCode, RequestError
+
 logger = get_logger('lmdeploy')
 _GENERATION_CONFIG_FIELDS = {field.name for field in dataclasses.fields(GenerationConfig)}
+
+
+_GLM5_FLASH_ARCH = 'Glm5NextForConditionalGeneration'
+_GLM5_FLASH_EFFORT_ALIASES = {'medium': 'high', 'xhigh': 'max', 'ultra': 'max'}
+_SUPPORTED_REASONING_EFFORTS_BY_ARCH: dict[str, tuple[str, ...]] = {
+    _GLM5_FLASH_ARCH: ('low', 'high', 'max'),
+}
+
+
+def resolve_reasoning_effort_alias(engine, effort: str | None) -> str | None:
+    """Resolve API effort aliases for GLM-5.3-Flash."""
+    if effort is not None and getattr(engine, 'arch', None) == _GLM5_FLASH_ARCH:
+        return _GLM5_FLASH_EFFORT_ALIASES.get(effort, effort)
+    return effort
+
+
+def validate_reasoning_effort(
+    engine,
+    effort: str | None,
+    *,
+    supported_by_arch: dict[str, tuple[str, ...]] | None = None,
+) -> None:
+    """Reject unsupported architecture-specific reasoning effort levels."""
+    if effort is None:
+        return
+    efforts_by_arch = _SUPPORTED_REASONING_EFFORTS_BY_ARCH if supported_by_arch is None else supported_by_arch
+    supported = efforts_by_arch.get(engine.arch)
+    if supported is None or effort in supported:
+        return
+    model_label = f' for {engine.model_name}' if engine._has_configured_model_name else ''
+    expected = ', '.join(supported[:-1]) + f' and {supported[-1]}'
+    raise RequestError(
+        ErrorCode.INVALID_REQUEST,
+        f'Unsupported reasoning_effort {effort!r}{model_label}. Supported efforts are {expected}.')
 
 
 def _filter_gen_config(config: dict[str, Any]) -> dict[str, Any]:

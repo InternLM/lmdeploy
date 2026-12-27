@@ -16,6 +16,7 @@ from lmdeploy.messages import ScheduleMetrics
 from lmdeploy.pytorch import envs as _envs
 
 from ..config import CacheConfig, SchedulerConfig, SSMStateCapacity
+from ..disagg.config import EngineRole
 from ..kv_connector import KVConnectorStepInput
 from ..messages import MessageStatus, SchedulerSequence, SchedulerSession, SequenceManager, SequenceMeta
 from .block_manager import build_block_manager
@@ -25,6 +26,7 @@ from .decode_checkpoint import DecodeCheckpointCoordinator
 from .eviction_helper import build_eviction_helper
 from .kv_load_coordinator import KVLoadCoordinator
 from .kv_save_coordinator import KVSaveCoordinator
+from .pd_coordinator import PDCoordinator
 from .prefill_scheduler import (
     _PrefillScheduler,
     _PrefillTurnPolicy,
@@ -77,6 +79,9 @@ class Scheduler:
         seq_meta: SequenceMeta | None = None,
         kv_connector: 'KVConnectorBase | None' = None,
     ) -> None:
+        if cache_config.role != EngineRole.Hybrid and cache_config.window_size > 0:
+            raise ValueError('PD disaggregation does not support sliding-window KV eviction: '
+                             'handoffs require the complete prompt block table.')
         compact_capacity = cache_config.compact_state_capacity
         if compact_capacity is not None:
             if cache_config.use_mooncake_store or kv_connector is not None:
@@ -112,6 +117,7 @@ class Scheduler:
         seq_meta.compact_prefill_checkpoint_stride = (
             64 if compact_capacity is not None and (cache_config.enable_prefix_caching
                                                    or cache_config.num_store_state_caches) else 0)
+        seq_meta.store_checkpoint_interval = cache_config.store_checkpoint_interval
         self.seq_meta = seq_meta
         self.seq_manager = SequenceManager(seq_meta)
 
@@ -136,6 +142,7 @@ class Scheduler:
         self.block_trie = BlockTrie(allocator=self.block_manager.allocator,
                                    block_size=scheduler_block_size,
                                    enabled=self.cache_config.enable_prefix_caching,
+                                   preserve_writable_blocks=bool(cache_config.num_store_state_caches),
                                    checkpoint_state_manager=checkpoint_state_manager)
         self.sequence_lifecycle = SequenceLifecycle(
             seq_manager=self.seq_manager,
@@ -177,10 +184,13 @@ class Scheduler:
         )
         # Keep save call sites uniform even when the producer role is disabled.
         self.kv_save_coordinator = KVSaveCoordinator(self.block_manager)
+        self._num_failed_kv_saves = 0
         self.decode_checkpoints = DecodeCheckpointCoordinator(
             block_manager=self.block_manager, block_trie=self.block_trie, state_manager=self.state_manager,
-            connector=kv_connector, save_coordinator=self.kv_save_coordinator)
+            connector=kv_connector, save_coordinator=self.kv_save_coordinator,
+            store_last_only=cache_config.defer_decode_store_save)
 
+        self.pd_coordinator = PDCoordinator(self.block_manager, self.state_manager)
         self.scheduler_tick = 0
 
     def tick(self):
@@ -193,6 +203,7 @@ class Scheduler:
         Engine shutdown normally drains worker queues first. Clearing scheduler ownership here makes repeated shutdown
         harmless and prevents any later scheduling path from starting new external work.
         """
+        self.pd_coordinator.require_drained()
         connector = self.kv_connector
         # Fail closed before dropping paging records if compact Store still
         # owns a destination. Shutdown is not itself a worker-drain proof.
@@ -212,9 +223,9 @@ class Scheduler:
         """Whether the latest prefill turn encountered a pending lookup."""
         return self._prefill_scheduler.last_schedule_had_pending_lookup
 
-    def has_waiting_long_prefill(self):
+    def has_waiting_long_prefill(self, token_budget: int | None = None):
         """Whether a waiting request would need a non-final prefill chunk."""
-        return self._prefill_scheduler.has_waiting_long_prefill(self.waiting)
+        return self._prefill_scheduler.has_waiting_long_prefill(self.waiting, token_budget)
 
     def reserve_long_context_chunk(self,
                                    seq: SchedulerSequence,
@@ -308,9 +319,18 @@ class Scheduler:
             key=lambda seq: seq.arrive_time,
         )
 
-        max_batches = self.scheduler_config.max_batches - self.num_ready() - self.num_running()
+        occupied = sum(self.seq_manager.num_sequences(status) for status in (
+            MessageStatus.READY, MessageStatus.RUNNING, MessageStatus.MIGRATION_READY,
+            MessageStatus.MIGRATION_RUNNING, MessageStatus.MIGRATION_DONE))
+        max_batches = self.scheduler_config.max_batches - occupied
         while migration_waiting and len(migration_ready) < max_batches:
             seq = migration_waiting.pop(0)
+            handoff = seq.migration_request.handoff
+            if handoff is not None and not self.pd_coordinator.can_admit_receive(seq):
+                continue
+            # Reserve the target verification and draft tail before pinning a
+            # receive, so a full prompt cannot strand D without decode space.
+            prealloc_size = 2 * len(handoff.draft_token_ids) + 1 if handoff is not None else 0
             prefix_match = None
             if self.block_trie.enabled:
                 prefix_match = _TentativePrefixMatch(
@@ -320,7 +340,7 @@ class Scheduler:
                     is_ssm=self.is_ssm,
                     preserve_existing_state=False,
                 )
-                prefix_match.match()
+                prefix_match.match(pd_boundary=handoff.valid_token_count if handoff is not None else None)
             evictable = list(
                 chain(
                     reversed(self.hanging),
@@ -329,14 +349,18 @@ class Scheduler:
             if not self.eviction_helper.try_make_capacity_for(
                 seq,
                 evictable,
-                0,
+                prealloc_size,
             ):
                 if prefix_match is not None:
                     prefix_match.rollback('migration capacity admission failed')
                 break
 
             # allocate session memory
-            self.block_manager.allocate(seq)
+            self.block_manager.allocate(seq, prealloc_size)
+            if self.is_ssm:
+                self.state_manager.allocate(seq)
+            if handoff is not None:
+                self.pd_coordinator.prepare_receive(seq)
             self.block_trie.finalize_match(seq)
             if prefix_match is not None:
                 prefix_match.commit()
@@ -356,14 +380,22 @@ class Scheduler:
         waiting = self.seq_manager.get_sequences(MessageStatus.WAITING).values()
         candidates = list(islice(waiting, self.scheduler_config.max_batches))
         self.kv_connector.prefetch_lookups([
-            seq for seq in candidates if not self.kv_load_coordinator.is_remote_ready(seq)
+            seq for seq in candidates
+            if not seq.pd_metadata_only and not self.kv_load_coordinator.is_remote_ready(seq)
         ])
+
+    def take_multimodal_requests(self) -> SeqList:
+        """Drain admission's media requests, dropping cancelled sequences."""
+        pending = self._prefill_scheduler.multimodal_requests
+        self._prefill_scheduler.multimodal_requests = []
+        return [seq for seq in pending if seq.status == MessageStatus.WAITING_FOR_MULTIMODALS]
 
     def schedule(self,
                  is_prefill: bool,
                  prealloc_size: int = 0,
                  allow_long_prefill: bool = True,
-                 prefer_long_prefill: bool = False):
+                 prefer_long_prefill: bool = False,
+                 token_budget: int | None = None):
         """Select the next prefill batch.
 
         Decode capacity is admitted by :meth:`schedule_running`.
@@ -384,6 +416,7 @@ class Scheduler:
             num_running=self.num_running(),
             turn_policy=turn_policy,
             prealloc_size=prealloc_size,
+            token_budget=token_budget,
         )
         return SchedulerOutput(
             running=running,
@@ -443,6 +476,8 @@ class Scheduler:
                 connector.cancel_lookup(seq.seq_id)
             # An active load may still write GPU memory. Defer the state change
             # until all ranks terminate instead of making its blocks evictable.
+            if self.pd_coordinator.defer_end(seq, stop=True):
+                continue
             if self.kv_load_coordinator.defer_stop_if_loading(seq):
                 continue
             seq.state.stop()
@@ -463,6 +498,8 @@ class Scheduler:
                 connector.cancel_lookup(seq.seq_id)
             # Session removal also frees sequence blocks, so it must be deferred
             # while a worker may still address an in-flight load destination.
+            if self.pd_coordinator.defer_end(seq):
+                continue
             if self.kv_load_coordinator.defer_end_if_loading(seq):
                 continue
             # stop session so it won't get scheduled again
@@ -557,6 +594,7 @@ class Scheduler:
         if connector_output is None or self.kv_connector is None:
             return
         result = self.kv_connector.update_connector_output(connector_output)
+        self._num_failed_kv_saves += result.num_failed_saves
         self.kv_load_coordinator.apply_load_results(result.load_results)
         self.kv_save_coordinator.release_completed_leases(
             result.completed_save_ids)
@@ -578,6 +616,7 @@ class Scheduler:
         # sequence removal closes banks, but their physical I/O holds survive
         # until connector retirement; only then may compact host reset run.
         self.kv_load_coordinator.finish_deferred_loads_after_worker_drain()
+        self.sequence_lifecycle.drain_pd_forwards()
         self.decode_checkpoints.clear()
         if isinstance(self.state_manager, SSMStateManager):
             if self.sessions:
@@ -595,6 +634,7 @@ class Scheduler:
         Ended external loads and save leases must release their references first. Remote Store objects are not
         invalidated; future requests may restore them through the normal lookup/load completion protocol.
         """
+        self.pd_coordinator.require_drained()
         self.finish_kv_transfers_after_worker_drain()
         if self.sessions:
             raise RuntimeError('Cannot reset cache before all sessions have ended.')
@@ -602,6 +642,7 @@ class Scheduler:
             self.block_trie.reset_compact_after_worker_drain()
         else:
             self.block_trie.clear()
+        self.pd_coordinator.reset()
 
     def get_block_tables(self, seqs: SeqList):
         """Get block tables for the sequences."""
@@ -629,6 +670,8 @@ class Scheduler:
     def preempt_seqs(self, seqs: Iterable[SchedulerSequence]) -> None:
         """Return invalid decode sequences to their evictable queue states."""
         for seq in seqs:
+            if seq.prefill_trace is not None:
+                seq.prefill_trace.preempt()
             if seq.status == MessageStatus.RUNNING:
                 seq.state.deactivate()
             # A prefill retry can roll back retained blocks before another
@@ -654,7 +697,26 @@ class Scheduler:
     def resume_completed_migrations(self):
         """Move completed migration sequences back to the waiting queue."""
         for seq in self.migration_done:
+            if not seq.pd_decode_pending:
+                seq.state.activate()
+
+    def schedule_pd_decode(self):
+        """Admit complete remote prefills directly to their first decode."""
+        available = self.scheduler_config.max_batches - self.num_ready() - self.num_running()
+        if available <= 0:
+            return []
+        # Local prefills may have occupied the slots while RDMA was in flight.
+        # Completed imports retain their allocations in MIGRATION_DONE until admitted.
+        pending = sorted((seq for seq in self.migration_done if seq.pd_decode_pending),
+                         key=lambda seq: seq.arrive_time)
+        running = pending[:available]
+        for seq in running:
             seq.state.activate()
+            seq.state.activate()
+            if isinstance(self.state_manager, SSMStateManager):
+                if not self.state_manager.promote_to_decode(self.state_manager.bank_for(seq)):
+                    raise RuntimeError('PD receive lost its reserved decode state capacity.')
+        return running
 
     def _get_request_cache_usage(self, total_blocks: int):
         """Return GPU KV blocks referenced by requests, counted once."""
@@ -707,15 +769,36 @@ class Scheduler:
         if _envs.enable_request_cache_usage_metric:
             cache_usage = self._get_request_cache_usage(total_blocks)
         external_stats = self.kv_load_coordinator.prefix_cache_stats
+        external_prefix_cache_queries = (
+            external_stats.num_query_tokens + self.pd_coordinator.external_prefix_cache_queries)
+        external_prefix_cache_hits = (
+            external_stats.num_hit_tokens + self.pd_coordinator.external_prefix_cache_hits)
+        external_prefix_cache_enabled = self.cache_config.use_mooncake_store or external_prefix_cache_queries > 0
+        external_prefix_cache_hit_rate = (
+            external_prefix_cache_hits / external_prefix_cache_queries if external_prefix_cache_queries else 0.0
+        ) if external_prefix_cache_enabled else None
+        num_sequences = self.seq_manager.num_sequences
+        pd_queued = num_sequences(MessageStatus.MIGRATION_WAITING)
+        pd_receiving = (num_sequences(MessageStatus.MIGRATION_READY)
+                        + num_sequences(MessageStatus.MIGRATION_RUNNING))
+        pd_ready = num_sequences(MessageStatus.MIGRATION_DONE)
+        waiting = (self.num_waiting() + self.num_ready() + self.num_remote_loading()
+                   + num_sequences(MessageStatus.WAITING_FOR_MULTIMODALS)
+                   + pd_queued + pd_receiving + pd_ready)
         return ScheduleMetrics(
             active_seqs=self.num_running(),
-            waiting_seqs=self.num_waiting() + self.num_ready() + self.num_remote_loading(),
+            waiting_seqs=waiting,
+            pd_queued_seqs=pd_queued,
+            pd_receiving_seqs=pd_receiving,
+            pd_ready_seqs=pd_ready,
             cache_usage=cache_usage,
             prefix_cache_hit_rate=self.block_trie.stats.hit_rate(),
             scheduler_tick=self.scheduler_tick,
-            external_prefix_cache_hit_rate=(
-                external_stats.hit_rate() if self.cache_config.use_mooncake_store else None),
-            external_prefix_cache_queries=external_stats.num_query_tokens,
-            external_prefix_cache_hits=external_stats.num_hit_tokens,
+            external_prefix_cache_hit_rate=external_prefix_cache_hit_rate,
+            external_prefix_cache_queries=external_prefix_cache_queries,
+            external_prefix_cache_hits=external_prefix_cache_hits,
             num_evicted_blocks=self.block_trie.num_evicted_blocks,
+            external_prefix_cache_loaded_tokens=self.kv_load_coordinator.num_loaded_tokens,
+            external_prefix_cache_load_failures=self.kv_load_coordinator.num_failed_loads,
+            external_prefix_cache_save_failures=self._num_failed_kv_saves,
         )

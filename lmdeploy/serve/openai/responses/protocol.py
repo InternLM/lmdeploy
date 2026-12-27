@@ -20,9 +20,22 @@ from openai.types.responses.response import ToolChoice as ResponseToolChoice
 from openai.types.responses.response_create_params import StreamOptions as ResponseStreamOptions
 from openai.types.responses.tool import Tool as ResponseTool
 from openai.types.shared import Metadata, Reasoning
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 ResponseInputOutputItem: TypeAlias = ResponseInputItemParam | ResponseOutputItem
+
+
+class ResponsesReasoning(Reasoning):
+    """Reasoning options including the Responses ultra effort extension."""
+
+    effort: Literal['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] | None = None
+
+    @model_validator(mode='before')
+    @classmethod
+    def accept_sdk_reasoning(cls, value: Any) -> Any:
+        if isinstance(value, Reasoning):
+            return value.model_dump(exclude_unset=True)
+        return value
 
 
 class ResponsesRequest(BaseModel):
@@ -66,7 +79,7 @@ class ResponsesRequest(BaseModel):
     prompt: ResponsePrompt | None = None
     prompt_cache_key: str | None = None
     prompt_cache_retention: Literal['in-memory', '24h'] | None = None
-    reasoning: Reasoning | None = None
+    reasoning: ResponsesReasoning | None = None
     safety_identifier: str | None = Field(default=None, max_length=64)
     service_tier: Literal['auto', 'default', 'flex', 'scale', 'priority'] | None = 'auto'
     store: bool | None = True
@@ -126,7 +139,7 @@ class ResponsesResponse(BaseModel):
     prompt: ResponsePrompt | None = None
     prompt_cache_key: str | None = None
     prompt_cache_retention: Literal['in-memory', '24h'] | None = None
-    reasoning: Reasoning | None = None
+    reasoning: ResponsesReasoning | None = None
     safety_identifier: str | None = None
     service_tier: Literal['auto', 'default', 'flex', 'scale', 'priority'] | None = 'auto'
     status: ResponseStatus = 'completed'

@@ -187,7 +187,7 @@ class ArgumentHelper:
             type=int,
             default=1,
             help='Decode context parallelism size for the PyTorch backend. '
-            'It reuses ranks inside each tensor-parallel group, and tp must be a multiple of dcp')
+            'It reuses ranks inside each attention TP group; the attention TP size must be a multiple of dcp')
 
     @staticmethod
     def dp(parser):
@@ -646,6 +646,15 @@ class ArgumentHelper:
                                    'Disabled by default. Only used by the PyTorch engine.')
 
     @staticmethod
+    def prefix_cache_decode_store_last_only(parser):
+        """Defer decode publication to Mooncake Store until completion."""
+        return parser.add_argument('--prefix-cache-decode-store-last-only',
+                                   action='store_true',
+                                   help='Keep first and periodic decode checkpoints in the local prefix cache. '
+                                   'On normal completion, try to save the latest checkpoint and matching KV '
+                                   'blocks through that boundary to Mooncake Store. Requires the compact state layout.')
+
+    @staticmethod
     def prefill_save_alignment(parser):
         """Add the shared prefill state-checkpoint alignment."""
         return parser.add_argument('--prefill-save-alignment',
@@ -906,7 +915,8 @@ class ArgumentHelper:
         spec_group.add_argument('--speculative-algorithm',
                                 type=str,
                                 default=None,
-                                choices=['eagle', 'eagle3', 'deepseek_mtp', 'hy3_mtp', 'qwen3_5_mtp', 'dflash'],
+                                choices=['eagle', 'eagle3', 'deepseek_mtp', 'hy3_mtp', 'qwen3_5_mtp', 'dflash',
+                                         'dspark'],
                                 help='The speculative algorithm to use. `None` means speculative decoding is disabled')
 
         spec_group.add_argument('--speculative-draft-model',

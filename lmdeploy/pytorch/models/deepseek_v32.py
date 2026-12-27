@@ -37,6 +37,7 @@ from .deepseek_v2 import (
     DeepseekV2MLP,
     DeepseekV2Model,
     DeepseekV2MoE,
+    validate_moe_microbatch,
     yarn_get_mscale,
 )
 from .patch import add_prefix
@@ -560,9 +561,12 @@ class DeepseekV32DecoderLayer(DeepseekV2DecoderLayer):
 
 class DeepseekV32Model(DeepseekV2Model):
     decoder_layer_cls = DeepseekV32DecoderLayer
+    splits_moe_microbatches = True
 
     def __init__(self, config: Any, dtype: torch.dtype = None, device: torch.device = None):
         nn.Module.__init__(self)
+        if self.splits_moe_microbatches:
+            validate_moe_microbatch(config)
         self.config = config
         self.padding_idx = config.pad_token_id
         self.vocab_size = config.vocab_size

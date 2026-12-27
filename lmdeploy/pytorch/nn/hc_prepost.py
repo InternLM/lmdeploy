@@ -3,9 +3,14 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.hc_prepost import HCPrePostBuildSpec
 from lmdeploy.pytorch.models.patch import get_build_model_context
+
+# Between sublayers, keep either a rounded FP32 copy or the inputs of a deferred Post.
+DeferredPost = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+HcState = torch.Tensor | DeferredPost | None
 
 
 @torch.compile(dynamic=True)
@@ -15,15 +20,41 @@ def _cast_fp32(x: torch.Tensor) -> torch.Tensor:
 
 
 class HcPrePost(nn.Module):
-    """DeepSeek-V4 hyper-connection pre/post reduction wrapper."""
+    """Hyper-connection Pre, Post and normalized decode boundaries."""
 
     def __init__(self, hc_mult: int, sinkhorn_iters: int = 20, eps: float = 1e-6, *, avoid_gemv: bool = False):
         super().__init__()
         self.avoid_gemv = avoid_gemv
+        deterministic = get_build_model_context().enable_deterministic
+        self.fused_decode = envs.fused_mhc_decode and not deterministic
         self.impl = get_backend().build_op(
             HCPrePostBuildSpec(hc_mult=hc_mult, sinkhorn_iters=sinkhorn_iters, eps=eps),
-            enable_deterministic=get_build_model_context().enable_deterministic,
+            enable_deterministic=deterministic,
         )
+
+    def can_fuse_decode(self, x: torch.Tensor, norm_weight: torch.Tensor, is_decoding: bool) -> bool:
+        return self.fused_decode and is_decoding and self.impl.supports_fused_decode(x, norm_weight)
+
+    def pre_with_norm(self, x: torch.Tensor, fn: torch.Tensor, scale: torch.Tensor, base: torch.Tensor,
+                      norm: nn.Module, hc_state: HcState = None, projection_weight: torch.Tensor | None = None,
+                      *, separate_norm: bool = False):
+        """Consume the preceding Post and return residual, normalized input,
+        Post and Comb."""
+        if isinstance(hc_state, tuple):
+            return self.impl.fused_post_pre(x, *hc_state, fn, scale, base, norm.weight, norm.eps)
+        out, post, comb = self.pre(x, fn, scale, base, norm.eps, norm_weight=None if separate_norm else norm.weight,
+                                   x_fp32=hc_state, projection_weight=projection_weight)
+        if separate_norm:
+            out = norm(out)
+        return x, out, post, comb
+
+    def post(self, x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor,
+             prepare_fp32: bool = False, defer: bool = False) -> tuple[torch.Tensor, HcState]:
+        if defer:
+            return x, (residual, post, comb)
+        if prepare_fp32:
+            return self.post_expand_with_fp32(x, residual, post, comb)
+        return self.post_expand(x, residual, post, comb), None
 
     def prepare_projection_weight(self, weight: torch.Tensor) -> torch.Tensor | None:
         return self.impl.prepare_projection_weight(weight)

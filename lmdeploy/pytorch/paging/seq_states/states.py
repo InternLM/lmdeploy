@@ -4,6 +4,8 @@ from typing import TYPE_CHECKING
 from lmdeploy.pytorch.messages import MessageStatus, SchedulerSequence, SequenceManager
 
 if TYPE_CHECKING:
+    import numpy as np
+
     from lmdeploy.pytorch.kv_connector.base import KVConnectorBase
     from lmdeploy.pytorch.paging.block_manager import BaseBlockManager
     from lmdeploy.pytorch.paging.block_trie.checkpoint_lifecycle import StateCheckpointLifecycle
@@ -30,6 +32,35 @@ class SequenceLifecycle:
         self._prefix_cache_enabled = prefix_cache_enabled
         self._is_ssm = is_ssm
         self._connector = connector
+        self._pd_submitted = 0
+        self._pd_completed = 0
+        self._pd_deferred: dict[int, list[np.ndarray]] = {}
+
+    def submit_pd_forward(self, seqs: list[SchedulerSequence]) -> int:
+        """Record table users before dispatch can yield to session cleanup."""
+        self._pd_submitted += 1
+        for seq in seqs:
+            seq.pd_forward_id = self._pd_submitted
+        return self._pd_submitted
+
+    def complete_pd_forward(self, forward_id: int) -> bool:
+        """Retire an acknowledged forward and report released table
+        references."""
+        if forward_id != self._pd_completed + 1 or forward_id > self._pd_submitted:
+            raise RuntimeError('Out-of-order PD forward completion.')
+        self._pd_completed = forward_id
+        batch = self._pd_deferred.pop(forward_id, ())
+        for blocks in batch:
+            self._block_manager.release_logical_blocks(blocks)
+        return bool(batch)
+
+    def drain_pd_forwards(self) -> None:
+        """Retire discarded or failed dispatches only after worker drain."""
+        for batch in self._pd_deferred.values():
+            for blocks in batch:
+                self._block_manager.release_logical_blocks(blocks)
+        self._pd_deferred.clear()
+        self._pd_completed = self._pd_submitted
 
     def new_sequence_id(self) -> int:
         return self._seq_manager.new_sequence_id()
@@ -50,6 +81,11 @@ class SequenceLifecycle:
         # State/sequence cycles can outlive a request until cyclic GC runs.
         # Drop large inputs here, after terminal paging ownership is released.
         seq.history_multimodals.multimodals.clear()
+        # The sender/queued output owns the final response. Don't keep its
+        # R3 view alive through the sequence/state cycle or mutate its data.
+        data = getattr(getattr(seq, 'resp', None), 'data', None)
+        if isinstance(data, dict) and data.get('routed_experts') is not None:
+            seq.resp = None
 
     def end_sequence(self, seq: SchedulerSequence) -> None:
         """Notify the connector that the request ended, then remove it."""
@@ -82,7 +118,17 @@ class SequenceLifecycle:
             seq.cached_tokens = 0
         seq.kv_token_limit = None
         if seq.num_blocks > 0:
-            self._block_manager.free(seq)
+            if seq.pd_forward_id > self._pd_completed:
+                # A prefetched row may still write the tail after FINISH or
+                # cancellation. Move the sequence's own references to its last
+                # forward so an asynchronous PD receive cannot take these pages.
+                # Copy only at release, never scan long tables on each token.
+                blocks = seq.logical_blocks.get_real_blocks().copy()
+                self._pd_deferred.setdefault(seq.pd_forward_id, []).append(blocks)
+                seq.logical_blocks.reset()
+            else:
+                self._block_manager.free(seq)
+        seq.pd_forward_id = 0
         if seq.logical_state >= 0:
             self._state_manager.free(seq)
         seq.set_step(0)
@@ -145,6 +191,9 @@ class StateBase:
     def finish_remote_load(self):
         raise NotImplementedError(f'finish_remote_load not implemented for state {self.status}')
 
+    def begin_multimodal_load(self):
+        raise NotImplementedError(f'begin_multimodal_load not implemented for state {self.status}')
+
 
 class WaitingState(StateBase):
     """State for waiting sequences."""
@@ -161,6 +210,19 @@ class WaitingState(StateBase):
     def begin_remote_load(self):
         """Protect allocated destinations until every TP rank completes."""
         self.to_state(RemoteLoadingState)
+
+    def begin_multimodal_load(self):
+        self.release_paging_resources()
+        self.to_state(MultimodalLoadingState)
+
+
+class MultimodalLoadingState(StateBase):
+    """Wait for frontend preprocessing without retaining GPU paging
+    resources."""
+    status = MessageStatus.WAITING_FOR_MULTIMODALS
+
+    def activate(self):
+        self.to_state(WaitingState)
 
 
 class RemoteLoadingState(StateBase):
@@ -248,7 +310,7 @@ class MigrationDoneState(StateBase):
     status = MessageStatus.MIGRATION_DONE
 
     def activate(self):
-        self.to_state(WaitingState)
+        self.to_state(ReadyState if self.seq.pd_decode_pending else WaitingState)
 
     def finish(self):
         self.to_state(WaitingState)

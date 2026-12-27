@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
@@ -19,6 +20,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from lmdeploy._logging import configure_uvicorn_logging
 from lmdeploy.archs import get_task
 from lmdeploy.messages import (
     PytorchEngineConfig,
@@ -523,12 +525,9 @@ def serve(model_path: str,
     if proxy_url is not None:
         server_context.proxy_url = proxy_url
         server_context.api_server_url = f'{http_or_https}://{server_name}:{server_port}'  # noqa
-    for i in range(3):
-        print(
-            f'HINT:    Please open \033[93m\033[1m{http_or_https}://'
-            f'{server_name}:{server_port}\033[0m in a browser for detailed api'
-            ' usage!!!')
+    configure_uvicorn_logging()
     config = uvicorn.Config(app=app,
+                            log_config=None,
                             host=server_name,
                             port=server_port,
                             log_level=os.getenv('UVICORN_LOG_LEVEL', 'info').lower(),
@@ -540,6 +539,11 @@ def serve(model_path: str,
         logger.error('Multiple Uvicorn workers are not supported. Set WEB_CONCURRENCY=1 and use --dp for replicas.')
         server_context.async_engine.close()
         raise SystemExit(3)
+    # Keep the startup hint visible with LMDeploy's default ERROR level, using
+    # the same asynchronous sink and log level as Uvicorn's other startup messages.
+    logging.getLogger('uvicorn.error').info(
+        'Please open %s://%s:%s in a browser for detailed API usage.',
+        http_or_https, server_name, server_port)
     server = APIServer(config, draining=server_context.draining)
     try:
         server.run()

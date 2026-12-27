@@ -499,12 +499,13 @@ class AscendGraphRunner(GraphRunner):
                 device=self.device,
                 is_mla=self.is_mla,
             )
-            runner.capture(**kwargs)
+            # Warmup already ran this step. Replaying here would issue an extra
+            # EP collective on ranks that missed the graph cache.
+            output = runner.capture(**kwargs)
             self._runner_map[graph_key] = runner
-        else:
-            runner = self._runner_map[graph_key]
-        output = runner.forward(**kwargs)
-        return output
+            return output
+        runner = self._runner_map[graph_key]
+        return runner.forward(**kwargs)
 
     @record_function('prepare_inputs_for_generation')
     def prepare_inputs_for_generation(

@@ -170,7 +170,7 @@ class CudaOpsBackend(DefaultOpsBackend):
             )
         if isinstance(spec, LinearBlockedF8BuildSpec):
             from .blockedf8_modules import _build_linear_blocked_f8
-            return cast(ImplT, _build_linear_blocked_f8(spec))
+            return cast(ImplT, _build_linear_blocked_f8(spec, enable_deterministic=enable_deterministic))
         if isinstance(spec, LinearStaticF8BuildSpec):
             from .static_fp8_modules import TritonLinearStaticF8Impl
             return cast(
@@ -402,6 +402,7 @@ class CudaOpsBackend(DefaultOpsBackend):
             max_batch_size=cache_config.max_batches,
             dtype=model_config.dtype,
             model_config=model_config,
+            eager_mode=backend_config.eager_mode,
         )
         get_warmup_manager().warmup(warmup_meta)
 

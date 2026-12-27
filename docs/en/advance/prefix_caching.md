@@ -2,8 +2,10 @@
 
 This guide covers local prefix caching in the PyTorch backend and the hybrid
 state-checkpoint policies shared with Mooncake Store. Local caching is enabled
-with `PytorchEngineConfig.enable_prefix_caching=True`; Mooncake Store must be
-configured separately through `kv_transfer_config`.
+with `PytorchEngineConfig.enable_prefix_caching=True`; Mooncake Store is a
+separate shared cache level configured through `kv_transfer_config`.
+For deployment and supported scope of the shared level, see
+[Multi-level KV cache with Mooncake Store](./mooncake_store.md).
 For TurboMind, see its [prefix caching settings](../inference/turbomind_config.md#prefix-caching-switch).
 
 ## Prefill checkpoints for hybrid attention models
@@ -47,6 +49,44 @@ Supported MTP methods use token lookahead instead of block rewind for both
 local and Store matches, so they do not require extra KV blocks beyond the
 saved state boundary for remote reuse.
 
+### Mooncake Store checkpoint selection
+
+A compact-state producer using `--prefill-save-last-only` can publish extra KDA and convolution states for
+requests that branch before the end of a prompt. The existing aligned prefill checkpoint is saved independently.
+
+```bash
+export LMDEPLOY_STORE_CHECKPOINT_INTERVAL=4096
+export LMDEPLOY_STORE_CHECKPOINT_KEEP=2
+```
+
+| Variable                             | Default | Meaning                                                                                                                                                                |
+| ------------------------------------ | ------: | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `LMDEPLOY_STORE_CHECKPOINT_INTERVAL` |     `0` | Distance D in tokens between prefill candidates and the coverage distance for early stopping. Zero disables these extra Store prefill saves.                           |
+| `LMDEPLOY_STORE_CHECKPOINT_KEEP`     |     `2` | Maximum number of internal prefill positions to consider per prompt. Positive N tries at most N, -1 removes the count limit, and 0 disables extra Store prefill saves. |
+
+For the ordinary aligned prefill boundary E, try positive positions E−D, E−2D, …, deepest first.
+Stop at the first candidate T with a recoverable state S on the same prefix satisfying **0 ≤ T−S \< D**.
+Keep candidates selected before stopping. A gap of exactly D still permits saving T.
+With E=16,320, D=4,096 and KEEP=2 the cold candidates are 12,224 and 8,128. A state at 12,032 covers
+the first candidate and stops both saves. A state at 8,128 leaves 12,224 selected.
+With E=4,992 only 896 is positive. A producer-only role has no remote lookup and uses cold candidates.
+
+For every enabled KEEP setting, including -1, D must be divisible by both the compact export stride (64 tokens)
+and the prefill save alignment. An incompatible D raises a configuration error.
+The prefix lookup verifies contiguous attention KV and the exact state shards under the prompt's content keys.
+Safe selected positions are exported in forward order, at most one snapshot per row per forward.
+Before splitting a chunk for an optional checkpoint, the scheduler checks Store write credits and free checkpoint units.
+If capacity is insufficient, prefill proceeds to its ordinary chunk boundary. An internal prefill PUT carries state only.
+Available transfer credits, multimodal boundaries and token lookahead affect publication. Raw input embeddings skip these extra saves.
+
+These two variables select extra prefill checkpoints for Mooncake Store only. The forward uses a temporary
+GPU state buffer for the transfer. Local HBM prefix caching retains its existing prefill policy.
+
+During decode, `--prefix-cache-decode-save-first` and `--prefix-cache-decode-state-interval` select the
+save boundaries for both the enabled local prefix cache and a writable Mooncake Store. With both CLI options
+at their defaults (off and 0), decode creates no additional checkpoints. Mooncake manages Store residency
+through native eviction.
+
 ## GLM-5.3-Flash
 
 GLM-5.3-Flash can reuse prefix caches with ordinary autoregressive decoding or
@@ -84,9 +124,10 @@ if __name__ == '__main__':
 
 - Cache blocks contain 64 tokens. If setting `num_gpu_blocks` manually, count
   these blocks rather than KPool entries.
-- With MTP, keep `prefix_cache_decode_state_interval=0`. Without MTP, positive
-  values must be multiples of 64.
-- PD migration is not supported.
+- Positive values of `prefix_cache_decode_state_interval` must be multiples of 64.
+  With `deepseek_mtp`, decode checkpoints require one draft layer without state caches.
+- PD migration is supported with the Mooncake migration backend and the
+  full-prefill handoff; see [PD disaggregation](./pd_disaggregation.md).
 
 The native FP8 CUDA path also supports DP/EP serving, for example `--tp 2 --dp 2 --ep 4`. Enable text-prefill PCG with `--piecewise-cudagraph-max-tokens 512`
 and `--max-prefill-token-num 512`. Startup warmup prepares these plans; skipping
@@ -99,3 +140,12 @@ and Store hit rates, see [cache hit metrics](./metrics.md).
 Changing prefill, PCG padding, batch shapes or parallel topology can change
 FP8 generation trajectories; compare task accuracy and MTP acceptance as well
 as cache hits rather than assuming bitwise-identical outputs or a guaranteed speedup.
+
+## Mooncake Store
+
+Mooncake Store adds a shared second-level cache behind the local HBM prefix
+cache. It reuses complete blocks across instances, after local eviction, and
+across cold starts; hybrid state caches, MTP caches, and multimodal identities
+are handled by the same connector. Deployment, `kv_role` semantics, RL weight
+versioning, metrics, and limits are described in
+[Multi-level KV cache with Mooncake Store](./mooncake_store.md).

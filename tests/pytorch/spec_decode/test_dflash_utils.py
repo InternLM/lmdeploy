@@ -24,9 +24,8 @@ from lmdeploy.pytorch.models.qwen3_dflash import (
 )
 from lmdeploy.pytorch.spec_decode.dflash_utils import (
     parse_dflash_config,
-    validate_dflash_cache_config,
-    validate_dflash_dist_config,
-    validate_dflash_runtime_config,
+    validate_block_draft_cache_config,
+    validate_block_draft_dist_config,
 )
 from lmdeploy.pytorch.spec_decode.proposers.dflash import DFlash
 
@@ -186,6 +185,29 @@ def test_specdecode_config_rejects_mismatched_dflash_target_depth(monkeypatch):
                                                                  block_size=64,
                                                                  num_cpu_blocks=0,
                                                                  num_gpu_blocks=1))
+
+
+@pytest.mark.parametrize('target_type,architecture', [
+    ('glm_moe_dsa', 'DFlash2DraftModel'),
+    ('qwen3', 'DFlashDraftModel'),
+    ('glm5_next', 'DFlashDraftModel'),
+])
+def test_unsupported_prefix_pair_reports_requirement(monkeypatch, target_type, architecture):
+    draft = _draft_config(architectures=[architecture])
+    draft.dflash_config.update(mask_token_id=1, conv_kernel_size=3, conv_group_size=64,
+                               selector_rank=8, selector_top_k=16)
+    draft_model = SimpleNamespace(hf_config=draft)
+    target_model = SimpleNamespace(num_layers=16, llm_config=SimpleNamespace(num_hidden_layers=16),
+                                   hf_config=SimpleNamespace(model_type=target_type))
+    monkeypatch.setattr(ModelConfig, 'from_pretrained',
+                        lambda model, **kwargs: draft_model if model == 'draft-model' else target_model)
+    cache = CacheConfig(max_batches=1, block_size=64, num_cpu_blocks=0, num_gpu_blocks=1,
+                        enable_prefix_caching=True)
+    with pytest.raises(ValueError, match='prefix-cache reuse requires.*GLM-5.3-Flash.*DFlash2') as error:
+        SpecDecodeConfig.from_config(method='dflash', num_speculative_tokens=3,
+                                     model='draft-model', target_model='target-model', target_cache_cfg=cache)
+    assert 'Disable enable_prefix_caching' in str(error.value)
+    assert 'DFlash V1' not in str(error.value)
 
 
 def test_parse_dflash_config_requires_mask_token_id():
@@ -356,34 +378,21 @@ def test_parse_dflash_config_rejects_non_default_scheduler_patterns():
         _parse_dflash(noncausal_swa, num_speculative_tokens=3)
 
 
-def test_validate_dflash_dist_rejects_dp_and_ep_allows_tp():
-    validate_dflash_dist_config(DistConfig(tp=2))
-
-    with pytest.raises(ValueError, match='dp=1'):
-        validate_dflash_dist_config(DistConfig(dp=2, tp=2))
-
-    with pytest.raises(ValueError, match='ep=1'):
-        validate_dflash_dist_config(DistConfig(ep=2))
+def test_validate_dflash_dist_allows_dp_ep_rejects_eplb():
+    for config in (DistConfig(tp=2), DistConfig(dp=2, tp=2), DistConfig(ep=2), DistConfig(dp=2, ep=2)):
+        validate_block_draft_dist_config(config, 'dflash')
+    with pytest.raises(ValueError, match='EPLB'):
+        validate_block_draft_dist_config(DistConfig(dp=2, ep=2, enable_eplb=True), 'dflash')
 
 
 def test_validate_dflash_cache_rejects_prefix_cache_and_kv_quant():
-    validate_dflash_cache_config(SimpleNamespace(enable_prefix_caching=False, quant_policy=0))
+    validate_block_draft_cache_config(SimpleNamespace(enable_prefix_caching=False, quant_policy=0), 'dflash')
 
     with pytest.raises(ValueError, match='prefix-cache'):
-        validate_dflash_cache_config(SimpleNamespace(enable_prefix_caching=True, quant_policy=0))
+        validate_block_draft_cache_config(SimpleNamespace(enable_prefix_caching=True, quant_policy=0), 'dflash')
 
     with pytest.raises(ValueError, match='KV-cache quantization'):
-        validate_dflash_cache_config(SimpleNamespace(enable_prefix_caching=False, quant_policy=8))
-
-
-def test_validate_dflash_runtime_rejects_non_cuda_and_allows_cudagraph():
-    validate_dflash_runtime_config(cache_config=SimpleNamespace(device_type='cuda'),
-                                   backend_config=SimpleNamespace(device_type='cuda', eager_mode=True))
-    validate_dflash_runtime_config(cache_config=SimpleNamespace(device_type='cuda'),
-                                   backend_config=SimpleNamespace(device_type='cuda', eager_mode=False))
-
-    with pytest.raises(ValueError, match='requires CUDA'):
-        validate_dflash_runtime_config(cache_config=SimpleNamespace(device_type='ascend'))
+        validate_block_draft_cache_config(SimpleNamespace(enable_prefix_caching=False, quant_policy=8), 'dflash')
 
 
 @pytest.mark.parametrize('model_cls', [Qwen3ForCausalLM, Qwen3_5ForConditionalGeneration])
@@ -556,9 +565,10 @@ def test_dflash_specdecode_builder_preserves_tp(monkeypatch):
 
     def _fake_from_config(**kwargs):
         captured.update(kwargs)
-        return SimpleNamespace(dist_config=kwargs['dist_config'])
+        return SimpleNamespace(dist_config=kwargs['dist_config'],
+                               model_config=SimpleNamespace(hf_config=_draft_config()))
 
-    monkeypatch.setattr('lmdeploy.pytorch.engine.config_builder.SpecDecodeConfig.from_config', _fake_from_config)
+    monkeypatch.setattr('lmdeploy.pytorch.spec_decode.config.SpecDecodeConfig.from_config', _fake_from_config)
 
     cache_config = CacheConfig(
         max_batches=1,
@@ -596,7 +606,8 @@ def test_dflash_target_model_config_uses_ar_spec_not_dllm():
     assert not hasattr(model_config, 'dflash_config')
 
 
-def test_qwen3_dflash_uses_only_resolved_build_context_metadata(monkeypatch):
+@pytest.mark.parametrize('target_hidden_size', [8, None, 'missing'])
+def test_qwen3_dflash_uses_only_resolved_build_context_metadata(monkeypatch, target_hidden_size):
     import lmdeploy.pytorch.models.qwen3_dflash as dflash_model_mod
 
     class FakeAttention(torch.nn.Module):
@@ -612,7 +623,7 @@ def test_qwen3_dflash_uses_only_resolved_build_context_metadata(monkeypatch):
             super().__init__()
             self.self_attn = FakeAttention()
 
-    monkeypatch.setattr(dflash_model_mod, 'DFlashQwen3DecoderLayer', FakeLayer)
+    monkeypatch.setattr(DFlashDraftModel, 'decoder_layer_cls', FakeLayer)
     monkeypatch.setattr(dflash_model_mod, 'build_colwise_linear',
                         lambda in_features, out_features, **kwargs: torch.nn.Linear(in_features, out_features,
                                                                                   bias=False))
@@ -622,10 +633,12 @@ def test_qwen3_dflash_uses_only_resolved_build_context_metadata(monkeypatch):
 
     # Raw checkpoint values deliberately disagree with the resolved metadata.
     hf_config = _draft_config(
-        target_hidden_size=8,
+        target_hidden_size=target_hidden_size,
         rms_norm_eps=1e-6,
         dflash_config=dict(mask_token_id=32001, target_layer_ids=[0]),
     )
+    if target_hidden_size == 'missing':
+        del hf_config.target_hidden_size
     resolved_ctx = BuildModelContext(
         spec_model_ctx=SpecModelBuildContext(target_aux_hidden_state_layers=(1, 6, 11),
                                              speculative_mask_token_id=99))
@@ -644,7 +657,8 @@ def test_qwen3_dflash_uses_only_resolved_build_context_metadata(monkeypatch):
     assert model.target_layer_ids == (1, 6, 11)
     assert model.mask_token_id == 99
     assert model.num_context_features == 3
-    assert model.fc.in_features == 24
+    expected_hidden_size = hf_config.hidden_size if target_hidden_size in (None, 'missing') else target_hidden_size
+    assert model.fc.in_features == expected_hidden_size * 3
 
 
 def test_dflash_module_map_keeps_only_supported_architecture_name():
@@ -737,6 +751,35 @@ def test_dflash_block_proposer_builds_full_context_and_query_inputs():
     assert query_inputs.max_kv_seqlen == 11
     assert query_inputs.sum_kv_seqlen == 18
     assert query_inputs.target_inputs_embeds is None
+
+
+@pytest.mark.parametrize('is_decoding', [False, True])
+def test_dflash_draft_does_not_inherit_target_compact_state(is_decoding):
+    from lmdeploy.pytorch.compact_state import SSMStateMetadata
+
+    proposer = DFlash(SimpleNamespace(mask_token_id=99, target_layer_ids=(1,),
+                                      num_speculative_tokens=3, model_config=None), device='cpu')
+    banks = torch.tensor([[1, 2, 3, 4]])
+    state = SSMStateMetadata(banks, torch.tensor([1]), banks.clone())
+    inputs = ModelInputs(input_ids=torch.tensor([[10, 11, 12, 13]]), seq_length=torch.tensor([4]),
+                         history_lengths=torch.tensor([8]), block_offsets=torch.zeros((1, 4), dtype=torch.int32),
+                         is_decoding=is_decoding, num_ignored_history=torch.zeros(1, dtype=torch.long),
+                         max_q_seqlen=4, max_kv_seqlen=12, sum_kv_seqlen=12,
+                         state_offsets=torch.tensor([1]), ssm_state_meta=state,
+                         ssm_prefill_meta=object() if not is_decoding else None,
+                         ssm_source_state_ids=torch.tensor([-1]))
+    names = ('state_offsets', 'ssm_state_meta', 'ssm_prefill_meta', 'ssm_source_state_ids')
+    original = {name: getattr(inputs, name) for name in names}
+    extra = SimpleNamespace(num_rejected_tokens=torch.tensor([1]),
+                            target_hidden_states=torch.arange(16).view(4, 4))
+    context, hidden, lengths, positions = proposer._prepare_context_materialization(inputs, extra)
+    query = proposer._build_query_inputs(inputs, lengths, torch.tensor([7]), query_start_positions=positions)
+    for draft_inputs in (context, query):
+        assert all(getattr(draft_inputs, name) is None for name in names)
+        assert draft_inputs.block_offsets is inputs.block_offsets
+    assert all(getattr(inputs, name) is value for name, value in original.items())
+    assert torch.equal(state.state_ids, torch.tensor([[1, 2, 3, 4]]))
+    assert hidden is extra.target_hidden_states
 
 
 def test_dflash_block_proposer_metadata_helpers_do_not_call_tensor_item(monkeypatch):
