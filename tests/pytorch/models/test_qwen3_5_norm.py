@@ -85,6 +85,27 @@ def test_offset_weight_norm_loading(model_path, dtype, checkpoint_dtype):
         torch.testing.assert_close(norm.weight, torch.full_like(norm.weight, 0.25), rtol=0, atol=0)
 
 
+@torch.inference_mode()
+def test_gdn_decay_tracks_reloaded_weights():
+    context = BuildModelContext(language_model_only=True)
+    with build_model_context(context):
+        model = Qwen3_5ForConditionalGeneration(_tiny_config(), StepContextManager(context),
+                                                dtype=torch.bfloat16, device='cpu')
+    gdn = model.model.language_model.layers[0].linear_attn
+    prefix = 'model.language_model.layers.0.linear_attn.'
+    for value in (0., 1.):
+        a_log = torch.full_like(gdn.A_log, value)
+        model.load_weights([(prefix + 'A_log', a_log)])
+        decay = gdn.get_A_log_exp()
+        torch.testing.assert_close(decay, -a_log.float().exp())
+        assert gdn.get_A_log_exp() is decay
+
+    dt_bias = torch.zeros_like(gdn.dt_bias)
+    model.load_weights([(prefix + 'dt_bias', dt_bias)])
+    torch.testing.assert_close(gdn.dt_bias, dt_bias)
+    assert gdn.get_A_log_exp() is decay
+
+
 @pytest.mark.parametrize('key', [None, 'sage_decision_attention', 'intern_decision_attention'])
 def test_decision_full_attention_policy(key):
     config = _tiny_config()

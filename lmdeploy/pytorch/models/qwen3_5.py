@@ -514,6 +514,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         tp, rank = get_tp_world_rank()
         loaded_weight = loaded_weight.chunk(tp, dim=0)[rank]
         default_weight_loader(param, loaded_weight)
+        if param is self.A_log:
+            self.A_log_exp = None
 
     def fix_ba_ordering(self, mixed_ba: torch.Tensor):
         """Derives `b` and `a` tensors from `mixed_ba`."""
