@@ -1987,7 +1987,9 @@ class TestDPForwardInputsMaker:
 
             result = await asyncio.wait_for(maker.get(), timeout=1.0)
 
-            assert result is connector_inputs
+            assert result is not connector_inputs
+            assert connector_inputs['inputs'] is None and connector_inputs['extra_inputs'] is None
+            assert connector_inputs['return_logits'] is False
             assert result['inputs'] == 'connector_dummy'
             assert result['extra_inputs'] == 'dummy_extra'
             assert result['return_logits'] is True

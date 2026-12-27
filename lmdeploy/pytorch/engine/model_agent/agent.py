@@ -379,6 +379,12 @@ def _record_forward_input_stream(forward_inputs: Mapping[str, Any], stream: torc
 SwapMap = dict[int, int]
 
 
+def _clear_dummy_cache(agent):
+    maker = getattr(agent, '_inputs_maker', None)
+    if maker is not None:
+        maker.clear_dummy_cache()
+
+
 class BaseModelAgent:
     """Base model agent.
 
@@ -528,6 +534,7 @@ class BaseModelAgent:
     def reset_runtime_state(self):
         """Discard request-local decode and chunk state after sleep cancels
         sessions."""
+        _clear_dummy_cache(self)
         self.step_inputs = self.strategy_factory.build_step_inputs()
         self.ssm_state_cursor = None
         self._prev_chunk_output = None
@@ -543,6 +550,7 @@ class BaseModelAgent:
 
     def set_cache_config(self, cache_config: CacheConfig, spec_cache_config: CacheConfig = None):
         """Set all cache config."""
+        _clear_dummy_cache(self)
         old_transfer = self.cache_config.kv_transfer_config
         new_transfer = cache_config.kv_transfer_config
         if (old_transfer is not None and new_transfer is not None
@@ -563,6 +571,7 @@ class BaseModelAgent:
 
     def set_model_config(self, model_config: ModelConfig, spec_model_config: ModelConfig | None = None):
         """Set model config."""
+        _clear_dummy_cache(self)
         self.model_config = model_config
         self.spec_agent.set_model_config(spec_model_config)
         self.make_dummy_meta = self.inputs_strategy.create_make_dummy_meta(model_config)
@@ -1232,6 +1241,7 @@ class BaseModelAgent:
                 if connector_output is not None:
                     self._push_output(BatchedOutputs.connector_only(connector_output))
                 if is_all_sleeping:
+                    extra_inputs = None
                     self.state.to_sleep.set()
                     await self.state.to_wakeup.wait()
                     self.state.to_wakeup.clear()
@@ -1452,7 +1462,11 @@ class BaseModelAgent:
                         self.stream.wait_event(h2d_transfer.event)
                         _record_forward_input_stream(forward_inputs, self.stream)
 
-                    await self._async_step(**forward_inputs, )
+                    # The step may suspend until wakeup. Don't pin the dummy
+                    # tensors in this frame after the sleep rendezvous.
+                    step = self._async_step(**forward_inputs)
+                    del forward_inputs
+                    await step
                     if forward_event is not None:
                         forward_event.set()
 
@@ -1508,6 +1522,9 @@ class BaseModelAgent:
                 if forward_event is not None:
                     forward_event.clear()
             finally:
+                # The queue and _H2DTransfer own the payload until consumption.
+                # Drop frame references before suspending on the next input.
+                forward_inputs = forward_inputs_cuda = h2d_refs = None
                 self._notify_input_ready()
 
     def start(self, forward_event: asyncio.Event = None):
@@ -2390,6 +2407,7 @@ class BaseModelAgent:
         if self.memdecode_agent is not None:
             raise NotImplementedError('MemDecode sleep/wakeup is not supported yet.')
         self.state.is_sleeping = True
+        _clear_dummy_cache(self)
         self._notify_input_ready()
         if self.dist_config.dp > 1:
             await self.state.to_sleep.wait()
@@ -2451,6 +2469,7 @@ class BaseModelAgent:
         """Wakeup."""
         if self.memdecode_agent is not None:
             raise NotImplementedError('MemDecode sleep/wakeup is not supported yet.')
+        _clear_dummy_cache(self)
         if tags is None:
             tags = ['weights', 'kv_cache']
 

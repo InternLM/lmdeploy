@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -72,6 +73,9 @@ class DPForwardInputsMaker:
     items may be stale across sleep/wakeup.
     """
 
+    _dummy_meta = None
+    _dummy_signature = None
+
     def __init__(self, model_agent: 'BaseModelAgent'):
         self.model_agent = model_agent
         self.dist_ctx = model_agent.dist_ctx
@@ -89,29 +93,58 @@ class DPForwardInputsMaker:
         self._ready_event_future: tuple[Any, asyncio.Future] | None = None
         self._use_ready_event_executor = True
         self._prev_step_real = False
+        self.clear_dummy_cache()
+        model_agent._inputs_maker = self
+
+    def clear_dummy_cache(self):
+        """Release all tensor templates, including speculative draft IDs."""
+        self._dummy_cache = {}
+        self._dummy_meta = None
+        self._dummy_signature = None
 
     def _make_dummy_forward_inputs(self):
-        """Make dummy forward inputs."""
-        is_decoding = self.cache_config.role != EngineRole.Prefill
+        """Reuse read-only tensor storage, never the mutable per-step wrappers."""
+        cache_config = getattr(self.model_agent, 'cache_config', self.cache_config)
+        is_decoding = cache_config.role != EngineRole.Prefill
         dist_config = self.dist_ctx.dist_config
         batch_size = 2 if dist_config.enable_microbatch else 1
-        batch_size = min(self.cache_config.max_batches, batch_size)
-        # KV wakeup can replace the agent metadata after empty initialization.
+        batch_size = min(cache_config.max_batches, batch_size)
         meta = self.model_agent.make_dummy_meta
-        model_inputs = self.inputs_strategy.make_dummy(batch_size,
-                                                       is_decoding,
-                                                       device=self.device,
-                                                       vocab_size=self.model_config.vocab_size,
-                                                       meta=meta)
-        extra_inputs = self.inputs_strategy.make_dummy_extra_inputs(model_inputs, meta=meta)
         return_logits = self.model_agent.spec_agent.is_enabled()
-        forward_inputs = dict(inputs=model_inputs, extra_inputs=extra_inputs, return_logits=return_logits)
-        return forward_inputs
+        key = (id(meta), batch_size, is_decoding, return_logits)
+        # KV wakeup can replace the metadata and build_cache_engine can then
+        # change the compact layout in place. Hold meta itself to pin its id.
+        signature = (getattr(meta, 'use_ssm', None), getattr(meta, 'use_mrope', None),
+                     getattr(meta, 'compact_bank_width', None), getattr(meta, 'compact_auxiliary_runtime', None))
+        sleeping = self._is_sleeping()
+        if self._dummy_meta is not meta or self._dummy_signature != signature:
+            self.clear_dummy_cache()
+        cached = self._dummy_cache.get(key)
+        if cached is None:
+            config = getattr(self.model_agent, 'model_config', self.model_config)
+            inputs = self.inputs_strategy.make_dummy(batch_size,
+                                                      is_decoding,
+                                                      device=self.device,
+                                                      vocab_size=config.vocab_size,
+                                                      meta=meta)
+            extra = self.inputs_strategy.make_dummy_extra_inputs(inputs, meta=meta)
+            if not sleeping:
+                self._dummy_meta = meta
+                self._dummy_signature = signature
+                self._dummy_cache[key] = (inputs, extra)
+        else:
+            inputs, extra = cached
+        # _prepare_dp_v1 assigns dp_meta and enable_microbatch. Speculation
+        # replaces fields on extra, and the background loop pops transfer metadata.
+        return dict(inputs=copy(inputs), extra_inputs=copy(extra), return_logits=return_logits)
 
     def _is_sleeping(self):
         """Whether the model agent is entering sleep."""
         state = getattr(self.model_agent, 'state', None)
-        return bool(getattr(state, 'is_sleeping', False))
+        sleeping = getattr(state, 'is_sleeping', False) is True
+        if sleeping and self._dummy_signature is not None:
+            self.clear_dummy_cache()
+        return sleeping
 
     def _has_pending_real_inputs(self):
         """Whether real inputs are waiting for preprocessing or ready.
@@ -311,7 +344,7 @@ class DPForwardInputsMaker:
         elif forward_inputs['inputs'] is None and forward_inputs['delta'] is None:
             assert forward_inputs['kv_connector_metadata'] is not None
             self._prev_step_real = False
-            forward_inputs.update(self._make_dummy_forward_inputs())
+            forward_inputs = {**forward_inputs, **self._make_dummy_forward_inputs()}
         else:
             inputs = forward_inputs.get('inputs')
             self._prev_step_real = not (inputs is not None and getattr(inputs, 'is_dummy', False))
@@ -327,6 +360,9 @@ class DPForwardInputsMaker:
 
     def close(self):
         """Shut down the background event-synchronization executor if created."""
+        self.clear_dummy_cache()
+        if getattr(self.model_agent, '_inputs_maker', None) is self:
+            self.model_agent._inputs_maker = None
         self._clear_ready_event_future()
         self._use_ready_event_executor = False
         executor = getattr(self, '_ready_event_executor', None)
