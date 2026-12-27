@@ -9,7 +9,25 @@ from lmdeploy.pytorch.disagg.conn.protocol import (
     MigrationProtocol,
     PDHandoff,
 )
-from lmdeploy.pytorch.disagg.schema import validate_pd_peer
+from lmdeploy.pytorch.disagg.schema import execution_schema, validate_pd_peer
+
+
+def test_dflash2_pd_schema_matches_roles_and_rejects_mixed_policies():
+    def schema(adaptive, tp=2, width=7, path='prefill'):
+        def model(name):
+            config = SimpleNamespace(to_dict=lambda: dict(_name_or_path=path, architectures=[name]))
+            return SimpleNamespace(hf_config=config, dtype='bf16')
+
+        cache = SimpleNamespace(block_size=64, kernel_block_size=64, quant_policy=0)
+        spec = SimpleNamespace(method='dflash', model_config=model('DFlash2DraftModel'),
+                               num_speculative_tokens=width, enable_adaptive_verification=adaptive)
+        return execution_schema(model('Glm5NextForConditionalGeneration'), cache, tp, [], [], spec)
+
+    fixed = schema(False)
+    assert fixed == schema(False, path='decode')
+    assert fixed != schema(True)
+    assert fixed != schema(False, tp=1)
+    assert fixed != schema(False, width=6)
 
 
 def test_peer_layout_ignores_capacity_but_requires_semantics():
@@ -87,10 +105,13 @@ def test_engine_info_uses_runtime_attention_tp():
     ([1, 1], [.5, .5], [0.]),
     ([1, 16], [.5, .5], [0.]),
     ([1, 2], [0., 1.], [0.]),
+    ([1, 2], [1e-100, 1.], [0.]),
     ([1, 2], [.9, .9], [0.]),
     ([1, 2], [float('nan'), .5], [0.]),
     ([1, 2], [.5, .5], None),
     ([1, 2], [.5, .5], [float('inf')]),
+    ([1, 2], [.5, .5], [1e100]),
+    ([1, 2], [.5, .5], [float('nan')]),
     ([1, 2], [.5, .5], []),
 ])
 def test_invalid_pd_proposal(ids, probs, features):

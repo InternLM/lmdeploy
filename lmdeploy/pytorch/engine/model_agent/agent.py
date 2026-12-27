@@ -553,9 +553,6 @@ class BaseModelAgent:
                                            misc_config=misc_config,
                                            device=device,
                                            guided_decoding_manager=self.guided_decoding_manager)
-        if cache_config.role == EngineRole.Prefill:
-            # P runs the conditional selector but never profiles or verifies decode batches.
-            self.spec_agent.packed_verification = None
         self.memdecode_agent = build_memdecode_agent(
             memdecode_config,
             backend_config,
@@ -1395,8 +1392,7 @@ class BaseModelAgent:
 
         if (cache_inputs is not None and cache_inputs.pd_first_token_ids is not None
                 and self.need_output and getattr(extra_inputs, 'pd_candidate_ids', None) is not None):
-            extra_inputs.restore_pd(inputs, sampling_inputs.sequence_ids, stopping_criteria,
-                                    self.spec_agent.packed_verification)
+            extra_inputs.restore_pd(inputs, sampling_inputs.sequence_ids, self.spec_agent.packed_verification)
 
         plan = None
         if self.spec_agent.packed_verification is not None:

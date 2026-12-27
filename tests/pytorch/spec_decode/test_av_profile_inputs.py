@@ -207,7 +207,8 @@ def test_mixed_target_uses_global_prefill_and_local_decode_without_graph_padding
     assert not policy.mixed_target and policy.mixed_native is None
 
 
-def test_dp_draft_warmup_prices_mixed_query_separately(monkeypatch):
+@pytest.mark.parametrize('prefill_only', [False, True])
+def test_dp_draft_warmup_prices_mixed_query_separately(monkeypatch, prefill_only):
     from contextlib import nullcontext
 
     from lmdeploy.pytorch.model_inputs import DPMeta
@@ -225,6 +226,7 @@ def test_dp_draft_warmup_prices_mixed_query_separately(monkeypatch):
     cache.cache_config.kernel_block_size = 32
     agent.cache_engine = cache
     agent.specdecode_config = SimpleNamespace(enable_adaptive_verification=True, model_config=cache.model_config)
+    agent.packed_verification = None if prefill_only else PackedVerification(8)
     agent.model_config = SimpleNamespace(vocab_size=4, dtype=torch.float32)
     agent.make_dummy_meta = None
 
@@ -254,6 +256,7 @@ def test_dp_draft_warmup_prices_mixed_query_separately(monkeypatch):
         return {'hidden_states': None, 'ms': 5. if inputs.global_is_decoding() else 9.}
 
     def measure(fn):
+        assert not prefill_only, 'Prefill must not benchmark Decode verification.'
         out = fn()
         return out['ms'] if isinstance(out, dict) else out
 
@@ -263,7 +266,10 @@ def test_dp_draft_warmup_prices_mixed_query_separately(monkeypatch):
     monkeypatch.setattr(packed_verification, 'median_latency', measure)
     agent.warmup(2, SimpleNamespace())
     assert query.global_is_decoding()
-    policy = PackedVerification(8)
+    if prefill_only:
+        assert not hasattr(agent, 'profile_costs')
+        return
+    policy = agent.packed_verification
     owner = SimpleNamespace(spec_agent=agent, cache_config=SimpleNamespace(max_batches=2), need_output=False,
                             dist_config=SimpleNamespace(dp=4, attn_tp=2, ep=8))
     policy.mixed_target[2] = torch.ones(17).numpy()

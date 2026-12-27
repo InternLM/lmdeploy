@@ -1067,8 +1067,7 @@ class EngineLoop:
             # recurrent state is a one-shot input, never an invented checkpoint.
             self.scheduler.block_trie.allocate(seq, token_limit=handoff.valid_token_count)
             seq.state.deactivate()
-            finished = (seq.sampling_param.max_new_tokens <= 1
-                        or handoff.first_token_id in seq.sampling_param.stop_words)
+            finished = handoff.first_token_finishes(seq.sampling_param)
             output = InferOutput(session_id=seq.session_id, resp=seq.resp, finish=finished,
                                  token_ids=seq.generated_ids.copy(), logprobs=handoff.first_token_logprobs,
                                  req_metrics=RequestMetrics(time.time(), seq.engine_events,

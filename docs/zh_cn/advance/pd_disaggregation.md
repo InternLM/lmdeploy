@@ -36,6 +36,42 @@ Decode 不下载、不预处理媒体。若发生抢占需要本地重算，Deco
 并与 Prefill 交接的内容和位置校验后再继续。图片 URL 或路径必须在首次重算之前保持
 可访问且内容不变；base64 图片随请求保留。
 
+## Sage2.1-Flash FP8 与 DFlash2
+
+P 和 D 各用一个 8 卡 Ray 实例。两端使用相同的目标模型、BF16 草稿权重和验证模式。
+并行配置可选 DP4/TP2/EP8 或 DP8/TP1/EP8，两端保持一致。传输使用 Mooncake TE
+和 RDMA，可启用本地前缀缓存。请关闭 Mooncake Store 和 decode checkpoint。
+
+| 验证方式         | 两端的启动选项                              | D 每轮验证的草稿数 |
+| ---------------- | ------------------------------------------- | ------------------ |
+| 固定 K=7         | `--speculative-num-draft-tokens 7`          | 7                  |
+| 自适应验证（AV） | 同上，追加 `--enable-adaptive-verification` | 0 到 7             |
+
+两种模式下，P 都先生成一个确定的首 token，再用它作为锚点提议 7 个草稿。
+只有首 token 计入已生成长度。v4 交接消息携带每个草稿位置的候选 ID 和条件概率，
+使 D 能按 P 实际使用的分布执行拒绝采样。KV 和循环状态经 RDMA 传输。
+
+开启 AV 后，P 还会传递草稿特征。D 使用本地接受率估计器分配验证预算，
+并为目标模型的输出预留一个位置。假设请求最多生成 4 个 token，P 已生成 1 个，
+则 D 首轮最多验证 2 个草稿。如果首 token 已触发停止条件，D 直接完成请求。
+
+在两台机器上分别设置 `ROLE` 为 `Prefill` 和 `Decode`，将 `PORT` 设为各自的起始端口。
+`TARGET` 和 `DRAFT` 指向对应权重目录。以下命令使用固定 K=7。
+
+```bash
+lmdeploy serve api_server "$TARGET" --model-name Sage2.1-Flash --backend pytorch \
+  --server-port "$PORT" --role "$ROLE" --migration-backend Mooncake \
+  --distributed-executor-backend ray --dp 4 --tp 2 --ep 8 --moe-backend deepgemm_mega_moe \
+  --session-len 131072 --max-batch-size 16 --max-prefill-token-num 8192 \
+  --enable-prefix-caching --prefix-cache-state-budget 16 --prefill-save-alignment 1024 \
+  --speculative-algorithm dflash --speculative-draft-model "$DRAFT" \
+  --speculative-num-draft-tokens 7 --enable-abort-handling
+```
+
+切换到 DP8 时，两端同时改用 `--dp 8 --tp 1 --ep 8`。每个 DP rank 暴露一个
+API 端口，请按下文 Router 示例注册所有端口。后续 MTP 示例的 Store 参数仅适用于
+该示例。此 DFlash2 配置已覆盖本地协议和调度测试，跨机 GPU 执行仍待验证。
+
 ## 支持范围
 
 | 项目     | 支持情况                                                                             |

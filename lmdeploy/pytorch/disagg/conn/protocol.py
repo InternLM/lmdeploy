@@ -106,14 +106,17 @@ class PDProposal(BaseModel):
     def validate_for(self, drafts, top_k, vocab_size, adaptive):
         if len(self.candidate_ids) != len(drafts) or len(self.candidate_probs) != len(drafts):
             raise ValueError('PD proposal length mismatch.')
+        # The selector clips log odds before converting to the wire format.
         if adaptive != (self.features is not None) or (adaptive and (
-                len(self.features) != len(drafts) or not all(map(math.isfinite, self.features)))):
+                len(self.features) != len(drafts) or any(not -40 <= x <= 40 for x in self.features))):
             raise ValueError('Invalid PD adaptive features.')
+        # q is restored as float32. A positive JSON number can underflow to zero.
+        min_positive = 2**-149
         for token, ids, probs in zip(drafts, self.candidate_ids, self.candidate_probs):
             if (len(ids) != top_k or len(probs) != top_k or len(set(ids)) != top_k
                     or any(i < 0 or i >= vocab_size for i in ids)
                     or any(not 0 <= p <= 1 for p in probs) or not math.isclose(sum(probs), 1., abs_tol=1e-5)
-                    or token not in ids or probs[ids.index(token)] <= 0):
+                    or token not in ids or probs[ids.index(token)] < min_positive):
                 raise ValueError('Invalid PD conditional proposal.')
 
 
@@ -154,6 +157,10 @@ class PDHandoff(BaseModel):
     state_ids: list[int] = Field(default_factory=list)
     auxiliary_id: int | None = None
     legacy_state_id: int | None = None
+
+    def first_token_finishes(self, sampling_param) -> bool:
+        """Use the same stopping decision for admission and delivery."""
+        return sampling_param.max_new_tokens <= 1 or self.first_token_id in sampling_param.stop_words
 
     def validate_state_layout(self, attn_tp: int, *, compact: bool):
         """Require a complete state description before acquiring transfer

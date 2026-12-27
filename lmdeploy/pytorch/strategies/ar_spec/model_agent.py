@@ -21,6 +21,10 @@ from ..base.model_agent import ExtraInputs, ExtraOutputs, ModelAgentStrategy
 SeqList = list[SchedulerSequence]
 
 
+def _num_appendable(seq: SchedulerSequence) -> int:
+    return 1 if seq.pd_prompt_tokens is not None else seq.sampling_param.max_new_tokens - seq.num_new_tokens
+
+
 @dataclass
 class ARSpecExtraInputs(ExtraInputs):
     """ARSpec extra inputs."""
@@ -36,6 +40,7 @@ class ARSpecExtraInputs(ExtraInputs):
     # Only a PD import carries these tensors through the CPU/device boundary.
     pd_candidate_ids: torch.Tensor | None = None
     pd_candidate_probs: torch.Tensor | None = None
+    pd_remaining: tuple[int, ...] | None = None
     proposal: CandidateProposal | None = None
     # The owner retains confidence with each proposal. The layout only
     # describes this round, and must not survive a merge or reindex.
@@ -58,7 +63,7 @@ class ARSpecExtraInputs(ExtraInputs):
                 f'num_rejected_tokens={self.num_rejected_tokens}, '
                 f'output_token_ids={self.output_token_ids})')
 
-    def restore_pd(self, inputs, sequence_ids, stopping, policy):
+    def restore_pd(self, inputs, sequence_ids, policy):
         """Bind imported q to local request identities before the first budget
         vote."""
         anchors = inputs.input_ids.reshape(len(sequence_ids), -1)[:, 0]
@@ -68,7 +73,9 @@ class ARSpecExtraInputs(ExtraInputs):
         self.pd_candidate_ids = self.pd_candidate_probs = None
         if policy is not None:
             predicted = policy.estimator.predict(self.draft_features)
-            self.draft_confidence = DraftConfidence.publish(predicted, stopping.num_appendable_ids, policy.step)
+            remaining = torch.tensor(self.pd_remaining, device='cpu')
+            self.draft_confidence = DraftConfidence.publish(predicted, remaining, policy.step)
+            self.pd_remaining = None
 
     def broadcast(self, src: int, group, async_op=False):
         # Gloo does not guarantee that waiting for the final collective
@@ -242,9 +249,7 @@ class ARSpecModelAgentStrategy(ModelAgentStrategy):
 
     def make_stopping_criteria(self, seqs: SeqList) -> ARSpecStoppingCriteria:
         """Create stopping criteria."""
-        num_appendable = [1 if seq.pd_prompt_tokens is not None else
-                          seq.sampling_param.max_new_tokens - seq.num_new_tokens for seq in seqs]
-        num_appendable = torch.tensor(num_appendable)
+        num_appendable = torch.tensor([_num_appendable(seq) for seq in seqs])
         return ARSpecStoppingCriteria(num_appendable_ids=num_appendable)
 
     def make_extra_inputs(self, seqs: 'SeqList', model_inputs: 'ModelInputs') -> ExtraInputs:
@@ -253,12 +258,19 @@ class ARSpecModelAgentStrategy(ModelAgentStrategy):
             tokens = model_inputs.input_ids.reshape(len(seqs), self.num_spec_tokens + 1)
             extra = ARSpecExtraInputs(output_draft_token_ids=tokens[:, 1:].contiguous(),
                                       num_rejected_tokens=torch.zeros(len(seqs), dtype=torch.long))
-            if getattr(seqs[0], 'pd_proposal', None) is not None:
-                rows = [seq.pd_proposal for seq in seqs]
+            rows = [getattr(seq, 'pd_proposal', None) for seq in seqs]
+            if any(row is not None for row in rows):
+                if any(row is None for row in rows):
+                    raise ValueError('Missing PD proposal in DFlash2 batch.')
+                adaptive = rows[0].features is not None
+                if any((row.features is not None) != adaptive for row in rows):
+                    raise ValueError('Mixed PD verification modes in DFlash2 batch.')
                 extra.pd_candidate_ids = torch.tensor([row.candidate_ids for row in rows], dtype=torch.long)
                 extra.pd_candidate_probs = torch.tensor([row.candidate_probs for row in rows], dtype=torch.float32)
-                if rows[0].features is not None:
+                if adaptive:
                     extra.draft_features = torch.tensor([row.features for row in rows], dtype=torch.float32)
+                    # A tuple stays on the host when the batch moves to the model device.
+                    extra.pd_remaining = tuple(_num_appendable(seq) for seq in seqs)
             return extra
         return ARSpecExtraInputs()
 

@@ -231,7 +231,9 @@ class DraftConfidence:
 
     @classmethod
     def publish(cls, predicted, remaining, step, last=None):
-        prior = torch.ones_like(predicted) if last is None else last.current
+        # PD knows the initial cap on the host. Keep that first prior on the
+        # same device as the cap to avoid waiting for a device-to-host copy.
+        prior = torch.ones_like(predicted, device=remaining.device) if last is None else last.current
         staged = cls.stage(prior, remaining, step)
         return cls(predicted, *staged)
 

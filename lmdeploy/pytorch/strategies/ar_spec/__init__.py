@@ -54,7 +54,8 @@ class ARSpecStrategyFactory(StrategyFactoryBase):
         from .engine import ARSpecEngineStrategy
         return ARSpecEngineStrategy(cache_config=cache_config,
                                     scheduler_config=scheduler_config,
-                                    num_spec_tokens=self.specdecode_config.num_speculative_tokens)
+                                    num_spec_tokens=self.specdecode_config.num_speculative_tokens,
+                                    draft_uses_anchor=self.specdecode_config.method == 'dflash')
 
     def build_sequence_strategy(self) -> SequenceStrategy:
         from .sequence import ARSpecSequenceStrategy

@@ -16,6 +16,7 @@ from lmdeploy.utils import get_logger
 
 from ..backends import get_backend
 from ..config import BackendConfig, CacheConfig, MiscConfig, ModelConfig, SpecDecodeConfig
+from ..disagg.config import EngineRole
 from ..distributed import DistContext, get_dist_manager
 from ..engine.cache_engine import CacheEngine
 from ..engine.cache_engine.collector import collect_block_cache_requests
@@ -134,7 +135,8 @@ class SpecModelAgent(BaseSpecModelAgent):
         self.rejection_sampler = RejectionSampler(backend_config.device_type)
         self.proposer = build_specdecode_proposer(specdecode_config, device=device)
         self.proposer.model_loader_extra_config = backend_config.model_loader_extra_config
-        if specdecode_config.enable_adaptive_verification:
+        # P still computes selector features for D, but never verifies a proposal.
+        if specdecode_config.enable_adaptive_verification and self.cache_config.role != EngineRole.Prefill:
             self.packed_verification = PackedVerification(self.num_spec_tokens + 1)
         self.proposer.guided_helper = self.guided_helper
 
@@ -202,10 +204,11 @@ class SpecModelAgent(BaseSpecModelAgent):
             if hasattr(self.proposer.model, 'select_proposal'):
                 from lmdeploy.pytorch.distributed import get_tp_world_rank
                 if get_tp_world_rank('attn')[1] == 0:
-                    # Reserve dense verification scratch before cache-memory profiling.
-                    self._draft_probs_scratch = torch.empty(
-                        self.cache_config.max_batches, self.num_spec_tokens, self.model_config.vocab_size,
-                        dtype=torch.float32, device=self.device)
+                    if self.cache_config.role != EngineRole.Prefill:
+                        # Reserve dense verification scratch before cache-memory profiling.
+                        self._draft_probs_scratch = torch.empty(
+                            self.cache_config.max_batches, self.num_spec_tokens, self.model_config.vocab_size,
+                            dtype=torch.float32, device=self.device)
                     if not self.backend_config.eager_mode:
                         from lmdeploy.pytorch.backends.cuda.graph_runner.runner import _get_capture_batch_size_impl
                         from lmdeploy.pytorch.models.qwen3_dflash2 import DFlash2SelectorGraph
@@ -709,7 +712,7 @@ class SpecModelAgent(BaseSpecModelAgent):
         """Resolve draft shapes without executing any model or collective."""
         with self.draft_context():
             sizes = sorted(self.proposer.model.get_capture_batch_sizes(), reverse=True)
-            if not sizes and self.specdecode_config.enable_adaptive_verification:
+            if not sizes and self.packed_verification is not None:
                 sizes = sorted({1, max_batches}, reverse=True)
             get_plan = getattr(self.proposer, 'get_warmup_plan', None)
             cache_engine = getattr(self, 'cache_engine', None)
@@ -724,7 +727,7 @@ class SpecModelAgent(BaseSpecModelAgent):
             if dist_config.dp > 1:
                 dist.barrier(group=self.draft_dist_ctx.cpu_group)
 
-            adaptive = self.specdecode_config.enable_adaptive_verification
+            adaptive = self.packed_verification is not None
             if plan is None:
                 plan = self.get_warmup_plan(max_batches, target_model_config)
             capture_batch_sizes, warmup_plan = plan

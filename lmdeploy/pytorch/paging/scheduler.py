@@ -333,7 +333,12 @@ class Scheduler:
                 continue
             # Reserve the target verification and draft tail before pinning a
             # receive, so a full prompt cannot strand D without decode space.
-            prealloc_size = 2 * len(handoff.draft_token_ids) + 1 if handoff is not None else 0
+            prealloc_size = 0
+            if handoff is not None and not handoff.first_token_finishes(seq.sampling_param):
+                k = len(handoff.draft_token_ids)
+                # After full acceptance, DFlash2 writes a second anchor with its K masks.
+                draft_width = k + 1 if handoff.proposal is not None else k
+                prealloc_size = (k + 1) + draft_width
             prefix_match = None
             if self.block_trie.enabled:
                 prefix_match = _TentativePrefixMatch(
