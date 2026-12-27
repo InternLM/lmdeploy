@@ -149,22 +149,36 @@ def _prefill_meta(q_lens, starts, slots, floors=None, device='cpu'):
 def test_paged_prefill_policy_cpu(monkeypatch):
     monkeypatch.delenv('LMDEPLOY_V41_PAGED_PREFILL_MLA', raising=False)
     monkeypatch.delenv('LMDEPLOY_V41_PAGED_PREFILL_MIN_KV', raising=False)
+    monkeypatch.delenv('LMDEPLOY_V41_PAGED_PREFILL_MIN_RATIO', raising=False)
     runner = V41AttentionRunner(compress_ratio=2)
     q = SimpleNamespace(is_cuda=True)
     index = object()
-    meta = SimpleNamespace(max_kv_seqlen=1023, block_offsets=torch.empty(1, 1))
+    meta = SimpleNamespace(max_kv_seqlen=4095, sum_kv_seqlen=4095, sum_q_seqlen=32, block_offsets=torch.empty(1, 1))
     assert not runner._should_use_paged_prefill(meta, q, index)
     # Resolving the normal flatten function on a short step must not pin the fallback.
     assert callable(runner._flatten_v4_kv)
-    meta.max_kv_seqlen = 1024
+    # High KV/Q ratio (4096 // 2 = 2048 >= 48 * 32 = 1536) enables paged prefill.
+    meta.max_kv_seqlen = 4096
+    meta.sum_kv_seqlen = 4096
+    assert runner._should_use_paged_prefill(meta, q, index)
+    # Full 8K chunk (8192 // 2 = 4096 < 48 * 8192) stays on flash_mla_sparse_fwd.
+    meta.max_kv_seqlen = 8192
+    meta.sum_kv_seqlen = 8192
+    meta.sum_q_seqlen = 8192
+    assert not runner._should_use_paged_prefill(meta, q, index)
+    # 125K YOCO tail (128K // 2 = 64K >= 48 * 128) uses paged prefill.
+    meta.max_kv_seqlen = 128000
+    meta.sum_kv_seqlen = 128000
+    meta.sum_q_seqlen = 128
     assert runner._should_use_paged_prefill(meta, q, index)
     for mode in ('0', 'FALSE', 'off', ' no '):
         monkeypatch.setenv('LMDEPLOY_V41_PAGED_PREFILL_MLA', mode)
         assert not runner._should_use_paged_prefill(meta, q, index)
     monkeypatch.setenv('LMDEPLOY_V41_PAGED_PREFILL_MLA', '1')
-    monkeypatch.setenv('LMDEPLOY_V41_PAGED_PREFILL_MIN_KV', '2048')
+    monkeypatch.setenv('LMDEPLOY_V41_PAGED_PREFILL_MIN_KV', '200000')
     assert not runner._should_use_paged_prefill(meta, q, index)
-    meta.max_kv_seqlen = 2048
+    meta.max_kv_seqlen = 200000
+    meta.sum_kv_seqlen = 200000
     assert runner._should_use_paged_prefill(meta, q, index)
     assert not runner._should_use_paged_prefill(meta, torch.empty(1), index)
     assert not runner._should_use_paged_prefill(meta, q, None)
@@ -352,6 +366,7 @@ def test_paged_prefill_vs_flatten_cuda(monkeypatch, ratio, heads, with_floor):
     torch.manual_seed(300 + ratio + heads)
     monkeypatch.setenv('LMDEPLOY_V41_PAGED_PREFILL_MLA', '1')
     monkeypatch.setenv('LMDEPLOY_V41_PAGED_PREFILL_MIN_KV', '1024')
+    monkeypatch.setenv('LMDEPLOY_V41_PAGED_PREFILL_MIN_RATIO', '0')
     monkeypatch.setenv('LMDEPLOY_V41_UNPADDED_MLA', 'force')
     q_lens = [7, 128, 17, 3]
     starts = [0, 1031, 259, 0]

@@ -5220,7 +5220,16 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             return None
         # The static metadata uses the bucket capacity for dispatch, even if the
         # live prompt is shorter. Never reuse a graph across a dispatch change.
-        paged = V41AttentionRunner.paged_prefill_enabled(bucket.kv if bucket else v41_meta.max_kv_seqlen)
+        if bucket is not None:
+            paged = V41AttentionRunner.paged_prefill_enabled(
+                bucket.kv, bucket.q, compress_ratio=1,
+                sum_kv_seqlen=bucket.kv + (V41_BLOCK_SIZE if bucket.dummy else 0),
+            )
+        else:
+            paged = V41AttentionRunner.paged_prefill_enabled(
+                v41_meta.max_kv_seqlen, v41_meta.sum_q_seqlen or h.size(1),
+                compress_ratio=1, sum_kv_seqlen=v41_meta.sum_kv_seqlen,
+            )
         if bucket is not None:
             return ('bucket', cut, bucket, tuple(h.shape[2:]), h.dtype,
                     tuple(shared_state.main_kv.shape), shared_state.main_kv.dtype,

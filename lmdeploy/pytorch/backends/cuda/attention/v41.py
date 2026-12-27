@@ -1402,18 +1402,47 @@ class V41AttentionRunner:
         return output[:, 0, :orig_heads].unsqueeze(0).contiguous()
 
     @staticmethod
-    def paged_prefill_enabled(max_kv_seqlen: int | None) -> bool:
-        """Host-only dispatch policy shared with the replay-tail graph key."""
+    def paged_prefill_enabled(
+        max_kv_seqlen: int | None,
+        total_tokens: int | None = None,
+        *,
+        compress_ratio: int = 1,
+        sum_kv_seqlen: int | None = None,
+    ) -> bool:
+        """Host-only Pareto dispatch policy shared with the replay-tail graph key.
+
+        H200 measurements show paged FP8 ``flash_mla_with_kvcache`` beats
+        ``flatten_v4_kv + flash_mla_sparse_fwd`` by 1.1x-2.41x when compressed
+        entries per query token ``(sum_kv // ratio) / total_tokens >= 48``
+        (e.g., YOCO L20..39 128-tok replay tails and 125K AgentX mixed chunks),
+        while full 2K-8K prefill chunks stay faster on ``flash_mla_sparse_fwd``.
+        """
         mode = os.getenv('LMDEPLOY_V41_PAGED_PREFILL_MLA', '1').strip().lower()
         if mode in ('0', 'false', 'off', 'no'):
             return False
-        min_kv = int(os.getenv('LMDEPLOY_V41_PAGED_PREFILL_MIN_KV', '1024'))
-        return (max_kv_seqlen or 0) >= min_kv
+        min_kv = int(os.getenv('LMDEPLOY_V41_PAGED_PREFILL_MIN_KV', '4096'))
+        if (max_kv_seqlen or 0) < min_kv:
+            return False
+        if min_kv <= 0 or total_tokens is None or total_tokens <= 0:
+            return True
+        min_ratio = int(os.getenv('LMDEPLOY_V41_PAGED_PREFILL_MIN_RATIO', '48'))
+        if min_ratio <= 0:
+            return True
+        kv_total = sum_kv_seqlen if sum_kv_seqlen is not None else (max_kv_seqlen or 0)
+        comp_entries = kv_total // max(compress_ratio, 1)
+        return comp_entries >= min_ratio * total_tokens
 
     def _should_use_paged_prefill(self, meta, q_3d, index_out) -> bool:
+        total_tokens = q_3d.size(0) if hasattr(q_3d, 'size') else getattr(meta, 'sum_q_seqlen', None)
         return (self.compress_ratio > 0 and index_out is not None and not self.deterministic
                 and q_3d.is_cuda and self.head_dim == 512 and self._flatten_v4_kv_fn is None
-                and meta.block_offsets.size(1) > 0 and self.paged_prefill_enabled(meta.max_kv_seqlen))
+                and meta.block_offsets.size(1) > 0
+                and self.paged_prefill_enabled(
+                    meta.max_kv_seqlen,
+                    total_tokens,
+                    compress_ratio=self.compress_ratio,
+                    sum_kv_seqlen=getattr(meta, 'sum_kv_seqlen', None),
+                ))
 
     def _get_prefill_swa(self, meta: V41AttentionMetadata, slot: torch.Tensor) -> _V41PrefillSwaMeta:
         if meta.prefill_swa is not None:
