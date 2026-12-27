@@ -1683,7 +1683,71 @@ def _two_rank_dp_and_consensus_worker(rank: int, rendezvous: str, ckpt_dir: str,
             torch.cuda.set_device(0)
         w_name, s_name = V41Engram.embed_tensor_names(1)
 
-        if mode == 'dp_shared_and_sleep2':
+        if mode == 'identity_mismatch':
+            os.environ['LMDEPLOY_V41_ENGRAM_FROZEN'] = '0'
+            layout = EngramLayout(3, (1,), (128,), (((32, 32), (32, 32)),), 2, 64)
+            mod = V41Engram(1, 0, layout, 32, 4, dtype=torch.bfloat16, device='cpu', placement='cpu')
+            mod.load_embed_from_source(ckpt_dir, device='cpu', shm_dir=shm_dir)
+            key = mod.store._persistent_cache_key
+            before = mod.store.weight.clone()
+            for case in ('layer', 'name', 'tx', 'prior'):
+                mod.layer_id = 14 if case == 'layer' and rank else 1
+                name = s_name if case == 'name' and rank else w_name
+                data = torch.zeros_like(mod.store.scale if name == s_name else mod.store.weight)
+                try:
+                    mod.load_online_embed_tensor(
+                        name, data, tx_id=1 + int(case == 'tx' and rank),
+                        prior_error='regular load failed' if case == 'prior' and rank else None)
+                except RuntimeError as exc:
+                    assert ('regular load failed' if case == 'prior' else 'identity mismatch') in str(exc)
+                else:
+                    raise AssertionError('mismatched Engram update accepted')
+                assert torch.equal(before, mod.store.weight)
+                assert key in _PERSISTENT_CPU_SHM_CACHE and not mod.store._mutated_online
+            mod.on_release()
+            out_q.put({'rank': rank, 'ok': True})
+
+        elif mode in ('unlink_failure', 'asymmetric_allocation'):
+            from contextlib import ExitStack
+
+            from lmdeploy.pytorch.models.deepseek_v41 import engram_loader as loader
+
+            opened = []
+            original_open = loader._open_shared_shm
+            original_unlink = os.unlink
+
+            def allocate(*args, **kwargs):
+                if rank == 0:
+                    raise OSError('asymmetric space failure')
+                handle = original_open(*args, **kwargs)
+                opened.append(handle)
+                return handle
+
+            def unlink(path, *args, **kwargs):
+                if 'lmdeploy_v41_engram_' in str(path) and rank == 0:
+                    original_unlink(path)
+                    raise PermissionError('unlink error')
+                return original_unlink(path, *args, **kwargs)
+
+            with ExitStack() as stack:
+                if mode == 'asymmetric_allocation':
+                    stack.enter_context(patch.object(loader, 'get_local_host_cpu_group', return_value=None))
+                    stack.enter_context(patch.object(loader, '_open_shared_shm', side_effect=allocate))
+                else:
+                    stack.enter_context(patch.object(os, 'unlink', side_effect=unlink))
+                read = stack.enter_context(patch.object(loader, '_stream_ranges_into_cpu'))
+                try:
+                    load_engram_weights(ckpt_dir, w_name, s_name, 128, 64, device='cpu', shm_dir=shm_dir)
+                except (OSError, RuntimeError) as exc:
+                    assert any(x in str(exc) for x in ('unlink', 'asymmetric', 'shm allocation'))
+                else:
+                    raise AssertionError('peer allocation failure ignored')
+                read.assert_not_called()
+                if mode == 'asymmetric_allocation' and rank == 1:
+                    assert len(opened) == 1 and not opened[0].is_alive
+            out_q.put({'rank': rank, 'ok': True})
+
+        elif mode == 'dp_shared_and_sleep2':
             # Simulate DP2+EP2 where attn_tp=1 -> tp_group=None; intra-node Gloo group still shares 1 shm.
             row_ranges: list[tuple[int, int]] = []
             from lmdeploy.pytorch.models.deepseek_v41 import engram_loader as el_mod
@@ -1983,6 +2047,9 @@ def _two_rank_dp_and_consensus_worker(rank: int, rendezvous: str, ckpt_dir: str,
 @pytest.mark.parametrize(
     'mode',
     [
+        'identity_mismatch',
+        'unlink_failure',
+        'asymmetric_allocation',
         'dp_shared_and_sleep2',
         'uva_consensus_fallback',
         'statvfs_broadcast_error',
@@ -2659,3 +2726,81 @@ def test_side_stream_wkv_prefetch_and_graph_reload(tmp_path, monkeypatch, use_uv
     finally:
         for layer in layers:
             layer.engram.on_release()
+
+
+@pytest.mark.parametrize('err', ['ENOSPC', 'EOPNOTSUPP', 'EINVAL', 'ENOSYS'])
+def test_shm_fallocate_errors(tmp_path, monkeypatch, err):
+    import errno
+    import os
+
+    from lmdeploy.pytorch.models.deepseek_v41.engram_loader import _open_shared_shm
+
+    def fail(fd, offset, size):
+        assert os.fstat(fd).st_size == size == 4096 and offset == 0
+        raise OSError(getattr(errno, err), err)
+
+    monkeypatch.setattr(os, 'posix_fallocate', fail, raising=False)
+    if err == 'ENOSPC':
+        with pytest.raises(OSError, match=err):
+            _open_shared_shm(str(tmp_path), 'table', 4096, None, 0, 1)
+    else:
+        h = _open_shared_shm(str(tmp_path), 'table', 4096, None, 0, 1)
+        assert h.is_alive
+        h.close()
+    assert not list(tmp_path.iterdir())
+
+
+def test_dma_scratch_exclusive_lease(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from lmdeploy.pytorch.models.deepseek_v41.engram import EngramTableStore
+
+    store = EngramTableStore(8, 64)
+    started, release, waiting = threading.Event(), threading.Event(), threading.Event()
+    store._pin_w = torch.ones(1)
+
+    def lookup(ids, dtype):
+        assert store._dma_lock.locked()
+        started.set()
+        assert release.wait(5)
+        assert store._pin_w is not None
+
+    def clear():
+        waiting.set()
+        store.clear_scratch()
+
+    monkeypatch.setattr(store, '_lookup_dma_locked', lookup)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(store._lookup_dma_dedup, None, None)
+        assert started.wait(5)
+        second = pool.submit(clear)
+        assert waiting.wait(5)
+        try:
+            assert not second.done()
+        finally:
+            release.set()
+        first.result()
+        second.result()
+    assert store._pin_w is None
+
+
+def test_peer_identity_mismatch_before_allocation(monkeypatch):
+    from lmdeploy.pytorch.models.deepseek_v41 import engram as mod
+
+    monkeypatch.setenv('LMDEPLOY_V41_ENGRAM_FROZEN', '0')
+    layout = EngramLayout(3, (1,), (128,), (((32, 32), (32, 32)),), 2, 64)
+    eng = V41Engram(1, 0, layout, 32, 4, dtype=torch.bfloat16, device='cpu', placement='gpu')
+    eng._peer_gpu_group = eng._peer_cpu_group = object()
+    monkeypatch.setattr(mod, 'unwrap_dist_group', lambda pg, **kw: (pg, 2, 0))
+    monkeypatch.setattr(mod, '_check_cuda_free_memory', lambda *a: None)
+
+    def vote(output, item, group):
+        ok, msg, ident = item
+        assert ok and msg is None and ident == (17, 1, 'layers.1.engram.embed.weight', True)
+        output[:] = [item, (True, None, (17, 14, 'layers.14.engram.embed.weight', True))]
+
+    monkeypatch.setattr(torch.distributed, 'all_gather_object', vote)
+    with pytest.raises(RuntimeError, match='identity mismatch'):
+        eng.load_online_embed_tensor('layers.1.engram.embed.weight', torch.zeros(128, 64, dtype=torch.uint8), tx_id=17)
+    assert eng.store.weight is None and not eng.store._mutated_online

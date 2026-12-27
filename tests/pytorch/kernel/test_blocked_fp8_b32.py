@@ -1200,3 +1200,21 @@ def test_cute_wo_a_grouped_fp8_bmm_parity_and_cudagraph():
         graph.replay()
         torch.cuda.synchronize()
         assert torch.equal(y_graph, y_eager)
+
+
+@pytest.mark.skipif(not _has_sm90_plus(), reason='Requires Hopper FP8')
+def test_experimental_b32_eager_vs_capture(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda.blockedf8_modules import Block32BF16DequantLinearBlockedF8Impl
+
+    monkeypatch.setenv('LMDEPLOY_V41_B32_FP8_MIN_TOKENS', '128')
+    impl = Block32BF16DequantLinearBlockedF8Impl(256, 128, 32)
+    dense, w, _, scale = _make_block_fp8_weight(128, 256, seed=41)
+    x = torch.randn(257, 256, dtype=torch.bfloat16, device='cuda')
+    impl.update_weights(w, scale)
+    eager = impl._gemm(x, w, scale)
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.cuda, 'is_current_stream_capturing', lambda: True)
+        captured = impl._gemm(x, w, scale)
+    assert torch.equal(captured, torch.nn.functional.linear(x, dense.bfloat16()))
+    assert not torch.equal(eager, captured)
+    assert (eager.float() - captured.float()).norm() / captured.float().norm() < .05

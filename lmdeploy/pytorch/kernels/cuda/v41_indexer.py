@@ -138,25 +138,21 @@ def warmup_v41_indexer_prefill(device: torch.device, num_heads: int = 32) -> Non
         logging.getLogger(__name__).warning('DeepGEMM prefill MQA warmup skipped (%s)', exc)
 
 
-def _get_indexer_tp_shard_group() -> tuple[int, int, dist.ProcessGroup | None]:
-    """Return ``(tp_world, tp_rank, gpu_group)`` for attention TP row sharding."""
-    raw = os.environ.get(_INDEX_TP_SHARD_ENV)
-    if raw is not None and raw.strip().lower() in _FALSE_VALUES:
+def _get_indexer_tp_shard_group(allowed: bool | None = None) -> tuple[int, int, dist.ProcessGroup | None]:
+    """Honor the TP-wide decision once negotiated. Never silently drop a participating rank."""
+    if allowed is False or (allowed is None and os.getenv(_INDEX_TP_SHARD_ENV, '1').strip().lower() in _FALSE_VALUES):
         return 1, 0, None
     if not dist.is_available() or not dist.is_initialized():
         return 1, 0, None
-    try:
-        from lmdeploy.pytorch.distributed import get_tp_group, get_tp_world_rank
+    from lmdeploy.pytorch.distributed import get_tp_group, get_tp_world_rank
 
-        tp_world, tp_rank = get_tp_world_rank('attn')
-        if tp_world <= 1:
-            return 1, 0, None
-        tp_group = get_tp_group('gpu', 'attn')
-        if tp_group is None:
-            return 1, 0, None
-        return int(tp_world), int(tp_rank), tp_group
-    except Exception:
+    tp_world, tp_rank = get_tp_world_rank('attn')
+    if tp_world <= 1:
         return 1, 0, None
+    group = get_tp_group('gpu', 'attn')
+    if group is None:
+        raise RuntimeError('Missing attention process group for V4.1 Indexer TP sharding')
+    return int(tp_world), int(tp_rank), group
 
 
 def _all_gather_interleaved_rows(
@@ -658,6 +654,12 @@ class V41IndexerRunner:
         self.candidate_block_size = candidate_block_size
         self.max_score_bytes = max_score_bytes
         self.deterministic = bool(deterministic)
+        self._tp_shard_allowed: bool | None = None
+
+    def _tp_spec(self):
+        if self._tp_shard_allowed is None:
+            return _get_indexer_tp_shard_group()
+        return _get_indexer_tp_shard_group(self._tp_shard_allowed)
 
     def _scoring_paths(self, meta, total_tokens, device, max_k, entries_per_block, cand_width):
         candidate = (
@@ -687,7 +689,7 @@ class V41IndexerRunner:
         if not any(self._scoring_paths(meta, total_tokens, device, score.max_k_seqlen,
                                        score.entries_per_block, width)):
             return None
-        spec = _get_indexer_tp_shard_group()
+        spec = self._tp_spec()
         return spec if spec[0] > 1 and spec[2] is not None else None
 
     def _score_chunk_triton(
@@ -833,9 +835,9 @@ class V41IndexerRunner:
         is_single_decode = meta.is_decoding and (meta.max_q_seqlen is None or meta.max_q_seqlen == 1)
 
         tp_world, tp_rank, tp_group = (1, 0, None)
-        if (not meta.is_decoding and total_tokens >= V41_INDEX_TP_SHARD_MIN_TOKENS
+        if (not self.deterministic and not meta.is_decoding and total_tokens >= V41_INDEX_TP_SHARD_MIN_TOKENS
                 and not (device.type == 'cuda' and torch.cuda.is_current_stream_capturing())):
-            tp_world, tp_rank, tp_group = _get_indexer_tp_shard_group()
+            tp_world, tp_rank, tp_group = self._tp_spec()
 
         cand_width = cand_2d.size(1) * self.candidate_block_size if cand_2d is not None else 0
         prefill_shared = getattr(meta, 'prefill_shared', None)

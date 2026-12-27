@@ -476,8 +476,13 @@ def v41_dual_route_layouts(
     num_experts: int,
     block_a: int,
     block_b: int,
+    *,
+    deterministic: bool = False,
 ) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     """Compute block-aligned indexed-MoE layouts for W13 (``block_a``) and W2 (``block_b``).
+
+    Slot order is stable for the single-CTA path (n <= 4096). For larger n,
+    deterministic=True selects a composite (expert, slot) sort instead of atomic scatter.
 
     Dispatches across three zero-sync CUDA-graph-safe paths:
     1. Fused C++ CUDA block alignment (``try_moe_align_block_size_cuda``: 1-CTA
@@ -500,7 +505,8 @@ def v41_dual_route_layouts(
         return (empty_i, empty_i, zero_c), (empty_i, empty_i, zero_c)
 
     dual = block_a != block_b
-    cuda_res = try_moe_align_block_size_cuda(flat, num_experts, block_a, block_b)
+    cuda_res = (None if deterministic and n > 4096 else
+                try_moe_align_block_size_cuda(flat, num_experts, block_a, block_b))
     if cuda_res is not None:
         return cuda_res
 
@@ -543,9 +549,11 @@ def v41_route_layout(
     topk_ids: torch.Tensor,
     num_experts: int,
     block_size: int,
+    *,
+    deterministic: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute a single block-aligned indexed-MoE layout ``(sorted_ids, expert_ids, num_tokens_padded)``."""
-    a, _ = v41_dual_route_layouts(topk_ids, num_experts, block_size, block_size)
+    a, _ = v41_dual_route_layouts(topk_ids, num_experts, block_size, block_size, deterministic=deterministic)
     return a
 
 

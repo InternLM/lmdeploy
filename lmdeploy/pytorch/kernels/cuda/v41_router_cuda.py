@@ -55,6 +55,7 @@ _CUDA_SRC = r"""
 #include <torch/extension.h>
 #include <cmath>
 #include <cstdint>
+#include <climits>
 
 namespace {
 
@@ -640,6 +641,9 @@ void moe_align_block_size(
               "num_experts must be in [1, 512], got ", num_experts);
   TORCH_CHECK(block_a >= 1 && block_b >= 1, "block sizes must be >= 1");
 
+  TORCH_CHECK(topk_ids.numel() <= INT_MAX && sorted_ids_a.numel() <= INT_MAX &&
+              expert_ids_a.numel() <= INT_MAX && sorted_ids_b.numel() <= INT_MAX &&
+              expert_ids_b.numel() <= INT_MAX, "MoE alignment exceeds INT_MAX slots or block capacity");
   const int n = static_cast<int>(topk_ids.numel());
   if (n == 0) return;
 
@@ -1122,7 +1126,7 @@ def try_weighted_sum_cuda(x, w, ids, shared, out, num_experts) -> bool:
     sh = out if shared is None else shared
     if (not x.is_cuda or k != 6 or not 128 <= t <= 65535 or not h or h % 1024
             or x.numel() // 8 >= 2**31 or w.shape != (t, k) or ids.shape != (t, k)
-            or out.shape != (t, h) or w.dtype != torch.float32 or ids.dtype != torch.int32
+            or out.shape != (t, h) or sh.shape != (t, h) or w.dtype != torch.float32 or ids.dtype != torch.int32
             or any(a.dtype != torch.bfloat16 or a.data_ptr() % 16 for a in (x, out, sh))
             or any(a.device != x.device or not a.is_contiguous() for a in (x, w, ids, out, sh))):
         return False
@@ -1139,12 +1143,14 @@ def try_moe_align_block_size_cuda(
     block_a: int,
     block_b: int,
 ) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None:
-    """Run fused CUDA MoE block alignment for single or dual block sizes, else return None."""
+    """Single CTA preserves slot order through 4096 slots. Larger atomic scatters are unordered."""
     if not topk_flat.is_cuda or topk_flat.dtype != torch.int32 or not topk_flat.is_contiguous():
         return None
     if num_experts <= 0 or num_experts > _MAX_EXPERTS or block_a <= 0 or block_b <= 0:
         return None
     n = topk_flat.numel()
+    if n > 2**31 - 1 or any((min(n, num_experts) + n // b) * b > 2**31 - 1 for b in (block_a, block_b)):
+        raise ValueError('MoE alignment exceeds INT_MAX capacity')
     if n == 0:
         empty_i = torch.empty((0,), dtype=torch.int32, device=topk_flat.device)
         zero_c = torch.zeros((1,), dtype=torch.int32, device=topk_flat.device)

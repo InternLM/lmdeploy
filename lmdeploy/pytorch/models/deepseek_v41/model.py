@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 import os
 import re
 from collections.abc import Iterable, Mapping
@@ -138,7 +139,7 @@ _STACKED_SHARED_EXPERT_MAPPING = (
 _V41_CUDAGRAPH_MIN_BLOCK_BUCKET = 256
 _DENSE_FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _V41_WO_A_FP8_DEFAULT_MAX_TOKENS = 24
-_V41_REPLAY_TAIL_GRAPH_MAX_ENTRIES = 24
+_V41_REPLAY_TAIL_GRAPH_MAX_ENTRIES = 32
 _V41_REPLAY_TAIL_GRAPH_MAX_KV_SEQLEN = 65536
 # Candidate-only WGMMA is selected at >=32768, not >32768.
 _V41_REPLAY_KV_BUCKETS = (512, 2048, 4096, 8704, 16384, 32767, 33280, 65536)
@@ -324,6 +325,51 @@ def _apply_rotary_single_inplace(
             apply_rotary(x_3d, dummy_k, cos, sin, inplace=True, complex_mode=True)
             return
     apply_rotary.forward_single(x, cos, sin, inplace=True, complex_mode=True)
+
+
+# Stack 1B accepts a host token count. Keep compatibility with the pre-merge backend.
+_REPLAY_HAS_SUM_Q = 'sum_q_seqlen' in inspect.signature(V41AttentionMetadata.build_replay).parameters
+
+
+def _build_tail_meta(meta, kept, floor, slots, window, max_q, total, uncompressed):
+    if getattr(meta, 'kv_floor', None) is not None:
+        floor = torch.maximum(floor, meta.kv_floor)
+    kwargs = {'sum_q_seqlen': total} if _REPLAY_HAS_SUM_Q else {}
+    return V41AttentionMetadata.build_replay(
+        meta, kept, floor, slots, window_size=window, max_q_seqlen=max_q,
+        sum_uncompressed_kv=uncompressed, **kwargs)
+
+
+def _has_lora(context, *modules):
+    return (getattr(context, 'local_adapter_ids', None) is not None
+            or any(getattr(module, 'lora_adapters', None) for module in modules))
+
+
+def _layer_has_lora(layer):
+    attn = layer.attn
+    indexer = getattr(attn, 'indexer', None)
+    shared = getattr(layer.ffn, 'shared_experts', None)
+    return _has_lora(None, getattr(attn, 'wq_a_wkv', None), getattr(attn, 'wq_b', None), attn.wo_b,
+                     getattr(indexer, 'wq_b', None), getattr(indexer, 'weights_proj', None),
+                     getattr(layer.engram, 'wkv', None), getattr(shared, 'w13', None), getattr(shared, 'w2', None))
+
+
+def _sp_layer_supported(layer, group):
+    eng = layer.engram
+    if eng is not None and eng.placement != 'cpu' and not eng.store.has_peer:
+        return False
+    wo = layer.attn.wo_b
+    return (layer.ffn._fuse_shared_ar and layer.ffn.experts.tp_group is group
+            and wo.all_reduce and wo.tp_group is group and wo.tp_mode == TPMode.DEFAULT
+            and wo.tp_reduce_dtype is None and not _layer_has_lora(layer))
+
+
+def _host_lengths(values):
+    if isinstance(values, torch.Tensor):
+        if values.device.type != 'cpu':
+            return None
+        values = values.reshape(-1).tolist()
+    return None if values is None else [int(v) for v in values]
 
 
 def _can_fuse_shared_all_reduce(experts: FusedMoEV4FP4, attn_tp: int, dist_cfg: Any) -> bool:
@@ -523,6 +569,7 @@ class V41SharedStepState:
     internal_save_dst_slots: torch.Tensor | None = None
     internal_save_offsets: torch.Tensor | None = None
     internal_win_save: tuple[torch.Tensor, torch.Tensor] | None = None
+    allow_tp_shard: bool = True
 
 
 class V41CacheOwner(nn.Module):
@@ -828,6 +875,7 @@ class V41Indexer(nn.Module):
         compress_pos_emb: tuple[torch.Tensor, torch.Tensor],
         shared_state: V41SharedStepState,
         skip_k_write: bool = False,
+        allow_tp_shard: bool = True,
     ):
         rd = self.rope_head_dim
         if self.owns_k and not skip_k_write:
@@ -837,7 +885,8 @@ class V41Indexer(nn.Module):
         cos, sin, _ = rotary_pos_emb
         candidates = shared_state.candidate_blocks if self.uses_candidates else None
         spec = (self.runner.get_prefill_tp_shard_spec(x.size(1), v41_meta, x.device, candidates)
-                if x.size(0) == 1 else None)
+                if x.size(0) == 1 and allow_tp_shard and not _has_lora(v41_meta, self.wq_b, self.weights_proj)
+                else None)
         if spec is not None:
             world, rank, _ = spec
             x, qr = x[:, rank::world].contiguous(), qr[:, rank::world].contiguous()
@@ -1426,10 +1475,13 @@ class V41Attention(nn.Module):
         )
         self.apply_rotary = ApplyRotaryEmb(enable_fp32_compute=True)
 
-    def _project_q_kv(self, x: torch.Tensor, meta: V41AttentionMetadata) -> torch.Tensor:
+    def _project_q_kv(self, x: torch.Tensor, meta: V41AttentionMetadata,
+                      allow_wqa_sp: bool = True) -> torch.Tensor:
         total = x.size(0) * x.size(1)
         if (self.attn_tp <= 1 or self.enable_deterministic or meta.is_decoding or not x.is_cuda
-                or total < max(self.wqa_sp_min_tokens, 1) or torch.cuda.is_current_stream_capturing()):
+                or not allow_wqa_sp or _has_lora(meta, self.wq_a_wkv)
+                or self.wqa_sp_min_tokens <= 0 or total < self.wqa_sp_min_tokens
+                or torch.cuda.is_current_stream_capturing()):
             return self.wq_a_wkv(x)
         group = get_dist_manager().current_context().attn_tp_group.gpu_group
         if group is None:
@@ -1500,7 +1552,7 @@ class V41Attention(nn.Module):
         cos, sin, neg_sin = rotary_pos_emb
 
         if sp is None:
-            q_a_kv = self._project_q_kv(x, v41_meta)
+            q_a_kv = self._project_q_kv(x, v41_meta, allow_wqa_sp=shared_state.allow_tp_shard)
         else:
             x, q_a_kv = sp.project_attention(self, x)
         q_a, kv_in = q_a_kv.split((self.q_lora_rank, self.head_dim), dim=-1)
@@ -1561,6 +1613,7 @@ class V41Attention(nn.Module):
                     compress_pos_emb,
                     shared_state,
                     skip_k_write=skip_kv_write,
+                    allow_tp_shard=shared_state.allow_tp_shard,
                 )
                 shared_state.index_out = index_out
             else:
@@ -2016,6 +2069,7 @@ class V41Block(nn.Module):
         self.register_buffer('_hc_ffn_fn_hilo', None, persistent=False)
         self._bind_hc_views()
         self._updated_since_load = False
+        self._hc_hilo_needs_refresh = False
 
     def _bind_hc_views(self):
         # Register only the owners so Module.to() never materializes separate copies.
@@ -2027,12 +2081,19 @@ class V41Block(nn.Module):
 
     def _apply(self, fn, recurse=True):
         result = super()._apply(fn, recurse=recurse)
-        self._bind_hc_views()
+        if self.hc_attn_fn.is_cuda and self._hc_hilo_needs_refresh:
+            self._refresh_hc_hilo()
+        else:
+            self._bind_hc_views()
         return result
 
     def update_weights(self) -> None:
         """Materialize both halves of each BF16x2 projection once per weight update."""
         self._updated_since_load = True
+        self._refresh_hc_hilo()
+
+    def _refresh_hc_hilo(self):
+        self._hc_hilo_needs_refresh = not self.hc_attn_fn.is_cuda
         if self.enable_deterministic or split_hc_fn_bf16x2 is None or self.hc_attn_fn.device.type != 'cuda':
             self._hc_attn_fn_hilo = self._hc_ffn_fn_hilo = None
         else:
@@ -2459,6 +2520,12 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         self._weights_materialized: bool = False
         self._initial_load_completed_this_update: bool = False
         self._in_online_weight_update: bool = False
+        self._online_update_touched_moe_layers: set[int] = set()
+        self._last_update_touched_moe_layers: set[int] = set()
+        self._online_update_aborted = False
+        self._online_update_tx_id = 0
+        self._decoder_swa_valid_floor: torch.Tensor | None = None
+        self._has_any_skipped_decoder_swa = False
         self._external_weights_ctx: dict[str, Any] | None = None
         self._cache_config: Any = None
         self._session_len: int | None = None
@@ -2480,6 +2547,16 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         self._engram_stream_device: torch.device | None = None
         self._engram_fork_ev: torch.cuda.Event | None = None
         self._engram_done_events: dict[int, torch.cuda.Event] = {}
+        self._synced_sp_min_tokens: int | None = None
+        self._synced_wqa_sp_min_tokens: int | None = None
+        self._synced_indexer_tp_shard_enabled: bool | None = None
+        self._synced_replay_cg_enabled: bool | None = None
+        self._synced_tail_has_lora = False
+        self._synced_live_capture: bool | None = None
+        self._retired_replay_pools = []
+        self._online_capabilities_synced = False
+        if torch_dist.is_initialized():
+            self._sync_distributed_capabilities()
 
     @property
     def enable_deterministic(self) -> bool:
@@ -2525,9 +2602,17 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         """Store active session length cap for decode CUDA graph bucket generation."""
         self._session_len = int(session_len) if session_len is not None and int(session_len) > 0 else None
 
-    def _clear_replay_tail_graphs(self) -> None:
-        if self._replay_tail_graphs and torch.cuda.is_available():
-            torch.cuda.synchronize()
+    def _clear_replay_tail_graphs(self, *, retire=False, synchronized=False) -> None:
+        if retire:
+            # No device barrier in serving. Keep in-flight static inputs alive until the next lifecycle fence.
+            if self._replay_tail_graphs:
+                self._retired_replay_pools.append((self._replay_tail_graph_pool, self._replay_tail_graphs))
+                self._replay_tail_graphs = {}
+        else:
+            if (not synchronized and (self._replay_tail_graphs or self._retired_replay_pools)
+                    and torch.cuda.is_available()):
+                torch.cuda.synchronize()
+            self._retired_replay_pools.clear()
         self._replay_tail_graphs.clear()
         self._replay_tail_graph_seen.clear()
         self._replay_tail_graph_blacklist.clear()
@@ -2551,14 +2636,29 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 seen.add(tid)
                 yield target
 
+    @staticmethod
+    def _expert_update_pending(experts):
+        return (getattr(experts, '_aborted_dirty', False)
+                or any(getattr(pair, '_repacked', False) and pair._has_dirty
+                       for pair in (getattr(experts, 'gate_up', None), getattr(experts, 'down', None))))
+
+    def _assert_weights_ready_for_inference(self):
+        if self._in_online_weight_update or self._online_update_aborted:
+            raise RuntimeError('V4.1 online weight update is in progress or aborted. Finalize before inference.')
+        for layer in self.layers:
+            if self._expert_update_pending(layer.ffn.experts):
+                raise RuntimeError('V4.1 experts have an aborted or uncommitted weight update.')
+
     def _are_weights_materialized(self) -> bool:
         """Return whether model weights are materialized on a non-meta device and repacked."""
-        if not self._weights_materialized:
+        if self._in_online_weight_update or self._online_update_aborted or not self._weights_materialized:
             return False
         for layer in self.layers:
             if layer.hc_attn_fn.device.type == 'meta':
                 return False
             experts = getattr(getattr(layer, 'ffn', None), 'experts', None)
+            if self._expert_update_pending(experts):
+                return False
             impl = getattr(experts, 'impl', None)
             gate_up_w = getattr(getattr(experts, 'gate_up', None), 'weight', None)
             down_w = getattr(getattr(experts, 'down', None), 'weight', None)
@@ -2582,7 +2682,8 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         if dev.type != 'cuda' or not torch.cuda.is_available():
             return
         # Only engine startup dummy batches may populate the replay graph pool.
-        self._prepare_replay_graphs = (envs.v41_decoder_replay_cudagraph and self.args.window_size == 128
+        self._prepare_replay_graphs = (self._can_capture_replay_tail_cudagraph(num_tokens=192)
+                                       and self.args.window_size == 128
                                        and self._are_weights_materialized())
         local_heads = self.layers[0].attn.n_local_heads if len(self.layers) > 0 else self.args.n_heads
         for mod in (_v41_attn_mod, _v41_indexer_mod):
@@ -2633,6 +2734,15 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         """Enter online weight-update mode (idempotent across buckets until finalized)."""
         if not self._in_online_weight_update:
             self._in_online_weight_update = True
+            self._weights_materialized = False
+            self._online_update_tx_id += 1
+            self._online_capabilities_synced = False
+            if not self._online_update_aborted:
+                self._online_update_touched_moe_layers.clear()
+                self._last_update_touched_moe_layers.clear()
+            if torch.cuda.is_available() and torch.cuda.is_initialized():
+                torch.cuda.synchronize()
+            self._clear_replay_tail_graphs(synchronized=True)
             self._initial_load_completed_this_update = False
             self._load_buffers.clear()
             if not self._has_completed_initial_load:
@@ -2641,9 +2751,10 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
 
     def abort_weight_update(self) -> None:
         """Discard in-flight online weight-update state after a mid-bucket, finalize, or vote failure."""
-        self._clear_replay_tail_graphs()
-        self._in_online_weight_update = False
+        self._online_update_aborted = True
         self._weights_materialized = False
+        self._in_online_weight_update = False
+        self._clear_replay_tail_graphs()
         self._load_buffers.clear()
         if self._initial_load_completed_this_update:
             self._has_completed_initial_load = False
@@ -2651,10 +2762,24 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         if not self._has_completed_initial_load:
             self._loaded_checkpoint_keys.clear()
             self._auto_quantized_scale_keys.clear()
-        for layer in self.layers:
-            abort_fn = getattr(layer.ffn.experts, 'abort_weight_update', None)
-            if callable(abort_fn):
-                abort_fn()
+        touched = self._online_update_touched_moe_layers | self._last_update_touched_moe_layers
+        for lid, layer in enumerate(self.layers):
+            layer.ffn.experts.abort_weight_update(force_poison=lid in touched)
+        self._online_update_touched_moe_layers.clear()
+        self._last_update_touched_moe_layers.clear()
+
+    def _record_dirty_experts(self):
+        if self._in_online_weight_update:
+            for lid, layer in enumerate(self.layers):
+                experts = layer.ffn.experts
+                if experts.gate_up._has_dirty or experts.down._has_dirty:
+                    self._online_update_touched_moe_layers.add(lid)
+
+    def _reset_online_update(self):
+        self._online_update_touched_moe_layers.clear()
+        self._last_update_touched_moe_layers.clear()
+        self._online_update_aborted = False
+        self._in_online_weight_update = False
 
     def _resolve_model_path(self, model_path: str | None = None) -> str | None:
         if model_path:
@@ -2977,6 +3102,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         **kwargs,
     ) -> dict[str, torch.Tensor]:
         """Fill decode CUDA graph buffers, guarding trailing DP padding columns."""
+        self._assert_weights_ready_for_inference()
         graph_cols = graph_meta.input_buffers['block_offsets'].size(1)
         bo = attn_metadata.block_offsets
         if bo.size(1) > graph_cols:
@@ -3108,14 +3234,69 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             else:
                 setattr(dp_meta, key, val)
 
+    def _sync_distributed_capabilities(self):
+        """Freeze a single TP plan before any child can fail an online repack."""
+        if self._in_online_weight_update and self._online_capabilities_synced:
+            return
+        ctx = get_dist_manager().current_context()
+        cfg = ctx.dist_config
+        world = cfg.attn_tp
+        if world <= 1 or not torch_dist.is_initialized():
+            return
+        cpu_group = ctx.attn_tp_group.cpu_group
+        if cpu_group is None or torch_dist.get_world_size(cpu_group) != world:
+            raise RuntimeError('V4.1 requires the attention TP CPU group for capability agreement')
+        group = ctx.attn_tp_group.gpu_group
+        group_ok = isinstance(group, torch_dist.ProcessGroup) and group.size() == world
+        cut = self._decoder_replay_cut or 0
+        tail_lora = any(_layer_has_lora(self.layers[i]) for i in range(cut, len(self.layers)))
+        lora = tail_lora or any(_layer_has_lora(self.layers[i]) for i in range(cut))
+        eligible = group_ok and not lora and not self.enable_deterministic
+        sp_ok = (eligible and cfg.dp == cfg.ep == cfg.dcp == 1 and cfg.mlp_tp == cfg.moe_tp == world
+                 and ctx.mlp_tp_group.gpu_group is group and ctx.moe_tp_group.gpu_group is group
+                 and all(_sp_layer_supported(layer, group) for layer in self.layers))
+        sp_min = int(os.getenv('LMDEPLOY_V41_PREFILL_SP_MIN_TOKENS', '2048')) if sp_ok else 0
+        wqa_min = int(os.getenv('LMDEPLOY_V41_WQA_SP_MIN_TOKENS', '2048')) if eligible else 0
+        index = (eligible and os.getenv('LMDEPLOY_V41_INDEX_TP_SHARD', '1').strip().lower()
+                 not in ('0', 'false', 'off', 'no'))
+        cg = (group_ok and not tail_lora and not self.enable_deterministic
+              and self._local_replay_cg_capable(num_tokens=192))
+        live = os.getenv('LMDEPLOY_V41_REPLAY_CG_LIVE_CAPTURE', '0') == '1'
+        # A different MQA dispatch path can also imply a different gather sequence.
+        device = self.layers[0].hc_attn_fn.device if self.layers else self.device
+        contig = (device is not None and device.type == 'cuda'
+                  and _v41_indexer_mod.deep_gemm_prefill_mqa_supported(device, self.args.index_n_heads))
+        candidate = (device is not None and device.type == 'cuda' and _v41_indexer_mod.sm90_wgmma_mqa_supported(
+            device, self.args.index_head_dim, self.args.index_n_heads))
+        local = (sp_min, wqa_min, index, cg, live, tail_lora, (contig, candidate),
+                 bool(envs.v41_decoder_replay and not self.enable_deterministic))
+        choices = [None] * world
+        with torch.inference_mode(False):
+            torch_dist.all_gather_object(choices, local, group=cpu_group)
+        sp, wqa, indexers, graphs, captures, adapters, paths, replay = zip(*choices)
+        self._synced_sp_min_tokens = max(sp) if min(sp) > 0 else 0
+        self._synced_wqa_sp_min_tokens = max(wqa) if min(wqa) > 0 else 0
+        self._synced_indexer_tp_shard_enabled = all(indexers) and len(set(paths)) == 1
+        self._synced_replay_cg_enabled = all(graphs) and len(set(paths)) == 1
+        self._synced_live_capture = all(captures)
+        self._synced_tail_has_lora = any(adapters)
+        self._synced_replay_enabled = all(replay)
+        for layer in self.layers:
+            layer.attn.wqa_sp_min_tokens = self._synced_wqa_sp_min_tokens
+            if layer.attn.indexer is not None:
+                layer.attn.indexer.runner._tp_shard_allowed = self._synced_indexer_tp_shard_enabled
+        self._online_capabilities_synced = self._in_online_weight_update
+
     def _prefill_sp(self, context, meta, h_emb, replay_cut, aux_layers, all_routed_experts,
                     reference_prefill, use_fused_mhc) -> _V41PrefillSP | None:
-        if (meta.is_decoding or self.enable_deterministic or reference_prefill or use_fused_mhc
+        if (meta.is_decoding or self.enable_deterministic or reference_prefill or use_fused_mhc or _has_lora(context)
                 or not h_emb.is_cuda or h_emb.size(0) != 1 or getattr(context, 'dp_meta', None) is not None
                 or all_routed_experts is not None or self._any_rank_return_routed_experts
                 or torch.cuda.is_current_stream_capturing()):
             return None
-        threshold = int(os.environ.get('LMDEPLOY_V41_PREFILL_SP_MIN_TOKENS', '2048'))
+        threshold = getattr(self, '_synced_sp_min_tokens', None)
+        if threshold is None:
+            threshold = int(os.environ.get('LMDEPLOY_V41_PREFILL_SP_MIN_TOKENS', '2048'))
         end = len(self.layers) if replay_cut is None else replay_cut
         if threshold <= 0 or h_emb.size(1) < threshold or not end or any(lid < end for lid in aux_layers):
             return None
@@ -3129,17 +3310,8 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         if (not isinstance(group, torch_dist.ProcessGroup) or group.size() != world
                 or ctx.moe_tp_group.gpu_group is not group or ctx.mlp_tp_group.gpu_group is not group):
             return None
-        for i in range(end):
-            layer = self.layers[i]
-            eng = layer.engram
-            if eng is not None and eng.placement != 'cpu' and not eng.store.has_peer:
-                return None
-            wo = layer.attn.wo_b
-            # _forward_default bypasses LoRA and alternate reduction dtypes.
-            if (not layer.ffn._fuse_shared_ar or layer.ffn.experts.tp_group is not group
-                    or not wo.all_reduce or wo.tp_group is not group or wo.tp_mode != TPMode.DEFAULT
-                    or wo.lora_adapters or wo.tp_reduce_dtype is not None):
-                return None
+        if not all(_sp_layer_supported(self.layers[i], group) for i in range(end)):
+            return None
         return _V41PrefillSP(h_emb.size(1), world, group.rank(), group)
 
     def _can_use_decoder_replay(self) -> bool:
@@ -3156,7 +3328,12 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             for lid in range(cut, self.args.n_layers)
         )
 
-    def _can_capture_replay_tail_cudagraph(
+    def _can_capture_replay_tail_cudagraph(self, **kwargs):
+        if self._synced_replay_cg_enabled is not None:
+            return self._synced_replay_cg_enabled
+        return self._local_replay_cg_capable(**kwargs)
+
+    def _local_replay_cg_capable(
         self,
         *,
         num_tokens: int | None = None,
@@ -3180,7 +3357,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         elem_bytes = check_dtype.itemsize if isinstance(check_dtype, torch.dtype) else 2
         row_bytes = max(check_dim * elem_bytes, 1)
         for grp in (dist_ctx.attn_tp_group, dist_ctx.mlp_tp_group, dist_ctx.moe_tp_group):
-            if grp is None or getattr(grp, 'world_size', 1) <= 1:
+            if grp is None or getattr(grp, 'world_size', attn_tp_ws) <= 1:
                 continue
             comm = getattr(grp, 'communicator', None)
             if comm is None or not comm.supports_fused_all_reduce_residual_rms_norm():
@@ -3211,26 +3388,74 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
 
     @staticmethod
     def _nonfinal_placeholder(context, save_offsets, max_q, window_size, bsz):
-        if (save_offsets is not None or not getattr(context, 'is_chunk', False)
-                or getattr(context, 'is_last_chunk', True)):
+        del max_q
+        if os.getenv('LMDEPLOY_V41_NONFINAL_CUT_PLACEHOLDER', '1').strip().lower() in ('0', 'off', 'false', 'no'):
             return False
-        safe = getattr(context, 'is_nonfinal_with_safe_tail', None)
-        if safe is not None:
-            return bool(safe)
+        save = getattr(context, 'has_state_save', None)
+        exact = getattr(context, 'has_exact_end_state_save', None)
+        cache_inputs = getattr(context, 'cache_inputs', None)
+        if (save_offsets is not None or getattr(context, 'state_save_dst_slots', None) is not None
+                or not getattr(context, 'is_chunk', False) or getattr(context, 'is_last_chunk', True)
+                or getattr(context, 'is_mixed_batch', False) or save is True or exact is True
+                or getattr(context, 'state_save_plan', None) is not None
+                or getattr(cache_inputs, 'state_save_plan', None) is not None or bsz <= 0):
+            return False
+        cfg = getattr(context, 'cache_config', None)
+        layout = getattr(context, 'prefill_layout', None)
+        if getattr(cfg, 'enable_prefix_caching', False):
+            no_save = (save is False or exact is False
+                       or (layout is not None and not getattr(layout, 'keys', ())))
+            if not no_save:
+                return False
+        if layout is not None:
+            if getattr(layout, 'final_rows', ()):
+                return False
+            rem = _host_lengths(getattr(layout, 'remaining', None))
+            return rem is not None and len(rem) == bsz and all(r >= window_size for r in rem)
         remaining = getattr(context, 'remaining_prompt_tokens', None)
-        if remaining is None:
-            cfg = getattr(context, 'cache_config', None)
-            enabled = os.environ.get('LMDEPLOY_V41_NONFINAL_CUT_PLACEHOLDER', '1').strip().lower()
-            return (enabled not in ('0', 'off', 'false', 'no') and bsz == 1 and max_q >= 2048
-                    and (not getattr(cfg, 'enable_prefix_caching', False)
-                         or bool(getattr(cfg, 'prefill_save_last_only', False))
-                         or getattr(cfg, 'swa_recovery_policy', None) in (
-                             'hot_swa_plus_bounded_replay', 'always_bounded_replay')))
-        if isinstance(remaining, torch.Tensor):
-            remaining = remaining.reshape(-1).tolist()
-        if isinstance(remaining, (list, tuple)):
-            return len(remaining) == bsz and all(n >= window_size for n in remaining)
-        return int(remaining) >= window_size
+        if remaining is not None:
+            if isinstance(remaining, (torch.Tensor, list, tuple)):
+                rem = _host_lengths(remaining)
+                return rem is not None and len(rem) == bsz and all(r >= window_size for r in rem)
+            return bsz == 1 and int(remaining) >= window_size
+        has_safe = getattr(context, 'has_safe_nonfinal_tail', None)
+        if callable(has_safe):
+            return bool(has_safe(window_size))
+        return window_size <= 128 and bool(getattr(context, 'is_nonfinal_with_safe_tail', False))
+
+    def _reset_decoder_floors(self):
+        self._decoder_swa_valid_floor = None
+        self._has_any_skipped_decoder_swa = False
+
+    def _store_decoder_floors(self, slots, floors, capacity):
+        # Negative pad IDs share a sink outside the live slot range. No masked
+        # indexing/nonzero here: its dynamic output size synchronizes CUDA.
+        table = self._decoder_swa_valid_floor
+        if table is None or table.device != slots.device or table.numel() != capacity + 1:
+            with torch.inference_mode(False):
+                table = torch.full((capacity + 1,), -1, dtype=torch.long, device=slots.device)
+            self._decoder_swa_valid_floor = table
+        valid = (slots >= 0) & (slots < capacity)
+        table.index_copy_(0, torch.where(valid, slots, capacity), torch.where(valid, floors.long(), -1))
+
+    def _active_decoder_floor(self, context, meta, slots):
+        if not self._has_any_skipped_decoder_swa or meta.is_decoding:
+            return None
+        table = self._decoder_swa_valid_floor
+        cap = table.numel() - 1
+        cache_inputs = getattr(context, 'cache_inputs', None)
+        if (not getattr(context, 'is_chunk', False) or getattr(context, 'is_first_chunk', False)
+                or getattr(cache_inputs, 'state_restore_plan', None) is not None):
+            self._store_decoder_floors(slots, torch.full_like(slots, -1), cap)
+            return None
+        safe_idx = torch.where((slots >= 0) & (slots < cap), slots, cap)
+        floor = table.index_select(0, safe_idx)
+        return torch.where((slots >= 0) & (floor > 0) & (floor <= meta.start_pos), floor, 0)
+
+    def _finish_decoder_floor(self, slots, kv_seqlens, active_floor):
+        table = self._decoder_swa_valid_floor
+        valid = (active_floor > 0) & (kv_seqlens - active_floor < self.args.window_size)
+        self._store_decoder_floors(slots, torch.where(valid, active_floor, -1), table.numel() - 1)
 
     def _build_local_decoder_replay(
         self,
@@ -3241,6 +3466,8 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         *,
         num_tokens: int | None = None,
         save_offsets: torch.Tensor | None = None,
+        save_offsets_host: list[int] | None = None,
+        active_decoder_kv_floor: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, V41AttentionMetadata, int] | None:
         """Compute local ``(rows, replay_meta, total_kept)`` for bounded 128-token SWA tail replay.
 
@@ -3251,6 +3478,10 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         equivalence (e.g. RL logprob evaluation) should disable replay via
         ``LMDEPLOY_V41_DECODER_REPLAY=0`` or ``enable_deterministic=True``.
         """
+        cut = self._decoder_replay_cut
+        if (_has_lora(context) or getattr(self, '_synced_tail_has_lora', False)
+                or any(_layer_has_lora(self.layers[i]) for i in range(cut or 0, len(self.layers)))):
+            return None
         if v41_meta.is_decoding or batch_dim != 1:
             return None
         if getattr(context, 'is_dummy', False) and not (
@@ -3272,23 +3503,34 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                        and self._nonfinal_placeholder(context, save_offsets, max_q, window_size, bsz))
         if placeholder:
             safe_state_ids = torch.full_like(safe_state_ids, -1)
-        elif max_q <= window_size:
+        elif max_q <= window_size and active_decoder_kv_floor is None:
             return None
         keep = 1 if placeholder else window_size
         nonfinal = getattr(context, 'is_chunk', False) and not getattr(context, 'is_last_chunk', True)
         min_dropped = 1 if nonfinal and save_offsets is None else max(envs.v41_decoder_replay_min_dropped, 1)
+        if active_decoder_kv_floor is not None and not placeholder:
+            min_dropped = 0
         if bsz <= 0:
             return None
         device = v41_meta.q_seqlens.device
 
-        # Fast uniform path (bsz == 1 or every sequence has length max_q, no internal save):
-        # avoids D2H .tolist() & H2D syncs. Since 0 <= q_seqlens[i] <= max_q for all i,
-        # sum(q_seqlens) == bsz * max_q implies q_seqlens[i] == max_q.
         sum_q = num_tokens if num_tokens is not None else v41_meta.sum_q_seqlen
-        is_uniform = (
-            save_offsets is None
-            and ((sum_q is not None and int(sum_q) == bsz * max_q) or (bsz == 1 and sum_q is None))
-        )
+        uniform = bsz == 1 or (sum_q is not None and int(sum_q) == bsz * max_q)
+        if save_offsets_host is None:
+            save_offsets_host = _host_lengths(save_offsets)
+        is_uniform = uniform and save_offsets is None
+        if save_offsets_host is not None and len(save_offsets_host) != bsz:
+            return None
+        if bsz == 1 and save_offsets is not None:
+            if save_offsets_host is not None:
+                offset = save_offsets_host[0]
+                keep = window_size + (max_q - offset if 0 < offset < max_q else 0)
+                is_uniform = True
+            else:
+                stride = getattr(getattr(context, 'cache_config', None), 'prefill_save_alignment', 0) or 0
+                if 0 < stride <= V41_BLOCK_SIZE and max_q > window_size + stride:
+                    keep = window_size + stride
+                    is_uniform = True
         if is_uniform:
             kept_len = min(max_q, keep)
             total_dropped = bsz * (max_q - kept_len)
@@ -3308,20 +3550,28 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             kv_floor = torch.where(
                 kept_q_l < v41_meta.q_seqlens.to(torch.long), kept_start, torch.zeros_like(kept_start)
             )
-            replay_meta = V41AttentionMetadata.build_replay(
-                v41_meta,
-                kept_q_seqlens,
-                kv_floor,
-                safe_state_ids,
-                window_size=window_size,
-                max_q_seqlen=kept_len,
-                sum_uncompressed_kv=total_kept,
-            )
+            if active_decoder_kv_floor is not None:
+                kv_floor = torch.maximum(kv_floor, active_decoder_kv_floor)
+            uncomp = total_kept + (bsz * window_size if kept_len == max_q else 0)
+            replay_meta = _build_tail_meta(v41_meta, kept_q_seqlens, kv_floor, safe_state_ids,
+                                           window_size, kept_len, total_kept, uncomp)
             return rows, replay_meta, total_kept
 
-        q_lens_host = [int(x) for x in v41_meta.q_seqlens.tolist()]
+        layout = getattr(context, 'prefill_layout', None)
+        q_lens_host = [max_q] * bsz if uniform else _host_lengths(getattr(layout, 'lengths', None))
+        if q_lens_host is None or len(q_lens_host) != bsz:
+            q_lens_host = _host_lengths(getattr(context, 'swa_q_lengths', None))
+        if q_lens_host is None or len(q_lens_host) != bsz:
+            q_lens_host = _host_lengths(getattr(context, 'q_seqlens', None))
+        if q_lens_host is None:
+            q_lens_host = _host_lengths(v41_meta.q_seqlens)
+        if q_lens_host is None or len(q_lens_host) != bsz:
+            # Without host sizes a ragged compaction would need D2H shape discovery.
+            return None
         if save_offsets is not None:
-            save_offs_host = [int(x) for x in save_offsets.tolist()]
+            if save_offsets_host is None or len(save_offsets_host) != bsz:
+                return None
+            save_offs_host = save_offsets_host
             kept_lens_host = [
                 min(q, window_size + (q - so)) if 0 < so < q else min(q, window_size)
                 for q, so in zip(q_lens_host, save_offs_host)
@@ -3340,22 +3590,17 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 row_chunks.append(torch.arange(offset + (q - k), offset + q, dtype=torch.long, device=device))
             offset += q
         rows = torch.cat(row_chunks, dim=0)
-        kept_q_seqlens = torch.tensor(kept_lens_host, dtype=v41_meta.q_seqlens.dtype, device=device)
+        kept_q_seqlens = torch.tensor(kept_lens_host, dtype=v41_meta.q_seqlens.dtype).to(device, non_blocking=True)
         kept_q_l = kept_q_seqlens.to(torch.long)
         kept_start = v41_meta.kv_seqlens.to(torch.long) - kept_q_l
         kv_floor = torch.where(kept_q_l < v41_meta.q_seqlens.to(torch.long), kept_start, torch.zeros_like(kept_start))
         if placeholder:
             kv_floor = kept_start  # even for q=1 in a ragged batch, never consult prior SWA
         untrimmed_seqs = sum(1 for q, k in zip(q_lens_host, kept_lens_host) if q == k and k > 0)
-        replay_meta = V41AttentionMetadata.build_replay(
-            v41_meta,
-            kept_q_seqlens,
-            kv_floor,
-            safe_state_ids,
-            window_size=window_size,
-            max_q_seqlen=max(kept_lens_host),
-            sum_uncompressed_kv=total_kept + untrimmed_seqs * window_size,
-        )
+        if active_decoder_kv_floor is not None:
+            kv_floor = torch.maximum(kv_floor, active_decoder_kv_floor)
+        replay_meta = _build_tail_meta(v41_meta, kept_q_seqlens, kv_floor, safe_state_ids, window_size,
+                                       max(kept_lens_host), total_kept, total_kept + untrimmed_seqs * window_size)
         return rows, replay_meta, total_kept
 
     def _build_decoder_replay_plan(
@@ -3367,10 +3612,12 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         *,
         num_tokens: int | None = None,
         save_offsets: torch.Tensor | None = None,
+        save_offsets_host: list[int] | None = None,
+        active_decoder_kv_floor: torch.Tensor | None = None,
         return_ce_loss: bool = False,
     ) -> _V41DecoderReplayPlan | None:
         """Build ``_V41DecoderReplayPlan(cut, kept_rows, replay_meta, dp_updates)`` or ``None``."""
-        if not envs.v41_decoder_replay:
+        if not getattr(self, '_synced_replay_enabled', envs.v41_decoder_replay):
             return None
         if return_ce_loss or getattr(context, 'return_ce_loss', False):
             return None
@@ -3396,7 +3643,8 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         dp_meta = getattr(context, 'dp_meta', None)
         if dp_meta is None:
             local = self._build_local_decoder_replay(
-                context, v41_meta, safe_state_ids, batch_dim, num_tokens=num_tokens, save_offsets=save_offsets
+                context, v41_meta, safe_state_ids, batch_dim, num_tokens=num_tokens, save_offsets=save_offsets,
+                save_offsets_host=save_offsets_host, active_decoder_kv_floor=active_decoder_kv_floor
             )
             if local is None:
                 return None
@@ -3420,7 +3668,8 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             local_full = int(v41_meta.q_seqlens.sum().item())
 
         local = self._build_local_decoder_replay(
-            context, v41_meta, safe_state_ids, batch_dim, num_tokens=num_tokens, save_offsets=save_offsets
+            context, v41_meta, safe_state_ids, batch_dim, num_tokens=num_tokens, save_offsets=save_offsets,
+            save_offsets_host=save_offsets_host, active_decoder_kv_floor=active_decoder_kv_floor
         )
         if local is not None:
             rows, replay_meta, local_kept = local
@@ -3482,6 +3731,11 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         """Refresh cached derived buffers after initial load or online RL updates."""
         self._refresh_l0_hc_presum()
         if skip_children:
+            for layer in self.layers:
+                experts = layer.ffn.experts
+                if experts._aborted_dirty or (getattr(experts.impl, 'requires_weight_repack', False)
+                                              and experts.gate_up.weight.is_cuda and not experts.impl._repacked):
+                    experts.update_weights()
             return
         for layer in self.layers:
             layer.update_weights()
@@ -3508,6 +3762,10 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 layer.attn.compressor.update_weights()
 
     def update_weights(self):
+        # The generic loader visits the root before children can commit and clear dirty masks.
+        self._record_dirty_experts()
+        if self._in_online_weight_update:
+            self._sync_distributed_capabilities()
         if getattr(self.config, 'tie_word_embeddings', False):
             self.head.weight = self.embed.weight
         # Child modules are visited individually by model_weight_loader.process_weights_after_loading;
@@ -3516,7 +3774,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         self._refresh_l0_hc_presum()
         pending_initial_check = bool(self._loaded_checkpoint_keys) and not self._has_completed_initial_load
         if (
-            not self._in_online_weight_update
+            not self._in_online_weight_update and not self._online_update_aborted
             and not self._load_buffers
             and not pending_initial_check
             and (len(self.layers) == 0 or self.layers[0].hc_attn_fn.device.type != 'meta')
@@ -3525,7 +3783,10 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
 
     def on_sleep(self, level: int = 1) -> None:
         self._clear_replay_tail_graphs()
+        if level >= 1:
+            self._reset_decoder_floors()
         if level >= 2:
+            self._reset_online_update()
             if any(p.device.type == 'meta' for p in self.parameters()):
                 self._weights_materialized = False
             self._load_buffers.clear()
@@ -3546,8 +3807,11 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                     release_ws()
 
     def on_wakeup(self) -> None:
+        self._reset_decoder_floors()
         self._clear_replay_tail_graphs()
         for layer in self.layers:
+            if layer.hc_attn_fn.is_cuda and layer._hc_hilo_needs_refresh:
+                layer._refresh_hc_hilo()
             if isinstance(layer.attn.wo_a, V41GroupedWoA):
                 layer.attn.wo_a.on_wakeup()
             if layer.engram is not None:
@@ -3556,9 +3820,12 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             restore_ws = getattr(owner, 'restore_workspaces', None)
             if callable(restore_ws):
                 restore_ws()
+        self._sync_distributed_capabilities()
 
     def on_release(self) -> None:
         """Hard-release model resources including persistent CPU /dev/shm Engram mappings."""
+        self._reset_decoder_floors()
+        self._reset_online_update()
         self._clear_replay_tail_graphs()
         self._weights_materialized = False
         self._load_buffers.clear()
@@ -3733,6 +4000,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         state_ids: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor | dict[str, torch.Tensor]:
+        self._assert_weights_ready_for_inference()
         if state_ids is None:
             raise RuntimeError('DeepSeek-V4.1 requires state_ids to provide stable cache slots.')
 
@@ -3886,6 +4154,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         elif image_mask is not None:
             image_mask = image_mask.to(device=position_ids.device, dtype=torch.bool)
 
+        save_offsets_host = None
         save_dst_slots: torch.Tensor | None = None
         save_offsets: torch.Tensor | None = None
         save_abs_steps: torch.Tensor | None = None
@@ -3896,6 +4165,11 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             and getattr(context, 'state_save_dst_slots', None) is not None
             and getattr(context, 'state_save_offsets', None) is not None
         ):
+            save_offsets_host = _host_lengths(getattr(context, 'swa_save_offsets', None))
+            if save_offsets_host is None:
+                save_offsets_host = _host_lengths(getattr(context, 'state_save_offsets_host', None))
+            if save_offsets_host is None:
+                save_offsets_host = _host_lengths(context.state_save_offsets)
             save_dst_slots = context.state_save_dst_slots.to(device=safe_state_ids.device, dtype=torch.long)
             save_offsets = context.state_save_offsets.to(device=safe_state_ids.device, dtype=torch.long)
             save_abs_steps = torch.where(
@@ -4008,13 +4282,24 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             and l0_fn_sum.device == h_emb.device
         )
 
+        active_floor = self._active_decoder_floor(context, v41_meta, safe_state_ids)
+        replay_context = context
+        # The engine dummy carries a zero adapter-ID tensor even on adapter-free
+        # models. Build a separate synthetic plan only for startup capture.
+        if (self._prepare_replay_graphs and getattr(context, 'is_dummy', False)
+                and _has_lora(context) and not any(_layer_has_lora(layer) for layer in self.layers)):
+            from copy import copy
+            replay_context = copy(context)
+            replay_context.local_adapter_ids = None
         replay_plan = self._build_decoder_replay_plan(
-            context,
+            replay_context,
             v41_meta,
             safe_state_ids,
             h_emb.size(0),
             num_tokens=num_tokens,
             save_offsets=save_offsets,
+            save_offsets_host=save_offsets_host,
+            active_decoder_kv_floor=active_floor,
             return_ce_loss=return_ce_loss,
         )
         replay_cut: int | None = None
@@ -4042,6 +4327,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         # the next interior boundary when shifted_mhc_post_proj_norm is active.
         pending_post: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         shared_state = V41SharedStepState(
+            allow_tp_shard=not _has_lora(context),
             internal_save_dst_slots=save_dst_slots,
             internal_save_offsets=save_offsets,
             internal_win_save=(
@@ -4052,10 +4338,12 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         )
         saved_dp_meta: dict[str, Any] | None = None
         write_window = True
-        tail_completed_by_graph = False
-        aux_cat_from_graph: torch.Tensor | None = None
+        tail_completed = False
+        tail_aux_cat: torch.Tensor | None = None
         try:
-            if engram_hashes is not None and not deterministic_engram:
+            if (engram_hashes is not None and not deterministic_engram and not _has_lora(context)
+                    and not any(layer.engram is not None and _has_lora(None, layer.engram.wkv)
+                                for layer in self.layers)):
                 engram_prefetched = self._launch_engram_prefetch(
                     engram_hashes, out_dtype=h_emb.dtype, num_tokens=h_emb.size(1), is_decoding=v41_meta.is_decoding)
             h = h_emb.unsqueeze(2).repeat(1, 1, args.hc_mult, 1)
@@ -4113,6 +4401,11 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                     else:
                         h = layer.hc_prepost.post_expand(sub_out, prev_res, prev_post, prev_comb)
                     pending_post = None
+                if active_floor is not None and lid == self._decoder_replay_cut and replay_rows is None:
+                    # Full-logit, deterministic, LoRA and DP fallback still need the read floor.
+                    v41_meta = _build_tail_meta(
+                        v41_meta, v41_meta.q_seqlens, active_floor, safe_state_ids, args.window_size,
+                        v41_meta.max_q_seqlen, num_tokens, num_tokens + safe_state_ids.numel() * args.window_size)
                 if replay_cut is not None and lid == replay_cut:
                     if replay_dp_updates is not None:
                         saved_dp_meta = self._apply_dp_replay_updates(replay_dp_updates)
@@ -4159,10 +4452,15 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                         rotary_pos_emb_compress = (cos_c, sin_c, neg_sin_c)
                         compress_pos_emb[1] = (cos_c, sin_c)
                         v41_meta = replay_meta
-                        # Only the non-final placeholder plan retains a single row per sequence.
-                        # The full L20 KV and index scatter above always sees the real slots.
-                        write_window = not (args.window_size > 1 and replay_meta.max_q_seqlen == 1)
+                        # A real one-token continuation can also be retained to enforce a floor.
+                        write_window = not (
+                            replay_meta.max_q_seqlen == 1 and replay_meta.window_snapshot_fn is None
+                            and self._nonfinal_placeholder(context, save_offsets, num_tokens, args.window_size,
+                                                           safe_state_ids.numel()))
                         if not write_window:
+                            capacity = caches.state_cache(V41_WINDOW_KV_CACHE_NAME, lid).size(0)
+                            self._store_decoder_floors(safe_state_ids, v41_meta.kv_seqlens, capacity)
+                            self._has_any_skipped_decoder_swa = True
                             safe_state_ids = torch.full_like(safe_state_ids, -1)
                         prefill_fusion = layer.use_prefill_fusion(h, v41_meta)
                         if save_dst_slots is not None and save_abs_steps is not None:
@@ -4215,9 +4513,16 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                                 use_fused_mhc=use_fused_mhc,
                                 write_window=write_window,
                             )
+                            # A peer may still hit the graph after a rank-local cache rebind.
+                            # Keep the TP reductions at 192 rows on the eager rank too.
+                            if (cg_out is None and self._synced_replay_cg_enabled and 128 < kept_tokens < 192
+                                    and shared_state.candidate_blocks is None):
+                                cg_out = self._run_padded_tail_fallback(
+                                    replay_cut, h, pre_mix, pre_attn_in, v41_meta, safe_state_ids, caches,
+                                    shared_state, rotary_pos_emb_compress, aux_layers, use_fused_mhc)
                             if cg_out is not None:
-                                h, aux_cat_from_graph = cg_out
-                                tail_completed_by_graph = True
+                                h, tail_aux_cat = cg_out
+                                tail_completed = True
                                 pending_post = None
                                 break
 
@@ -4389,7 +4694,9 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             if saved_dp_meta is not None and replay_dp_updates is not None:
                 self._restore_dp_replay_updates(replay_dp_updates, saved_dp_meta)
 
-        if not tail_completed_by_graph:
+        if write_window and active_floor is not None:
+            self._finish_decoder_floor(safe_state_ids, v41_meta.kv_seqlens, active_floor)
+        if not tail_completed:
             if pending_post is not None:
                 sub_out, prev_res, prev_pre, prev_post, prev_comb = pending_post
                 h = self.layers[-1].hc_prepost.post_expand(sub_out, prev_res, prev_post, prev_comb)
@@ -4406,8 +4713,8 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         aux_hidden_states: torch.Tensor | None = None
         if aux_layers:
             aux_cat = (
-                aux_cat_from_graph
-                if tail_completed_by_graph
+                tail_aux_cat
+                if tail_completed
                 else torch.cat([aux_hidden_by_layer[lid] for lid in aux_layers], dim=-1)
             )
             assert aux_cat is not None
@@ -4553,6 +4860,25 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             inputs['kv_seqlens'] = meta.kv_seqlens
         return _static_replay_meta(meta, inputs, bucket)
 
+    def _run_padded_tail_fallback(self, cut, h, pre_mix, pre_attn_in, meta, slots, caches, shared, rotary,
+                                  aux_layers, use_fused_mhc):
+        bucket = _V41ReplayBucket.select(self.args, meta)
+        if bucket is None:
+            return None
+        live = dict(h=h, pre_mix=pre_mix, pre_attn_in=pre_attn_in, safe_state_ids=slots,
+                    cos_c=rotary[0], sin_c=rotary[1], neg_sin_c=rotary[2], **_replay_meta_inputs(meta))
+        if shared.internal_win_save is not None:
+            live['int_save_slot'], live['int_save_pos'] = shared.internal_win_save
+        inputs = bucket.copy_inputs(live, meta.max_kv_seqlen)
+        internal = ((inputs['int_save_slot'], inputs['int_save_pos']) if shared.internal_win_save is not None else None)
+        out, aux = self._run_replay_tail_eager(
+            cut=cut, h=inputs['h'], pre_mix=inputs['pre_mix'], pre_attn_in=inputs['pre_attn_in'],
+            v41_meta=_static_replay_meta(meta, inputs, bucket), safe_state_ids=inputs['safe_state_ids'],
+            caches=caches, shared_state=replace(shared, internal_win_save=internal),
+            rotary_pos_emb_compress=(inputs['cos_c'], inputs['sin_c'], inputs['neg_sin_c']),
+            aux_layers=aux_layers, use_fused_mhc=use_fused_mhc)
+        return out[:, :h.size(1)], aux[:, :h.size(1)] if aux is not None else None
+
     def _warmup_replay_tail(self, **kwargs):
         """Prime the common prefix, internal checkpoint and intermediate chunk shapes."""
         self._prepare_replay_graphs = False
@@ -4567,15 +4893,14 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         slots = torch.full_like(kwargs['safe_state_ids'], -1)
         result = None
         primed = []
-        for q, targets in ((128, (8704, 16384)), (132, (8704, 16384, 32767, 33280, 65536)),
-                           (1, (32767,))):
+        targets = (2048, 4096, 8704, 16384, 32767, 33280, 65536)
+        cap = min(_V41_REPLAY_TAIL_GRAPH_MAX_KV_SEQLEN, self.args.max_position_embeddings)
+        for q in (128, 132, 1):
             step = dict(kwargs)
             step['safe_state_ids'] = slots
             step['write_window'] = q != 1
             kept = meta.q_seqlens.new_full((1,), q)
-            step['v41_meta'] = V41AttentionMetadata.build_replay(
-                meta, kept, meta.kv_seqlens.long() - q, slots, window_size=128,
-                max_q_seqlen=q, sum_uncompressed_kv=q)
+            step['v41_meta'] = _build_tail_meta(meta, kept, meta.kv_seqlens.long() - q, slots, 128, q, q, q)
             internal = (slots.new_full((q,), -1), slots.new_full((q,), -1)) if q > 128 else None
             step['shared_state'] = replace(kwargs['shared_state'], internal_win_save=internal,
                                            candidate_blocks=None, index_out=None)
@@ -4586,7 +4911,9 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 step['rotary_pos_emb_compress'] = tuple(
                     x.new_zeros((q, *x.shape[1:])) for x in kwargs['rotary_pos_emb_compress'])
             for target in targets:
-                output = self._maybe_run_replay_tail_cudagraph(**step, warmup_kv=target)
+                if target > cap or target < meta.max_kv_seqlen or (q == 1 and target < 8704):
+                    continue
+                output = self._maybe_run_replay_tail_cudagraph(**step, warmup_kv=target, allow_capture=True)
                 if output is not None:
                     primed.append((192 if q > 128 else q, target))
                     if q == 128:
@@ -4724,8 +5051,12 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         use_fused_mhc: bool,
         write_window: bool = True,
         warmup_kv: int | None = None,
+        allow_capture: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
         del rotary_pos_emb_plain
+        if not allow_capture:
+            live = self._synced_live_capture
+            allow_capture = live if live is not None else os.getenv('LMDEPLOY_V41_REPLAY_CG_LIVE_CAPTURE', '0') == '1'
         bucket = _V41ReplayBucket.select(self.args, v41_meta, warmup_kv)
         if bucket is not None and shared_state.candidate_blocks is not None:
             bucket = None
@@ -4767,7 +5098,13 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             int(r1_idx_buf.data_ptr()) if isinstance(r1_idx_buf, torch.Tensor) else 0,
         )
         if self._replay_tail_cache_ptrs is not None and self._replay_tail_cache_ptrs != cache_ptrs:
-            self._clear_replay_tail_graphs()
+            self._clear_replay_tail_graphs(retire=not allow_capture)
+            if not allow_capture:
+                logger.warning('V4.1 cache arena changed. Retiring replay graphs until the next warmup.')
+                return None
+        entry = self._replay_tail_graphs.get(key)
+        if entry is None and not allow_capture:
+            return None
         self._replay_tail_cache_ptrs = cache_ptrs
 
         live_inputs: dict[str, torch.Tensor] = {
@@ -4786,7 +5123,6 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             live_inputs['int_save_slot'] = shared_state.internal_win_save[0]
             live_inputs['int_save_pos'] = shared_state.internal_win_save[1]
 
-        entry = self._replay_tail_graphs.get(key)
         if entry is not None:
             if bucket is not None:
                 bucket.copy_inputs(live_inputs, v41_meta.max_kv_seqlen, entry.inputs)
@@ -5465,55 +5801,77 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 )
 
     def process_weights_after_loading(self) -> None:
-        """Verify weight pairing/completeness and prepare shifted mHC + Engram stream."""
+        """Only publish an update after the last child and all dependent hooks succeeded."""
         self._clear_replay_tail_graphs()
+        self._record_dirty_experts()
         try:
-            if self._load_buffers:
-                raise RuntimeError(f'Unpaired wo_a weight/scale buffers remaining: {sorted(self._load_buffers)}.')
-            validating_initial = not self._has_completed_initial_load and (
-                bool(self._loaded_checkpoint_keys) or self._in_online_weight_update
-            )
-            if validating_initial:
-                missing = self.get_missing_checkpoint_weights(include_external=False)
-                if missing:
-                    sample = sorted(missing)[:10]
-                    raise RuntimeError(
-                        f'Missing {len(missing)} DeepSeek-V4.1 checkpoint weights (first {len(sample)}: {sample}).'
-                    )
-            children_updated = bool(self.layers) and all(layer._updated_since_load for layer in self.layers)
-            self._refresh_derived_weights(skip_children=children_updated)
-            for layer in self.layers:
-                layer._updated_since_load = False
-            if validating_initial:
-                self._maybe_autoload_engram()
-                self.validate_external_weights_ready()
-                self._has_completed_initial_load = True
-                if self._in_online_weight_update:
-                    self._initial_load_completed_this_update = True
-                self._auto_quantized_scale_keys.clear()
-            elif self._in_online_weight_update:
-                self.validate_external_weights_ready()
-            if len(self.layers) == 0:
-                self._weights_materialized = True
-                return
-            dev = self.layers[0].hc_attn_fn.device
-            if dev.type != 'meta':
-                self._weights_materialized = True
-            if dev.type != 'cuda':
-                return
-            args = self.args
-            if (
-                not self.enable_deterministic
-                and warmup_shifted_mhc_5120 is not None
-                and not self._shifted_mhc_warmed
-                and can_use_shifted_mhc_5120(1, args.hc_mult, args.dim, args.hc_sinkhorn_iters, self.dtype, dev)
-            ):
-                warmup_shifted_mhc_5120(dev, rms_norm_eps=args.norm_eps, hc_eps=args.hc_eps)
-                self._shifted_mhc_warmed = True
-            if self.engram_layout is not None:
-                self._ensure_engram_stream(dev)
+            if self._in_online_weight_update:
+                self._sync_distributed_capabilities()
+            self._finalize_weights()
+            if not self._in_online_weight_update:
+                self._sync_distributed_capabilities()
+            if self._in_online_weight_update:
+                self._last_update_touched_moe_layers = self._online_update_touched_moe_layers.copy()
+                self._online_update_touched_moe_layers.clear()
+            self._online_update_aborted = False
+        except BaseException:
+            self._weights_materialized = False
+            if self._in_online_weight_update:
+                self._online_update_aborted = True
+            raise
         finally:
             self._in_online_weight_update = False
+
+    def _finalize_weights(self):
+        if self._load_buffers:
+            raise RuntimeError(f'Unpaired wo_a weight/scale buffers remaining: {sorted(self._load_buffers)}.')
+        validating_initial = not self._has_completed_initial_load and (
+            bool(self._loaded_checkpoint_keys) or self._in_online_weight_update
+        )
+        if validating_initial:
+            missing = self.get_missing_checkpoint_weights(include_external=False)
+            if missing:
+                sample = sorted(missing)[:10]
+                raise RuntimeError(
+                    f'Missing {len(missing)} DeepSeek-V4.1 checkpoint weights (first {len(sample)}: {sample}).'
+                )
+        children_updated = bool(self.layers) and all(layer._updated_since_load for layer in self.layers)
+        self._refresh_derived_weights(skip_children=children_updated)
+        for layer in self.layers:
+            experts = layer.ffn.experts
+            if experts._aborted_dirty or (experts.gate_up.weight.is_cuda
+                                          and getattr(experts.impl, 'requires_weight_repack', False)
+                                          and not experts.impl._repacked):
+                raise RuntimeError('V4.1 expert recovery is incomplete. Reload all affected experts.')
+            layer._updated_since_load = False
+        if validating_initial:
+            self._maybe_autoload_engram()
+            self.validate_external_weights_ready()
+            self._has_completed_initial_load = True
+            if self._in_online_weight_update:
+                self._initial_load_completed_this_update = True
+            self._auto_quantized_scale_keys.clear()
+        elif self._in_online_weight_update:
+            self.validate_external_weights_ready()
+        if len(self.layers) == 0:
+            self._weights_materialized = True
+            return
+        dev = self.layers[0].hc_attn_fn.device
+        if dev.type != 'meta':
+            self._weights_materialized = True
+        if dev.type != 'cuda':
+            return
+        args = self.args
+        if (
+            not self.enable_deterministic
+            and warmup_shifted_mhc_5120 is not None
+            and not self._shifted_mhc_warmed
+            and can_use_shifted_mhc_5120(1, args.hc_mult, args.dim, args.hc_sinkhorn_iters, self.dtype, dev)
+        ):
+            warmup_shifted_mhc_5120(dev, rms_norm_eps=args.norm_eps, hc_eps=args.hc_eps)
+            self._shifted_mhc_warmed = True
+        if self.engram_layout is not None:
+            self._ensure_engram_stream(dev)
 
     def _maybe_mark_auto_quantized_scale(self, name: str, weight: torch.Tensor, param: nn.Parameter) -> None:
         """Track synthesized ``.scale`` keys for BF16 auto-quant and invalidate them if overwritten by raw FP8."""
@@ -5664,6 +6022,8 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             param_name, expert_id, shard_id = mapped_expert
             if not (0 <= expert_id < self.args.n_routed_experts) or param_name not in params_dict:
                 raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+            if self._in_online_weight_update:
+                self._online_update_touched_moe_layers.add(int(name.split('.')[1]))
             load_weight(params_dict[param_name], weight, expert_id=expert_id, shard_id=shard_id)
             return
 
@@ -5683,20 +6043,51 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         """Strictly load Pass-1 checkpoint weights (no ``model.`` prefix)."""
         for layer in self.layers:
             layer._updated_since_load = False
+        if not self._in_online_weight_update:
+            self._load_regular_weights(weights)
+            return
+        # Vote once, before a rank-local projection/loader failure can bypass
+        # finalization. The loader's root and post-load hooks reuse this vote.
+        self._sync_distributed_capabilities()
+        regular, embeds = [], []
+        for item in weights:
+            (embeds if item[0] in self._engram_embed_names else regular).append(item)
+        error = None
+        try:
+            self._load_regular_weights(regular)
+        except Exception as exc:
+            error = exc
+        self._check_engram_manifest(embeds)
+        for name, tensor in embeds:
+            layer = self.layers[int(name.split('.')[1])]
+            layer.engram.load_online_embed_tensor(name, tensor, tx_id=self._online_update_tx_id,
+                                                 prior_error=str(error) if error is not None else None)
+            self._loaded_external_keys.add(name)
+        if error is not None:
+            raise error
+
+    def _check_engram_manifest(self, embeds):
+        # A missing or reordered tensor cannot be detected by a per-tensor vote alone.
+        if self.engram_layout is None or not torch_dist.is_initialized():
+            return
+        eng = next((layer.engram for layer in self.layers if layer.engram is not None), None)
+        if eng is None:
+            return
+        pg = eng.store._shm_pg
+        if eng.store.has_peer:
+            peer = eng.store._peer_handle
+            pg = peer.peer_cpu_pg if peer.peer_cpu_pg is not None else peer.peer_gpu_pg
+        if pg is None:
+            return
+        manifest = (self._online_update_tx_id, tuple(name for name, _ in embeds))
+        statuses = [None] * torch_dist.get_world_size(pg)
+        torch_dist.all_gather_object(statuses, manifest, group=pg)
+        if any(item != manifest for item in statuses):
+            raise RuntimeError('Online Engram update aborted: bucket manifest mismatch')
+
+    def _load_regular_weights(self, weights):
         params_dict = dict(self.named_parameters())
         for name, loaded_weight in weights:
-            if name in self._engram_embed_names:
-                if not self._in_online_weight_update:
-                    continue
-                match = _LAYER_PREFIX_RE.match(name)
-                if match is None:
-                    raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
-                layer = self.layers[int(match.group(1))]
-                if layer.engram is None:
-                    raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
-                layer.engram.load_online_embed_tensor(name, loaded_weight)
-                self._loaded_external_keys.add(name)
-                continue
             if self.is_unused_checkpoint_weight(name):
                 continue
             if name.startswith(_VISION_PREFIXES) or name in _IMAGE_EXACT_KEYS:

@@ -1510,6 +1510,7 @@ class HummingIndexedV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
                 self.act_group_size_w13 if gate else self.act_group_size_w2,
                 is_gate_up=gate, pad_k_to_multiple=128 if pad_k else 0,
             )
+            del w, s  # Drop this canonical upload before moving the other pair to the GPU.
             pairs = ((weight, nw), (scale, ns), (ws2, nw2))
             compatible = packed and cfg.weight_scale_2_type == new_cfg.weight_scale_2_type and all(
                 (dst is None and src is None) or (

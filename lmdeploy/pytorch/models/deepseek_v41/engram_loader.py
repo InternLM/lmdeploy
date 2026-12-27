@@ -18,6 +18,7 @@ from __future__ import annotations
 import atexit
 import ctypes
 import ctypes.util
+import errno
 import gc
 import hashlib
 import json
@@ -1719,8 +1720,14 @@ def _open_shared_shm(
                 fd = os.open(shm_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
                 created = True
                 os.ftruncate(fd, total_bytes)
-                if huge:
+                try:
                     os.posix_fallocate(fd, 0, total_bytes)
+                except AttributeError:
+                    if huge:
+                        raise OSError(errno.ENOSYS, 'hugetlbfs preallocation unavailable') from None
+                except OSError as exc:
+                    if huge or exc.errno not in (errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
+                        raise
             except BaseException as exc:
                 if pg is not None and world_size > 1:
                     rank0_exc = exc
@@ -1747,7 +1754,7 @@ def _open_shared_shm(
             os.close(fd)
             fd = -1
             error = None
-        except OSError as exc:
+        except Exception as exc:
             error = exc
         if pg is not None and world_size > 1:
             errors = [None] * world_size
@@ -1756,9 +1763,20 @@ def _open_shared_shm(
                 raise OSError(f'Engram peer mmap failed: {errors}')
         elif error is not None:
             raise error
+        unlink_error = None
         if rank == 0:
-            os.unlink(shm_path)
-        unlinked = True
+            try:
+                os.unlink(shm_path)
+                unlinked = True
+            except OSError as exc:
+                unlink_error = exc
+        if pg is not None and world_size > 1:
+            status = [str(unlink_error) if unlink_error else None]
+            dist.broadcast_object_list(status, src=src, group=pg)
+            if status[0] is not None:
+                raise OSError(f'Engram shm unlink failed: {status[0]}')
+        elif unlink_error is not None:
+            raise unlink_error
         handle = ShmTableHandle(mm, shm_path, unlinked=True)
         if huge:
             handle.backend = 'hugetlbfs'
@@ -2220,7 +2238,13 @@ def load_engram_weights(
                 handle.close()
                 handle = None
         if handle is None:
-            handle = _open_shared_shm(shm_dir, shm_name, total_bytes, pg, rank, world_size)
+            try:
+                with _collective_load_phase(pg, world_size, 'shm allocation'):
+                    handle = _open_shared_shm(shm_dir, shm_name, total_bytes, pg, rank, world_size)
+            except BaseException:
+                if handle is not None:
+                    handle.close()
+                raise
     handle._requested_backend = backend
     handle._shm_dir = osp.realpath(shm_dir)
     handle._scale_cols = scale_cols

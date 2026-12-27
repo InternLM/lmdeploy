@@ -836,3 +836,63 @@ def test_prefill_inverse_rms_reuses_rounded_hc(monkeypatch, aux):
     got = mhc.hc_mixes_prefill(h, *hilo.chunk(2), scale, base, hc_fn_hilo=hilo, inv_rms=inv)
     for a, b in zip(got, reference):
         torch.testing.assert_close(a, b, atol=5e-6, rtol=5e-6)
+
+
+@pytest.mark.parametrize('n', [4095, 4096, 4097])
+def test_deterministic_layout_cta_boundary(n):
+    ids = torch.arange(n, dtype=torch.int32, device='cuda').mul_(139).remainder_(512)
+    ids[::3] = 511
+    ids[::11] = -1
+    slots = ids.cpu()
+    for block, (order, experts, count) in zip((8, 16), v41_dual_route_layouts(ids, 512, 8, 16, deterministic=True)):
+        expected, blocks = [], []
+        for eid in range(512):
+            matches = (slots == eid).nonzero().flatten().tolist()
+            expected.extend(matches + [n] * (-len(matches) % block))
+            blocks.extend([eid] * math.ceil(len(matches) / block))
+        assert count.item() == len(expected)
+        assert order.tolist() == expected + [n] * (order.numel() - len(expected))
+        assert experts.tolist() == blocks + [-1] * (experts.numel() - len(blocks))
+
+
+@pytest.mark.parametrize('h,offset', [(1024, 1), (1032, 0)])
+def test_weighted_sum_rejects_invalid_shared_and_falls_back(h, offset):
+    from lmdeploy.pytorch.kernels.cuda.v41_router_cuda import try_weighted_sum_cuda
+
+    t, k = 128, 6
+    x = torch.randn(t * k * h + offset, device='cuda', dtype=torch.bfloat16)[offset:].view(t, k, h)
+    w = torch.rand(t, k, device='cuda') / 6
+    ids = torch.randint(0, 512, (t, k), device='cuda', dtype=torch.int32)
+    shared = torch.randn(t, h, device='cuda', dtype=torch.bfloat16)
+    out = torch.empty_like(shared)
+    assert not try_weighted_sum_cuda(x, w, ids, shared, out, 512)
+    aligned = torch.empty(t, k, 1024, device='cuda', dtype=x.dtype)
+    assert not try_weighted_sum_cuda(aligned, w, ids, shared[:1], aligned.new_empty(t, 1024), 512)
+    got = v41_moe_weighted_sum(x, w, ids, 512, shared_out=shared)
+    ref = (x.float() * w[..., None]).sum(1) + shared.float()
+    torch.testing.assert_close(got.float(), ref, atol=2e-3, rtol=5e-3)
+
+
+def test_indexer_tp_policy_frozen_and_errors_propagate(monkeypatch):
+    from lmdeploy.pytorch import distributed
+    from lmdeploy.pytorch.kernels.cuda import v41_indexer as idx
+
+    runner = idx.V41IndexerRunner()
+    monkeypatch.setattr(idx.dist, 'is_initialized', lambda: True)
+    monkeypatch.setattr(distributed, 'get_tp_world_rank', lambda kind: (2, 1))
+    group = object()
+    monkeypatch.setattr(distributed, 'get_tp_group', lambda *args: group)
+    monkeypatch.setenv('LMDEPLOY_V41_INDEX_TP_SHARD', '0')
+    runner._tp_shard_allowed = True
+    assert runner._tp_spec() == (2, 1, group)
+    runner._tp_shard_allowed = False
+    monkeypatch.setenv('LMDEPLOY_V41_INDEX_TP_SHARD', '1')
+    assert runner._tp_spec() == (1, 0, None)
+
+    def fail(*args):
+        raise RuntimeError('missing TP context')
+
+    runner._tp_shard_allowed = None
+    monkeypatch.setattr(distributed, 'get_tp_group', fail)
+    with pytest.raises(RuntimeError, match='missing TP context'):
+        runner._tp_spec()

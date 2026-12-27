@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import os
 import os.path as osp
+import threading
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Any
@@ -790,6 +791,7 @@ class EngramTableStore:
         self._shm_pg: Any = None
         self._shm_rank: int = 0
         self._shm_world_size: int = 1
+        self._dma_lock = threading.Lock()
         self._dma_done: torch.cuda.Event | None = None
         self._pin_idx: torch.Tensor | None = None
         self._pin_w: torch.Tensor | None = None
@@ -884,6 +886,10 @@ class EngramTableStore:
         )
 
     def clear_scratch(self) -> None:
+        with self._dma_lock:
+            self._clear_scratch_locked()
+
+    def _clear_scratch_locked(self) -> None:
         if self._dma_done is not None:
             self._dma_done.synchronize()
             self._dma_done = None
@@ -927,6 +933,11 @@ class EngramTableStore:
         return out.index_select(0, inv)
 
     def _lookup_dma_dedup(self, flat_ids, dtype):
+        # Events order device copies. The lock also serializes host buffer writes.
+        with self._dma_lock:
+            return self._lookup_dma_locked(flat_ids, dtype)
+
+    def _lookup_dma_locked(self, flat_ids, dtype):
         # The model dispatches this blocking D2H on its prefetch worker, ahead of L0.
         unique, inv = torch.unique(flat_ids, sorted=True, return_inverse=True)
         n = unique.numel()
@@ -1410,7 +1421,18 @@ class V41Engram(nn.Module):
             src_u8 = raw.contiguous().view(torch.uint8)
         return is_weight, src_u8
 
-    def load_online_embed_tensor(self, name: str, tensor: torch.Tensor) -> None:
+    def _check_update_identity(self, pg, world, tx_id, name, is_weight, local_err, message):
+        ident = (tx_id, int(self.layer_id), str(name), is_weight)
+        status = [None] * world
+        torch_dist.all_gather_object(status, (local_err is None, local_err, ident), group=pg)
+        errors = [err for ok, err, _ in status if not ok]
+        if len({identity for _, _, identity in status}) != 1:
+            errors.append(f'tensor identity mismatch: {[item[2] for item in status]}')
+        if errors:
+            raise RuntimeError(f'{message}: {"; ".join(errors)}')
+
+    def load_online_embed_tensor(self, name: str, tensor: torch.Tensor, *, tx_id: int | None = None,
+                                 prior_error: str | None = None) -> None:
         """Apply (or reject when frozen) an online Engram embedding update in-place via raw ``uint8``."""
         shm_pg = self.store._shm_pg
         shm_ws = self.store._shm_world_size
@@ -1421,22 +1443,18 @@ class V41Engram(nn.Module):
         if shared_cpu_shm:
             # Exchange pre-write validation across shm_pg BEFORE rank 0 writes so a failing rank
             # never leaves peers hung on a barrier.
-            is_weight = False
+            is_weight = None
             src_u8: torch.Tensor | None = None
-            local_err: str | None = None
+            local_err = prior_error
             try:
                 is_weight, src_u8 = self._validate_online_embed_inputs(name, tensor)
                 if self.store.has_uva and torch.cuda.is_available() and torch.cuda.is_initialized():
                     torch.cuda.synchronize()
             except Exception as exc:
-                local_err = f'rank {shm_rank}: {type(exc).__name__}: {exc}'
+                local_err = prior_error or f'rank {shm_rank}: {type(exc).__name__}: {exc}'
 
-            pre_status: list[tuple[bool, str | None]] = [(False, None)] * shm_ws
-            torch_dist.all_gather_object(pre_status, (local_err is None, local_err), group=shm_pg)
-            if not all(ok for ok, _ in pre_status):
-                errs = [msg for ok, msg in pre_status if not ok and msg]
-                raise RuntimeError(f'Online Engram update aborted before shared shm write: {"; ".join(errs)}')
-
+            self._check_update_identity(shm_pg, shm_ws, tx_id, name, is_weight, local_err,
+                                        'Online Engram update aborted before shared shm write')
             assert src_u8 is not None
             dst_u8 = self.store.weight if is_weight else self.store.scale
             assert dst_u8 is not None
@@ -1496,9 +1514,9 @@ class V41Engram(nn.Module):
 
         peer_sync_pg = peer_cpu_pg if peer_cpu_pg is not None else peer_gpu_pg
         if self.store.placement == 'gpu' and peer_gpu_pg is not None and peer_sync_pg is not None and peer_ws > 1:
-            is_weight = False
+            is_weight = None
             src_u8 = None
-            local_err = None
+            local_err = prior_error
             target_dev = self.store.device if self.store.device.type != 'meta' else self.q_weight.device
             if target_dev.type == 'meta':
                 target_dev = (torch.device('cuda', torch.cuda.current_device())
@@ -1517,14 +1535,10 @@ class V41Engram(nn.Module):
                 if torch.cuda.is_available() and torch.cuda.is_initialized():
                     torch.cuda.synchronize(target_dev if target_dev.type == 'cuda' else None)
             except Exception as exc:
-                local_err = f'rank {peer_rank}: {type(exc).__name__}: {exc}'
+                local_err = prior_error or f'rank {peer_rank}: {type(exc).__name__}: {exc}'
 
-            pre_status: list[tuple[bool, str | None]] = [(False, None)] * peer_ws
-            torch_dist.all_gather_object(pre_status, (local_err is None, local_err), group=peer_sync_pg)
-            if not all(ok for ok, _ in pre_status):
-                errs = [msg for ok, msg in pre_status if not ok and msg]
-                raise RuntimeError(f'Online Engram peer update aborted before write: {"; ".join(errs)}')
-
+            self._check_update_identity(peer_sync_pg, peer_ws, tx_id, name, is_weight, local_err,
+                                        'Online Engram peer update aborted before write')
             assert src_u8 is not None
             if need_alloc:
                 v_start = peer_rank * part
@@ -1597,6 +1611,8 @@ class V41Engram(nn.Module):
                 self.store._scale_populated = True
             return
 
+        if prior_error is not None:
+            raise RuntimeError(f'Online Engram update aborted before write: {prior_error}')
         is_weight, src_u8 = self._validate_online_embed_inputs(name, tensor)
 
         # Allocate an owned non-cached table if empty_init=True or sleep(2)+RELOAD_ON_WAKEUP=0

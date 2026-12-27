@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
 import contextvars
+import os
 from contextlib import contextmanager
 
 import torch
@@ -335,7 +336,9 @@ class V4ExpertTPWeights(nn.Module):
         if self._partial_staging and self._repacked:
             staged = self._staged_s if is_scale else self._staged_w
             if expert_id not in staged:
-                staged[expert_id] = torch.zeros(canon_shape[1:], dtype=canon_dtype, device=param.device)
+                cpu = os.getenv('LMDEPLOY_V41_MOE_STAGE_ON_CPU', '1').strip().lower() not in ('0', 'off', 'false', 'no')
+                device = 'cpu' if cpu else param.device
+                staged[expert_id] = torch.zeros(canon_shape[1:], dtype=canon_dtype, device=device)
             return staged[expert_id]
         if tuple(param.data.shape) != canon_shape or param.data.dtype != canon_dtype:
             alloc = torch.zeros if self._is_padded else torch.empty
@@ -685,15 +688,15 @@ class FusedMoEV4FP4(nn.Module):
         if hasattr(self.impl, 'set_act_group_size'):
             self.impl.set_act_group_size(act_group_size)
 
-    def abort_weight_update(self):
+    def abort_weight_update(self, *, force_poison: bool = False):
         """Abort an in-progress weight reload and poison forward() until full update_weights() succeeds."""
-        gu_dirty = bool(
+        gu_dirty = force_poison or bool(
             self.gate_up._has_dirty
             or self.gate_up._layout_reset
             or any(self.gate_up._dirty_w)
             or any(self.gate_up._dirty_s)
         )
-        down_dirty = bool(
+        down_dirty = force_poison or bool(
             self.down._has_dirty
             or self.down._layout_reset
             or any(self.down._dirty_w)

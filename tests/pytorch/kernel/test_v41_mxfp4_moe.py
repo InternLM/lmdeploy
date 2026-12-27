@@ -2644,7 +2644,8 @@ def test_humming_dirty_pair_transaction_and_scalar_ws2(monkeypatch):
 
 @pytest.mark.skipif(not (_HAS_SM90 and _HAS_HUMMING), reason='Requires SM90 + Humming')
 @torch.inference_mode()
-def test_humming_indexed_dirty_parity_with_full_transform(monkeypatch):
+@pytest.mark.parametrize('source', ['cpu', 'cuda'])
+def test_humming_indexed_dirty_parity_with_full_transform(monkeypatch, source):
     from lmdeploy.pytorch.nn.moe.v4_fp4 import FusedMoEV4FP4
 
     _patch_dist(monkeypatch, attn_tp=8, moe_tp=8, moe_tp_rank=1, share_tp_group=True)
@@ -2669,7 +2670,7 @@ def test_humming_indexed_dirty_parity_with_full_transform(monkeypatch):
     ptrs = [t.data_ptr() for t in live(layer)]
     for dirty in ([1], [0, 3], list(range(4))):
         old = [t.clone() for t in live(layer)]
-        new = weights(44 + len(dirty))
+        new = tuple(t.to(source) for t in weights(44 + len(dirty)))
         for i in dirty:
             for dst, src in zip(canonical, new):
                 dst[i].copy_(src[i])
@@ -2685,3 +2686,54 @@ def test_humming_indexed_dirty_parity_with_full_transform(monkeypatch):
         ref.update_weights()
         for a, b in zip(live(layer), live(ref)):
             assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+
+def test_force_poison_clean_moe_requires_both_pairs(monkeypatch):
+    from lmdeploy.pytorch.nn.moe.v4_fp4 import FusedMoEV4FP4
+
+    _patch_dist(monkeypatch)
+    layer = FusedMoEV4FP4(128, 128, 2, 1, device='cpu')
+    calls = []
+    monkeypatch.setattr(layer.impl, 'mark_unrepacked', lambda **kw: calls.append(kw), raising=False)
+    layer.abort_weight_update(force_poison=True)
+    assert layer._aborted_dirty and layer._aborted_gate_up and layer._aborted_down
+    assert calls == [dict(gate_up=True, down=True)]
+    with pytest.raises(RuntimeError, match='aborted gate_up'):
+        layer.update_weights()
+    with pytest.raises(RuntimeError, match='aborted'):
+        layer(None, None, None)
+
+
+@pytest.mark.parametrize('source', ['cpu', 'cuda'])
+def test_humming_multilayer_host_staging_raw_bytes(monkeypatch, source):
+    from lmdeploy.pytorch.nn.moe.v4_fp4 import V4ExpertTPWeights
+
+    if source == 'cuda' and not torch.cuda.is_available():
+        pytest.skip('CUDA required')
+    _patch_dist(monkeypatch, attn_tp=8, moe_tp=8, moe_tp_rank=3)
+    monkeypatch.delenv('LMDEPLOY_V41_MOE_STAGE_ON_CPU', raising=False)
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    pairs = []
+    for _ in range(4):
+        pair = V4ExpertTPWeights(4, 128, 2304, 'gate_up', device, 64)
+        pair.set_partial_repack_staging(True)
+        pair.update(torch.zeros(4, 32, dtype=torch.int32, device=device),
+                    torch.zeros(4, 8, dtype=torch.uint8, device=device), repacked=True)
+        pairs.append(pair)
+    w = torch.randint(0, 256, (2304, 64), device=source, dtype=torch.uint8).view(torch.int8)
+    s = torch.randint(0, 256, (2304, 4), device=source, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    before = torch.cuda.memory_allocated() if device.type == 'cuda' else 0
+    for pair in pairs:
+        for eid in range(4):
+            for shard in ('gate', 'up'):
+                pair.weight_loader(pair.weight, w, eid, shard)
+                pair.scale_loader(pair.scale, s, eid, shard)
+    if device.type == 'cuda':
+        assert torch.cuda.memory_allocated() == before
+    for pair in pairs:
+        sw, ss = pair.staged_pair(pair.get_dirty_experts())
+        assert not sw.is_cuda and not ss.is_cuda
+        assert torch.equal(sw[3, :288], w[864:1152].cpu())
+        assert torch.equal(ss[0, 320:608].view(torch.uint8), s[864:1152].view(torch.uint8).cpu())
+        pair.clear_dirty()
+        assert not pair._staged_w and not pair._staged_s

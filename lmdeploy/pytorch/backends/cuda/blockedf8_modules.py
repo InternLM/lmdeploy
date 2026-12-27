@@ -98,6 +98,11 @@ class Block32BF16DequantLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
     online weight updates refresh cleanly without precision loss. The derived
     BF16 weight is non-persistent and released when the module moves off CUDA
     (e.g. during sleep).
+
+    LMDEPLOY_V41_B32_FP8_MIN_TOKENS is experimental and off by default (0).
+    Above the configured threshold eager execution can round activations to
+    FP8. Graph capture keeps the BF16 path, so numerics and top-k may differ.
+    Leave it disabled when comparing eager and captured inference.
     """
 
     def __init__(self,
