@@ -3755,15 +3755,15 @@ def _exercise_two_group_load_failure_before_tp_finalize(rank, rendezvous):
             assert not ok and 'rank 1 load failed' in msg
             assert tp_finalizes == 0 and commits == 0
 
-            # 4. Success paths for all 3 methods: both ranks run tp_pg finalize and call commit_weight_update().
-            req_ok = UpdateParamsRequest(serialized_named_tensors=[good_payload, good_payload], finished=True)
-            agent.update_params(req_ok)
-            assert tp_finalizes == 1 and commits == 1
-
+            # 4. Success paths for all 3 methods: reload via IPC first to clear the dirty role, then all 3 commit.
             ipc_ok = UpdateWeightsFromIPCRequest(zmq_handles={'GPU-0': 'ep0', 'GPU-1': 'ep1'})
             with patch.object(agent_mod.importlib, 'import_module', return_value=fake_worker):
                 ok, _ = agent.update_weights_from_ipc(ipc_ok)
-            assert ok and tp_finalizes == 2 and commits == 2
+            assert ok and tp_finalizes == 1 and commits == 1
+
+            req_ok = UpdateParamsRequest(serialized_named_tensors=[good_payload, good_payload], finished=True)
+            agent.update_params(req_ok)
+            assert tp_finalizes == 2 and commits == 2
 
             ok, _ = agent.update_weights_from_distributed(dist_req)
             assert ok and tp_finalizes == 3 and commits == 3

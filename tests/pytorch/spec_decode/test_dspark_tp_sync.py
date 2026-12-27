@@ -89,7 +89,7 @@ def _sync_worker(rank, uri):
                               dspark=SimpleNamespace(bundled_draft=True, draft_query_len=5))
         proposer = agent.proposer = DSpark(cfg, device='cpu')
         model = proposer.model = _cpu_draft()
-        proposer._can_skip_context = lambda *args: True
+        proposer._materialize_context = lambda *args, **kwargs: None
         proposer._prepare_context_materialization = lambda inp, extra: (None, None, inp.seq_length, None)
         hidden = torch.randn(1, 10, 8)
         proposer._forward = lambda *a, **k: {'hidden_states': hidden}

@@ -70,33 +70,18 @@ class BaseSpecModelAgent:
     def get_planned_draft_num_tokens(self, inputs: ModelInputs) -> int:
         """Plan DP draft load before the target forward, using only host metadata.
 
-        A mixed scheduler may supply a count directly or a host mask over
-        [decode, prefill]. Non-final chunks never contribute draft queries.
+        A scheduler may supply an explicit host ``num_draft_seqs`` count;
+        otherwise the full batch token count is planned.
         """
         if self.method != 'dspark':
             return inputs.input_ids.numel()
         count = getattr(inputs, 'num_draft_seqs', None)
-        if not getattr(inputs, 'is_mixed_batch', count is not None):
-            return inputs.input_ids.numel()
-
-        def host_count(value):
-            if isinstance(value, torch.Tensor) and value.device.type != 'cpu':
-                raise ValueError('Mixed draft counts must be computed by the host scheduler.')
-            return int(value)
-
         if count is None:
-            decode = host_count(inputs.num_decode_seqs)
-            final = getattr(inputs, 'num_final_prefill_seqs', None)
-            if final is None:
-                mask = getattr(inputs, 'seq_emits_token_mask', None)
-                if mask is None:
-                    mask = getattr(inputs, 'prefill_is_last_chunk', None)
-                if mask is None or (isinstance(mask, torch.Tensor) and mask.device.type != 'cpu'):
-                    raise ValueError('Mixed draft planning requires a host draft count or host emission mask.')
-                final = sum(bool(flag) for flag in mask[decode:])
-            count = decode + host_count(final)
-        # Even a rank with only non-final chunks participates in draft EP.
-        return max(1, host_count(count)) * self.specdecode_config.dspark.draft_query_len
+            return inputs.input_ids.numel()
+        if isinstance(count, torch.Tensor) and count.device.type != 'cpu':
+            raise ValueError('Planned draft counts must be computed by the host scheduler.')
+        # Even a rank with zero emitting sequences participates in draft EP.
+        return max(1, int(count)) * self.specdecode_config.dspark.draft_query_len
 
     def get_proposal_method(self):
         """Return the proposal protocol, including on proposer-less followers.

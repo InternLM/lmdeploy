@@ -6328,10 +6328,9 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         # explicit Pass-2 reload. Never mix in the original disk checkpoint.
         missing = {layer.layer_id for layer in self.layers
                    if layer.engram is not None and not layer.engram.store.is_loaded
+                   and not layer.engram.store._mutated_online
                    and layer.layer_id not in self._online_engram_invalidated_layers}
         if not missing:
-            return
-        if any(layer.engram is not None and layer.engram.store._mutated_online for layer in self.layers):
             return
         if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
             return

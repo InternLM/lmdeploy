@@ -68,9 +68,18 @@ def _check_agent(model, hidden, full):
 
     agent.async_forward = forward
     for dummy, is_decoding, return_logits in ((False, True, False), (False, False, True), (True, True, True)):
-        inputs = SimpleNamespace(is_dummy=dummy, is_decoding=is_decoding)
+        inputs = SimpleNamespace(is_dummy=dummy, is_decoding=is_decoding,
+                                 seq_length=torch.tensor([2, 2, 3]),
+                                 logits_indices=None, seq_logit_length=None)
         result = asyncio.run(agent._async_model_forward(inputs, return_logits))
-        torch.testing.assert_close(result['logits'], full, rtol=0, atol=0)
+        expected = full if is_decoding else full[:, torch.tensor([1, 3, 6])]
+        torch.testing.assert_close(result['logits'], expected, rtol=0, atol=0)
+    indices = torch.tensor([1, 4], dtype=torch.long)
+    inputs = SimpleNamespace(is_dummy=False, is_decoding=False,
+                             seq_length=torch.tensor([2, 2, 3]),
+                             logits_indices=indices, seq_logit_length=torch.tensor([2], dtype=torch.long))
+    result = asyncio.run(agent._async_model_forward(inputs, False))
+    torch.testing.assert_close(result['logits'], full[0, indices], rtol=0, atol=0)
 
 
 def _worker(rank, world, uri):
