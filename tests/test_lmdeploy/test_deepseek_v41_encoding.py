@@ -1943,7 +1943,6 @@ def test_phase5_a02_spec_verify_capture_preserves_pending_spec_tx(monkeypatch) -
         staticmethod(
             lambda *a, **kw: SimpleNamespace(
                 is_decoding=True,
-                decode_part=None,
                 max_q_seqlen=4,
                 start_pos=torch.tensor([10], dtype=torch.int32),
                 q_seqlens=torch.tensor([4], dtype=torch.int32),
@@ -2036,7 +2035,6 @@ def test_phase5_a03_a12_a15_lifecycle_materialization_abort_and_megamoe_workspac
         staticmethod(
             lambda *a, **kw: SimpleNamespace(
                 is_decoding=True,
-                decode_part=None,
                 max_q_seqlen=1,
                 start_pos=torch.tensor([0], dtype=torch.int32),
                 q_seqlens=torch.tensor([1], dtype=torch.int32),

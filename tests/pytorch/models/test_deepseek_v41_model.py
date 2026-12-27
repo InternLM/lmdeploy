@@ -6996,3 +6996,193 @@ def test_replay_startup_selects_mhc_for_each_q_bucket(monkeypatch):
     assert calls == {(q, kv, False, True) for q in (128, 132) for kv in (2048, 4096, 8704)} | {
         (1, 8704, True, False),
     }
+
+
+def _exercise_p1_s1_1_sp_full_cut_and_exact_aux(rank, rendezvous):
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from lmdeploy.pytorch.backends.default.norm import DefaultRMSNormImpl
+    from lmdeploy.pytorch.config import DistConfig
+    from lmdeploy.pytorch.distributed import DistContext, DistGroup, get_dist_manager
+    from lmdeploy.pytorch.models.deepseek_v41 import model as mod
+
+    dist.init_process_group('gloo', init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=30))
+    try:
+        group = dist.group.WORLD
+        tp = DistGroup(rank=rank, gpu_group=group, cpu_group=group)
+        dctx = DistContext(rank=rank, tp_group=tp, attn_tp_group=tp, moe_tp_group=tp, mlp_tp_group=tp,
+                           dcp_group=DistGroup(), cpu_group=group, dist_config=DistConfig(tp=2))
+        with get_dist_manager().context(dctx), torch.no_grad():
+            model = _gate2_cpu_model(layers=4, engram=False)
+            model.enable_deterministic = False
+            model.args.window_size = 4
+            model._decoder_replay_cut = 2
+            model.get_rotary_pos_emb = lambda pos: (
+                torch.ones(pos.numel(), 4), torch.zeros(pos.numel(), 4), torch.zeros(pos.numel(), 4)
+            )
+            model._write_cut_kv = lambda *a, **k: None
+            model._get_target_aux_layers = lambda: (3,)
+            model._synced_sp_min_tokens = 8
+            model._any_rank_return_routed_experts = False
+            dim = model.args.dim
+            torch.manual_seed(17)
+            model.embed.weight.data.normal_(0, 0.05)
+
+            for lid, layer in enumerate(model.layers):
+                layer.attn_norm.impl = DefaultRMSNormImpl(dim, model.args.norm_eps)
+                layer.ffn_norm.impl = DefaultRMSNormImpl(dim, model.args.norm_eps)
+                layer.use_prefill_fusion = lambda h, meta: False
+                layer.hc_prepost.pre_reduce = lambda h, mix, dtype: (h * mix.unsqueeze(-1).to(h.dtype)).sum(dim=2)
+                layer.hc_prepost.post_expand = lambda out, res, post, comb: res + out.unsqueeze(2) * 0.05
+                layer.hc_prepost.hc_mixes = lambda h, fn, scale, base, eps, *a, **k: (
+                    h.new_full((h.size(0), h.size(1), h.size(2)), 0.25, dtype=torch.float32),
+                    h.new_ones((h.size(0), h.size(1), h.size(2)), dtype=torch.float32),
+                    None,
+                )
+
+                def _make_attn(layer_id):
+                    def _attn(x, *args, sp=None, **kwargs):
+                        # Validate no double-gather: if SP is active, x must match sp.rows (not full T).
+                        if sp is not None:
+                            assert x.size(1) == sp.rows, (
+                                f'layer {layer_id} got x.size(1)={x.size(1)} with sp.rows={sp.rows}'
+                            )
+                        return x * (1.0 + 0.02 * layer_id)
+                    return _attn
+
+                def _make_ffn(layer_id):
+                    def _ffn(x, *args, sp=None, **kwargs):
+                        if sp is not None:
+                            assert x.size(1) == sp.rows
+                        return x * (0.5 + 0.01 * layer_id)
+                    return _ffn
+
+                layer.attn.forward = _make_attn(lid)
+                layer.ffn.forward = _make_ffn(lid)
+
+            # 1. Verify _prefill_sp aux_layers gate directly for replay_cut=None vs replay_cut=2.
+            fake_cuda = SimpleNamespace(is_cuda=True, size=lambda i: (1, 13)[i])
+            meta_gate = _gate2_replay_meta([13], [0])
+            ctx_gate = SimpleNamespace(local_adapter_ids=None, dp_meta=None)
+            with patch.object(mod, '_sp_layer_supported', return_value=True), \
+                 patch.object(torch.cuda, 'is_current_stream_capturing', return_value=False):
+                assert model._prefill_sp(ctx_gate, meta_gate, fake_cuda, None, (3,), None, False, False) is not None
+                assert model._prefill_sp(ctx_gate, meta_gate, fake_cuda, 2, (3,), None, False, False) is not None
+                assert model._prefill_sp(ctx_gate, meta_gate, fake_cuda, 2, (1,), None, False, False) is None
+
+            # 2. Run forward() for both full_cut (decoder_mode='mask') and exact mode (replay_cut=None).
+            num_tokens = 13
+            tokens = [i % 200 + 3 for i in range(num_tokens)]
+            helper = TestDeepseekV41TinyForward()
+            state, block_caches = helper._allocate_caches(
+                model, model.config, torch.device('cpu'), num_blocks=4, num_slots=2)
+            for mode_name, policy, dec_mode, expect_cut in (
+                ('full_cut_mask', 'hot_swa_plus_bounded_replay', 'mask', 2),
+                ('exact_aux', 'exact', 'off', None),
+            ):
+                seen_cuts = []
+                outputs = []
+                for use_sp in (False, True):
+                    def _fake_sp(ctx, meta, h_emb, replay_cut, aux_layers, *a, _use=use_sp):
+                        seen_cuts.append(replay_cut)
+                        if not _use:
+                            return None
+                        return mod._V41PrefillSP(h_emb.size(1), 2, rank, group)
+
+                    ctx, kw = _make_batch_step(
+                        tokens, [num_tokens], [num_tokens], [0], [[1]], state, block_caches,
+                        torch.device('cpu'), is_decoding=False)
+                    ctx.cache_config.swa_recovery_policy = policy
+                    ctx.cache_config.encoder_swa_bounded_replay = 'off'
+                    ctx.cache_config.decoder_swa_bounded_replay = dec_mode
+                    with patch.object(model, '_prefill_sp', side_effect=_fake_sp), \
+                         model.ctx_mgr.context(ctx):
+                        out = model(**kw)
+                    outputs.append(out)
+                assert seen_cuts == [expect_cut, expect_cut], f'{mode_name}: got seen_cuts={seen_cuts}'
+                ref, got = outputs
+                torch.testing.assert_close(got['hidden_states'], ref['hidden_states'], rtol=0, atol=0)
+                torch.testing.assert_close(got['aux_hidden_states'], ref['aux_hidden_states'], rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_p1_s1_1_prefill_sp_full_cut_unshard_and_aux_gather(tmp_path):
+    """P1-S1-1: TP2 Gloo test for full_cut SP unshard at L20 (no double-AllGather) and exact-mode aux_cat gather."""
+    if not torch.distributed.is_gloo_available():
+        pytest.skip('Gloo required')
+    torch.multiprocessing.spawn(
+        _exercise_p1_s1_1_sp_full_cut_and_exact_aux,
+        args=((tmp_path / 'sp_full_cut').as_uri(),),
+        nprocs=2,
+    )
+
+
+def test_p1_s1_3_engram_abort_invalidates_store_and_blocks_mixed_reload(tmp_path, monkeypatch):
+    """P1-S1-3: Aborting an unfrozen online Engram update invalidates touched stores and blocks regular-only reload."""
+    from lmdeploy.pytorch.models.deepseek_v41.engram import V41Engram
+
+    monkeypatch.setenv('LMDEPLOY_V41_ENGRAM_FROZEN', '0')
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_PLACEMENT', 'cpu')
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '0')
+    model = _gate2_cpu_model(layers=4, engram=True)
+    # Write a valid disk checkpoint to also verify _maybe_autoload_engram skips stale disk autoload after mutation.
+    ckpt_dir = tmp_path / 'ckpt'
+    _write_tiny_engram_ckpt(ckpt_dir, model.config)
+    model.set_external_weights_context({'model_path': str(ckpt_dir), 'runai_uri': None, 'runai_config': None})
+    model.load_external_weights(str(ckpt_dir), device='cpu')
+    eng = model.layers[1].engram
+    assert eng.store.is_loaded
+    w_name, s_name = V41Engram.embed_tensor_names(1)
+    new_w = torch.full(eng.store.weight.shape, 0x38, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    new_s = torch.full(eng.store.scale.shape, 127, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    # Seed regular checkpoint keys so reload can emulate full non-external recovery.
+    expected_regular = model.expected_checkpoint_weight_names(include_external=False)
+
+    # 1. Bucket 1 writes embed.weight only -> scale is invalidated immediately so mixed (B, A) cannot finalize.
+    model.begin_weight_update()
+    model.load_weights([(w_name, new_w)])
+    assert eng.store._weight_populated is True
+    assert eng.store._scale_populated is False
+    assert eng.store.is_loaded is False
+
+    # 2. Bucket 2 fails -> abort_weight_update clears both halves and removes external keys.
+    model.abort_weight_update()
+    assert eng.store._weight_populated is False
+    assert eng.store._scale_populated is False
+    assert eng.store.is_loaded is False
+    assert w_name not in model._loaded_external_keys and s_name not in model._loaded_external_keys
+
+    # 3. Regular-only reload MUST fail validate_external_weights_ready (and must NOT autoload stale disk ckpt).
+    model.begin_weight_update()
+    model._loaded_checkpoint_keys.update(expected_regular)
+    with pytest.raises(RuntimeError, match='external Engram weights are not loaded'):
+        model.process_weights_after_loading()
+    assert eng.store.is_loaded is False
+
+    # 4. Reloading complete Engram pair (weight + scale) recovers cleanly.
+    model.begin_weight_update()
+    model._loaded_checkpoint_keys.update(expected_regular)
+    model.load_weights([(w_name, new_w), (s_name, new_s)])
+    model.process_weights_after_loading()
+    assert eng.store.is_loaded is True
+    assert 1 in model._last_update_touched_engram_layers
+
+    # 5. Post-finalize, pre-commit abort (e.g. peer vote / graph refresh failure) ALSO invalidates touched Engram.
+    model.abort_weight_update()
+    assert eng.store.is_loaded is False
+    assert eng.store._weight_populated is False and eng.store._scale_populated is False
+
+    # 6. Full reload + finalize + commit clears _last_update_touched_engram_layers so idle abort is a no-op.
+    model.begin_weight_update()
+    model._loaded_checkpoint_keys.update(expected_regular)
+    model.load_weights([(w_name, new_w), (s_name, new_s)])
+    model.process_weights_after_loading()
+    model.commit_weight_update()
+    assert not model._last_update_touched_engram_layers
+    model.abort_weight_update()
+    assert eng.store.is_loaded is True

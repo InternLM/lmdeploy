@@ -2567,6 +2567,8 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         self._in_online_weight_update: bool = False
         self._online_update_touched_moe_layers: set[int] = set()
         self._last_update_touched_moe_layers: set[int] = set()
+        self._online_update_touched_engram_layers: set[int] = set()
+        self._last_update_touched_engram_layers: set[int] = set()
         self._uncommitted_online_update: bool = False
         self._online_update_aborted = False
         self._online_update_tx_id = 0
@@ -2792,6 +2794,8 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             if not self._online_update_aborted:
                 self._online_update_touched_moe_layers.clear()
                 self._last_update_touched_moe_layers.clear()
+                getattr(self, '_online_update_touched_engram_layers', set()).clear()
+                getattr(self, '_last_update_touched_engram_layers', set()).clear()
             if torch.cuda.is_available() and torch.cuda.is_initialized():
                 torch.cuda.synchronize()
             self._clear_replay_tail_graphs(synchronized=True)
@@ -2804,6 +2808,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
     def commit_weight_update(self) -> None:
         """Mark the most recent finalized online weight update as globally committed."""
         self._last_update_touched_moe_layers.clear()
+        getattr(self, '_last_update_touched_engram_layers', set()).clear()
         self._uncommitted_online_update = False
         self._online_weights_mutated = False
 
@@ -2815,9 +2820,12 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             or layer.ffn.experts.down._has_dirty
             for layer in self.layers
         )
+        online_engram = getattr(self, '_online_update_touched_engram_layers', None)
+        last_engram = getattr(self, '_last_update_touched_engram_layers', None)
+        has_touched_engram = bool(online_engram) or bool(last_engram)
         if (not self._in_online_weight_update and not self._uncommitted_online_update
                 and not self._online_update_aborted and not has_dirty_experts
-                and not self._online_weights_mutated):
+                and not self._online_weights_mutated and not has_touched_engram):
             self._load_buffers.clear()
             return
         self._online_update_aborted = True
@@ -2838,6 +2846,18 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             layer.ffn.experts.abort_weight_update(force_poison=lid in touched)
         self._online_update_touched_moe_layers.clear()
         self._last_update_touched_moe_layers.clear()
+        touched_engram = (online_engram or set()) | (last_engram or set())
+        for lid in touched_engram:
+            engram = self.layers[lid].engram
+            if engram is not None:
+                engram.store._weight_populated = False
+                engram.store._scale_populated = False
+            for key in V41Engram.embed_tensor_names(lid):
+                self._loaded_external_keys.discard(key)
+        if online_engram is not None:
+            online_engram.clear()
+        if last_engram is not None:
+            last_engram.clear()
 
     def _record_dirty_experts(self):
         if self._in_online_weight_update:
@@ -2849,6 +2869,8 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
     def _reset_online_update(self):
         self._online_update_touched_moe_layers.clear()
         self._last_update_touched_moe_layers.clear()
+        getattr(self, '_online_update_touched_engram_layers', set()).clear()
+        getattr(self, '_last_update_touched_engram_layers', set()).clear()
         self._uncommitted_online_update = False
         self._online_update_aborted = False
         self._in_online_weight_update = False
@@ -3382,7 +3404,8 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         if threshold is None:
             threshold = int(os.environ.get('LMDEPLOY_V41_PREFILL_SP_MIN_TOKENS', '2048'))
         end = len(self.layers) if replay_cut is None else replay_cut
-        if threshold <= 0 or h_emb.size(1) < threshold or not end or any(lid < end for lid in aux_layers):
+        if (threshold <= 0 or h_emb.size(1) < threshold or not end
+                or (replay_cut is not None and any(lid < end for lid in aux_layers))):
             return None
         ctx = get_dist_manager().current_context()
         cfg = ctx.dist_config
@@ -4498,8 +4521,22 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         if replay_plan is not None:
             replay_cut, replay_rows, replay_meta, replay_dp_updates = replay_plan
 
+        encoder_mode, decoder_mode = self._swa_modes(context, return_ce_loss)
+        compact_kv = encoder_mode == 'compact' and v41_meta.write_floor is not None
+        compact_tail = (decoder_mode == 'compact' and getattr(cache_cfg, 'decoder_swa_bounded_replay', None)
+                        and (v41_meta.max_kv_seqlen or 0) > args.window_size)
+        skip_lengths = getattr(context, 'swa_skip_lengths', None)
+        decoder_start = getattr(context, 'swa_decoder_start', None)
+        # Keep the full hidden batch for decoder mask/off. Only the source
+        # projection may be shortened independently of the decoder row plan.
+        full_cut = (replay_rows is None and not v41_meta.is_decoding and not getattr(context, 'is_dummy', False)
+                    and (compact_kv or decoder_mode == 'mask' or compact_tail or decoder_start is not None)
+                    and self._can_use_decoder_replay())
+        if full_cut:
+            replay_cut = self._decoder_replay_cut
+
         aux_layers = self._get_target_aux_layers()
-        sp = self._prefill_sp(context, v41_meta, h_emb, replay_cut, aux_layers, all_routed_experts,
+        sp = self._prefill_sp(replay_context, v41_meta, h_emb, replay_cut, aux_layers, all_routed_experts,
                               reference_prefill, use_fused_mhc)
         full_image_mask = image_mask
         if sp is not None:
@@ -4536,19 +4573,6 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                                              num_layers=replica.size(1), end_pos=v41_meta.start_pos)
                 shared_state.replica_save = _build_internal_window_save(
                     v41_meta, safe_state_ids, context.swa_attach_pos, V41_REPLICA_ROWS, replica=True)
-        encoder_mode, decoder_mode = self._swa_modes(context, return_ce_loss)
-        compact_kv = encoder_mode == 'compact' and v41_meta.write_floor is not None
-        compact_tail = (decoder_mode == 'compact' and getattr(cache_cfg, 'decoder_swa_bounded_replay', None)
-                        and (v41_meta.max_kv_seqlen or 0) > args.window_size)
-        skip_lengths = getattr(context, 'swa_skip_lengths', None)
-        decoder_start = getattr(context, 'swa_decoder_start', None)
-        # Keep the full hidden batch for decoder mask/off. Only the source
-        # projection may be shortened independently of the decoder row plan.
-        full_cut = (replay_rows is None and not v41_meta.is_decoding and not getattr(context, 'is_dummy', False)
-                    and (compact_kv or decoder_mode == 'mask' or compact_tail or decoder_start is not None)
-                    and self._can_use_decoder_replay())
-        if full_cut:
-            replay_cut = self._decoder_replay_cut
         saved_dp_meta: dict[str, Any] | None = None
         write_window = True
         tail_completed = False
@@ -4756,6 +4780,16 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                                 tail_completed = True
                                 pending_post = None
                                 break
+                    elif sp is not None:
+                        # The common cut path flushed pending_post and gathered pre_attn_in for forward_kv.
+                        # Full-cut mask/off paths keep every row across the decoder tail.
+                        assert full_cut and pending_post is None and pre_mix is not None
+                        h = sp.gather(h[0]).unsqueeze(0)
+                        pre_mix = sp.gather(pre_mix[0]).unsqueeze(0)
+                        inv_attn = None
+                        image_mask = full_image_mask
+                        sp = None
+                        prefill_fusion = layer.use_prefill_fusion(h, v41_meta)
 
                 if lid in aux_layer_set:
                     if pending_post is not None:
@@ -4953,6 +4987,8 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 else torch.cat([aux_hidden_by_layer[lid] for lid in aux_layers], dim=-1)
             )
             assert aux_cat is not None
+            if not tail_completed and sp is not None:
+                aux_cat = sp.gather(aux_cat[0]).unsqueeze(0)
             if replay_rows is not None:
                 aux_full = aux_cat.new_zeros((1, num_tokens, aux_cat.size(-1)))
                 aux_full[0].index_copy_(0, replay_rows, aux_cat[0])
@@ -6054,6 +6090,8 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             return
         if not any(layer.engram is not None and not layer.engram.store.is_loaded for layer in self.layers):
             return
+        if any(layer.engram is not None and layer.engram.store._mutated_online for layer in self.layers):
+            return
         if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
             return
         allow_autoload = (
@@ -6115,6 +6153,10 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             if self._in_online_weight_update:
                 self._last_update_touched_moe_layers = self._online_update_touched_moe_layers.copy()
                 self._online_update_touched_moe_layers.clear()
+                online_engram = getattr(self, '_online_update_touched_engram_layers', None)
+                if online_engram is not None:
+                    self._last_update_touched_engram_layers = online_engram.copy()
+                    online_engram.clear()
             self._online_update_aborted = False
         except BaseException:
             self._weights_materialized = False
@@ -6366,7 +6408,15 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             self._check_engram_manifest(embeds)
             for name, tensor in embeds:
                 self._online_weights_mutated = True
-                layer = self.layers[int(name.split('.')[1])]
+                lid = int(name.split('.')[1])
+                layer = self.layers[lid]
+                if lid not in self._online_update_touched_engram_layers:
+                    self._online_update_touched_engram_layers.add(lid)
+                    if layer.engram is not None:
+                        layer.engram.store._weight_populated = False
+                        layer.engram.store._scale_populated = False
+                    for key in V41Engram.embed_tensor_names(lid):
+                        self._loaded_external_keys.discard(key)
                 layer.engram.load_online_embed_tensor(name, tensor, tx_id=self._online_update_tx_id,
                                                      prior_error=str(error) if error is not None else None)
                 self._loaded_external_keys.add(name)

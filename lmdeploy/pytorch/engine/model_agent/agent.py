@@ -6,7 +6,7 @@ import logging
 import os
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields
 from functools import partial
@@ -2345,6 +2345,17 @@ class BaseModelAgent:
             if abort_upd is not None:
                 abort_upd()
 
+    def _commit_updated_models(self) -> None:
+        """Mark the most recent finalized online weight update as globally committed."""
+        patched = getattr(self, 'patched_model', None)
+        model = patched.get_model() if patched is not None and hasattr(patched, 'get_model') else patched
+        spec_agent = getattr(self, 'spec_agent', None)
+        spec_model = spec_agent.get_model() if spec_agent is not None and hasattr(spec_agent, 'get_model') else None
+        for target in filter(None, [model, spec_model]):
+            commit_upd = getattr(target, 'commit_weight_update', None)
+            if commit_upd is not None:
+                commit_upd()
+
     def _load_updated_weight_bucket(self, weights: list[tuple[str, torch.Tensor]], op_name: str):
         """Load one externally supplied bucket into the target and draft
         models."""
@@ -2400,15 +2411,17 @@ class BaseModelAgent:
                 return f'rank {rank}: {error}'
         return None
 
-    def _finalize_updated_modules(self):
+    def _finalize_updated_modules(self, *, loaded_targets: Iterable[Any] | None = None):
         """Finalize refreshed target and draft weights before graph reuse."""
         self._weight_update_mutated = True
+        loaded_ids = {id(t) for t in loaded_targets} if loaded_targets is not None else set()
         model = self.patched_model.get_model() if self.patched_model is not None else None
         spec_model = self.spec_agent.get_model()
         for target in filter(None, [model, spec_model]):
-            begin_upd = getattr(target, 'begin_weight_update', None)
-            if begin_upd is not None:
-                begin_upd()
+            if id(target) not in loaded_ids:
+                begin_upd = getattr(target, 'begin_weight_update', None)
+                if begin_upd is not None:
+                    begin_upd()
             process_weights_after_loading(target)
             torch.cuda.synchronize()
 
@@ -2426,40 +2439,61 @@ class BaseModelAgent:
         if not is_sleeping and get_prefill_sizes is not None and get_prefill_sizes():
             self.warmup()
 
-    def _finalize_updated_weights(self, weight_version: str | None = None, *, local_error: str | None = None):
-        """Finalize module-specific weights and invalidate captured graphs."""
+    def _finalize_updated_weights(
+        self,
+        weight_version: str | None = None,
+        *,
+        local_error: str | None = None,
+        local_exc: Exception | None = None,
+        loaded_targets: Iterable[Any] | None = None,
+        fail_prefix: str = 'Weight update',
+        abort_on_error: bool = True,
+    ):
+        """Vote load readiness, finalize module weights uniformly, refresh graphs, and commit."""
         versioned = self._rl_store_versioning_enabled()
         can_vote = self._has_distributed_error_vote()
-        local_exc: Exception | None = None
-        if local_error is None:
+
+        # Phase 1: Global load-status vote BEFORE any rank enters process_weights_after_loading()
+        # (which may run TP-group collectives such as distributed capability voting).
+        peer_error = self._gather_first_rank_error(local_error)
+        if peer_error is None:
             try:
-                self._finalize_updated_modules()
+                self._finalize_updated_modules(loaded_targets=loaded_targets)
             except Exception as exc:
                 if not (versioned or can_vote):
-                    self._abort_updated_models()
+                    if abort_on_error:
+                        self._abort_updated_models()
                     raise
                 local_exc = exc
                 local_error = f'{type(exc).__name__}: {exc}'
-        peer_error = self._gather_first_rank_error(local_error)
+            # Phase 2: Global finalize-status vote BEFORE collective graph resets / warmup.
+            peer_error = self._gather_first_rank_error(local_error)
+
         if peer_error is None:
             try:
                 self._refresh_updated_graphs()
             except Exception as exc:
                 if not versioned:
-                    self._abort_updated_models()
+                    if abort_on_error:
+                        self._abort_updated_models()
                     raise
                 local_error = f'{type(exc).__name__}: {exc}'
+
         if versioned:
             try:
                 self._advance_rl_store_weight_version(version=weight_version, local_error=local_error)
             except Exception:
-                self._abort_updated_models()
+                if abort_on_error:
+                    self._abort_updated_models()
                 raise
         elif peer_error is not None:
-            self._abort_updated_models()
+            if abort_on_error:
+                self._abort_updated_models()
             if local_exc is not None:
                 raise local_exc
-            raise RuntimeError(f'Weight update failed on {peer_error}')
+            raise RuntimeError(f'{fail_prefix} failed on {peer_error}')
+
+        self._commit_updated_models()
 
     def get_checkpoint_engine_status(self) -> dict[str, Any]:
         """Return local readiness for checkpoint-engine CUDA IPC updates."""
@@ -2559,16 +2593,15 @@ class BaseModelAgent:
             zmq_handle,
             device_id=device_id,
             run=_load_weights,
-            post_hook=None if defer_finalize or local_error is not None else self._finalize_updated_weights,
+            post_hook=(None if defer_finalize or local_error is not None
+                       else lambda: self._finalize_updated_weights(abort_on_error=False)),
         )
         if defer_finalize:
             local_error = local_error or ctx.error
         if local_error is not None:
             raise RuntimeError(local_error)
-        if defer_finalize:
-            if versioned and not received_tensors:
-                raise RuntimeError('Checkpoint-engine refresh received no tensors')
-            self._finalize_updated_modules()
+        if defer_finalize and versioned and not received_tensors:
+            raise RuntimeError('Checkpoint-engine refresh received no tensors')
 
     @torch.inference_mode()
     def update_weights_from_ipc(self,
@@ -2595,24 +2628,15 @@ class BaseModelAgent:
                     local_error = f'{type(exc).__name__}: {exc}'
 
                 if defer_finalize:
-                    peer_error = self._gather_first_rank_error(local_error)
-                    if peer_error is None:
-                        try:
-                            self._refresh_updated_graphs()
-                        except Exception as exc:
-                            if not versioned:
-                                raise
-                            local_error = f'{type(exc).__name__}: {exc}'
-                    if versioned:
-                        # Vote after the IPC handshake: a rank whose transfer failed may
-                        # never enter CE's post_hook. The HTTP callback still waits for commit.
-                        self._advance_rl_store_weight_version(
-                            version=request.weight_version, local_error=local_error
-                        )
-                    elif peer_error is not None:
-                        if local_exc is not None:
-                            raise local_exc
-                        raise RuntimeError(f'Checkpoint-engine weight update failed on {peer_error}')
+                    # Vote after the IPC handshake and before module finalize: a rank
+                    # whose transfer failed may never enter CE's post_hook.
+                    self._finalize_updated_weights(
+                        weight_version=request.weight_version,
+                        local_error=local_error,
+                        local_exc=local_exc,
+                        fail_prefix='Checkpoint-engine weight update',
+                        abort_on_error=False,
+                    )
                 torch.cuda.empty_cache()
                 return True, 'Succeeded to update weights from checkpoint-engine IPC.'
             except Exception as e:  # noqa: BLE001
@@ -2714,64 +2738,44 @@ class BaseModelAgent:
                 if self._update_params_ipc_event is not None:
                     self._update_params_ipc_event.record()
 
-            if request.finished:
-                try:
-                    self._weight_update_mutated = True
-                    for m in filter(None, [model, spec_model]):
-                        if m not in loaded_targets:
-                            begin_upd = getattr(m, 'begin_weight_update', None)
-                            if begin_upd is not None:
-                                begin_upd()
-                        process_weights_after_loading(m)
-                        torch.cuda.synchronize()
-                finally:
-                    self._update_params_ipc_event = None
-                    self._update_params_ipc_tensor = None
+            return loaded_targets
 
         with self.all_context():
-            versioned = self._rl_store_versioning_enabled()
             can_vote = self._has_distributed_error_vote()
             local_error = None
             local_exc: Exception | None = None
+            loaded_targets: list[Any] = []
+            failed = False
             try:
                 try:
-                    _apply_bucket()
+                    loaded_targets = _apply_bucket()
                 except Exception as e:
+                    failed = True
                     if not (request.finished and can_vote):
                         self._abort_updated_models()
                         raise
-                    # Peers may already be waiting to finalize/commit. Vote even if this rank
-                    # failed before loading a tensor (e.g. malformed per-rank IPC).
+                    # Peers may already be waiting to vote before finalize/commit. Vote even
+                    # if this rank failed before loading a tensor (e.g. malformed per-rank IPC).
                     local_exc = e
                     local_error = f'{type(e).__name__}: {e}'
                 if request.finished:
-                    peer_error = self._gather_first_rank_error(local_error)
-                    if peer_error is None:
-                        try:
-                            self._refresh_updated_graphs()
-                        except Exception as e:
-                            if not versioned:
-                                self._abort_updated_models()
-                                raise
-                            local_error = f'{type(e).__name__}: {e}'
-                    if versioned:
-                        try:
-                            self._advance_rl_store_weight_version(
-                                version=request.weight_version,
-                                local_error=local_error,
-                            )
-                        except Exception:
-                            self._abort_updated_models()
-                            raise
-                    elif peer_error is not None:
-                        self._abort_updated_models()
-                        if local_exc is not None:
-                            raise local_exc
-                        raise RuntimeError(f'Weight update failed on {peer_error}')
-                if local_error is None:
+                    try:
+                        self._finalize_updated_weights(
+                            weight_version=request.weight_version,
+                            local_error=local_error,
+                            local_exc=local_exc,
+                            loaded_targets=loaded_targets,
+                        )
+                    except Exception:
+                        failed = True
+                        raise
+                if not failed:
                     torch.cuda.empty_cache()
             finally:
-                if not self._weight_update_mutated and local_error is not None:
+                if request.finished:
+                    self._update_params_ipc_event = None
+                    self._update_params_ipc_tensor = None
+                if not self._weight_update_mutated and failed:
                     self._rl_store_needs_commit = getattr(self, '_pre_update_rl_store_needs_commit', pending)
                 self._weight_update_store_untouched = getattr(self, '_rl_store_needs_commit', False) == pending
 
@@ -2873,12 +2877,12 @@ class BaseModelAgent:
                         raise
 
                 if request.finished:
-                    try:
-                        self._finalize_updated_weights(weight_version=request.weight_version, local_error=local_error)
-                    except Exception:
-                        if local_exc is not None and not self._rl_store_versioning_enabled():
-                            raise local_exc
-                        raise
+                    self._finalize_updated_weights(
+                        weight_version=request.weight_version,
+                        local_error=local_error,
+                        local_exc=local_exc,
+                        abort_on_error=False,
+                    )
 
                 torch.cuda.empty_cache()
                 return True, 'Succeeded to update parameter online.'

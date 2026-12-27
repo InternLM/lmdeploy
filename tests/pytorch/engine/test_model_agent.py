@@ -3624,3 +3624,144 @@ def test_mid_bucket_failure_calls_abort_weight_update():
     with pytest.raises(ValueError, match='bad tensor in bucket 1'):
         agent._load_updated_weight_bucket([('w', torch.ones(1))], 'test_op')
     assert events == ['begin', 'load', 'abort']
+
+
+def _exercise_two_group_load_failure_before_tp_finalize(rank, rendezvous):
+    """P1-S1-2 + P2-1: separate world vs TP CPU groups must vote load errors before TP finalize & call commit."""
+    import base64
+    import pickle
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_mod
+    from lmdeploy.serve.openai.protocol import (
+        UpdateParamsRequest,
+        UpdateWeightsFromDistributedRequest,
+        UpdateWeightsFromIPCRequest,
+    )
+
+    dist.init_process_group('gloo', init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=20))
+    tp_pg = dist.new_group(backend='gloo')
+    try:
+        agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+        agent.kv_connector = None
+        agent.dist_config = SimpleNamespace(world_size=2)
+        agent.dist_ctx = SimpleNamespace(
+            rank=rank,
+            cpu_group=dist.group.WORLD,
+            tp_group=SimpleNamespace(rank=rank, cpu_group=tp_pg),
+            attn_tp_group=SimpleNamespace(rank=rank, cpu_group=tp_pg),
+        )
+        agent.all_context = nullcontext
+        agent.state = SimpleNamespace(is_sleeping=True)
+        agent._update_params_ipc_tensor = None
+        agent._update_params_ipc_event = None
+        agent._checkpoint_engine_zmq_ctx = object()
+        agent._model_update_group = {'g': object()}
+        agent._pending_weight_group = None
+
+        aborts = 0
+        commits = 0
+        tp_finalizes = 0
+
+        class _TrackedModel(torch.nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.zeros(1, 1))
+
+            def load_weights(self, weights):
+                for _k, v in weights:
+                    self.weight.data.copy_(v)
+
+            def abort_weight_update(self):
+                nonlocal aborts
+                aborts += 1
+
+            def commit_weight_update(self):
+                nonlocal commits
+                commits += 1
+
+        model = _TrackedModel()
+        agent.patched_model = SimpleNamespace(get_model=lambda: model)
+        agent.spec_agent = SimpleNamespace(get_model=lambda: None)
+        agent._split_updated_weights = lambda weights: (weights, [])
+        agent.reset_graph_runner = lambda: dist.barrier(group=dist.group.WORLD)
+
+        def _tp_collective_finalize(_target):
+            nonlocal tp_finalizes
+            tp_finalizes += 1
+            # Emulates DeepSeek-V4.1 _sync_distributed_capabilities on attn_tp_group.cpu_group.
+            # If only rank 0 entered finalize while rank 1 jumped to dist.group.WORLD, this deadlocks!
+            out = [None, None]
+            dist.all_gather_object(out, rank, group=tp_pg)
+            assert out == [0, 1]
+
+        with (
+            patch.object(torch.cuda, 'synchronize'),
+            patch.object(torch.cuda, 'empty_cache'),
+            patch.object(torch.cuda, 'current_device', return_value=rank),
+            patch.object(torch.cuda, 'get_device_properties', return_value=SimpleNamespace(uuid=rank)),
+            patch.object(agent_mod, 'process_weights_after_loading', _tp_collective_finalize),
+        ):
+            # 1. update_params(finished=True): rank 1 fails deserialization; rank 0 must NOT enter tp_pg.
+            good_payload = base64.b64encode(pickle.dumps([])).decode()
+            bad_payload = 'not-valid-base64!!!'
+            req = UpdateParamsRequest(serialized_named_tensors=[good_payload, bad_payload], finished=True)
+            with pytest.raises(Exception):
+                agent.update_params(req)
+            assert tp_finalizes == 0 and commits == 0
+
+            # 2. update_weights_from_ipc(defer_finalize=True): rank 1 missing handle; rank 0 must NOT enter tp_pg.
+            ipc_fail = UpdateWeightsFromIPCRequest(zmq_handles={'GPU-0': 'ep0'})
+            fake_worker = SimpleNamespace(
+                update_weights_from_ipc=lambda _ctx, _h, *, device_id, run, post_hook: run(
+                    [('weight', torch.ones(1, 1))]
+                )
+            )
+            with patch.object(agent_mod.importlib, 'import_module', return_value=fake_worker):
+                ok, msg = agent.update_weights_from_ipc(ipc_fail)
+            assert not ok and 'No checkpoint-engine ZMQ handle' in msg
+            assert tp_finalizes == 0 and commits == 0 and aborts == 1
+
+            # 3. update_weights_from_distributed(finished=True): rank 1 rejects; rank 0 must NOT enter tp_pg.
+            dist_req = UpdateWeightsFromDistributedRequest(
+                names=[], shapes=[], dtypes=[], group_name='g', finished=True,
+            )
+            ok, msg = agent.update_weights_from_distributed(
+                dist_req, reject_reason='rank 1 load failed' if rank == 1 else None
+            )
+            assert not ok and 'rank 1 load failed' in msg
+            assert tp_finalizes == 0 and commits == 0
+
+            # 4. Success paths for all 3 methods: both ranks run tp_pg finalize and call commit_weight_update().
+            req_ok = UpdateParamsRequest(serialized_named_tensors=[good_payload, good_payload], finished=True)
+            agent.update_params(req_ok)
+            assert tp_finalizes == 1 and commits == 1
+
+            ipc_ok = UpdateWeightsFromIPCRequest(zmq_handles={'GPU-0': 'ep0', 'GPU-1': 'ep1'})
+            with patch.object(agent_mod.importlib, 'import_module', return_value=fake_worker):
+                ok, _ = agent.update_weights_from_ipc(ipc_ok)
+            assert ok and tp_finalizes == 2 and commits == 2
+
+            ok, _ = agent.update_weights_from_distributed(dist_req)
+            assert ok and tp_finalizes == 3 and commits == 3
+    finally:
+        dist.destroy_process_group()
+
+
+def test_p1_s1_2_two_group_load_failure_votes_before_tp_finalize_and_commits(tmp_path):
+    """P1-S1-2 + P2-1: 2-rank Gloo test with distinct world/TP groups verifying no deadlock + commit hook."""
+    import torch.distributed as dist
+    import torch.multiprocessing as mp
+
+    if not dist.is_gloo_available():
+        pytest.skip('requires Gloo')
+    mp.spawn(
+        _exercise_two_group_load_failure_before_tp_finalize,
+        args=((tmp_path / 'gloo_p1_s1_2').as_uri(),),
+        nprocs=2,
+    )
