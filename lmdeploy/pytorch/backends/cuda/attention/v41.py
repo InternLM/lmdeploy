@@ -18,8 +18,9 @@ Decode & multi-token verify dispatch:
     verify (``s_q = 1..6``), packed variable ``q_lens`` verify
     (``T = sum(q_lens)``), and bidirectional draft mode (unified ring or
     Region A SWA + Region B ephemeral KV).
-  - Enforces ``flatten_v4_kv -> snapshot_window_slots_fp8 -> pack_window_tokens_fp8 -> attention``
-    whenever ``meta.window_snapshot_fn`` is installed.
+
+Prefill reads the old window into compact FP8 pages or a flat BF16 buffer
+before taking snapshots and updating the persistent ring.
 """
 
 from __future__ import annotations
@@ -59,6 +60,7 @@ from lmdeploy.pytorch.consts import (
     V41_WINDOW_KV_CACHE_NAME,
     V41_WINDOW_SIZE,
 )
+from lmdeploy.pytorch.kernels.cuda.v4_pack_window import pack_prefill_swa_fp8
 from lmdeploy.pytorch.kernels.cuda.v4_sparse_indices import (
     build_decode_compressed_sparse_indices,
     build_decode_prefix_compressed_sparse_indices,
@@ -67,6 +69,7 @@ from lmdeploy.pytorch.kernels.cuda.v4_sparse_indices import (
     build_decode_verify_window_sparse_indices,
     build_decode_window_sparse_indices,
     build_prefill_sparse_indices,
+    build_prefill_swa_sparse_indices,
 )
 from lmdeploy.pytorch.kernels.cuda.v41_indexer import (
     V41_INDEX_MAX_SCORE_BYTES,
@@ -123,6 +126,20 @@ class _V41DecodeVerifyMeta:
 
 
 @dataclass
+class _V41PrefillSwaMeta:
+    """Layer-invariant mapping from query rows to compact SWA pages."""
+
+    swa_cu: torch.Tensor
+    swa_lens: torch.Tensor
+    total_swa_tokens: int
+    max_swa_len: int
+    swa_indices: torch.Tensor
+    swa_topk_len_cute: torch.Tensor
+    swa_topk_len_fm: torch.Tensor
+    is_padded_tok: torch.Tensor
+
+
+@dataclass
 class V41AttentionMetadata(V4AttentionMetadata):
     """Step-level DeepSeek-V4.1 attention metadata shared across all layers."""
 
@@ -131,6 +148,8 @@ class V41AttentionMetadata(V4AttentionMetadata):
     decode_verify: _V41DecodeVerifyMeta | None = None
     prefill_window: _V4PrefillWindowMeta | None = None
     prefill_shared: _V4PrefillSharedMeta | None = None
+    prefill_swa: _V41PrefillSwaMeta | None = None
+    prefill_swa_fp8_buf: torch.Tensor | None = None
     prefill_index_k_cache: dict[
         tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
     ] = field(default_factory=dict)
@@ -144,7 +163,7 @@ class V41AttentionMetadata(V4AttentionMetadata):
         tuple[int, int],
         tuple[V4IndexerOutput, torch.Tensor, torch.Tensor | None, torch.Tensor | None],
     ] = field(default_factory=dict)
-    flash_mla_sched_cache: dict[tuple[int, int, int, int], object] = field(default_factory=dict)
+    flash_mla_sched_cache: dict[tuple[int, ...], object] = field(default_factory=dict)
     ring_storage_capacity: int | None = None
     bidirectional: bool = False
     window_snapshot_fn: Callable[[torch.Tensor, torch.Tensor, V41AttentionMetadata], None] | None = None
@@ -899,6 +918,7 @@ class V41AttentionRunner:
         scale: float = 512**-0.5,
         window_size: int = V41_WINDOW_SIZE,
         compress_ratio: int = 0,
+        deterministic: bool = False,
     ) -> None:
         if compress_ratio not in (0, 1, 2):
             raise ValueError(f'V41AttentionRunner supports compress_ratio in (0, 1, 2), got {compress_ratio}.')
@@ -906,6 +926,7 @@ class V41AttentionRunner:
         self.scale = scale
         self.window_size = window_size
         self.compress_ratio = compress_ratio
+        self.deterministic = deterministic
         self._flash_mla = None
         self._flatten_v4_kv_fn = None
         self._pack_window_fp8_fn = None
@@ -927,7 +948,8 @@ class V41AttentionRunner:
         if self._flatten_v4_kv_fn is None:
             from lmdeploy.pytorch.kernels.cuda.v4_flatten_kv import flatten_v4_kv
 
-            self._flatten_v4_kv_fn = flatten_v4_kv
+            # Only explicit overrides should disable paged prefill on later steps.
+            return flatten_v4_kv
         return self._flatten_v4_kv_fn
 
     @_flatten_v4_kv.setter
@@ -982,8 +1004,15 @@ class V41AttentionRunner:
         padded_heads: int,
         num_rows: int,
         page_block_size: int,
+        extra_page_block_size: int,
+        *,
+        topk_length: torch.Tensor | None = None,
+        extra_topk_length: torch.Tensor | None = None,
     ):
-        key = (self.compress_ratio, padded_heads, num_rows, page_block_size)
+        # Paged prefill lengths can vary by indexer. Both tensors stay alive in
+        # the step metadata, so identity is sufficient without a device read.
+        key = (self.compress_ratio, padded_heads, num_rows, page_block_size, extra_page_block_size,
+               id(topk_length), id(extra_topk_length))
         sched_meta = meta.flash_mla_sched_cache.get(key)
         if sched_meta is None:
             sched_meta, _ = self.flash_mla.get_mla_metadata()
@@ -1149,7 +1178,7 @@ class V41AttentionRunner:
             page_block_size = extra_k_cache.size(1)
 
         padded_q, padded_sink, orig_heads = _pad_query_heads(q_dec, attn_sink)
-        sched_meta = self._get_flash_mla_sched_meta(meta, padded_q.size(2), bsz, page_block_size)
+        sched_meta = self._get_flash_mla_sched_meta(meta, padded_q.size(2), bsz, page_block_size, extra_k_cache.size(1))
 
         output, _ = self.flash_mla.flash_mla_with_kvcache(
             padded_q,
@@ -1350,7 +1379,8 @@ class V41AttentionRunner:
 
         q_4d = q_3d.unsqueeze(1)
         padded_q, padded_sink, orig_heads = _pad_query_heads(q_4d, attn_sink)
-        sched_meta = self._get_flash_mla_sched_meta(meta, padded_q.size(2), total_tokens, page_block_size)
+        sched_meta = self._get_flash_mla_sched_meta(
+            meta, padded_q.size(2), total_tokens, page_block_size, extra_k_cache.size(1))
 
         output, _ = self.flash_mla.flash_mla_with_kvcache(
             padded_q,
@@ -1371,6 +1401,107 @@ class V41AttentionRunner:
         )
         return output[:, 0, :orig_heads].unsqueeze(0).contiguous()
 
+    @staticmethod
+    def paged_prefill_enabled(max_kv_seqlen: int | None) -> bool:
+        """Host-only dispatch policy shared with the replay-tail graph key."""
+        mode = os.getenv('LMDEPLOY_V41_PAGED_PREFILL_MLA', '1').strip().lower()
+        if mode in ('0', 'false', 'off', 'no'):
+            return False
+        min_kv = int(os.getenv('LMDEPLOY_V41_PAGED_PREFILL_MIN_KV', '1024'))
+        return (max_kv_seqlen or 0) >= min_kv
+
+    def _should_use_paged_prefill(self, meta, q_3d, index_out) -> bool:
+        return (self.compress_ratio > 0 and index_out is not None and not self.deterministic
+                and q_3d.is_cuda and self.head_dim == 512 and self._flatten_v4_kv_fn is None
+                and meta.block_offsets.size(1) > 0 and self.paged_prefill_enabled(meta.max_kv_seqlen))
+
+    def _get_prefill_swa(self, meta: V41AttentionMetadata, slot: torch.Tensor) -> _V41PrefillSwaMeta:
+        if meta.prefill_swa is not None:
+            return meta.prefill_swa
+        shared = meta.prefill_shared
+        r0 = meta.ratio_meta.get(0)
+        flat = r0.prefill if r0 is not None else None
+        if flat is not None:
+            lens, cu = flat.flat_kv_lens, flat.cu_seqlens_k
+            total, max_len = flat.total_flat_kv_tokens, flat.max_flat_kv_len
+        else:
+            # Static replay binds only r1. Record the prefix sum in the graph
+            # so live window lengths can change within the same capture bucket.
+            lens = shared.uncompressed_kv_lens.to(torch.int32)
+            cu = lens.new_zeros(lens.numel() + 1)
+            torch.cumsum(lens, dim=0, out=cu[1:])
+            total = (meta.sum_q_seqlen or shared.token_seq.numel()) + lens.numel() * self.window_size
+            max_len = min(self.window_size, meta.max_kv_seqlen or 0) + (meta.max_q_seqlen or 0)
+        indices, cute, fm, padded = build_prefill_swa_sparse_indices(
+            meta.start_pos, meta.q_seqlens, shared.token_seq, shared.token_pos, slot, cu,
+            self.window_size, kv_floor=meta.kv_floor)
+        meta.prefill_swa = _V41PrefillSwaMeta(cu, lens, total, max_len, indices, cute, fm, padded)
+        return meta.prefill_swa
+
+    def _forward_prefill_paged(
+        self,
+        q_3d: torch.Tensor,
+        raw_kv: torch.Tensor,
+        attn_sink: torch.Tensor,
+        meta: V41AttentionMetadata,
+        window_state_fp8: torch.Tensor,
+        compressed_kv_cache: torch.Tensor,
+        slot: torch.Tensor,
+        index_out: V4IndexerOutput,
+        *,
+        write_window: bool = True,
+    ) -> torch.Tensor:
+        """Attend directly to compressed pages and a compact per-layer SWA buffer."""
+        swa = self._get_prefill_swa(meta, slot)
+        # Read the old ring before snapshot and mutation. The next layer can
+        # overwrite these pages once attention has consumed them on this stream.
+        swa_fp8 = pack_prefill_swa_fp8(
+            window_state_fp8, raw_kv, slot, meta.start_pos, meta.cu_q_seqlens, swa.swa_cu, swa.swa_lens,
+            self.window_size, swa.total_swa_tokens, swa.max_swa_len, kv_floor=meta.kv_floor,
+            out=meta.prefill_swa_fp8_buf)
+        meta.prefill_swa_fp8_buf = swa_fp8
+        if meta.window_snapshot_fn is not None:
+            meta.window_snapshot_fn(window_state_fp8, slot, meta)
+        if write_window:
+            window = meta.prefill_window
+            self._pack_window_fp8(raw_kv, window_state_fp8, window.slot, window.ring_pos)
+
+        key = (id(index_out), self.compress_ratio)
+        cached = meta.decode_comp_cache.get(key)
+        if cached is not None and cached[0] is index_out:
+            _, comp_indices, comp_lens_fm, comp_lens_cute = cached
+        else:
+            comp_indices = build_decode_verify_compressed_sparse_indices(
+                index_out.indices_in_kvcache, meta.block_offsets, meta.prefill_shared.token_seq,
+                meta.block_size, self.compress_ratio)
+            # FlashMLA processes one sentinel on padded rows. CuTe can skip them.
+            comp_indices[:, 0, 0].masked_fill_(swa.is_padded_tok, -1)
+            comp_lens_fm = index_out.topk_length.masked_fill(swa.is_padded_tok, 1)
+            comp_lens_cute = index_out.topk_length.masked_fill(swa.is_padded_tok, 0)
+            meta.decode_comp_cache[key] = (index_out, comp_indices, comp_lens_fm, comp_lens_cute)
+
+        tokens, heads, _ = q_3d.shape
+        max_stride = max(q_3d.stride(0), swa.swa_indices.stride(0), comp_indices.stride(0),
+                         swa_fp8.size(0), swa_fp8.size(1), compressed_kv_cache.size(0), compressed_kv_cache.size(1))
+        if self._should_use_cute(heads, tokens, q_3d.device, max_stride=max_stride):
+            out = v41_sparse_mla_cute(
+                q_3d, swa_fp8, swa.swa_indices, swa.swa_topk_len_cute,
+                compressed_cache=compressed_kv_cache, compressed_indices=comp_indices,
+                compressed_lens=comp_lens_cute, attn_sink=attn_sink, scale=self.scale)
+            return out.unsqueeze(0)
+
+        k_cache = compressed_kv_cache if compressed_kv_cache.dim() == 4 else compressed_kv_cache.unsqueeze(2)
+        q_4d, sink, orig_heads = _pad_query_heads(q_3d.unsqueeze(1), attn_sink)
+        sched = self._get_flash_mla_sched_meta(
+            meta, q_4d.size(2), tokens, k_cache.size(1), swa_fp8.size(1),
+            topk_length=comp_lens_fm, extra_topk_length=swa.swa_topk_len_fm)
+        output, _ = self.flash_mla.flash_mla_with_kvcache(
+            q_4d, k_cache=k_cache, block_table=None, cache_seqlens=None, head_dim_v=self.head_dim,
+            tile_scheduler_metadata=sched, softmax_scale=self.scale, causal=False, is_fp8_kvcache=True,
+            indices=comp_indices, attn_sink=sink, topk_length=comp_lens_fm, extra_k_cache=swa_fp8,
+            extra_indices_in_kvcache=swa.swa_indices, extra_topk_length=swa.swa_topk_len_fm)
+        return output[:, 0, :orig_heads].unsqueeze(0).contiguous()
+
     def _forward_prefill(
         self,
         q: torch.Tensor,
@@ -1389,10 +1520,16 @@ class V41AttentionRunner:
         if total_tokens == 0:
             return q.new_empty((1, 0, num_heads, self.head_dim))
 
+        raw_kv = kv.reshape(total_tokens, self.head_dim)
+        if self.compress_ratio and compressed_kv_cache is None:
+            raise ValueError(f'compressed_kv_cache is required for compress_ratio={self.compress_ratio}.')
+        if self._should_use_paged_prefill(meta, q_3d, index_out):
+            return self._forward_prefill_paged(
+                q_3d.contiguous(), raw_kv, attn_sink, meta, window_state_fp8, compressed_kv_cache, slot,
+                index_out, write_window=write_window)
+
         prefill_ratio = meta.get_ratio_meta(self.compress_ratio).prefill
         if self.compress_ratio:
-            if compressed_kv_cache is None:
-                raise ValueError(f'compressed_kv_cache is required for compress_ratio={self.compress_ratio}.')
             fp8_comp = compressed_kv_cache.squeeze(2) if compressed_kv_cache.dim() == 4 else compressed_kv_cache
             if index_out is not None:
                 compress_topk = index_out.indices_in_kvcache
@@ -1405,7 +1542,6 @@ class V41AttentionRunner:
             compress_topk = None
             compress_width = 0
 
-        raw_kv = kv.reshape(total_tokens, self.head_dim)
         # Mandatory ordering:
         #   flatten_v4_kv -> snapshot_window_slots_fp8 -> pack_window_tokens_fp8 -> attention
         # Flatten reads the pre-chunk window; snapshot captures pre-mutation

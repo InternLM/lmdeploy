@@ -1504,6 +1504,7 @@ class V41Attention(nn.Module):
             scale=self.softmax_scale,
             window_size=self.window_size,
             compress_ratio=self.compress_ratio,
+            deterministic=self.enable_deterministic,
         )
         self.apply_rotary = ApplyRotaryEmb(enable_fp32_compute=True)
 
@@ -5217,12 +5218,15 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             or v41_meta.window_snapshot_fn is not None
         ):
             return None
+        # The static metadata uses the bucket capacity for dispatch, even if the
+        # live prompt is shorter. Never reuse a graph across a dispatch change.
+        paged = V41AttentionRunner.paged_prefill_enabled(bucket.kv if bucket else v41_meta.max_kv_seqlen)
         if bucket is not None:
             return ('bucket', cut, bucket, tuple(h.shape[2:]), h.dtype,
                     tuple(shared_state.main_kv.shape), shared_state.main_kv.dtype,
                     tuple(shared_state.index_k.shape), shared_state.index_k.dtype,
                     aux_layers, bool(use_fused_mhc), v41_meta.ring_storage_capacity,
-                    shared_state.internal_win_save is not None)
+                    shared_state.internal_win_save is not None, paged)
         idx_meta = r1_meta.index_score_meta
         idx_sig = None
         if idx_meta is not None:
@@ -5275,6 +5279,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             v41_meta.kv_floor is not None,
             v41_meta.ring_storage_capacity,
             shared_state.internal_win_save is not None,
+            paged,
         )
 
     @staticmethod
