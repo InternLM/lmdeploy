@@ -15,6 +15,7 @@ from torch import nn
 
 from lmdeploy import turbomind
 from lmdeploy.pytorch.distributed import get_dist_manager
+from tests.pytorch.tm_4bit_utils import skip_on_hopper
 
 cuda_required = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 tm_required = pytest.mark.skipif(
@@ -136,6 +137,7 @@ def _release(layer):
     torch.cuda.empty_cache()
 
 
+@skip_on_hopper
 @torch.inference_mode()
 @tm_required
 def test_moe_tp2_down_bias_counts_once():

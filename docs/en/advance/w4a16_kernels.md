@@ -27,17 +27,18 @@ For example, `LMDEPLOY_TM_KERNELS=all` forces TurboMind globally.
 | ------------- | ---------------------------------------------------------- | --------------- |
 | `w4a16`       | Dense INT4 (AWQ, GPTQ, group-128 compressed-tensors)       | AWQ Triton      |
 | `moe_grouped` | Grouped INT4 MoE (AWQ, GPTQ, group-128 compressed-tensors) | Build error     |
+| `mxfp4`       | Grouped MXFP4 MoE (gpt-oss)                                | Build error     |
 
 AWQ Triton cannot fuse SiLU gate/up projections. A layer that explicitly
 requests this fusion raises a build-time error if routed to Triton.
 
 ## Hopper (SM90)
 
-TurboMind currently does not support dense W4A16 or grouped W4A16 MoE on
-Hopper (SM90). With `auto`, unfused dense W4A16 layers fall back to AWQ
-Triton. Forcing `w4a16=on` raises a build-time error. The grouped MoE
-formats listed above have no fallback and raise a build-time error under
-both `auto` and `on`.
+TurboMind currently does not support dense W4A16, grouped W4A16 MoE, or
+grouped MXFP4 MoE on Hopper (SM90). With `auto`, unfused dense W4A16 layers
+fall back to AWQ Triton. Forcing `w4a16=on` raises a build-time error.
+The grouped MoE formats listed above have no fallback and raise a
+build-time error under both `auto` and `on`.
 
 ## Legacy variable
 
