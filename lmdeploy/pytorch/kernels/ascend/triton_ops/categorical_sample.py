@@ -243,7 +243,14 @@ def _categorical_sample_kernel(
             block_ids,
             PADDED_NUM_BLOCKS,
         )
-        selected_block = tl.minimum(tl.min(candidate_blocks, axis=0), num_blocks - 1)
+        last_nonempty_block = tl.max(
+            tl.where(valid_block_mask & (block_mass > 0.0), block_ids, 0), axis=0)
+        selected_block = tl.where(
+            has_total_mass,
+            tl.minimum(tl.minimum(tl.min(candidate_blocks, axis=0), num_blocks - 1),
+                       last_nonempty_block),
+            0,
+        )
         prefix_before_block = tl.sum(
             tl.where(valid_block_mask & (block_ids < selected_block), block_mass, 0.0),
             axis=0,
@@ -270,7 +277,15 @@ def _categorical_sample_kernel(
             fine_block_ids,
             NUM_FINE_BLOCKS,
         )
-        selected_fine_block = tl.minimum(tl.min(candidate_fine_blocks, axis=0), NUM_FINE_BLOCKS - 1)
+        last_nonempty_fine = tl.max(
+            tl.where(is_random & has_total_mass & (fine_mass_values > 0.0), fine_block_ids, 0),
+            axis=0)
+        selected_fine_block = tl.where(
+            has_total_mass,
+            tl.minimum(tl.minimum(tl.min(candidate_fine_blocks, axis=0), NUM_FINE_BLOCKS - 1),
+                       last_nonempty_fine),
+            0,
+        )
         prefix_before_fine = tl.sum(
             tl.where(fine_block_ids < selected_fine_block, fine_mass_values, 0.0),
             axis=0,
@@ -312,6 +327,7 @@ def _categorical_sample_kernel(
         )
         categorical_token = fine_base + selected_offset
         categorical_token = tl.where(has_total_mass, categorical_token, 0)
+        categorical_token = tl.minimum(categorical_token, vocab_size - 1)
         sampled_token = tl.where(is_random, categorical_token, greedy_token)
         tl.store(sampled_ptr + token_idx, sampled_token)
 

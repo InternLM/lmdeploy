@@ -14,7 +14,8 @@ if TYPE_CHECKING:
 
 
 def get_model_inputs_next_decoding(inputs: ModelInputs, input_ids: torch.Tensor, max_q_seqlen: int,
-                                   model_metas, *, ssm_state_cursor: 'SSMStateCursor | None' = None) -> ModelInputs:
+                                   model_metas, *, ssm_state_cursor: 'SSMStateCursor | None' = None,
+                                   advance_ssm_state: bool = True) -> ModelInputs:
     """Next decoding step."""
     if input_ids.dim() == 1:
         input_ids = input_ids[None, :]
@@ -28,7 +29,7 @@ def get_model_inputs_next_decoding(inputs: ModelInputs, input_ids: torch.Tensor,
         index = inputs.seq_length.cumsum(0) - 1
         mrope_pos_ids = mrope_pos_ids[:, index] + 1
     ssm_state_meta = inputs.ssm_state_meta
-    if ssm_state_meta is not None:
+    if ssm_state_meta is not None and advance_ssm_state:
         consumed = (inputs.seq_length > 0).long()
         if ssm_state_cursor is None:
             raise ValueError('Compact state advancement requires the worker cursor.')
@@ -53,11 +54,46 @@ def get_model_inputs_next_decoding(inputs: ModelInputs, input_ids: torch.Tensor,
     )
 
 
-def select_prefill_model_inputs(inputs: ModelInputs, indices: list[int]) -> ModelInputs:
+def _prefill_host_lengths(inputs: ModelInputs, seq_lengths=None, history_lengths=None):
+    """Resolve packed prefill row lengths from host metadata (no device readback)."""
+    batch = int(inputs.seq_length.numel())
+    if seq_lengths is None:
+        if inputs.prefill_seq_lengths is not None:
+            seq_lengths = inputs.prefill_seq_lengths
+        elif inputs.sequence_info is not None:
+            seq_lengths = inputs.sequence_info.query_lengths
+            if history_lengths is None:
+                history_lengths = inputs.sequence_info.history_lengths
+        elif inputs.seq_length.device.type == 'cpu':
+            seq_lengths = tuple(int(v) for v in inputs.seq_length)
+        else:
+            raise ValueError(
+                'Selecting prefill rows requires host seq_lengths metadata; '
+                'provide prefill_seq_lengths/sequence_info instead of a device readback.')
+    if history_lengths is None:
+        if inputs.prefill_history_lengths is not None:
+            history_lengths = inputs.prefill_history_lengths
+        elif inputs.history_lengths.device.type == 'cpu':
+            history_lengths = tuple(int(v) for v in inputs.history_lengths)
+        else:
+            raise ValueError(
+                'Selecting prefill rows requires host history_lengths metadata; '
+                'provide prefill_history_lengths/sequence_info instead of a device readback.')
+    seq_lengths = tuple(int(v) for v in seq_lengths)
+    history_lengths = tuple(int(v) for v in history_lengths)
+    if len(seq_lengths) != batch or len(history_lengths) != batch:
+        raise ValueError('Prefill host row lengths must match the batch size.')
+    return seq_lengths, history_lengths
+
+
+def select_prefill_model_inputs(inputs: ModelInputs, indices: list[int], *, seq_lengths=None,
+                                history_lengths=None) -> ModelInputs:
     """Select rows from packed prefill inputs before decode conversion.
 
     ``input_ids`` and ``mrope_pos_ids`` pack every row's query tokens along the
-    last dimension; row tensors use dim 0. Kept rows preserve row order.
+    last dimension; row tensors use dim 0. Kept rows preserve row order. Row
+    lengths come from host metadata (``prefill_seq_lengths``/``SequenceInfo``)
+    so mixed scoring-only batches never trigger a device-to-host sync.
     """
     keep = [int(i) for i in indices]
     if not keep:
@@ -65,8 +101,7 @@ def select_prefill_model_inputs(inputs: ModelInputs, indices: list[int]) -> Mode
     batch = int(inputs.seq_length.numel())
     if any(i < 0 or i >= batch for i in keep):
         raise ValueError(f'Prefill row index out of range: {keep} for batch {batch}.')
-    seq_lengths = [int(v) for v in inputs.seq_length.tolist()]
-    history_lengths = [int(v) for v in inputs.history_lengths.tolist()]
+    seq_lengths, history_lengths = _prefill_host_lengths(inputs, seq_lengths, history_lengths)
     offsets = [0]
     for length in seq_lengths:
         offsets.append(offsets[-1] + length)
@@ -132,6 +167,8 @@ def select_prefill_model_inputs(inputs: ModelInputs, indices: list[int]) -> Mode
         vision_inputs=vision_inputs,
         model_metas=model_metas,
         sequence_info=sequence_info,
+        prefill_seq_lengths=tuple(seq_lengths[i] for i in keep),
+        prefill_history_lengths=tuple(history_lengths[i] for i in keep),
         state_offsets=_select_rows(inputs.state_offsets),
         mrope_pos_ids=_select_packed(inputs.mrope_pos_ids),
         ssm_state_meta=ssm_state_meta,

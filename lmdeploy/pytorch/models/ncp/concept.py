@@ -5,6 +5,8 @@ from dataclasses import dataclass
 
 import torch
 
+from lmdeploy.pytorch import envs as _envs
+
 # Round2 qwen35_ncp_specific_cann_audit candidate (2026-12-22): replace the
 # ``einsum('bshn,hnd->bshd')`` in :func:`predict_concept` with an explicit
 # permute+bmm. torch.einsum lowers to a permute/copy + bmm chain that aclnn
@@ -14,7 +16,7 @@ import torch
 # 97.0->53.1 at T=4, 85.7->58.2 at T=16). Called once per forward phase on
 # every decode/prefill step. Set ``NCP_CONCEPT_BMM=0`` to restore the einsum
 # path for golden-gate attribution.
-_CONCEPT_BMM_ENABLED = os.environ.get('NCP_CONCEPT_BMM', '1') == '1'
+_CONCEPT_BMM_ENABLED = _envs.ncp_concept_bmm
 
 
 def predict_concept(hidden, heads, codebooks, project_heads):

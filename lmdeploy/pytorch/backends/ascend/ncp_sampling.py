@@ -6,6 +6,17 @@ The default backend implements seeded Gumbel-max noise in pure PyTorch
 On Ascend, replace it with the native fused top-k/top-p operator and the
 vllm-ascend Triton categorical sampler (distribution-equivalent to Gumbel-max,
 seeded and deterministic per request), mirroring vllm-ascend's own NPU fix.
+
+Contract notes (reviewed):
+- Sampling is deterministic on Ascend but uses Philox + ``categorical_sample``
+  instead of the CUDA/Default Murmur3 Gumbel-max draw, so fixed-seed token
+  vectors intentionally diverge across backends (0/8 token match against
+  CUDA/Default fixed-seed vectors). Add an opt-in V2 Murmur3 parity mode if
+  exact cross-backend vector tests are required.
+- ``torch_npu.npu_top_k_top_p`` expects FP32 logits; passing BF16 shifts the
+  top-p mask (e.g. p=0.6 by ~380 tokens). ``filter_top_k_top_p`` therefore
+  requires the fp32 path from ``apply_temperature`` / caller.
+- On CANN < 9.1, restrict ``k > 1024`` (older ``npu_top_k_top_p`` range).
 """
 import torch
 

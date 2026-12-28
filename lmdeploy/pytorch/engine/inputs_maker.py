@@ -145,6 +145,7 @@ class InputsMakerConfig:
     use_mrope: bool = False
     prefill_interval: int = 16
     decode_phase_scheduling: str = 'off'
+    device_type: str = 'cuda'
     enable_replayssm: bool = False
 
     @staticmethod
@@ -174,16 +175,15 @@ class InputsMakerConfig:
             shared_prefill_chunk_size=(chunk_policy.shared_rows if chunk_policy is not None
                                        and cache_config.max_prefill_token_num > chunk_policy.shared_rows else None),
             decode_phase_scheduling=(
-                # NCP predictor/concept-clock optimization (flag default 'off').
-                # P0 2026-12-25 (q1_align_review): removed the
-                # NCP_PREDICTOR_CLOCK_ALIGN default-'1' env fallback that
-                # silently promoted config 'off' -> 'align'; explicit opt-in
-                # only (NCP_EVAL_DECODE_PHASE / engine_config).  Attribution
-                # evidence: align ON cost ~23/500 MATH500 (185 -> 208 Q2off,
-                # 215 Q2on), card-robust (trueoff r4 clean-card 208/500
-                # IDENTICAL to Alarm-card4 arm).
+                # Backend-aware default: CUDA keeps validated 'align';
+                # PytorchEngineConfig() resolves Ascend default to 'off' unless
+                # the caller explicitly passed 'align'.  Only models with the
+                # four-token concept clock use this setting.
                 getattr(engine.engine_config, 'decode_phase_scheduling', 'off')
-                if getattr(model_config, 'decode_phase_period', 0) == 4 else 'off'),
+                if getattr(model_config, 'decode_phase_period', 0) == 4
+                and getattr(engine.engine_config, 'decode_phase_scheduling', 'off') in ('off', 'admission', 'align')
+                else 'off'),
+            device_type=str(getattr(engine.engine_config, 'device_type', 'cuda')),
             requires_sequence_info=getattr(model_config, 'requires_sequence_info', False),
             enable_mixed_prefill=(getattr(model_config, 'supports_mixed_prefill', False)
                                   and cache_config.role == EngineRole.Hybrid
@@ -925,9 +925,10 @@ class InputsMakerAsync:
                 and config.role == EngineRole.Hybrid and compact_state_manager is None):
             from lmdeploy.pytorch.paging.decode_phase import DecodePhasePolicy
             self.decode_phase_policy = DecodePhasePolicy(align=config.decode_phase_scheduling == 'align')
-        if self.effective_decode_phase_scheduling == 'align':
+        if self.effective_decode_phase_scheduling == 'align' and str(
+                getattr(config, 'device_type', 'cuda')) in ('ascend', 'npu'):
             logger.warning(
-                'decode_phase_scheduling=align is ENABLED (explicit opt-in, not the default): '
+                'decode_phase_scheduling=align is ENABLED on Ascend (explicit opt-in, not the default): '
                 'the align-ON era measured MATH500 185/500 vs 208/500 OFF (-23 questions, -4.6pp) '
                 'and 177/500 vs 215/500 OFF (-38 questions, -7.6pp; arbitration cost band '
                 '-4.4..-6.0pp); b16 graph decode median '
@@ -1507,7 +1508,8 @@ class InputsMakerAsync:
         """
         batch_size = len(messages)
         # history lengths
-        history_lengths = torch.tensor([msg.num_history_ids for msg in messages])
+        history_values = [int(msg.num_history_ids) for msg in messages]
+        history_lengths = torch.tensor(history_values)
 
         # input ids
         token_ids = [msg.token_ids for msg in messages]
@@ -1517,10 +1519,11 @@ class InputsMakerAsync:
         # seqlens
         is_decoding = not is_prefill
         if not is_decoding:
-            seq_length = [len(tokens) for tokens in token_ids]
-            seq_length = torch.tensor(seq_length, dtype=torch.long)
-            max_q_seqlen = seq_length.max().item()
+            seq_length_values = [int(len(tokens)) for tokens in token_ids]
+            seq_length = torch.tensor(seq_length_values, dtype=torch.long)
+            max_q_seqlen = max(seq_length_values)
         else:
+            seq_length_values = None
             max_q_seqlen = len(token_ids[0])
             seq_length = torch.full((batch_size, ), max_q_seqlen, dtype=torch.long)
         kv_seqlens = seq_length + history_lengths
@@ -1550,6 +1553,8 @@ class InputsMakerAsync:
             max_kv_seqlen=max_kv_seqlen,
             sum_kv_seqlen=sum_kv_seqlen,
             model_metas=model_metas,
+            prefill_seq_lengths=tuple(seq_length_values) if is_prefill else None,
+            prefill_history_lengths=tuple(history_values) if is_prefill else None,
         )
         if is_prefill:
             model_inputs = fill_logits_indices(model_inputs, messages, [len(ids) for ids in token_ids])
@@ -1615,6 +1620,8 @@ class InputsMakerAsync:
             is_chunk=True,
             prefill_next_token_ids=(torch.as_tensor(seq.token_ids[chunk_size:chunk_size + 1])
                                     if seq.prefill_input_shift else None),
+            prefill_seq_lengths=(int(chunk_size),),
+            prefill_history_lengths=(int(seq.num_history_ids),),
         )
         model_inputs = fill_logits_indices(model_inputs, [seq], [chunk_size])
 
