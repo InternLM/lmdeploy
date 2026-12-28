@@ -2336,6 +2336,7 @@ class BaseModelAgent:
 
     def _abort_updated_models(self) -> None:
         """Reset in-flight online weight-update state on target and draft models after a failure."""
+        self.__dict__.pop('_deferred_engram_embeds', None)
         if not getattr(self, '_weight_update_mutated', True):
             return
         patched = getattr(self, 'patched_model', None)
@@ -2396,6 +2397,27 @@ class BaseModelAgent:
         # Store-versioned unit tests may mock dist.all_gather_object without a live process group.
         return self._rl_store_versioning_enabled() or dist.is_initialized()
 
+    def _unfrozen_engram_embed_names(self) -> frozenset[str]:
+        """Return the external Engram names that can enter shared table collectives."""
+        if os.getenv('LMDEPLOY_V41_ENGRAM_FROZEN', '1').strip().lower() in ('0', 'false', 'off', 'no'):
+            patched = getattr(self, 'patched_model', None)
+            model = patched.get_model() if hasattr(patched, 'get_model') else patched
+            return frozenset(getattr(model, '_engram_embed_names', None) or ())
+        return frozenset()
+
+    def _vote_engram_bucket(self, embeds, local_error: str | None) -> str | None:
+        """All ranks must agree before any rank enters the Engram process group."""
+        signature = None if local_error is not None else tuple(sorted((name, str(t.dtype)) for name, t in embeds))
+        vote = (signature, local_error)
+        votes = [vote] * self.dist_config.world_size
+        dist.all_gather_object(votes, vote, group=self.dist_ctx.cpu_group)
+        for rank, (_, error) in enumerate(votes):
+            if error is not None:
+                return local_error or f'rank {rank}: {error}'
+        if any(sig != signature for sig, _ in votes):
+            return 'ranks disagree on unfrozen Engram bucket manifest'
+        return None
+
     def _gather_first_rank_error(self, local_error: str | None) -> str | None:
         """Gather per-rank errors across cpu_group before collective graph resets."""
         if not self._has_distributed_error_vote():
@@ -2450,10 +2472,25 @@ class BaseModelAgent:
         loaded_targets: Iterable[Any] | None = None,
         fail_prefix: str = 'Weight update',
         abort_on_error: bool = True,
+        from_ipc: bool = False,
     ):
         """Vote load readiness, finalize module weights uniformly, refresh graphs, and commit."""
         versioned = self._rl_store_versioning_enabled()
         can_vote = self._has_distributed_error_vote()
+
+        # IPC bucket boundaries vary by rank. Even a failed handshake or an empty
+        # local manifest must join the vote before shared Engram table writes.
+        if from_ipc and can_vote and self._unfrozen_engram_embed_names():
+            embeds = self.__dict__.pop('_deferred_engram_embeds', [])
+            local_error = self._vote_engram_bucket(embeds, local_error)
+            if local_error is None and embeds:
+                try:
+                    embeds.sort(key=lambda item: item[0])
+                    self._weight_update_mutated = True
+                    self._load_updated_weight_bucket(embeds, 'update_weights_from_ipc_engram')
+                except Exception as exc:
+                    local_exc = exc
+                    local_error = f'{type(exc).__name__}: {exc}'
 
         # Phase 1: Global load-status vote BEFORE any rank enters process_weights_after_loading()
         # (which may run TP-group collectives such as distributed capability voting).
@@ -2579,15 +2616,31 @@ class BaseModelAgent:
             ctx = _CheckpointReplyMonitor(ctx)
 
         received_tensors = 0
+        defer_engram_names = (
+            self._unfrozen_engram_embed_names()
+            if defer_finalize and self._has_distributed_error_vote()
+            else frozenset()
+        )
 
         def _load_weights(weights):
             nonlocal local_error, received_tensors
             if local_error is not None:
                 raise RuntimeError(local_error)
             try:
-                if weights:
-                    self._weight_update_mutated = True
-                self._load_updated_weight_bucket(weights, 'update_weights_from_ipc')
+                regular_w = weights
+                if defer_engram_names:
+                    regular_w, engram_w = [], []
+                    for name, tensor in weights:
+                        if name in defer_engram_names:
+                            # The transport can reuse the IPC buffer as soon as this callback returns.
+                            engram_w.append((name, tensor.detach().clone()))
+                        else:
+                            regular_w.append((name, tensor))
+                    self.__dict__.setdefault('_deferred_engram_embeds', []).extend(engram_w)
+                if regular_w or not weights:
+                    if regular_w:
+                        self._weight_update_mutated = True
+                    self._load_updated_weight_bucket(regular_w, 'update_weights_from_ipc')
                 received_tensors += len(weights)
             except Exception as exc:
                 local_error = f'{type(exc).__name__}: {exc}'
@@ -2641,14 +2694,15 @@ class BaseModelAgent:
                         local_exc=local_exc,
                         fail_prefix='Checkpoint-engine weight update',
                         abort_on_error=False,
+                        from_ipc=True,
                     )
                 torch.cuda.empty_cache()
                 return True, 'Succeeded to update weights from checkpoint-engine IPC.'
             except Exception as e:  # noqa: BLE001
+                self._abort_updated_models()
                 if not self._weight_update_mutated:
                     self._rl_store_needs_commit = getattr(self, '_pre_update_rl_store_needs_commit', pending)
                     return WeightUpdateRejected(False, f'Failed to update weights from checkpoint-engine IPC: {e}')
-                self._abort_updated_models()
                 msg = (f'Failed to update weights from checkpoint-engine IPC: {e}. '
                        'The model weights may be partially updated; discard this instance and reload it.')
                 logger.exception(msg)
@@ -2703,7 +2757,7 @@ class BaseModelAgent:
                 return list(bucket.reconstruct_tensors())
             return [(k, _construct(v)) for k, v in weights]
 
-        def _apply_bucket():
+        def _prepare_bucket():
             self._check_rl_store_weights_update()
             if (not self._rl_store_versioning_enabled()
                     and getattr(self.cache_config.kv_transfer_config, 'kv_connector', None)
@@ -2726,17 +2780,21 @@ class BaseModelAgent:
             self._pending_weight_group = None
             main_weights, draft_weights = self._split_updated_weights(weights)
 
-            loaded_targets: list[Any] = []
+            prepared = []
             for m, w, tag in [(model, main_weights, 'main'), (spec_model, draft_weights, 'draft')]:
                 if m is None or not w:
                     continue
+                prepared.append((m, list(ModelWeightLoader._rename_weights_iterator(w, m)), tag))
+            return prepared
 
+        def _apply_bucket(prepared):
+            loaded_targets: list[Any] = []
+            for m, w, tag in prepared:
                 loaded_targets.append(m)
                 self._weight_update_mutated = True
                 begin_upd = getattr(m, 'begin_weight_update', None)
                 if begin_upd is not None:
                     begin_upd()
-                w = list(ModelWeightLoader._rename_weights_iterator(w, m))
                 logger.debug(f'Update_params: {tag}_num_tensors={len(w)}')
                 m.load_weights(iter(w))
 
@@ -2747,37 +2805,52 @@ class BaseModelAgent:
 
         with self.all_context():
             can_vote = self._has_distributed_error_vote()
+            embed_names = self._unfrozen_engram_embed_names() if can_vote else frozenset()
             local_error = None
             local_exc: Exception | None = None
             loaded_targets: list[Any] = []
             failed = False
             try:
                 try:
-                    loaded_targets = _apply_bucket()
+                    prepared = _prepare_bucket()
                 except Exception as e:
-                    failed = True
-                    if not (request.finished and can_vote):
-                        self._abort_updated_models()
+                    if not (can_vote and (request.finished or embed_names)):
                         raise
-                    # Peers may already be waiting to vote before finalize/commit. Vote even
-                    # if this rank failed before loading a tensor (e.g. malformed per-rank IPC).
+                    prepared = []
                     local_exc = e
                     local_error = f'{type(e).__name__}: {e}'
-                if request.finished:
+
+                # Vote on every bucket, including empty buckets and local preparation failures.
+                if embed_names:
+                    embeds = [(n, t) for _, weights, _ in prepared for n, t in weights if n in embed_names]
+                    local_error = self._vote_engram_bucket(embeds, local_error)
+                if local_error is None:
                     try:
-                        self._finalize_updated_weights(
-                            weight_version=request.weight_version,
-                            local_error=local_error,
-                            local_exc=local_exc,
-                            loaded_targets=loaded_targets,
-                        )
-                    except Exception:
-                        failed = True
-                        raise
-                if not failed:
-                    torch.cuda.empty_cache()
-            finally:
+                        loaded_targets = _apply_bucket(prepared)
+                    except Exception as e:
+                        if not (can_vote and (request.finished or embed_names)):
+                            raise
+                        local_exc = e
+                        local_error = f'{type(e).__name__}: {e}'
                 if request.finished:
+                    self._finalize_updated_weights(
+                        weight_version=request.weight_version,
+                        local_error=local_error,
+                        local_exc=local_exc,
+                        loaded_targets=loaded_targets,
+                        abort_on_error=False,
+                    )
+                elif embed_names:
+                    peer_error = self._gather_first_rank_error(local_error)
+                    if peer_error is not None:
+                        raise local_exc or RuntimeError(f'Weight update failed on {peer_error}')
+                torch.cuda.empty_cache()
+            except Exception:
+                failed = True
+                self._abort_updated_models()
+                raise
+            finally:
+                if request.finished or failed:
                     self._update_params_ipc_event = None
                     self._update_params_ipc_tensor = None
                 if not self._weight_update_mutated and failed:

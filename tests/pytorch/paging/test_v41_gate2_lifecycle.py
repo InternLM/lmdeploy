@@ -1147,3 +1147,105 @@ def test_p1a_valid_handle_zero_tensor_ipc_failure_preserves_store_version(monkey
                                                                     weight_version='v2'))
     assert isinstance(res, WeightUpdateRejected) and not res.success
     assert agent.can_reuse_weight_version('v1') and not agent.can_reuse_weight_version('v2')
+
+
+def _exercise_unfrozen_engram_updates(rank, rendezvous):
+    import base64
+    import pickle
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_mod
+    from lmdeploy.serve.openai.protocol import UpdateParamsRequest, UpdateWeightsFromIPCRequest
+    from lmdeploy.utils import FlattenedTensorBucket
+
+    timeout = timedelta(seconds=20)
+    dist.init_process_group('gloo', init_method=rendezvous, world_size=2, rank=rank, timeout=timeout)
+    try:
+        engram_group = dist.new_group(backend='gloo', timeout=timeout)
+        weight, scale = 'layers.1.engram.embed.weight', 'layers.1.engram.embed.scale'
+        loads = []
+
+        def load_weights(weights):
+            items = [(name, tensor.item()) for name, tensor in weights]
+            loads.append(items)
+            if any(name in (weight, scale) for name, _ in items):
+                peers = [None, None]
+                dist.all_gather_object(peers, items, group=engram_group)
+                assert peers[0] == peers[1]
+
+        model = SimpleNamespace(_engram_embed_names={weight, scale}, load_weights=load_weights)
+        agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.all_context = nullcontext
+        agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+        agent.dist_config = SimpleNamespace(world_size=2)
+        agent.dist_ctx = SimpleNamespace(cpu_group=dist.group.WORLD, tp_group=SimpleNamespace(rank=rank))
+        agent.patched_model = SimpleNamespace(get_model=lambda: model)
+        agent.spec_agent = SimpleNamespace(get_model=lambda: None, split_updated_weights=lambda ws: (ws, []))
+        agent._checkpoint_engine_zmq_ctx = object()
+        agent._update_params_ipc_event = None
+        agent.reset_graph_runner = Mock()
+
+        def receive(_ctx, _handle, *, device_id, run, post_hook):
+            assert post_hook is None
+            for bucket in buckets:
+                run(bucket)
+                for _, tensor in bucket:
+                    tensor.zero_()  # CE reuses its buffers immediately.
+            assert all(name == 'regular' for items in loads for name, _ in items)
+            if rank == 0:
+                assert agent._deferred_engram_embeds[0][1].item() == 2
+                assert not agent._weight_update_mutated or loads == [[('regular', 1)]]
+
+        worker = SimpleNamespace(update_weights_from_ipc=receive)
+        ipc = UpdateWeightsFromIPCRequest(zmq_handles={'GPU-0': 'ep0', 'GPU-1': 'ep1'})
+        with (
+            patch.object(agent_mod, 'importlib', SimpleNamespace(import_module=lambda _: worker)),
+            patch.object(agent_mod, 'process_weights_after_loading'),
+            patch.object(torch.cuda, 'current_device', return_value=rank),
+            patch.object(torch.cuda, 'get_device_properties', return_value=SimpleNamespace(uuid=rank)),
+            patch.object(torch.cuda, 'synchronize'),
+            patch.object(torch.cuda, 'empty_cache'),
+        ):
+            # A missing embed must reject the entire transfer before the first table write.
+            buckets = [[(weight, torch.tensor(2))]] if rank == 0 else []
+            result = agent.update_weights_from_ipc(ipc)
+            assert isinstance(result, WeightUpdateRejected) and 'manifest' in result.message
+            assert not loads and not getattr(agent, '_deferred_engram_embeds', None)
+
+            # Retry with different bucket counts, ordering and boundaries on each rank.
+            w, s, regular = (weight, torch.tensor(2)), (scale, torch.tensor(3)), ('regular', torch.tensor(1))
+            buckets = [[w, regular], [s]] if rank == 0 else [[s, regular, w]]
+            ok, message = agent.update_weights_from_ipc(ipc)
+            assert ok, message
+            assert loads == [[('regular', 1)], [(scale, 3), (weight, 2)]]
+            assert not getattr(agent, '_deferred_engram_embeds', None)
+            loads.clear()
+
+            def payload(items):
+                bucket = FlattenedTensorBucket(named_tensors=items)
+                return base64.b64encode(pickle.dumps({'metadata': bucket.metadata})).decode()
+
+            good = payload([(weight, torch.ones(1))])
+            for other, finished, error in (
+                (payload([]), False, 'manifest'),
+                (payload([(weight, torch.ones(1, dtype=torch.int32))]), True, 'manifest'),
+                (base64.b64encode(b'!').decode(), True, 'invalid load key'),
+            ):
+                agent._update_params_ipc_tensor = torch.ones(1)
+                req = UpdateParamsRequest(serialized_named_tensors=[good, other],
+                                          load_format='flattened_bucket', finished=finished)
+                with pytest.raises((RuntimeError, pickle.UnpicklingError), match=error):
+                    agent.update_params(req)
+                assert not loads and not agent._weight_update_mutated
+    finally:
+        dist.destroy_process_group()
+
+
+def test_unfrozen_engram_ipc_and_update_params_pre_vote(tmp_path, monkeypatch):
+    if not torch.distributed.is_gloo_available():
+        pytest.skip('Gloo required')
+    monkeypatch.setenv('LMDEPLOY_V41_ENGRAM_FROZEN', '0')
+    torch.multiprocessing.spawn(_exercise_unfrozen_engram_updates, args=((tmp_path / 'engram').as_uri(),), nprocs=2)

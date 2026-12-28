@@ -2572,6 +2572,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         self._uncommitted_online_update: bool = False
         self._online_update_aborted = False
         self._online_update_tx_id = 0
+        self._pre_update_tx_id = 0
         self._online_weights_mutated: bool = False
         self._decoder_swa_valid_floor: torch.Tensor | None = None
         self._has_any_skipped_decoder_swa = False
@@ -2789,6 +2790,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             self._uncommitted_online_update = True
             self._online_weights_mutated = False
             self._weights_materialized = False
+            self._pre_update_tx_id = self._online_update_tx_id
             self._online_update_tx_id += 1
             self._online_capabilities_synced = False
             if not self._online_update_aborted:
@@ -2828,6 +2830,10 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 and not self._online_weights_mutated and not has_touched_engram):
             self._load_buffers.clear()
             return
+        # A peer may have failed before begin. Roll back only once, before clearing the write flags.
+        if (self._uncommitted_online_update and not self._online_weights_mutated
+                and not self._initial_load_completed_this_update and not has_dirty_experts and not has_touched_engram):
+            self._online_update_tx_id = getattr(self, '_pre_update_tx_id', self._online_update_tx_id)
         self._online_update_aborted = True
         self._weights_materialized = False
         self._in_online_weight_update = False

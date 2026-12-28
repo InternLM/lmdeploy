@@ -6459,6 +6459,23 @@ def test_online_moe_abort_requires_all_touched_layers(monkeypatch, late_vote):
     assert model._are_weights_materialized() and not (a._aborted_dirty or b._aborted_dirty)
 
 
+def test_online_update_tx_id_rolls_back_only_on_zero_write_abort():
+    model = _gate2_cpu_model()
+    model._online_update_tx_id = 7
+    model.begin_weight_update()
+    model.begin_weight_update()  # A second bucket must keep the original snapshot.
+    assert model._online_update_tx_id == 8
+    model.abort_weight_update()
+    assert model._online_update_tx_id == 7
+
+    model.begin_weight_update()
+    model.load_weights([('embed.weight', torch.zeros_like(model.embed.weight))])
+    model.abort_weight_update()
+    assert model._online_update_tx_id == 8
+    model.abort_weight_update()  # The loader and the transaction owner can both abort.
+    assert model._online_update_tx_id == 8
+
+
 def test_online_update_fences_forward_and_graph_fill(monkeypatch):
     from types import SimpleNamespace
 
@@ -6541,7 +6558,8 @@ def test_mixed_bucket_regular_failure_reaches_engram_vote(monkeypatch):
     model.begin_weight_update()
     with pytest.raises(RuntimeError, match='vote failed'):
         model.load_weights([('layers.1.engram.embed.weight', torch.empty(1)), ('bad.weight', torch.empty(1))])
-    assert len(seen) == 1 and seen[0][0] == 2 and 'bad.weight' in seen[0][1]
+    # Previous zero-write abort restored _online_update_tx_id back to 0, so this new tx is 1.
+    assert len(seen) == 1 and seen[0][0] == 1 and 'bad.weight' in seen[0][1]
     model.abort_weight_update()
 
 
