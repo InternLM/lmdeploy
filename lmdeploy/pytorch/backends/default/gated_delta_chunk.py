@@ -638,11 +638,18 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
 
     @staticmethod
     def _prefill_batch_skewed(counts) -> bool:
-        """True when padding requests to max(count) inflates work >2x."""
+        """True when padding requests to max(count) inflates work >2x.
+
+        Compare against the per-request chunked path's own padding: that path
+        rounds every request to a multiple of BT=64 as well, so short uniform
+        requests (e.g. 64x16 warmup or mixed chunked-prefill groups) must not
+        be treated as skewed merely because their raw sum is below ``R * Tp``.
+        """
         if not counts:
             return False
         tp = ((max(counts) + 63) // 64) * 64
-        return len(counts) * tp > 2 * sum(counts)
+        padded_sum = sum(((count + 63) // 64) * 64 for count in counts)
+        return len(counts) * tp > 2 * padded_sum
 
     def _prefill_chunked_batched(self, raw, beta, decay_g, conv_weight,
                                  conv_state, recurrent_state, requests,
