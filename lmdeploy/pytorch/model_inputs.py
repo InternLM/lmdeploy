@@ -271,6 +271,7 @@ class ModelInputs:
     packed_q_lengths: torch.Tensor | None = None
     # Shared physical capacities (request state rows, packed target queries).
     packed_graph_shape: tuple[int, int] | None = None
+    draft_windows: tuple | None = None
 
     def __post_init__(self):
         ids = self.ssm_source_state_ids

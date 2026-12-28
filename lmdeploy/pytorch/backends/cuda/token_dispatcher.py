@@ -94,6 +94,7 @@ class DeepEPBuffer:
     _num_max_dispatch_tokens_per_rank = 128
     _allow_mnnvl = True
     _latest_mode = DeepEPMode.AUTO
+    _low_latency_buffer_dirty = False
     _hidden_size = -1
     _num_experts = -1
     _explicitly_destroy = False
@@ -129,6 +130,7 @@ class DeepEPBuffer:
         if cls._buffer_common is not None:
             cls._buffer_common.destroy()
             cls._buffer_common = None
+            cls._low_latency_buffer_dirty = False
             return True
         if cls._buffer_low_latency is not None:
             cls._buffer_low_latency.destroy()
@@ -155,10 +157,16 @@ class DeepEPBuffer:
             cls._deepep_mode = DeepEPMode.AUTO
 
     @classmethod
+    def mark_normal_buffer_used(cls, buffer=None):
+        """Mark the shared DeepEP buffer dirty so the next LL switch cleans it."""
+        if cls._buffer_common is not None and (buffer is None or buffer is cls._buffer_common):
+            cls._low_latency_buffer_dirty = True
+
+    @classmethod
     def set_deepep_mode(cls, mode: DeepEPMode):
         low_latency_buffer_cleaned = False
         if (cls._deepep_mode == DeepEPMode.AUTO and mode == DeepEPMode.LOW_LATENCY
-                and cls._latest_mode == DeepEPMode.NORMAL):
+                and cls._low_latency_buffer_dirty):
             cls.clean_low_latency_buffer(cls._buffer_common)
             low_latency_buffer_cleaned = True
         cls._latest_mode = mode
@@ -170,6 +178,8 @@ class DeepEPBuffer:
             buffer = cls._buffer_common
         if use_deepep and isinstance(buffer, Buffer):
             buffer.clean_low_latency_buffer(cls._num_max_dispatch_tokens_per_rank, cls._hidden_size, cls._num_experts)
+        if buffer is cls._buffer_common:
+            cls._low_latency_buffer_dirty = False
 
     @classmethod
     def get_buffer_common(
@@ -374,6 +384,7 @@ class DeepEPTokenDispatcher(TokenDispatcherImpl):
             allocate_on_comm_stream=False,
         )
 
+        DeepEPBuffer.mark_normal_buffer_used(self.buffer_normal)
         (
             recv_x,
             recv_topk_idx,
@@ -424,6 +435,7 @@ class DeepEPTokenDispatcher(TokenDispatcherImpl):
             allocate_on_comm_stream=previous_event is not None and async_finish,
         )
 
+        DeepEPBuffer.mark_normal_buffer_used(self.buffer_normal)
         (
             recv_x,
             recv_topk_idx,
@@ -607,7 +619,9 @@ class DeepEPTokenDispatcherNormal(TokenDispatcherImpl):
                 allocate_on_comm_stream=False,
             ))
 
-        recv_x, recv_topk_idx, recv_topk_weights, recv_tokens_per_expert, handle, event = self.get_buffer().dispatch(
+        buf = self.get_buffer()
+        DeepEPBuffer.mark_normal_buffer_used(buf)
+        recv_x, recv_topk_idx, recv_topk_weights, recv_tokens_per_expert, handle, event = buf.dispatch(
             x,
             topk_idx=topk_idx,
             topk_weights=topk_weights.to(torch.float32),
@@ -639,7 +653,9 @@ class DeepEPTokenDispatcherNormal(TokenDispatcherImpl):
                 allocate_on_comm_stream=previous_event is not None and async_finish,
             ))
 
-        recv_x, recv_topk_idx, recv_topk_weights, recv_tokens_per_expert, handle, event = self.get_buffer().dispatch(
+        buf = self.get_buffer()
+        DeepEPBuffer.mark_normal_buffer_used(buf)
+        recv_x, recv_topk_idx, recv_topk_weights, recv_tokens_per_expert, handle, event = buf.dispatch(
             x,
             topk_idx=topk_idx,
             topk_weights=topk_weights,

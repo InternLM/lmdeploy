@@ -804,6 +804,8 @@ def test_packed_random_filter_and_bonus_rng(mixed, monkeypatch):
         return torch.cat((ids, bonus[:, None]), 1), torch.zeros_like(bonus), bonus
 
     monkeypatch.setattr(FusedLogitsProcessor, 'sampling', sample)
+    monkeypatch.setattr(FusedLogitsProcessor, '_sample_sorted',
+                        lambda processor, values, scores, indices: sample(processor, values))
     sampler = RejectionSampler.__new__(RejectionSampler)
     torch.nn.Module.__init__(sampler)
     sampler._impl = SimpleNamespace(forward=verify)

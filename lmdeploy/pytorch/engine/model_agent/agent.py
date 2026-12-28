@@ -572,6 +572,19 @@ class BaseModelAgent:
         with device_mgr.context(self.device_ctx), dist_mgr.context(self.dist_ctx), torch.inference_mode():
             yield
 
+    def probe_draft_swa(self) -> bool:
+        """Whether the loaded draft can repack context KV for draft SWA.
+
+        Runs before the ring pool is reserved, so a rank that cannot pack keeps the plain DFlash2 path instead of
+        failing at the first prefill.
+        """
+        agent = getattr(self, 'spec_agent', None)
+        proposer = getattr(agent, 'proposer', None) if agent is not None else None
+        if proposer is None or not hasattr(proposer, '_draft_model'):
+            return True
+        from ...spec_decode.proposers.context_kv import ContextKV
+        return ContextKV.model_supported(proposer._draft_model())
+
     def set_cache_config(self, cache_config: CacheConfig, spec_cache_config: CacheConfig = None):
         """Set all cache config."""
         old_transfer = self.cache_config.kv_transfer_config
@@ -1216,7 +1229,10 @@ class BaseModelAgent:
             rows = plan[0]
             offsets = (plan[1] - inputs.history_lengths[rows] - 1).clamp(0, outputs.shape[1] - 1)
             plan[2].copy_(outputs[rows, offsets])
-        self.state_cache_engine.copy_decode_slots(plan, mask)
+        self.state_cache_engine.copy_decode_slots(plan[:4], mask)
+        if getattr(getattr(self, 'cache_config', None), 'draft_swa', None):
+            from ...spec_decode.swa import freeze_decode, ring_from
+            freeze_decode(self.spec_agent.cache_engine.gpu_cache, plan, mask, ring_from(self.cache_config))
         if output is not None:
             output.decode_checkpoint_mask = mask
 
@@ -1336,6 +1352,9 @@ class BaseModelAgent:
         mtp_cache_engine = None
         if cache_inputs is not None and not inputs.is_dummy:
             mtp_cache_engine = self.spec_agent.cache_engine
+            # The private ring and frozen snapshots never use target page IDs.
+            if getattr(getattr(self, 'cache_config', None), 'draft_swa', None):
+                mtp_cache_engine = None
             if mtp_cache_engine is not None and cache_inputs.kv_restore_plan is not None:
                 mtp_cache_engine.copy_logical_blocks(cache_inputs.kv_restore_plan)
         output = await self._async_model_forward(
@@ -1904,7 +1923,9 @@ class BaseModelAgent:
             return connector_caches
 
         for name, cache in mtp_cache_engine.connector_kv_caches.items():
-            connector_caches[f'{_MTP_CACHE_PREFIX}{name}'] = cache
+            prefix = ('swa_window.' if getattr(getattr(self, 'cache_config', None), 'draft_swa', None)
+                      else _MTP_CACHE_PREFIX)
+            connector_caches[f'{prefix}{name}'] = cache
         return connector_caches
 
     def _get_connector_cache_schema(self) -> str:
@@ -1963,7 +1984,8 @@ class BaseModelAgent:
             plans.append(self.spec_agent.cache_engine.block_cache_plan)
         from lmdeploy.pytorch.spec_decode.dflash_utils import uses_paired_dflash2_store
         if uses_paired_dflash2_store(self.model_config, cache, spec):
-            contract['paired_layout'] = 'paired-by-attn-rank-v1'
+            contract['paired_layout'] = ('swa-window-v1' if getattr(cache, 'draft_swa', None)
+                                         else 'paired-by-attn-rank-v1')
         spec_identity = json.dumps(contract, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
         return build_compact_store_schema(self.state_cache_engine.compact_plan.unit_specs, block_plans=plans,
                                            spec_identity=spec_identity,
@@ -2566,6 +2588,10 @@ class BaseModelAgent:
             self.reset_graph_runner()
             model = self.patched_model.get_model()
             spec_model = self.spec_agent.get_model()
+            if spec_model is not None and hasattr(spec_model, 'release_context_kv_weights'):
+                # Level-1 sleep drops the graphs first; their derived packing must
+                # not outlive them on the GPU.
+                spec_model.release_context_kv_weights()
             # Nonblocking D2H uses pinned host allocations. Their power-of-two
             # rounding can exceed host capacity for the full GLM DFlash2 pair even
             # when exact parameter bytes fit. This delivery uses pageable offload;

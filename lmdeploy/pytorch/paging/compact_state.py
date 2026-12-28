@@ -27,6 +27,8 @@ class _Unit:
     phase: str | None = None  # failed may precede physical producer completion
     producer: 'StateAccess | None' = None
     producer_bank: 'StateBank | None' = None
+    pages: dict = field(default_factory=dict)
+    draft_window: int | None = None  # pinned for the whole physical lifetime
 
 
 @dataclass(eq=False)
@@ -41,6 +43,7 @@ class StateBank:
     auxiliary_id: int
     unit_ids: tuple[int, ...]
     stream: int
+    aliases: dict = field(default_factory=dict)
     input_ref: 'StateReference | None' = None
     # Logical reservation only. Released producers retain their independent
     # access holds, so a later prefetched chunk may reserve another output.
@@ -141,12 +144,23 @@ class SSMStateManager:
     checkpoint-format conversion.
     """
 
-    def __init__(self, capacity: SSMStateCapacity):
+    def __init__(self, capacity: SSMStateCapacity, *, draft_leases: bool = False, draft_cow: bool = False,
+                 ring=None):
         # Imported here so state_manager can expose the mutually exclusive
         # construction branch without a module-level cycle.
         from .state_manager import StateAllocator
 
+        from ..spec_decode.swa import DEFAULT_RING
         self.capacity = capacity
+        self.ring = ring or DEFAULT_RING
+        self.draft_pages = None
+        if draft_cow:
+            from .draft_pages import DraftPages
+            assert draft_leases
+            self.draft_pages = DraftPages(capacity.request_slots * self.ring.pages,
+                                          capacity.checkpoint_budget * self.ring.pages, self.ring)
+        self._free_draft_windows = (list(reversed(range(capacity.checkpoint_budget)))
+                                    if draft_leases else None)
         self.allocator = StateAllocator(max(0, capacity.num_units - 1), offset=1)
         self._units: dict[int, _Unit] = {}
         self._banks: dict[int, StateBank] = {}
@@ -276,6 +290,31 @@ class SSMStateManager:
                 self.release_reference(pending)
         self._retire_bank(bank)
 
+    def checkpoint_credits(self) -> int:
+        """Do not charge runtime admission for exhausted optional draft
+        pages."""
+        available = self.get_num_free_optional()
+        if self.draft_pages is not None:
+            available = min(available, len(self.draft_pages.free) // (self.ring.pages - 1))
+        slots = self._free_draft_windows
+        return available if slots is None else min(available, len(slots))
+
+    def _release_partial_reservation(self, unit: _Unit) -> None:
+        """Undo a unit and window slot taken for a reservation that failed."""
+        if unit.draft_window is not None and self._free_draft_windows is not None:
+            self._free_draft_windows.append(unit.draft_window)
+            unit.draft_window = None
+        self._units.pop(unit.unit_id, None)
+        self.allocator.free(unit.unit_id)
+
+    def draft_window_id(self, reference: StateReference) -> int:
+        unit = self._check_reference(reference)
+        if self._free_draft_windows is None:
+            return unit.unit_id
+        if unit.draft_window is None:
+            raise ValueError('Missing paired draft window')
+        return unit.draft_window
+
     def reserve_checkpoint(self, bank: StateBank, boundary: int) -> StateReference:
         """Reserve an immutable output outside the request's writable bank."""
         self._check_bank(bank)
@@ -283,9 +322,17 @@ class SSMStateManager:
             raise ValueError('One pending checkpoint per request is supported.')
         if boundary < 0:
             raise ValueError('Checkpoint boundary must be non-negative.')
-        if self.get_num_free_optional() == 0:
+        if self.checkpoint_credits() == 0:
             raise RuntimeError('No free states outside reserved decode expansion capacity.')
         unit = self._allocate_unit()
+        if self._free_draft_windows is not None:
+            unit.draft_window = self._free_draft_windows.pop()
+        if self.draft_pages is not None:
+            try:
+                self.draft_pages.reserve(unit, boundary)
+            except Exception:
+                self._release_partial_reservation(unit)
+                raise
         unit.boundary = boundary
         unit.phase = 'reserved'
         unit.producer_bank = bank
@@ -318,9 +365,17 @@ class SSMStateManager:
         self._check_bank(bank)
         if access.finished or access.failed or bank not in access._banks or not access.bank_ids:
             raise ValueError('Decode snapshots require this bank\'s live model forward.')
-        if boundary <= 0 or self.get_num_free_optional() == 0:
+        if boundary <= 0 or self.checkpoint_credits() == 0:
             raise ValueError('Decode snapshots require a positive boundary and optional capacity.')
         unit = self._allocate_unit()
+        if self._free_draft_windows is not None:
+            unit.draft_window = self._free_draft_windows.pop()
+        if self.draft_pages is not None:
+            try:
+                self.draft_pages.reserve(unit, boundary)
+            except Exception:
+                self._release_partial_reservation(unit)
+                raise
         unit.boundary = boundary
         unit.phase = 'submitted'
         unit.producer = access
@@ -556,7 +611,8 @@ class SSMStateManager:
         this request's input. Capacity pressure leaves the ordinary private-input path unchanged.
         """
         self._check_bank(bank)
-        if self.capacity.runtime_is_auxiliary or bank.loaded_input is None:
+        # Store imports SWA into the bank's private ring, not a transferable snapshot.
+        if self.draft_pages is not None or self.capacity.runtime_is_auxiliary or bank.loaded_input is None:
             return None
         if bank.accesses or bank.input_ref is not None or bank.pending_checkpoint is not None:
             raise ValueError('Freezing a loaded input requires an idle, unbound request bank.')
@@ -703,6 +759,8 @@ class SSMStateManager:
                 raise ValueError('Dependency must complete before its waiting access.')
         access.failed = (access.failed or not success or any(dependency.failed for dependency in access.dependencies)
                          or any(ref is not None and ref.phase == 'failed' for ref in access.input_references))
+        if self.draft_pages is not None:
+            self.draft_pages.complete(access.access_id)
         access.finished = True
         if access._load_boundary is not None:
             bank = access._banks[0]
@@ -798,6 +856,12 @@ class SSMStateManager:
 
     def _recycle(self, unit: _Unit) -> None:
         if unit.bank is None and not unit.accesses and not any(unit.holders.values()):
+            # Trie withdrawal does not end producer/reader or in-flight ownership.
+            if self.draft_pages is not None:
+                self.draft_pages.drop(unit.pages.values())
+            if unit.draft_window is not None:
+                self._free_draft_windows.append(unit.draft_window)
+                unit.draft_window = None
             del self._units[unit.unit_id]
             self.allocator.free(unit.unit_id)
 
@@ -808,4 +872,6 @@ class SSMStateManager:
                 if unit is not None and unit.bank is bank:
                     unit.bank = None
                     self._recycle(unit)
+            if self.draft_pages is not None:
+                self.draft_pages.drop(bank.aliases.values())
             del self._banks[bank.auxiliary_id]

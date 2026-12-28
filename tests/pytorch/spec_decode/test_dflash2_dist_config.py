@@ -205,3 +205,24 @@ def test_av_rejects_only_active_kv_transfer(monkeypatch, tmp_path, kv_config):
             module.build_specdecode_config('target', spec, engine, cache, DistConfig())
     else:
         assert module.build_specdecode_config('target', spec, engine, cache, DistConfig()).enable_adaptive_verification
+
+
+def test_store_decode_admission(monkeypatch):
+    from lmdeploy.pytorch.spec_decode.dflash_utils import validate_dflash2_prefix_config
+    target, draft = pair()
+    cache = SimpleNamespace(use_mooncake_store=True, enable_prefix_caching=True, block_size=64,
+                            prefix_cache_decode_save_first=True, prefix_cache_decode_state_interval=1024,
+                            prefill_save_alignment=64, compact_state_capacity=SimpleNamespace(checkpoint_budget=32),
+                            kv_transfer_config=SimpleNamespace(kv_connector_extra_config=dict(cache_prefix='paired')))
+    spec = SimpleNamespace(method='dflash', model_config=draft, num_speculative_tokens=5,
+                           cache_config=SimpleNamespace(enable_prefix_caching=False))
+    assert validate_dflash2_prefix_config(target, cache, None, spec)
+    with monkeypatch.context() as m:
+        m.setattr(spec, 'enable_adaptive_verification', True, raising=False)
+        assert validate_dflash2_prefix_config(target, cache, None, spec)
+    for obj, key, value in [(spec, 'num_speculative_tokens', 64),
+                            (cache, 'prefix_cache_decode_store_last_only', True)]:
+        with monkeypatch.context() as m:
+            m.setattr(obj, key, value, raising=False)
+            with pytest.raises(ValueError):
+                validate_dflash2_prefix_config(target, cache, None, spec)

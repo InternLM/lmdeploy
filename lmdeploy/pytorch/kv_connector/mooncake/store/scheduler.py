@@ -457,7 +457,15 @@ class MooncakeStoreScheduler:
             if not 0 < state_slot < runtime_pool_end:
                 raise ValueError('Mooncake hybrid load requires an allocated runtime state slot')
 
+        swa_pages = ()
+        if getattr(self._cache_config, 'draft_swa', None):
+            from ....spec_decode.swa import ring_from
+            ring = ring_from(self._cache_config)
+            first = max(0, remote_token_len - ring.window) // ring.page
+            swa_pages = tuple(bank.auxiliary_id * ring.pages + i % ring.pages
+                              for i in range(first, remote_token_len // ring.page))
         load_request = MooncakeStoreLoadRequest(
+            swa_pages=swa_pages,
             request_id=req_id,
             block_ids=block_ids,
             block_hashes=block_hashes,
@@ -814,8 +822,12 @@ class MooncakeStoreScheduler:
             if full_blocks > len(ids) or full_blocks > len(logical_ids):
                 raise ValueError('Compact Store save KV extent exceeds allocated blocks.')
             hashes = self._get_request_block_hashes(seq, request_id, full_blocks * block_size, block_size)
+            pages = ()
+            if getattr(self._cache_config, 'draft_swa', None):
+                unit = owner._check_reference(reference)
+                pages = tuple(unit.pages[i] for i in sorted(unit.pages))
             state = MooncakeStoreCompactStateSave(reference.unit_id, boundary, int(end),
-                                                  hashes[boundary // block_size - 1])
+                                                  hashes[boundary // block_size - 1], pages)
             # The normal final checkpoint publishes FA. Intermediate snapshots
             # add just the recurrent state with that prefix's exact key.
             save_end = first_block if state_only else full_blocks

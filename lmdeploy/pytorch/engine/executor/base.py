@@ -78,6 +78,7 @@ class ExecutorBase:
         self._validate_compact_state_config()
         cache_config.validate_decode_store_layout()
         from lmdeploy.pytorch.spec_decode.dflash_utils import (
+            supports_draft_decode,
             uses_paired_dflash2_store,
             validate_dflash2_prefix_config,
             validate_packed_dflash2_target,
@@ -96,7 +97,8 @@ class ExecutorBase:
         needs_state_checkpoints = checkpoints_enabled and bool(model_config.states_shapes)
         dspark_store = store and specdecode_config is not None and specdecode_config.method == 'dspark'
         dflash2_store = uses_paired_dflash2_store(model_config, cache_config, specdecode_config)
-        if specdecode_config is not None and needs_state_checkpoints and not (dspark_store or dflash2_store):
+        if (specdecode_config is not None and needs_state_checkpoints and not (
+                dspark_store or dflash2_store or supports_draft_decode(cache_config, specdecode_config))):
             supported_mtp = (specdecode_config.method == 'qwen3_5_mtp'
                              or (specdecode_config.method == 'deepseek_mtp'
                                  and model_config.hf_config.model_type == 'glm5_next'))
@@ -216,6 +218,27 @@ class ExecutorBase:
     def gather_free_mem(self):
         """Gather available memory."""
         raise NotImplementedError('Not Implemented.')
+
+    def _disable_draft_swa(self, exc: ValueError):
+        """Return None only when no admitted capability depends on draft SWA.
+
+        Decode checkpoints and the 64-token prefill alignment were admitted on the strength of the SWA ring; without it
+        they cannot publish or restore the draft state, so keep the startup error instead of silently degrading.
+        """
+        config = self.cache_config
+        if (config.prefix_cache_decode_save_first or config.prefix_cache_decode_state_interval
+                or (config.needs_prefix_cache_identity and config.prefill_save_alignment % 1024)):
+            raise ValueError('Decode checkpoints and 64-token prefill alignment require draft SWA: '
+                             f'{exc}') from exc
+        logger.warning('Draft SWA disabled: %s', exc)
+        return None
+
+    def _probe_draft_packing(self) -> list[bool]:
+        """Report whether every rank can pack draft context KV.
+
+        Single-process executors override this without an RPC.
+        """
+        return self.collective_rpc('probe_draft_swa')
 
     def set_cache_config(self, cache_config: CacheConfig, spec_cache_config: CacheConfig = None):
         """Set all cache config."""
@@ -697,7 +720,38 @@ class ExecutorBase:
         free_mems = self._get_free_gpu_mems()
         free_mems = self._reserve_state_cache_mem(free_mems, cache_block_sizes)
         free_mems = self._reserve_runtime_mem(free_mems, cache_block_sizes, spec_cache_config)
+        pages = 0
+        specdecode_config = self.specdecode_config
+        from ...spec_decode.dflash_utils import is_glm5_dflash2_pair
+        if (specdecode_config is not None and specdecode_config.method == 'dflash'
+                and is_glm5_dflash2_pair(self.model_config, specdecode_config.model_config)):
+            from ...spec_decode import swa as _draft_swa
+            try:
+                # Rank-reported packing capability decides enablement before the
+                # ring pool is reserved; a draft that cannot pack is not an error.
+                if not all(self._probe_draft_packing()):
+                    raise ValueError('a draft rank cannot repack context KV')
+                pool = _draft_swa.validate(self.cache_config, self.model_config, specdecode_config)
+            except ValueError as exc:
+                pool = self._disable_draft_swa(exc)
+            if pool is not None:
+                slots = pool.slots
+                # Publish the admitted ring here; both configs travel to the workers and the scheduler keeps this
+                # object, so no process falls back to its own default geometry.
+                for config in (self.cache_config, spec_cache_config):
+                    config.draft_swa = pool
+                pages = pool.pages * slots
+                # Fixed draft pool. Reserve before deriving target capacity, also
+                # when the user has explicitly pinned the target page count.
+                if not all(s.spec > 0 for s in cache_block_sizes):
+                    raise ValueError('No physical draft KV plan')
+                free_mems = [m - pages * s.spec for m, s in zip(free_mems, cache_block_sizes, strict=True)]
+                cache_block_sizes = [s._replace(spec=0) for s in cache_block_sizes]
         self._update_num_gpu_blocks(free_mems, cache_block_sizes, spec_cache_config)
+        if pages:
+            spec_cache_config.num_gpu_blocks = pages
+            logger.info('Draft SWA: %d slots, %d pages, target %d pages', slots, pages,
+                        self.cache_config.num_gpu_blocks)
         if self.cache_config.max_session_len is None:
             self.cache_config.max_session_len = self.cache_config.resolve_session_len(None)
         if spec_cache_config is not None:

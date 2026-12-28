@@ -1158,7 +1158,7 @@ class InputsMakerAsync:
                     checkpoints = list(checkpoints)
                     for row, (bank, step) in enumerate(zip(banks, store_steps)):
                         if step and checkpoints[row] is None and bank.pending_checkpoint is None:
-                            if not owner.get_num_free_optional():
+                            if not owner.checkpoint_credits():
                                 store_skipped.append((int(running[row].seq_id), step, 'unit'))
                                 continue
                             reference = owner.reserve_checkpoint(bank, step)
@@ -1167,6 +1167,10 @@ class InputsMakerAsync:
                     checkpoints = tuple(checkpoints)
                 ids = [reference.unit_id if reference is not None else -1 for reference in checkpoints]
                 prefill = replace(prefill, checkpoint_ids=torch.tensor(ids, dtype=torch.int64))
+                if getattr(self.scheduler.cache_config, 'draft_swa', None):
+                    from ..spec_decode.swa import bind_rows, ring_from
+                    inputs.draft_windows = bind_rows(owner, banks, histories, lengths, sources, checkpoints,
+                                                     ring_from(self.scheduler.cache_config))
                 source_ids = torch.tensor(sources, dtype=torch.int64)
                 carrier = replace(carrier,
                                   kv_restore_plan=(self._make_kv_prefix_cache_copy_plan(restore_pairs)
@@ -1212,6 +1216,8 @@ class InputsMakerAsync:
                                           for reference, step, history, length in zip(
                                               checkpoints, steps, histories, lengths))
                 self.state_checkpoints.attach_forward(access, running, final_checkpoints=final_checkpoints)
+                if owner.draft_pages is not None and inputs.draft_windows:
+                    owner.draft_pages.commit(access, banks, inputs.draft_windows)
         except Exception:
             # This is a local preparation rollback, NOT RPC failure completion.
             if metadata is not None:

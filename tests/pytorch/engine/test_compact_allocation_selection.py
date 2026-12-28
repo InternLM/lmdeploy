@@ -213,8 +213,7 @@ def test_flash_dflash2_prefill_prefix_uses_only_target_trie(width):
     assert not spec.cache_config.enable_prefix_caching
 
 
-@pytest.mark.parametrize('case', ['v1', 'target', 'decode_first', 'decode_interval',
-                                  'alignment', 'budget', 'independent_trie'])
+@pytest.mark.parametrize('case', ['v1', 'target', 'alignment', 'budget', 'independent_trie'])
 def test_flash_dflash2_prefill_prefix_keeps_unqualified_modes_closed(case):
     model, cache, spec = _configs(3, 'glm5_next')
     spec.method = 'dflash'
@@ -227,12 +226,8 @@ def test_flash_dflash2_prefill_prefix_keeps_unqualified_modes_closed(case):
         model.hf_config.model_type = 'qwen3_5'  # Existing compact v1 path, not a paired prefix capability.
     elif case == 'target':
         model.hf_config.model_type = 'qwen3_5'
-    elif case == 'decode_first':
-        cache.prefix_cache_decode_save_first = True
-    elif case == 'decode_interval':
-        cache.prefix_cache_decode_state_interval = 64
     elif case == 'alignment':
-        cache.prefill_save_alignment = 64
+        cache.prefill_save_alignment = 65
     elif case == 'budget':
         cache.prefix_cache_state_budget = 0
     else:
@@ -240,6 +235,27 @@ def test_flash_dflash2_prefill_prefix_keeps_unqualified_modes_closed(case):
     cache.compact_state_capacity = SSMStateCapacity.from_cache_config(cache, 3)
     with pytest.raises(ValueError, match='DFlash2'):
         _executor(model, cache, spec)
+
+
+@pytest.mark.parametrize('case', ['decode_first', 'decode_interval', 'alignment'])
+def test_flash_dflash2_decode_checkpoints_are_admitted(case):
+    """Decode publication and 64-aligned prefill saves are supported for the
+    paired draft."""
+    model, cache, spec = _configs(3, 'glm5_next')
+    spec.method = 'dflash'
+    spec.model_config.hf_config.architectures = ['DFlash2DraftModel']
+    spec.model_config.num_layers = 5
+    cache.enable_prefix_caching = True
+    cache.prefix_cache_state_budget = 2
+    if case == 'decode_first':
+        cache.prefix_cache_decode_save_first = True
+    elif case == 'decode_interval':
+        cache.prefix_cache_decode_state_interval = 64
+    else:
+        cache.prefill_save_alignment = 64
+    cache.compact_state_capacity = SSMStateCapacity.from_cache_config(cache, 3)
+    executor = _executor(model, cache, spec)
+    assert executor.cache_config.compact_state_capacity is not None
 
 
 @pytest.mark.parametrize('case', ['draft_state', 'draft_compact', 'capacity', 'replay', 'other_target'])

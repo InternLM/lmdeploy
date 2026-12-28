@@ -834,6 +834,10 @@ class SpecModelAgent(BaseSpecModelAgent):
         if self.packed_verification is not None:
             self.packed_verification.reset()
         with self.draft_context():
+            if hasattr(self.proposer, 'reset_graph_state'):
+                self.proposer.reset_graph_state()
+            elif hasattr(self.proposer, '_draft_model'):
+                self.proposer._context_kv = None
             if hasattr(self.proposer, '_draft_model'):
                 for graph in getattr(self.proposer._draft_model(), 'selector_graphs', {}).values():
                     graph.graph = None
