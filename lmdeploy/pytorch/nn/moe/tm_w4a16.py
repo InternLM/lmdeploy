@@ -249,6 +249,17 @@ class FusedMoETmW4A16(FusedMoEBase):
             # outside this route.
             raise RuntimeError('TurboMind W4A16 MoE EP requires dp=1: every rank must see the full token '
                                'batch, but DP attention partitions tokens per rank.')
+        hidden_dim, local_ffn_dim = update_dims(hidden_dim, ffn_dim)
+        # Eligibility runs for every lane this module can serve, EP included:
+        # the probe carries the capability gate, so an EP=2 DP=1 route
+        # declines here before any EP group wiring (review of #5169). The
+        # builder checked the global shapes; the moe-TP slice must sit on the
+        # same registry alignment grid or the pack would miscompute.
+        reason = turbomind_moe_support_reason(hidden_dim, local_ffn_dim, num_bits, group_size, dtype)
+        if reason is not None:
+            lane = f'EP={self.ep}' if self.ep > 1 else f'moe_tp={self.tp}'
+            raise RuntimeError(f'TurboMind W4A16 MoE rejected the {lane} expert geometry: {reason}')
+
         if self.ep > 1:
             # init_dist_args disables the outer reduce at moe_tp==1; expert
             # parallelism re-enables exactly one group-wide sum of the
@@ -259,13 +270,6 @@ class FusedMoETmW4A16(FusedMoEBase):
             self.ep_group = None
 
         super().__init__(tp=self.tp, tp_mode=self.tp_mode, do_renormalize=renormalize)
-
-        hidden_dim, local_ffn_dim = update_dims(hidden_dim, ffn_dim)
-        # The builder checked the global shapes; the moe-TP slice must sit on
-        # the same registry alignment grid or the pack would miscompute.
-        reason = turbomind_moe_support_reason(hidden_dim, local_ffn_dim, num_bits, group_size, dtype)
-        if reason is not None:
-            raise RuntimeError(f'TurboMind W4A16 MoE rejected the TP-sliced expert geometry: {reason}')
 
         ep_world, ep_rank = get_ep_world_rank()
         num_local_experts = num_experts // ep_world
