@@ -115,12 +115,14 @@ class WeightManifest:
 
 
 class WeightUpdateRejected(NamedTuple):
-    """A normal (success, message) response with proof that no write started."""
+    """A normal (success, message) response with proof that no write
+    started."""
     success: bool
     message: str
 
 
 def reduce_worker_status(results, op_name):
+    """Aggregate per-worker boolean status and error messages across ranks."""
     successes, messages = zip(*results)
     if all(successes):
         return True, messages[0]

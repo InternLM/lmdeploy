@@ -29,12 +29,12 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+from lmdeploy.utils import get_logger
 
 from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.backends.moe import FusedMoEV4FP4Impl
 from lmdeploy.pytorch.distributed import get_dist_manager
 from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
-from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
 
@@ -67,7 +67,8 @@ def _is_unmaterialized_warmup_allowed(
     w2: torch.Tensor,
     target_device: torch.device,
 ) -> bool:
-    """Allow unmaterialized sleep(2)/empty_init zeros only for dummy warmup or standalone tests."""
+    """Allow unmaterialized sleep(2)/empty_init zeros only for dummy warmup or
+    standalone tests."""
     if (target_device.type == 'cuda' or w1.is_cuda or w2.is_cuda) and torch.cuda.is_current_stream_capturing():
         return False
     manager = get_step_ctx_manager()
@@ -78,6 +79,7 @@ def _is_unmaterialized_warmup_allowed(
 
 
 def _cleanup_nvrtc_link_dir() -> None:
+    """Remove the temporary NVRTC symlink directory on process exit."""
     global _NVRTC_LINK_DIR
     if _NVRTC_LINK_DIR is not None:
         shutil.rmtree(_NVRTC_LINK_DIR, ignore_errors=True)
@@ -85,6 +87,8 @@ def _cleanup_nvrtc_link_dir() -> None:
 
 
 def _prepend_env_path(var: str, path: str) -> None:
+    """Prepend a directory to a colon-separated environment path variable if
+    absent."""
     cur = os.environ.get(var, '')
     parts = [p for p in cur.split(os.pathsep) if p]
     if path not in parts:
@@ -92,6 +96,7 @@ def _prepend_env_path(var: str, path: str) -> None:
 
 
 def _has_linker_libnvrtc() -> bool:
+    """Check whether the linker search paths already contain libnvrtc.so."""
     search_dirs = [p for p in os.environ.get('LIBRARY_PATH', '').split(os.pathsep) if p]
     search_dirs.extend(('/usr/local/cuda/lib64', '/usr/lib/x86_64-linux-gnu', '/usr/lib64'))
     return any(os.path.exists(os.path.join(d, 'libnvrtc.so')) for d in search_dirs)
@@ -273,6 +278,7 @@ def resolve_v41_moe_backend(
 
 
 def _get_autotuner():
+    """Import and return the FlashInfer autotuner module."""
     import flashinfer
 
     mod = importlib.import_module(flashinfer.autotune.__module__)
@@ -280,6 +286,7 @@ def _get_autotuner():
 
 
 def _maybe_load_autotune_cache() -> None:
+    """Load a persisted FlashInfer V4.1 MoE autotune cache if configured."""
     cache_path = envs.v41_moe_autotune_cache
     if not cache_path:
         return
@@ -299,6 +306,7 @@ def _maybe_load_autotune_cache() -> None:
 
 
 def _save_autotune_cache_atomic(tuner: Any, cache_path: str) -> None:
+    """Atomically write the FlashInfer autotune cache file to disk."""
     parent = os.path.dirname(os.path.abspath(cache_path))
     os.makedirs(parent, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix='.v41_moe_autotune_', dir=parent)
@@ -316,7 +324,8 @@ def _save_autotune_cache_atomic(tuner: Any, cache_path: str) -> None:
 
 
 def _iter_index_chunks(expert_indices: list[int], step: int):
-    """Yield contiguous half-open ranges ``(c0, c1)`` covering sorted ``expert_indices``."""
+    """Yield contiguous half-open ranges ``(c0, c1)`` covering sorted
+    ``expert_indices``."""
     if not expert_indices:
         return
     sorted_ids = sorted(set(int(e) for e in expert_indices))
@@ -474,6 +483,8 @@ class FlashInferV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
 
     @property
     def _repacked(self) -> bool:
+        """Return whether both gate/up and down weights are repacked for
+        FlashInfer."""
         return self._gate_up_repacked and self._down_repacked
 
     def _is_unmaterialized_warmup(
@@ -482,6 +493,8 @@ class FlashInferV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
         down_weight: torch.Tensor,
         target_device: torch.device,
     ) -> bool:
+        """Return whether FlashInfer MoE is running an unmaterialized warmup
+        pass."""
         if not _is_unmaterialized_warmup_allowed(gate_up_weight, down_weight, target_device):
             return False
         return (
@@ -494,11 +507,14 @@ class FlashInferV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
         )
 
     def set_act_group_size(self, act_group_size: int) -> None:
+        """Set the activation quantization group size for FlashInfer MXFP4
+        MoE."""
         if act_group_size not in (32, 128):
             raise ValueError(f'Unsupported act_group_size={act_group_size}; expected 32 or 128.')
         self.act_group_size = act_group_size
 
     def ep_expert_list(self, world_size: int, rank: int) -> list[int]:
+        """Return the list of global expert IDs assigned to this EP rank."""
         dist_ctx = get_dist_manager().current_context()
         if getattr(dist_ctx.dist_config, 'enable_eplb', False):
             raise NotImplementedError('DeepSeek-V4 FP4 EP does not support enable_eplb yet.')
@@ -508,12 +524,16 @@ class FlashInferV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
         return list(range(first_expert, last_expert))
 
     def _ensure_runtime(self) -> Any:
+        """Ensure CUDA JIT environment is configured and import FlashInfer
+        fused_moe."""
         if self._fm is None:
             _ensure_cu13_jit_env()
             self._fm = importlib.import_module('flashinfer.fused_moe')
         return self._fm
 
     def mark_unrepacked(self, *, gate_up: bool = True, down: bool = True) -> None:
+        """Invalidate cached repacked weight state for gate/up or down
+        projections."""
         if gate_up:
             self._gate_up_repacked = False
             self._r1_scaled = None
@@ -525,6 +545,8 @@ class FlashInferV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
             self._warned_unrepacked = False
 
     def ensure_buffers(self, device: torch.device) -> None:
+        """Allocate reusable FlashInfer MoE device buffers such as SwiGLU
+        limits."""
         if device.type != 'cuda':
             return
         if self.swiglu_limit > 0 and (self._swiglu_limit_buf is None or self._swiglu_limit_buf.device != device):
@@ -570,6 +592,8 @@ class FlashInferV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
         down_scale: torch.Tensor,
         dtype: torch.dtype = torch.bfloat16,
     ) -> None:
+        """Run optional FlashInfer MoE autotuning and persist the resulting
+        cache."""
         if not envs.v41_moe_autotune or self.num_local_experts == 0:
             return
         device = gate_up_weight.device
@@ -618,6 +642,7 @@ class FlashInferV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
         gate_up_dirty_experts: list[int] | None = None,
         down_dirty_experts: list[int] | None = None,
     ):
+        """Repack MXFP4 weights and scales into FlashInfer kernel layouts."""
         device = gate_up_weight.device
         if device.type != 'cuda':
             if not self._repacked or gate_up_dirty_experts or down_dirty_experts:
@@ -685,6 +710,7 @@ class FlashInferV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
         expert_list: list[int] | None = None,
         shared_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Run FlashInfer MXFP4 fused MoE forward pass for routed tokens."""
         del expert_list
         num_tokens = hidden_states.size(0)
         if num_tokens == 0:
@@ -750,7 +776,8 @@ class FlashInferV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
 
 
 class HummingV41EPGemmState:
-    """Lazy standalone ``humming-kernels`` state for DeepEP contiguous/masked GEMMs."""
+    """Lazy standalone ``humming-kernels`` state for DeepEP contiguous/masked
+    GEMMs."""
 
     supports_partial_expert_repack = False
 
@@ -773,6 +800,8 @@ class HummingV41EPGemmState:
 
     @property
     def _repacked(self) -> bool:
+        """Return whether both gate/up and down weights are repacked for
+        Humming EP."""
         return self._gate_up_repacked and self._down_repacked
 
     def _is_unmaterialized_warmup(
@@ -781,6 +810,8 @@ class HummingV41EPGemmState:
         w2: torch.Tensor,
         target_device: torch.device,
     ) -> bool:
+        """Return whether Humming EP GEMM is executing an unmaterialized warmup
+        pass."""
         if not _is_unmaterialized_warmup_allowed(w1, w2, target_device):
             return False
         return (
@@ -793,6 +824,7 @@ class HummingV41EPGemmState:
         )
 
     def _import_humming(self) -> tuple[Any, ...]:
+        """Lazily import Humming kernel modules and dtypes."""
         if self._mod is None:
             from humming import dtypes as hd
             from humming import ops as hops
@@ -815,6 +847,7 @@ class HummingV41EPGemmState:
         return self._mod
 
     def set_act_group_size(self, act_group_size: int) -> None:
+        """Set the activation quantization group size for Humming EP GEMM."""
         if act_group_size not in (32, 128):
             raise ValueError(f'Unsupported act_group_size={act_group_size}; expected 32 or 128.')
         if act_group_size != self.act_group_size and self._repacked:
@@ -822,6 +855,7 @@ class HummingV41EPGemmState:
         self.act_group_size = act_group_size
 
     def mark_unrepacked(self, *, gate_up: bool = True, down: bool = True) -> None:
+        """Mark Humming EP gate/up or down weights as requiring repack."""
         if gate_up:
             self._gate_up_repacked = False
             self._cfg1 = None
@@ -835,6 +869,8 @@ class HummingV41EPGemmState:
             self._warned_unrepacked = False
 
     def ensure_buffers(self, device: torch.device) -> None:
+        """Ensure Humming EP lock and workspace buffers exist on the CUDA
+        device."""
         if device.type != 'cuda':
             return
         _, hops, *_ = self._import_humming()
@@ -850,12 +886,15 @@ class HummingV41EPGemmState:
             warmup_v41_router_cuda(device)
 
     def offload_residuals(self, device: torch.device) -> None:
+        """Move residual Humming EP buffers to the requested offload device."""
         if self._ws2_1 is not None and self._ws2_1.device != device:
             self._ws2_1 = self._ws2_1.to(device)
         if self._ws2_2 is not None and self._ws2_2.device != device:
             self._ws2_2 = self._ws2_2.to(device)
 
     def release_weights(self, *, drop_residuals: bool = False) -> None:
+        """Release Humming EP lock buffers and optionally drop residual
+        state."""
         self._locks = None
         if drop_residuals:
             self._ws2_1 = None
@@ -868,6 +907,8 @@ class HummingV41EPGemmState:
             self._warned_unrepacked = False
 
     def _transform_pair(self, weight: torch.Tensor, scale: torch.Tensor, rows: int, cols: int):
+        """Transform raw MXFP4 weight and scale tensors into Humming packed
+        format."""
         (
             hd,
             _,
@@ -914,6 +955,7 @@ class HummingV41EPGemmState:
         down_weight: torch.Tensor,
         down_scale: torch.Tensor,
     ):
+        """Repack updated MXFP4 expert weights for Humming EP grouped GEMM."""
         device = gate_up_weight.device
         if device.type != 'cuda':
             if not self._repacked:
@@ -950,6 +992,8 @@ class HummingV41EPGemmState:
         group_size: int = 128,
         out_dtype: torch.dtype = torch.bfloat16,
     ) -> torch.Tensor:
+        """Run Humming MXFP4 grouped GEMM on contiguous EP-dispatched
+        tokens."""
         if recv_x.size(0) == 0 or recv_tokens_per_expert is None:
             return recv_x.new_empty((0, self.hidden_dim), dtype=out_dtype)
         if not self._repacked:
@@ -1027,7 +1071,9 @@ class HummingV41EPGemmState:
         group_size: int = 128,
         out_dtype: torch.dtype = torch.bfloat16,
     ) -> torch.Tensor:
+        """Run Humming MXFP4 grouped GEMM on low-latency masked EP buffers."""
         from lmdeploy.pytorch.backends.cuda.token_dispatcher import DisposibleTensor
+
         from lmdeploy.pytorch.kernels.cuda.moe.v4_swiglu_quant import v4_swiglu_and_quant_fp8
 
         a_q, a_s = recv_hidden
@@ -1091,7 +1137,8 @@ class HummingV41EPGemmState:
 
 
 def resolve_v41_tp_pad_ffn_dim(ffn_dim: int, tp: int, align: int = 64) -> tuple[int, int] | None:
-    """Return ``(valid_local_ffn_dim, padded_local_ffn_dim)`` for uniform TP N128 alignment, or None."""
+    """Return ``(valid_local_ffn_dim, padded_local_ffn_dim)`` for uniform TP
+    N128 alignment, or None."""
     if tp <= 1 or ffn_dim <= 0 or (ffn_dim % tp) != 0:
         return None
     valid_local = ffn_dim // tp
@@ -1102,6 +1149,8 @@ def resolve_v41_tp_pad_ffn_dim(ffn_dim: int, tp: int, align: int = 64) -> tuple[
 
 
 def humming_w13_pad_align() -> int:
+    """Return the configured column padding alignment for Humming W13
+    weights."""
     align = int(os.environ.get('LMDEPLOY_V41_HUMMING_W13_PAD_ALIGN', '64'))
     if align not in (64, 128):
         raise ValueError('LMDEPLOY_V41_HUMMING_W13_PAD_ALIGN must be 64 or 128')
@@ -1118,7 +1167,8 @@ def should_use_v41_humming_indexed(
     enable_deterministic: bool,
     device: torch.device | str | int | None = None,
 ) -> tuple[bool, int | None, int | None]:
-    """Return ``(use_indexed, valid_local_ffn, padded_local_ffn)`` for TP-only SM90 Humming Indexed MoE."""
+    """Return ``(use_indexed, valid_local_ffn, padded_local_ffn)`` for TP-only
+    SM90 Humming Indexed MoE."""
     if enable_deterministic or ep_size != 1:
         return False, None, None
     raw = backend if backend is not None else os.environ.get('LMDEPLOY_V41_MOE_BACKEND', envs.v41_moe_backend)
@@ -1198,7 +1248,8 @@ def _tune_humming_indexed_w13_intervals(
 
 
 class HummingIndexedV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
-    """TP-only (EP=1) SM90 Humming ``INDEXED`` MXFP4 MoE with N128/K128 packing & fused routing.
+    """TP-only (EP=1) SM90 Humming ``INDEXED`` MXFP4 MoE with N128/K128 packing
+    & fused routing.
 
     Supports uniform TP8 ``gate_up N=640`` (``2*320``) and ``down`` valid
     ``K=288`` padded internally via Humming's ``pad_k_to_multiple=128``
@@ -1278,6 +1329,8 @@ class HummingIndexedV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
 
     @property
     def _repacked(self) -> bool:
+        """Return whether both gate/up and down weights are repacked for
+        Humming MoE."""
         return self._gate_up_repacked and self._down_repacked
 
     def _is_unmaterialized_warmup(
@@ -1286,6 +1339,8 @@ class HummingIndexedV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
         down_weight: torch.Tensor,
         target_device: torch.device,
     ) -> bool:
+        """Return whether Humming indexed MoE is in an unmaterialized warmup
+        step."""
         if not _is_unmaterialized_warmup_allowed(gate_up_weight, down_weight, target_device):
             return False
         return (
@@ -1298,7 +1353,8 @@ class HummingIndexedV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
         )
 
     def _use_w2_pad_k(self) -> bool:
-        """Whether W2 uses Humming ``pad_k_to_multiple=128`` for packed-K SM90 ``wgmma``."""
+        """Whether W2 uses Humming ``pad_k_to_multiple=128`` for packed-K SM90
+        ``wgmma``."""
         return (
             not self.use_w4a16
             and self.act_group_size_w2 == 128
@@ -1307,6 +1363,8 @@ class HummingIndexedV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
         )
 
     def set_act_group_size(self, act_group_size: int) -> None:
+        """Set the activation quantization group size for Humming indexed
+        MoE."""
         if act_group_size not in (32, 128):
             raise ValueError(f'Unsupported act_group_size={act_group_size}; expected 32 or 128.')
         if self._repacked and act_group_size != self.act_group_size:
@@ -1319,6 +1377,7 @@ class HummingIndexedV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
             self.act_group_size_w2 = act_group_size if (self.ffn_dim % act_group_size == 0) else 32
 
     def _import_humming(self) -> tuple[Any, ...]:
+        """Configure JIT paths and lazily import Humming kernel modules."""
         if self._mod is None:
             _ensure_cu13_jit_env()
             from humming import dtypes as hd
@@ -1344,6 +1403,7 @@ class HummingIndexedV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
         return self._mod
 
     def mark_unrepacked(self, *, gate_up: bool = True, down: bool = True) -> None:
+        """Invalidate repacked Humming indexed MoE weight state."""
         if gate_up:
             self._gate_up_repacked = False
             self._cfg1 = None
@@ -1361,6 +1421,8 @@ class HummingIndexedV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
             self._warned_unrepacked = False
 
     def ensure_buffers(self, device: torch.device) -> None:
+        """Allocate Humming indexed MoE synchronization locks and workspace
+        tensors."""
         if device.type != 'cuda':
             return
         _, hops, *_ = self._import_humming()
@@ -1376,12 +1438,15 @@ class HummingIndexedV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
             warmup_v41_router_cuda(device)
 
     def offload_residuals(self, device: torch.device) -> None:
+        """Move residual Humming indexed MoE tensors to the requested
+        device."""
         if self._ws2_1 is not None and self._ws2_1.device != device:
             self._ws2_1 = self._ws2_1.to(device)
         if self._ws2_2 is not None and self._ws2_2.device != device:
             self._ws2_2 = self._ws2_2.to(device)
 
     def release_weights(self, *, drop_residuals: bool = False) -> None:
+        """Release Humming indexed MoE runtime locks and optional residuals."""
         self._locks = None
         if drop_residuals:
             self._ws2_1 = None
@@ -1408,6 +1473,8 @@ class HummingIndexedV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
         is_gate_up: bool,
         pad_k_to_multiple: int = 0,
     ):
+        """Transform MXFP4 weights and scales into Humming indexed kernel
+        layout."""
         (
             hd,
             _,
@@ -1482,6 +1549,8 @@ class HummingIndexedV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
 
     @staticmethod
     def _select_block_m(tuning: list[Any] | None, valid_shape_m: int) -> int:
+        """Select the optimal Humming M-tile block size for the active token
+        count."""
         if tuning:
             for min_m, max_m, cfg in tuning:
                 if min_m < valid_shape_m <= max_m:
@@ -1501,6 +1570,8 @@ class HummingIndexedV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
         gate_up_staged: tuple[torch.Tensor, torch.Tensor] | None = None,
         down_staged: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
+        """Repack full or dirty-expert MXFP4 weights into Humming indexed
+        format."""
         device = gate_up_weight.device
         live = (gate_up_weight, gate_up_scale, down_weight, down_scale)
         if self._repacked and not gate_up_dirty_experts and not down_dirty_experts:
@@ -1514,6 +1585,7 @@ class HummingIndexedV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
         return self._repack_pairs(live, gate_up_dirty_experts, down_dirty_experts, gate_up_staged, down_staged)
 
     def _repack_pairs(self, live, gate_up_dirty_experts, down_dirty_experts, gate_up_staged, down_staged):
+        """Repack dirty or uninitialized expert weight pairs in place."""
         gate_up_weight, gate_up_scale, down_weight, down_scale = live
         device = gate_up_weight.device
         # Validate both transforms before committing either one. A subset config has
@@ -1593,6 +1665,8 @@ class HummingIndexedV41MXFP4MoEImpl(FusedMoEV4FP4Impl):
         expert_list: list[int] | None = None,
         shared_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Execute Humming indexed MXFP4 MoE forward with dual-block
+        routing."""
         del expert_list
         num_tokens = hidden_states.size(0)
         if num_tokens == 0:

@@ -6,9 +6,8 @@ from typing import Any
 
 import numpy as np
 import torch
-from torch import Tensor
-
 from lmdeploy.vl.constants import Modality
+from torch import Tensor
 
 NestedTensor = Tensor | list[Tensor]
 

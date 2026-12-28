@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""CPU parity checks for the official deepseek-recipe package and DeepSeek-V4.1-Flash-1214 tokenizer."""
+"""CPU parity checks for the official deepseek-recipe package and
+DeepSeek-V4.1-Flash-1214 tokenizer."""
 from __future__ import annotations
 
 import asyncio
@@ -11,6 +12,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from lmdeploy.serve.core.async_engine import AsyncEngine, PreprocessedRequest
+from lmdeploy.serve.core.exceptions import RequestError
 from PIL import Image
 
 from lmdeploy import deepseek_recipe_adapter as adapter
@@ -18,9 +21,7 @@ from lmdeploy import deepseek_v4_encoding as v4
 from lmdeploy import deepseek_v41_encoding as v41
 from lmdeploy.messages import EngineOutput, GenerationConfig, ResponseType
 from lmdeploy.model import DeepseekV4ChatTemplate, DeepseekV41ChatTemplate
-from lmdeploy.serve.core.async_engine import AsyncEngine, PreprocessedRequest
 from lmdeploy.serve.core.chat_runner import ChatRunner
-from lmdeploy.serve.core.exceptions import RequestError
 from lmdeploy.serve.openai.api_server import ServerContext, set_parsers
 from lmdeploy.serve.openai.protocol import ChatCompletionRequest
 from lmdeploy.serve.parsers.deepseek_recipe_response_parser import get_recipe_parser
@@ -251,7 +252,8 @@ def _result(content, calls, reasoning):
 
 
 def parity(make, ids, size=1, config=None, **kwargs):
-    """Exercise independent engine-final batches and ID-only chunks even when text disagrees."""
+    """Exercise independent engine-final batches and ID-only chunks even when
+    text disagrees."""
     rng = random.Random(17)
     chunks = []
     pos = 0
@@ -504,7 +506,8 @@ def tokenizer(hf):
 
 
 def replay_context(tokenizer, batches, *, arch='DeepseekV41ForCausalLM', reasoning='default', tools='default'):
-    """Use the production runner and AsyncEngine.generate with a CPU backend stream."""
+    """Use the production runner and AsyncEngine.generate with a CPU backend
+    stream."""
     from tests.test_lmdeploy.serve.openai.chat_completions.conftest import FakeSessionManager
 
     context = ServerContext()
@@ -555,9 +558,9 @@ def replay_context(tokenizer, batches, *, arch='DeepseekV41ForCausalLM', reasoni
 def replay_app(context):
     from fastapi import FastAPI
     from fastapi.exceptions import RequestValidationError
+    from lmdeploy.serve.openai.chat_completions import register
 
     from lmdeploy.serve.openai.api_server import validation_exception_handler
-    from lmdeploy.serve.openai.chat_completions import register
     app = FastAPI()
     app.add_exception_handler(RequestValidationError, validation_exception_handler)
     register(app, context)
@@ -570,7 +573,6 @@ def replay_app(context):
 @pytest.mark.parametrize('mode', ['stop', 'ignore', 'minimum', 'overlap', 'native', 'substring'])
 def test_engine_stop(recipe, tokenizer, encode, stream, include, split, mode):
     from fastapi.testclient import TestClient
-
     from tests.test_lmdeploy.serve.openai.chat_completions.test_content_stop import _completion_fields
     words = ['STOP_HERE']
     thought = encode('STOP_HERE')
@@ -689,7 +691,6 @@ def test_guided_prompt(parser, fmt):
 @pytest.fixture(scope='module')
 def compiler(tokenizer):
     import xgrammar as xgr
-
     from lmdeploy._guided_decoding import compile_response_format
     model = tokenizer.model.model
     info = xgr.TokenizerInfo.from_huggingface(model)
@@ -968,7 +969,6 @@ def test_interleaved_sse(recipe, tokenizer, encode):
 @pytest.mark.parametrize('stream', [True, False])
 def test_other_chat_endpoints_stop(recipe, tokenizer, encode, endpoint, stream):
     from fastapi.testclient import TestClient
-
     from lmdeploy.serve.anthropic import create_anthropic_router
     from lmdeploy.serve.openai.responses import create_responses_router
 

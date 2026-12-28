@@ -7,19 +7,20 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 import torch.distributed as torch_dist
+from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
+from lmdeploy.pytorch.utils import CtxMgrBase, singleton
 from torch.profiler import record_function
 
 # from torch import distributed as dist
 import lmdeploy.pytorch.distributed as dist
 from lmdeploy.messages import QuantPolicy
 from lmdeploy.pytorch.backends import get_backend
-from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
 from lmdeploy.pytorch.config import CacheConfig, DLLMConfig, ModelConfig, QuantizationConfig
 from lmdeploy.pytorch.multimodal.data_type import MultiModalData
-from lmdeploy.pytorch.utils import CtxMgrBase, singleton
 
 if TYPE_CHECKING:
     from lmdeploy.pytorch.compact_state import SSMStateCursor
+
     from lmdeploy.pytorch.strategies.base import StrategyFactoryBase
 
 _DECODE_ONES_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
@@ -44,7 +45,8 @@ def _get_cached_ones(device: torch.device, dtype: torch.dtype, length: int) -> t
 
 
 def _get_cached_arange(device: torch.device, count: int, step: int = 1) -> torch.Tensor:
-    """Return a contiguous read-only ``int64`` arange slice without per-step allocation."""
+    """Return a contiguous read-only ``int64`` arange slice without per-step
+    allocation."""
     if step <= 0 or step > 8 or count > 4096 or _is_cuda_capturing(device):
         return torch.arange(0, count * step, step, dtype=torch.long, device=device)
     key = (device, step)

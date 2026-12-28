@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""DeepGEMM SM90 FP8xFP4 MegaMoE backend for DeepSeek-V4.1-Flash (DP8+EP8 & TP8+EP8).
+"""DeepGEMM SM90 FP8xFP4 MegaMoE backend for DeepSeek-V4.1-Flash (DP8+EP8 &
+TP8+EP8).
 
 Uses ``deep_gemm_mega 2.8.1+`` (``fp8_fp4_mega_moe`` with ``recipe=(1, 1, 128)``,
 ``activation='swiglu'``, ``activation_clamp=10.0``, external shared experts
@@ -38,11 +39,11 @@ from typing import Any
 import torch
 import triton
 import triton.language as tl
+from lmdeploy.utils import get_logger
 
 from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.backends.moe import FusedMoEV4FP4Impl
 from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
-from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
 
@@ -57,6 +58,8 @@ _SHARED_RUNNERS: dict[tuple[Any, ...], weakref.ref] = {}
 
 
 def _adaptive_decode_block_m_enabled() -> bool:
+    """Return whether adaptive decode block_m selection is enabled for FP4
+    MegaMoE."""
     raw = os.environ.get('LMDEPLOY_V41_MEGA_MOE_ADAPTIVE_DECODE_BLOCK_M', '1').strip().lower()
     return raw not in ('0', 'false', 'off', 'no')
 
@@ -74,6 +77,8 @@ class V41MegaMoEConfig:
     activation: str = 'swiglu'
 
     def validate(self, ep_size: int) -> None:
+        """Validate V4.1 SM90 FP4 MegaMoE configuration against the EP world
+        size."""
         if ep_size <= 1:
             raise ValueError(f'V4.1 SM90 FP4 MegaMoE requires ep_size > 1, got {ep_size}.')
         if self.hidden_size <= 0 or (self.hidden_size % 128) != 0:
@@ -111,6 +116,8 @@ def is_v41_mega_moe_available() -> bool:
 
 
 def _is_sm90_device(device: torch.device | str | int | None = None) -> bool:
+    """Return whether the target CUDA device has SM90 Hopper compute
+    capability."""
     if isinstance(device, torch.device) and device.type != 'cuda':
         return False
     if not torch.cuda.is_available():
@@ -122,6 +129,8 @@ def _is_sm90_device(device: torch.device | str | int | None = None) -> bool:
 
 
 def _is_valid_ep_group(ep_group: Any, ep_size: int) -> bool:
+    """Return whether the provided process group matches the requested EP
+    size."""
     if ep_group is None:
         return False
     size_fn = getattr(ep_group, 'size', None)
@@ -230,7 +239,10 @@ def _stage_v41_fp4_mega_moe_kernel(
     HAS_VALID_COUNT: tl.constexpr,
     DUMMY: tl.constexpr,
 ):
-    """Quantize BF16 hidden ``[rows, H]`` (any ``H % 128 == 0``, incl. 5120) to FP8 + FP32 128-K scales."""
+    """Quantize BF16 hidden ``[rows, H]`` (any ``H % 128 == 0``, incl.
+
+    5120) to FP8 + FP32 128-K scales.
+    """
     row = tl.program_id(0).to(tl.int64)
     has_row = row < rows
     valid = has_row & (not DUMMY)
@@ -264,7 +276,8 @@ def _stage_v41_fp4_mega_moe_kernel(
 
 
 def pack_e8m0_sf_for_sm90_mega(sf_e8m0: torch.Tensor) -> torch.Tensor:
-    """Pack canonical UE8M0 ``[E, MN, K//32]`` into MN-major TMA-aligned ``int32 [E, MN, K//128]``.
+    """Pack canonical UE8M0 ``[E, MN, K//32]`` into MN-major TMA-aligned
+    ``int32 [E, MN, K//128]``.
 
     Never calls ``transform_sf_into_required_layout(..., (1, 32))`` (which is
     SM100/SM120-only and throws on SM90).
@@ -280,7 +293,8 @@ def pack_e8m0_sf_for_sm90_mega(sf_e8m0: torch.Tensor) -> torch.Tensor:
 
 
 def view_as_sm90_mega_sf(scale_param: torch.Tensor) -> torch.Tensor:
-    """Zero-copy view of canonical ``[E, MN, K//32]`` E8M0 storage holding transformed MN-major ``int32`` SF."""
+    """Zero-copy view of canonical ``[E, MN, K//32]`` E8M0 storage holding
+    transformed MN-major ``int32`` SF."""
     num_experts, mn, k_groups = scale_param.shape
     k_sf = k_groups // 4
     return scale_param.view(torch.uint8).view(torch.int32).view(num_experts, k_sf, mn).transpose(-1, -2)
@@ -292,7 +306,8 @@ def _store_transformed_sf_inplace(
     *,
     indices: list[int] | None = None,
 ) -> None:
-    """Copy MN-major transformed ``int32`` SF into canonical ``float8_e8m0fnu`` storage in-place."""
+    """Copy MN-major transformed ``int32`` SF into canonical ``float8_e8m0fnu``
+    storage in-place."""
     num_experts, mn, k_groups = scale_param.shape
     k_sf = k_groups // 4
     # Transformed SF has shape [M_e, MN, k_sf] with MN-major stride; transpose(-1,-2) is contiguous [M_e, k_sf, MN].
@@ -306,7 +321,8 @@ def _store_transformed_sf_inplace(
 
 
 class Sm90V41FP4MegaMoE:
-    """Shared SM90 FP8xFP4 MegaMoE symmetric-workspace runner across layers of a model."""
+    """Shared SM90 FP8xFP4 MegaMoE symmetric-workspace runner across layers of
+    a model."""
 
     def __init__(
         self,
@@ -351,7 +367,8 @@ class Sm90V41FP4MegaMoE:
         self._chunk_g = 8 if (self.hidden_size // 128) % 8 == 0 else (4 if (self.hidden_size // 128) % 4 == 0 else 1)
 
     def restore_workspaces(self) -> None:
-        """Allocate missing symmetric buffers (decode-then-prefill order) before graph capture."""
+        """Allocate missing symmetric buffers (decode-then-prefill order)
+        before graph capture."""
         for runner in (self, self.prefill_runner):
             if runner is not None and runner.workspace is None:
                 runner.workspace = runner.provider.get_symm_buffer_for_mega_moe(
@@ -367,7 +384,8 @@ class Sm90V41FP4MegaMoE:
                 )
 
     def release_workspaces(self) -> None:
-        """Barrier across EP peers then destroy all symmetric workspaces (after graph reset)."""
+        """Barrier across EP peers then destroy all symmetric workspaces (after
+        graph reset)."""
         if self.workspace is None and (self.prefill_runner is None or self.prefill_runner.workspace is None):
             return
         if torch.distributed.is_initialized():
@@ -384,7 +402,8 @@ class Sm90V41FP4MegaMoE:
         l2_weight: torch.Tensor,
         l2_scale: torch.Tensor,
     ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
-        """Transform canonical FP4 ``int8`` + UE8M0 scales via ``deep_gemm_mega`` (SM90)."""
+        """Transform canonical FP4 ``int8`` + UE8M0 scales via
+        ``deep_gemm_mega`` (SM90)."""
         if l1_weight.dtype != torch.int8 or l2_weight.dtype != torch.int8:
             raise TypeError(
                 f'SM90 FP4 MegaMoE requires int8 packed FP4 weights, got {l1_weight.dtype}/{l2_weight.dtype}.'
@@ -406,7 +425,8 @@ class Sm90V41FP4MegaMoE:
         max_rows_ep: int | None = None,
         ctx: Any = None,
     ) -> int:
-        """Compute an EP-uniform ``num_tokens_for_block_m`` across all ranks."""
+        """Compute an EP-uniform ``num_tokens_for_block_m`` across all
+        ranks."""
         # Under DP > 1, local_rows and local AV query widths can differ across ranks!
         if self.dp_size > 1:
             dp_meta = getattr(ctx, 'dp_meta', None) if ctx is not None else None
@@ -441,6 +461,8 @@ class Sm90V41FP4MegaMoE:
         valid_count: torch.Tensor | None = None,
         is_dummy: bool = False,
     ) -> None:
+        """Stage token hidden states, routing weights, and expert IDs into
+        workspace buffers."""
         ws = self.workspace
         assert ws is not None, 'Sm90V41FP4MegaMoE workspace is not initialized; call restore_workspaces().'
         rows = hidden.shape[0]
@@ -484,6 +506,8 @@ class Sm90V41FP4MegaMoE:
         valid_count: torch.Tensor | None = None,
         is_dummy: bool = False,
     ) -> torch.Tensor:
+        """Execute one chunk of fused SM90 FP4 MegaMoE dispatch, GEMM, and
+        combine."""
         if self.workspace is None:
             self.restore_workspaces()
         rows = hidden.shape[0]
@@ -518,7 +542,8 @@ class Sm90V41FP4MegaMoE:
         num_tokens_for_block_m: int | None = None,
         apply_valid_count: bool = True,
     ) -> torch.Tensor:
-        """Execute SM90 FP8xFP4 MegaMoE, chunking uniformly across EP if ``rows > capacity``."""
+        """Execute SM90 FP8xFP4 MegaMoE, chunking uniformly across EP if ``rows
+        > capacity``."""
         manager = get_step_ctx_manager()
         ctx = manager.current_context() if manager is not None else None
         rows = hidden.shape[0]
@@ -609,7 +634,8 @@ def get_or_create_v41_mega_moe_runner(
     max_decode_width: int = 1,
     adaptive_decode_block_m: bool | None = None,
 ) -> Sm90V41FP4MegaMoE:
-    """Share one ``Sm90V41FP4MegaMoE`` symmetric workspace across sequential layers."""
+    """Share one ``Sm90V41FP4MegaMoE`` symmetric workspace across sequential
+    layers."""
     cap = min(max(int(capacity), _DEFAULT_MIN_CAPACITY), _MAX_WORKSPACE_TOKENS)
     decode_w = max(1, int(max_decode_width))
     adapt_dec = _adaptive_decode_block_m_enabled() if adaptive_decode_block_m is None else bool(adaptive_decode_block_m)
@@ -681,6 +707,8 @@ class Sm90V41FP4MegaMoEImpl(FusedMoEV4FP4Impl):
 
     @property
     def _repacked(self) -> bool:
+        """Return whether both gate/up and down FP4 expert weights are
+        repacked."""
         return self._gate_up_repacked and self._down_repacked
 
     def _is_unmaterialized_warmup(
@@ -689,6 +717,8 @@ class Sm90V41FP4MegaMoEImpl(FusedMoEV4FP4Impl):
         down_weight: torch.Tensor,
         target_device: torch.device,
     ) -> bool:
+        """Return whether weights are still unmaterialized during empty-init
+        warmup."""
         if (
             (target_device.type == 'cuda' or gate_up_weight.is_cuda or down_weight.is_cuda)
             and torch.cuda.is_current_stream_capturing()
@@ -708,11 +738,15 @@ class Sm90V41FP4MegaMoEImpl(FusedMoEV4FP4Impl):
         )
 
     def set_act_group_size(self, act_group_size: int) -> None:
+        """Configure the activation quantization group size for MegaMoE
+        execution."""
         if act_group_size not in (32, 128):
             raise ValueError(f'Unsupported act_group_size={act_group_size}; expected 32 or 128.')
         self.act_group_size = act_group_size
 
     def mark_unrepacked(self, *, gate_up: bool = True, down: bool = True) -> None:
+        """Mark gate/up or down expert weights as needing repacking before
+        execution."""
         if gate_up:
             self._gate_up_repacked = False
         if down:
@@ -722,13 +756,19 @@ class Sm90V41FP4MegaMoEImpl(FusedMoEV4FP4Impl):
             self._warned_unrepacked = False
 
     def ensure_buffers(self, device: torch.device) -> None:
+        """Ensure MegaMoE CUDA workspace buffers are allocated on the target
+        device."""
         if device.type == 'cuda':
             self.runner.restore_workspaces()
 
     def offload_residuals(self, device: torch.device) -> None:
+        """Offload any residual MegaMoE helper buffers during sleep
+        transitions."""
         del device
 
     def release_weights(self, *, drop_residuals: bool = False) -> None:
+        """Release repacked weight state and optionally drop residual
+        buffers."""
         if drop_residuals:
             self._gate_up_repacked = False
             self._down_repacked = False
@@ -737,9 +777,11 @@ class Sm90V41FP4MegaMoEImpl(FusedMoEV4FP4Impl):
             self.runner.release_workspaces()
 
     def release_workspaces(self) -> None:
+        """Release MegaMoE symmetric and scratch CUDA workspaces."""
         self.runner.release_workspaces()
 
     def restore_workspaces(self) -> None:
+        """Restore MegaMoE CUDA workspaces after wakeup."""
         self.runner.restore_workspaces()
 
     @torch.no_grad()
@@ -751,7 +793,8 @@ class Sm90V41FP4MegaMoEImpl(FusedMoEV4FP4Impl):
         is_l1: bool,
         expert_indices: list[int] | None,
     ) -> None:
-        """Transform full tensor or dirty expert slices in-place (zero extra permanent VRAM)."""
+        """Transform full tensor or dirty expert slices in-place (zero extra
+        permanent VRAM)."""
         device = weight.device
         if expert_indices is not None:
             idx = sorted(set(int(e) for e in expert_indices))
@@ -797,6 +840,7 @@ class Sm90V41FP4MegaMoEImpl(FusedMoEV4FP4Impl):
         gate_up_dirty_experts: list[int] | None = None,
         down_dirty_experts: list[int] | None = None,
     ):
+        """Repack updated MXFP4 expert weights into the SM90 MegaMoE layout."""
         device = gate_up_weight.device
         if device.type != 'cuda':
             if not self._repacked or gate_up_dirty_experts or down_dirty_experts:
@@ -847,6 +891,7 @@ class Sm90V41FP4MegaMoEImpl(FusedMoEV4FP4Impl):
         down_scale: torch.Tensor,
         expert_list: list[int] | None = None,
     ) -> torch.Tensor:
+        """Execute fused SM90 FP4 MegaMoE forward over routed tokens."""
         del expert_list
         if not self._repacked:
             if not self._is_unmaterialized_warmup(gate_up_weight, down_weight, hidden_states.device):
@@ -919,7 +964,8 @@ def build_v41_sm90_mega_moe_impl(
     max_decode_width: int = 1,
     act_group_size: int = 128,
 ) -> Sm90V41FP4MegaMoEImpl:
-    """Construct an :class:`Sm90V41FP4MegaMoEImpl` sharing one workspace per EP group/shape."""
+    """Construct an :class:`Sm90V41FP4MegaMoEImpl` sharing one workspace per EP
+    group/shape."""
     cfg = V41MegaMoEConfig(
         hidden_size=hidden_dim,
         intermediate_size=ffn_dim,

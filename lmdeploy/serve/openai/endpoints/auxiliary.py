@@ -5,8 +5,9 @@ import asyncio
 from http import HTTPStatus
 
 from fastapi import APIRouter, Depends, Request
-
 from lmdeploy.serve.openai.errors import create_error_response
+from lmdeploy.serve.utils.server_utils import validate_json_request
+
 from lmdeploy.serve.openai.protocol import (
     EmbeddingsRequest,
     EncodeRequest,
@@ -17,7 +18,6 @@ from lmdeploy.serve.openai.protocol import (
     PPLResponse,
     UsageInfo,
 )
-from lmdeploy.serve.utils.server_utils import validate_json_request
 
 
 def register(router: APIRouter, server_context) -> None:

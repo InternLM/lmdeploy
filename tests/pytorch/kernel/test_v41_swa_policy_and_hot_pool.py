@@ -184,7 +184,8 @@ def test_prefill_dual_capture(chunks):
 @cuda
 @torch.inference_mode()
 def test_tiny_model_owner_protection_mask_compact_and_hot_hit(monkeypatch):
-    """Exercise real source projections at L1/L20 and a decoder consumer at L21."""
+    """Exercise real source projections at L1/L20 and a decoder consumer at
+    L21."""
     from tests.pytorch.models.test_deepseek_v41_model import (
         TestDeepseekV41TinyForward,
         _clone_state_and_block_caches,
@@ -364,7 +365,8 @@ def test_restore_plan_pin_failure(monkeypatch, error, backend):
 @cuda
 @torch.inference_mode()
 def test_bounded_prefill_sync_debug_ragged_and_odd_live_continuation(monkeypatch):
-    """Exercise actual L1/L20 owner writes, mixed hot/replay rows and live ratio-2 state."""
+    """Exercise actual L1/L20 owner writes, mixed hot/replay rows and live
+    ratio-2 state."""
     from lmdeploy.pytorch.consts import V41_COMPRESS_STATE_R2_CACHE_NAME
     from tests.pytorch.models.test_deepseek_v41_model import (
         TestDeepseekV41TinyForward,
@@ -469,7 +471,8 @@ def test_bounded_prefill_sync_debug_ragged_and_odd_live_continuation(monkeypatch
 @cuda
 @torch.inference_mode()
 def test_spec_stop_continuation_matches_sequential_ar(tmp_path, monkeypatch):
-    """Stop after 2/6 inputs, discard a prefetched row, then resume the live session."""
+    """Stop after 2/6 inputs, discard a prefetched row, then resume the live
+    session."""
     from lmdeploy.pytorch.consts import V41_COMPRESS_STATE_R2_CACHE_NAME, V41_ENGRAM_HISTORY_CACHE_NAME
     from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
     from tests.pytorch.models.test_deepseek_v41_model import (

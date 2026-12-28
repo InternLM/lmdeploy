@@ -4,10 +4,10 @@ import contextlib
 from typing import cast
 
 import torch
+from lmdeploy.utils import get_logger
 
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, ModelConfig
 from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
-from lmdeploy.utils import get_logger
 
 from ..base import BuildSpec, ImplT
 from ..default import DefaultOpsBackend

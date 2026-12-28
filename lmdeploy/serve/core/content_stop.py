@@ -48,7 +48,8 @@ class BufferedEngineStream:
 
 
 class _StopWord:
-    """Incremental prefix matching with a KMP failure table for overlapping stops."""
+    """Incremental prefix matching with a KMP failure table for overlapping
+    stops."""
 
     def __init__(self, word: str):
         self.word = word
@@ -63,7 +64,10 @@ class _StopWord:
         return length + (char == self.word[length])
 
     def scan(self, text: str, can_stop: bool = True, *, preview: bool = False) -> int | None:
-        """Return the first match end in this delta. Preview leaves the cursor intact."""
+        """Return the first match end in this delta.
+
+        Preview leaves the cursor intact.
+        """
         length = self.length
         if not length and self.word[0] not in text:
             return None

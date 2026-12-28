@@ -7,12 +7,12 @@ from math import gcd
 from typing import Any, Literal
 
 import torch
-
-from lmdeploy.messages import KVTransferConfig, PytorchEngineConfig, QuantPolicy
-from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.utils import maybe_register_config_serialize_by_value
 from lmdeploy.utils import get_logger, is_bf16_supported
+
+from lmdeploy.messages import KVTransferConfig, PytorchEngineConfig, QuantPolicy
+from lmdeploy.pytorch import envs
 
 logger = get_logger('lmdeploy')
 
@@ -250,7 +250,8 @@ class CacheConfig:
                 and self.swa_recovery_policy == 'hot_swa_plus_bounded_replay' and bool(self.hot_swa_pool_slots))
 
     def bind_store_state_specs(self, specs):
-        """Resolve the intersection of resumable and transferable named state."""
+        """Resolve the intersection of resumable and transferable named
+        state."""
         self.store_state_specs = tuple(spec for spec in specs if spec.prefix_checkpoint and spec.store_cacheable)
 
     @property
@@ -343,7 +344,8 @@ class CacheConfig:
 
     @property
     def lookup_alignment(self) -> int:
-        """Reusable Store boundaries can be coarser than individual KV pages."""
+        """Reusable Store boundaries can be coarser than individual KV
+        pages."""
         if self.has_store_checkpoints:
             return self.state_lookup_alignment
         return self.swa_alignment if self.swa_alignment > 0 else self.block_size
@@ -831,9 +833,8 @@ class ModelConfig:
             hf_overrides (dict[str, Any]): overrides for the HF config.
             model_format (str): the quantization format of the model.
         """
-        from transformers import AutoConfig
-
         from lmdeploy.pytorch.transformers import config_from_pretrained
+        from transformers import AutoConfig
         hf_config = config_from_pretrained(pretrained_model_name_or_path, trust_remote_code=trust_remote_code)
         if is_draft_model and spec_method == 'dspark':
             from lmdeploy.pytorch.spec_decode.dspark_utils import prepare_dspark_hf_config

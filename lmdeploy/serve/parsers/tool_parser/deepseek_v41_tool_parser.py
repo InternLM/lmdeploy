@@ -19,9 +19,10 @@ def _proper_prefixes(marker: str) -> tuple[str, ...]:
 class DeepSeekV41ToolParser(DeepSeekV32ToolParser):
     """Tool parser for DeepSeek-V4.1 spaced DSML tool-call blocks.
 
-    Uses ``<｜DSML｜ calls>``, ``<｜DSML｜ invoke>``, and ``<｜DSML｜ parameter>`` (leading-space tag names) and holds
-    back every proper character prefix of each structural marker so streaming behaves identically to one-shot parsing
-    across arbitrary token, character, or decoded UTF-8 byte splits.
+    Parses ``<｜DSML｜ calls>``, ``<｜DSML｜ invoke>``, and ``<｜DSML｜ parameter>`` blocks.
+
+    Holds back every proper character prefix of each structural marker so streaming behaves identically to one-shot
+    parsing across arbitrary token, character, or decoded UTF-8 byte splits.
     """
 
     structural_tag_model = 'deepseek_v4_1'
@@ -39,7 +40,8 @@ class DeepSeekV41ToolParser(DeepSeekV32ToolParser):
     _parameter_close_prefixes = _proper_prefixes(f'</{dsml_token}{tool_parameter_tag_name}>')
 
     def _consume_stream_payload(self, text: str, deltas: list[DeltaToolCall], *, final: bool) -> int:
-        """Consume the stable prefix of a V4.1 spaced-DSML payload and append tool deltas."""
+        """Consume the stable prefix of a V4.1 spaced-DSML payload and append
+        tool deltas."""
         pos = 0
         invoke_tag = f'<{self.dsml_token}{self.tool_call_tag_name}'
         parameter_tag = f'<{self.dsml_token}{self.tool_parameter_tag_name}'

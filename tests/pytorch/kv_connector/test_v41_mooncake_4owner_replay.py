@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Block-only Mooncake recovery, paging ownership and cross-worker V4.1 replay."""
+"""Block-only Mooncake recovery, paging ownership and cross-worker V4.1
+replay."""
 
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
@@ -7,6 +8,8 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_requests
+from lmdeploy.pytorch.engine.cache_engine.plan import build_block_cache_plan
 
 from lmdeploy.messages import KVTransferConfig
 from lmdeploy.pytorch import envs
@@ -20,8 +23,6 @@ from lmdeploy.pytorch.consts import (
     V41_WINDOW_KV_CACHE_NAME,
 )
 from lmdeploy.pytorch.engine.cache_engine import CacheEngine, StateCacheEngine
-from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_requests
-from lmdeploy.pytorch.engine.cache_engine.plan import build_block_cache_plan
 from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync, InputsMakerConfig
 from lmdeploy.pytorch.kv_connector import KVConnectorOutput, KVConnectorOutputAggregator
 from lmdeploy.pytorch.kv_connector.mooncake.store.data import (
@@ -442,7 +443,8 @@ def test_exact_store_restores_state_without_rewind():
 
 
 class _TensorStore:
-    """Resolve the real sender/receiver address lists to bytes inside registered tensors."""
+    """Resolve the real sender/receiver address lists to bytes inside
+    registered tensors."""
 
     def __init__(self):
         self.buffers = {}
@@ -520,8 +522,9 @@ def _worker(stack, cfg, model_config, model, store, rank):
 
 @pytest.fixture
 def local_store_config(tmp_path, monkeypatch):
-    from lmdeploy.pytorch.kv_connector.mooncake.store import worker as worker_module
     from tests.pytorch.kv_connector.test_mooncake_store_worker import write_store_config
+
+    from lmdeploy.pytorch.kv_connector.mooncake.store import worker as worker_module
 
     monkeypatch.setattr(worker_module, '_get_local_hostname', lambda: '127.0.0.1')
     monkeypatch.setattr(MooncakeStoreWorker, '_start_lookup_server', lambda self: None)
@@ -625,7 +628,10 @@ def test_registration_and_multirow_owner_transfer(local_store_config, monkeypatc
 @cuda
 @torch.inference_mode()
 def test_two_worker_owner_only_replay_with_engram(local_store_config, tmp_path, monkeypatch):
-    """Two DP-local TP1 workers. Use separate devices when two GPUs are visible."""
+    """Two DP-local TP1 workers.
+
+    Use separate devices when two GPUs are visible.
+    """
     from tests.pytorch.models.test_deepseek_v41_model import (
         TestDeepseekV41TinyForward,
         _close_model_engram_tables,

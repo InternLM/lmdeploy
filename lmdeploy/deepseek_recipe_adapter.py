@@ -25,26 +25,33 @@ BUDGET_LINE = 'Reasoning Effort: 75'
 
 
 def recipe_enabled() -> bool:
-    """Check the switch at dispatch time, including after server/module initialization."""
+    """Check the switch at dispatch time, including after server/module
+    initialization."""
     return (recipe is not None and hasattr(recipe, 'DeepseekV41Encoding')
             and os.getenv('LMDEPLOY_USE_DEEPSEEK_RECIPE', '').strip().lower() not in ('0', 'false', 'off', 'no'))
 
 
 def special_tokens():
+    """Return DeepSeek recipe special-token definitions with V4.1 image
+    placeholder."""
     return recipe.SpecialTokens(image=v41.IMAGE_PLACEHOLDER)
 
 
 @lru_cache(maxsize=8)
 def _decoder(backend, _model_size, _added_count):
     # A bounded snapshot per fast tokenizer, shared by every stream and both model versions.
+    """Build a cached DeepSeek recipe tokenizer from a HuggingFace backend."""
     return recipe.Tokenizer.from_str(backend.to_str())
 
 
 def recipe_tokenizer(backend):
+    """Return the cached DeepSeek recipe tokenizer matching the given
+    backend."""
     return _decoder(backend, backend.get_vocab_size(with_added_tokens=False), len(backend.get_added_tokens_decoder()))
 
 
 def thinking_enabled(options: dict) -> bool:
+    """Determine whether thinking mode is enabled in the request options."""
     mode = options.get('thinking_mode')
     if mode is not None:
         return mode == 'thinking'
@@ -55,6 +62,8 @@ def thinking_enabled(options: dict) -> bool:
 
 
 def resolve_effort(spec: str, value) -> tuple[str | None, int | None]:
+    """Parse a reasoning effort specification into a named level or token
+    budget."""
     if isinstance(value, str):
         value = value.strip()
         if re.fullmatch(r'\d+(\.\d+)?', value):
@@ -76,6 +85,8 @@ def resolve_effort(spec: str, value) -> tuple[str | None, int | None]:
 
 
 def as_dict(value):
+    """Convert a Pydantic model or plain value into a dictionary
+    representation."""
     if not hasattr(value, 'model_dump'):
         return value
     data = value.model_dump(exclude_none=True, by_alias=True)
@@ -85,6 +96,8 @@ def as_dict(value):
 
 
 def _function(entry, field):
+    """Extract and validate a named function field from a tool specification
+    entry."""
     func = entry.get('function') if isinstance(entry, dict) else None
     if not isinstance(func, dict) or not isinstance(func.get('name'), str) or not func['name'].strip():
         raise ValueError(f'{field} must specify a non-empty function.name')
@@ -102,6 +115,8 @@ def _function(entry, field):
 
 
 def _allowed_names(choice):
+    """Extract the set of explicitly allowed tool names from a tool-choice
+    payload."""
     if not isinstance(choice, dict):
         return None
     if 'allowed_tools' not in choice:
@@ -113,7 +128,8 @@ def _allowed_names(choice):
 
 
 def validate_messages(messages, choice):
-    """Validate untyped OpenAI fields before normalization and media routing."""
+    """Validate untyped OpenAI fields before normalization and media
+    routing."""
     _allowed_names(as_dict(choice))
     if not isinstance(messages, (tuple, list)):
         raise ValueError('messages must be a list')
@@ -152,6 +168,8 @@ def validate_messages(messages, choice):
 
 
 def _functions(tools, choice):
+    """Yield normalized tool function definitions permitted by the tool
+    choice."""
     if choice == 'none':
         return
     allowed = _allowed_names(choice)
@@ -168,7 +186,8 @@ def _functions(tools, choice):
 
 
 def resolve_tools(spec, tools, choice, messages):
-    """Resolve visible schemas and the turn at which each deferred tool loads."""
+    """Resolve visible schemas and the turn at which each deferred tool
+    loads."""
     choice = as_dict(choice)
     declared = {f['name']: f for f in _functions(tools, choice)}
     updates = {}
@@ -190,12 +209,16 @@ def resolve_tools(spec, tools, choice, messages):
 
 
 def _definition(func):
+    """Convert an OpenAI-style function dictionary into a recipe
+    ToolDefinition."""
     return recipe.ToolDefinition(func['name'], description=func.get('description'),
                                  parameters=func.get('parameters') or {}, strict=func.get('strict'),
                                  defer_loading=func['defer_loading'])
 
 
 def _call(call):
+    """Convert an OpenAI-style assistant tool-call payload into a recipe
+    ToolCall."""
     func = call['function']
     name = v41._tool_name_for_encoding({**func, 'namespace': call.get('namespace') or func.get('namespace')})
     args = func.get('arguments', {})
@@ -205,6 +228,8 @@ def _call(call):
 
 
 def _image_record(block):
+    """Extract an image reference record from a multimodal message content
+    block."""
     kind = block['type']
     value = block.get(kind, block)
     if isinstance(value, dict):
@@ -236,7 +261,8 @@ def expand_image_tags(messages):
 
 
 def _content(content, images):
-    """Use opaque references even for URLs so paths and PIL objects round-trip unchanged."""
+    """Use opaque references even for URLs so paths and PIL objects round-trip
+    unchanged."""
     if isinstance(content, str):
         content = [{'type': 'text', 'text': content}]
     parts, sources = [], []
@@ -257,11 +283,14 @@ def _content(content, images):
 
 
 def _reasoning(msg):
+    """Extract reasoning text from a message using reasoning or
+    reasoning_content."""
     return msg.get('reasoning') if msg.get('reasoning') is not None else msg.get('reasoning_content')
 
 
 def generation_tail(messages, options):
-    """Resolve the same continuation and quick instruction for the renderer and parser."""
+    """Resolve the same continuation and quick instruction for the renderer and
+    parser."""
     last = messages[-1] if messages else {}
     continued = None
     if last.get('role') == 'assistant' and not last.get('tool_calls'):
@@ -275,6 +304,7 @@ def generation_tail(messages, options):
 
 
 def thinking_stage(thinking, task, continued):
+    """Return the initial recipe thinking stage for the requested task mode."""
     if not thinking or task not in (None, 'action'):
         return None
     stage = recipe.ThinkingInitialStage
@@ -287,6 +317,8 @@ def thinking_stage(thinking, task, continued):
 
 
 def _message(msg, images, updates, *, prefix, thinking):
+    """Convert an OpenAI chat message dictionary into a DeepSeek recipe
+    message."""
     role = msg['role']
     content, sources = _content(msg.get('content'), images)
     if role == 'assistant':
@@ -309,6 +341,8 @@ def _message(msg, images, updates, *, prefix, thinking):
 
 
 def _prompt(rendered, *, add_bos, budget, task, prefix):
+    """Assemble the final rendered prompt and special-token spans from recipe
+    output."""
     text, spans = rendered.prompt, rendered.special_ranges
     if budget is not None:
         # Only rewrite the template's first line, never a matching string in user text.
@@ -337,7 +371,8 @@ def _prompt(rendered, *, add_bos, budget, task, prefix):
 
 
 def render_prompt(spec: str, messages: list[dict], add_bos: bool, options: dict) -> Any:
-    """Return None for legacy LMDeploy formats outside the recipe conversation model."""
+    """Return None for legacy LMDeploy formats outside the recipe conversation
+    model."""
     if not recipe_enabled() or options.get('context') or options.get('drop_thinking') is False:
         return None
     validate_messages(messages, options.get('tool_choice'))

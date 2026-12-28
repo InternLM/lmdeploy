@@ -1,9 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 # Modified from: https://github.com/vllm-project/vllm
 import torch
-from torch import distributed as dist
-
 from lmdeploy.utils import get_logger
+from torch import distributed as dist
 
 logger = get_logger('lmdeploy')
 
@@ -111,7 +110,8 @@ class FlashInferAllReduce:
                 and self.supports(input.dtype))
 
     def _vote_workspace_ready(self, local_ok: int, input_device: torch.device) -> int:
-        """Vote ``MIN`` across the process group before publishing a new workspace."""
+        """Vote ``MIN`` across the process group before publishing a new
+        workspace."""
         if self._world_size <= 1 or not dist.is_available() or not dist.is_initialized():
             return int(bool(local_ok))
         vote_group = getattr(self.group, 'cpu_group', None) or self.group

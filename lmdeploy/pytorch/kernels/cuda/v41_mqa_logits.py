@@ -23,9 +23,9 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from lmdeploy.pytorch.kernels.cuda.utils import get_device_props
 
 from lmdeploy.pytorch.backends.cuda.v4_compressor import _get_v4_packed_index_cache_views
-from lmdeploy.pytorch.kernels.cuda.utils import get_device_props
 
 
 def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int]:
@@ -40,7 +40,8 @@ def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int]:
 
 
 def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
-    """Return whether two tensors overlap in memory (pure Python, zero sync)."""
+    """Return whether two tensors overlap in memory (pure Python, zero
+    sync)."""
     if a.device != b.device or a.numel() == 0 or b.numel() == 0:
         return False
     a_lo, a_hi = _tensor_byte_span(a)

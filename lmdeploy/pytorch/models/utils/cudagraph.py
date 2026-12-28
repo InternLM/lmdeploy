@@ -4,12 +4,12 @@ from dataclasses import replace as dataclass_replace
 from typing import TYPE_CHECKING, Any
 
 import torch
-from torch import Tensor
-from torch.profiler import record_function
-
 from lmdeploy.pytorch.backends.gated_delta_rule import GatedDeltaReplayState
 from lmdeploy.pytorch.compact_state import SSMStateMetadata
 from lmdeploy.pytorch.devices import is_ascend
+from torch import Tensor
+from torch.profiler import record_function
+
 from lmdeploy.pytorch.distributed import get_dcp_world_rank
 from lmdeploy.pytorch.model_inputs import StepContext, get_step_ctx_manager
 

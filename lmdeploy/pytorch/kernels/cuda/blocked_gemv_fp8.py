@@ -18,9 +18,9 @@ import threading
 from types import ModuleType
 
 import torch
+from lmdeploy.utils import get_logger
 
 from lmdeploy.pytorch import envs
-from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
 
@@ -340,6 +340,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
 
 def _source_hash() -> str:
+    """Compute a content hash of the CUDA source and PyTorch/CUDA toolchain."""
     h = hashlib.sha256()
     h.update(_CUDA_SRC.encode('utf-8'))
     h.update(f'|torch={torch.__version__}|cuda={torch.version.cuda}|py={sys.version_info[0]}.{sys.version_info[1]}'
@@ -348,6 +349,7 @@ def _source_hash() -> str:
 
 
 def _get_cache_root() -> str:
+    """Return the per-user JIT extension cache root for FP8 block-32 GEMV."""
     uid = os.getuid() if hasattr(os, 'getuid') else 0
     ext_dir = os.environ.get('TORCH_EXTENSIONS_DIR', '').strip()
     if ext_dir:
@@ -359,6 +361,8 @@ def _get_cache_root() -> str:
 
 
 def _verify_owned_dir(path: str) -> None:
+    """Verify that a cache directory is a real directory owned by the current
+    user."""
     st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise PermissionError(f'Cache directory is not a regular directory: {path}')
@@ -369,6 +373,8 @@ def _verify_owned_dir(path: str) -> None:
 
 
 def _verify_owned_file(path: str) -> None:
+    """Verify that a compiled shared library is a regular file owned by the
+    user."""
     st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise PermissionError(f'Cache file is not a regular file: {path}')
@@ -379,6 +385,7 @@ def _verify_owned_file(path: str) -> None:
 
 
 def _ensure_private_dir(path: str) -> None:
+    """Create a cache directory tree with private owner-only permissions."""
     parent = os.path.dirname(path)
     if parent and not os.path.exists(parent):
         os.makedirs(parent, exist_ok=True)
@@ -405,6 +412,8 @@ def _ensure_private_dir(path: str) -> None:
 
 
 def _harden_new_file(path: str, mode: int) -> None:
+    """Verify ownership and apply restrictive permissions to a newly written
+    file."""
     st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise PermissionError(f'Cache file is not a regular file: {path}')
@@ -426,6 +435,8 @@ def _harden_new_file(path: str, mode: int) -> None:
 
 
 def _get_build_dir_and_name(arch: tuple[int, int]) -> tuple[str, str]:
+    """Build the architecture-tagged build directory and module name for
+    JIT."""
     major, minor = arch
     sha8 = _source_hash()
     tag = f'sm{major}{minor}_{sha8}'
@@ -433,6 +444,7 @@ def _get_build_dir_and_name(arch: tuple[int, int]) -> tuple[str, str]:
 
 
 def _import_so(ext_name: str, so_path: str) -> ModuleType:
+    """Load a verified compiled extension shared library as a Python module."""
     _verify_owned_file(so_path)
     spec = importlib.util.spec_from_file_location(ext_name, so_path)
     if spec is None or spec.loader is None:
@@ -443,6 +455,8 @@ def _import_so(ext_name: str, so_path: str) -> ModuleType:
 
 
 def _try_load_ready(cache_root: str, build_dir: str, ext_name: str) -> ModuleType | None:
+    """Attempt to load a previously compiled extension without invoking
+    ninja."""
     if not os.path.lexists(cache_root):
         return None
     _verify_owned_dir(cache_root)
@@ -467,6 +481,7 @@ def _try_load_ready(cache_root: str, build_dir: str, ext_name: str) -> ModuleTyp
 
 
 def _resolve_arch(device: torch.device | str | int | None = None) -> tuple[int, int] | None:
+    """Resolve the CUDA SM compute capability tuple for the target device."""
     if not torch.cuda.is_available():
         return None
     if device is None:
@@ -488,6 +503,8 @@ def is_fp8_b32_gemv_enabled() -> bool:
 
 
 def _load_extension(device: torch.device | str | int | None = None, *, allow_build: bool = True) -> ModuleType | None:
+    """Load or JIT-compile the FP8 block-32 GEMV CUDA extension for the
+    device."""
     if not is_fp8_b32_gemv_enabled():
         return None
     arch = _resolve_arch(device)
@@ -582,7 +599,8 @@ def _load_extension(device: torch.device | str | int | None = None, *, allow_bui
 
 
 def warmup_fp8_b32_gemv(device: torch.device | str | int | None = None) -> bool:
-    """Compile or load the block-32 FP8 CUDA GEMV extension ahead of capture."""
+    """Compile or load the block-32 FP8 CUDA GEMV extension ahead of
+    capture."""
     if not is_fp8_b32_gemv_enabled():
         return False
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
@@ -629,7 +647,8 @@ def try_fp8_b32_gemv(
     out: torch.Tensor | None = None,
     max_m: int = DEFAULT_MAX_M,
 ) -> torch.Tensor | None:
-    """Run block-32 FP8 CUDA GEMV if eligible and available; else return None."""
+    """Run block-32 FP8 CUDA GEMV if eligible and available; else return
+    None."""
     if not can_use_fp8_b32_gemv(x, weight, scale, max_m=max_m):
         return None
     allow_build = not torch.cuda.is_current_stream_capturing()
@@ -651,7 +670,8 @@ def fp8_b32_gemv(
     scale: torch.Tensor,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute ``x @ dequant(weight, scale).T`` for ``1 <= M <= 4`` BF16 ``x``."""
+    """Compute ``x @ dequant(weight, scale).T`` for ``1 <= M <= 4`` BF16
+    ``x``."""
     if not can_use_fp8_b32_gemv(x, weight, scale, max_m=DEFAULT_MAX_M):
         raise ValueError(
             f'Unsupported inputs for fp8_b32_gemv: x={tuple(x.shape)}/{x.dtype}, '

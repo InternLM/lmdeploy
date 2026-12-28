@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from lmdeploy.pytorch.kernels.cuda.activation import silu_and_mul
+
 from lmdeploy.pytorch.kernels.cuda.v41_router import v41_swiglu_clamp
 
 from ..default.activation import DefaultSiluAndMulImpl

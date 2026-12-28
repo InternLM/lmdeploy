@@ -61,6 +61,7 @@ def test_deepseek_expert_reduction(tmp_path):
 
 def test_dist_checker_requires_deepep_and_deepgemm(monkeypatch):
     from lmdeploy.pytorch.check_env import dist as dist_check
+
     from lmdeploy.pytorch.config import DistConfig
 
     failures = []

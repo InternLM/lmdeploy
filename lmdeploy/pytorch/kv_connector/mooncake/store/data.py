@@ -14,7 +14,6 @@ from functools import lru_cache, partial
 from typing import Any, Literal
 
 import numpy as np
-
 from lmdeploy.pytorch.kv_connector.base import KVConnectorMetadata, KVSaveBlockLease
 
 DEFAULT_GLOBAL_SEGMENT_SIZE = 4 * 1024 * 1024 * 1024

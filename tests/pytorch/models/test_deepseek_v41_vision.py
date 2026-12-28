@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Unit and reference-parity tests for DeepSeek-V4.1 vision encoder, aligner, and image processor."""
+"""Unit and reference-parity tests for DeepSeek-V4.1 vision encoder, aligner,
+and image processor."""
 
 from __future__ import annotations
 

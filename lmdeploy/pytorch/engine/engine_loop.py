@@ -8,28 +8,29 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
 import torch
-from torch.profiler import record_function
-
-from lmdeploy.messages import RequestMetrics
 from lmdeploy.pytorch.disagg.config import PD_RENEW_INTERVAL, PD_SHUTDOWN_TIMEOUT, EngineRole
 from lmdeploy.pytorch.disagg.conn.protocol import PDControlRequest
 from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch, PDTransferResult
-from lmdeploy.pytorch.messages import MessageStatus, UpdateTokenMode
 from lmdeploy.pytorch.trace import complete_prefill, discard_prefill
 from lmdeploy.pytorch.utils import cancel_async_tasks, wait_for_async_tasks
 from lmdeploy.trace import ENABLED as TRACE_ENABLED
 from lmdeploy.utils import get_logger
+from torch.profiler import record_function
+
+from lmdeploy.messages import RequestMetrics
+from lmdeploy.pytorch.messages import MessageStatus, UpdateTokenMode
 
 from .engine import InferOutput, ResponseType, response_reqs
 
 if TYPE_CHECKING:
     from lmdeploy.pytorch.disagg.conn.engine_conn import EngineP2PConnection
-    from lmdeploy.pytorch.engine.model_agent import BatchedOutputs
-    from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta
-    from lmdeploy.pytorch.paging import Scheduler
     from lmdeploy.pytorch.paging.block_trie.checkpoint_lifecycle import StateCheckpointLifecycle
     from lmdeploy.pytorch.paging.compact_state import SSMStateManager
     from lmdeploy.pytorch.strategies.base.sequence import SequenceStrategy
+
+    from lmdeploy.pytorch.engine.model_agent import BatchedOutputs
+    from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta
+    from lmdeploy.pytorch.paging import Scheduler
 
     from .engine import Engine, SeqList
     from .executor import ExecutorBase

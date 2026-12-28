@@ -10,11 +10,11 @@ from itertools import chain, islice
 from typing import TYPE_CHECKING
 
 import numpy as np
+from lmdeploy.utils import get_logger
 from torch.profiler import record_function
 
 from lmdeploy.messages import ScheduleMetrics
 from lmdeploy.pytorch import envs as _envs
-from lmdeploy.utils import get_logger
 
 from ..config import CacheConfig, SchedulerConfig, SSMStateCapacity
 from ..disagg.config import EngineRole
@@ -496,7 +496,8 @@ class Scheduler:
         return valid_mask
 
     def finish_swa(self, seq: SchedulerSequence) -> None:
-        """Queue short-lived local state and durable owner KV independently of each other."""
+        """Queue short-lived local state and durable owner KV independently of
+        each other."""
         if self.cache_config.swa_alignment and seq.prefix_cache.release_interrupted_swa(seq):
             return
         if self.hot_swa is not None:

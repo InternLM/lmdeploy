@@ -34,13 +34,13 @@ import torch.distributed as dist
 import torch.nn.functional as F
 import triton
 import triton.language as tl
+from lmdeploy.pytorch.kernels.cuda.bitonic_topk import bitonic_topk
+from lmdeploy.pytorch.kernels.cuda.ds_index import fp8_index
 
 from lmdeploy.pytorch.backends.cuda.v4_compressor import _get_v4_packed_index_cache_views
 from lmdeploy.pytorch.backends.indexer import V4IndexerOutput
 from lmdeploy.pytorch.consts import V4_INDEX_SCALE_BYTES
-from lmdeploy.pytorch.kernels.cuda.bitonic_topk import bitonic_topk
 from lmdeploy.pytorch.kernels.cuda.blocked_gemm_fp8 import quant_fp8
-from lmdeploy.pytorch.kernels.cuda.ds_index import fp8_index
 
 try:
     from lmdeploy.pytorch.kernels.cuda.sparse_index_topk import (
@@ -54,6 +54,7 @@ except ImportError:
 
     sparse_index_topk = None
 from lmdeploy.pytorch.kernels.cuda.utils import get_device_props
+
 from lmdeploy.pytorch.kernels.cuda.v41_mqa_logits import (
     candidate_fp8_paged_mqa_logits,
     r2_fp8_paged_mqa_logits,
@@ -82,7 +83,8 @@ except ImportError:
 def deep_gemm_paged_mqa_supported(device: torch.device | int,
                                   entries_per_block: int,
                                   num_heads: int = 32) -> bool:
-    """Return whether ``deep_gemm.fp8_paged_mqa_logits`` supports this shape."""
+    """Return whether ``deep_gemm.fp8_paged_mqa_logits`` supports this
+    shape."""
     if _deep_gemm is None:
         return False
     if num_heads not in (32, 64) or entries_per_block not in (32, 64):
@@ -121,7 +123,8 @@ def deep_gemm_prefill_mqa_supported(device: torch.device | int,
 
 
 def warmup_v41_indexer_prefill(device: torch.device, num_heads: int = 32) -> None:
-    """Compile contiguous MQA (including a partial last Q tile) outside graph capture."""
+    """Compile contiguous MQA (including a partial last Q tile) outside graph
+    capture."""
     if not deep_gemm_prefill_mqa_supported(device, num_heads) or torch.cuda.is_current_stream_capturing():
         return
     try:
@@ -139,7 +142,10 @@ def warmup_v41_indexer_prefill(device: torch.device, num_heads: int = 32) -> Non
 
 
 def _get_indexer_tp_shard_group(allowed: bool | None = None) -> tuple[int, int, dist.ProcessGroup | None]:
-    """Honor the TP-wide decision once negotiated. Never silently drop a participating rank."""
+    """Honor the TP-wide decision once negotiated.
+
+    Never silently drop a participating rank.
+    """
     if allowed is False or (allowed is None and os.getenv(_INDEX_TP_SHARD_ENV, '1').strip().lower() in _FALSE_VALUES):
         return 1, 0, None
     if not dist.is_available() or not dist.is_initialized():
@@ -176,6 +182,7 @@ def _all_gather_interleaved_rows(
 
 
 def _is_power_of_two(n: int) -> bool:
+    """Return whether an integer is a positive power of two."""
     return n > 0 and (n & (n - 1)) == 0
 
 
@@ -333,7 +340,8 @@ def _candidate_block_amax_kernel(
     CAND_BLOCK: tl.constexpr,
     BLOCK_B: tl.constexpr,
 ):
-    """Causal per-block max over ``logits`` with last-block ``+inf`` pinning."""
+    """Causal per-block max over ``logits`` with last-block ``+inf``
+    pinning."""
     row = tl.program_id(0).to(tl.int64)
     tile_b = tl.program_id(1)
 
@@ -373,7 +381,8 @@ def _gather_candidate_scores_kernel(
     CAND_BLOCK: tl.constexpr,
     BLOCK_KB: tl.constexpr,
 ):
-    """Gather candidate-block logits with strict ``pos < compress_lens`` mask."""
+    """Gather candidate-block logits with strict ``pos < compress_lens``
+    mask."""
     row = tl.program_id(0).to(tl.int64)
     tile_kb = tl.program_id(1)
 
@@ -657,11 +666,15 @@ class V41IndexerRunner:
         self._tp_shard_allowed: bool | None = None
 
     def _tp_spec(self):
+        """Return the TP shard process group and rank specification for
+        scoring."""
         if self._tp_shard_allowed is None:
             return _get_indexer_tp_shard_group()
         return _get_indexer_tp_shard_group(self._tp_shard_allowed)
 
     def _scoring_paths(self, meta, total_tokens, device, max_k, entries_per_block, cand_width):
+        """Select candidate and full scoring kernel paths for the current
+        step."""
         candidate = (
             cand_width > 0 and max_k > cand_width
             and self.candidate_block_size == 8 and entries_per_block % self.candidate_block_size == 0
@@ -675,7 +688,8 @@ class V41IndexerRunner:
         return candidate, contiguous
 
     def get_prefill_tp_shard_spec(self, total_tokens, meta, device, candidate_blocks=None):
-        """Project only local rows if scoring will gather interleaved results."""
+        """Project only local rows if scoring will gather interleaved
+        results."""
         if (self.deterministic or meta.is_decoding or total_tokens < V41_INDEX_TP_SHARD_MIN_TOKENS
                 or device.type != 'cuda' or torch.cuda.is_current_stream_capturing()):
             return None
@@ -703,6 +717,7 @@ class V41IndexerRunner:
         cu_q_rows: torch.Tensor,
         max_k_seqlen: int,
     ) -> torch.Tensor:
+        """Score one chunk of indexer keys against FP8 queries using Triton."""
         num_heads = q_fp8.size(1)
         pad_h = max(16, triton.next_power_of_2(num_heads))
         if pad_h != num_heads:

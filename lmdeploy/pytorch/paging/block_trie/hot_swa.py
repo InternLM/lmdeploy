@@ -12,13 +12,16 @@ from .node import Node
 
 
 def max_hit_tokens(length: int, policy: str, lookahead: int = 0) -> int:
-    """Keep one prompt token for exact reuse or a full decoder window for bounded replay."""
+    """Keep one prompt token for exact reuse or a full decoder window for
+    bounded replay."""
     alignment = V41_SWA_ALIGNMENT
     tail = 1 if policy == 'exact' else alignment
     return max(0, length - max(lookahead, tail)) // alignment * alignment
 
 
 def requires_exact(seq, allow_approx=False) -> bool:
+    """Return whether a sequence requires exact SWA restoration without
+    replay."""
     return not allow_approx and (
         getattr(seq, 'return_routed_experts', False) or getattr(seq, 'logprob_start_pos', -1) >= 0
         or getattr(seq, 'return_ce_loss', False) or getattr(seq, 'return_logits', False)
@@ -26,7 +29,8 @@ def requires_exact(seq, allow_approx=False) -> bool:
 
 
 def bounded_store_step(seq, config, candidate: int) -> int:
-    """Find a remote hit with safe media boundaries at both KV end and replay start."""
+    """Find a remote hit with safe media boundaries at both KV end and replay
+    start."""
     if (config.encoder_swa_bounded_replay == 'off'
             or requires_exact(seq, config.swa_allow_approx_in_exact)):
         return 0
@@ -42,6 +46,8 @@ def bounded_store_step(seq, config, candidate: int) -> int:
 
 @dataclass
 class _Entry:
+    """Metadata entry tracking a cached 128-aligned Hot SWA slot and pin
+    count."""
     node: Node
     slot: int
     created_time: float
@@ -51,7 +57,8 @@ class _Entry:
 
 
 class HotSWAIndex:
-    """Sliding TTL and LRU on verified trie node identities, local to one model and adapter tree."""
+    """Sliding TTL and LRU on verified trie node identities, local to one model
+    and adapter tree."""
 
     def __init__(self, capacity: int, ttl_sec: float = 180.0, *, clock=time.monotonic):
         self.capacity = capacity
@@ -65,10 +72,14 @@ class HotSWAIndex:
         self.encoder_bounded_replays = 0
 
     def is_pinned(self, node):
+        """Return whether the Hot SWA slot attached to a trie node is
+        pinned."""
         entry = self.entries.get(node)
         return entry is not None and entry.pin_count > 0
 
     def discard(self, node):
+        """Detach and free an unpinned Hot SWA slot associated with a trie
+        node."""
         if self.is_pinned(node):
             raise RuntimeError('Cannot detach a pinned Hot SWA page.')
         entry = self.entries.pop(node, None)
@@ -79,6 +90,7 @@ class HotSWAIndex:
     def _expire(self, now):
         # LRU order is also expiry order. A pinned expired entry stays
         # unreachable until the outstanding reader releases its pin.
+        """Evict unpinned Hot SWA entries whose TTL has elapsed."""
         for node, entry in self.entries.items():
             if now - entry.last_access_time <= self.ttl_sec:
                 break
@@ -89,6 +101,8 @@ class HotSWAIndex:
         return False
 
     def reserve(self, node: Node) -> int | None:
+        """Reserve a free or LRU-evicted Hot SWA slot for an aligned trie
+        node."""
         if not self.capacity or node is None or not node.is_attached() or node.prefix_len % V41_SWA_ALIGNMENT:
             return None
         now = self.clock()
@@ -107,6 +121,7 @@ class HotSWAIndex:
         return slot
 
     def publish(self, slot: int):
+        """Mark a reserved Hot SWA slot as populated and visible to lookups."""
         entry = self.by_slot[slot]
         if entry.published or not entry.node.is_attached():
             raise RuntimeError('Invalid Hot SWA publication.')
@@ -116,6 +131,8 @@ class HotSWAIndex:
         self.unpin(slot)
 
     def lookup(self, node: Node, *, pin=True) -> int | None:
+        """Look up a published Hot SWA slot for a node and optionally pin
+        it."""
         now = self.clock()
         entry = self.entries.get(node)
         if entry is None or not entry.published:
@@ -133,19 +150,22 @@ class HotSWAIndex:
         return entry.slot
 
     def unpin(self, slot: int):
+        """Decrement the active restore pin count on a Hot SWA slot."""
         entry = self.by_slot[slot]
         if entry.pin_count <= 0:
             raise RuntimeError('Hot SWA pin underflow.')
         entry.pin_count -= 1
 
     def clear(self):
+        """Clear all Hot SWA index entries and reset the free slot list."""
         self.entries.clear()
         self.by_slot.clear()
         self.free = list(reversed(range(self.capacity)))
 
 
 class HotSWALifecycle:
-    """Keep runtime sources alive across terminal release and the executor FIFO handoff."""
+    """Keep runtime sources alive across terminal release and the executor FIFO
+    handoff."""
 
     def __init__(self, trie, state_manager, capacity: int, ttl_sec: float):
         self.trie = trie
@@ -156,12 +176,14 @@ class HotSWALifecycle:
         self._prefill_owners = {}
 
     def resize_after_drain(self, capacity: int):
-        """Install the worker generation's slot space without breaking lifecycle references."""
+        """Install the worker generation's slot space without breaking
+        lifecycle references."""
         if self.retained or self.pending or self.index.entries:
             raise RuntimeError('Cannot resize Hot SWA before draining and invalidating the previous generation.')
         self.index = HotSWAIndex(capacity, self.index.ttl_sec, clock=self.index.clock)
 
     def release_restore(self, seq):
+        """Unpin any pending Hot SWA restore slot held by a sequence."""
         pc = seq.prefix_cache
         if pc.hot_swa_restore is not None:
             slot, _, node = pc.hot_swa_restore
@@ -171,6 +193,8 @@ class HotSWALifecycle:
             pc.hot_swa_restore = None
 
     def reserve(self, seq, step, *, prefill=False):
+        """Reserve a Hot SWA slot for an aligned prefix or decode checkpoint
+        step."""
         if step <= 0 or step % V41_SWA_ALIGNMENT or seq.logical_state < 0:
             return None
         node = self.trie.state_checkpoints._find_checkpoint_node(seq, step)
@@ -187,6 +211,8 @@ class HotSWALifecycle:
         return src, slot
 
     def finish(self, seq):
+        """Promote a finished sequence's aligned decode replica into the Hot
+        SWA pool."""
         pc = seq.prefix_cache
         step = pc.swa_replica_step
         if not self.index.capacity or step <= pc.swa_committed_step or seq.logical_state < 0:
@@ -207,6 +233,8 @@ class HotSWALifecycle:
     def dispatched(self, commits, restores):
         # Workers serialize all cache operations on the same compute stream.
         # D2H readers keep a separate worker-side event past this FIFO boundary.
+        """Publish committed Hot SWA slots and unpin completed restore
+        slots."""
         for _, slot in commits:
             self.index.publish(slot)
             owner = self._prefill_owners.pop(slot, None)
@@ -219,7 +247,10 @@ class HotSWALifecycle:
             self.index.unpin(slot)
 
     def rollback_dispatch(self, commits, restores, flush, *, running=(), width=0, uncertain=False):
-        """Undo a rejected handoff. A partial fan-out keeps physical holds until worker drain."""
+        """Undo a rejected handoff.
+
+        A partial fan-out keeps physical holds until worker drain.
+        """
         self.pending[:0] = flush
         if width:
             for seq in running:
@@ -238,6 +269,8 @@ class HotSWALifecycle:
             self.index.unpin(slot)
 
     def clear(self):
+        """Free retained state slots and reset all Hot SWA lifecycle
+        tracking."""
         for src in self.retained.values():
             self.manager.free_state(src)
         self.pending.clear()

@@ -295,7 +295,8 @@ def _v41_swiglu_clamp_kernel(
 
 
 def v41_swiglu_clamp(gate_up: torch.Tensor, limit: float | None = 10.0) -> torch.Tensor:
-    """Fused asymmetric clamped SwiGLU matching DeepSeek-V4/V4.1 shared experts.
+    """Fused asymmetric clamped SwiGLU matching DeepSeek-V4/V4.1 shared
+    experts.
 
     Args:
         gate_up: ``[..., 2 * I]`` BF16/FP16/FP32 concatenated ``[gate, up]``.
@@ -351,6 +352,7 @@ def _v41_emit_route_layout(
     ROUND_N: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
+    """Triton device helper emitting padded expert block tables for routing."""
     sizes = tl.cdiv(count, BLOCK)
     ends = tl.cumsum(sizes, 0)
     padded_begin = tl.gather(ends - sizes, expert, 0)
@@ -381,7 +383,8 @@ def _v41_dual_route_layouts_kernel(
     BLOCK_B: tl.constexpr,
     DUAL: tl.constexpr,
 ):
-    """Single-CTA Triton kernel emitting one or two block-aligned MoE layouts."""
+    """Single-CTA Triton kernel emitting one or two block-aligned MoE
+    layouts."""
     slot = tl.arange(0, ROUND_N)
     experts = tl.arange(0, ROUND_E)
     raw = tl.load(topk_ptr + slot, mask=slot < N, other=-1).to(tl.int32)
@@ -411,7 +414,8 @@ def _route_layout_general_gpu(
     num_experts: int,
     block_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Zero-sync general GPU fallback for ``n > 192`` or ``block_size > 32``."""
+    """Zero-sync general GPU fallback for ``n > 192`` or ``block_size >
+    32``."""
     n = topk_flat.numel()
     device = topk_flat.device
     max_blocks = n + num_experts
@@ -479,7 +483,8 @@ def v41_dual_route_layouts(
     *,
     deterministic: bool = False,
 ) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-    """Compute block-aligned indexed-MoE layouts for W13 (``block_a``) and W2 (``block_b``).
+    """Compute block-aligned indexed-MoE layouts for W13 (``block_a``) and W2
+    (``block_b``).
 
     Slot order is stable for the single-CTA path (n <= 4096). For larger n,
     deterministic=True selects a composite (expert, slot) sort instead of atomic scatter.
@@ -552,7 +557,8 @@ def v41_route_layout(
     *,
     deterministic: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute a single block-aligned indexed-MoE layout ``(sorted_ids, expert_ids, num_tokens_padded)``."""
+    """Compute a single block-aligned indexed-MoE layout ``(sorted_ids,
+    expert_ids, num_tokens_padded)``."""
     a, _ = v41_dual_route_layouts(topk_ids, num_experts, block_size, block_size, deterministic=deterministic)
     return a
 
@@ -579,7 +585,8 @@ def _v41_moe_weighted_sum_kernel(
     BLOCK_H: tl.constexpr,
     HAS_SHARED: tl.constexpr,
 ):
-    """Fused FP32 weighted sum over ``TOPK`` expert outputs (+ optional ``shared_out``)."""
+    """Fused FP32 weighted sum over ``TOPK`` expert outputs (+ optional
+    ``shared_out``)."""
     row = tl.program_id(0).to(tl.int64)
     if row >= num_tokens:
         return
@@ -605,7 +612,8 @@ def v41_moe_weighted_sum(
     out: torch.Tensor | None = None,
     shared_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Reduce ``[T, top_k, H]`` expert outputs with ``topk_weights [T, top_k]`` (+ optional ``shared_out [T, H]``)."""
+    """Reduce ``[T, top_k, H]`` expert outputs with ``topk_weights [T, top_k]``
+    (+ optional ``shared_out [T, H]``)."""
     num_tokens, topk, hidden = expert_outputs.shape
     if out is None:
         out = torch.empty((num_tokens, hidden), dtype=expert_outputs.dtype, device=expert_outputs.device)

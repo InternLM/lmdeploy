@@ -11,6 +11,8 @@ class DefaultV41CompressorImpl(V41CompressorImpl):
     get_packed_index_cache_views = staticmethod(_get_v4_packed_index_cache_views)
 
     def compress_r2(self, kv, score, state, state_ids, meta, out_dtype=torch.bfloat16, *, rollback_capture=None):
+        """Run reference ratio-2 KV compression and update carry state on
+        CPU/PyTorch."""
         if rollback_capture is not None:
             for dst, src in zip(rollback_capture, (kv, score)):
                 dst[:len(src)].copy_(src)
@@ -28,6 +30,8 @@ class DefaultV41CompressorImpl(V41CompressorImpl):
         return out
 
     def save_c2_internal_state(self, kv, score, state, dst_slots, save_offsets, cu_q_seqlens, start_pos):
+        """Save intermediate ratio-2 compressor carry state at chunk save
+        offsets."""
         for b, dst in enumerate(dst_slots.tolist()):
             if dst < 0:
                 continue
@@ -41,6 +45,7 @@ class DefaultV41CompressorImpl(V41CompressorImpl):
     def fill_compressed_kv(self, compressed_kv, kv_cache, cu_q_seqlens, kv_seqlens, block_offsets,
                            compress_ratio, block_size, max_seqlen_q, fp8_cache=None, kv_scale_cache=None,
                            is_decoding=None, write_floor=None):
+        """Write compressed KV rows into paged long-term cache blocks."""
         for b, length in enumerate(kv_seqlens.tolist()):
             start, end = cu_q_seqlens[b:b + 2].tolist()
             for i in range(start, end):

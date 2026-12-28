@@ -5,12 +5,12 @@ import os
 from abc import abstractmethod
 
 import torch
+from lmdeploy.utils import get_logger
 from packaging import version
 
 import lmdeploy.pytorch.distributed as dist
 from lmdeploy.pytorch.envs import blocked_fp8_gemm_backend
 from lmdeploy.pytorch.kernels.cuda.blocked_gemm_fp8 import blocked_gemm_fp8, deep_gemm_fp8, quant_fp8, quant_fp8_tma
-from lmdeploy.utils import get_logger
 
 from ..blockedf8_modules import LinearBlockedF8BuildSpec, LinearBlockedF8Impl, V41GroupedWoAImpl
 from .warmup_manager import WarmupMeta, get_warmup_manager
@@ -92,17 +92,16 @@ class TritonLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
 
 
 class Block32BF16DequantLinearBlockedF8Impl(CudaLinearBlockedF8Impl):
-    """Block-32 FP8 linear that caches a BF16 dequantized weight in update_weights().
+    """Block-32 FP8 linear that caches a BF16 dequantized weight in
+    update_weights().
 
-    Canonical FP8 weights and float32 scales remain owned by the module so
-    online weight updates refresh cleanly without precision loss. The derived
-    BF16 weight is non-persistent and released when the module moves off CUDA
-    (e.g. during sleep).
+    Canonical FP8 weights and float32 scales remain owned by the module so online weight updates refresh cleanly without
+    precision loss. The derived BF16 weight is non-persistent and released when the module moves off CUDA (e.g. during
+    sleep).
 
-    LMDEPLOY_V41_B32_FP8_MIN_TOKENS is experimental and off by default (0).
-    Above the configured threshold eager execution can round activations to
-    FP8. Graph capture keeps the BF16 path, so numerics and top-k may differ.
-    Leave it disabled when comparing eager and captured inference.
+    LMDEPLOY_V41_B32_FP8_MIN_TOKENS is experimental and off by default (0). Above the configured threshold eager
+    execution can round activations to FP8. Graph capture keeps the BF16 path, so numerics and top-k may differ. Leave
+    it disabled when comparing eager and captured inference.
     """
 
     def __init__(self,

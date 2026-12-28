@@ -12,6 +12,8 @@ def _fused_engram_post_wkv_kernel(
     X, KV, QW, KW, Mask, Out, eps, clamp, inv_sqrt_d,
     HC: tl.constexpr, D: tl.constexpr, HAS_MASK: tl.constexpr, BLOCK: tl.constexpr,
 ):
+    """Triton kernel fusing Engram RMSNorm, clamped gating, and residual
+    add."""
     row = tl.program_id(0).to(tl.int64)
     tok = row // HC
     stream = row % HC
@@ -38,6 +40,8 @@ def _engram_hash_kernel(
     WIDTH: tl.constexpr, LAYERS: tl.constexpr, HEADS: tl.constexpr, HAS_MASK: tl.constexpr,
     BLOCK_B: tl.constexpr, BLOCK: tl.constexpr,
 ):
+    """Triton kernel computing multi-head N-gram Engram hash IDs from
+    history."""
     b = tl.program_id(1)
     seq = tl.arange(0, BLOCK_B)
     start = tl.sum(tl.load(Lens + seq, seq < b, 0).to(tl.int64), 0)
@@ -92,6 +96,7 @@ def _seed_engram_history_kernel(
     num_slots, vocab_size,
     HIST_WIDTH: tl.constexpr, BLOCK: tl.constexpr, HAS_IMAGE: tl.constexpr, DEAD: tl.constexpr,
 ):
+    """Triton kernel seeding per-slot Engram history from prefix tokens."""
     b = tl.program_id(0)
     slot = tl.load(slots + b * stride_slot).to(tl.int64)
     length = tl.load(lengths + b * stride_len)
@@ -119,6 +124,7 @@ def _update_engram_history_kernel(
     stride_nh,
     HIST_WIDTH: tl.constexpr,
 ):
+    """Triton kernel updating per-slot Engram history after each step."""
     b = tl.program_id(0)
     slot = tl.load(state_ids_ptr + b).to(tl.int64)
     slen = tl.load(seq_len_ptr + b).to(tl.int64)
@@ -130,6 +136,7 @@ def _update_engram_history_kernel(
 
 @triton.jit
 def _e8m0_u8_to_fp32(s_u8):
+    """Convert packed uint8 E8M0 exponent scales into float32 multipliers."""
     s_i32 = tl.where(
         s_u8 == 0,
         0x00400000,
@@ -150,6 +157,7 @@ def _engram_dequant_fp8_kernel(
     GROUP_SIZE: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
+    """Triton kernel dequantizing contiguous FP8 E8M0 Engram embedding rows."""
     row = tl.program_id(0).to(tl.int64)
     offs_d = tl.arange(0, BLOCK_D)
     mask_d = offs_d < D
@@ -175,6 +183,7 @@ def _engram_gather_dequant_fp8_kernel(
     GROUP_SIZE: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
+    """Triton kernel gathering and dequantizing local-shard FP8 Engram rows."""
     row = tl.program_id(0).to(tl.int64)
     g_idx = tl.load(idx_ptr + row).to(tl.int64)
     offs_d = tl.arange(0, BLOCK_D)
@@ -195,6 +204,8 @@ def _engram_gather_dequant_fp8_kernel(
 
 @triton.jit(do_not_specialize=['n'])
 def _compact_engram_ids_kernel(sorted_ids, order, ranks, unique, inverse, n, BLOCK: tl.constexpr):
+    """Triton kernel compacting sorted Engram IDs into unique indices and
+    inverses."""
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     live = i < n
     rank = tl.load(ranks + i, live, 0)
@@ -210,6 +221,7 @@ def _engram_persistent_gather_dequant_fp8_kernel(
     ids, count, weight, scales, out, num_embeddings: tl.int64,
     D: tl.constexpr, GROUP_SIZE: tl.constexpr, ROWS: tl.constexpr, BLOCK_D: tl.constexpr,
 ):
+    """Persistent Triton kernel gathering deduplicated UVA FP8 Engram rows."""
     n = tl.load(count)
     d = tl.arange(0, BLOCK_D)
     for start in range(tl.program_id(0) * ROWS, n, tl.num_programs(0) * ROWS):
@@ -240,6 +252,7 @@ def _engram_gather_dequant_peer_fp8_kernel(
     BLOCK_D: tl.constexpr,
     LOG2_WORLD: tl.constexpr,
 ):
+    """Triton kernel gathering FP8 Engram rows from NVLink peer pointers."""
     row = tl.program_id(0).to(tl.int64)
     g_idx = tl.load(idx_ptr + row).to(tl.int64)
     offs_d = tl.arange(0, BLOCK_D)
@@ -272,7 +285,10 @@ def _engram_gather_dequant_peer_fp8_kernel(
 
 
 def _dedup_uva_ids(flat_ids):
-    """Fixed-capacity unique + inverse. Keep the dynamic row count on the GPU."""
+    """Fixed-capacity unique + inverse.
+
+    Keep the dynamic row count on the GPU.
+    """
     keys, order = flat_ids.sort()
     starts = torch.empty_like(keys, dtype=torch.bool)
     starts[:1].fill_(True)
@@ -286,6 +302,8 @@ def _dedup_uva_ids(flat_ids):
 
 
 def seed_history(history_state_cache, state_ids, prefix_ids, prefix_len, prefix_image_mask, token_map):
+    """Launch the CUDA kernel to seed Engram history cache slots from
+    prefixes."""
     batch, width = prefix_ids.shape
     mask = prefix_ids if prefix_image_mask is None else prefix_image_mask
     _seed_engram_history_kernel[(batch,)](
@@ -299,6 +317,8 @@ def seed_history(history_state_cache, state_ids, prefix_ids, prefix_len, prefix_
 
 def hash_ids(ids_1d, seq_length, history_lengths, state_ids, history_state_cache, image_mask,
              token_map, multipliers, primes, offsets, pad_id):
+    """Launch the CUDA kernel to hash token sequences into Engram lookup
+    IDs."""
     batch, hist_width = seq_length.numel(), history_state_cache.size(1)
     n_layers, n_cols = offsets.shape
     total_tokens, dev = ids_1d.numel(), ids_1d.device
@@ -323,11 +343,14 @@ def hash_ids(ids_1d, seq_length, history_lengths, state_ids, history_state_cache
 
 
 def update_history(cache, new_hist, slots, lengths):
+    """Launch the CUDA kernel to store updated Engram history slots."""
     _update_engram_history_kernel[(slots.numel(),)](
         cache, new_hist, slots, lengths, *cache.stride(), *new_hist.stride(), HIST_WIDTH=cache.size(1))
 
 
 def gather_uva_dedup(flat_ids, weight, scale, num_embeddings, block_size, dtype):
+    """Deduplicate IDs and gather FP8 Engram rows directly from UVA host
+    memory."""
     head_dim = weight.size(-1)
     unique, inv, count = _dedup_uva_ids(flat_ids)
     ctas = max(1, int(os.environ.get('LMDEPLOY_ENGRAM_UVA_PERSISTENT_CTAS', '32')))
@@ -341,6 +364,7 @@ def gather_uva_dedup(flat_ids, weight, scale, num_embeddings, block_size, dtype)
 
 
 def dequant(weight, scale, block_size, out_dtype):
+    """Launch the CUDA kernel to dequantize FP8 E8M0 Engram rows."""
     n, dim = weight.shape
     out = torch.empty((n, dim), dtype=out_dtype, device=weight.device)
     _engram_dequant_fp8_kernel[(n,)](
@@ -350,6 +374,8 @@ def dequant(weight, scale, block_size, out_dtype):
 
 
 def gather(ids, weight, scale, start, end, block_size, out_dtype):
+    """Launch the CUDA kernel to gather and dequantize local-shard Engram
+    rows."""
     dim = weight.size(-1)
     out = torch.empty((ids.numel(), dim), dtype=out_dtype, device=ids.device)
     _engram_gather_dequant_fp8_kernel[(ids.numel(),)](
@@ -360,6 +386,7 @@ def gather(ids, weight, scale, start, end, block_size, out_dtype):
 
 
 def gather_peer(ids, peer, num_embeddings, head_dim, block_size, out_dtype):
+    """Launch the CUDA kernel to gather FP8 Engram rows across NVLink peers."""
     out = torch.empty((ids.numel(), head_dim), dtype=out_dtype, device=ids.device)
     _engram_gather_dequant_peer_fp8_kernel[(ids.numel(),)](
         ids, peer.w_ptrs, peer.s_ptrs, peer.starts, out, num_embeddings, head_dim,
@@ -369,6 +396,8 @@ def gather_peer(ids, peer, num_embeddings, head_dim, block_size, out_dtype):
 
 
 def post_wkv(x, kv, q_weight, k_weight, image_mask, norm_eps, clamp_value):
+    """Launch the fused CUDA post-WKV normalization, gating, and residual
+    kernel."""
     hc_mult, hidden_size = x.shape[-2:]
     x_3d = x.reshape(-1, hc_mult, hidden_size)
     total_tokens = x_3d.size(0)

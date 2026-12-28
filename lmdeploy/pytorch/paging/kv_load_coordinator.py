@@ -29,10 +29,11 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from lmdeploy.trace import ENABLED as TRACE_ENABLED
+
 from lmdeploy.messages import EventType
 from lmdeploy.pytorch.kv_connector import KVLoadResult
 from lmdeploy.pytorch.messages import MessageStatus, SchedulerSequence, SchedulerSession
-from lmdeploy.trace import ENABLED as TRACE_ENABLED
 
 from .block_trie import PrefixCacheStats
 from .block_trie.hot_swa import bounded_store_step
@@ -162,7 +163,8 @@ class KVLoadCoordinator:
 
     @staticmethod
     def _local_kv_step(seq: SchedulerSequence) -> int:
-        """Replay can start one window before the end of immutable local owner blocks."""
+        """Replay can start one window before the end of immutable local owner
+        blocks."""
         return max(int(seq.num_history_ids), int(getattr(seq.prefix_cache, 'swa_write_floor', 0)))
 
     def _clear_swa_match(self, seq: SchedulerSequence) -> None:
@@ -521,7 +523,8 @@ class KVLoadCoordinator:
                     record.seq.record_event(EventType.KV_LOAD_FINISHED)
 
     def _resume_bounded_swa(self, seq: SchedulerSequence, step: int, config: CacheConfig) -> None:
-        """Restore a concurrent local publication or replay the immutable terminal window."""
+        """Restore a concurrent local publication or replay the immutable
+        terminal window."""
         pc = seq.prefix_cache
         hot = getattr(self.block_trie, 'hot_swa', None)
         node = pc.trie_cursor
@@ -689,7 +692,10 @@ class KVLoadCoordinator:
             self._loads.pop(request_id, None)
 
     def complete_prefill_tracking(self, seq: SchedulerSequence) -> None:
-        """Retire only accounting. A successful prefill retains all live paging resources."""
+        """Retire only accounting.
+
+        A successful prefill retains all live paging resources.
+        """
         request_id = int(seq.seq_id)
         record = self._loads.get(request_id)
         if record is not None and record.phase is not _LoadPhase.PREFILLING:

@@ -402,7 +402,8 @@ class DeepseekV41Config(PretrainedConfig):
 
     @classmethod
     def from_dict(cls, config_dict: dict[str, Any], **kwargs):
-        """Instantiate from a dict (used by ``AutoConfig.from_pretrained``) preserving ``_model_path``."""
+        """Instantiate from a dict (used by ``AutoConfig.from_pretrained``)
+        preserving ``_model_path``."""
         result = super().from_dict(config_dict, **kwargs)
         candidate = (
             kwargs.get('_model_path')
@@ -426,12 +427,16 @@ class DeepseekV41Config(PretrainedConfig):
         return result
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize the DeepSeek-V4.1 config to a dictionary without local
+        path metadata."""
         output = super().to_dict()
         output.pop('_model_path', None)
         return output
 
     def to_diff_dict(self) -> dict[str, Any]:
         # Older Transformers recursively diff every sub_config, including None.
+        """Serialize config differences while keeping vision_config defaults
+        consistent."""
         if self.vision_config is None:
             return self.to_dict()
         return super().to_diff_dict()

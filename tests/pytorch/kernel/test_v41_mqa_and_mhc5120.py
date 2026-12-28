@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Tests for SM90 WGMMA V4.1 MQA logits and fused TileLang shifted mHC-5120 kernels."""
+"""Tests for SM90 WGMMA V4.1 MQA logits and fused TileLang shifted mHC-5120
+kernels."""
 
 from __future__ import annotations
 
@@ -10,6 +11,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from lmdeploy.pytorch.kernels.cuda.ds_index import fp8_index
+from lmdeploy.pytorch.kernels.cuda.dsv4.hc_prepost import hc_post_expand, hc_pre_reduce
+from lmdeploy.pytorch.kernels.cuda.dsv4.hc_split_sinkhorn import hc_split_sinkhorn
 
 from lmdeploy.pytorch import consts
 from lmdeploy.pytorch.backends.cuda.attention.v41 import V41AttentionMetadata
@@ -17,9 +21,7 @@ from lmdeploy.pytorch.backends.cuda.hc_prepost import TritonHCPrePostImpl
 from lmdeploy.pytorch.backends.cuda.v4_compressor import _get_v4_packed_index_cache_views
 from lmdeploy.pytorch.kernels.cuda import v41_indexer as v41_indexer_mod
 from lmdeploy.pytorch.kernels.cuda.blocked_gemm_fp8 import quant_fp8
-from lmdeploy.pytorch.kernels.cuda.ds_index import fp8_index
 from lmdeploy.pytorch.kernels.cuda.dsv4 import hc_shifted_5120 as hc5120_mod
-from lmdeploy.pytorch.kernels.cuda.dsv4.hc_prepost import hc_post_expand, hc_pre_reduce
 from lmdeploy.pytorch.kernels.cuda.dsv4.hc_shifted_5120 import (
     SHIFTED_MHC_5120_DIM,
     SHIFTED_MHC_5120_HC,
@@ -31,7 +33,6 @@ from lmdeploy.pytorch.kernels.cuda.dsv4.hc_shifted_5120 import (
     shifted_mhc_post_proj_norm,
     warmup_shifted_mhc_5120,
 )
-from lmdeploy.pytorch.kernels.cuda.dsv4.hc_split_sinkhorn import hc_split_sinkhorn
 from lmdeploy.pytorch.kernels.cuda.v41_indexer import V41IndexerRunner, _gather_candidate_scores_kernel
 from lmdeploy.pytorch.kernels.cuda.v41_mqa_logits import (
     candidate_fp8_paged_mqa_logits,
@@ -67,7 +68,8 @@ def _no_cuda_sync():
 
 
 def _make_packed_index_cache(num_pages: int, epb: int, seed: int, device: str = 'cuda') -> torch.Tensor:
-    """Create a 132 B packed uint8 index-K cache filled with valid UE8M0 FP8 entries."""
+    """Create a 132 B packed uint8 index-K cache filled with valid UE8M0 FP8
+    entries."""
     gen = torch.Generator(device=device).manual_seed(seed)
     cache = torch.zeros((num_pages, epb, 1, HEAD_DIM + 4), dtype=torch.uint8, device=device)
     if num_pages == 0:
@@ -110,7 +112,8 @@ def _make_permuted_page_table(rows: int,
                               seed: int,
                               fill_sentinel: int = -999,
                               device: str = 'cuda') -> torch.Tensor:
-    """Build per-row permuted physical page IDs with negative sentinels past ceil(cl/epb)."""
+    """Build per-row permuted physical page IDs with negative sentinels past
+    ceil(cl/epb)."""
     gen = torch.Generator(device='cpu').manual_seed(seed)
     pt = torch.full((rows, max_pages), fill_sentinel, dtype=torch.int32)
     for r in range(rows):
@@ -129,7 +132,8 @@ def _ref_candidate_deep_gemm(q_fp8: torch.Tensor,
                              compress_lens: torch.Tensor,
                              max_k_seqlen: int,
                              cand_block_size: int = 8) -> tuple[torch.Tensor, torch.Tensor]:
-    """Reference via deep_gemm.fp8_paged_mqa_logits + _gather_candidate_scores_kernel."""
+    """Reference via deep_gemm.fp8_paged_mqa_logits +
+    _gather_candidate_scores_kernel."""
     epb = index_k_cache.size(1)
     ctx_2d = compress_lens.clamp(min=0, max=max_k_seqlen).unsqueeze(1).contiguous()
     sched = deep_gemm.get_paged_mqa_logits_metadata(ctx_2d, epb, deep_gemm.get_num_sms())

@@ -34,7 +34,8 @@ SWA_PAGE_SIZE = 64
 
 @triton.jit
 def _quantize_window_nope(nope_vals):
-    """Quantize per 64-element tile for both the persistent ring and paged prefill."""
+    """Quantize per 64-element tile for both the persistent ring and paged
+    prefill."""
     amax = tl.max(tl.abs(nope_vals.to(tl.float32)), axis=1)
     scale_inv = tl.maximum(amax / 448.0, 1e-4)
     ceil_log2 = tl.ceil(tl.log2(scale_inv))
@@ -164,7 +165,8 @@ def _split_pack_window_views(
     d_rope: int,
     num_tiles: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
-    """Return split views preserving the outer slot stride (including packed state caches)."""
+    """Return split views preserving the outer slot stride (including packed
+    state caches)."""
     cache = window_state_fp8_cache
     if cache.ndim != 3 or cache.size(2) != V4_PACKED_TOKEN_DIM:
         raise ValueError(f'Expected [slots, ring_cap, {V4_PACKED_TOKEN_DIM}], got {tuple(cache.shape)}.')
@@ -199,7 +201,8 @@ def _validate_pack_index(
     num_tokens: int,
     device: torch.device,
 ) -> torch.Tensor:
-    """Validate device, dtype, and length of a per-token slot/position tensor."""
+    """Validate device, dtype, and length of a per-token slot/position
+    tensor."""
     if tensor.device != device:
         raise ValueError(f'{name} must be on device {device}, got {tensor.device}.')
     if tensor.is_floating_point() or tensor.dtype == torch.bool:
@@ -340,7 +343,8 @@ def _copy_split_window_kernel(
     SRC_CAP: tl.constexpr, DST_CAP: tl.constexpr, WINDOW: tl.constexpr,
     PAYLOAD: tl.constexpr, SCALES: tl.constexpr, HAS_END: tl.constexpr,
 ):
-    """Specialize capture and restore by swapping the source and destination capacities."""
+    """Specialize capture and restore by swapping the source and destination
+    capacities."""
     b = tl.program_id(0).to(tl.int64)
     layer = tl.program_id(1).to(tl.int64)
     j = tl.program_id(2)
@@ -460,7 +464,8 @@ def restore_replica_to_ring_fp8(
     num_layers: int = V41_HOT_SWA_LAYERS,
     window_size: int = V41_REPLICA_ROWS,
 ) -> None:
-    """Scatter both canonical replica partitions into live rows at absolute position modulo R."""
+    """Scatter both canonical replica partitions into live rows at absolute
+    position modulo R."""
     _transfer_replica(window_state_fp8, replica_buf, src_slot, dst_slot, attach_pos, None,
                       num_layers, window_size, restore=True)
 

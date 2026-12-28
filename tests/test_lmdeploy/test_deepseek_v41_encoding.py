@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Tests for DeepSeek-V4.1 encoding, chat template, reasoning parser, and tool parser.
+"""Tests for DeepSeek-V4.1 encoding, chat template, reasoning parser, and tool
+parser.
 
 Ports the full official test suite from DeepSeek-V4.1's ``encoding/test_encoding.py`` (all 27 test functions /
 47 parametrized cases), embeds the 5 golden ``test_{input,output}_{1..5}`` fixtures so the suite is self-contained,
@@ -418,7 +419,8 @@ def make_tool_call_messages() -> list[dict[str, Any]]:
 
 
 class _MockFastBackend:
-    """Minimal fast-tokenizer backend for testing tokenize_prompt without external tokenizer files."""
+    """Minimal fast-tokenizer backend for testing tokenize_prompt without
+    external tokenizer files."""
 
     _BASE_VOCAB_SIZE = 200_000
 
@@ -1623,6 +1625,7 @@ def test_set_parsers_with_real_v41_tokenizer_succeeds() -> None:
 
 def test_validate_reasoning_effort_per_arch_isolation() -> None:
     from lmdeploy.serve.core.exceptions import ErrorCode, RequestError
+
     from lmdeploy.serve.core.generation_config import validate_reasoning_effort
 
     v41_engine = SimpleNamespace(arch='DeepseekV41ForCausalLM', model_name='ds-v41', _has_configured_model_name=True)
@@ -1692,8 +1695,8 @@ def test_update_weights_endpoint_completes_weights_on_finished() -> None:
     from unittest.mock import Mock
 
     from fastapi import APIRouter
-
     from lmdeploy.serve.core.async_engine import AsyncEngine
+
     from lmdeploy.serve.openai.endpoints.management import register
     from lmdeploy.serve.openai.protocol import UpdateParamsRequest
 
@@ -1780,11 +1783,11 @@ def test_update_weights_endpoint_completes_weights_on_finished() -> None:
 
 def _make_phase5_tiny_v41_model(*, quantized: bool = False):
     import torch
+    from lmdeploy.pytorch.models.patch import BuildModelContext, build_model_context
 
     from lmdeploy.hf_configs.configuration_deepseek_v41 import DeepseekV41Config
     from lmdeploy.pytorch.model_inputs import StepContextManager
     from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
-    from lmdeploy.pytorch.models.patch import BuildModelContext, build_model_context
 
     quant_cfg = (
         {

@@ -51,7 +51,10 @@ class LinearBlockedF8BuildSpec(BuildSpec[LinearBlockedF8Impl]):
 
 
 class V41GroupedWoAImpl(ABC):
-    """Optional packed block-32 projection. The model retains the dense weights."""
+    """Optional packed block-32 projection.
+
+    The model retains the dense weights.
+    """
 
     @abstractmethod
     def is_available(self, device=None) -> bool:

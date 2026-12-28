@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Contract A/C tests for split SWA storage, immutable prefix blocks and Engram replay."""
+"""Contract A/C tests for split SWA storage, immutable prefix blocks and Engram
+replay."""
 
 from types import SimpleNamespace
 
@@ -35,7 +36,10 @@ devices = ['cpu', pytest.param('cuda', marks=cuda)]
 
 
 def _parts(cache):
-    """Independent byte-level views. A row in cache[..., r, :] is not one record."""
+    """Independent byte-level views.
+
+    A row in cache[..., r, :] is not one record.
+    """
     rows = cache.size(-2)
     flat = cache.view(torch.uint8).flatten(-2)
     return (flat[..., :rows * 576].unflatten(-1, (rows, 576)),

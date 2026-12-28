@@ -82,6 +82,8 @@ except ImportError:
 
 
 def _resolve_cuda_device_index(device: torch.device | str | int | None) -> int | None:
+    """Resolve a torch device specifier into a concrete integer CUDA device
+    index."""
     if device is None:
         return torch.cuda.current_device()
     if isinstance(device, str):
@@ -94,7 +96,8 @@ def _resolve_cuda_device_index(device: torch.device | str | int | None) -> int |
 
 
 def can_launch_v41_sparse_mla_cute(rows: int, max_stride: int = 0) -> bool:
-    """Return whether ``rows`` and int32 strides fit CuTe grid/addressing limits."""
+    """Return whether ``rows`` and int32 strides fit CuTe grid/addressing
+    limits."""
     return 0 <= rows <= _MAX_GRID_ROWS and 0 <= max_stride <= _MAX_INT32
 
 
@@ -113,7 +116,8 @@ def _ensure_aligned_contiguous(tensor: torch.Tensor, align: int = 16) -> torch.T
 
 
 def is_v41_sparse_mla_cute_available(device: torch.device | str | int | None = None) -> bool:
-    """Return whether the CuTe DSL unpadded sparse MLA kernel can run on ``device``."""
+    """Return whether the CuTe DSL unpadded sparse MLA kernel can run on
+    ``device``."""
     if not _HAS_CUTE or not torch.cuda.is_available():
         return False
     dev_idx = _resolve_cuda_device_index(device)
@@ -824,7 +828,8 @@ if _HAS_CUTE:
                     gStats[1] = row_sum[tid]
 
     class _V41SparseMlaMerge:
-        """Combine split outputs of each (token, head), add sink, and normalize."""
+        """Combine split outputs of each (token, head), add sink, and
+        normalize."""
 
         @cute.jit
         def __call__(
@@ -998,7 +1003,8 @@ if _HAS_CUTE:
         ]
 
     class _FastCuteLauncher:
-        """Direct C-API launcher bypassing per-call CuTe DSL Python arg marshalling."""
+        """Direct C-API launcher bypassing per-call CuTe DSL Python arg
+        marshalling."""
 
         def __init__(self, compiled, args_cls):
             exe = compiled.to(None)
@@ -1052,11 +1058,13 @@ if _HAS_CUTE:
 
 @cache
 def _multiprocessors(device_index: int) -> int:
+    """Return the SM count of the specified CUDA device."""
     return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
 
 
 def default_v41_sparse_mla_splits(items: int, chunks: int, head_rows: int, device_index: int) -> int:
-    """Return split-K count filling one wave of resident CTAs (capped at ``chunks``)."""
+    """Return split-K count filling one wave of resident CTAs (capped at
+    ``chunks``)."""
     # Avoid launching _V41SparseMlaMerge (~3.1us) for tiny 2-chunk SWA-only layers (L0/L1).
     if chunks <= 2 or items <= 0:
         return 1
@@ -1065,7 +1073,8 @@ def default_v41_sparse_mla_splits(items: int, chunks: int, head_rows: int, devic
 
 
 def _normalize_v4_cache(cache: torch.Tensor, name: str, device: torch.device) -> tuple[torch.Tensor, int, int]:
-    """Preserve the outer page stride of a split V4 FP8 cache viewed as ``[blocks, block_size, 584]`` uint8."""
+    """Preserve the outer page stride of a split V4 FP8 cache viewed as
+    ``[blocks, block_size, 584]`` uint8."""
     if cache.device != device:
         raise ValueError(f'{name} must be on device {device}, got {cache.device}.')
     c = cache
@@ -1087,6 +1096,7 @@ def _normalize_v4_cache(cache: torch.Tensor, name: str, device: torch.device) ->
 
 
 def _normalize_indices(indices: torch.Tensor, tokens: int, name: str, device: torch.device) -> torch.Tensor:
+    """Validate and normalize sparse KV index tensors to contiguous int32."""
     if indices.device != device:
         raise ValueError(f'{name} must be on device {device}, got {indices.device}.')
     if indices.is_floating_point() or indices.dtype == torch.bool:
@@ -1104,6 +1114,8 @@ def _normalize_indices(indices: torch.Tensor, tokens: int, name: str, device: to
 
 
 def _normalize_lens(lens: torch.Tensor, tokens: int, name: str, device: torch.device) -> torch.Tensor:
+    """Validate and normalize sparse sequence-length tensors to contiguous
+    int32."""
     if lens.device != device:
         raise ValueError(f'{name} must be on device {device}, got {lens.device}.')
     if lens.is_floating_point() or lens.dtype == torch.bool:
@@ -1121,7 +1133,8 @@ def warmup_v41_sparse_mla_cute(
     heads: int | tuple[int, ...] = (8, 16),
     has_compressed_options: tuple[bool, ...] = (False, True),
 ) -> None:
-    """Pre-compile CuTe sparse MLA kernels for ``device`` before CUDA graph capture."""
+    """Pre-compile CuTe sparse MLA kernels for ``device`` before CUDA graph
+    capture."""
     if not is_v41_sparse_mla_cute_available(device):
         return
     dev_idx = _resolve_cuda_device_index(device)

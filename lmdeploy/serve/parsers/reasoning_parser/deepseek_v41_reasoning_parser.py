@@ -18,6 +18,8 @@ class DeepSeekV41ReasoningParser(ReasoningParser):
         self.enable_thinking = kwargs.get('enable_thinking', None)
 
     def starts_in_reasoning_mode(self) -> bool:
+        """Return whether generation starts inside a thinking block for the
+        request."""
         if self.thinking_mode is not None:
             return self.thinking_mode == 'thinking'
         if self.thinking is not None:

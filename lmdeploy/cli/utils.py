@@ -624,7 +624,8 @@ class ArgumentHelper:
 
     @staticmethod
     def swa_recovery(parser):
-        """Configure the SWA prefix recovery policy and checkpoint memory tier."""
+        """Configure the SWA prefix recovery policy and checkpoint memory
+        tier."""
         parser.add_argument('--swa-recovery-policy', choices=['hot_swa_plus_bounded_replay',
                                                             'always_bounded_replay', 'exact'], default=None)
         for side in ('encoder', 'decoder'):
