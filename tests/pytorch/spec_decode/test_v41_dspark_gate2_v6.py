@@ -776,3 +776,110 @@ def test_p1_s2_4_unfrozen_engram_ipc_asymmetric_buckets_and_update_params_prefli
         args=((tmp_path / 'gloo_p1_s2_4').as_uri(),),
         nprocs=2,
     )
+
+
+def test_p1_s2_01_cudagraph_capture_before_replay_and_cleared_tx_fail_closed(monkeypatch):
+    """P1-S2-01: first-time capture succeeds before _graph_spec_txs is populated; replay fails closed if cleared."""
+    from lmdeploy.pytorch.backends.cuda.graph_runner.full_graph import CUDASingleGraphRunner
+    from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta, CudaGraphMixin
+
+    target = _loaded(False)
+    target.args = SimpleNamespace(window_size=128)
+    target._has_r2_layers = False
+    target.engram_layout = None
+    target._pending_spec_tx = None
+    target._pending_spec_verify_input_ids = None
+    target._expect_spec_tx = False
+
+    ctx = SimpleNamespace(dp_meta=None, is_dummy=False)
+    target.ctx_mgr = SimpleNamespace(current_context=lambda: ctx)
+    target.update_context_cudagraph = lambda meta, context: None
+
+    in_ids_buf = torch.zeros((1, 6), dtype=torch.long)
+    block_buf = torch.zeros((1, 4), dtype=torch.long)
+    meta = CudaGraphMeta(
+        max_batchs=1,
+        max_tokens=6,
+        num_blocks=4,
+        is_decoding=True,
+        device=torch.device('cpu'),
+        input_buffers={'input_ids': in_ids_buf, 'block_offsets': block_buf},
+        output_buffers={},
+        block_size=64,
+        decode_query_len=6,
+    )
+
+    def _stub_fill(self, graph_meta, input_ids, position_ids, past_key_values, attn_metadata, inputs_embeds, **kw):
+        return {'input_ids': graph_meta.input_buffers['input_ids']}
+
+    monkeypatch.setattr(CudaGraphMixin, 'fill_buffers_cudagraph', _stub_fill)
+
+    runner = CUDASingleGraphRunner.__new__(CUDASingleGraphRunner)
+    runner.model = target
+    runner._ctx_mgr = target.ctx_mgr
+    runner.meta = meta
+    runner._graph = None
+    runner._use_graph = True
+    runner._moe_valid_token_count = None
+
+    attn_meta = SimpleNamespace(block_offsets=torch.zeros((1, 2), dtype=torch.long))
+    call_kwargs = dict(
+        input_ids=torch.zeros((1, 6), dtype=torch.long),
+        position_ids=torch.zeros((1, 6), dtype=torch.long),
+        past_key_values=[],
+        attn_metadata=attn_meta,
+        inputs_embeds=torch.zeros((1, 6, 4)),
+    )
+
+    # 1. First-time capture (_graph is None, output_buffers empty): must NOT raise before forward() populates tx.
+    padded = runner._bind_inputs(**call_kwargs)
+    assert ctx._cudagraph_is_replay is False
+    assert padded['input_ids'] is in_ids_buf
+    assert target._pending_spec_tx is None and target._expect_spec_tx is False
+
+    # 2. Capture forward() registers the static tx in _graph_spec_txs, and graph handle + output_buffers are installed.
+    fake_tx = object()
+    target._graph_spec_txs[int(in_ids_buf.data_ptr())] = (fake_tx, in_ids_buf)
+    runner._graph = object()
+    meta.output_buffers = {'hidden_states': torch.zeros((1, 6, 4))}
+
+    # 3. Replay binds the registered tx cleanly.
+    runner._bind_inputs(**call_kwargs)
+    assert ctx._cudagraph_is_replay is True
+    assert target._pending_spec_tx is fake_tx and target._expect_spec_tx is True
+
+    # 4. If _graph_spec_txs is cleared without resetting the graph runner, replay must fail closed.
+    target._graph_spec_txs.clear()
+    with pytest.raises(RuntimeError, match='missing its speculative rollback snapshot'):
+        runner._bind_inputs(**call_kwargs)
+
+
+def test_p1_s2_02_empty_bucket_rank_cleans_up_in_online_weight_update_on_peer_failure():
+    """P1-S2-02: validation-started zero-write rank closes _in_online_weight_update on peer failure."""
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+
+    target = _loaded(False)
+    # Mark target as unmaterialized so _select_updated_modules includes it despite zero local writes
+    # (or non-bundled role where target is always selected).
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+    agent.kv_connector = None
+    agent.dist_config = SimpleNamespace(world_size=2)
+    agent.dist_ctx = SimpleNamespace(cpu_group=object())
+    agent.patched_model = SimpleNamespace(get_model=lambda: target)
+    agent.spec_agent = SimpleNamespace(get_model=lambda: None, shares_target_weights=False)
+    agent._clear_weight_round()
+
+    # Zero local writes occurred, then _prepare_and_validate_updated_modules calls begin_weight_update().
+    assert 0 not in agent._started_weight_roles
+    assert target._in_online_weight_update is False
+    agent._prepare_and_validate_updated_modules()
+    assert 0 in agent._started_weight_roles
+    assert target._in_online_weight_update is True
+
+    # A peer fails validation (voted_touched=(False, False)); _abort_updated_models must clear the open flag
+    # without invalidating the untouched model's weights.
+    agent._abort_updated_models()
+    assert target._in_online_weight_update is False
+    assert target._weights_materialized is True
+    assert not agent.has_dirty_weight_update()

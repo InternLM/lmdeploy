@@ -2893,10 +2893,16 @@ class BaseModelAgent:
             if target is None or role in aborted:
                 continue
             if not (local[role] or voted[role] or getattr(target, '_wrote_weights_in_update', False) is True):
-                # Paired loaders may have buffered a shard without writing a parameter.
-                if (role in getattr(self, '_started_weight_roles', ())
-                        and getattr(target, '_in_online_weight_update', False)):
-                    target.abort_weight_update(force=False)
+                # Paired loaders or pre-finalize validation may have started an update
+                # without writing a parameter locally; close it cleanly without invalidating.
+                if (
+                    (role in getattr(self, '_started_weight_roles', ())
+                     or getattr(target, '_in_online_weight_update', False) is True)
+                    and getattr(target, '_in_online_weight_update', False) is True
+                ):
+                    abort = getattr(target, 'abort_weight_update', None)
+                    if abort is not None:
+                        abort(force=False)
                 continue
             aborted.add(role)
             self.__dict__.setdefault('_dirty_weight_roles', set()).add(role)
@@ -3119,10 +3125,11 @@ class BaseModelAgent:
 
     def _prepare_and_validate_updated_modules(self):
         """Run pure-local begin + pair/completeness validation before cross-rank load voting."""
-        _, _, _, targets = self._select_updated_modules()
+        _, spec_model, _, targets = self._select_updated_modules()
         for target in targets:
             begin_upd = getattr(target, 'begin_weight_update', None)
             if begin_upd is not None:
+                self.__dict__.setdefault('_started_weight_roles', set()).add(int(target is spec_model))
                 begin_upd()
             # Validate transient pairs before the generic two-pass finalizer
             # can refresh (or repack) child modules or run TP collectives.
@@ -3136,6 +3143,7 @@ class BaseModelAgent:
         for target in targets:
             begin_upd = getattr(target, 'begin_weight_update', None)
             if begin_upd is not None:
+                self.__dict__.setdefault('_started_weight_roles', set()).add(int(target is spec_model))
                 begin_upd()
             validate = getattr(target, 'validate_weight_update', None)
             if validate is not None:

@@ -3431,12 +3431,25 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             if saved_tx is not None:
                 self._pending_spec_tx, self._pending_spec_verify_input_ids = saved_tx
                 self._expect_spec_tx = True
-            elif in_ids_buf.numel() > graph_meta.max_batchs and (
-                self.args.window_size > 0 or self._has_r2_layers or self.engram_layout is not None
-            ):
-                raise RuntimeError(
-                    'DeepSeek-V4.1 multi-token decode CUDA graph is missing its speculative rollback snapshot.'
+            else:
+                self._pending_spec_tx = None
+                self._pending_spec_verify_input_ids = None
+                self._expect_spec_tx = False
+                context = self.ctx_mgr.current_context()
+                default_replay = bool(graph_meta.output_buffers)
+                is_replay = (
+                    bool(getattr(context, '_cudagraph_is_replay', default_replay))
+                    if context is not None
+                    else default_replay
                 )
+                if (
+                    is_replay
+                    and in_ids_buf.numel() > graph_meta.max_batchs
+                    and (self.args.window_size > 0 or self._has_r2_layers or self.engram_layout is not None)
+                ):
+                    raise RuntimeError(
+                        'DeepSeek-V4.1 multi-token decode CUDA graph is missing its speculative rollback snapshot.'
+                    )
         return new_inputs
 
     def get_outputs_cudagraph(

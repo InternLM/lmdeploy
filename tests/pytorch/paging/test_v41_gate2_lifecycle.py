@@ -1260,8 +1260,14 @@ def _exercise_unfrozen_engram_updates(rank, rendezvous):
             patch.object(torch.cuda, 'synchronize'),
             patch.object(torch.cuda, 'empty_cache'),
         ):
-            # A missing embed must reject the entire transfer before the first table write.
+            # An empty peer transfer or a missing embed must reject before the first table write.
             buckets = [[(weight, torch.tensor(2))]] if rank == 0 else []
+            result = agent.update_weights_from_ipc(ipc)
+            assert isinstance(result, WeightUpdateRejected) and 'received no tensors' in result.message
+            assert not loads and not getattr(agent, '_deferred_engram_embeds', None)
+
+            buckets = ([[(weight, torch.tensor(2)), (scale, torch.tensor(3))]] if rank == 0
+                       else [[(weight, torch.tensor(2))]])
             result = agent.update_weights_from_ipc(ipc)
             assert isinstance(result, WeightUpdateRejected) and 'manifest' in result.message
             assert not loads and not getattr(agent, '_deferred_engram_embeds', None)

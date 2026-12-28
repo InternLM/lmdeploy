@@ -173,7 +173,7 @@ class ARSpecExtraOutputs(ExtraOutputs):
 
 
 if triton is not None:
-    @triton.jit
+    @triton.jit(do_not_specialize=['token_stride', 'word_stride', 'num_words', 'batch'])
     def _arspec_stopping_step_kernel(
         remaining, tokens, rejected, words, token_stride, word_stride, num_words,
         out_remaining, out_stopped, out_pos, batch,
