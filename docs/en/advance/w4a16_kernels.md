@@ -12,11 +12,11 @@ with state `auto`, `on`, or `off`. Separate multiple entries with `,` or `;`.
 A class setting overrides the global value.
 
 - `auto` *(default)* — use TurboMind for supported layers. Unsupported
-  unfused layers fall back to AWQ Triton. The TurboMind builder logs
+  unfused dense layers fall back to AWQ Triton. The TurboMind builder logs
   a warning once per fallback reason.
 - `all` *(global)* or `w4a16=on` *(per class)* — force TurboMind. An
   unsupported layer raises an error at build time.
-- `off` — use AWQ Triton.
+- `off` — disable TurboMind for the selected class.
 
 For example, `LMDEPLOY_TM_KERNELS=all` forces TurboMind globally.
 `LMDEPLOY_TM_KERNELS=w4a16=on` forces it for dense W4A16 layers.
@@ -30,6 +30,12 @@ For example, `LMDEPLOY_TM_KERNELS=all` forces TurboMind globally.
 AWQ Triton cannot fuse SiLU gate/up projections. A layer that explicitly
 requests this fusion raises a build-time error if routed to Triton.
 
+## Hopper (SM90)
+
+TurboMind currently does not support dense W4A16 on Hopper (SM90). With
+`auto`, unfused dense W4A16 layers fall back to AWQ Triton. Forcing
+`w4a16=on` raises a build-time error.
+
 ## Legacy variable
 
 `LMDEPLOY_W4A16_GEMM_BACKEND` (`auto` / `turbomind` / `triton`) keeps
@@ -40,4 +46,4 @@ also sets that state, it takes precedence and any conflict is logged once.
 
 - Set the switch before launching the engine. The W4A16 backend is
   resolved at import time.
-- Set `LMDEPLOY_TM_KERNELS=off` to use the original AWQ Triton kernels.
+- Set `LMDEPLOY_TM_KERNELS=w4a16=off` to use AWQ Triton for dense layers.

@@ -1,5 +1,7 @@
 # Copyright (c) Shanghai AI Laboratory. All rights reserved.
-"""Registry probe for the TurboMind W4A16 GEMM route."""
+"""Support checks for TurboMind W4A16 and MXFP4 kernels."""
+
+import sys
 
 import torch
 
@@ -10,6 +12,21 @@ logger = get_logger('lmdeploy')
 # Cache constraints per format, fusion and device so each layer probe
 # avoids creating and synchronizing another short-lived executor.
 _PLAN_CONSTRAINTS_CACHE: dict = {}
+
+
+def hopper_unsupported_reason(lane: str) -> str | None:
+    """Exclude the SM90 mixed GEMMs. SM100 and SM120 can reuse SM80 kernels."""
+    if not torch.cuda.is_available() or getattr(torch.version, 'hip', None) is not None:
+        return None
+    capability = torch.cuda.get_device_capability(torch.cuda.current_device())
+    if capability is not None and capability[0] == 9:
+        return f'TurboMind {lane} is currently unsupported on Hopper (SM90)'
+    return None
+
+
+def turbomind_import_error() -> Exception | None:
+    """Return cached TurboMind import error without importing the package."""
+    return getattr(sys.modules.get('lmdeploy.turbomind'), '_import_error', None)
 
 
 def _silu_constraints(plan):
@@ -65,6 +82,8 @@ def turbomind_support_reason(in_features: int,
         return f'unsupported fusion_type {fusion_type!r}'
     if not torch.cuda.is_available():
         return 'CUDA is unavailable'
+    if reason := hopper_unsupported_reason('W4A16 GEMM'):
+        return reason
 
     from lmdeploy import turbomind
     if not turbomind.is_available():

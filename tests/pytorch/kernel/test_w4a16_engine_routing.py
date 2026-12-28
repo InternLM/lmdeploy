@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from lmdeploy import turbomind
+from tests.pytorch.tm_4bit_utils import skip_on_hopper
 
 if not turbomind.is_available():
     pytest.skip('TurboMind is not built', allow_module_level=True)
@@ -69,6 +70,7 @@ def _set_backend(monkeypatch, value):
 # ---------------------------------------------------------------------------
 
 
+@skip_on_hopper
 @cuda_required
 def test_auto_build_linear_routes_to_tm(monkeypatch):
     """build_linear returns a TurboMind module with the TM operator."""
@@ -80,6 +82,7 @@ def test_auto_build_linear_routes_to_tm(monkeypatch):
     assert module.tm_prefix == 'model.layers.0.mlp.down_proj'
 
 
+@skip_on_hopper
 @cuda_required
 def test_auto_build_merged_routes_to_tm(monkeypatch):
     """build_merged_colwise_linear returns the merged TurboMind module."""
@@ -91,6 +94,7 @@ def test_auto_build_merged_routes_to_tm(monkeypatch):
     assert isinstance(module.impl, TurbomindGemmW4A16Impl)
 
 
+@skip_on_hopper
 @cuda_required
 def test_auto_build_qkv_routes_to_tm(monkeypatch):
     """build_qkv_proj returns the QKV TurboMind module."""
@@ -106,6 +110,7 @@ def test_auto_build_qkv_routes_to_tm(monkeypatch):
     assert isinstance(module.impl, TurbomindGemmW4A16Impl)
 
 
+@skip_on_hopper
 @cuda_required
 def test_auto_falls_back_per_module(monkeypatch):
     """A shape the registry rejects keeps the TM module but swaps in the Triton
@@ -143,6 +148,7 @@ def test_forced_turbomind_raises_on_unsupported(monkeypatch):
             build_linear(FALLBACK['in_features'], FALLBACK['out_features'], bias=False, quant_config={})
 
 
+@skip_on_hopper
 @cuda_required
 def test_routing_choice_is_logged_per_module(monkeypatch, caplog):
     """The per-module routing decision lands in the engine log.
