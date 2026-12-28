@@ -49,6 +49,10 @@ class SelfMuddImpl(ABC):
         """Refresh optional backend-private packed router layouts after loading
         model weights."""
 
+    def prepare_route_weights(self, weights: SelfMuddWeights) -> None:
+        """Refresh every derived weight cache from one complete weight bundle."""
+        self.prepare_weights(weights.router_w1, weights.router_w2)
+
     @abstractmethod
     def forward(self, current: Tensor, history: tuple[Tensor, ...], weights: SelfMuddWeights,
                 decoding: bool = False, input_norm: SelfMuddInputNorm | None = None) -> MuddStreams:
@@ -99,6 +103,10 @@ class CrossMuddImpl(ABC):
     def prepare_weights(self, router_w1: Tensor, router_w2: Tensor) -> None:
         """Refresh optional backend-private packed router layouts after loading
         model weights."""
+
+    def prepare_route_weights(self, weights: CrossMuddWeights) -> None:
+        """Refresh every derived weight cache from one complete weight bundle."""
+        self.prepare_weights(weights.router_w1, weights.router_w2)
 
     @abstractmethod
     def inverse_rms(self, rows: Tensor) -> Tensor:

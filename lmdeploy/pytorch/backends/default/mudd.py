@@ -3,6 +3,8 @@
 import os
 
 import torch
+
+from lmdeploy.pytorch import envs as _envs
 from torch.nn import functional as F
 
 from ..mudd import (
@@ -50,7 +52,7 @@ def _chunked_router_mm1(x_f: torch.Tensor, weight_f: torch.Tensor) -> torch.Tens
 
 # Kill-switch for golden-gate attribution: ``NCP_MUDD_TRITON=0`` routes the
 # source mix back to the eager mul/add loop (default ON).
-_FUSED_MIX_ENABLED = os.environ.get('NCP_MUDD_TRITON', '1') == '1'
+_FUSED_MIX_ENABLED = _envs.ncp_mudd_triton
 
 # Round1 qwen35_op_replacement_audit candidates (2026-12-22). Both PROMOTED to
 # default ON after the worker card6 flags-on eager golden gate:
@@ -69,8 +71,8 @@ _FUSED_MIX_ENABLED = os.environ.get('NCP_MUDD_TRITON', '1') == '1'
 #   aclnnRmsNorm instead of the square/mean/rsqrt chain. Bit-exact at the bf16
 #   contract across the sweep (0/162084 flips, scales 0.05/1/3, eps 1e-5/1e-6;
 #   ut rows 64/128/1024 all BIT-EXACT).
-_NPU_GELU_ENABLED = os.environ.get('NCP_MUDD_NPU_GELU', '1') == '1'
-_NPU_RSTD_ENABLED = os.environ.get('NCP_MUDD_NPU_RSTD', '1') == '1'
+_NPU_GELU_ENABLED = _envs.ncp_mudd_npu_gelu
+_NPU_RSTD_ENABLED = _envs.ncp_mudd_npu_rstd
 
 # Round3 small-op candidates (2026-12-22, this worker; BOTH default OFF until
 # the golden gate promotes them):
@@ -96,8 +98,8 @@ _NPU_RSTD_ENABLED = os.environ.get('NCP_MUDD_NPU_RSTD', '1') == '1'
 #   was +0.40% and stays OFF). BOTH-ON eager golden parity 0 position diffs
 #   vs gdncast on real-b1 + random-b1; b1/b4 no-regression vs best.
 #   ``NCP_MUDD_EPILOGUE_TRITON=0`` restores the legacy eager epilogues.
-_CONST_F32_ENABLED = os.environ.get('NCP_MUDD_CONST_F32', '0') == '1'
-_EPILOGUE_ENABLED = os.environ.get('NCP_MUDD_EPILOGUE_TRITON', '1') != '0'
+_CONST_F32_ENABLED = _envs.ncp_mudd_const_f32
+_EPILOGUE_ENABLED = _envs.ncp_mudd_epilogue_triton
 
 # Host-cut candidate (round 20261223_112111, default ON since 2026-12-23
 # card0 gate keep; ``NCP_MUDD_HOSTCUT=0`` restores legacy path):
@@ -113,7 +115,7 @@ _EPILOGUE_ENABLED = os.environ.get('NCP_MUDD_EPILOGUE_TRITON', '1') != '0'
 #   is already contiguous; reshape returns a contiguous view).
 # - Skip the no-op ``.contiguous()`` dispatch in ``inverse_rms`` when the fp32
 #   cast is already contiguous.
-_HOSTCUT_ENABLED = os.environ.get('NCP_MUDD_HOSTCUT', '1') == '1'
+_HOSTCUT_ENABLED = _envs.ncp_mudd_hostcut
 # prefill_b1_inplacecopy_fusion (round 20261223_094050): batched per-role
 # epilogue for the len>128 (prefill) CrossMudd branch - one broadcast fp32
 # chain over [T, 4, D] + shared downcast instead of 4 per-role chains.
@@ -122,7 +124,7 @@ _HOSTCUT_ENABLED = os.environ.get('NCP_MUDD_HOSTCUT', '1') == '1'
 # together in the card0 chain): golden parity (0,[]) both b1 cases,
 # prefill b1 167.734 ms (PASS70). NCP_INPLACECOPY_FUSION=0 restores the
 # per-role chains.
-_INPLACE_FUSION_ENABLED = os.environ.get('NCP_INPLACECOPY_FUSION', '1') == '1'
+_INPLACE_FUSION_ENABLED = _envs.ncp_inplacecopy_fusion
 
 
 def _src_version(tensor):
@@ -164,6 +166,26 @@ def _hc_gate(src, cache):
     return out, (src, ver, out)
 
 
+def _refresh_f32(value, cache, shape=None):
+    """Refresh an owned fp32 cache buffer in place (preserving captured
+    pointers); allocate an owned copy only when no compatible buffer exists.
+
+    Explicit ``prepare_weights`` / ``prepare_route_weights`` hooks refresh
+    these buffers after a weight reload, so cache validity never depends on
+    ``_version`` (which is stale under ``inference_mode``/``param.data.copy_``).
+    """
+    if value is None:
+        return None
+    target = value.detach().to(dtype=torch.float32)
+    if shape is not None:
+        target = target.reshape(shape)
+    if (isinstance(cache, torch.Tensor) and cache.shape == target.shape
+            and cache.dtype == torch.float32 and cache.device == target.device):
+        cache.copy_(target)
+        return cache
+    return target.to(dtype=torch.float32, copy=True)
+
+
 def _fused_mix(normed: list[torch.Tensor], probs: torch.Tensor, x: torch.Tensor) -> torch.Tensor | None:
     """One-kernel fp32 source mix, bit-exact vs the eager mul/add loop (same
     op order per element).  Returns None when the fused kernel is unavailable
@@ -201,36 +223,18 @@ def _normed(source_f: torch.Tensor, gain: torch.Tensor, eps: float) -> torch.Ten
     return (source_f * _inv_rms(source_f, eps)) * gain
 
 
-def _tensor_version(tensor):
-    """Return tensor version counter, or ``None`` for inference tensors.
+def _cached_float(tensor, cache, source):
+    """Return an owned fp32 copy of ``tensor`` and its source identity.
 
-    PyTorch inference-mode tensors (used during golden replay / inference) do
-    not track a version counter and raise on ``tensor._version`` access.
+    The source identity replaces version-counter checks: inference-mode
+    tensors do not expose reliable versions, and distinct parameters can both
+    report version zero. ``prepare_weights`` refreshes the cache in place on
+    reload.
     """
-    try:
-        return tensor._version
-    except RuntimeError:
-        return None
-
-
-def _cached_float(tensor, cache):
-    """Return a cached fp32 copy of ``tensor`` (aclnn cast dispatch saved);
-    the cache is invalidated whenever shape/dtype/device/version changes."""
-    if (cache is not None and cache.shape == tensor.shape and cache.dtype == torch.float32
-            and cache.device == tensor.device
-            and _tensor_version(cache) == _tensor_version(tensor)):
-        return cache
-    return tensor.detach().float()
-
-
-def _const_f32(tensor, cache):
-    """fp32 view of a read-only borrowed weight: served from the version-checked
-    cache when ``NCP_MUDD_CONST_F32=1`` (identical values to a fresh cast)."""
-    if tensor is None:
-        return None
-    if not _CONST_F32_ENABLED:
-        return tensor.float()
-    return _cached_float(tensor, cache)
+    if (cache is not None and source is tensor and cache.shape == tensor.shape
+            and cache.dtype == torch.float32 and cache.device == tensor.device):
+        return cache, source
+    return tensor.detach().to(dtype=torch.float32, copy=True), tensor
 
 
 def _inv_rms(values: torch.Tensor, eps: float) -> torch.Tensor:
@@ -266,12 +270,20 @@ class DefaultSelfMuddImpl(SelfMuddImpl):
         return False
 
     def prepare_weights(self, router_w1, router_w2):
-        self._router_w1_f32 = None
-        self._router_w2_f32 = None
-        self._router_gain_f32 = None
-        self._source_gain_f32 = None
-        self._post_gain_f32 = None
-        self._static_f32 = None
+        self._router_w1_f32 = _refresh_f32(router_w1, self._router_w1_f32)
+        self._router_w2_f32 = _refresh_f32(router_w2, self._router_w2_f32)
+
+    def prepare_route_weights(self, weights):
+        self.prepare_weights(weights.router_w1, weights.router_w2)
+        width = weights.router_w1.shape[-1]
+        self._router_gain_f32 = _refresh_f32(
+            _gain(weights.router_gain, weights.router_norm), self._router_gain_f32)
+        self._source_gain_f32 = _refresh_f32(
+            _gain(weights.source_gain, weights.source_norm), self._source_gain_f32)
+        self._post_gain_f32 = _refresh_f32(
+            _gain(weights.post_gain, weights.post_norm), self._post_gain_f32,
+            shape=(self.spec.compute_streams, width))
+        self._static_f32 = _refresh_f32(weights.static_weight, self._static_f32)
 
     def forward(self, current: torch.Tensor, history: tuple[torch.Tensor, ...], weights: SelfMuddWeights,
                 decoding: bool = False, input_norm=None) -> MuddStreams:
@@ -287,43 +299,27 @@ class DefaultSelfMuddImpl(SelfMuddImpl):
         x = current.reshape(-1, width)
         x_f = x.float()
         eps = spec.eps
-        if _HOSTCUT_ENABLED:
-            router_gain, self._router_gain_f32 = _hc_f32(
-                _gain(weights.router_gain, weights.router_norm), self._router_gain_f32)
-            source_gain, self._source_gain_f32 = _hc_f32(
-                _gain(weights.source_gain, weights.source_norm), self._source_gain_f32)
-            post_gain, self._post_gain_f32 = _hc_f32_shaped(
-                _gain(weights.post_gain, weights.post_norm), self._post_gain_f32,
-                (compute_streams, width))
-        else:
-            router_gain = _const_f32(_gain(weights.router_gain, weights.router_norm), self._router_gain_f32)
-            source_gain = _const_f32(_gain(weights.source_gain, weights.source_norm), self._source_gain_f32)
-            post_gain = _const_f32(_gain(weights.post_gain, weights.post_norm).reshape(compute_streams, width),
-                                   self._post_gain_f32)
-            self._router_gain_f32 = router_gain if isinstance(router_gain, torch.Tensor) else None
-            self._source_gain_f32 = source_gain if isinstance(source_gain, torch.Tensor) else None
-            self._post_gain_f32 = post_gain if isinstance(post_gain, torch.Tensor) else None
+        router_gain = (self._router_gain_f32 if self._router_gain_f32 is not None
+                       else _gain(weights.router_gain, weights.router_norm).float())
+        source_gain = (self._source_gain_f32 if self._source_gain_f32 is not None
+                       else _gain(weights.source_gain, weights.source_norm).float())
+        post_gain = (self._post_gain_f32 if self._post_gain_f32 is not None
+                     else _gain(weights.post_gain, weights.post_norm).float().reshape(compute_streams, width))
 
         if is_npu_tensor(x):
             norm = fused_rms_norm(x_f, router_gain, eps).to(dtype)
         else:
             norm = ((x_f * _inv_rms(x_f, eps)) * router_gain).to(dtype)
-        if _HOSTCUT_ENABLED:
-            router_w1_f, self._router_w1_f32 = _hc_f32(weights.router_w1, self._router_w1_f32)
-            router_w2_f, self._router_w2_f32 = _hc_f32(weights.router_w2, self._router_w2_f32)
-        else:
-            self._router_w1_f32 = _cached_float(weights.router_w1, self._router_w1_f32)
-            self._router_w2_f32 = _cached_float(weights.router_w2, self._router_w2_f32)
-            router_w1_f, router_w2_f = self._router_w1_f32, self._router_w2_f32
+        router_w1_f = (self._router_w1_f32 if self._router_w1_f32 is not None
+                       else weights.router_w1.detach().float())
+        router_w2_f = (self._router_w2_f32 if self._router_w2_f32 is not None
+                       else weights.router_w2.detach().float())
         hidden = _chunked_router_mm1(norm.float(), router_w1_f).to(dtype)
         hidden = _gelu(hidden.float()).to(dtype)
         scores = (hidden.float() @ router_w2_f.transpose(-1, -2)).to(dtype).view(-1, compute_streams,
                                                                                  num_sources)
-        if _HOSTCUT_ENABLED:
-            static_f, self._static_f32 = _hc_f32(weights.static_weight, self._static_f32)
-        else:
-            static_f = _const_f32(weights.static_weight, self._static_f32)
-            self._static_f32 = static_f if isinstance(static_f, torch.Tensor) else None
+        static_f = (self._static_f32 if self._static_f32 is not None
+                    else weights.static_weight.detach().float())
         logits = scores.float() + static_f
         probs = torch.softmax(logits, dim=-1)
         if num_sources == 2:
@@ -357,7 +353,7 @@ class DefaultSelfMuddImpl(SelfMuddImpl):
             if (_EPILOGUE_ENABLED and fused_self_mudd_epilogue is not None and is_npu_tensor(x)
                     and num_sources != 4):
                 mixed = fused_rms_norm(mix_post[:, 0], _ones(width, x.device), eps)
-                ep = fused_self_mudd_epilogue(mixed, x_f, post_gain.unsqueeze(0))
+                ep = fused_self_mudd_epilogue(mixed, x_f, post_gain.reshape(1, width))
                 if ep is not None:
                     out = ep[0].reshape(current.shape)
                     return (out, ) * 4
@@ -398,13 +394,21 @@ class DefaultCrossMuddImpl(CrossMuddImpl):
         self._gate_tanh_f32 = None
 
     def prepare_weights(self, router_w1, router_w2):
-        self._router_w1_f32 = None
-        self._router_w2_f32 = None
-        self._router_gain_f32 = None
-        self._source_gain_f32 = None
-        self._post_gain_f32 = None
-        self._static_logits_f32 = None
-        self._gate_tanh_f32 = None
+        self._router_w1_f32 = _refresh_f32(router_w1, self._router_w1_f32)
+        self._router_w2_f32 = _refresh_f32(router_w2, self._router_w2_f32)
+
+    def prepare_route_weights(self, weights):
+        self.prepare_weights(weights.router_w1, weights.router_w2)
+        width = weights.router_w1.shape[-1]
+        self._router_gain_f32 = _refresh_f32(
+            _gain(weights.router_gain, weights.router_norm), self._router_gain_f32)
+        self._source_gain_f32 = _refresh_f32(
+            _gain(weights.source_gain, weights.source_norm), self._source_gain_f32)
+        self._post_gain_f32 = _refresh_f32(
+            _gain(weights.post_gain, weights.post_norm), self._post_gain_f32, shape=(4, width))
+        self._static_logits_f32 = _refresh_f32(weights.static_logits, self._static_logits_f32)
+        self._gate_tanh_f32 = _refresh_f32(
+            torch.tanh(weights.gate.detach().float()), self._gate_tanh_f32)
 
     def inverse_rms(self, rows: torch.Tensor) -> torch.Tensor:
         if _NPU_RSTD_ENABLED and is_npu_tensor(rows):
@@ -431,38 +435,23 @@ class DefaultCrossMuddImpl(CrossMuddImpl):
         width = current.shape[-1]
         x = current.reshape(-1, width)
         eps = spec.eps
-        if _HOSTCUT_ENABLED:
-            router_gain, self._router_gain_f32 = _hc_f32(
-                _gain(weights.router_gain, weights.router_norm), self._router_gain_f32)
-            source_gain, self._source_gain_f32 = _hc_f32(
-                _gain(weights.source_gain, weights.source_norm), self._source_gain_f32)
-            post_gain, self._post_gain_f32 = _hc_f32_shaped(
-                _gain(weights.post_gain, weights.post_norm), self._post_gain_f32, (4, width))
-        else:
-            router_gain = _const_f32(_gain(weights.router_gain, weights.router_norm), self._router_gain_f32)
-            source_gain = _const_f32(_gain(weights.source_gain, weights.source_norm), self._source_gain_f32)
-            post_gain = _const_f32(_gain(weights.post_gain, weights.post_norm).reshape(4, width),
-                                   self._post_gain_f32)
-            self._router_gain_f32 = router_gain if isinstance(router_gain, torch.Tensor) else None
-            self._source_gain_f32 = source_gain if isinstance(source_gain, torch.Tensor) else None
-            self._post_gain_f32 = post_gain if isinstance(post_gain, torch.Tensor) else None
+        router_gain = (self._router_gain_f32 if self._router_gain_f32 is not None
+                       else _gain(weights.router_gain, weights.router_norm).float())
+        source_gain = (self._source_gain_f32 if self._source_gain_f32 is not None
+                       else _gain(weights.source_gain, weights.source_norm).float())
+        post_gain = (self._post_gain_f32 if self._post_gain_f32 is not None
+                     else _gain(weights.post_gain, weights.post_norm).float().reshape(4, width))
 
         norm = ((x.float() * reciprocal.float()) * router_gain).to(dtype)
-        if _HOSTCUT_ENABLED:
-            router_w1_f, self._router_w1_f32 = _hc_f32(weights.router_w1, self._router_w1_f32)
-            router_w2_f, self._router_w2_f32 = _hc_f32(weights.router_w2, self._router_w2_f32)
-        else:
-            self._router_w1_f32 = _cached_float(weights.router_w1, self._router_w1_f32)
-            self._router_w2_f32 = _cached_float(weights.router_w2, self._router_w2_f32)
-            router_w1_f, router_w2_f = self._router_w1_f32, self._router_w2_f32
+        router_w1_f = (self._router_w1_f32 if self._router_w1_f32 is not None
+                       else weights.router_w1.detach().float())
+        router_w2_f = (self._router_w2_f32 if self._router_w2_f32 is not None
+                       else weights.router_w2.detach().float())
         hidden = _chunked_router_mm1(norm.float(), router_w1_f).to(dtype)
         hidden = _gelu(hidden.float()).to(dtype)
         scores = (hidden.float() @ router_w2_f.transpose(-1, -2)).to(dtype).view(-1, 4, num_sources)
-        if _HOSTCUT_ENABLED:
-            static_logits_f, self._static_logits_f32 = _hc_f32(weights.static_logits, self._static_logits_f32)
-        else:
-            static_logits_f = _const_f32(weights.static_logits, self._static_logits_f32)
-            self._static_logits_f32 = static_logits_f if isinstance(static_logits_f, torch.Tensor) else None
+        static_logits_f = (self._static_logits_f32 if self._static_logits_f32 is not None
+                           else weights.static_logits.detach().float())
         probs = torch.softmax(scores.float() + static_logits_f, dim=-1)
 
         normed = []
@@ -480,12 +469,8 @@ class DefaultCrossMuddImpl(CrossMuddImpl):
         # ``gate`` is a constant weight: cache the fp32 tanh result itself (same
         # version-checked precedent as router_w1/w2) so the cast + tanh pair
         # does not re-launch every call.
-        if _HOSTCUT_ENABLED:
-            gate, self._gate_tanh_f32 = _hc_gate(weights.gate, self._gate_tanh_f32)
-        else:
-            gate = _cached_float(torch.tanh(_const_f32(weights.gate, self._gate_tanh_f32)), self._gate_tanh_f32) \
-                if _CONST_F32_ENABLED else torch.tanh(weights.gate.float())
-            self._gate_tanh_f32 = gate if isinstance(gate, torch.Tensor) else None
+        gate = (self._gate_tanh_f32 if self._gate_tanh_f32 is not None
+                else torch.tanh(weights.gate.detach().float()))
         if len(current) <= 128:
             # Fused per-role epilogue: stack the bases once and run one broadcast
             # elementwise chain over [T, 4, D] instead of 4 separate

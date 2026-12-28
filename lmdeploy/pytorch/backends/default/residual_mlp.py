@@ -3,6 +3,8 @@
 import os
 
 import torch
+
+from lmdeploy.pytorch import envs as _envs
 from torch.nn import functional as F
 
 from ..residual_mlp import ResidualMLPImpl
@@ -14,7 +16,7 @@ _EPS = 1e-6
 # views of the three read-only scales (3 cast kernels per layer per stage
 # saved).  The Triton epilogue candidate for this tail was prototyped and
 # dropped - see the note in ``_forward_npu``.
-_CONST_F32_ENABLED = os.environ.get('NCP_MUDD_CONST_F32', '0') == '1'
+_CONST_F32_ENABLED = _envs.ncp_mudd_const_f32
 # it787 (2026-12-26): the aclnn bf16 GEMM dispatches a different (reduced-
 # precision accumulation) kernel for ANY M > 256 - at M=1024 the first MLP
 # linear diverges from the M=256 eager kernel on ~255/256 rows (~1% relative
@@ -43,7 +45,7 @@ def _chunked_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 # torch.inference_mode() (the source gain buffer is a regular tensor; the
 # cached fp32 output is an inference tensor).  Gate: golden real-b1/random-b1
 # position-wise == baseline (0/4096 diffs); prefill b1 paired -7.5%.
-_HOSTCUT_ENABLED = os.environ.get('NCP_MUDD_HOSTCUT', '1') == '1'
+_HOSTCUT_ENABLED = _envs.ncp_mudd_hostcut
 
 
 def _inv_rms(values: torch.Tensor) -> torch.Tensor:
@@ -70,22 +72,23 @@ class DefaultResidualMLPImpl(ResidualMLPImpl):
         self._ones_cache = {}
         self._scales_f32_cache = [None, None, None]
 
-    def _scale_f32(self, scale, index):
-        """fp32 view of a read-only per-layer scale (constant weight; a fresh
-        cast yields identical values, so the identity/version cache is exact)."""
-        if _HOSTCUT_ENABLED:
+    def prepare_weights(self, attention_scale, post_scale, mlp_scale):
+        for index, scale in enumerate((attention_scale, post_scale, mlp_scale)):
             cache = self._scales_f32_cache[index]
-            ver = -1 if scale.is_inference() else scale._version
-            if cache is not None and cache[0] is scale and cache[1] == ver:
-                return cache[2]
-            out = scale.detach().float()
-            self._scales_f32_cache[index] = (scale, ver, out)
-            return out
-        if not _CONST_F32_ENABLED:
-            return scale.float()
-        cached = _cached_float(scale, self._scales_f32_cache[index])
-        self._scales_f32_cache[index] = cached
-        return cached
+            target = scale.detach().to(dtype=torch.float32)
+            if (isinstance(cache, torch.Tensor) and cache.shape == target.shape
+                    and cache.dtype == torch.float32 and cache.device == target.device):
+                cache.copy_(target)
+            else:
+                self._scales_f32_cache[index] = target.to(dtype=torch.float32, copy=True)
+
+    def _scale_f32(self, scale, index):
+        """fp32 view of a read-only per-layer scale, refreshed by
+        ``prepare_weights`` after weight loads (no stale ``_version`` key)."""
+        cached = self._scales_f32_cache[index]
+        if isinstance(cached, torch.Tensor):
+            return cached
+        return scale.detach().float()
 
     def _ones(self, width, device):
         """Cached fp32 ones weight so fused_rms_norm computes a bare

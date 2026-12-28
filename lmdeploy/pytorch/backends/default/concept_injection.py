@@ -4,6 +4,8 @@ import os
 
 import torch
 
+from lmdeploy.pytorch import envs as _envs
+
 from ..concept_injection import ConceptInjectionImpl
 from .rms_norm_fusion import is_npu_tensor
 
@@ -19,7 +21,7 @@ _CONCEPT_ROUTE_EPS = 1e-5
 # cached fp32 tensor is created outside the graph and only read under graph
 # capture (same precedent as the hostcut caches). Default OFF pending the
 # card0 golden gate; ``NCP_CONCEPT_F32_CACHE=1`` enables.
-_CONST_F32_ENABLED = os.environ.get('NCP_CONCEPT_F32_CACHE', '0') == '1'
+_CONST_F32_ENABLED = _envs.ncp_concept_f32_cache
 
 
 def _src_version(tensor):
@@ -32,13 +34,16 @@ class DefaultConceptInjectionImpl(ConceptInjectionImpl):
         self._scale_f32 = None
         self._diag_f32 = None
 
-    def _const_f32(self, tensor, cache):
-        """fp32 view of a read-only [D] constant, identity+version keyed."""
-        ver = _src_version(tensor)
-        if cache is not None and cache[0] is tensor and cache[1] == ver:
-            return cache[2], cache
-        out = tensor.detach().float()
-        return out, (tensor, ver, out)
+    def prepare_weights(self, weight, diagonal, *, prepared_scale=False):
+        scale_src = weight if prepared_scale else weight + 1.0
+        for attr, src in (('_scale_f32', scale_src), ('_diag_f32', diagonal)):
+            cache = getattr(self, attr)
+            target = src.detach().to(dtype=torch.float32)
+            if (isinstance(cache, torch.Tensor) and cache.shape == target.shape
+                    and cache.dtype == torch.float32 and cache.device == target.device):
+                cache.copy_(target)
+            else:
+                setattr(self, attr, target.to(dtype=torch.float32, copy=True))
 
     def forward(self, hidden, weight, diagonal, *, prepared_scale: bool = False):
         if hidden.numel() == 0:
@@ -51,11 +56,13 @@ class DefaultConceptInjectionImpl(ConceptInjectionImpl):
             # would round before the diagonal mul and break the golden
             # contract (~26% of elements differ). eps stays 1e-5 and the
             # diagonal/scale order is unchanged.
-            if _CONST_F32_ENABLED:
-                scale, self._scale_f32 = self._const_f32(scale, self._scale_f32)
-                diagonal, self._diag_f32 = self._const_f32(diagonal, self._diag_f32)
+            if self._scale_f32 is not None:
+                scale = self._scale_f32
             else:
                 scale = scale.float()
+            if self._diag_f32 is not None:
+                diagonal = self._diag_f32
+            else:
                 diagonal = diagonal.float()
             normed = torch.ops.npu.npu_rms_norm(hidden.float().contiguous(), scale,
                                                _CONCEPT_ROUTE_EPS)[0]

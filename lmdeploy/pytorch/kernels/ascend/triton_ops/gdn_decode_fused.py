@@ -57,12 +57,14 @@ def gdn_decode_fused_kernel(
     r = tl.program_id(0)
     h = tl.program_id(1)
     offs_v = tl.arange(0, V)
-    head_base = (r * H + h)
+    head_base = (r64 * H + h)
     g = tl.load(g_ptr + head_base).to(tl.float32)
     beta = tl.load(beta_ptr + head_base).to(tl.float32)
     value = tl.load(value_ptr + head_base * V + offs_v).to(tl.float32)
     slot = tl.load(idx_ptr + r)
-    base = state_ptr + slot * row_stride + h * V * K
+    r64 = r.to(tl.int64)
+    slot64 = slot.to(tl.int64)
+    base = state_ptr + slot64 * row_stride + h * V * K
     if slot == 0:
         # Dummy row: gathered recurrent is all-zero, decayed == 0, so
         # prediction == 0 and recurrent_new = key * delta. Reproduce the
@@ -71,8 +73,9 @@ def gdn_decode_fused_kernel(
         core = tl.zeros([V], dtype=tl.float32)
         for k0 in range(0, K, BK):
             offs_k = k0 + tl.arange(0, BK)
-            key_c = tl.load(key_ptr + head_base * K + offs_k).to(tl.float32)
-            query_c = tl.load(query_ptr + head_base * K + offs_k).to(tl.float32)
+            kmask = offs_k < K
+            key_c = tl.load(key_ptr + head_base * K + offs_k, mask=kmask, other=0.0).to(tl.float32)
+            query_c = tl.load(query_ptr + head_base * K + offs_k, mask=kmask, other=0.0).to(tl.float32)
             core += tl.sum(key_c[None, :] * delta[:, None] * query_c[None, :], axis=1)
         tl.store(core_ptr + head_base * V + offs_v, core * query_scale)
     else:
@@ -81,8 +84,9 @@ def gdn_decode_fused_kernel(
         prediction = tl.zeros([V], dtype=tl.float32)
         for k0 in range(0, K, BK):
             offs_k = k0 + tl.arange(0, BK)
-            rec = tl.load(base + offs_v[:, None] * K + offs_k[None, :]).to(tl.float32)
-            key_c = tl.load(key_ptr + head_base * K + offs_k).to(tl.float32)
+            kmask = offs_k < K
+            rec = tl.load(base + offs_v[:, None] * K + offs_k[None, :], mask=kmask[None, :], other=0.0).to(tl.float32)
+            key_c = tl.load(key_ptr + head_base * K + offs_k, mask=kmask, other=0.0).to(tl.float32)
             prediction += tl.sum((rec * g) * key_c[None, :], axis=1)
         delta = (value - prediction) * beta
         # Pass 2: recurrent_new = decayed + key * delta, written straight
@@ -90,12 +94,13 @@ def gdn_decode_fused_kernel(
         core = tl.zeros([V], dtype=tl.float32)
         for k0 in range(0, K, BK):
             offs_k = k0 + tl.arange(0, BK)
-            rec = tl.load(base + offs_v[:, None] * K + offs_k[None, :]).to(tl.float32)
-            key_c = tl.load(key_ptr + head_base * K + offs_k).to(tl.float32)
-            query_c = tl.load(query_ptr + head_base * K + offs_k).to(tl.float32)
+            kmask = offs_k < K
+            rec = tl.load(base + offs_v[:, None] * K + offs_k[None, :], mask=kmask[None, :], other=0.0).to(tl.float32)
+            key_c = tl.load(key_ptr + head_base * K + offs_k, mask=kmask, other=0.0).to(tl.float32)
+            query_c = tl.load(query_ptr + head_base * K + offs_k, mask=kmask, other=0.0).to(tl.float32)
             rn = rec * g + key_c[None, :] * delta[:, None]
             tl.store(base + offs_v[:, None] * K + offs_k[None, :],
-                     rn.to(state_ptr.dtype.element_ty))
+                     rn.to(state_ptr.dtype.element_ty), mask=kmask[None, :])
             core += tl.sum(rn * query_c[None, :], axis=1)
         tl.store(core_ptr + head_base * V + offs_v, core * query_scale)
 
@@ -115,9 +120,14 @@ def gdn_decode_fused_update(recurrent_state: torch.Tensor, idx: torch.Tensor,
     _, H, V, K = recurrent_state.shape
     assert recurrent_state.is_contiguous(), 'recurrent state bank must be contiguous'
     assert key.is_contiguous() and query.is_contiguous() and value.is_contiguous()
+    assert key.dtype == torch.float32 and query.dtype == torch.float32 and value.dtype == torch.float32
+    assert g_t.dtype == torch.float32 and beta_t.dtype == torch.float32
+    assert V & (V - 1) == 0, 'V must be a power of two for triton arange'
     core = torch.empty((rows, H, V), dtype=torch.float32,
                        device=recurrent_state.device)
     grid = (rows, H)
+    # BK=32 with an explicit K tail mask supports any K (including tiny
+    # test geometries such as KD=4).
     gdn_decode_fused_kernel[grid](
         recurrent_state, idx, g_t, beta_t, key, query, value, core,
         recurrent_state.stride(0), float(query_scale),

@@ -8,6 +8,9 @@ from .base import BuildSpec
 
 
 class ConceptInjectionImpl(ABC):
+    def prepare_weights(self, weight: Tensor, diagonal: Tensor, *, prepared_scale: bool = False) -> None:
+        """Refresh backend-private fp32 weight caches after a weight reload."""
+
     @abstractmethod
     def forward(self, hidden: Tensor, weight: Tensor, diagonal: Tensor, *,
                 prepared_scale: bool = False) -> Tensor:

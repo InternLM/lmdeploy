@@ -37,7 +37,7 @@ def _mla_scores_kernel(
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     in_win = offs_n < kv_len
     if MASKED:
-        end = tl.load(tokend_ptr + pid_r // HEADS) if CAUSAL else tl.load(tokend_ptr + pid_r)
+        end = tl.load(tokend_ptr + pid_r) if CAUSAL else tl.load(tokend_ptr + pid_r)
         # Skip paged gathers for lanes masked by tokend: their score is forced
         # to -1e30 below, so the loaded values are dead. Avoids issueing the
         # (often heavily repeated-slot) gather traffic for padded window lanes,
@@ -100,20 +100,21 @@ def _mla_fused_decode_kernel(
     for n0 in tl.range(0, kv_len, BLOCK_N):
         offs_n = n0 + tl.arange(0, BLOCK_N)
         in_win = offs_n < kv_len
-        slot = tl.load(idx_ptr + pid_r * stride_idx_r + offs_n, mask=in_win, other=0)
+        active = in_win & (offs_n <= end)
+        slot = tl.load(idx_ptr + pid_r * stride_idx_r + offs_n, mask=active, other=0)
         rec_lat = tl.load(pages_ptr + slot[:, None] * stride_pg_s + offs_lat[None, :],
-                          mask=in_win[:, None], other=0.0).to(tl.float32)
+                          mask=active[:, None], other=0.0).to(tl.float32)
         s_lat = tl.sum(qa_lat[None, :] * rec_lat, axis=1)
-        sc = tl.load(scales_ptr + slot * stride_sc_s + pid_h * stride_sc_h, mask=in_win, other=0.0)
+        sc = tl.load(scales_ptr + slot * stride_sc_s + pid_h * stride_sc_h, mask=active, other=0.0)
         offs_pos = tl.arange(0, D - RANK)
         rec_pos = tl.load(pages_ptr + slot[:, None] * stride_pg_s + RANK + offs_pos[None, :],
-                          mask=in_win[:, None], other=0.0).to(tl.float32)
+                          mask=active[:, None], other=0.0).to(tl.float32)
         s_pos = tl.sum(qa_pos[None, :] * rec_pos, axis=1)
         score = (s_lat * sc + s_pos) * SCALE
-        score = tl.where(in_win & (offs_n <= end), score, -1e30)
+        score = tl.where(active, score, -1e30)
         m_new = tl.maximum(m, tl.max(score, axis=0))
         corr = tl.exp(m - m_new)
-        p = tl.exp(score - m_new)
+        p = tl.where(active, tl.exp(score - m_new), 0.0)
         l = l * corr + tl.sum(p, axis=0)
         acc = acc * corr + tl.sum(p[:, None] * rec_lat, axis=0)
         m = m_new
@@ -154,17 +155,17 @@ def _mla_sk_partial_kernel(
     end = tl.load(tokend_ptr + pid_r)
     offs_n = pid_b * BLOCK_N + tl.arange(0, BLOCK_N)
     in_win = offs_n < kv_len
-    slot = tl.load(idx_ptr + pid_r * stride_idx_r + offs_n, mask=in_win, other=0)
+    live = in_win & (offs_n <= end)
+    slot = tl.load(idx_ptr + pid_r * stride_idx_r + offs_n, mask=live, other=0)
     rec_lat = tl.load(pages_ptr + slot[:, None] * stride_pg_s + offs_lat[None, :],
-                      mask=in_win[:, None], other=0.0).to(tl.float32)
+                      mask=live[:, None], other=0.0).to(tl.float32)
     s_lat = tl.sum(qa_lat[None, :] * rec_lat, axis=1)
-    sc = tl.load(scales_ptr + slot * stride_sc_s + pid_h * stride_sc_h, mask=in_win, other=0.0)
+    sc = tl.load(scales_ptr + slot * stride_sc_s + pid_h * stride_sc_h, mask=live, other=0.0)
     offs_pos2 = tl.arange(0, D - RANK)
     rec_pos = tl.load(pages_ptr + slot[:, None] * stride_pg_s + RANK + offs_pos2[None, :],
-                      mask=in_win[:, None], other=0.0).to(tl.float32)
+                      mask=live[:, None], other=0.0).to(tl.float32)
     s_pos = tl.sum(qa_pos[None, :] * rec_pos, axis=1)
     score = (s_lat * sc + s_pos) * SCALE
-    live = in_win & (offs_n <= end)
     score = tl.where(live, score, -1e30)
     m = tl.max(score, axis=0)
     p = tl.where(live, tl.exp(score - m), 0.0)
@@ -235,7 +236,7 @@ def _mla_latent_kernel(
     pid_h = tl.program_id(1)
     pid_d = tl.program_id(2)
     offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
-    end = tl.load(tokend_ptr + pid_r // HEADS) if CAUSAL else tl.load(tokend_ptr + pid_r)
+    end = tl.load(tokend_ptr + pid_r) if CAUSAL else tl.load(tokend_ptr + pid_r)
     acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
     for n0 in tl.range(0, kv_len, BLOCK_N):
         offs_n = n0 + tl.arange(0, BLOCK_N)
@@ -371,6 +372,57 @@ def _cdiv(a, b):
     return (a + b - 1) // b
 
 
+def _validate_mla_inputs(q_all, gain, content_key_weight, value_weight_t, idx, pages_flat,
+                         scales_flat, tokend, window, rank, qk_dim, v_dim, heads, dtype, *,
+                         block_d=None):
+    """Reject unsupported device/dtype/geometry before launching MLA kernels."""
+    if q_all.device.type != 'npu':
+        raise ValueError('batched MLA attention requires NPU tensors.')
+    if q_all.dtype != torch.bfloat16 or dtype != torch.bfloat16:
+        raise ValueError('batched MLA attention requires bfloat16 q_all and dtype.')
+    if q_all.dim() != 3 or q_all.shape[1] != heads:
+        raise ValueError('q_all must have shape [rows, heads, qk_dim + pos_dim].')
+    if heads <= 0 or rank <= 0 or qk_dim <= 0 or v_dim <= 0 or window <= 0:
+        raise ValueError('batched MLA dimensions must be positive.')
+    pos_dim = q_all.shape[-1] - qk_dim
+    if pos_dim <= 0 or pos_dim % 64 != 0:
+        raise ValueError('position width must be a positive multiple of 64.')
+    if block_d is not None and (block_d <= 0 or rank % block_d != 0):
+        raise ValueError('rank must be divisible by block_d.')
+    if gain.dtype != torch.float32 or gain.shape != (qk_dim,):
+        raise ValueError('gain must be float32 [qk_dim].')
+    if (content_key_weight.dtype != torch.bfloat16
+            or content_key_weight.shape != (heads, qk_dim, rank)):
+        raise ValueError('content_key_weight must be bfloat16 [heads, qk_dim, rank].')
+    if (value_weight_t.dtype != torch.bfloat16
+            or value_weight_t.shape != (heads, rank, v_dim)):
+        raise ValueError('value_weight_t must be bfloat16 [heads, rank, v_dim].')
+    if idx.dtype != torch.int64 or idx.dim() != 2 or idx.shape[0] != q_all.shape[0] or idx.shape[1] < window:
+        raise ValueError('idx must be int64 [rows, >= window].')
+    if (pages_flat.dtype != torch.bfloat16 or pages_flat.dim() != 2
+            or pages_flat.shape[1] < rank + pos_dim):
+        raise ValueError('pages_flat must be bfloat16 [nslots, rank + pos_dim].')
+    if (scales_flat.dtype != torch.float32 or scales_flat.dim() != 2
+            or scales_flat.shape[0] != pages_flat.shape[0] or scales_flat.shape[1] != heads):
+        raise ValueError('scales_flat must be float32 [nslots, heads].')
+    if tokend.dtype != torch.int32 or tokend.dim() != 1 or tokend.shape[0] != q_all.shape[0]:
+        raise ValueError('tokend must be int32 [rows].')
+    # Raw pointer kernels assume unit innermost stride (outer padding slices
+    # with stride(-1)==1 are supported; transposes/strided slices are not).
+    if tokend.stride(0) != 1:
+        raise ValueError('tokend requires contiguous row indexing (stride(0) == 1).')
+    if idx.stride(-1) != 1:
+        raise ValueError('idx requires unit last-dimension stride.')
+    if pages_flat.stride(-1) != 1:
+        raise ValueError('pages_flat requires unit last-dimension stride.')
+    if scales_flat.stride(-1) != 1:
+        raise ValueError('scales_flat requires unit last-dimension stride.')
+    device = q_all.device
+    for tensor in (gain, content_key_weight, value_weight_t, idx, pages_flat, scales_flat, tokend):
+        if tensor.device != device:
+            raise ValueError('all MLA kernel inputs must be on the same device.')
+
+
 def batched_mla_attention_fused_decode(q_all, gain, content_key_weight, value_weight_t, idx,
                                        pages_flat, scales_flat, tokend, window, scale_factor,
                                        rank, qk_dim, v_dim, heads, dtype, *, block_n=16):
@@ -379,6 +431,8 @@ def batched_mla_attention_fused_decode(q_all, gain, content_key_weight, value_we
     middle (record gather + QK + per-position scale + mask + softmax + latent
     fold) runs as ONE online-softmax kernel instead of scores kernel + torch
     softmax + latent kernel. Returns [rows, heads, v_dim] bf16."""
+    _validate_mla_inputs(q_all, gain, content_key_weight, value_weight_t, idx, pages_flat,
+                         scales_flat, tokend, window, rank, qk_dim, v_dim, heads, dtype)
     rows = q_all.shape[0]
     d = rank + q_all.shape[-1] - qk_dim
     q_scaled = q_all[:, :, :qk_dim] * gain
@@ -408,6 +462,8 @@ def batched_mla_attention_sk_decode(q_all, gain, content_key_weight, value_weigh
     round-trip and the latent kernel's second record gather; no serial
     window loop (the negative one-kernel variant's bottleneck). Returns
     [rows, heads, v_dim] bf16."""
+    _validate_mla_inputs(q_all, gain, content_key_weight, value_weight_t, idx, pages_flat,
+                         scales_flat, tokend, window, rank, qk_dim, v_dim, heads, dtype)
     rows = q_all.shape[0]
     d = rank + q_all.shape[-1] - qk_dim
     q_scaled = q_all[:, :, :qk_dim] * gain
@@ -454,6 +510,9 @@ def batched_mla_attention(q_all, gain, content_key_weight, value_weight_t, idx,
     accumulation — same semantics as the eager path (whole-window fp32
     softmax), different fp32 reduction order only (non-bit-exact, fp64-oracle
     gated like E2c)."""
+    _validate_mla_inputs(q_all, gain, content_key_weight, value_weight_t, idx, pages_flat,
+                         scales_flat, tokend, window, rank, qk_dim, v_dim, heads, dtype,
+                         block_d=block_d)
     rows = q_all.shape[0]
     d = rank + q_all.shape[-1] - qk_dim
     dev = q_all.device
@@ -516,6 +575,9 @@ def batched_mla_attention_headinner(q_all, gain, content_key_weight, value_weigh
 
     Decode (non-causal) only, like the fused/SK variants. Returns
     [rows, heads, v_dim] bf16."""
+    _validate_mla_inputs(q_all, gain, content_key_weight, value_weight_t, idx, pages_flat,
+                         scales_flat, tokend, window, rank, qk_dim, v_dim, heads, dtype,
+                         block_d=block_d)
     rows = q_all.shape[0]
     d = rank + q_all.shape[-1] - qk_dim
     q_scaled = q_all[:, :, :qk_dim] * gain

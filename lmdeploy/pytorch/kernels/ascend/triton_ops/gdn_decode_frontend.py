@@ -90,8 +90,9 @@ def gdn_conv_silu_norm_kernel(
         wk1 = tl.load(wt_ptr + 1 * C + k_off)
         wk2 = tl.load(wt_ptr + 2 * C + k_off)
         wk3 = tl.load(wt_ptr + 3 * C + k_off)
-        accq = ((qh0 * wq0 + qh1 * wq1) + qh2 * wq2) + rq * wq3
-        acck = ((kh0 * wk0 + kh1 * wk1) + kh2 * wk2) + rk * wk3
+        # pairwise 4-tap accumulation matches torch (w*x).sum(-1)
+        accq = (qh0 * wq0 + qh1 * wq1) + (qh2 * wq2 + rq * wq3)
+        acck = (kh0 * wk0 + kh1 * wk1) + (kh2 * wk2 + rk * wk3)
         # bf16 materialization boundary (eager: F.silu(acc).to(bf16)), then
         # exact fp32 upcast for the l2 reduction.
         cq = (accq * tl.sigmoid(accq)).to(tl.bfloat16).to(tl.float32)
@@ -123,10 +124,10 @@ def gdn_conv_silu_norm_kernel(
         vh1 = tl.sum(tl.where(sel == 1, vh, 0.0), axis=1)
         vh2 = tl.sum(tl.where(sel == 2, vh, 0.0), axis=1)
         rv = tl.load(raw_ptr + r64 * C + v_off).to(tl.float32)
-        acc = ((vh0 * tl.load(wt_ptr + 0 * C + v_off)
-                + vh1 * tl.load(wt_ptr + 1 * C + v_off))
-               + vh2 * tl.load(wt_ptr + 2 * C + v_off)) \
-            + rv * tl.load(wt_ptr + 3 * C + v_off)
+        acc = (vh0 * tl.load(wt_ptr + 0 * C + v_off)
+               + vh1 * tl.load(wt_ptr + 1 * C + v_off)) \
+            + (vh2 * tl.load(wt_ptr + 2 * C + v_off)
+               + rv * tl.load(wt_ptr + 3 * C + v_off))
         vo = (acc * tl.sigmoid(acc)).to(tl.bfloat16)
         tl.store(ve_ptr + r64 * NV * VD + j * VD + offs, vo)
         tl.store(nh_ptr + r64 * C * 3 + v_off * 3 + 0, vh1.to(tl.bfloat16))

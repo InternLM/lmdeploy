@@ -21,10 +21,12 @@ import os
 
 import torch
 
+from lmdeploy.pytorch import envs as _envs
+
 # Host-cut candidate (20261223_112111, default ON since 2026-12-23 card0 gate
 # keep): skip the no-op ``x.contiguous()`` dispatcher call when ``x`` is
 # already contiguous (bit-exact; gate parity proven).
-_HOSTCUT_ENABLED = os.environ.get('NCP_MUDD_HOSTCUT', '1') == '1'
+_HOSTCUT_ENABLED = _envs.ncp_mudd_hostcut
 
 
 def is_npu_tensor(x: torch.Tensor) -> bool:

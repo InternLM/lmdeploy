@@ -45,3 +45,8 @@ class MLAProjection:
 
     def project_output(self, hidden, weight, *, decoding=False):
         return self.impl.project_output(hidden, weight, decoding=decoding)
+
+    def prepare_weights(self, weights):
+        prepare = getattr(self.impl, 'prepare_weights', None)
+        if callable(prepare):
+            prepare(weights)

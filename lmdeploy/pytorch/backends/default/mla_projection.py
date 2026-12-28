@@ -63,6 +63,8 @@ import os
 import torch
 from torch.nn import functional as F
 
+from lmdeploy.pytorch import envs as _envs
+
 from ..mla_projection import MLAProjectionImpl
 from .graph_utils import graph_read_window, stream_capturing
 
@@ -122,7 +124,7 @@ except ImportError:  # pragma: no cover
 # (real-b1 4093 / random-b1 4095). Default ON for the card0 eager golden gate
 # (daemon re-run); NCP_MLA_TRITON=0 is the kill-switch.
 def _triton_mla_enabled() -> bool:
-    return os.environ.get('NCP_MLA_TRITON', '1') == '1'
+    return _envs.ncp_mla_triton
 
 
 def mla_split_enabled() -> bool:
@@ -131,7 +133,7 @@ def mla_split_enabled() -> bool:
     projection/RoPE piece plus an eager page-write + attention-core boundary
     (see ``NCPMLAttention.enable_piecewise_cuda_graph``). Default OFF — the
     monolithic whole-layer eager boundary is unchanged."""
-    return os.environ.get('NCP_PREFILL_MLA_SPLIT', '0') == '1'
+    return _envs.ncp_prefill_mla_split
 
 
 def _fused_a_enabled() -> bool:
@@ -140,7 +142,7 @@ def _fused_a_enabled() -> bool:
     latent kernel on the non-causal decode path. Default OFF; set
     NCP_MLA_FUSED_A=1 to route decode through
     ``batched_mla_attention_fused_decode``."""
-    return os.environ.get('NCP_MLA_FUSED_A', '0') == '1'
+    return _envs.ncp_mla_fused_a
 
 
 def _sk_a_enabled() -> bool:
@@ -150,7 +152,7 @@ def _sk_a_enabled() -> bool:
     scores kernel + torch softmax + latent kernel on the non-causal decode
     path. Default OFF; set NCP_MLA_FUSED_SK=1 to route decode through
     ``batched_mla_attention_sk_decode``."""
-    return os.environ.get('NCP_MLA_FUSED_SK', '0') == '1'
+    return _envs.ncp_mla_fused_sk
 
 
 def _headinner_enabled() -> int:
@@ -165,7 +167,7 @@ def _headinner_enabled() -> int:
     oracle gate -- requires a fresh golden gate). Decode (non-causal) only,
     like the fused/SK gates."""
     try:
-        v = int(os.environ.get('NCP_MLA_HEADINNER', '3'))
+        v = int(_envs.ncp_mla_headinner)
     except ValueError:
         return 0
     return v if v in (3, 4) else 0
@@ -196,7 +198,7 @@ def _wide_rms_fused_enabled() -> bool:
     fp32 contract consistent; no NaN/Inf, narrow-256 control untouched (0 flips).
     Default ON per the qwen35_audit flag-gate precedent (mudd gelu/rstd); daemon
     golden validates, revert flag default on per-case drop >1 or total >2."""
-    return os.environ.get('NCP_WIDE_RMS_FUSED', '1') == '1'
+    return _envs.ncp_wide_rms_fused
 
 _ONES_CACHE = {}
 
@@ -220,18 +222,18 @@ _IDX_HEADROOM = 256
 
 
 def _idx_cache_disabled() -> bool:
-    return os.environ.get('NCP_IDX_CACHE_DISABLE', '0') == '1'
+    return _envs.ncp_idx_cache_disable
 
 
 def _idx_cache_verify() -> bool:
-    return os.environ.get('NCP_IDX_CACHE_VERIFY', '0') == '1'
+    return _envs.ncp_idx_cache_verify
 
 
 def _idx_cache_min_window() -> int:
     """Optional lower bound for the cold-built cache width (tokens). Set
     ``NCP_IDX_MIN_WINDOW`` >= the graph read window before capture to make
     the eager-built cache wide enough for the capture branch to adopt."""
-    return max(0, int(os.environ.get('NCP_IDX_MIN_WINDOW', '0')))
+    return max(0, _envs.ncp_idx_min_window)
 
 
 class _RecordIndexState:
@@ -293,7 +295,7 @@ def _prefill_vect_enabled() -> bool:
     Default on after gateB golden PASS (2026-12-18, near-tie margin verdict);
     ``NCP_MLA_PREFILL_VECT=0`` opts out. Decode paths
     (``_attend_compact_decode*``) and graph capture are never routed here."""
-    return os.environ.get('NCP_MLA_PREFILL_VECT', '1') != '0'
+    return _envs.ncp_mla_prefill_vect
 
 
 def _attendprep_hostcut_level() -> int:
@@ -316,7 +318,7 @@ def _attendprep_hostcut_level() -> int:
       ``2``            edits 1+3 — hoisted bool mask (kills per-tile invert)
                        + deferred cast/fused value bmm. No bias tensor, no
                        bool index_put."""
-    v = os.environ.get('NCP_ATTENDPREP_HOSTCUT', '0')
+    v = str(_envs.ncp_attendprep_hostcut)
     return int(v) if v in ('0', '1', '2') else 0
 
 
@@ -340,13 +342,13 @@ def _batch_page_write_mode() -> str:
     where the it735 gate measured the win (b16 decode -4.11%) — leaving
     every eager step bit-identical to the flag-OFF tree.
     """
-    return os.environ.get('NCP_MLA_BATCH_PAGEWRITE', '2')
+    return _envs.ncp_mla_batch_pagewrite
 
 
 def _batch_page_write_admitted(capturing: bool) -> bool:
     """True when the batched write may run for this step under the current
     mode (see :func:`_batch_page_write_mode`)."""
-    mode = os.environ.get('NCP_MLA_BATCH_PAGEWRITE', '2')
+    mode = _envs.ncp_mla_batch_pagewrite
     if mode == '1':
         return True
     if mode == '2':
@@ -362,39 +364,20 @@ def _contig_weight_cache_enabled() -> bool:
     Matmul_Slice/Transpose kernels. Bit-exactness of the strided-B vs
     contiguous-B matmul is verified op-level (torch.equal on real decode
     shapes) before enabling; default OFF keeps the original views."""
-    return os.environ.get('NCP_MLA_CONTIG_WEIGHTS', '0') == '1'
-
-
-# id(kv_up) -> (strong kv_up ref [prevents id reuse], contiguous transpose).
-# Strong refs keep the cache at one entry per MLA layer weight tensor; the
-# transpose copies [heads, rank, v_dim] each (~3 MB bf16 at rank 512).
-_CONTIG_WEIGHT_CACHE: dict = {}
-
-
-def _contig_weight_t(weight_view):
-    """Contiguous transpose of ``weight_view`` cached per backing tensor.
-
-    The cache key is id() of the backing tensor with a strong reference held,
-    so ids can never be recycled while an entry lives. Allocation happens on
-    the first call (eager warmup step, before any graph capture)."""
-    if weight_view.dim() != 3 or weight_view.shape[0] == 0:
-        return weight_view.transpose(1, 2)
-    base = weight_view._base if weight_view._base is not None else weight_view
-    key = id(base)
-    entry = _CONTIG_WEIGHT_CACHE.get(key)
-    if entry is not None:
-        return entry[1]
-    weight_t = weight_view.transpose(1, 2).contiguous()
-    _CONTIG_WEIGHT_CACHE[key] = (base, weight_t)
-    return weight_t
+    return _envs.ncp_mla_contig_weights
 
 
 def _vw_t(value_weight):
     """``[heads, v_dim, rank] -> [heads, rank, v_dim]`` for the decode/prefill
-    value matmuls: the original strided transpose view, or the cached
-    contiguous copy under ``NCP_MLA_CONTIG_WEIGHTS=1``."""
+    value matmuls: the original strided transpose view, or a contiguous copy
+    under ``NCP_MLA_CONTIG_WEIGHTS=1``.
+
+    No module-global cache: per-impl caches live on
+    ``DefaultMLAProjectionImpl`` and are refreshed in place by
+    ``prepare_weights`` (global id()/view-keyed caches leaked under
+    ``inference_mode``)."""
     if _contig_weight_cache_enabled():
-        return _contig_weight_t(value_weight)
+        return value_weight.transpose(1, 2).contiguous()
     return value_weight.transpose(1, 2)
 
 
@@ -404,7 +387,7 @@ def _vw_t(value_weight):
 # transient (cells * heads * 4 bytes) and the broadcast matmul tile size.
 # Tunable via ``NCP_MLA_PREFILL_VECT_CELLS`` (larger values raise per-chunk
 # NPU parallelism for long-history prefill at proportional transient cost).
-_PREFILL_VECT_CELLS = int(os.environ.get('NCP_MLA_PREFILL_VECT_CELLS', 1 << 18))
+_PREFILL_VECT_CELLS = _envs.ncp_mla_prefill_vect_cells
 _PREFILL_VECT_CHUNK = 64
 
 
@@ -446,7 +429,7 @@ def _idx_fuse_enabled() -> bool:
     = noise; decode b4 -3.5% paired is an improvement, ranges disjoint).
     Evidence: runs/perf/indexgather_card0_gate_verdict.json,
     runs/perf/indexgather_bspec_verdict.json."""
-    return os.environ.get('NCP_MLA_IDX_FUSE', '1') == '1'
+    return _envs.ncp_mla_idx_fuse
 
 
 # (device index, page_size, blocks shape, rows, width) -> per-step states.
@@ -458,6 +441,15 @@ _STEP_IDX_STATE_REGISTRY: dict = {}
 # (device index, window, page_size) -> pos[1, window] (long). Step-independent
 # integer constant: positions [0, window) never depend on data.
 _STEP_IDX_CONSTS: dict = {}
+
+
+def reset_index_state_caches() -> None:
+    """Drop per-step record-index caches tied to released graphs."""
+    _STEP_IDX_STATE_REGISTRY.clear()
+    try:
+        _IDX_STATE_REGISTRY.clear()
+    except NameError:
+        pass
 
 
 class _StepIdxState:
@@ -570,7 +562,10 @@ def _decode_idx_state(blocks, positions, page_size, history_lengths, metadata, c
     slots = _idx_state_slots(blocks, page_size, rows)
     min_width = min_window if capturing else _idx_cache_min_window()
     for state in slots:
-        if state.updated_meta is metadata:
+        # During capture the warmup and captured forwards share one metadata
+        # object, so only skip within the same phase. The first captured
+        # layer records the scatter; later layers reuse it.
+        if state.updated_meta is metadata and not (capturing and not state.captured):
             return state.idx
     for state in slots:
         totals = state.last_totals
@@ -599,6 +594,13 @@ def _decode_idx_state(blocks, positions, page_size, history_lengths, metadata, c
         # (pre-size with NCP_IDX_MIN_WINDOW to adopt the cache instead).
         return None
     idx = _cold_record_index(blocks, page_size, rows, width, blocks.device)
+    # Retain at most a few non-captured states per layout key; stale warm
+    # step entries would otherwise leak device buffers forever.
+    if len(slots) >= 4:
+        for pos, old in enumerate(slots):
+            if not old.captured:
+                slots.pop(pos)
+                break
     state = _RecordIndexState(idx, [history + 1 for history in history_lengths], metadata, capturing)
     slots.append(state)
     return idx
@@ -682,6 +684,31 @@ def _rope(values: torch.Tensor, positions: torch.Tensor, inv_freq: torch.Tensor,
 
 
 class DefaultMLAProjectionImpl(MLAProjectionImpl):
+    def __init__(self):
+        self._kv_up_t_cache = None
+
+    def prepare_weights(self, weights):
+        """Refresh the optional contiguous kv_up value transpose in place."""
+        cache = self._kv_up_t_cache
+        if cache is None or cache[0] is not weights.kv_up:
+            return
+        _, heads, qk_dim, v_dim, rank, tensor = cache
+        view = weights.kv_up.view(heads, qk_dim + v_dim, rank)[:, qk_dim:]
+        tensor.copy_(view.transpose(1, 2))
+
+    def _value_weight_t(self, weights):
+        heads, qk_dim, _pos_dim, v_dim, rank = self._dims(weights)
+        view = weights.kv_up.view(heads, qk_dim + v_dim, rank)[:, qk_dim:]
+        if not _contig_weight_cache_enabled():
+            return view.transpose(1, 2)
+        cache = self._kv_up_t_cache
+        if (cache is not None and cache[0] is weights.kv_up
+                and cache[1:5] == (heads, qk_dim, v_dim, rank)):
+            return cache[5]
+        out = view.transpose(1, 2).contiguous()
+        self._kv_up_t_cache = (weights.kv_up, heads, qk_dim, v_dim, rank, out)
+        return out
+
     @staticmethod
     def _dims(weights):
         pos_dim = weights.q_pos_norm.shape[0]
@@ -869,7 +896,40 @@ class DefaultMLAProjectionImpl(MLAProjectionImpl):
         else:
             pages_flat = scales_flat = None
         capturing = stream_capturing(q_all)
-        if (_batch_page_write_admitted(capturing)
+        decode_like = (len(q_all) > 0 and len(query_lengths) > 0
+                       and len(history_lengths) == len(query_lengths)
+                       and all(count == 1 for count in query_lengths))
+        if capturing and decode_like:
+            # A captured graph must cover every capacity row: later replays
+            # can have more live rows than the capture warmup (B=3 -> cap=4)
+            # or fewer (padded replay). Write each row from the device-side
+            # fill-refreshed positions and mask padded rows (kv_seqlens == 0)
+            # with their existing values so a replay never touches block 0
+            # slot 0.
+            if metadata.kv_seqlens is None:
+                raise ValueError('Graph compact decode requires device kv_seqlens for masked cache writes.')
+            live_mask = metadata.kv_seqlens > 0
+            page_cols = torch.div(positions, page_size, rounding_mode='floor')
+            page_ids = blocks.gather(1, page_cols.unsqueeze(1)).long()
+            in_page = (positions % page_size).unsqueeze(1)
+            flat_idx = (page_ids * page_size + in_page).view(-1)
+            if pages_flat is not None:
+                old_rec = pages_flat.index_select(0, flat_idx)
+                new_rec = torch.where(live_mask.unsqueeze(1), record_all, old_rec)
+                pages_flat.index_copy_(0, flat_idx, new_rec.to(pages_flat.dtype))
+                old_sc = scales_flat.index_select(0, flat_idx)
+                new_sc = torch.where(live_mask.unsqueeze(1), scale_new, old_sc)
+                scales_flat.index_copy_(0, flat_idx, new_sc.to(scales_flat.dtype))
+            else:
+                bcols = torch.div(flat_idx, page_size, rounding_mode='floor')
+                icols = flat_idx % page_size
+                old_rec = pages[bcols, icols, 0]
+                new_rec = torch.where(live_mask.unsqueeze(1), record_all, old_rec)
+                pages[bcols, icols, 0] = new_rec
+                old_sc = scales[bcols, icols]
+                new_sc = torch.where(live_mask.unsqueeze(1), scale_new, old_sc)
+                scales[bcols, icols] = new_sc
+        elif (_batch_page_write_admitted(capturing)
                 and self._write_pages_batched(record_all, scale_new, blocks, positions, page_size,
                                               history_lengths, query_lengths, pages_flat, scales_flat,
                                               device, capturing)):
@@ -901,8 +961,7 @@ class DefaultMLAProjectionImpl(MLAProjectionImpl):
                     scales[page_ids, in_page] = scale_new.index_select(0, rows)
                 row_cursor += count
 
-        decode_all = (len(q_all) > 0 and all(count == 1 for count in query_lengths)
-                      and sum(query_lengths) == len(q_all))
+        decode_all = decode_like and (sum(query_lengths) == len(q_all) or capturing)
         if decode_all:
             if _idx_fuse_enabled():
                 # decode_b16_index_gather_fuse phaseA: per-step window table
@@ -914,7 +973,8 @@ class DefaultMLAProjectionImpl(MLAProjectionImpl):
                 # advanced-indexing fallback was captured instead; this table
                 # is exactly window-wide, which lets the batched Triton path
                 # run under capture and gives the fallback flat gathers.
-                idx = _step_window_record_index(blocks, page_size, len(history_lengths),
+                idx_rows = len(metadata.kv_seqlens) if (capturing and metadata.kv_seqlens is not None) else len(history_lengths)
+                idx = _step_window_record_index(blocks, page_size, idx_rows,
                                                 min(graph_read_window(), blocks.shape[1] * page_size),
                                                 metadata, capturing)
             else:
@@ -923,7 +983,8 @@ class DefaultMLAProjectionImpl(MLAProjectionImpl):
                 min_window = min(graph_read_window(), blocks.shape[1] * page_size) if capturing else 0
                 idx = _decode_idx_state(blocks, positions, page_size, history_lengths, metadata,
                                         capturing, min_window)
-            if (_HAS_TRITON_MLA and _triton_mla_enabled() and pages_flat is not None
+            if (_HAS_TRITON_MLA and _triton_mla_enabled() and q_all.device.type == 'npu'
+                    and pages_flat is not None
                     and scales_flat is not None and rank % 128 == 0 and pos_dim % 64 == 0
                     and max(history_lengths) + 1 <= blocks.shape[1] * page_size):
                 out = self._attend_compact_decode_triton(
@@ -1097,6 +1158,13 @@ class DefaultMLAProjectionImpl(MLAProjectionImpl):
             rec_lat = rec_lat_full[:w].unsqueeze(0)  # [1, w, rank]
             rec_pos = rec_pos_full[:w].unsqueeze(0)  # [1, w, pos_dim]
             sc_t = sc_full_t[:, :w].unsqueeze(0)  # [1, heads, w]
+            valid_c = pos[:w].unsqueeze(0) <= tok_last[t0:t1].unsqueeze(1)  # [bt, w]
+            # Zero masked lanes before the matmuls so uninitialised NaN/Inf
+            # cache rows cannot turn 0 * value into NaN through softmax
+            # (anti-causal future-slot isolation).
+            rec_lat = torch.where(valid_c.unsqueeze(-1), rec_lat, torch.zeros_like(rec_lat))
+            rec_pos = torch.where(valid_c.unsqueeze(-1), rec_pos, torch.zeros_like(rec_pos))
+            sc_t = torch.where(valid_c.unsqueeze(1), sc_t, torch.zeros_like(sc_t))
             scores = torch.matmul(qa_lat[t0:t1], rec_lat.transpose(1, 2)) * sc_t
             scores = scores + torch.matmul(qa_pos[t0:t1], rec_pos.transpose(1, 2))
             scores = scores * scale_factor
@@ -1106,9 +1174,11 @@ class DefaultMLAProjectionImpl(MLAProjectionImpl):
                 else:
                     scores = scores.masked_fill(invalid_full[t0:t1, :w].unsqueeze(1), float('-inf'))
             else:
-                valid_c = pos[:w].unsqueeze(0) <= tok_last[t0:t1].unsqueeze(1)  # [bt, w]
                 scores = scores.masked_fill(~valid_c.unsqueeze(1), float('-inf'))
             probs = torch.softmax(scores, dim=-1)
+            # Ensure exactly-zero weights on masked lanes even if a stale row
+            # carried non-finite values through the score tensor.
+            probs = torch.where(valid_c.unsqueeze(1), probs, torch.zeros_like(probs))
             if hostcut:
                 value_in[t0:t1] = torch.matmul(probs, rec_lat)
             else:
@@ -1144,8 +1214,13 @@ class DefaultMLAProjectionImpl(MLAProjectionImpl):
         same captured kernels replay every step. Returns None to fall back to
         the original paths whenever a precondition is not met (this includes
         capture without a wide-enough record-index cache)."""
-        rows = len(history_lengths)
-        if kv_seqlens is None or len(kv_seqlens) != rows:
+        if kv_seqlens is None:
+            return None
+        # During capture kv_seqlens is the padded graph capacity while
+        # history_lengths stays the live-row tuple; use the padded capacity so
+        # non-full buckets (B < cap) actually enter the batched Triton MLA path.
+        rows = len(kv_seqlens) if capturing else len(history_lengths)
+        if not capturing and len(kv_seqlens) != rows:
             return None
         cap = blocks.shape[1] * page_size
         if capturing:
@@ -1167,14 +1242,14 @@ class DefaultMLAProjectionImpl(MLAProjectionImpl):
             # second record gather). Same pre-op bf16 quantization contract
             # and same PV bmm; non-causal decode only.
             gain = weights.k_content_norm
-            value_weight_t = _vw_t(weights.kv_up.view(heads, qk_dim + v_dim, rank)[:, qk_dim:])
+            value_weight_t = self._value_weight_t(weights)
             out = _fused_decode_fn(
                 q_all, gain, content_key_weight, value_weight_t, idx.contiguous(), pages_flat,
                 scales_flat, tokend, window, total_dim ** -0.5, rank, qk_dim, v_dim, heads, dtype)
             live = (kv_seqlens > 0).unsqueeze(-1).unsqueeze(-1)
             return torch.where(live, out, torch.zeros_like(out))
         gain = weights.k_content_norm
-        value_weight_t = _vw_t(weights.kv_up.view(heads, qk_dim + v_dim, rank)[:, qk_dim:])
+        value_weight_t = self._value_weight_t(weights)
         _hi_v = _headinner_enabled() if _HAS_HEADINNER else 0
         if _hi_v:
             # E3b head-inner decode attention: record tile loaded/converted
@@ -1234,7 +1309,7 @@ class DefaultMLAProjectionImpl(MLAProjectionImpl):
                                                      pages_flat=pages_flat, scales_flat=scales_flat)
         gain = weights.k_content_norm
         gain_row = gain.unsqueeze(0)
-        value_weight_t = _vw_t(weights.kv_up.view(heads, qk_dim + v_dim, rank)[:, qk_dim:])
+        value_weight_t = self._value_weight_t(weights)
         key_weight = content_key_weight
         scale_factor = total_dim ** -0.5
         rows = []
@@ -1304,7 +1379,7 @@ class DefaultMLAProjectionImpl(MLAProjectionImpl):
         reduction-order drift vs eager is bounded by the graph-mode precision
         policy (free-run token alignment + margin analysis, not bit-exact)."""
         gain_row = weights.k_content_norm.unsqueeze(0)
-        value_weight_t = _vw_t(weights.kv_up.view(heads, qk_dim + v_dim, rank)[:, qk_dim:])
+        value_weight_t = self._value_weight_t(weights)
         key_weight = content_key_weight
         scale_factor = total_dim ** -0.5
         # The gathered columns must stay inside the captured page table;
@@ -1327,6 +1402,10 @@ class DefaultMLAProjectionImpl(MLAProjectionImpl):
                 page_ids = blocks[row, page_cols].long()
                 rec = pages[page_ids, in_page, 0].float()
                 sc = scales[page_ids, in_page].float()
+            # Masked lanes may point at uninitialised cache slots; zero them
+            # before the matmuls so 0 * NaN cannot leak through softmax.
+            rec = torch.where(live.unsqueeze(-1), rec, torch.zeros_like(rec))
+            sc = torch.where(live.unsqueeze(-1), sc, torch.zeros_like(sc))
             q_row = q_all[row]
             q_content = q_row[:, :qk_dim]
             q_pos = q_row[:, qk_dim:]

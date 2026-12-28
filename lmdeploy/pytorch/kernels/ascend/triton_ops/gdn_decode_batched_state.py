@@ -238,12 +238,22 @@ def gdn_decode_batched_state_update(recurrent_state: torch.Tensor,
     """
     rows = idx.shape[0]
     assert recurrent_state.is_contiguous() and conv_state.is_contiguous()
+    assert recurrent_state.dtype in (torch.bfloat16, torch.float32), \
+        'batched state kernel requires a bf16 or fp32 recurrent bank'
+    assert conv_state.dtype == torch.bfloat16, 'batched state kernel requires a bf16 conv bank'
     assert raw.is_contiguous() and raw.dtype == torch.bfloat16
+    assert conv_weight_t_f32.dtype == torch.float32 and conv_weight_t_f32.is_contiguous()
+    assert g_t.dtype == torch.float32 and beta_t.dtype == torch.float32
     assert conv_state.shape[-1] == 3, 'batched state kernel assumes conv len 3'
     _, h, v, k = recurrent_state.shape
     assert k == kd and v == vd and v == k, 'square head dims required'
     assert h == nv and nv % nk == 0
-    assert 0 < bv <= v and v % bv == 0, 'bv must divide value head dim'
+    assert k & (k - 1) == 0, 'head dim must be a power of two for triton arange'
+    if bv <= 0 or bv > v or v % bv != 0:
+        bv = min(max(1, triton.next_power_of_2(v)), 128)
+        while bv > 1 and v % bv != 0:
+            bv //= 2
+    assert 0 < bv <= v and v % bv == 0 and bv & (bv - 1) == 0, 'invalid BV'
     channels = raw.shape[1]
     assert channels == conv_state.shape[1] == 2 * nk * k + h * v
     assert core_rows.is_contiguous() and core_rows.dtype == torch.bfloat16

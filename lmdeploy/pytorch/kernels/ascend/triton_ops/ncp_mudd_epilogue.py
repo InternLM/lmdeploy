@@ -38,14 +38,7 @@ def mudd_self_epilogue_kernel(
     base_ptr,
     gain_ptr,
     inv_ptr,
-    o0_ptr,
-    o1_ptr,
-    o2_ptr,
-    o3_ptr,
-    o4_ptr,
-    o5_ptr,
-    o6_ptr,
-    o7_ptr,
+    out_ptr,
     rows,
     R,
     width,
@@ -54,7 +47,13 @@ def mudd_self_epilogue_kernel(
     BLOCK_D: tl.constexpr,
     HAS_INV: tl.constexpr,
 ):
-    """out_r[row, :] = bf16(base[row, :] + ((mixed[row, r, :]*inv) * gain[r, :]))."""
+    """out[r, row, :] = bf16(base[row, :] + ((mixed[row, r, :]*inv) * gain[r, :])).
+
+    ``out`` is one contiguous [R, rows, width] bf16 buffer; every role writes
+    its own slice at (r * rows + row) * width + d.  No runtime pointer
+    selection/merging across roles or output arguments (triton_ascend 3.2.2
+    crashes on merged pointer sources).
+    """
     pid_d = tl.program_id(0)
     row = tl.program_id(1)
     r = tl.program_id(2)
@@ -68,46 +67,17 @@ def mudd_self_epilogue_kernel(
     upd = acc * gain.to(tl.float32)
     base = tl.load(base_ptr + row * width + d, mask=dmask, other=0.0).to(tl.float32)
     out = base + upd
-    if r == 0:
-        ptr = o0_ptr
-    elif r == 1:
-        ptr = o1_ptr
-    elif r == 2:
-        ptr = o2_ptr
-    elif r == 3:
-        ptr = o3_ptr
-    elif r == 4:
-        ptr = o4_ptr
-    elif r == 5:
-        ptr = o5_ptr
-    elif r == 6:
-        ptr = o6_ptr
-    else:
-        ptr = o7_ptr
-    tl.store(ptr + row * width + d, out.to(tl.bfloat16), mask=dmask)
+    out_off = (r * rows + row) * width + d
+    tl.store(out_ptr + out_off, out.to(tl.bfloat16), mask=dmask)
 
 
 @triton.jit(do_not_specialize=['rows', 'R', 'width', 'stride_t', 'stride_r'])
 def mudd_cross_epilogue_kernel(
     mixed_ptr,
-    b0_ptr,
-    b1_ptr,
-    b2_ptr,
-    b3_ptr,
-    b4_ptr,
-    b5_ptr,
-    b6_ptr,
-    b7_ptr,
+    base_ptr,
     gain_ptr,
     gate_ptr,
-    o0_ptr,
-    o1_ptr,
-    o2_ptr,
-    o3_ptr,
-    o4_ptr,
-    o5_ptr,
-    o6_ptr,
-    o7_ptr,
+    out_ptr,
     rows,
     R,
     width,
@@ -115,7 +85,11 @@ def mudd_cross_epilogue_kernel(
     stride_r,
     BLOCK_D: tl.constexpr,
 ):
-    """out_r[row, :] = bf16(base_r[row, :] + gate[r] * (mixed[row, r, :] * gain[r, :]))."""
+    """out[r, row, :] = bf16(base[r, row, :] + gate[r] * (mixed[row, r, :] * gain[r, :])).
+
+    ``base`` and ``out`` are contiguous [R, rows, width] tensors (the caller
+    stacks the role bases once), so no runtime pointer merge is emitted.
+    """
     pid_d = tl.program_id(0)
     row = tl.program_id(1)
     r = tl.program_id(2)
@@ -126,34 +100,10 @@ def mudd_cross_epilogue_kernel(
     upd = mixed * gain.to(tl.float32)
     gate = tl.load(gate_ptr + r)
     upd = gate.to(tl.float32) * upd
-    if r == 0:
-        bptr = b0_ptr
-        optr = o0_ptr
-    elif r == 1:
-        bptr = b1_ptr
-        optr = o1_ptr
-    elif r == 2:
-        bptr = b2_ptr
-        optr = o2_ptr
-    elif r == 3:
-        bptr = b3_ptr
-        optr = o3_ptr
-    elif r == 4:
-        bptr = b4_ptr
-        optr = o4_ptr
-    elif r == 5:
-        bptr = b5_ptr
-        optr = o5_ptr
-    elif r == 6:
-        bptr = b6_ptr
-        optr = o6_ptr
-    else:
-        bptr = b7_ptr
-        optr = o7_ptr
-
-    base = tl.load(bptr + row * width + d, mask=dmask, other=0.0).to(tl.float32)
+    out_off = (r * rows + row) * width + d
+    base = tl.load(base_ptr + out_off, mask=dmask, other=0.0).to(tl.float32)
     out = base + upd
-    tl.store(optr + row * width + d, out.to(tl.bfloat16), mask=dmask)
+    tl.store(out_ptr + out_off, out.to(tl.bfloat16), mask=dmask)
 
 
 def _block_d(width: int) -> int:
@@ -168,27 +118,47 @@ def _contig_rows(x: torch.Tensor, width: int) -> torch.Tensor:
 def fused_self_mudd_epilogue(mixed: torch.Tensor, base: torch.Tensor, gain: torch.Tensor, inv=None):
     """R bf16 [rows, D] outputs from fp32 mixed ([rows, R, D] or [rows, D]),
     fp32 base [rows, D], fp32 gain [R, D] and optional fp32 inv [rows, R]."""
-    width = base.shape[-1]
-    rows = base.numel() // width
-    R = gain.shape[0]
-    if R > MAX_EPILOGUE_ROLES.value:
+    if base.ndim < 1 or base.shape[-1] <= 0 or gain.ndim != 2:
         return None
-    if mixed.ndim >= 2 and mixed.ndim <= 3 and mixed.shape[-1] == width and mixed.shape[-2] == R:
-        # [rows, R, width]: row stride is stride(0), role stride is stride(1).
-        stride_t, stride_r = (mixed.stride(0), mixed.stride(1)) if mixed.ndim == 3 else (mixed.stride(0), 0)
-        if mixed.ndim == 2 and R != 1:
+    width = base.shape[-1]
+    if gain.shape[1] != width:
+        return None
+    R = gain.shape[0]
+    if R < 1 or R > MAX_EPILOGUE_ROLES.value:
+        return None
+    rows = base.numel() // width
+    if base.numel() != rows * width:
+        return None
+    if rows == 0:
+        return None
+    # Validate geometry before compacting; reject a 2D mix with R != 1
+    # (mixed.shape[-2] would otherwise be the row count, not R).
+    if mixed.ndim == 2:
+        if R != 1 or mixed.shape != (rows, width):
+            return None
+    elif mixed.ndim == 3:
+        if tuple(mixed.shape) != (rows, R, width):
             return None
     else:
         return None
+    # Extract strides only AFTER compacting non-contiguous inputs.
     if not mixed.is_contiguous():
         mixed = mixed.contiguous()
-    if base.numel() != rows * width or not base.is_contiguous():
+    if mixed.ndim == 3:
+        stride_t, stride_r = mixed.stride(0), mixed.stride(1)
+    else:
+        stride_t, stride_r = mixed.stride(0), 0
+    if not base.is_contiguous():
         return None
     base = base.reshape(rows, width)
-    if inv is not None and (inv.ndim != 2 or inv.shape != (rows, R) or not inv.is_contiguous()):
-        return None
-    outs = [torch.empty((rows, width), dtype=torch.bfloat16, device=base.device) for _ in range(R)]
-    dummies = [outs[0]] * (MAX_EPILOGUE_ROLES.value - R)
+    if not gain.is_contiguous():
+        gain = gain.contiguous()
+    if inv is not None:
+        if inv.ndim != 2 or tuple(inv.shape) != (rows, R):
+            return None
+        if not inv.is_contiguous():
+            inv = inv.contiguous()
+    out = torch.empty((R, rows, width), dtype=torch.bfloat16, device=base.device)
     block_d = _block_d(width)
     grid = (triton.cdiv(width, block_d), rows, R)
     mudd_self_epilogue_kernel[grid](
@@ -196,8 +166,7 @@ def fused_self_mudd_epilogue(mixed: torch.Tensor, base: torch.Tensor, gain: torc
         base,
         gain,
         inv if inv is not None else gain,
-        *outs,
-        *dummies,
+        out,
         rows,
         R,
         width,
@@ -207,36 +176,46 @@ def fused_self_mudd_epilogue(mixed: torch.Tensor, base: torch.Tensor, gain: torc
         HAS_INV=inv is not None,
         num_warps=4,
     )
-    return tuple(outs)
+    return tuple(out[r] for r in range(R))
 
 
 def fused_cross_mudd_epilogue(mixed: torch.Tensor, bases: list[torch.Tensor], gain: torch.Tensor,
                               gate: torch.Tensor):
     """R bf16 outputs shaped like ``bases`` from fp32 mixed [rows, R, D], bf16
     bases (one per role), fp32 gain [R, D] and fp32 gate [R]."""
-    width = mixed.shape[-1]
-    R = gain.shape[0]
-    if R > MAX_EPILOGUE_ROLES.value or R < 2 or mixed.ndim != 3:
+    if mixed.ndim != 3 or gain.ndim != 2:
         return None
-    rows = mixed.shape[0]
+    width = mixed.shape[-1]
+    rows, R, m_width = tuple(mixed.shape)
+    if m_width != width or width <= 0 or rows == 0:
+        return None
+    if gain.shape != (R, width) or R < 2 or R > MAX_EPILOGUE_ROLES.value:
+        return None
+    if not isinstance(bases, (list, tuple)) or len(bases) != R:
+        return None
+    if gate.ndim != 1 or gate.shape[0] != R:
+        return None
     if not mixed.is_contiguous():
         mixed = mixed.contiguous()
-    bases = [_contig_rows(b, width) for b in bases]
-    if any(b.shape != (rows, width) for b in bases):
+    rows_bases = [_contig_rows(b, width) for b in bases]
+    if any(b.shape != (rows, width) for b in rows_bases):
         return None
-    outs = [torch.empty(bases[r].shape, dtype=torch.bfloat16, device=mixed.device) for r in range(R)]
-    pad = [bases[0]] * (MAX_EPILOGUE_ROLES.value - R)
-    opad = [outs[0]] * (MAX_EPILOGUE_ROLES.value - R)
+    if not gain.is_contiguous():
+        gain = gain.contiguous()
+    if not gate.is_contiguous():
+        gate = gate.contiguous()
+    # One contiguous [R, rows, width] base buffer avoids runtime pointer
+    # merging across role arguments inside the kernel.
+    base = torch.stack(rows_bases, dim=0)
+    out = torch.empty((R, rows, width), dtype=torch.bfloat16, device=mixed.device)
     block_d = _block_d(width)
     grid = (triton.cdiv(width, block_d), rows, R)
     mudd_cross_epilogue_kernel[grid](
         mixed,
-        *bases,
-        *pad,
+        base,
         gain,
         gate,
-        *outs,
-        *opad,
+        out,
         rows,
         R,
         width,
@@ -245,4 +224,4 @@ def fused_cross_mudd_epilogue(mixed: torch.Tensor, bases: list[torch.Tensor], ga
         BLOCK_D=block_d,
         num_warps=4,
     )
-    return tuple(o.reshape(bases[r].shape) for r, o in enumerate(outs))
+    return tuple(out[r].reshape(bases[r].shape) for r in range(R))

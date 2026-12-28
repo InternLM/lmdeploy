@@ -46,6 +46,7 @@ def pool_source_kernel(
     fp32 accumulation in i order 0..3 (matches eager sum(dim=1) on 4 elems)."""
     pid_d = tl.program_id(0)
     pid_r = tl.program_id(1)
+    pid_r64 = pid_r.to(tl.int64)
     d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
     dmask = d < width
     acc = tl.zeros((BLOCK_D, ), dtype=tl.float32)
@@ -53,19 +54,19 @@ def pool_source_kernel(
         idx = tl.load(rows_ptr + pid_r * CARRY_T + i)
         if idx >= 0:
             ii = tl.maximum(idx, 0)
-            v = tl.load(values_ptr + ii * v_stride + d, mask=dmask, other=0.0)
+            v = tl.load(values_ptr + ii.to(tl.int64) * v_stride + d, mask=dmask, other=0.0)
         else:
             ci = -idx - 1
             ci = tl.minimum(ci, 2)  # eager hardcodes clamp(0, 2)
             ci = tl.minimum(ci, CARRY_T - 1)
             ci = tl.maximum(ci, 0)
-            slot = tl.load(slots_ptr + pid_r)
-            v = tl.load(carry_ptr + slot * c_slot_stride + ci * c_tail_stride + d,
+            slot = tl.load(slots_ptr + pid_r).to(tl.int64)
+            v = tl.load(carry_ptr + slot * c_slot_stride + ci.to(tl.int64) * c_tail_stride + d,
                         mask=dmask,
                         other=0.0)
         acc += v.to(tl.float32)
     out = (acc * 0.25).to(out_ptr.dtype.element_ty)
-    tl.store(out_ptr + pid_r * width + d, out, mask=dmask)
+    tl.store(out_ptr + pid_r64 * width + d, out, mask=dmask)
 
 
 @triton.jit(do_not_specialize=['count', 'width', 'v_stride', 'c_slot_stride', 'c_tail_stride'])
@@ -94,12 +95,13 @@ def update_carry_kernel(
     pid_r = tl.program_id(1)
     d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
     dmask = d < width
-    slot = tl.load(carry_slots_ptr + pid_r)
+    pid_r64 = pid_r.to(tl.int64)
+    slot = tl.load(carry_slots_ptr + pid_r).to(tl.int64)
     if slot != 0:
         for t in tl.static_range(CARRY_T):
             row = tl.load(carry_rows_ptr + pid_r * CARRY_T + t)
             if row >= 0:
-                v = tl.load(values_ptr + row * v_stride + d, mask=dmask, other=0.0)
+                v = tl.load(values_ptr + row.to(tl.int64) * v_stride + d, mask=dmask, other=0.0)
                 tl.store(carry_ptr + slot * c_slot_stride + t * c_tail_stride + d,
                          v,
                          mask=dmask)
@@ -129,16 +131,17 @@ def align_source_kernel(
     pid_r = tl.program_id(1)
     d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
     dmask = d < width
+    pid_r64 = pid_r.to(tl.int64)
     c = tl.load(choices_ptr + pid_r)
     if c >= 0:
         cc = tl.maximum(c, 0)
-        v = tl.load(values_ptr + cc * v_stride + d, mask=dmask, other=0.0)
+        v = tl.load(values_ptr + cc.to(tl.int64) * v_stride + d, mask=dmask, other=0.0)
     else:
         li = -c - 1
         li = tl.minimum(li, LATEST_S - 1)
         li = tl.maximum(li, 0)
-        v = tl.load(latest_ptr + li * l_stride + d, mask=dmask, other=0.0)
-    tl.store(out_ptr + pid_r * width + d, v, mask=dmask)
+        v = tl.load(latest_ptr + li.to(tl.int64) * l_stride + d, mask=dmask, other=0.0)
+    tl.store(out_ptr + pid_r64 * width + d, v, mask=dmask)
 
 
 @triton.jit(do_not_specialize=['count', 'width', 'v_stride', 'l_stride'])
@@ -159,11 +162,12 @@ def update_latest_kernel(
     pid_r = tl.program_id(1)
     d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
     dmask = d < width
-    slot = tl.load(slots_ptr + pid_r)
+    pid_r64 = pid_r.to(tl.int64)
+    slot = tl.load(slots_ptr + pid_r).to(tl.int64)
     if slot != 0:
         row = tl.load(last_rows_ptr + pid_r)
         row = tl.maximum(row, 0)
-        v = tl.load(values_ptr + row * v_stride + d, mask=dmask, other=0.0)
+        v = tl.load(values_ptr + row.to(tl.int64) * v_stride + d, mask=dmask, other=0.0)
         tl.store(latest_ptr + slot * l_stride + d, v, mask=dmask)
 
 

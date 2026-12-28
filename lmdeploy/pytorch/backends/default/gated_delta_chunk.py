@@ -7,6 +7,8 @@ materialization boundaries as the CUDA chunked/recurrent kernels.
 import os
 
 import torch
+
+from lmdeploy.pytorch import envs as _envs
 from torch.nn import functional as F
 
 try:
@@ -19,7 +21,7 @@ except ImportError:
 # E2b: chunked (BT=64) pure-torch rewrite of the prefill branch (count > 1).
 # Default on after gateB golden PASS (2026-12-18, near-tie margin verdict);
 # ``NCP_GDN_CHUNK_PREFILL=0`` opts out to the per-token eager path.
-_CHUNK_PREFILL_ENABLED = os.environ.get('NCP_GDN_CHUNK_PREFILL', '1') != '0'
+_CHUNK_PREFILL_ENABLED = _envs.ncp_gdn_chunk_prefill
 
 # prefill_chunk_recurrent_launch_cut (round 20261221_181226): batch the
 # per-request chunked prefills of one forward into a single chunk loop with
@@ -30,7 +32,7 @@ _CHUNK_PREFILL_ENABLED = os.environ.get('NCP_GDN_CHUNK_PREFILL', '1') != '0'
 # eager on Ascend, so host dispatch (~6.6us/op, 4236 ops per b4 layer-forward
 # measured) is the dominant term. ``NCP_GDN_CHUNK_BATCHED=0`` restores the
 # per-request loop.
-_CHUNK_PREFILL_BATCHED = os.environ.get('NCP_GDN_CHUNK_BATCHED', '1') != '0'
+_CHUNK_PREFILL_BATCHED = _envs.ncp_gdn_chunk_batched
 
 # fla_npu.ops.ascendc prefill branch (round 20261222_080706): on the prefill
 # (count > 1) path, replace the pure-torch chunked recurrent with the A3
@@ -45,12 +47,12 @@ _CHUNK_PREFILL_BATCHED = os.environ.get('NCP_GDN_CHUNK_BATCHED', '1') != '0'
 # (cu_seqlens + chunk_indices paired, chunk_indices the host-flattened
 # (seq, chunk) pair list) both o and final_state are written correctly
 # (card5 probe_chunk_full2.py: o maxabs 2.0e-4..4.0e-4 vs fp32 reference).
-_FLA_NPU_PREFILL_ENABLED = os.environ.get('NCP_GDN_FLA_NPU', '1') == '1'
+_FLA_NPU_PREFILL_ENABLED = _envs.ncp_gdn_fla_npu
 # Host-cut candidate (20261223_112111, default ON since 2026-12-23 card0 gate
 # keep): cache the constant zero-centered output-norm gain
 # ``weight.float() + 1.0`` per layer impl (identity+source-version keyed;
 # works under torch.inference_mode(); bit-exact, gate parity proven).
-_HOSTCUT_ENABLED = os.environ.get('NCP_MUDD_HOSTCUT', '1') == '1'
+_HOSTCUT_ENABLED = _envs.ncp_mudd_hostcut
 # Cast-elimination candidate (it166, ``prefill_b1_gdn_cast_cache``, default
 # OFF): prefill b1 is host-bound (site_attr_v3: 576 aten::to in GDN, 8.5ms
 # CPU + 4.6ms device InplaceCopy) and the per-forward GDN cast chain is
@@ -64,7 +66,7 @@ _HOSTCUT_ENABLED = os.environ.get('NCP_MUDD_HOSTCUT', '1') == '1'
 # weight-derived caching is added here (already covered by
 # ``_f32_weights`` / ``_out_norm_gain_cache``); per-step input/state-derived
 # casts are intentionally NOT cached.
-_CAST_ELIM_ENABLED = os.environ.get('NCP_GDN_CAST_CACHE', '0') == '1'
+_CAST_ELIM_ENABLED = _envs.ncp_gdn_cast_cache
 # prefill_b1_inplacecopy_fusion (round 20261223_094050 keep_candidate): single
 # strided copy-casts replace .to(bf16)+contiguous staging pairs, an fp32
 # ``ext_f`` replaces the bf16 ext + per-tap float casts. Bit-exact; gated for
@@ -74,7 +76,7 @@ _CAST_ELIM_ENABLED = os.environ.get('NCP_GDN_CAST_CACHE', '0') == '1'
 # under the 70% line (178.57). Evidence:
 # runs/perf/prefillb1_abab_ipcopy_card0_verdict.json. NCP_INPLACECOPY_FUSION=0
 # restores the pre-fusion staging path.
-_INPLACE_FUSION_ENABLED = os.environ.get('NCP_INPLACECOPY_FUSION', '1') == '1'
+_INPLACE_FUSION_ENABLED = _envs.ncp_inplacecopy_fusion
 try:
     from fla_npu.ops.ascendc import (
         npu_chunk_gated_delta_rule_fwd as _fla_chunk_fwd,
@@ -83,8 +85,35 @@ except ImportError:  # pragma: no cover - fla_npu not installed
     _fla_chunk_fwd = None
 
 
+_FLA_NPU_SUPPORTED_HEAD_DIMS = (64, 128)
+
+
 def _fla_npu_available():
     return _FLA_NPU_PREFILL_ENABLED and _fla_chunk_fwd is not None
+
+
+def _fla_npu_supported(query, key, value, out_dtype=None):
+    """Geometry/dtype guard for the Ascend-C chunked-GDN op.
+
+    The op rejects tiny test geometries (KD=VD=4 -> aclnn workspace error) and
+    only supports bf16 outputs; fall back cleanly to ``_chunked_recurrent``.
+    ``fla_npu.ops.ascendc`` is an optional third-party package whose kernel
+    numerics/geometry support can drift across releases; the guard is the
+    compatibility boundary, and any change to the pinned package must be
+    re-gated by the golden/precision suite rather than assumed bit-identical.
+    """
+    if not _fla_npu_available() or out_dtype != torch.bfloat16:
+        return False
+    if key.ndim < 3 or value.ndim < 3 or query.ndim < 3:
+        return False
+    kd, vd = key.shape[-1], value.shape[-1]
+    if kd != vd or kd not in _FLA_NPU_SUPPORTED_HEAD_DIMS:
+        return False
+    if query.shape[-1] != kd:
+        return False
+    if key.shape[-2] != query.shape[-2] or value.shape[-2] != key.shape[-2]:
+        return False
+    return True
 
 
 # Chunk-diagonal masks are constant per (BT, device); build once.
@@ -117,14 +146,14 @@ from .graph_utils import stream_capturing
 # minimal no-mask gather variants; existing pool_source kernel works), so the
 # default is OFF and the aclnn chain stays the live path until debugged.
 # ``NCP_GDN_STATE_TRITON=1`` re-enables the fused path (graph mode only).
-_STATE_IO_TRITON_ENABLED = os.environ.get('NCP_GDN_STATE_TRITON', '1') == '1'
+_STATE_IO_TRITON_ENABLED = _envs.ncp_gdn_state_triton
 # 2026-12-26: default restored to the fused fast path after precision hardening.
 # gdn_decode_batched_state conv taps now accumulate pairwise like torch
 # `.sum(-1)` (fixing a 1-ulp conv-order drift that flipped LeetCode ::32/::60);
 # 4-card LeetCode: 35/180 (-0.56pp <1pp), 82.5s vs baseline 87.9s.
 # Set NCP_GDN_RECURRENT_MATH_TRITON=0 for the generic torch-math fallback
 # (keeps bit-exact state_io gather/scatter; 35/180 but ~112s on LeetCode).
-_RECURRENT_MATH_TRITON = os.environ.get('NCP_GDN_RECURRENT_MATH_TRITON', '1') == '1'
+_RECURRENT_MATH_TRITON = _envs.ncp_gdn_recurrent_math_triton
 try:
     from ...kernels.ascend.triton_ops.gdn_state_io import (
         gather_masked_rows as _gather_masked_rows,
@@ -143,7 +172,7 @@ except ImportError:  # pragma: no cover - non-NPU / no-triton environments
 
 # b32_bundled_tail_cleanup_20261226: skip the dead GtScalar+Clip mask
 # kernels on the fused batched decode fast path (slots are contractually >=0).
-_BUNDLED_TAIL = os.environ.get('NCP_BUNDLED_TAIL', '1') == '1'
+_BUNDLED_TAIL = _envs.ncp_bundled_tail
 
 
 def _state_io_triton_enabled():
@@ -157,7 +186,7 @@ def _state_io_triton_enabled():
 # math kernel (in-kernel upcast, values identical), ``core_rows.copy_``
 # replaced by a single cast, and the conv+silu+unit_l2+GVA front-end fused
 # into one triton kernel. Default OFF; ``NCP_GDN_DECODE_SMALL_OP=1`` enables.
-_DECODE_SMALL_OP = os.environ.get('NCP_GDN_DECODE_SMALL_OP', '0') == '1'
+_DECODE_SMALL_OP = _envs.ncp_gdn_decode_small_op
 try:
     from ...kernels.ascend.triton_ops.gdn_decode_frontend import (
         gdn_conv_silu_norm as _gdn_conv_silu_norm,
@@ -179,7 +208,7 @@ def _small_op_enabled():
 # cast per GDN layer. Default OFF; ``NCP_GDN_BATCHED_STATE_KERNEL=1`` enables.
 # Numerics: same rounding boundaries as the triton state-io branch; state
 # math reduction order differs at ~1e-6 relative fp32 (declared tolerance).
-_BATCHED_STATE_KERNEL = os.environ.get('NCP_GDN_BATCHED_STATE_KERNEL', '1') == '1'
+_BATCHED_STATE_KERNEL = _envs.ncp_gdn_batched_state_kernel
 try:
     from ...kernels.ascend.triton_ops.gdn_decode_batched_state import (
         gdn_decode_batched_state_update as _gdn_decode_batched_state_update,
@@ -239,6 +268,17 @@ def _unit_lower_inv(A: torch.Tensor) -> torch.Tensor:
     return X.reshape(*lead, L, L)
 
 
+def _refresh_f32(value, cache):
+    if value is None:
+        return None
+    target = value.detach().to(dtype=torch.float32)
+    if (isinstance(cache, torch.Tensor) and cache.shape == target.shape
+            and cache.dtype == torch.float32 and cache.device == target.device):
+        cache.copy_(target)
+        return cache
+    return target.to(dtype=torch.float32, copy=True)
+
+
 class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
     def __init__(self, spec):
         self.spec = spec
@@ -247,49 +287,49 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         self.split_sizes = (self.key_width, self.key_width, self.value_width, self.value_width,
                             spec.num_value_heads, spec.num_value_heads)
         # small-op round: fp32 precache of the static weight-derived tensors
-        # (see ``_f32_weights``). One entry per impl (== per layer).
+        # (see ``_f32_weights``). One entry per impl (== per layer), refreshed
+        # in place by ``prepare_weights`` on every weight reload.
         self._f32_weights_cache = None
-        self._out_norm_gain_cache = None
+        self._out_norm_gain_f32 = None
+
+    def prepare_weights(self, weights):
+        conv_src = weights.convolution.detach().to(dtype=torch.float32)
+        dt_src = weights.dt_bias.detach().to(dtype=torch.float32)
+        if weights.neg_exp_a_log is not None:
+            neg_src = weights.neg_exp_a_log.detach().to(dtype=torch.float32)
+        else:
+            neg_src = -weights.a_log.detach().to(dtype=torch.float32).exp()
+        cached = self._f32_weights_cache
+        if (cached is not None and cached[1].shape == conv_src.shape
+                and cached[2].shape == dt_src.shape and cached[3].shape == neg_src.shape
+                and cached[1].device == conv_src.device):
+            conv_f32, dt_f32, neg_f32, conv_t = cached[1], cached[2], cached[3], cached[4]
+            conv_f32.copy_(conv_src)
+            dt_f32.copy_(dt_src)
+            neg_f32.copy_(neg_src)
+            conv_t.copy_(conv_f32.t())
+        else:
+            conv_f32 = conv_src.to(dtype=torch.float32, copy=True)
+            dt_f32 = dt_src.to(dtype=torch.float32, copy=True)
+            neg_f32 = neg_src.to(dtype=torch.float32, copy=True)
+            conv_t = conv_f32.t().contiguous()
+        self._f32_weights_cache = ('prepared', conv_f32, dt_f32, neg_f32, conv_t)
+        # Preserve the eager fp32 add order: src.float() + 1.0.
+        self._out_norm_gain_f32 = _refresh_f32(
+            weights.output_norm.detach().float() + 1.0, self._out_norm_gain_f32)
 
     def _f32_weights(self, weights):
-        """Precompute/cache the fp32 conv_weight / dt_bias / neg_exp_a_log.
+        """Return prepared fp32 conv_weight / dt_bias / neg_exp_a_log.
 
-        Saves 3-4 small cast kernels per layer per forward. The cache is
-        keyed on (data_ptr, _version) of the borrowed source tensors (the
-        model passes a fresh ``GatedDeltaChunkWeights`` wrapper and a fresh
-        ``conv1d.weight.squeeze(1)`` view every forward, but the storage is
-        static); any ptr/version change rebuilds the fp32 tensors, so a
-        weight reload/refresh invalidates it. Values are the identical
-        ``.float()`` casts the eager path computed inline.
+        Caches are refreshed explicitly by ``prepare_weights`` after every
+        weight load/reload; no ``_version``/``data_ptr`` heuristics (stale
+        under ``inference_mode``/``param.data.copy_``).
         """
-        conv, dt_bias = weights.convolution, weights.dt_bias
-        neg = weights.neg_exp_a_log
-        a_log = weights.a_log
-
-        def _ptr_ver(t):
-            try:
-                return (t.data_ptr(), t._version)
-            except RuntimeError:
-                # Inference-mode tensors do not track version counters.
-                # They are created under torch.inference_mode() and never
-                # mutated in place here, so data_ptr alone detects a
-                # weight reload/refresh (new storage -> new pointer).
-                return (t.data_ptr(), -1)
-
-        key = _ptr_ver(conv) + _ptr_ver(dt_bias) + (
-            _ptr_ver(a_log) if neg is None else (0, 0),
-            _ptr_ver(neg) if neg is not None else (0, 0))
         cached = self._f32_weights_cache
-        if cached is not None and cached[0] == key:
-            return cached[1], cached[2], cached[3]
-        neg_f32 = neg.float() if neg is not None else -a_log.float().exp()
-        conv_f32 = conv.float()
-        # [4, C] transposed copy for the fused front-end kernel (contiguous
-        # unit-stride weight loads). One small kernel per weight refresh,
-        # amortized by this cache.
-        entry = (key, conv_f32, dt_bias.float(), neg_f32, conv_f32.t().contiguous())
-        self._f32_weights_cache = entry
-        return entry[1], entry[2], entry[3]
+        if cached is None:
+            self.prepare_weights(weights)
+            cached = self._f32_weights_cache
+        return cached[1], cached[2], cached[3]
 
     def _project(self, q, k, v, weights):
         sides = weights.projection.split(self.split_sizes, dim=0)
@@ -304,17 +344,8 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
     def _finish(self, core, z, weights):
         dtype = core.dtype
         values = core.float()
-        if _HOSTCUT_ENABLED:
-            src = weights.output_norm
-            ver = -1 if src.is_inference() else src._version
-            cache = self._out_norm_gain_cache
-            if cache is not None and cache[0] is src and cache[1] == ver:
-                gain = cache[2]
-            else:
-                gain = src.float() + 1.0
-                self._out_norm_gain_cache = (src, ver, gain)
-        else:
-            gain = weights.output_norm.float() + 1.0
+        gain = (self._out_norm_gain_f32 if self._out_norm_gain_f32 is not None
+                else weights.output_norm.float() + 1.0)
         if _HAS_NPU and values.is_npu:
             # Fused fp32 RMSNorm: y = x * rsqrt(mean(x^2) + eps) * gamma.
             # gain is [value_head_dim] (zero-centered) and broadcasts over the
@@ -473,10 +504,12 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         # Local (within-chunk) inclusive cumsum of the log decay.
         G = pad_g.view(NT, BT, H).transpose(1, 2).cumsum(-1)   # [NT, H, BT]
         Gexp = G.exp()
-        Gdiff_e = (G.unsqueeze(-1) - G.unsqueeze(-2)).exp()    # G_i - G_j <= 0
-
-        idx = torch.arange(BT, device=dev)
-        strict = idx.view(-1, 1) > idx.view(1, -1)
+        idx, strict, incl = _chunk_masks(BT, dev)
+        diff = G.unsqueeze(-1) - G.unsqueeze(-2)
+        # Mask the upper triangle BEFORE exp: a fast-decay head can make
+        # G_i - G_j > 0 there and overflow to inf before the later mask.
+        Gdiff_e = torch.where(incl, diff, torch.zeros_like(diff)).exp()
+        Gdiff_e = Gdiff_e.masked_fill(~incl, 0.0)
         A = (k4 @ k4.transpose(-1, -2)) * Gdiff_e * b4.unsqueeze(-1)
         A = A.masked_fill(~strict, 0.0)
         Tinv = _unit_lower_inv(A)                              # (I + A)^-1
@@ -495,7 +528,7 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         # Ao depends only on chunk-local quantities; hoisted out of the
         # recurrence loop (identical math and op order to the old post-loop Ao).
         Ao = (q4 @ k4.transpose(-1, -2)) * Gdiff_e
-        Ao = Ao.masked_fill(~(idx.view(-1, 1) >= idx.view(1, -1)), 0.0)
+        Ao = Ao.masked_fill(~incl, 0.0)
         # Copy-assembly elimination (prefill_residual_flag1vect): the old loop
         # snapshotted the pre-update state into h_pre [NT, H, K, V] and
         # v_new_all [NT, H, BT, V] with 2 slice-copy_ dispatches per chunk
@@ -568,9 +601,10 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         b4 = pad_b.view(R, NT, BT, H).permute(1, 0, 3, 2)         # [NT,R,H,BT]
         G = pad_g.view(R, NT, BT, H).permute(1, 0, 3, 2).cumsum(-1)
         Gexp = G.exp()
-        Gdiff_e = (G.unsqueeze(-1) - G.unsqueeze(-2)).exp()
-
         _idx, strict, incl = _chunk_masks(BT, dev)
+        diff = G.unsqueeze(-1) - G.unsqueeze(-2)
+        Gdiff_e = torch.where(incl, diff, torch.zeros_like(diff)).exp()
+        Gdiff_e = Gdiff_e.masked_fill(~incl, 0.0)
         A = (k4 @ k4.transpose(-1, -2)) * Gdiff_e * b4.unsqueeze(-1)
         A = A.masked_fill(~strict, 0.0)
         Tinv = _unit_lower_inv(A)                                 # (I + A)^-1
@@ -601,6 +635,14 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         o = torch.stack(o_chunks, 0)                              # [NT,R,H,BT,V]
         o = o.permute(1, 0, 3, 2, 4).reshape(R * Tp, H, V) * query_scale
         return o.to(out_dtype), s
+
+    @staticmethod
+    def _prefill_batch_skewed(counts) -> bool:
+        """True when padding requests to max(count) inflates work >2x."""
+        if not counts:
+            return False
+        tp = ((max(counts) + 63) // 64) * 64
+        return len(counts) * tp > 2 * sum(counts)
 
     def _prefill_chunked_batched(self, raw, beta, decay_g, conv_weight,
                                  conv_state, recurrent_state, requests,
@@ -683,12 +725,13 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         # fla_npu consumes the bf16 GVA-expanded tensors directly (skipping
         # the fp32 detour is value-exact, see ``_fla_npu_recurrent``); the
         # pure-torch chunked path still requires fp32 inputs.
-        _to_fla = _CAST_ELIM_ENABLED and _fla_npu_available()
         query = query.unsqueeze(2).expand(-1, -1, ratio, -1).reshape(
             R * Tp, nv, kd)
         key = key.unsqueeze(2).expand(-1, -1, ratio, -1).reshape(
             R * Tp, nv, kd)
         value = convolved[:, :, 2 * key_width:].reshape(R * Tp, nv, vd)
+        use_fla = _fla_npu_supported(query, key, value, out_dtype)
+        _to_fla = _CAST_ELIM_ENABLED and use_fla
         if not _to_fla:
             query = query.float()
             key = key.float()
@@ -708,7 +751,7 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         if gather_rows:
             s0[g_idx] = recurrent_state[g_slot].float()
 
-        if _fla_npu_available():
+        if use_fla:
             core, final = self._fla_npu_recurrent_b(
                 query, key, value, beta_b.view(R * Tp, nv),
                 g_b.view(R * Tp, nv), s0, spec.key_head_dim ** -0.5,
@@ -803,18 +846,19 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         # fla_npu consumes the bf16 GVA-expanded tensors directly (skipping
         # the fp32 detour is value-exact, see ``_fla_npu_recurrent``); the
         # pure-torch chunked path still requires fp32 inputs.
-        _to_fla = _CAST_ELIM_ENABLED and _fla_npu_available()
         query = query.unsqueeze(2).expand(-1, -1, ratio, -1).reshape(
             count, nv, kd)
         key = key.unsqueeze(2).expand(-1, -1, ratio, -1).reshape(
             count, nv, kd)
         value = convolved[:, 2 * key_width:].reshape(count, nv, vd)
+        use_fla = _fla_npu_supported(query, key, value, out_dtype)
+        _to_fla = _CAST_ELIM_ENABLED and use_fla
         if not _to_fla:
             query = query.float()
             key = key.float()
             value = value.float()
 
-        if _fla_npu_available():
+        if use_fla:
             core, final = self._fla_npu_recurrent(
                 query, key, value, beta[offset:offset + count],
                 decay_g[offset:offset + count], s0,
@@ -1088,10 +1132,18 @@ class DefaultGatedDeltaChunkImpl(GatedDeltaChunkImpl):
         # real-b1 step0 NaN root cause: R==1 is the common case for the
         # golden/b1 scheduling, which the R>=2 op-level gate never covered).
         if len(batched_idx) >= 2:
-            self._prefill_chunked_batched(
-                raw, beta, decay_g, conv_weight, conv_state, recurrent_state,
-                [requests[i] for i in batched_idx], core_rows, q.dtype)
-            batched_set = set(batched_idx)
+            _batch_counts = [requests[i][3] for i in batched_idx]
+            # Skew guard: padding every request to max(count) inflates the
+            # [R, Tp] intermediates up to R*Tp / sum(counts) (e.g. 63x for
+            # [4033, 1, ...]). Fall back to the per-request chunked path when
+            # padded volume exceeds 2x the real token count.
+            if self._prefill_batch_skewed(_batch_counts):
+                batched_set = set()
+            else:
+                self._prefill_chunked_batched(
+                    raw, beta, decay_g, conv_weight, conv_state, recurrent_state,
+                    [requests[i] for i in batched_idx], core_rows, q.dtype)
+                batched_set = set(batched_idx)
         else:
             batched_set = set()
 

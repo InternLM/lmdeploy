@@ -265,3 +265,6 @@ class GatedDeltaChunk:
 
     def __call__(self, q, k, v, weights, state, metadata, workspace):
         return self.impl.forward(q, k, v, weights, state, metadata, workspace)
+
+    def prepare_weights(self, weights):
+        self.impl.prepare_weights(weights)

@@ -39,13 +39,14 @@ def gather_masked_kernel(
     pid_r = tl.program_id(1)
     offs = pid_e * BLOCK + tl.arange(0, BLOCK)
     emask = offs < row_elems
-    slot = tl.load(idx_ptr + pid_r)
+    slot = tl.load(idx_ptr + pid_r).to(tl.int64)
+    row64 = pid_r.to(tl.int64)
     if slot != 0:
         v = tl.load(src_ptr + slot * src_row_stride + offs, mask=emask, other=0.0)
-        tl.store(out_ptr + pid_r * row_elems + offs, v, mask=emask)
+        tl.store(out_ptr + row64 * row_elems + offs, v, mask=emask)
     else:
         z = tl.zeros([BLOCK], dtype=tl.float32).to(out_ptr.dtype.element_ty)
-        tl.store(out_ptr + pid_r * row_elems + offs, z, mask=emask)
+        tl.store(out_ptr + row64 * row_elems + offs, z, mask=emask)
 
 
 @triton.jit(do_not_specialize=['row_elems', 'dst_row_stride', 'src_row_stride'])
@@ -66,9 +67,10 @@ def scatter_masked_kernel(
     pid_r = tl.program_id(1)
     offs = pid_e * BLOCK + tl.arange(0, BLOCK)
     emask = offs < row_elems
-    slot = tl.load(idx_ptr + pid_r)
+    slot = tl.load(idx_ptr + pid_r).to(tl.int64)
+    row64 = pid_r.to(tl.int64)
     if slot != 0:
-        v = tl.load(src_ptr + pid_r * src_row_stride + offs, mask=emask, other=0.0)
+        v = tl.load(src_ptr + row64 * src_row_stride + offs, mask=emask, other=0.0)
         tl.store(dst_ptr + slot * dst_row_stride + offs, v, mask=emask)
 
 
@@ -77,7 +79,6 @@ def gather_masked_rows(state: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
     whose slot id is 0. ``state``: [slots, ...] contiguous, ``idx``: [rows].
     Returns [rows, *state.shape[1:]] contiguous, same dtype as ``state``."""
     flat = state.reshape(state.shape[0], -1)
-    assert flat.numel() < 2**31, 'state too large for int32 triton addressing'
     row_elems = flat.shape[1]
     num_rows = idx.shape[0]
     out = torch.empty((num_rows, row_elems), dtype=flat.dtype, device=flat.device)

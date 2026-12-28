@@ -4,6 +4,8 @@ import os
 
 import torch
 
+from lmdeploy.pytorch import envs as _envs
+
 from ..concept_state import ConceptState, ConceptStateImpl, ConceptStateMetadata
 
 try:
@@ -20,7 +22,7 @@ except Exception:  # pragma: no cover - non-ascend builds without triton
 
 # Kill-switch for golden-gate attribution: ``NCP_CONCEPTSTATE_TRITON=0``
 # routes pool/align back to the eager reference chain (default ON).
-_FUSED_CS_ENABLED = os.environ.get('NCP_CONCEPTSTATE_TRITON', '1') == '1'
+_FUSED_CS_ENABLED = _envs.ncp_conceptstate_triton
 
 
 def _is_npu(x: torch.Tensor) -> bool:

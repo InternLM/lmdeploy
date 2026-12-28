@@ -28,6 +28,9 @@ class SelfMudd(nn.Module):
     def prepare_weights(self, router_w1: Tensor, router_w2: Tensor) -> None:
         self.impl.prepare_weights(router_w1, router_w2)
 
+    def prepare_route_weights(self, weights: SelfMuddWeights) -> None:
+        self.impl.prepare_route_weights(weights)
+
     def forward(self, current: Tensor, history: tuple[Tensor, ...], weights: SelfMuddWeights,
                 decoding: bool = False, input_norm: SelfMuddInputNorm | None = None) -> MuddStreams:
         return self.impl.forward(current, history, weights, decoding=decoding, input_norm=input_norm)
@@ -43,6 +46,9 @@ class CrossMudd(nn.Module):
 
     def prepare_weights(self, router_w1: Tensor, router_w2: Tensor) -> None:
         self.impl.prepare_weights(router_w1, router_w2)
+
+    def prepare_route_weights(self, weights: CrossMuddWeights) -> None:
+        self.impl.prepare_route_weights(weights)
 
     def inverse_rms(self, rows: Tensor) -> Tensor:
         return self.impl.inverse_rms(rows)
