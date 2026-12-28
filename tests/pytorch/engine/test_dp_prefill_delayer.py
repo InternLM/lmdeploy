@@ -9,24 +9,24 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import torch
-
-from lmdeploy.cli.serve import SubCliServe
-from lmdeploy.messages import PytorchEngineConfig
-from lmdeploy.pytorch.config import CacheConfig, DistConfig, MiscConfig, ModelConfig, SchedulerConfig
 from lmdeploy.pytorch.disagg.config import EngineRole
-from lmdeploy.pytorch.engine.engine_loop import EngineLoop
-from lmdeploy.pytorch.engine.executor import build_executor
 from lmdeploy.pytorch.engine.executor.base_worker import WorkerWrapperBase
-from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync, InputsMakerConfig, _ForwardInputsTask
-from lmdeploy.pytorch.engine.model_agent import agent as agent_module
-from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, BatchedOutputs
-from lmdeploy.pytorch.engine.model_agent.dp_utils import DPForwardMeta, GatheredDPForwardMeta
 from lmdeploy.pytorch.messages import MessageStatus, SequenceMeta
 from lmdeploy.pytorch.paging.scheduler import Scheduler
 from lmdeploy.pytorch.strategies.ar.engine import AREngineStrategy
 from lmdeploy.pytorch.strategies.ar.model_agent import ARModelAgentStrategy
 from lmdeploy.pytorch.strategies.ar.sampling import ARSamplingStrategy
 from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
+
+from lmdeploy.cli.serve import SubCliServe
+from lmdeploy.messages import PytorchEngineConfig
+from lmdeploy.pytorch.config import CacheConfig, DistConfig, MiscConfig, ModelConfig, SchedulerConfig
+from lmdeploy.pytorch.engine.engine_loop import EngineLoop
+from lmdeploy.pytorch.engine.executor import build_executor
+from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync, InputsMakerConfig, _ForwardInputsTask
+from lmdeploy.pytorch.engine.model_agent import agent as agent_module
+from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, BatchedOutputs
+from lmdeploy.pytorch.engine.model_agent.dp_utils import DPForwardMeta, GatheredDPForwardMeta
 
 
 def test_api_server_flags(monkeypatch):
@@ -189,7 +189,10 @@ def _workers(dp=8, attn_tp=1, threshold=None):
 
 
 def _group_step(workers, payloads):
-    """Run every worker's real metadata path. Only the collective transport and CUDA event are mocked."""
+    """Run every worker's real metadata path.
+
+    Only the collective transport and CUDA event are mocked.
+    """
     rows = []
     buffers = []
 

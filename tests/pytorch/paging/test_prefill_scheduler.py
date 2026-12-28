@@ -4,16 +4,16 @@ import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import lmdeploy.pytorch.paging.prefill_scheduler as prefill_scheduler_module
 import pytest
 import torch
-
-import lmdeploy.pytorch.paging.prefill_scheduler as prefill_scheduler_module
-from lmdeploy.messages import KVTransferConfig
-from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig
 from lmdeploy.pytorch.long_context import get_last_prefill_save_step, plan_long_context_chunk
 from lmdeploy.pytorch.messages import InputEmbeddings, MessageStatus, SequenceMeta, UpdateTokenMode
 from lmdeploy.pytorch.multimodal.data_type import MultiModalData
 from lmdeploy.pytorch.paging.scheduler import Scheduler
+
+from lmdeploy.messages import KVTransferConfig
+from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig
 
 
 @pytest.mark.parametrize('trace_enabled', [False, True])
@@ -553,10 +553,11 @@ def _make_scheduler_for_long_context_chunks(num_gpu_blocks: int = 6):
 @pytest.mark.parametrize('method', [
     None, 'qwen3_5_mtp', 'deepseek_mtp', 'hy3_mtp', 'eagle', 'eagle3', 'dflash', 'dspark'])
 def test_multimodal_chunk_reservation_obeys_the_draft_input_shift(method):
-    from lmdeploy.pytorch.config import SpecDecodeConfig
-    from lmdeploy.pytorch.engine.inputs_maker import LongContextChunker
     from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
     from lmdeploy.pytorch.strategies.ar_spec import ARSpecStrategyFactory
+
+    from lmdeploy.pytorch.config import SpecDecodeConfig
+    from lmdeploy.pytorch.engine.inputs_maker import LongContextChunker
 
     strategy = ARSequenceStrategy() if method is None else ARSpecStrategyFactory(
         SimpleNamespace(bos_token_id=0), SpecDecodeConfig(model='draft', method=method)).build_sequence_strategy()
@@ -579,10 +580,11 @@ def test_multimodal_chunk_reservation_obeys_the_draft_input_shift(method):
 
 @pytest.mark.parametrize(('budget', 'ends'), [(8192, [8191, 8300]), (32768, [8300])])
 def test_mtp_prefix_checkpoint_keeps_shifted_image_dependency(budget, ends):
-    from lmdeploy.pytorch.config import DistConfig, SpecDecodeConfig
     from lmdeploy.pytorch.engine.executor.base import ExecutorBase
-    from lmdeploy.pytorch.engine.inputs_maker import LongContextChunker
     from lmdeploy.pytorch.strategies.ar_spec import ARSpecStrategyFactory
+
+    from lmdeploy.pytorch.config import DistConfig, SpecDecodeConfig
+    from lmdeploy.pytorch.engine.inputs_maker import LongContextChunker
 
     spec = SpecDecodeConfig(model='draft', method='qwen3_5_mtp')
     cache = CacheConfig(max_batches=1, block_size=64, num_cpu_blocks=0, num_gpu_blocks=256,
@@ -619,8 +621,9 @@ def test_mtp_prefix_checkpoint_keeps_shifted_image_dependency(budget, ends):
 ])
 @pytest.mark.parametrize('last_only', [False, True])
 def test_prefill_state_save_alignment_is_shared(hybrid, prefix_caching, store, ends, last_only):
-    from lmdeploy.pytorch.engine.inputs_maker import LongContextChunker
     from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
+
+    from lmdeploy.pytorch.engine.inputs_maker import LongContextChunker
 
     cache = CacheConfig(
         max_batches=2, block_size=64, num_cpu_blocks=0, num_gpu_blocks=256,
@@ -661,9 +664,10 @@ def test_prefill_state_save_alignment_is_shared(hybrid, prefix_caching, store, e
     (0, 32, ((16, 18),), True, 8, (8, 20)),
 ])
 def test_last_only_prefill_boundaries(history, budget, spans, mtp, save_step, ends):
-    from lmdeploy.pytorch.engine.inputs_maker import LongContextChunker
     from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
     from lmdeploy.pytorch.strategies.ar_spec.sequence import ARSpecSequenceStrategy
+
+    from lmdeploy.pytorch.engine.inputs_maker import LongContextChunker
 
     strategy = ARSpecSequenceStrategy(recompute_blocks=0) if mtp else ARSequenceStrategy()
     cache = CacheConfig(
@@ -1061,10 +1065,11 @@ def test_busy_budget_counts_all_short_prefill_rows():
 
 def _make_hybrid_inputs_maker(scheduler, busy_budget):
     from lmdeploy.pytorch.disagg.config import EngineRole
-    from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync, InputsMakerConfig
     from lmdeploy.pytorch.strategies.ar.engine import AREngineStrategy
     from lmdeploy.pytorch.strategies.ar.model_agent import ARModelAgentStrategy
     from lmdeploy.pytorch.strategies.ar.sampling import ARSamplingStrategy
+
+    from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync, InputsMakerConfig
 
     cache = scheduler.cache_config
     scheduler.scheduler_config.prefill_interval = 1
@@ -1104,10 +1109,11 @@ def test_scoring_prefill_skips_generation_and_admits_the_next_scorer():
 @pytest.mark.parametrize('busy_budget', [0, 32])
 def test_generation_and_input_scoring_use_separate_prefill_batches(busy_budget):
     from lmdeploy.pytorch.distributed import get_dist_manager
-    from lmdeploy.pytorch.engine.engine_loop import EngineLoop
-    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
     from lmdeploy.pytorch.messages import SamplingParam
     from lmdeploy.pytorch.spec_decode.base import BaseSpecModelAgent
+
+    from lmdeploy.pytorch.engine.engine_loop import EngineLoop
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 
     scheduler, _ = _make_prefix_cache_scheduler(max_batches=8, max_prefill_token_num=128,
                                                 num_gpu_blocks=32, enable_prefix_caching=False)
@@ -1169,6 +1175,7 @@ def test_generation_and_input_scoring_use_separate_prefill_batches(busy_budget):
 @pytest.mark.parametrize('busy_budget,chunk_lengths', [(0, [64]), (32, [32, 32])])
 def test_chunking_preserves_stateful_logits_processor_first_token(monkeypatch, busy_budget, chunk_lengths):
     from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor
+
     from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 
     scheduler, _ = _make_prefix_cache_scheduler(max_batches=4, max_prefill_token_num=128, num_gpu_blocks=32)

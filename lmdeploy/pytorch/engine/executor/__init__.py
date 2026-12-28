@@ -3,6 +3,8 @@ from collections.abc import Sequence
 from logging import Logger
 
 import torch
+from lmdeploy.pytorch.disagg.config import EngineRole
+from lmdeploy.utils import get_logger
 
 from lmdeploy.messages import QuantPolicy
 from lmdeploy.pytorch import envs
@@ -15,8 +17,6 @@ from lmdeploy.pytorch.config import (
     SpecDecodeConfig,
     SSMStateCapacity,
 )
-from lmdeploy.pytorch.disagg.config import EngineRole
-from lmdeploy.utils import get_logger
 
 from .base import ExecutorBase
 

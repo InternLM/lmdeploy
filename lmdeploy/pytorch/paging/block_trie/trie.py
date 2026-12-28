@@ -76,7 +76,6 @@ SSM checkpoint detail:
 from dataclasses import dataclass
 
 import numpy as np
-
 from lmdeploy.pytorch.messages import SchedulerSequence
 from lmdeploy.pytorch.prefix_cache_state import PrefixCacheExtraIdentity, TokenLookahead
 from lmdeploy.utils import get_logger
@@ -788,7 +787,8 @@ class BlockTrie:
         self._kv_lifecycle.leaves.clear()
 
     def has_evictable_blocks(self) -> bool:
-        """Return whether at least one cached KV block can be evicted on demand."""
+        """Return whether at least one cached KV block can be evicted on
+        demand."""
         return self.can_evict(1, {})
 
     def can_evict(self, num_blocks: int, projected_refs: dict[int, int]) -> bool:
