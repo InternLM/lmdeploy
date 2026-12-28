@@ -163,7 +163,16 @@ def test_routing_choice_is_logged_per_module(monkeypatch, caplog):
     # The warn-once set is process-wide; earlier tests in this module may
     # have consumed the reason already.
     monkeypatch.setattr('lmdeploy.pytorch.backends.cuda.tm_gemm_modules._fallback_reasons_warned', set())
-    with caplog.at_level(logging.DEBUG, logger='lmdeploy'):
+    # get_logger leaves the engine logger at INFO and non-propagating, and
+    # caplog's handler sits on the root logger: on pytest versions whose
+    # at_level only raises the level, these records are never captured
+    # (review of #5158). Attach caplog's handler directly — the walk stops
+    # at the non-propagating logger, so the records are captured exactly
+    # once on every pytest version.
+    engine_logger = logging.getLogger('lmdeploy')
+    monkeypatch.setattr(engine_logger, 'level', logging.DEBUG)
+    engine_logger.addHandler(caplog.handler)
+    try:
         with build_model_context(BuildModelContext(quant_config=_awq_quant_config())):
             build_linear(512,
                          256,
@@ -175,6 +184,8 @@ def test_routing_choice_is_logged_per_module(monkeypatch, caplog):
                          bias=False,
                          quant_config={},
                          prefix='model.layers.1.mlp.down_proj')
+    finally:
+        engine_logger.removeHandler(caplog.handler)
     turbomind_lines = [m for m in caplog.messages if '-> turbomind' in m]
     fallback_records = [r for r in caplog.records if '-> awq triton' in r.getMessage()]
     assert any('model.layers.0.mlp.down_proj [512x256]' in m for m in turbomind_lines)
