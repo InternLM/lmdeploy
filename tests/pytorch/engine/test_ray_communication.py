@@ -18,20 +18,28 @@ from lmdeploy.pytorch.engine.executor import ray_executor
 LEGACY_FLAGS = ('enable_flashinfer_allreduce', 'enable_symm_mem_allreduce', 'enable_symm_mem_lmhead')
 
 
-@pytest.mark.parametrize('filters', [None, '', 'mlx5_0,mlx5_4'])
-def test_mooncake_fabric_filter_reaches_ray_workers(monkeypatch, filters):
-    if filters is None:
-        monkeypatch.delenv('MC_TE_FILTERS', raising=False)
+@pytest.mark.parametrize('name,value', [
+    *[('MC_TE_FILTERS', value) for value in (None, '', 'mlx5_0,mlx5_4')],
+    *[('LMDEPLOY_MOONCAKE_STORE_SELECTIVE_LEASE', value) for value in (None, '0', '1')],
+    *[('LMDEPLOY_MOONCAKE_STORE_STRICT_STATE_PUBLICATION', value) for value in (None, '0', '1')],
+])
+def test_mooncake_env_reaches_ray_workers(monkeypatch, name, value):
+    if value is None:
+        monkeypatch.delenv(name, raising=False)
     else:
-        monkeypatch.setenv('MC_TE_FILTERS', filters)
+        monkeypatch.setenv(name, value)
     config = runpy.run_path(envs.__file__)
     monkeypatch.setattr(envs, 'get_all_envs', config['get_all_envs'])
     runtime_env = ray_executor._update_runtime_envs({'env_vars': {'EXISTING': 'preserved'}})
     assert runtime_env['env_vars']['EXISTING'] == 'preserved'
-    if filters is None:
-        assert 'MC_TE_FILTERS' not in runtime_env['env_vars']
+    if value is None:
+        assert name not in runtime_env['env_vars']
     else:
-        assert runtime_env['env_vars']['MC_TE_FILTERS'] == filters
+        assert runtime_env['env_vars'][name] == value
+    if name == 'LMDEPLOY_MOONCAKE_STORE_SELECTIVE_LEASE':
+        assert config['mooncake_store_selective_lease'] is (value is None or value == '1')
+    elif name == 'LMDEPLOY_MOONCAKE_STORE_STRICT_STATE_PUBLICATION':
+        assert config['mooncake_store_strict_state_publication'] is (value == '1')
 
 
 @pytest.mark.parametrize('backend,flag,expected', [

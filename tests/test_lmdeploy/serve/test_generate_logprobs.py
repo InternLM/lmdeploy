@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +15,18 @@ from lmdeploy.serve.openai.endpoints.generate import (
     check_request,
     register,
 )
-from lmdeploy.serve.openai.protocol import GenerateReqInput
+from lmdeploy.serve.openai.protocol import GenerateReqInput, GenerateReqMetaOutput, GenerateReqOutput
+
+
+@pytest.mark.parametrize('prompt_ids', [None, [], [1, 2]])
+def test_generate_prompt_ids_wire_format(prompt_ids):
+    meta = GenerateReqMetaOutput(prompt_tokens=2)
+    response = GenerateReqOutput(text='', output_ids=[], meta_info=meta, prompt_token_ids=prompt_ids)
+    expected = dict(text='', output_ids=[], meta_info=meta.model_dump())
+    if prompt_ids is not None:
+        expected['prompt_token_ids'] = prompt_ids
+    assert expected['meta_info']['finish_reason'] is None
+    assert json.loads(response.to_wire_json()) == expected
 
 
 def _make_generate(context):
@@ -242,7 +254,7 @@ async def _call_nonempty_route(stream,
     result = await generate(request, raw_request=_RawRequest())
     if stream:
         return ''.join([chunk async for chunk in result.body_iterator])
-    return result
+    return GenerateReqOutput.model_validate_json(result.body)
 
 
 class _DecodeEngine:
@@ -286,7 +298,8 @@ def test_generate_keeps_decode_logprobs_and_routed_experts():
                                max_tokens=2,
                                return_logprob=True,
                                return_routed_experts=True)
-    result = asyncio.run(generate(request, raw_request=_RawRequest()))
+    response = asyncio.run(generate(request, raw_request=_RawRequest()))
+    result = GenerateReqOutput.model_validate_json(response.body)
 
     assert result.text == 'x'
     assert result.output_ids == [7]
@@ -305,7 +318,8 @@ def test_generate_keeps_decode_top_logprobs():
                                return_logprob=True,
                                top_logprobs_num=2,
                                return_routed_experts=True)
-    result = asyncio.run(generate(request, raw_request=_RawRequest()))
+    response = asyncio.run(generate(request, raw_request=_RawRequest()))
+    result = GenerateReqOutput.model_validate_json(response.body)
 
     assert result.meta_info.output_token_logprobs == [(-0.125, 7)]
     assert result.meta_info.output_top_logprobs == [[(-0.125, 7), (-2.0, 8)]]

@@ -222,7 +222,7 @@ class DistGatherScalar:
                     return
 
         local = _gloo_row(val, device)
-        self.all_vals = local.expand(size, *local.shape[1:]).clone(memory_format=torch.contiguous_format)
+        self.all_vals = local.new_empty((size, *local.shape[1:]))
         output = self.all_vals
         if local.device.type == 'cpu' and local.dtype == torch.int16:
             # Gloo lacks a signed 16-bit collective on some PyTorch versions.

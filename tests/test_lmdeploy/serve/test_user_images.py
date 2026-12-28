@@ -7,6 +7,7 @@ remain in the endpoint suites.
 """
 import asyncio
 import base64
+import json
 import threading
 from io import BytesIO
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from unittest.mock import AsyncMock
 import pytest
 import requests
 from fastapi import APIRouter, FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
 from PIL import Image, ImageOps, UnidentifiedImageError
 
@@ -23,6 +25,7 @@ from lmdeploy.serve.anthropic.adapter import to_openai_messages
 from lmdeploy.serve.anthropic.protocol import MessagesRequest
 from lmdeploy.serve.anthropic.router import create_anthropic_router
 from lmdeploy.serve.openai.chat_completions import register
+from lmdeploy.serve.openai.endpoints.generate import register as register_generate
 from lmdeploy.serve.openai.protocol import ChatCompletionRequest, DeltaMessage
 from lmdeploy.serve.openai.responses import ResponsesRequest, create_responses_router
 from lmdeploy.serve.openai.responses.request import messages_from_input
@@ -148,9 +151,12 @@ def image_endpoints():
 
     context = SimpleNamespace(async_engine=engine, engine_config=engine.backend_config, session_manager=manager,
                               response_parser_cls=_Parser, default_gen_config={}, create_session=create_session)
-    app = FastAPI()
+    from lmdeploy.serve.openai.api_server import validation_exception_handler
+
+    app = FastAPI(exception_handlers={RequestValidationError: validation_exception_handler})
     chat_router = APIRouter()
     register(chat_router, context)
+    register_generate(chat_router, context)
     app.include_router(chat_router)
     app.include_router(create_anthropic_router(context))
     app.include_router(create_responses_router(context))
@@ -299,3 +305,48 @@ def test_text_only_model_rejects_images_for_every_protocol(protocol):
     processor = MultimodalProcessor(None, BaseChatTemplate(), vl_encoder=None)
     with pytest.raises(ValueError, match='Multimodal input is not supported'):
         asyncio.run(processor.get_prompt_input(messages, do_preprocess=True))
+
+
+@pytest.mark.parametrize('path', ['/generate', PATHS['chat'], PATHS['messages']])
+@pytest.mark.parametrize('stream', [False, True])
+def test_expanded_image_request_forwards_raw_ids_and_returns_prepared_prompt(image_endpoints, image_sources,
+                                                                            monkeypatch, path, stream):
+    client, engine, sessions, removed = image_endpoints
+    ids = [19, 7, 7, 23]
+    image = image_sources('red', 'data')
+    payload = dict(input_ids=ids, image_data=image, image_tokens_expanded=True, stream=stream, max_tokens=1)
+    if path != '/generate':
+        payload.update(model='fake-model', messages=[], return_token_ids=True)
+    headers = {'anthropic-version': '2023-06-01'}
+    bad = client.post(path, json=dict(payload, image_data=[]), headers=headers)
+    assert bad.status_code == 400 and not sessions
+
+    async def preprocess(messages, session_id, *, image_tokens_expanded, **kwargs):
+        assert image_tokens_expanded is True
+        assert kwargs['input_ids'] is None
+        assert messages[0]['content'] == [dict(type='text', text=ids),
+                                          dict(type='image_url', image_url=dict(url=image))]
+        return SimpleNamespace(session=session_id, inputs={'input_ids': ids})
+
+    monkeypatch.setattr(engine, 'preprocess', preprocess)
+    res = client.post(path, json=payload, headers=headers)
+    assert res.status_code == 200, res.text
+    if stream:
+        frames = [json.loads(line[6:]) for line in res.text.splitlines()
+                  if line.startswith('data: ') and line != 'data: [DONE]']
+        assert [x['prompt_token_ids'] for x in frames if x.get('prompt_token_ids') is not None] == [ids]
+    else:
+        assert res.json()['prompt_token_ids'] == ids
+    assert engine.generate_calls == 1 and removed == sessions
+
+
+@pytest.mark.parametrize('path', ['/generate', PATHS['chat'], PATHS['messages']])
+@pytest.mark.parametrize('value', ['true', 1])
+def test_image_tokens_expanded_rejects_non_boolean_before_preprocessing(image_endpoints, image_sources, path, value):
+    client, engine, sessions, _ = image_endpoints
+    payload = dict(input_ids=[7], image_data=image_sources('red', 'data'), image_tokens_expanded=value)
+    if path != '/generate':
+        payload.update(model='fake-model', messages=[], max_tokens=1)
+    response = client.post(path, json=payload, headers={'anthropic-version': '2023-06-01'})
+    assert response.status_code == 400 and 'image_tokens_expanded' in response.text
+    assert not sessions and engine.generate_calls == 0

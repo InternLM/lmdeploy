@@ -1,10 +1,13 @@
 -r common.txt
 
-accelerate==0.32.1
+accelerate>=0.29.3
 aiohttp
-dlinfer-maca
-peft<=0.11.1
+packaging
+peft<=0.14.0
 prometheus_client
-torch<=2.6.0,>=2.0.0
-torchvision<=0.21.0,>=0.15.0
-triton>=2.1.0; sys_platform == "linux"
+# MetaX MACA vendor wheels (torch, torchvision, triton, mcoplib, flash_attn,
+# flash-linear-attention for Qwen3.5 GDN, causal_conv1d) must be installed from
+# the MetaX wheel channel using requirements/maca_mc3_10_3_constraints.txt so
+# generic PyPI packages do not overwrite vendor MACA builds.
+torch>=2.8.0,<2.14.0
+torchvision>=0.23.0,<0.26.0

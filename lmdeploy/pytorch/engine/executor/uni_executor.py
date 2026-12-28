@@ -128,9 +128,16 @@ class UniExecutor(ExecutorBase):
         assert dp_rank == 0
         return await self.model_agent.get_output_async()
 
-    async def sleep(self, level: int = 1):
+    async def can_reuse_weight_version(self, weight_version: str) -> bool:
+        """Check the requested Store version on the local model agent."""
+        return self.model_agent.can_reuse_weight_version(weight_version)
+
+    async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
-        await self.model_agent.sleep(level)
+        if weight_version is None:
+            await self.model_agent.sleep(level)
+        else:
+            await self.model_agent.sleep(level, weight_version=weight_version)
 
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""

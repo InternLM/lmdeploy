@@ -62,6 +62,31 @@ def test_ascend_communicator_builder_accepts_group_name(monkeypatch):
     assert dcp.communicator.device_group is dcp.gpu_group
 
 
+@pytest.mark.parametrize('reduce, sizes', [(False, [1, 3]), (True, None), (True, [1, 3])])
+def test_ascend_linear_tp_reduction(monkeypatch, reduce, sizes):
+    from unittest.mock import Mock
+
+    from lmdeploy.pytorch import distributed
+    from lmdeploy.pytorch.backends.ascend import linear
+
+    group = object()
+    x = torch.arange(8.).reshape(1, 4, 2)
+    monkeypatch.setattr(linear, 'linear', lambda x, weight, bias, all_reduce: x)
+    all_reduce = Mock()
+    scatter = Mock(return_value=x[:, 1:])
+    monkeypatch.setattr(linear.dist, 'all_reduce', all_reduce)
+    monkeypatch.setattr(distributed, 'reduce_scatter_by_tp_sizes', scatter)
+    out = linear.AscendLinearImpl().forward(x, torch.eye(2), all_reduce=reduce, group=group, rank=1, scatter_size=sizes)
+    if reduce and sizes is not None:
+        scatter.assert_called_once_with(x, 1, sizes, group=group)
+        all_reduce.assert_not_called()
+        torch.testing.assert_close(out, x[:, 1:])
+    else:
+        scatter.assert_not_called()
+        assert all_reduce.call_count == int(reduce)
+        torch.testing.assert_close(out, x)
+
+
 def test_native_selection_and_cuda_import_are_isolated():
     # A fresh interpreter catches accidental transitive imports and import-time patches.
     code = """
@@ -76,7 +101,7 @@ from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMixin
 before = dict(CudaGraphMixin.__dict__)
 compile_before = torch.compile
 from lmdeploy.pytorch.backends import get_backend
-from lmdeploy.pytorch.backends.ascend import graph_runner, model_config, modelslim
+from lmdeploy.pytorch.backends.ascend import graph_runner, model_config, modelslim, moe, qmodules
 assert get_backend('ascend').__module__ == 'lmdeploy.pytorch.backends.ascend.op_backend'
 assert get_backend('cuda').__module__ == 'lmdeploy.pytorch.backends.cuda.op_backend'
 assert dict(CudaGraphMixin.__dict__) == before

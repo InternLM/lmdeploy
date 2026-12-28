@@ -512,25 +512,17 @@ def write_raw_ring(keys, scores, new_keys, new_scores, state_ids, history, lengt
 
 
 @triton.jit
-def _score_pages(Q, W, Cache, Lengths, Table, Out,
-                 QS0: tl.constexpr, QS1: tl.constexpr,
-                 WS0: tl.constexpr, TS0,
+def _score_tiles(Q, W, Cache, Table, Out, row, length, begin, end, step,
+                 QS0: tl.constexpr, QS1: tl.constexpr, WS0: tl.constexpr, TS0,
                  PAGE_STRIDE: tl.constexpr, PAGE: tl.constexpr,
                  HEADS: tl.constexpr, DIM: tl.constexpr, WIDTH,
-                 H: tl.constexpr, D: tl.constexpr, TILE: tl.constexpr,
-                 WIDTH_BOUND: tl.constexpr, BF16: tl.constexpr = False):
-    # Keep the exact width dynamic while preserving bounded loop-index analysis.
-    # The launcher derives this bound from the actual (possibly padded) page table.
-    tl.assume(WIDTH > 0)
-    tl.assume(WIDTH <= WIDTH_BOUND)
-    row = tl.program_id(0)
+                 H: tl.constexpr, D: tl.constexpr, TILE: tl.constexpr, BF16: tl.constexpr):
     heads = tl.arange(0, H)
     ds = tl.arange(0, D)
-    length = tl.minimum(tl.load(Lengths + row), WIDTH)
-    for tile in range(tl.program_id(1), tl.cdiv(length, TILE), tl.num_programs(1)):
+    for tile in range(begin, end, step):
         groups = tile * TILE + tl.arange(0, TILE)
         valid = groups < length
-        pages = tl.load(Table + row * TS0 + groups // PAGE, valid, 0)
+        pages = tl.load(Table + row * TS0 + groups // PAGE, valid, 0).to(tl.int64)
         slots = groups % PAGE
         if BF16:
             ptr = (Cache + pages[None, :] * PAGE_STRIDE).to(tl.pointer_type(tl.bfloat16))
@@ -550,27 +542,74 @@ def _score_pages(Q, W, Cache, Lengths, Table, Out,
         tl.store(Out + row * WIDTH + groups, logits * scale, valid)
 
 
-def score_paged(query, weight, cache, lengths, table):
-    """Gather four compact 16-entry pages into each 64-key compute tile.
+@triton.jit
+def _score_pages(Q, W, Cache, Lengths, Table, Out,
+                 QS0: tl.constexpr, QS1: tl.constexpr,
+                 WS0: tl.constexpr, TS0,
+                 PAGE_STRIDE: tl.constexpr, PAGE: tl.constexpr,
+                 HEADS: tl.constexpr, DIM: tl.constexpr, WIDTH,
+                 H: tl.constexpr, D: tl.constexpr, TILE: tl.constexpr,
+                 WIDTH_BOUND: tl.constexpr, BF16: tl.constexpr, ROWS, BLOCK_ROWS: tl.constexpr):
+    tl.assume(WIDTH > 0)
+    tl.assume(WIDTH <= WIDTH_BOUND)
+    if BLOCK_ROWS == 0:
+        row = tl.program_id(0)
+        length = tl.minimum(tl.load(Lengths + row), WIDTH)
+        _score_tiles(Q, W, Cache, Table, Out, row, length,
+                     tl.program_id(1), tl.cdiv(length, TILE), tl.num_programs(1),
+                     QS0, QS1, WS0, TS0, PAGE_STRIDE, PAGE, HEADS, DIM, WIDTH, H, D, TILE, BF16)
+    else:
+        # Split the flattened list of valid tiles evenly. A row with a long
+        # history can occupy many SMs even if the other graph rows are empty.
+        pid = tl.program_id(0)
+        workers = tl.num_programs(0)
+        rows = tl.arange(0, BLOCK_ROWS)
+        lengths = tl.load(Lengths + rows, rows < ROWS, 0)
+        lengths = tl.minimum(tl.maximum(lengths, 0), WIDTH).to(tl.int32)
+        prefix = tl.cumsum(tl.cdiv(lengths, TILE), 0)
+        total = tl.max(prefix, 0)
+        count, extra = total // workers, total % workers
+        begin = pid * count + tl.minimum(pid, extra)
+        end = begin + count + (pid < extra).to(tl.int32)
+        while begin < end:
+            # Upper bound skips duplicate prefix entries from padded rows.
+            row = tl.sum((prefix <= begin).to(tl.int32), 0)
+            base = tl.max(tl.where(rows < row, prefix, 0), 0)
+            stop = tl.minimum(end, tl.max(tl.where(rows == row, prefix, 0), 0))
+            length = tl.minimum(tl.load(Lengths + row), WIDTH).to(tl.int32)
+            _score_tiles(Q, W, Cache, Table, Out, row, length, begin - base, stop - base, 1,
+                         QS0, QS1, WS0, TS0, PAGE_STRIDE, PAGE, HEADS, DIM, WIDTH, H, D, TILE, BF16)
+            begin = stop
 
-    A bounded worker grid iterates over device-side lengths, including on graph replay. Query strides and fragmented
-    physical page IDs are independent of storage geometry. Only columns below each row's length are initialized;
-    consumers must mask padding, as for DeepGEMM's clean_logits=False output. No device-to-host length read is required.
+
+def score_paged(query, weight, cache, lengths, table):
+    """Score compact pages using device-side lengths, including on graph
+    replay.
+
+    The SM90 FP8 decode path shares work across rows. Larger batches and other layouts use a bounded worker grid per
+    row. Only columns below each row's length are initialized, as for DeepGEMM's clean_logits=False output.
     """
     rows, heads, dim = query.shape
     width = table.size(1) * cache.size(1)
     result = torch.empty((rows, width), dtype=torch.float32, device=query.device)
     if not rows or not width:
         return result
-    width_bound = triton.next_power_of_2(width)
-    workers = min(triton.cdiv(width, 64),
-                  triton.cdiv(torch.cuda.get_device_properties(query.device).multi_processor_count * 2, rows))
-    _score_pages[(rows, workers)](
+    props = torch.cuda.get_device_properties(query.device)
+    balanced = (props.major == 9 and query.dtype == torch.float8_e4m3fn and cache.size(1) == 16
+                and (heads, dim) == (32, 128) and 2 <= rows <= 128)
+    if balanced:
+        tile = 128
+        grid = (min(triton.cdiv(width, tile) * rows, props.multi_processor_count * 4),)
+    else:
+        tile = 64
+        grid = (rows, min(triton.cdiv(width, tile), triton.cdiv(props.multi_processor_count * 2, rows)))
+    _score_pages[grid](
         query, weight, cache, lengths, table, result,
         query.stride(0), query.stride(1), weight.stride(0), table.stride(0),
         cache.stride(0), cache.size(1), heads, dim, width,
-        max(16, triton.next_power_of_2(heads)), triton.next_power_of_2(dim), 64,
-        WIDTH_BOUND=width_bound, BF16=query.dtype == torch.bfloat16)
+        max(16, triton.next_power_of_2(heads)), triton.next_power_of_2(dim), tile,
+        triton.next_power_of_2(width), query.dtype == torch.bfloat16, rows,
+        triton.next_power_of_2(rows) if balanced else 0, num_stages=2 if balanced else 3)
     return result
 
 

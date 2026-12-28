@@ -179,3 +179,39 @@ def test_score_pages_graph_replay(pages, strided, dtype):
             expected = (dots.clamp_min(0) * weights[r, :, None]).sum(0)
             expected *= scales[physical, positions % 16, 0]
             torch.testing.assert_close(result[r, :length], expected, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize('rows', [2, 7, 60, 128, 129])
+def test_ragged_fp8_score_graph_replay(rows):
+    """Replay disjoint workloads, including empty rows and ranges spanning
+    multiple rows."""
+    if torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip('FP8 dot requires Hopper or newer')
+    torch.manual_seed(rows)
+    pages, blocks = 1025, 37
+    packed = torch.empty(blocks, 18, 1, 132, device='cuda', dtype=torch.uint8)[:, :16]
+    keys, scales = kpool_packed_cache_views(packed, 128)
+    keys.copy_(torch.randint(-3, 4, keys.shape, device='cuda').to(keys.dtype))
+    scales.copy_(torch.rand(scales.shape, device='cuda'))
+    query = torch.randint(-3, 4, (rows, 34, 128), device='cuda').to(keys.dtype)[:, :32]
+    weights = torch.randn(rows, 34, device='cuda')[:, :32]
+    table = page_table(rows, pages + 3)[:, :pages].remainder_(blocks)
+    lengths = torch.zeros(rows, device='cuda', dtype=torch.int64)
+
+    score_paged(query, weights, packed, lengths, table)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = score_paged(query, weights, packed, lengths, table)
+    for sizes in ([-1, 0], [0, pages * 16 - 1], [1, 127, 128, 129, 0, 1793, 2151]):
+        table.add_(5).remainder_(blocks)
+        lengths.copy_(torch.tensor((sizes * rows)[:rows], device='cuda'))
+        graph.replay()
+        for row, length in enumerate(lengths.tolist()):
+            if length <= 0:
+                continue
+            columns = torch.arange(length, device='cuda')
+            indices = table[row, columns // 16].long(), columns % 16
+            selected = keys.float()[indices]
+            dots = query[row].float() @ selected.T
+            expected = (dots.relu() * weights[row, :, None]).sum(0) * scales[indices].flatten()
+            torch.testing.assert_close(result[row, :length], expected, rtol=1e-4, atol=1e-4)

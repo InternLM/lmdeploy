@@ -6,7 +6,7 @@ import torch
 from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.kv_connector.base import KVConnectorOutput, KVConnectorOutputAggregator
 from lmdeploy.pytorch.long_context import get_store_interval_checkpoint, store_grid_points
-from lmdeploy.pytorch.messages import InputEmbeddings
+from lmdeploy.pytorch.messages import InputEmbeddings, UpdateTokenMode
 from lmdeploy.pytorch.multimodal.data_type import MultiModalData
 from tests.pytorch.compact_state_reference import checkpoint_ready
 from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker, _maker
@@ -368,12 +368,15 @@ def test_remote_coverage_reaches_the_prefill_binder(monkeypatch, predecessor, ex
         _finish_store_maker(maker)
 
 
-@pytest.mark.parametrize('reset', ['recompute', 'new_turn', 'finish', 'reject_load'])
-def test_interval_publication_tracks_producer_lifetime(monkeypatch, reset):
+@pytest.mark.parametrize('defer', [False, True])
+@pytest.mark.parametrize('reset', ['recompute', 'new_turn', 'reuse_session', 'finish', 'reject_load'])
+def test_split_publication_tracks_producer_lifetime(monkeypatch, reset, defer):
     """Recycled slots and request IDs cannot authenticate a new computation."""
-    monkeypatch.setattr(envs, 'store_checkpoint_interval', 256)
-    maker, store = _interval_maker(width=4, requests=1)
+    monkeypatch.setattr(envs, 'store_checkpoint_interval', 0 if defer else 256)
+    maker, store = _interval_maker(width=4, requests=1, prefix=True, checkpoint_budget=4)
     paging = maker.scheduler
+    paging.cache_config.prefix_cache_decode_save_first = defer
+    paging.cache_config.prefix_cache_decode_store_last_only = defer
     owner = maker.compact_state_manager
     try:
         seq = paging.add_session(0).add_sequence(list(range(705)))
@@ -388,6 +391,8 @@ def test_interval_publication_tracks_producer_lifetime(monkeypatch, reset):
             assert owner.bank_for(seq).auxiliary_id == bank.auxiliary_id
         elif reset == 'new_turn':
             store.on_new_request(seq)
+        elif reset == 'reuse_session':
+            seq.update_token_ids([42], mode=UpdateTokenMode.INPUTS)
         elif reset == 'finish':
             store.request_finished(seq)
         else:
@@ -407,5 +412,70 @@ def test_noninterval_saves_keep_independent_publications(monkeypatch):
         maker.compact_state_manager.allocate(seq)
         assert store._compact_publication_id(seq) != store._compact_publication_id(seq)
         assert not store._compact_publications
+    finally:
+        _finish_store_maker(maker)
+
+
+@pytest.mark.parametrize('local_cache', [False, True])
+@pytest.mark.parametrize('defer', [False, True])
+def test_failed_store_restore_cannot_replace_an_active_prefill(monkeypatch, local_cache, defer):
+    from lmdeploy.pytorch.engine.inputs_maker import EngineRole
+
+    monkeypatch.setattr(envs, 'store_checkpoint_interval', 256)
+    monkeypatch.setattr(envs, 'store_checkpoint_keep', 2)
+    maker = _maker(width=1, budget=512, requests=8, block_size=64, store_role='kv_both',
+                   store_credits=8, checkpoint_budget=6 if local_cache else 0, prefix=local_cache)
+    maker.config.role = EngineRole.Prefill
+    paging = maker.scheduler
+    store = paging.kv_connector.connector_scheduler
+    paging.cache_config.prefill_save_last_only = paging.seq_meta.prefill_save_last_only = True
+    paging.seq_meta.store_checkpoint_interval = paging.cache_config.store_checkpoint_interval
+
+    def lookup(request_id, *args, **kwargs):
+        return (64, 64) if request_id == short.seq_id else 0
+
+    monkeypatch.setattr(store.client, 'lookup', lookup)
+    monkeypatch.setattr(store.client, 'submit', lambda *a, **k: None)
+
+    def advance(seq, parts):
+        saves = _advance(maker, seq, chunk_lengths=parts)
+        if saves:
+            paging.update_connector_output(KVConnectorOutput(completed_save_ids={s.save_id for s in saves}))
+
+    try:
+        short = paging.add_session(1).add_sequence([7] * 335)
+        chunks = []
+        if defer:
+            # A deferred lookup remains reusable until a real load fails.
+            long = paging.add_session(0).add_sequence([5] * 1201)
+            with monkeypatch.context() as ctx:
+                ctx.setattr(paging.block_trie.state_checkpoints, 'make_load_state_available', lambda seq: False)
+                advance(long, chunks)
+            assert paging.num_remote_loading() == 0
+            assert short.prefix_cache.store_prefill_predecessor == 64
+        else:
+            maker._make_forward_inputs(True)
+            long = paging.add_session(0).add_sequence([5] * 1201)
+
+        advance(long, chunks)
+        assert maker.long_context_chunker.seq is long
+        assert paging.num_remote_loading() == 1
+        assert short.prefix_cache.store_prefill_predecessor == 64
+        # With the remote checkpoint at 64, all remaining tokens fit in
+        # one forward. Without it, replay needs an internal save at 64.
+        paging.update_connector_output(KVConnectorOutput(finished_receiving={short.seq_id},
+                                                         failed_receiving={short.seq_id}))
+        assert short.prefix_cache.store_prefill_predecessor == 0
+        for _ in range(4 - len(chunks)):
+            advance(long, chunks)
+        assert chunks == [512, 128, 256, 305]
+        assert not maker.long_context_chunker.enabled()
+        paging.end_session(0)
+
+        chunks = []
+        advance(short, chunks)
+        advance(short, chunks)
+        assert chunks == [64, 271]
+        assert not maker.long_context_chunker.enabled()
     finally:
         _finish_store_maker(maker)

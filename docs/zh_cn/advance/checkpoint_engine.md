@@ -135,6 +135,11 @@ def request_lmdeploy(socket_paths):
     response.raise_for_status()
 ```
 
+启用 RL Mooncake Store 权重版本管理时，Broadcast 和 P2P 的回调都可以发送
+`json={'zmq_handles': handles, 'weight_version': version}`。每次完整换权使用一个新的非空版本，
+并将同一版本传给所有目标服务。等所有目标的 HTTP 回调均成功后，再用该版本跨服务复用缓存。
+省略该字段时，仍使用引擎私有版本。`weight_version` 不是 ParameterServer 的 checkpoint 名称。
+
 调用 `update` 前，按照 checkpoint-engine 的 `ParameterServer` API 注册并
 gather checkpoint。多 ParameterServer rank 之间必须按照排序后的 checkpoint
 文件名或 tensor name 进行确定性分片。

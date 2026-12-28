@@ -105,7 +105,8 @@ def register(router: APIRouter, server_context) -> None:
           tool, while `required` constrains generation to at least one valid
           call. Specifying a particular tool via
           ``{"type": "function", "function": {"name": "my_function"}}``
-          forces the model to call that tool.
+          forces the model to call that tool. The default is ``auto`` when tools
+          are present and ``none`` otherwise.
 
         Additional arguments supported by LMDeploy:
 
@@ -135,7 +136,9 @@ def register(router: APIRouter, server_context) -> None:
         """
         json_request = await raw_request.json()
         try:
-            pd_options = parse_pd_request(json_request, server_context.async_engine, allow_legacy=True)
+            pd_options = parse_pd_request(
+                json_request, server_context.async_engine, allow_legacy=True,
+                expanded_image_ids=request.input_ids if request.image_tokens_expanded else None)
         except RequestError as error:
             return create_request_error_response(error)
         migration_request = pd_options['migration_request']

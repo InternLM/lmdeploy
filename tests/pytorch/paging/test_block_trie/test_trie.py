@@ -1,3 +1,5 @@
+import asyncio
+
 import numpy as np
 import pytest
 
@@ -10,6 +12,52 @@ from ._utils import BlockTrieTestMixin
 
 
 class TestBlockTrie(BlockTrieTestMixin):
+
+    @pytest.mark.parametrize('changed, expected_blocks', [(None, 3), (0, 0), (23, 1), (32, 1), (48, 2)])
+    def test_pd_mtp_match_verifies_bytes_and_lookahead_on_collision(self, scheduler, monkeypatch,
+                                                                   changed, expected_blocks):
+        """A collision must not share a mismatched KV or the draft's next
+        token."""
+        trie = scheduler.block_trie
+        monkeypatch.setattr(trie, '_hash_block', lambda ids, extra: 1)
+        scheduler.seq_meta.prefix_cache_token_lookahead = 1
+        assert scheduler.seq_meta.block_size == 16
+        tokens = np.arange(49, dtype=np.int64)
+        first = scheduler.add_session(0).add_sequence(tokens)
+        scheduler.block_manager.allocate(first)
+        trie.allocate(first)
+        second = tokens.copy()
+        if changed is not None:
+            second[changed] += 1
+        incoming = scheduler.add_session(1).add_sequence(second)
+        trie.match_pd_prefix(incoming, len(second))
+        assert incoming.num_history_ids == expected_blocks * 16
+        expected = first.logical_blocks.get_real_blocks()[:expected_blocks]
+        assert np.array_equal(incoming.logical_blocks.get_real_blocks(), expected)
+
+    @pytest.mark.parametrize('lookahead', [0, 1, 2])
+    def test_pd_match_multiple_branches(self, scheduler, lookahead):
+        trie = scheduler.block_trie
+        scheduler.seq_meta.prefix_cache_token_lookahead = lookahead
+        size = scheduler.seq_meta.block_size
+        originals = []
+        for index in range(2):
+            tokens = [3] * (size + 1) + [4 + index] * (size + 1)
+            seq = scheduler.add_session(index).add_sequence(tokens)
+            scheduler.block_manager.allocate(seq)
+            trie.allocate(seq)
+            originals.append((tokens, seq.logical_blocks.get_real_blocks().copy()))
+        for index, (tokens, blocks) in enumerate(originals):
+            incoming = scheduler.add_session(index + 2).add_sequence(tokens)
+            trie.match_pd_prefix(incoming, len(tokens))
+            assert incoming.num_history_ids == 2 * size
+            assert np.array_equal(incoming.logical_blocks.get_real_blocks(), blocks[:2])
+
+    def test_hash_integer_width_and_strides(self, block_trie):
+        ids = np.arange(0, 64, 2, dtype=np.int64)
+        view = np.arange(64, dtype=np.int32)[::2]
+        assert block_trie._hash_block(ids, ()) == block_trie._hash_block(view, ())
+        assert block_trie._hash_block(ids, ()) == block_trie._hash_block(view.astype('>i8'), ())
 
     def test_allocate(self, block_trie, block_mgr, scheduler):
         allocator = block_trie.allocator
@@ -501,8 +549,8 @@ class TestBlockTrie(BlockTrieTestMixin):
 
         routes = matched.all_routed_experts.get_real()
         resp = SimpleNamespace(type=ResponseType.FINISH, data={'routed_experts': routes})
-        result = EngineInstance._get_extra_outputs(
-            SimpleNamespace(_enable_transfer_obj_ref=False), resp, len(routes) + 1, return_start)
+        result = asyncio.run(EngineInstance._get_extra_outputs(
+            SimpleNamespace(_enable_transfer_obj_ref=False), resp, len(routes) + 1, return_start))
         np.testing.assert_array_equal(result['routed_experts'], experts[return_start:])
         assert matched.num_history_ids > return_start
         np.testing.assert_array_equal(matched.all_routed_experts.get_real(), experts)

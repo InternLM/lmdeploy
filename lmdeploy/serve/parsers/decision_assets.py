@@ -19,6 +19,7 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from requests import RequestException
 
+from lmdeploy.serve.parsers.decision_limits import FACTOR, LIMITS, MAX_OCCURRENCES
 from lmdeploy.vl.media.connection import load_from_url
 from lmdeploy.vl.media.image import ImageMediaIO
 
@@ -26,28 +27,27 @@ from lmdeploy.vl.media.image import ImageMediaIO
 MAX_FILE_BYTES = 16 * 1024**2
 # Systemone byte limit for HTTP bodies, processed PNG totals, and expanded image-plus-text content.
 MAX_TOTAL_BYTES = 32 * 1024**2
-# Maximum image occurrences per request, counting repeated references separately.
-MAX_OCCURRENCES = 8
-# Resize alignment in pixels: patch_size (16) times merge_size (2), one visual token per grid cell.
-FACTOR = 32
-# Minimum resize target per image in pixels, corresponding to 64 visual tokens.
-MIN_PIXELS = 64 * FACTOR**2
-# Maximum resize budget per image in pixels, corresponding to 1024 visual tokens.
-MAX_PIXELS_PER_IMAGE = 1024 * FACTOR**2
-# Total resize budget in pixels, corresponding to 4096 visual tokens shared across image occurrences.
-MAX_PIXELS_PER_REQUEST = 4096 * FACTOR**2
+MIN_PIXELS = LIMITS.min_pixels
+MAX_PIXELS_PER_IMAGE = LIMITS.image_pixels
+MAX_PIXELS_PER_REQUEST = LIMITS.request_pixels
+MAX_IMAGE_BYTES = LIMITS.image_bytes
+
 
 class DecisionImageIO(ImageMediaIO):
     """Decisions image policy from a8fe089, also applied to downloaded
     bytes."""
 
-    max_bytes = 10 * 1024**2
+    max_bytes = MAX_IMAGE_BYTES
+
+    def _size_error(self) -> ValueError:
+        limit = f'{self.max_bytes // 1024**2} MiB' if self.max_bytes % 1024**2 == 0 else f'{self.max_bytes} bytes'
+        return ValueError(f'Image exceeds the {limit} decoded-byte limit.')
 
     def load_base64(self, media_type, data):
         if not media_type.lower().startswith('image/'):
             raise ValueError('Image data URI must use an image MIME type.')
         if len(data) > 4 * ((self.max_bytes + 2) // 3):
-            raise ValueError('Image exceeds the 10 MiB decoded-byte limit.')
+            raise self._size_error()
         try:
             raw = base64.b64decode(data, validate=True)
         except (binascii.Error, ValueError, TypeError) as exc:
@@ -56,7 +56,7 @@ class DecisionImageIO(ImageMediaIO):
 
     def load_bytes(self, data):
         if len(data) > self.max_bytes:
-            raise ValueError('Image exceeds the 10 MiB decoded-byte limit.')
+            raise self._size_error()
         if not data:
             raise ValueError('Image payload must not be empty.')
         try:
@@ -93,15 +93,15 @@ def prepare_decision_images(image_inputs, *, allowed_media_domains=None):
                 else:
                     images[url] = load_from_url(url, loader, allowed_media_domains=allowed_media_domains,
                                                 max_download_bytes=loader.max_bytes)
-            except (ValueError, RequestException) as exc:
+                image = images[url]
+                images[url] = resize_image(image, len(image_inputs))
+                if images[url] is not image:
+                    image.close()
+            except (ValueError, RequestException, AssetError) as exc:
                 if isinstance(exc, RequestException):
                     exc = ValueError('Could not download image.')
                 raise ValidationError.from_exception_data('DecisionInputImage', [dict(
                     type='value_error', loc=location, ctx={'error': exc})]) from exc
-        for url, image in images.items():
-            images[url] = resized = resize_image(image, len(image_inputs))
-            if resized is not image:
-                image.close()
     except BaseException:
         for image in images.values():
             image.close()
@@ -357,19 +357,22 @@ def unpack_multipart(raw, content_type):
 
 
 def resized_size(width, height, image_count):
-    if image_count < 1 or image_count > 8:
+    if image_count < 1 or image_count > MAX_OCCURRENCES:
         raise ValueError('Expected 1 to 8 images')
     budget = min(MAX_PIXELS_PER_IMAGE, (MAX_PIXELS_PER_REQUEST // image_count // FACTOR**2) * FACTOR**2)
     w = max(FACTOR, round(width / FACTOR) * FACTOR)
     h = max(FACTOR, round(height / FACTOR) * FACTOR)
+    # At a fixed area, scaled_width**2 = area * width / height. Round in grid
+    # units with integer arithmetic so exact multiples never lose a cell.
     if w * h > budget:
-        scale = math.sqrt(width * height / budget)
-        w = max(FACTOR, math.floor(width / scale / FACTOR) * FACTOR)
-        h = max(FACTOR, math.floor(height / scale / FACTOR) * FACTOR)
+        w = max(1, math.isqrt(budget * width // (height * FACTOR**2))) * FACTOR
+        h = max(1, math.isqrt(budget * height // (width * FACTOR**2))) * FACTOR
     elif w * h < MIN_PIXELS:
-        scale = math.sqrt(MIN_PIXELS / (width * height))
-        w = math.ceil(width * scale / FACTOR) * FACTOR
-        h = math.ceil(height * scale / FACTOR) * FACTOR
+        # For positive integers, ceil(sqrt(a / b)) = isqrt((a - 1) // b) + 1.
+        w = (math.isqrt((MIN_PIXELS * width - 1) // (height * FACTOR**2)) + 1) * FACTOR
+        h = (math.isqrt((MIN_PIXELS * height - 1) // (width * FACTOR**2)) + 1) * FACTOR
+    if not MIN_PIXELS <= w * h <= budget:
+        raise AssetError('Aligned image dimensions cannot satisfy the configured pixel budgets.')
     return w, h
 
 

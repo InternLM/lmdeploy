@@ -52,7 +52,7 @@ class DeviceCommunicator:
         dist.all_gather_into_tensor(gathered, input, group=self.device_group)
         if dim == 0:
             return gathered
-        return gathered.view(world_size, *input.shape).transpose(0, 1).reshape(input.size(0), -1)
+        return gathered.view(world_size, *input.shape).transpose(0, 1).flatten(1)
 
     def create_all_gather_workspace(self, gathered_width: int, device: torch.device, dtype: torch.dtype,
                                     *, dim: int = -1, reuse_sync: bool = True, capacity_bytes: int = 64 * 1024 * 1024):

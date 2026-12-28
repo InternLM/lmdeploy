@@ -810,8 +810,11 @@ def test_int64_fields_match_cpu_target(val, monkeypatch):
             gloo.assert_not_called()
             return
     gather = DistGatherScalar(val, 2)
-    torch.testing.assert_close(gather.all_vals, target)
-    local = gloo.call_args.args[1]
+    assert gather.all_vals.shape == target.shape
+    assert gather.all_vals.dtype == target.dtype
+    assert gather.all_vals.device == target.device
+    output, local = gloo.call_args.args[:2]
+    assert output.data_ptr() == gather.all_vals.data_ptr()
     torch.testing.assert_close(local.view(target.dtype), target[:1])
     fields = _int64_fields(val)
     if target.dtype != torch.int64:

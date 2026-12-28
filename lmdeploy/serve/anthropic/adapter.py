@@ -19,6 +19,7 @@ from .protocol import (
     MessageTextBlock,
     MessageThinkingBlock,
     MessageToolUseBlock,
+    ToolChoiceNoneParam,
     ToolChoiceParam,
     ToolChoiceToolParam,
     ToolParam,
@@ -55,6 +56,15 @@ def detect_inline_system_support(chat_template) -> bool:
     return isinstance(prompt, str) and sentinel in prompt
 
 
+def enabled_tools(request: MessagesRequest | CountTokensRequest) -> list[ToolParam] | None:
+    """Use the same tool definitions for validation, generation and
+    counting."""
+
+    if request.tool_choice == 'none' or isinstance(request.tool_choice, ToolChoiceNoneParam):
+        return None
+    return request.tools
+
+
 def to_openai_tools(tools: list[ToolParam] | None) -> list[Tool] | None:
     """Convert Anthropic tools into OpenAI protocol tool entries."""
 
@@ -72,20 +82,13 @@ def to_openai_tools(tools: list[ToolParam] | None) -> list[Tool] | None:
     ]
 
 
-def normalize_tool_choice(tool_choice: ToolChoiceParam | str | None) -> ToolChoice | str:
-    """Map Anthropic tool choice values to OpenAI-compatible values."""
+def normalize_tool_choice(tool_choice: ToolChoiceParam) -> ToolChoice | str:
+    """Map an explicit Anthropic tool choice to its OpenAI equivalent."""
 
-    if tool_choice is None:
-        return 'auto'
-    if isinstance(tool_choice, str):
-        if tool_choice == 'any':
-            return 'required'
-        return tool_choice
     if isinstance(tool_choice, ToolChoiceToolParam):
         return ToolChoice(function=ToolChoiceFuncName(name=tool_choice.name))
-    if tool_choice.type == 'any':
-        return 'required'
-    return 'auto'
+    choice = tool_choice if isinstance(tool_choice, str) else tool_choice.type
+    return 'required' if choice == 'any' else choice
 
 
 def _safe_parse_tool_input(arguments: str | None) -> dict[str, Any]:

@@ -1,5 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
+from copy import copy
+
 import torch
 
 from ...model_inputs import ModelInputs
@@ -9,6 +11,13 @@ from .base import SPEC_PROPOSERS, BaseSpecProposer
 
 @SPEC_PROPOSERS.register_module(name='deepseek_mtp')
 class DeepseekMTP(BaseSpecProposer):
+
+    def _get_quant_config(self):
+        """Expand MTP exclusions on a copy of the draft config."""
+        from ...models.utils.model import DeployModelMixin
+
+        # Bundled MTP wrappers do not inherit DeployModelMixin.
+        return DeployModelMixin.update_quant_config(copy(super()._get_quant_config()))
 
     def build_model(self, empty_init: bool, target_model: torch.nn.Module = None, build_model_ctx=None):
         """Build the draft model and bind the target embedding."""
@@ -38,7 +47,9 @@ class DeepseekMTP(BaseSpecProposer):
 
         if hasattr(draft_model, 'prepare_hidden_states_for_logits'):
             hidden_states = draft_model.prepare_hidden_states_for_logits(hidden_states)
-            logits = self.target_model.get_logits(hidden_states)
+            draft_head = getattr(draft_model, 'draft_head', None)
+            project = draft_head if draft_head is not None else self.target_model.get_logits
+            logits = project(hidden_states)
         else:
             logits = self.get_logits(hidden_states)
         target_hidden_states = hidden_states

@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any
 
@@ -107,6 +107,10 @@ class BaseSpecProposer:
         # Set by SpecModelAgent after construction
         self.guided_helper = GuidedSpecHelper()
 
+    def _get_quant_config(self):
+        """Independent drafts may use a different checkpoint quantization."""
+        return self.specdecode_config.model_config.quant_config
+
     def build_model(self, empty_init: bool, target_model: torch.nn.Module = None, build_model_ctx=None):
         if self.specdecode_config is None:
             return
@@ -116,6 +120,8 @@ class BaseSpecProposer:
         if custom_module_map is not None:
             update_custom_module_map(custom_module_map)
         logger.debug('build draft model')
+        if build_model_ctx is not None:
+            build_model_ctx = replace(build_model_ctx, quant_config=self._get_quant_config())
         patched_model = build_patched_model(
             model_config,
             device=self.device,

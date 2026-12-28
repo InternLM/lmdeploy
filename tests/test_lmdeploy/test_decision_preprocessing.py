@@ -300,3 +300,59 @@ def test_openai_instruction_images_match_explicit_multimodal_prompt(checkpoint, 
         assert 'ASSET_' not in preprocessing_engine.tokenizer.decode(actual['input_ids'])
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('systemone', [False, True])
+@pytest.mark.parametrize('images', [0, 8])
+def test_complete_decision_prompt(checkpoint, preprocessing_engine, monkeypatch, systemone, images):
+    from dataclasses import replace
+
+    from lmdeploy.serve.openai.decision_protocol import SystemoneRequest
+    from lmdeploy.serve.parsers import decision_assets
+    from lmdeploy.serve.parsers.decision_parser import DecisionParser, create_decision_context
+
+    monkeypatch.setattr(decision_assets, 'MIN_PIXELS', 1024)
+    monkeypatch.setattr(decision_assets, 'MAX_PIXELS_PER_IMAGE', 16384)
+    monkeypatch.setattr(decision_assets, 'MAX_PIXELS_PER_REQUEST', 131072)
+    stream = BytesIO()
+    Image.new('RGB', (320, 320), 'red').save(stream, format='PNG')
+    data = base64.b64encode(stream.getvalue()).decode()
+    if systemone:
+        request = SystemoneRequest(state=['img-ref'] * images if images else 'test',
+                                   assets={'img-ref': dict(format='png', data_base64=data)} if images else {},
+                                   questions={'q': dict(type='noul', instructions='Check')})
+    else:
+        content = [dict(type='input_text', text='test')]
+        content.extend(dict(type='input_image', image_url='data:image/png;base64,' + data) for _ in range(images))
+        request = dict(model='local', input=[dict(role='user', content=content)],
+                       questions=[dict(type='predicate', instructions='Check')])
+    engine = preprocessing_engine
+    context = create_decision_context(engine, checkpoint, temperature=1)
+    parser = DecisionParser(request, replace(context, max_noncausal_tokens=32768))
+    inputs = parser.prepare_input(tokenizer=engine.tokenizer)
+    assert len(inputs.gen_config.logprob_extra_token_ids) == 2
+    tokenizer = engine.tokenizer.model.model
+    processor = engine.vl_encoder.model.processor
+    messages = [dict(message) for message in inputs.messages]
+    if images:
+        messages[1]['content'] = [dict(type='image') if part['type'] == 'image_data' else part
+                                  for part in messages[1]['content']]
+    template = processor if images else tokenizer
+    text = template.apply_chat_template(messages, tokenize=False, add_generation_prompt=False,
+                                        enable_thinking=False, add_vision_id=True)
+    if images:
+        expected = processor(text=[text], images=[Image.new('RGB', (128, 128), 'red')] * images,
+                             do_resize=False, return_tensors='pt')['input_ids'][0].tolist()
+    else:
+        expected = tokenizer.encode(text, add_special_tokens=False)
+    result = asyncio.run(engine.prompt_processor.get_prompt_input(inputs.messages, **inputs.preprocess_kwargs))
+    assert result['input_ids'] == expected
+    assert expected.count(context.image_token_id) == 16 * images
+    parser.finalize_input(SimpleNamespace(inputs=result, gen_config=inputs.gen_config))
+    assert inputs.gen_config.logprob_start_len == expected.index(context.marker_id) - 1
+
+    legacy = DecisionParser(request, replace(context, max_noncausal_tokens=None))
+    legacy_inputs = legacy.prepare_input(tokenizer=engine.tokenizer)
+    old = asyncio.run(engine.prompt_processor.get_prompt_input(
+        legacy_inputs.messages, **legacy_inputs.preprocess_kwargs))
+    assert old['input_ids'] + tokenizer.encode('<|im_end|>\n', add_special_tokens=False) == expected

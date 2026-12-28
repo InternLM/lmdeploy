@@ -608,6 +608,20 @@ Processor output controls `return_tensors` and `return_metadata` are frontend-ow
 
 Raw image token-ID requests keep the caller's text IDs. LMDeploy passes matching image-placeholder text to the processor, then expands the original image placeholders using the processed grids. Native GLM raw-video/mixed requests use `text=None` for media-only processing before expanding the original IDs. This does not add generic raw-video support for other models. Ordinary string prompts are passed through unchanged.
 
+For PyTorch Hybrid with GLM-5.3-Flash or Qwen3.5 static images, send the full unpadded training IDs without collapsing image tokens. For example:
+
+```python
+payload = dict(input_ids=training_ids, image_data=image_urls, image_tokens_expanded=True)
+requests.post(base_url + '/generate', json=payload)
+for route in ('/v1/chat/completions', '/v1/messages'):
+    requests.post(base_url + route, json=dict(payload, model=model, messages=[], max_tokens=32, return_token_ids=True),
+                  headers={'anthropic-version': '2023-06-01'})
+```
+
+Send all original images in order and use the same image budgets as training in `mm_processor_kwargs.image` (GLM: image tokens; Qwen: pixels). Each image must match one distinct contiguous run of its image ID. A mismatched run returns HTTP 400. To revert, send one placeholder per image **and** omit the flag.
+
+For PyTorch prefill/decode disaggregation, use `/v1/chat/completions` or `/v1/messages`. Prefill validates the image spans. Forward its v4 handoff and final prompt IDs to Decode together with the original images, raw request IDs, flag and processor options. Decode reuses the imported IDs and only processes the images if recomputation is requested. `/generate` does not parse PD handoffs; its scoring-only mode remains Hybrid-only.
+
 ### Video sampling and backward compatibility
 
 For video files and URLs, LMDeploy's media loader decodes and samples frames **before** calling the HF processor. Set `media_io_kwargs.video.fps/num_frames` to control sampling. The loader defaults to at most 32 frames; when both a positive `fps` and `num_frames` apply, the tighter frame-count limit wins. The processor's own sampling defaults do not automatically configure the loader.

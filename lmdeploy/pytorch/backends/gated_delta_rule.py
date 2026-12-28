@@ -170,6 +170,7 @@ class GatedDeltaMetaImpl(ABC):
 class GatedDeltaMetaBuildSpec(BuildSpec[GatedDeltaMetaImpl]):
     """Request construction of a gated-delta metadata operator."""
     indexed_state: bool = False
+    use_kda: bool = False
 
 
 class GatedDeltaRuleImpl(ABC):
