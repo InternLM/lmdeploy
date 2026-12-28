@@ -1384,6 +1384,49 @@ def test_final_save_uses_coverage_established_by_later_chunk(monkeypatch, specul
 
 
 @pytest.mark.parametrize('speculative', [False, True])
+@pytest.mark.parametrize('local_prefix', [False, True])
+def test_local_hit_inherits_loaded_store_prefix(speculative, local_prefix):
+    from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker, _store_maker
+
+    maker, store = _store_maker(apc=True, role='kv_both', width=6 if speculative else 1)
+    scheduler = maker.scheduler
+    if speculative:
+        scheduler.seq_meta.strategy = ARSpecSequenceStrategy(recompute_blocks=0)
+    for config in (scheduler.cache_config, scheduler.seq_meta):
+        config.prefix_cache_token_lookahead = int(speculative)
+        config.prefix_cache_decode_save_first = True
+        config.prefix_cache_decode_state_interval = 1024
+        config.prefill_save_last_only = True
+    scheduler.cache_config.prefix_cache_decode_store_last_only = True
+    scheduler.decode_checkpoints.store_last_only = True
+    if local_prefix:
+        _start_decode(maker, 0, 70)
+        scheduler.end_session(0)
+        maker.running_seqs = []
+
+    source = scheduler.add_session(1).add_sequence(list(range(130)))
+    store.client.lookup.return_value = 128
+    assert not scheduler.schedule(is_prefill=True).running
+    load, = scheduler.build_connector_meta([]).load_requests
+    assert len(load.block_ids) == (1 if local_prefix else 2)
+    scheduler.update_connector_output(KVConnectorOutput(finished_receiving={source.seq_id}))
+    assert store.get_store_prefix(source).covered_blocks() == 2
+    scheduler.end_session(1)
+
+    # The local hit produces no new full prefill page. Its decode may send
+    # just the next page because the loaded state covered the first two.
+    store.client.lookup.return_value = 0
+    seq, prefill = _start_decode(maker, 2, 130)
+    assert seq.cached_tokens == 128 and not prefill
+    assert seq.prefix_cache.restored_store_prefix.covered_blocks() == 2
+    _advance_to_checkpoint(scheduler, seq, 192)
+    save, = _finish_decode(scheduler, seq)
+    assert (save.start_block, len(save.block_ids), save.state.boundary_tokens) == (2, 1, 192)
+    scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
+    _finish_store_maker(maker)
+
+
+@pytest.mark.parametrize('speculative', [False, True])
 def test_covered_prefix_stops_at_the_borrowed_state(speculative):
     from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker
 
