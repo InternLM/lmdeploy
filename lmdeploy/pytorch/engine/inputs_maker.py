@@ -1871,6 +1871,12 @@ class InputsMakerAsync:
         delayer = self._prefill_delayer_active()
         if delayer and kind is not None and (inputs is None or not inputs.is_dummy):
             self._add_delayer_signals(forward_inputs, kind)
+        if next_running and getattr(self.config, 'role', None) == EngineRole.Decode:
+            # Session cancellation can run during forward_async. The new
+            # forward already owns its block table at that point.
+            forward_id = self.scheduler.sequence_lifecycle.submit_pd_forward(next_running)
+            carrier = forward_inputs['cache_inputs'] or CacheCheckpointInputs()
+            forward_inputs['cache_inputs'] = replace(carrier, pd_forward_id=forward_id)
         trace_batch = begin_prefill(next_running, inputs) if TRACE_ENABLED else None
         try:
             await self.executor.forward_async(forward_inputs)

@@ -19,8 +19,13 @@ class TritonHCPrePostImpl(HCPrePostImpl):
             self._gluon = False
 
     def supports_fused_decode(self, x: torch.Tensor, norm_weight: torch.Tensor) -> bool:
-        return (x.is_cuda and torch.version.cuda is not None and x.ndim == 4 and self.hc_mult == x.size(2) == 4
-                and x.size(3) in (4096, 7168) and 0 < x.size(0) * x.size(1) <= 32
+        if not (x.is_cuda and torch.version.cuda is not None and x.ndim == 4 and self.hc_mult == x.size(2) == 4):
+            return False
+        rows = x.size(0) * x.size(1)
+        # GLM verifies six positions per request with five MTP drafts.
+        supported = ((0 < rows <= 32 and x.size(3) in (4096, 7168))
+                     or (32 < rows <= 96 and x.size(3) == 4096 and x.is_contiguous()))
+        return (supported
                 and norm_weight.shape == (x.size(3),) and x.dtype == norm_weight.dtype == torch.bfloat16
                 and torch.cuda.get_device_capability(x.device)[0] == 9)
 

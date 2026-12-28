@@ -46,7 +46,7 @@ def _case(monkeypatch, family, lengths, histories, width, checkpoint=False):
                            cu_seqlens_q=torch.nn.functional.pad(qlen.cumsum(0), (1, 0)))
     legacy_ids = torch.arange(1, batch + 1, device='cuda')
     legacy = cuda.GatedDeltaMeta(total, 4, legacy_ids, attn)
-    with manager.context(SimpleNamespace(ssm_state_meta=ids, ssm_prefill_meta=plan)):
+    with manager.context(SimpleNamespace(ssm_state_meta=ids, ssm_prefill_meta=plan, packed_q_lengths=None)):
         meta = cuda.CudaGatedDeltaMetaImpl(indexed_state=True).forward(total, 4, legacy_ids + 1000, attn)
     assert not hasattr(meta, 'conv_idx')  # legacy gather/offset setup was not executed
     assert meta.ssm_state_meta is ids

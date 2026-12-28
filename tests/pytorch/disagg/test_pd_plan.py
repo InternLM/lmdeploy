@@ -60,3 +60,60 @@ def test_explicit_group_pairs_copy_independent_entries(kv_cached):
         for src, dst in group_pairs[group]:
             expected[dst].copy_(source[src])
         assert torch.equal(destination, expected), group
+
+
+@pytest.mark.parametrize('group', ['target', 'draft'])
+def test_packed_plan_retains_run_order_and_layer_strides(group):
+    from lmdeploy.pytorch.disagg.backend.mooncake import _expand_runs
+    from lmdeploy.pytorch.disagg.messages import PoolRunAssignment
+
+    def pool(entries):
+        return DistServeCachePoolInfo(shape=(2, 4, entries, 7), dtype='torch.float16',
+                                      element_size=2, entry_axis=2, group=group)
+
+    local, remote = [pool(15), pool(15)], [pool(13), pool(13)]
+    pairs = [(3, 4), (4, 5), (10, 14), (1, 12), (6, 0), (7, 1), (8, 2)]
+    groups = {group: pairs}
+    plain = build_cache_pool_assignments(local, remote, (), group_pairs=groups)
+    packed = build_cache_pool_assignments(local, remote, (), group_pairs=groups, pack_runs=True)
+    assert len(packed) == 2
+    assert all(isinstance(task, PoolRunAssignment) for task in packed)
+    assert packed[0].runs is packed[1].runs
+    assert sum(task.num_segments for task in packed) == len(plain) == 64
+    assert sum(task.length for task in packed) == sum(task.length for task in plain)
+    for item in packed:
+        actual = _expand_runs(item, 8 * 15 * 14, 8 * 13 * 14)
+        expected = [(t.source_offset, t.target_offset, t.length) for t in plain if t.mr_key == item.mr_key]
+        assert list(zip(*actual)) == expected
+
+    assert not build_cache_pool_assignments(local, remote, (), group_pairs={group: []}, pack_runs=True)
+    for pair in [(-1, 8), (2, -1), (13, 8), (2, 15)]:
+        with pytest.raises(RuntimeError, match='outside'):
+            build_cache_pool_assignments(local, remote, (), group_pairs={group: pairs + [pair]}, pack_runs=True)
+
+
+def test_packed_plan_leaves_different_entry_axes_on_segment_path():
+    local = DistServeCachePoolInfo(shape=(8, 32, 2), dtype='torch.uint8', element_size=1, entry_axis=1)
+    remote = local.model_copy(update=dict(shape=(32, 8, 2), entry_axis=0))
+    pairs = [(i, 31 - i) for i in range(32)]
+    assert build_cache_pool_assignments([local], [remote], pairs, pack_runs=True) == (
+        build_cache_pool_assignments([local], [remote], pairs))
+
+
+def test_packed_plan_shares_target_and_draft_only_when_identical():
+    target = DistServeCachePoolInfo(shape=(2, 18, 7), dtype='torch.uint8', element_size=1, entry_axis=1)
+    draft = target.model_copy(update=dict(group='draft'))
+    pools = [target, draft]
+    pairs = [(i, 17-i) for i in range(16)]
+    groups = dict(target=pairs, draft=pairs)
+    plan = build_cache_pool_assignments(pools, pools, (), group_pairs=groups, pack_runs=True)
+    assert plan[0].runs is plan[1].runs
+
+    # Sharing the run list must not bypass validation for the second pool.
+    smaller = draft.model_copy(update=dict(shape=(2, 17, 7)))
+    with pytest.raises(RuntimeError, match='outside cache pool 1'):
+        build_cache_pool_assignments([target, smaller], pools, (), group_pairs=groups, pack_runs=True)
+
+    groups['draft'] = [(i, i) for i in range(16)]
+    plan = build_cache_pool_assignments(pools, pools, (), group_pairs=groups, pack_runs=True)
+    assert [task.num_segments for task in plan] == [32, 1, 1]

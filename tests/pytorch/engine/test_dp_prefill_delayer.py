@@ -182,7 +182,7 @@ def _workers(dp=8, attn_tp=1, threshold=None):
         worker.state = SimpleNamespace(is_sleeping=False)
         worker.enable_microbatch = False
         worker.spec_agent = SimpleNamespace(is_enabled=lambda: False, get_proposal_method=lambda: None,
-                                            get_padding_batch_size=lambda size: size)
+                                            get_padding_batch_size=lambda size: size, packed_verification=None)
         worker.patched_model = SimpleNamespace(get_meta=SimpleNamespace, update_inputs=lambda inputs: inputs)
         workers.append(worker)
     return workers
@@ -459,7 +459,8 @@ def test_inactive_delayer_never_holds_or_sends_signals(make_maker, dp, role):
     assert not maker._delayer_should_hold()
     maker.observe_dp_round(1, target_round=2)
     assert not maker._delayer_should_release()
-    maker._make_forward_inputs = lambda *args: dict(inputs=None, delta=object(), running=maker.running_seqs)
+    maker._make_forward_inputs = lambda *args: dict(
+        inputs=None, delta=object(), running=maker.running_seqs, cache_inputs=None)
     payload, _ = asyncio.run(maker.send_next_inputs())
     assert 'dp_has_waiting_prefill' not in payload and 'dp_must_prefill' not in payload
 
@@ -512,7 +513,7 @@ def test_worker_queue_preserves_host_signals(monkeypatch):
             await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(run())
-    agent._prepare_dp_v1.assert_awaited_once_with(inputs, True, True)
+    agent._prepare_dp_v1.assert_awaited_once_with(inputs, dp_has_waiting_prefill=True, dp_must_prefill=True)
 
 
 @pytest.mark.parametrize('dummy', [False, True])

@@ -146,6 +146,12 @@ def build_executor(
     )
 
     hf_config = getattr(model_config, 'hf_config', None)
+    # Validate resolved model dtypes before reinterpreting the user KV policy.
+    for cfg in (model_config, getattr(specdecode_config, 'model_config', None)):
+        validate = getattr(cfg, 'validate_cache_config_func', None)
+        if validate is not None:
+            validate(cfg, cache_config)
+
     if getattr(hf_config, '_lmdeploy_task', None) == 'intern-decision':
         from lmdeploy.intern_decision_encoding import noncausal_attention_policy, validate_noncausal_backend
         if noncausal_attention_policy(hf_config) is not None:
