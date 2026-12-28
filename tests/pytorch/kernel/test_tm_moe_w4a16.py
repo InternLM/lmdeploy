@@ -604,6 +604,27 @@ def get_ep_manager(context):
     return get_dist_manager().context(context)
 
 
+def test_ep2_eligibility_rejects_on_hopper(monkeypatch):
+    """Explicit EP eligibility: the EP=2 module build consults the same
+    capability gate as the TP monolith and names its lane in the rejection
+    (review of #5169: the EP=2 DP=1 path previously shipped without the
+    gate). The raise fires before any EP group wiring, so the case runs on
+    CPU; on real Hopper hardware the live capability rejects identically."""
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: (9, 0))
+    from lmdeploy.pytorch.nn.moe.tm_w4a16 import FusedMoETmW4A16
+
+    with get_ep_manager(_ep_dist_context(2, 0)):
+        with pytest.raises(RuntimeError, match=r'EP=2 expert geometry.*Hopper \(SM90\)'):
+            FusedMoETmW4A16(hidden_dim=512,
+                            ffn_dim=256,
+                            num_experts=16,
+                            top_k=4,
+                            num_bits=4,
+                            group_size=128,
+                            dtype=torch.float16,
+                            device=torch.device('cpu'))
+
+
 def _build_ep_layer(ep: int, ep_rank: int, num_experts: int, hidden: int, ffn: int, group: int, device,
                     dp: int = 1, all_reduce: bool = False, top_k: int = 2):
     """Construct the module under the rank's EP view."""
