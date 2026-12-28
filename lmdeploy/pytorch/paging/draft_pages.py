@@ -26,6 +26,13 @@ class DraftPages:
                 del self.refs[p]
                 self.free.append(p)
 
+    def pages_needed(self, boundary, aliases=None):
+        """New free pages required for one checkpoint after reusing aliases."""
+        from ..spec_decode.swa import page_layout
+
+        layout = page_layout(boundary, aliases or {}, self.ring)
+        return sum(p is None for p in layout.values())
+
     def reserve(self, unit, boundary, aliases=None):
         """Lease pages for one checkpoint; the SWA planner picks the range."""
         from ..spec_decode.swa import page_layout
@@ -45,6 +52,31 @@ class DraftPages:
             bank.aliases = dict(row.aliases)
             self.retain(bank.aliases.values())
         self.pending[access.access_id] = retired
+
+    def expire(self, access, banks, histories):
+        """Retire bank aliases behind confirmed decode history.
+
+        Pages drop immediately when no earlier access is in flight on that bank;
+        otherwise they stay pinned on ``access`` until it completes in stream order.
+        """
+        immediate, deferred = [], []
+        for bank, history in zip(banks, histories, strict=True):
+            if not bank.aliases:
+                continue
+            first = max(0, int(history) - self.ring.window) // self.ring.page
+            expired = [logical for logical in bank.aliases if logical < first]
+            if not expired:
+                continue
+            in_flight = any(other is not access for other in bank.accesses)
+            if in_flight and access is None:
+                continue
+            target = deferred if in_flight else immediate
+            for logical in expired:
+                target.append(bank.aliases.pop(logical))
+        if immediate:
+            self.drop(immediate)
+        if deferred:
+            self.pending.setdefault(access.access_id, []).extend(deferred)
 
     def complete(self, ticket):
         self.drop(self.pending.pop(ticket, ()))

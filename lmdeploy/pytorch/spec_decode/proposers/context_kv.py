@@ -2,7 +2,6 @@
 """Fixed-width DFlash2 decode: local context writes, not the query graph."""
 
 import torch
-from torch.nn import functional as F
 
 from ...model_inputs import StepContext
 

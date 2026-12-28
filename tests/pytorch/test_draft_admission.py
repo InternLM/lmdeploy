@@ -135,3 +135,90 @@ def test_av_admits_mooncake_store_and_swa_while_rejecting_disagg():
     with pytest.raises(ValueError, match='KV transfer'):
         validate_adaptive_verification_config(engine_disagg, cache_disagg, DistConfig())
     assert supports_draft_decode(_cache(use_mooncake_store=True), _spec(8, enable_adaptive_verification=True))
+
+
+def test_wakeup_reuses_admitted_draft_swa_without_reprobing():
+    """Ray wakeup calls update_configs before restoring weights to CUDA."""
+    from lmdeploy.pytorch.engine.executor.base import ExecutorBase, _WorkerCachePlanSizes
+    from lmdeploy.pytorch.spec_decode.swa import Pool
+
+    pool = Pool(10, 64, 2048, 34)
+    cache = _cache(prefix_cache_decode_save_first=True, prefix_cache_decode_state_interval=0,
+                   block_size=64, draft_swa=pool, max_session_len=4096)
+    cache.states_shapes = ()
+    cache.num_gpu_blocks = 0
+    cache.cache_max_entry_count = 0.8
+    cache.num_reserved_gpu_blocks = 0
+    spec_cache = NS(num_gpu_blocks=0, max_session_len=None, draft_swa=None)
+    spec = _spec(4)
+    spec.model_config = NS(hf_config=NS(architectures=['DFlash2DraftModel']))
+
+    probes = []
+    ex = ExecutorBase.__new__(ExecutorBase)
+    ex.cache_config = cache
+    ex.model_config = NS(states_shapes=(), hf_config=NS(model_type='glm5_next'))
+    ex.specdecode_config = spec
+    ex._adjust_block_size = lambda: None
+    ex._maybe_disable_unsupported_prefix_caching = lambda: None
+    ex._sync_spec_cache_block_size = lambda: None
+    ex._validate_memdecode_configs = lambda: None
+    ex._validate_compact_state_config = lambda: None
+    ex._validate_decode_snapshot_backend = lambda: None
+    ex._get_spec_configs = lambda: (spec_cache, spec.model_config)
+    ex._prepare_worker_cache_plans = lambda c, sc: [_WorkerCachePlanSizes(target=1024, spec=256)]
+    ex._get_free_gpu_mems = lambda: [10 * 1024 * 1024]
+    ex._reserve_state_cache_mem = lambda free, sizes: free
+    ex._reserve_runtime_mem = lambda free, sizes, sc: free
+    ex._probe_draft_packing = lambda: (probes.append(1), [False])[1]
+    ex._update_num_gpu_blocks = lambda free, sizes, sc: setattr(ex.cache_config, 'num_gpu_blocks', 100)
+    ex.set_cache_config = lambda c, sc: None
+    ex.set_model_config = lambda m, sm: None
+
+    ex.update_configs()
+    assert not probes
+    assert spec_cache.draft_swa is pool
+    assert spec_cache.num_gpu_blocks == pool.pages * pool.slots
+
+
+def test_eager_mode_skips_context_kv_capture(monkeypatch):
+    """Eager mode keeps the fused kernel enabled without capturing CUDA
+    graphs."""
+    from lmdeploy.pytorch.spec_decode.proposers import context_kv as context_kv_module
+    from lmdeploy.pytorch.spec_decode.proposers.dflash import DFlash
+
+    calls = {'new': 0, 'capture': 0}
+
+    class _Plan:
+        fused_kernel = True
+
+        def __init__(self, model, cache):
+            calls['new'] += 1
+
+        @staticmethod
+        def supported(model, cache):
+            return True
+
+        def matches(self, model, cache):
+            return True
+
+        def capture(self, model, inputs, hidden, ring):
+            calls['capture'] += 1
+
+    monkeypatch.setattr(context_kv_module, 'ContextKV', _Plan)
+    proposer = DFlash.__new__(DFlash)
+    proposer._context_kv = None
+    proposer.model = NS(backend_config=NS(eager_mode=True))
+    proposer.num_speculative_tokens = 3
+    proposer.specdecode_config = NS(enable_adaptive_verification=False)
+    proposer._draft_model = lambda: object()
+    proposer._prepare_context_materialization = lambda inputs, extra: (inputs, torch.zeros(1), None, None)
+    proposer._build_query_inputs = lambda inputs, lengths, tokens, query_start_positions=None: inputs
+    proposer._materialize_context = lambda *args, **kwargs: None
+    monkeypatch.setattr('lmdeploy.pytorch.spec_decode.proposers.dflash.prepare_query',
+                        lambda proposer, inputs, cache_engine: inputs)
+    inputs = NS(block_offsets=torch.zeros(1, 1, dtype=torch.long), seq_length=torch.ones(1, dtype=torch.long),
+                max_q_seqlen=1, target_hidden_states=torch.zeros(1), is_decoding=True,
+                input_ids=torch.zeros(1, 1, dtype=torch.long))
+    cache_engine = NS(gpu_cache=[object()], cache_config=NS(block_size=64))
+    proposer.prepare_warmup_forward(inputs, cache_engine)
+    assert calls == {'new': 1, 'capture': 0}

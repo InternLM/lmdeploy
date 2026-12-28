@@ -195,7 +195,8 @@ def test_local_only_contract(monkeypatch):
 
 
 def test_remap_packed_variable_seq_length():
-    """AV packed decode with ragged seq_length=[5, 2, 8] builds exact 1D positions."""
+    """AV packed decode with ragged seq_length=[5, 2, 8] builds exact 1D
+    positions."""
     from types import SimpleNamespace as NS
 
     from lmdeploy.pytorch.spec_decode.swa import Ring, remap
@@ -229,7 +230,8 @@ def test_remap_packed_variable_seq_length():
 
 
 def test_any_all_sliding_geometry():
-    """Only the layer pattern is a model gate; geometry comes from the config."""
+    """Only the layer pattern is a model gate; geometry comes from the
+    config."""
     import lmdeploy.pytorch.spec_decode.swa as swa
 
     maker = _maker(8, budget=8192, requests=1, prefix=True, block_size=64, checkpoint_budget=3, save_alignment=1024)
@@ -275,7 +277,8 @@ def test_any_all_sliding_geometry():
 
 
 def test_ring_from_cache_config():
-    """The admitted pool travels through the cache config, not module globals."""
+    """The admitted pool travels through the cache config, not module
+    globals."""
     from lmdeploy.pytorch.spec_decode.swa import Ring, pool_from, ring_from
 
     assert ring_from(NS(draft_swa=None)) == Ring(PAGE, WINDOW, PAGES)
@@ -348,7 +351,8 @@ def test_freeze_decode_launches_one_copy_per_layer_pair(monkeypatch):
 
 
 def test_materialize_context_swa_decode_remaps_or_skips_when_profiling():
-    """SWA decode materialize_context remaps real slots and skips remap for AV profiling."""
+    """SWA decode materialize_context remaps real slots and skips remap for AV
+    profiling."""
     from lmdeploy.pytorch.spec_decode.proposers.dflash import DFlash
     from lmdeploy.pytorch.spec_decode.swa import Pool
 

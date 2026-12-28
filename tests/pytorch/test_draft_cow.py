@@ -175,3 +175,48 @@ def test_decode_cow_mixed_pages():
     assert torch.equal(buf[ids, 0], torch.arange(32, 64, device='cuda')[:, None].expand(-1, PAGE))
     owner.release_reference(ref)
     assert len(set(pages.free)) == 136 and not pages.refs
+
+
+def test_decode_snapshot_admits_reusable_pages_and_expires_old_aliases():
+    """Checkpoint admission counts shared aliases, and decode expires stale
+    ones safely."""
+    from lmdeploy.pytorch.config import SSMStateCapacity
+    from lmdeploy.pytorch.paging.compact_state import SSMStateManager
+
+    # 1 checkpoint slot -> 34 pages total. Simulate 32 aliased pages + 2 free pages.
+    owner = SSMStateManager(SSMStateCapacity(2, 8, 1), draft_leases=True, draft_cow=True)
+    bank = owner.allocate_bank()
+    pages = owner.draft_pages
+    bank.aliases = {i: pages.free.pop() for i in range(32)}
+    pages.retain(bank.aliases.values())
+    assert len(pages.free) == 2
+    assert owner.checkpoint_credits() == 0
+    assert owner.checkpoint_credits(bank, 2112) == 1
+
+    # Next checkpoint at 2112 needs only 1 new page (logical 32) and shares 1..31.
+    a1 = owner.submit_decode((bank,))
+    ref = owner.reserve_decode_snapshot(a1.access_id, bank, 2112)
+    plan = decode_plan(pages, ref._unit, bank)
+    assert len(pages.free) == 1
+    assert sum(dst >= 0 for dst in plan[32:]) == 1
+
+    # Pipelined decode a2 while a1 is still in flight: page 0 is expired,
+    # but stays pinned on a2 until a2 completes.
+    a2 = owner.submit_decode((bank,))
+    pages.expire(a2, (bank,), (2112,))
+    assert 0 not in bank.aliases
+    assert len(pages.free) == 1
+    owner.complete(a1)
+    assert len(pages.free) == 1
+    owner.complete(a2)
+    assert len(pages.free) == 2
+
+    # When no earlier access is in flight, expired aliases drop immediately.
+    owner.release_reference(ref)
+    a3 = owner.submit_decode((bank,))
+    pages.expire(a3, (bank,), (2176,))
+    assert 1 not in bank.aliases
+    assert len(pages.free) == 4
+    owner.complete(a3)
+    owner.release_bank(bank)
+    assert not pages.refs and len(set(pages.free)) == PAGES

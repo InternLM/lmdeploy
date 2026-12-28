@@ -1158,7 +1158,7 @@ class InputsMakerAsync:
                     checkpoints = list(checkpoints)
                     for row, (bank, step) in enumerate(zip(banks, store_steps)):
                         if step and checkpoints[row] is None and bank.pending_checkpoint is None:
-                            if not owner.checkpoint_credits():
+                            if not owner.checkpoint_credits(bank, step):
                                 store_skipped.append((int(running[row].seq_id), step, 'unit'))
                                 continue
                             reference = owner.reserve_checkpoint(bank, step)
@@ -1218,6 +1218,8 @@ class InputsMakerAsync:
                 self.state_checkpoints.attach_forward(access, running, final_checkpoints=final_checkpoints)
                 if owner.draft_pages is not None and inputs.draft_windows:
                     owner.draft_pages.commit(access, banks, inputs.draft_windows)
+            if owner.draft_pages is not None and (inputs is None or inputs.is_decoding):
+                owner.draft_pages.expire(access, banks, [seq.num_history_ids for seq in running])
         except Exception:
             # This is a local preparation rollback, NOT RPC failure completion.
             if metadata is not None:

@@ -266,7 +266,7 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
         bank = owner.bank_for(seq)
         self.collect_completed()
         old_node = seq.prefix_cache.decode_checkpoint_node
-        while owner.checkpoint_credits() == 0:
+        while owner.checkpoint_credits(bank, step) == 0:
             # Do not evict this request's last accepted checkpoint to make room
             # for an unconfirmed replacement.
             # Readers/Store may retain an evicted unit, so recheck physical capacity.
@@ -490,7 +490,7 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
         owner = self._state_manager
         bank = owner.bank_for(seq)
         self.collect_completed()
-        while owner.checkpoint_credits() == 0:
+        while owner.checkpoint_credits(bank, step) == 0:
             # Replacement cannot overwrite/reuse a unit that a detached node's
             # consumer still holds. Eviction may drop only a logical reference,
             # so keep checking physical capacity. Never evict our old node to

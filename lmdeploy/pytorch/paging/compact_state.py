@@ -148,9 +148,8 @@ class SSMStateManager:
                  ring=None):
         # Imported here so state_manager can expose the mutually exclusive
         # construction branch without a module-level cycle.
-        from .state_manager import StateAllocator
-
         from ..spec_decode.swa import DEFAULT_RING
+        from .state_manager import StateAllocator
         self.capacity = capacity
         self.ring = ring or DEFAULT_RING
         self.draft_pages = None
@@ -290,12 +289,17 @@ class SSMStateManager:
                 self.release_reference(pending)
         self._retire_bank(bank)
 
-    def checkpoint_credits(self) -> int:
+    def checkpoint_credits(self, bank: StateBank | None = None, boundary: int | None = None) -> int:
         """Do not charge runtime admission for exhausted optional draft
         pages."""
         available = self.get_num_free_optional()
         if self.draft_pages is not None:
-            available = min(available, len(self.draft_pages.free) // (self.ring.pages - 1))
+            if boundary is not None:
+                needed = self.draft_pages.pages_needed(boundary, bank.aliases if bank is not None else None)
+                page_credits = available if needed == 0 else len(self.draft_pages.free) // needed
+            else:
+                page_credits = len(self.draft_pages.free) // (self.ring.pages - 1)
+            available = min(available, page_credits)
         slots = self._free_draft_windows
         return available if slots is None else min(available, len(slots))
 
@@ -322,14 +326,14 @@ class SSMStateManager:
             raise ValueError('One pending checkpoint per request is supported.')
         if boundary < 0:
             raise ValueError('Checkpoint boundary must be non-negative.')
-        if self.checkpoint_credits() == 0:
+        if self.checkpoint_credits(bank, boundary) == 0:
             raise RuntimeError('No free states outside reserved decode expansion capacity.')
         unit = self._allocate_unit()
         if self._free_draft_windows is not None:
             unit.draft_window = self._free_draft_windows.pop()
         if self.draft_pages is not None:
             try:
-                self.draft_pages.reserve(unit, boundary)
+                self.draft_pages.reserve(unit, boundary, aliases=bank.aliases)
             except Exception:
                 self._release_partial_reservation(unit)
                 raise
@@ -365,14 +369,14 @@ class SSMStateManager:
         self._check_bank(bank)
         if access.finished or access.failed or bank not in access._banks or not access.bank_ids:
             raise ValueError('Decode snapshots require this bank\'s live model forward.')
-        if boundary <= 0 or self.checkpoint_credits() == 0:
+        if boundary <= 0 or self.checkpoint_credits(bank, boundary) == 0:
             raise ValueError('Decode snapshots require a positive boundary and optional capacity.')
         unit = self._allocate_unit()
         if self._free_draft_windows is not None:
             unit.draft_window = self._free_draft_windows.pop()
         if self.draft_pages is not None:
             try:
-                self.draft_pages.reserve(unit, boundary)
+                self.draft_pages.reserve(unit, boundary, aliases=bank.aliases)
             except Exception:
                 self._release_partial_reservation(unit)
                 raise

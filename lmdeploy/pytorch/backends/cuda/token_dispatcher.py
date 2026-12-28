@@ -158,7 +158,8 @@ class DeepEPBuffer:
 
     @classmethod
     def mark_normal_buffer_used(cls, buffer=None):
-        """Mark the shared DeepEP buffer dirty so the next LL switch cleans it."""
+        """Mark the shared DeepEP buffer dirty so the next LL switch cleans
+        it."""
         if cls._buffer_common is not None and (buffer is None or buffer is cls._buffer_common):
             cls._low_latency_buffer_dirty = True
 

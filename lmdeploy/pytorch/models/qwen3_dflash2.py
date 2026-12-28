@@ -240,7 +240,8 @@ class DFlash2DraftModel(DFlashDraftModel):
         return packed, norm, weights[3]
 
     def context_kv_project(self, hidden, position_ids):
-        """Project target-context states to packed K/V rows and build RoPE tables.
+        """Project target-context states to packed K/V rows and build RoPE
+        tables.
 
         One entry for both consumers: the SWA prefill scatter and the fused decode kernel. It binds the packed rows to
         this weight generation and keeps the RoPE contract inside the model.

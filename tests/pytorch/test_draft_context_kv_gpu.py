@@ -158,7 +158,8 @@ def _draft_fixture(hidden, fc_in, layers, heads, head_dim, device, quantized=Fal
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 def test_model_packing_accepts_real_draft_shapes():
-    """The audited GLM-5.3 draft layout packs; a wrong QKV input axis does not."""
+    """The audited GLM-5.3 draft layout packs; a wrong QKV input axis does
+    not."""
     model = _draft_fixture(4096, 5 * 4096, 5, 4, 128, 'cuda')
     assert model.context_kv_packable()
     packed, norm, eps = model.context_kv_weights()
@@ -173,7 +174,8 @@ def test_model_packing_accepts_real_draft_shapes():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 def test_model_packed_weights_follow_generation():
-    """Packed rows are cached per weight generation and rebuilt after reload."""
+    """Packed rows are cached per weight generation and rebuilt after
+    reload."""
     model = _draft_fixture(4096, 5 * 4096, 5, 4, 128, 'cuda')
     packed, _, _ = model.context_kv_weights()
     assert model.context_kv_weights()[0] is packed
@@ -206,7 +208,8 @@ def test_plan_matches_tracks_generation_and_cache():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 def test_context_kv_project_and_release_lifecycle():
-    """The model projects for both consumers, and an offload releases packed rows."""
+    """The model projects for both consumers, and an offload releases packed
+    rows."""
     model = _draft_fixture(4096, 5 * 4096, 5, 4, 128, 'cuda')
     hidden = torch.ones(3, 4096, device='cuda', dtype=torch.bfloat16)
     kv, rope = model.context_kv_project(hidden, torch.arange(3, device='cuda'))

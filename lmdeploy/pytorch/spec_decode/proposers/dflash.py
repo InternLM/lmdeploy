@@ -130,7 +130,8 @@ class DFlash(BaseSpecProposer):
                     and ContextKV.supported(model, cache):
                 self._context_kv = ContextKV(model, cache)
                 logger.info('DFlash2 fused context KV enabled')
-            if (cache and self._context_kv is not None and self._context_kv.fused_kernel
+            eager = getattr(getattr(getattr(self, 'model', None), 'backend_config', None), 'eager_mode', False)
+            if (not eager and cache and self._context_kv is not None and self._context_kv.fused_kernel
                     and self._context_kv.matches(model, cache)):
                 from ..swa import ring_from
                 self._context_kv.capture(model, context_inputs, target_hidden,

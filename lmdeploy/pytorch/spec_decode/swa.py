@@ -7,7 +7,6 @@ Absolute token positions never wrap.
 from dataclasses import dataclass
 
 import torch
-from torch.nn import functional as F
 
 PAGE = 64
 WINDOW = 2048
@@ -157,7 +156,7 @@ def materialize(model, cache, hidden, positions, rows, ring=DEFAULT_RING):
 
     Copy old rows before overwriting any runtime pages.
     """
-    pages, page, window = ring.pages, ring.page, ring.window
+    page, window = ring.page, ring.window
     if not rows or sum(r.end - r.start for r in rows) != hidden.size(0):
         raise ValueError('A host prefill plan is required for every real draft row')
     take, writes, copies = [], [], []
@@ -296,9 +295,10 @@ def decode_plan(pages, unit, bank, ring=None):
     for logical, dst in unit.pages.items():
         shared = bank.aliases.get(logical)
         if shared is not None:
-            pages.drop((dst, ))
-            unit.pages[logical] = shared
-            pages.retain((shared, ))
+            if dst != shared:
+                pages.drop((dst, ))
+                unit.pages[logical] = shared
+                pages.retain((shared, ))
         else:
             source.append(bank.auxiliary_id * ring.pages + logical % ring.pages)
             dest.append(dst)
@@ -336,9 +336,10 @@ def plan_cow(row, pool, bank, source, target, ring=None):
 
     for p, dst in saved.items():
         if (p + 1) * page <= a and p in old:
-            pool.drop((dst,))
-            saved[p] = old[p]
-            pool.retain((old[p],))
+            if dst != old[p]:
+                pool.drop((dst,))
+                saved[p] = old[p]
+                pool.retain((old[p],))
         else:
             fill(p, dst, c)
 

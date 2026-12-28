@@ -533,7 +533,8 @@ class FusedLogitsProcessor:
 
     @torch.inference_mode()
     def filter_logits(self, logits: torch.Tensor):
-        """Filter 2D logits in vocabulary order (used by packed verification)."""
+        """Filter 2D logits in vocabulary order (used by packed
+        verification)."""
         inputs = self.sampling_inputs
         if inputs.max_top_k <= 0 and inputs.top_k is None and inputs.top_p is None and inputs.min_p is None:
             return logits

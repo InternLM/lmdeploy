@@ -726,14 +726,16 @@ class ExecutorBase:
         if (specdecode_config is not None and specdecode_config.method == 'dflash'
                 and is_glm5_dflash2_pair(self.model_config, specdecode_config.model_config)):
             from ...spec_decode import swa as _draft_swa
-            try:
-                # Rank-reported packing capability decides enablement before the
-                # ring pool is reserved; a draft that cannot pack is not an error.
-                if not all(self._probe_draft_packing()):
-                    raise ValueError('a draft rank cannot repack context KV')
-                pool = _draft_swa.validate(self.cache_config, self.model_config, specdecode_config)
-            except ValueError as exc:
-                pool = self._disable_draft_swa(exc)
+            pool = _draft_swa.pool_from(self.cache_config)
+            if pool is None:
+                try:
+                    # Rank-reported packing capability decides enablement before the
+                    # ring pool is reserved; a draft that cannot pack is not an error.
+                    if not all(self._probe_draft_packing()):
+                        raise ValueError('a draft rank cannot repack context KV')
+                    pool = _draft_swa.validate(self.cache_config, self.model_config, specdecode_config)
+                except ValueError as exc:
+                    pool = self._disable_draft_swa(exc)
             if pool is not None:
                 slots = pool.slots
                 # Publish the admitted ring here; both configs travel to the workers and the scheduler keeps this
