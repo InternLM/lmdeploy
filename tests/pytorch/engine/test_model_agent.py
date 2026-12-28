@@ -3105,6 +3105,39 @@ def test_update_params_keeps_ipc_handles_until_finalization_ends(weight_update_a
     assert agent._update_params_ipc_tensor is None
 
 
+def test_ct_draft_normalizes_with_its_own_config(weight_update_agent):
+    """An unquantized main must not decide the draft's route: a group-128 ct
+    draft stages and normalizes through its own destination config, while the
+    main stream passes through untouched (review of #5159: the draft previously
+    received raw ``weight_packed``/``weight_scale``)."""
+    agent = weight_update_agent
+    agent.spec_agent.model_config.quant_config = SimpleNamespace(quant_method='compressed-tensors',
+                                                                 group_size=128)
+    main = [('model.layers.0.weight', torch.zeros(1))]
+    draft = [('model.layers.0.self_attn.o_proj.weight_packed', torch.zeros(8, 1))]
+    target = SimpleNamespace(rename_weight=lambda n: n)
+    assert agent._renamed_update_weights(main, target, 'main') == main
+    # A bucket holding only weight_packed stages: the module completes when
+    # a later draft bucket carries weight_scale.
+    assert agent._renamed_update_weights(draft, target, 'draft') == []
+    # The draft stream staged under its own tag; the main stream never
+    # touched the staging.
+    assert list(agent._ct_normalize_state.keys()) == ['draft']
+    assert 'model.layers.0.self_attn.o_proj.' in agent._ct_normalize_state['draft']['staged']
+
+
+def test_failed_finalize_abandons_staging(weight_update_agent):
+    """A finalize failure must not leave the staging armed: the same
+    receiver's next update starts from a clean slate instead of failing on
+    stale buckets forever (review of #5159: the retry hit Duplicate
+    compressed-tensors key)."""
+    agent = weight_update_agent
+    agent._ct_normalize_state = {'draft': {'staged': {'model.layers.0.mlp.down_proj': {}}, 'converted': {}}}
+    with pytest.raises(ValueError, match='Incomplete compressed-tensors shards'):
+        agent._finalize_updated_modules()
+    assert agent._ct_normalize_state is None
+
+
 def test_replayssm_validates_bound_worker_device_before_model_build(monkeypatch):
     checked = []
     monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: checked.append(device) or (8, 0))

@@ -540,9 +540,11 @@ class BaseModelAgent:
     """
 
     # ct staging across one update transaction (buckets until finished).
-    # Class-level default so agents built through ``__new__`` (engine test
-    # doubles) see ``None`` instead of missing the attribute.
-    _ct_normalize_state: dict | None = None
+    # States are keyed by the 'main'/'draft' destination tag: each
+    # destination stages and flushes its own stream only. Class-level
+    # default so agents built through ``__new__`` (engine test doubles)
+    # see ``None`` instead of missing the attribute.
+    _ct_normalize_state: dict[str, dict] | None = None
 
     def __init__(
         self,
@@ -634,8 +636,10 @@ class BaseModelAgent:
         self._engram_mutated_online = False
         self._rl_store_needs_commit = misc_config.empty_init and self._rl_store_versioning_enabled()
         self._checkpoint_engine_zmq_ctx: Any = None
-        # ct staging across one update transaction (buckets until finished)
-        self._ct_normalize_state: dict | None = None
+        # ct staging across one update transaction (buckets until
+        # finished). States are keyed by the 'main'/'draft' destination tag:
+        # each destination stages and flushes its own stream only.
+        self._ct_normalize_state: dict[str, dict] | None = None
 
         # disaggregated weight-update process groups, keyed by group_name
         self._pending_weight_group: str | None = None
@@ -2575,6 +2579,10 @@ class BaseModelAgent:
     def _abort_updated_models(self) -> None:
         """Reset in-flight online weight-update state on target and draft
         models after a failure."""
+        # Every failure path converges here: discard any ct staging a failed
+        # transaction left armed so the next transaction cannot normalize one
+        # module from two different checkpoints.
+        self._abandon_update_staging()
         self.__dict__.pop('_deferred_engram_embeds', None)
         patched = getattr(self, 'patched_model', None)
         model = patched.get_model() if patched is not None and hasattr(patched, 'get_model') else patched
@@ -2672,28 +2680,49 @@ class BaseModelAgent:
                 self._pending_weight_version = None
                 self._pending_offloaded_restore = False
 
-    def _ct_normalize(self):
-        """Whether weight streams of this model carry group-128 ct keys.
+    def _update_quant_config(self, tag: str = 'main'):
+        """Return the quantization config owned by an update destination."""
+        if tag == 'main':
+            # Engine test doubles may omit model_config; resolve defensively.
+            model_config = getattr(self, 'model_config', None)
+        elif tag == 'draft':
+            model_config = getattr(self.spec_agent, 'model_config', None)
+        else:
+            raise ValueError(f'unknown weight-update destination: {tag!r}')
+        return getattr(model_config, 'quant_config', None)
 
-        Group-128 dense ct checkpoints normalize to the canonical AWQ layout at load time; group-32 packed ct keys (MoE
-        experts) are consumed raw and must pass through untouched.
+    def _ct_normalize(self, tag: str = 'main') -> bool:
+        """Whether the destination's update streams need ct normalization.
+
+        The destination decides, not the main model: an unquantized main with a group-128 ct draft must still normalize
+        the draft stream.
         """
-        model_config = getattr(self, 'model_config', None)
-        quant_config = getattr(model_config, 'quant_config', None)
+        quant_config = self._update_quant_config(tag)
         return (getattr(quant_config, 'quant_method', None) == 'compressed-tensors'
                 and getattr(quant_config, 'group_size', None) == 128)
 
-    def _renamed_update_weights(self, weights, target):
+    def _abandon_update_staging(self):
+        """Discard staged ct state from a failed update transaction.
+
+        A transaction normalizes whole modules, so leftovers from a failed stream must not mix with the next
+        checkpoint's tensors: abandon the staging states so the next update starts from a clean slate.
+        """
+        self._ct_normalize_state = None
+
+    def _renamed_update_weights(self, weights, target, tag: str):
         """Rename one update stream for ``target``, translating ct keys."""
-        if self._ct_normalize():
-            # One staging state spans the whole update transaction: a module
-            # may arrive split across buckets. Tensors handed to the
-            # normalizer own their storage, so reused IPC buffers cannot
-            # corrupt staged data. _finalize_updated_weights validates the
-            # leftovers and resets the state when the update finishes.
+        if self._ct_normalize(tag):
+            # One staging state per destination spans the whole update
+            # transaction: a module may arrive split across buckets, and
+            # each destination must only see its own stream. Tensors handed
+            # to the normalizer own their storage, so reused IPC buffers
+            # cannot corrupt staged data. _finalize_updated_weights
+            # validates the leftovers and resets the states when the update
+            # finishes.
             if self._ct_normalize_state is None:
-                self._ct_normalize_state = new_ct_normalize_state()
-            renamed = normalize_ct_weights(weights, self._ct_normalize_state)
+                self._ct_normalize_state = {}
+            ct_state = self._ct_normalize_state.setdefault(tag, new_ct_normalize_state())
+            renamed = normalize_ct_weights(weights, ct_state)
             renamed = ModelWeightLoader._rename_weights_iterator(renamed, target)
         else:
             renamed = ModelWeightLoader._rename_weights_iterator(weights, target)
@@ -2724,7 +2753,7 @@ class BaseModelAgent:
                 begin_upd = getattr(target, 'begin_weight_update', None)
                 if begin_upd is not None:
                     begin_upd()
-                renamed = self._renamed_update_weights(target_weights, target)
+                renamed = self._renamed_update_weights(target_weights, target, tag)
                 logger.info(f'{op_name}: {tag}_num_tensors={len(renamed)}')
                 self._load_bucket_weights(target, renamed)
         except Exception:
@@ -2857,9 +2886,17 @@ class BaseModelAgent:
         """Finalize refreshed target and draft weights before graph reuse."""
         # An update transaction that ends with a staged-but-incomplete module
         # is a corrupt bucket sequence: raise instead of leaving state behind.
-        if self._ct_normalize_state is not None:
-            finalize_ct_weights(self._ct_normalize_state)
-            self._ct_normalize_state = None
+        try:
+            if self._ct_normalize_state is not None:
+                for state in self._ct_normalize_state.values():
+                    finalize_ct_weights(state)
+                self._ct_normalize_state = None
+        except Exception:
+            # A finalize failure must not leave the staging armed: the next
+            # transaction would reuse the stale state (setdefault) and fail
+            # on every subsequent update until engine reload.
+            self._abandon_update_staging()
+            raise
         self._weight_update_mutated = True
         loaded_ids = {id(t) for t in loaded_targets} if loaded_targets is not None else set()
         patched = getattr(self, 'patched_model', None)
@@ -3201,6 +3238,10 @@ class BaseModelAgent:
                     self._load_updated_weight_bucket(regular_w, 'update_weights_from_ipc')
                 received_tensors += len(weights)
             except Exception as exc:
+                # A failed bucket must not leave ct staging armed: the next
+                # transaction would normalize a module from two different
+                # checkpoints.
+                self._abandon_update_staging()
                 local_error = f'{type(exc).__name__}: {exc}'
                 raise
 
@@ -3365,7 +3406,7 @@ class BaseModelAgent:
             for m, w, tag in [(model, main_weights, 'main'), (spec_model, draft_weights, 'draft')]:
                 if m is None or not w:
                     continue
-                renamed = self._renamed_update_weights(w, m)
+                renamed = self._renamed_update_weights(w, m, tag)
                 if renamed:
                     prepared.append((m, renamed, tag))
             if prepared:
