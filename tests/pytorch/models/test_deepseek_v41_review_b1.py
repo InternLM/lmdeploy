@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Unit and CUDA regression tests for DeepSeek-V4.1 PR #5532 review Slice B1."""
+"""Unit and CUDA regression tests for DeepSeek-V4.1 PR #5532 review Slice
+B1."""
 
 from __future__ import annotations
 
@@ -164,8 +165,9 @@ def test_mega_moe_dp_max_rows_ep_never_shrinks_below_padded_rows(monkeypatch):
 
 @cuda
 def test_mega_moe_cuda_graph_warmup_and_replay_preserves_routed_tokens(monkeypatch):
-    """Capture MegaMoE staging in a real CUDA graph during is_dummy=True warmup,
-    then replay real tokens and verify routed expert weights/ids are not zeroed."""
+    """Capture MegaMoE staging in a real CUDA graph during is_dummy=True
+    warmup, then replay real tokens and verify routed expert weights/ids are
+    not zeroed."""
     from lmdeploy.pytorch.backends.cuda.moe import v41_mega_moe_fp4 as mm
     from lmdeploy.pytorch.kernels.cuda.moe.route_mask import mask_invalid_routes
 

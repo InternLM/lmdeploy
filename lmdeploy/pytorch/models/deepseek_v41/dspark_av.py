@@ -1062,9 +1062,17 @@ def packed_rejection_sample(
     draft_probs: torch.Tensor | None,
     layout: VerificationLayout,
     request_inputs: SamplingInputs | None,
+    *,
+    prefiltered: bool = False,
+    prefiltered_sorted: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.LongTensor, torch.LongTensor, torch.LongTensor]:
     """Run exact greedy or probabilistic rejection sampling over packed AV
     logits.
+
+    When ``prefiltered`` is True, ``logits`` already carries the FP32-filtered
+    random rows (with greedy rows preserved unmodified) so sampling reuses that
+    exact distribution without sorting a second time. When ``prefiltered_sorted``
+    is supplied, bonus sampling reuses that descending CDF order directly.
 
     Returns ``(output_token_ids [B, K+1], num_rejected_tokens [B], next_token_ids [B])``
     where ``num_rejected_tokens`` is measured against the full ``K = draft_ids.size(1)``
@@ -1095,7 +1103,9 @@ def packed_rejection_sample(
         assert draft_probs.shape == (batch_size, num_drafts, logits.size(-1))
 
     if layout.anchors_only:
-        bonus = FusedLogitsProcessor(request_inputs).sampling(logits)
+        sampler = FusedLogitsProcessor(request_inputs)
+        bonus = (sampler.sampling(logits, prefiltered=True, prefiltered_sorted=prefiltered_sorted)
+                 if prefiltered else sampler.sampling(logits))
         return _anchors(bonus)
 
     is_greedy = request_inputs.top_k == 1 if request_inputs.has_greedy else None
@@ -1103,8 +1113,13 @@ def packed_rejection_sample(
     if getattr(impl, 'supports_target_row_map', False):
         # Prefix histories, EOS suppression and temperature were applied to the
         # expanded rows before verification. Their last offsets are base + verified.
-        bonus, probs = FusedLogitsProcessor(expanded_sampling_inputs).sample_bonus_and_probs(
-            logits, layout.offsets[1:] - 1)
+        sampler = FusedLogitsProcessor(expanded_sampling_inputs)
+        bonus_rows = layout.offsets[1:] - 1
+        if prefiltered:
+            bonus, probs = sampler.sample_bonus_and_probs(
+                logits, bonus_rows, prefiltered=True, prefiltered_sorted=prefiltered_sorted)
+        else:
+            bonus, probs = sampler.sample_bonus_and_probs(logits, bonus_rows)
         kwargs.update(target_probs_precomputed=probs, target_row_map=layout.restore[:, :-1])
         target = logits  # preserve original argmax ties for mixed greedy rows
     else:
@@ -1128,12 +1143,26 @@ def packed_rejection_sample(
                     request_inputs.all_ids, draft_ids, bonus_rows, layout.verified
                 )
         bonus_inputs = replace(request_inputs, **bonus_kwargs)
-        bonus_logits = logits.index_select(0, layout.offsets[1:] - 1)
-        bonus = FusedLogitsProcessor(bonus_inputs).sampling(bonus_logits)
+        bonus_row_indices = layout.offsets[1:] - 1
+        bonus_logits = logits.index_select(0, bonus_row_indices)
+        bonus_sampler = FusedLogitsProcessor(bonus_inputs)
+        if prefiltered:
+            bonus_sorted = None
+            if prefiltered_sorted is not None:
+                bonus_sorted = (
+                    prefiltered_sorted[0].index_select(0, bonus_row_indices),
+                    prefiltered_sorted[1].index_select(0, bonus_row_indices),
+                )
+            bonus = bonus_sampler.sampling(bonus_logits, prefiltered=True, prefiltered_sorted=bonus_sorted)
+        else:
+            bonus = bonus_sampler.sampling(bonus_logits)
 
-        filtered = FusedLogitsProcessor(expanded_sampling_inputs).filter_logits(logits)
-        if is_greedy is not None:
-            filtered = logits.where(expanded_sampling_inputs.top_k[:, None] == 1, filtered)
+        if prefiltered:
+            filtered = logits
+        else:
+            filtered = FusedLogitsProcessor(expanded_sampling_inputs).filter_logits(logits)
+            if is_greedy is not None:
+                filtered = logits.where(expanded_sampling_inputs.top_k[:, None] == 1, filtered)
         target = filtered.index_select(0, layout.restore[:, :-1].flatten()).view(batch_size, num_drafts, -1)
 
     output_ids, num_rejected, last_token_ids = impl.forward(
@@ -1179,7 +1208,7 @@ def try_pure_greedy_rejection_sample(
         not model_inputs.is_decoding
         or sampling_inputs.max_top_k != 1
         or bool(guided_processors)
-        or (sampling_inputs.max_num_logprobs is not None and sampling_inputs.max_num_logprobs > 0)
+        or (sampling_inputs.max_num_logprobs is not None and sampling_inputs.max_num_logprobs >= 0)
         or (sampling_inputs.logits_processors and any(sampling_inputs.logits_processors))
         or sampling_inputs.repetition_penalty is not None
         or int(getattr(sampling_inputs, 'max_repetition_ngram_size', 0) or 0) > 0

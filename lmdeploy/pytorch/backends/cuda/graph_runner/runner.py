@@ -373,7 +373,7 @@ class CUDAGraphRunner(GraphRunner):
         is_decoding = inputs.global_is_decoding()
         dp_meta = inputs.dp_meta
         if is_decoding and dp_meta is not None:
-            model = self.get_model() if hasattr(self, 'get_model') else getattr(self, 'model', None)
+            model = self.get_model() if hasattr(self, 'model') else None
             can_graph = getattr(model, 'can_use_decode_cuda_graph', None)
             if callable(can_graph) and not can_graph(inputs):
                 return inputs

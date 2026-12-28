@@ -500,7 +500,7 @@ class EngineLoop:
             # logprobs
             num_logprobs = msg.sampling_param.num_logprobs
             cur_logprobs = None
-            if logprobs is not None and num_logprobs > 0:
+            if logprobs is not None and num_logprobs >= 0:
                 cur_logprobs = list([_dat[:num_logprobs + 1] for _dat in vals_indices]
                                     for vals_indices in all_logprobs[idx])
             if input_logprobs is not None:

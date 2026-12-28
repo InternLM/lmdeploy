@@ -374,21 +374,28 @@ class SpecModelAgent(BaseSpecModelAgent):
         """Do rejection sampling."""
 
         @torch.inference_mode()
-        def __compute_logprobs(raw_logprobs: torch.Tensor, token_ids: torch.LongTensor,
-                               max_num_logprobs: int):
-            """Compute logprobs."""
-            if raw_logprobs is None or max_num_logprobs <= 0:
+        def __compute_logprobs(raw_logprobs: torch.Tensor | None, token_ids: torch.LongTensor,
+                               max_num_logprobs: int | None):
+            """Compute logprobs for sampled tokens and optional top-k
+            alternatives."""
+            if raw_logprobs is None or max_num_logprobs is None or max_num_logprobs < 0:
                 return None
 
             indices = token_ids.reshape(-1, 1)
-            # Compute top-k before restoring AV rows. Never expand the
-            # complete vocabulary to the padded rectangular verification width.
-            top_vals, top_ids = _torch_topk(raw_logprobs, max_num_logprobs, dim=-1)
             if layout is None:
                 selected = raw_logprobs.gather(1, indices.clamp_min(0))
             else:
                 rows = layout.restore.flatten()
                 selected = raw_logprobs[rows, indices.flatten().clamp_min(0)][:, None]
+            if max_num_logprobs == 0:
+                result = BatchedLogProbs(vals=selected, indices=indices.int())
+                result.mask_invalid_(indices.flatten() < 0)
+                return result
+
+            # Compute top-k before restoring AV rows. Never expand the
+            # complete vocabulary to the padded rectangular verification width.
+            top_vals, top_ids = _torch_topk(raw_logprobs, max_num_logprobs, dim=-1)
+            if layout is not None:
                 top_vals = top_vals.index_select(0, rows)
                 top_ids = top_ids.index_select(0, rows)
             result = BatchedLogProbs(vals=torch.cat([selected, top_vals], dim=-1),
@@ -444,23 +451,39 @@ class SpecModelAgent(BaseSpecModelAgent):
                 extra_inputs.output_draft_token_ids if model_inputs.is_decoding else None, _expand_sampling_inputs)
 
         if model_inputs.is_decoding:
+            want_processed_prefilter = (
+                self.misc_config.logprobs_mode == 'processed_logprobs'
+                and sampling_inputs.max_num_logprobs is not None
+                and sampling_inputs.max_num_logprobs >= 0
+                and expanded_sampling_inputs.max_top_k != 1
+            )
+            prefiltered_sorted = None
             if guided_processors:
                 if layout is not None and not isinstance(layout, PackedVerificationLayout):
                     raise NotImplementedError('Adaptive verification does not support packed guided decoding.')
                 # Position-serial grammar mask via forked matchers;
                 # original matchers are NOT modified.
-                processed_logits, raw_logprobs = await self._guided_spec_logits_process(
+                processed_logits, raw_logprobs, prefiltered_sorted = await self._guided_spec_logits_process(
                     target_logits, expanded_sampling_inputs, guided_helper,
                     guided_processors, batch_size, num_expand_sampling,
-                    draft_token_ids=extra_inputs.output_draft_token_ids, layout=layout)
+                    draft_token_ids=extra_inputs.output_draft_token_ids, layout=layout,
+                    return_filtered=want_processed_prefilter)
             else:
                 logits_processor = FusedLogitsProcessor(
                     expanded_sampling_inputs,
                     logprobs_mode=self.misc_config.logprobs_mode,
                 )
-                processed_logits, raw_logprobs = await logits_processor(target_logits)
+                if want_processed_prefilter:
+                    processed_logits, raw_logprobs = await logits_processor(target_logits, return_filtered=True)
+                    prefiltered_sorted = getattr(logits_processor, '_prefiltered_sorted', None)
+                else:
+                    processed_logits, raw_logprobs = await logits_processor(target_logits)
 
             sampler_kwargs = {}
+            if want_processed_prefilter:
+                sampler_kwargs['prefiltered'] = True
+                if prefiltered_sorted is not None:
+                    sampler_kwargs['prefiltered_sorted'] = prefiltered_sorted
             if not packed:
                 processed_logits = processed_logits.view(batch_size, num_expand_sampling, -1)
             else:
@@ -511,23 +534,49 @@ class SpecModelAgent(BaseSpecModelAgent):
                 output_token_ids = num_rejected_tokens.unsqueeze(-1)
                 raw_logprobs = None
             else:
-                if sampling_inputs.random_seeds is not None and getattr(self, 'packed_verification', None) is not None:
-                    # Keep prefill distinct from the decode bonus and DFlash2
-                    # selector (0xDFA52). The proposer still needs the base key.
+                has_av = (
+                    getattr(self, 'packed_verification', None) is not None
+                    or getattr(self, 'adaptive_verification', None) is not None
+                    or getattr(getattr(self, 'specdecode_config', None), 'enable_adaptive_verification', False)
+                )
+                if sampling_inputs.random_seeds is not None and has_av:
+                    # Keep prefill distinct from the decode bonus and AV
+                    # proposal/selector streams. The proposer still needs the base key.
                     expanded_sampling_inputs = replace(
                         sampling_inputs, random_seeds=sampling_inputs.random_seeds ^ 0x505246)
+                defer_processed = bool(
+                    guided_processors and self.misc_config.logprobs_mode == 'processed_logprobs')
+                want_prefilter = (
+                    self.misc_config.logprobs_mode == 'processed_logprobs'
+                    and expanded_sampling_inputs.max_num_logprobs is not None
+                    and expanded_sampling_inputs.max_num_logprobs >= 0
+                    and expanded_sampling_inputs.max_top_k != 1
+                )
                 logits_processor = FusedLogitsProcessor(
                     expanded_sampling_inputs,
                     logprobs_mode=self.misc_config.logprobs_mode,
                 )
-                bonus_logits, raw_logprobs = await logits_processor(target_logits)
+                if defer_processed:
+                    bonus_logits, raw_logprobs = await logits_processor(
+                        target_logits, defer_processed_logprobs=True)
+                elif want_prefilter:
+                    bonus_logits, raw_logprobs = await logits_processor(target_logits, return_filtered=True)
+                else:
+                    bonus_logits, raw_logprobs = await logits_processor(target_logits)
                 # Apply guided bitmask (no fork needed — single position)
                 guided_bitmask = await guided_helper.prepare_bitmask(bonus_logits, guided_processors)
                 guided_helper.apply_bitmask(bonus_logits, guided_bitmask)
-                if (guided_processors and raw_logprobs is not None
-                        and self.misc_config.logprobs_mode == 'processed_logprobs'):
-                    raw_logprobs = logits_processor.processed_logprobs(bonus_logits)
-                next_token_ids = logits_processor.sampling(bonus_logits)  # [batch_size]
+                if (defer_processed
+                        and expanded_sampling_inputs.max_num_logprobs is not None
+                        and expanded_sampling_inputs.max_num_logprobs >= 0):
+                    if want_prefilter:
+                        bonus_logits, raw_logprobs = logits_processor.filter_and_processed_logprobs(bonus_logits)
+                    else:
+                        raw_logprobs = logits_processor.processed_logprobs(bonus_logits)
+                if want_prefilter:
+                    next_token_ids = logits_processor.sampling(bonus_logits, prefiltered=True)  # [batch_size]
+                else:
+                    next_token_ids = logits_processor.sampling(bonus_logits)  # [batch_size]
                 output_token_ids = next_token_ids.unsqueeze(-1)
                 # Accept the sampled token on original grammar matchers
                 await guided_helper.accept_rejection_sampled_tokens(
@@ -565,7 +614,8 @@ class SpecModelAgent(BaseSpecModelAgent):
         num_expand: int,
         draft_token_ids: torch.LongTensor,
         layout=None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        return_filtered: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, tuple[torch.Tensor, torch.Tensor] | None]:
         """Apply position-serial grammar mask to target logits for spec decode.
 
         Uses forked GrammarMatchers so that the original matchers are NOT
@@ -574,14 +624,21 @@ class SpecModelAgent(BaseSpecModelAgent):
 
         All ``num_expand`` positions (including the bonus position) are masked.
         """
+        defer_processed = bool(
+            guided_processors and self.misc_config.logprobs_mode == 'processed_logprobs')
         logits_processor = FusedLogitsProcessor(
             expanded_sampling_inputs,
             logprobs_mode=self.misc_config.logprobs_mode,
         )
-        scores, raw_logprobs = await logits_processor(target_logits)
+        if defer_processed:
+            scores, raw_logprobs = await logits_processor(target_logits, defer_processed_logprobs=True)
+        elif return_filtered:
+            scores, raw_logprobs = await logits_processor(target_logits, return_filtered=True)
+        else:
+            scores, raw_logprobs = await logits_processor(target_logits)
 
         if not guided_processors:
-            return scores, raw_logprobs
+            return scores, raw_logprobs, getattr(logits_processor, '_prefiltered_sorted', None)
 
         scores_3d = scores.view(batch_size, num_expand, -1) if layout is None else scores[layout.restore]
         await guided_helper.apply_serial_bitmask(
@@ -590,9 +647,13 @@ class SpecModelAgent(BaseSpecModelAgent):
         scores = scores_3d.view(batch_size * num_expand, -1)
         if layout is not None:
             scores = scores.index_select(0, layout.flat_indices)
-        if raw_logprobs is not None and self.misc_config.logprobs_mode == 'processed_logprobs':
-            raw_logprobs = logits_processor.processed_logprobs(scores)
-        return scores, raw_logprobs
+        num_logprobs = expanded_sampling_inputs.max_num_logprobs
+        if defer_processed and num_logprobs is not None and num_logprobs >= 0:
+            if return_filtered:
+                scores, raw_logprobs = logits_processor.filter_and_processed_logprobs(scores)
+            else:
+                raw_logprobs = logits_processor.processed_logprobs(scores)
+        return scores, raw_logprobs, getattr(logits_processor, '_prefiltered_sorted', None)
 
     def _forward_impl(self, inputs: ModelInputs):
         """Forward impl."""
@@ -768,7 +829,8 @@ class SpecModelAgent(BaseSpecModelAgent):
                 av.warmup(getattr(tp_group, 'cpu_group', None))
             capture_batch_sizes = self.proposer.model.get_capture_batch_sizes()
             adaptive = (self.specdecode_config.enable_adaptive_verification
-                        and getattr(self, 'packed_verification', None) is not None)
+                        and getattr(self.specdecode_config, 'method', 'dflash') == 'dflash'
+                        and av is None)
             if adaptive and not capture_batch_sizes:
                 capture_batch_sizes = {1, max_batches}
             capture_batch_sizes = sorted(capture_batch_sizes, reverse=True)

@@ -2375,6 +2375,35 @@ class V41CheckpointMixin:
 
     _checkpoint_label = 'DeepSeek-V4.1'
 
+    def graph_capture_signature(self) -> tuple | None:
+        """Describe unregistered graph inputs shared by the target and DSpark
+        loaders."""
+        # Shared draft aliases bypass Module registration. Their weights and buffers
+        # are already covered by the target, but sync can change the bindings.
+        aliases = tuple(id(getattr(self, key, None)) for key in ('_shared_embed', '_shared_head'))
+        tensors = []
+        for path, module in self.named_modules():
+            impl = getattr(module, 'impl', None)
+            runner = getattr(impl, 'runner', None)
+            prefill = getattr(runner, 'prefill_runner', None)
+            store = getattr(module, 'store', None)
+            gather = getattr(module, '_logits_gather_workspace', None)
+            # Includes HC views, grouped wo_a packs, block-32 dequant/GEMV caches,
+            # MoE residuals/locks, symmetric workspaces and Engram CPU/UVA aliases.
+            owners = (module, impl, getattr(impl, '_humming', None), store,
+                      getattr(store, '_peer_handle', None), runner,
+                      getattr(runner, 'workspace', None),
+                      getattr(prefill, 'workspace', None), getattr(gather, '_state', None),
+                      getattr(module, '_mxfp8_impl', None), getattr(module, 'router_impl', None))
+            for index, owner in enumerate(owners):
+                for name, value in getattr(owner, '__dict__', {}).items():
+                    if isinstance(value, torch.Tensor):
+                        if value.is_meta:
+                            return None
+                        tensors.append((path, index, name, value.data_ptr(), value.shape,
+                                        value.stride(), value.dtype, value.device))
+        return aliases, tuple(tensors)
+
     def _clear_online_fp8_pairs(self):
         self._online_projection_keys = set()
         self._online_fp8_weight_keys: set[str] = set()
@@ -2481,7 +2510,16 @@ class V41CheckpointMixin:
             prefix = raw_name.rsplit('.', 1)[0]
             fp8 = (torch.float8_e4m3fn, torch.float8_e5m2)
             if is_scale:
-                if weight.dtype not in (param.dtype, torch.float8_e8m0fnu):
+                e8m0_dtype = getattr(torch, 'float8_e8m0fnu', None)
+                allowed_scale_dtypes = {param.dtype}
+                if e8m0_dtype is not None:
+                    allowed_scale_dtypes.add(e8m0_dtype)
+                if any(
+                    getattr(getattr(getattr(t, 'weight_loader', None), '__self__', None), 'scale_fmt', None) == 'ue8m0'
+                    for t, _ in targets
+                ):
+                    allowed_scale_dtypes.add(torch.uint8)
+                if weight.dtype not in allowed_scale_dtypes:
                     raise ValueError(f'Unsupported scale dtype {weight.dtype} for {raw_name}')
                 if params[dest[:-len('weight_scale_inv')] + 'weight'].dtype not in fp8:
                     raise ValueError(f'Unexpected scale for {raw_name}')

@@ -36,8 +36,7 @@ class ARSpecStrategyFactory(StrategyFactoryBase):
         pad_token_id = 0 if pad_token_id is None else pad_token_id
         num_spec_tokens = self.specdecode_config.num_speculative_tokens
         av_dist = (self.specdecode_config.dist_config
-                   if self.specdecode_config.enable_adaptive_verification
-                   and getattr(self.specdecode_config, 'method', 'dflash') == 'dflash' else None)
+                   if self.specdecode_config.enable_adaptive_verification else None)
         return ARSpecSamplingStrategy(pad_token_id, num_spec_tokens=num_spec_tokens, av_dist_config=av_dist)
 
     def build_model_inputs_strategy(self) -> 'ModelInputsStrategy':

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from contextlib import contextmanager
 from typing import Any
 
 import torch
@@ -99,6 +100,7 @@ from .model import (
     V41CheckpointMixin,
     V41MoE,
     _apply_rotary_single_inplace,
+    _local_expert_id,
     _local_update_key,
     _plain_head_dtype,
     _set_default_dtype,
@@ -116,6 +118,31 @@ _VOCAB_ID_BITS = 24
 _VOCAB_ID_MASK = (1 << _VOCAB_ID_BITS) - 1
 _CTX_MAT_GRAPH_BUCKETS = (8, 16, 32, 64, 128, 256, 384, 512, 768)
 _CTX_MAT_MAX_TOKENS = _CTX_MAT_GRAPH_BUCKETS[-1]
+
+
+def _init_proposal_seed(deterministic: bool) -> int:
+    """Share one unsigned Philox seed across the attention TP vocabulary
+    shards."""
+    seed = 0xD5A4C0DE if deterministic else torch.initial_seed()
+    tp, _ = get_tp_world_rank('attn')
+    if tp <= 1 or not dist.is_initialized():
+        return seed
+    tp_group = get_dist_group('attn')
+    group = getattr(tp_group, 'cpu_group', None)
+    device = 'cpu'
+    if group is None:
+        group = getattr(tp_group, 'gpu_group', None)
+        if group is None and dist.get_world_size() == tp:
+            group = dist.group.WORLD
+        if group is not None and dist.get_backend(group) == 'nccl':
+            device = 'cuda'
+    if group is None or dist.get_world_size(group) != tp:
+        raise RuntimeError('DSpark requires a matching attention TP group to share proposal seeds.')
+    # Gloo supports signed int64. Split the seed to preserve the high bit.
+    bits = torch.tensor([seed >> 32, seed & 0xFFFFFFFF], dtype=torch.int64, device=device)
+    dist.broadcast(bits, src=dist.get_global_rank(group, 0), group=group)
+    high, low = bits.tolist()
+    return (high << 32) | low
 
 
 def _pack_window_tokens_fp8_ref(
@@ -608,6 +635,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
     supports_full_context_materialization = True
     prefer_pageable_cpu_offload = True
     adaptive_verification_uses_draft_logits = False
+    _defer_context_graph_reset = False
 
     def __init__(
         self,
@@ -616,6 +644,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         dtype: torch.dtype | None = None,
         device: torch.device | str | None = None,
     ):
+        """Build the draft stages and initialize a shared attention TP sampling
+        stream."""
         super().__init__()
         self.config = config
         self.ctx_mgr = ctx_mgr
@@ -788,7 +818,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         self._sample_probs_f32 = None
         self._proposal_z = None
         self._proposal_gather = None
-        self._proposal_seed = torch.initial_seed()
+        self._proposal_seed = _init_proposal_seed(self.enable_deterministic)
         # Reserve a Philox namespace above the AR/acceptance/recovery streams.
         self._proposal_counter = 1 << 48
 
@@ -853,6 +883,29 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
             return False
         return super().support_cuda_graph(*args, **kwargs)
 
+    def graph_capture_signature(self) -> tuple | None:
+        """Include private context graphs and their static inputs in the
+        storage vote."""
+        derived = super().graph_capture_signature()
+        graphs = getattr(self, '_ctx_mat_graphs', None) or {}
+        buffers = getattr(self, '_ctx_mat_bufs', None) or {}
+        if derived is None or (graphs and not buffers) or any(t.is_meta for t in buffers.values()):
+            return None
+        inputs = tuple((key, t.data_ptr(), t.shape, t.stride(), t.dtype, t.device)
+                       for key, t in buffers.items())
+        return derived, tuple((key, id(graph)) for key, graph in graphs.items()), inputs
+
+    @contextmanager
+    def defer_context_graph_reset(self):
+        """Let the agent invalidate private and full graphs together after the
+        storage vote."""
+        previous = self._defer_context_graph_reset
+        self._defer_context_graph_reset = True
+        try:
+            yield
+        finally:
+            self._defer_context_graph_reset = previous
+
     def clear_context_materialize_graphs(self) -> None:
         """Synchronize and release rank-local context-materialization CUDA
         graphs."""
@@ -873,7 +926,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
             head = getattr(target_model, 'lm_head', None)
         if embed is None or head is None:
             raise RuntimeError('Bundled DSpark requires both target embedding and output head.')
-        self.clear_context_materialize_graphs()
+        if not self._defer_context_graph_reset:
+            self.clear_context_materialize_graphs()
         self.set_input_embeddings(embed)
         self.set_output_head(head)
 
@@ -1970,8 +2024,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         return self.quantization_config is not None
 
     def expected_checkpoint_weight_names(self) -> set[str]:
-        """Return exact set of 2,401 checkpoint tensor names owned by
-        ``mtp.0..2``."""
+        """Return the draft checkpoint keys owned by this rank across all
+        stages."""
         args = self.args
         quantized = self._is_quantized()
         expected: set[str] = {
@@ -2011,7 +2065,10 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
                 expected.add(f'{prefix}.ffn.shared_experts.{proj}.weight')
                 if quantized:
                     expected.add(f'{prefix}.ffn.shared_experts.{proj}.scale')
+            experts = self.layers[sid].ffn.experts
             for eid in range(args.n_routed_experts):
+                if _local_expert_id(experts, eid) is None:
+                    continue
                 for proj in ('w1', 'w2', 'w3'):
                     expected.add(f'{prefix}.ffn.experts.{eid}.{proj}.weight')
                     expected.add(f'{prefix}.ffn.experts.{eid}.{proj}.scale')
@@ -2076,8 +2133,10 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
                 abort_fn()
 
     def _refresh_derived_weights(self) -> None:
-        """Invalidate context graphs and refresh derived draft weights."""
-        self.clear_context_materialize_graphs()
+        """Refresh derived weights, invalidating context graphs outside a voted
+        update."""
+        if not self._defer_context_graph_reset:
+            self.clear_context_materialize_graphs()
         # Mirror the loader's two passes once, after pairing and completeness
         # validation. Shared target modules are deliberately unregistered.
         children = list(self.modules())[1:]
@@ -2327,8 +2386,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
 
 
 def alloc_dspark_draft_probs_scratch(agent: Any) -> None:
-    """Preallocate owner-rank ``_draft_probs_scratch`` for probabilistic
-    bundled DSpark."""
+    """Reserve local sampling and owner-only gather buffers before KV
+    profiling."""
     dspark_cfg = getattr(getattr(agent, 'specdecode_config', None), 'dspark', None)
     proposer = getattr(agent, 'proposer', None)
     if proposer is None:
@@ -2340,15 +2399,20 @@ def alloc_dspark_draft_probs_scratch(agent: Any) -> None:
         or not hasattr(draft_model, 'sample_proposal')
     ):
         return
+    _, tp_rank = get_tp_world_rank('attn')
     if isinstance(draft_model, DeepseekV41DSparkModel) and torch.device(agent.device).type == 'cuda':
         w2 = draft_model.markov_head.markov_w2
         ops = getattr(draft_model, '_dspark_ops', None)
         if ops is None:
             ops = default_dspark_ops()
         if isinstance(w2, ParallelLMHead) and ops.supports_triton_kernels:
-            draft_model._sampling_buffer('_proposal_z', agent.cache_config.max_batches * agent.num_spec_tokens,
-                                         w2.vocab_size_padded, torch.device(agent.device))
-    if get_tp_world_rank('attn')[1] == 0:
+            rows = agent.cache_config.max_batches * agent.num_spec_tokens
+            device = torch.device(agent.device)
+            draft_model._sampling_buffer('_proposal_z', rows, w2.vocab_size_padded, device)
+            if w2.all_reduce and w2.rank == tp_rank == 0:
+                draft_model._sampling_buffer('_proposal_gather', w2.tp * rows,
+                                             w2.vocab_size_padded, device)
+    if tp_rank == 0:
         if agent._draft_probs_scratch is None:
             agent._draft_probs_scratch = torch.zeros(
                 agent.cache_config.max_batches,
@@ -2435,7 +2499,8 @@ def sample_dspark_from_inputs(
         hidden_local = hidden[:local_tokens]
     ids_local = query_inputs.input_ids.reshape(-1)[:local_tokens].unsqueeze(0)
 
-    if sampling_inputs is None or sampling_inputs.max_top_k == 1:
+    if (getattr(draft_model, 'draft_sample_method', 'probabilistic') != 'probabilistic'
+            or sampling_inputs is None or sampling_inputs.max_top_k == 1):
         sampled, confidences, _ = draft_model.sample_proposal(hidden_local, ids_local, sync_output=outputs)
         return sampled, confidences, None
 

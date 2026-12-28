@@ -1,0 +1,717 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""Regression tests for DSpark checkpoint ownership, sampling, transfers and graph reuse."""
+import asyncio
+from collections import deque
+from datetime import timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from torch import nn
+
+from lmdeploy.pytorch.distributed import DistContext, DistGroup, get_dist_manager
+from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, BatchedOutputs
+from lmdeploy.pytorch.model_inputs import (
+    BuildModelContext,
+    SpecModelBuildContext,
+    StepContextManager,
+)
+from lmdeploy.pytorch.models.deepseek_v41 import dspark
+from lmdeploy.pytorch.models.deepseek_v41.model import DeepseekV41ForCausalLM
+from lmdeploy.pytorch.models.patch import build_model_context
+from lmdeploy.pytorch.nn.embedding import ParallelLMHead
+from lmdeploy.pytorch.strategies.ar_spec.model_agent import (
+    ARSpecExtraInputs,
+    ARSpecExtraOutputs,
+    ARSpecModelAgentStrategy,
+)
+from tests.pytorch.model.test_deepseek_v41_dspark import (
+    _build_synthetic_dspark_model,
+    _make_tiny_v41_bundled_hf_config,
+)
+
+requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+
+
+def _empty_module(cls):
+    """Construct just the module registry for focused V4.1 method tests."""
+    with patch.object(cls, '__init__', nn.Module.__init__):
+        return cls()
+
+
+@pytest.mark.parametrize('ep,hook', [(1, False), (4, False), (8, False), (4, True), (8, True)])
+def test_draft_local_manifest(ep, hook):
+    """Require only this stage's owned expert pairs, retaining all shared projections."""
+    draft = _empty_module(dspark.DeepseekV41DSparkModel)
+    draft.num_stages = 3
+    draft.confidence_head = nn.Identity()
+    draft.quantization_config = {}
+    draft.args = SimpleNamespace(n_routed_experts=128)
+    draft.layers = []
+    count = 128 // ep
+    for sid in range(draft.num_stages):
+        rank = (ep - sid - 1) % ep
+        experts = SimpleNamespace(ep_size=ep, expert_offset=rank * count,
+                                  gate_up=SimpleNamespace(num_local_experts=count))
+        if hook:
+            experts.expert_offset = 0
+            experts.owns_expert = lambda eid, rank=rank: eid % ep == rank
+        draft.layers.append(SimpleNamespace(ffn=SimpleNamespace(experts=experts)))
+    expected = draft.expected_checkpoint_weight_names()
+    assert len(expected) == 2401 - 3 * (128 - count) * 6
+    for sid, layer in enumerate(draft.layers):
+        assert f'mtp.{sid}.ffn.shared_experts.w1.scale' in expected
+        offset = layer.ffn.experts.expert_offset
+        for eid in range(128):
+            owned = (eid % ep == (ep - sid - 1) % ep) if hook else offset <= eid < offset + count
+            for proj in ('w1', 'w2', 'w3'):
+                for kind in ('weight', 'scale'):
+                    key = f'mtp.{sid}.ffn.experts.{eid}.{proj}.{kind}'
+                    assert (key in expected) == owned
+                    local = f'mtp.{sid}.ffn.experts.{eid - offset}.{proj}.{kind}'
+                    assert draft.local_weight_update_key(key) == (local if owned else None)
+
+
+@pytest.mark.parametrize('experts,count', [(4, 169), (128, 2401)])
+def test_draft_empty_init_manifest(experts, count):
+    """Verify complete-load validation against the actual expert layout after level-2 sleep."""
+    config = _make_tiny_v41_bundled_hf_config(dspark_n_routed_experts=experts, quantized=True)
+    spec = SpecModelBuildContext(target_aux_hidden_state_layers=(5, 6, 7),
+                                 speculative_mask_token_id=254)
+    ctx = BuildModelContext(enable_deterministic=True, spec_model_ctx=spec)
+    with build_model_context(ctx):
+        draft = dspark.DeepseekV41DSparkModel(
+            dspark.prepare_v41_dspark_hf_config(config), StepContextManager(ctx), device='meta')
+    draft.on_sleep(2)
+    expected = draft.expected_checkpoint_weight_names()
+    assert len(expected) == count
+    draft.begin_weight_update()
+    draft._loaded_checkpoint_keys.update(expected - {'mtp.2.confidence_head.proj.weight'})
+    with pytest.raises(RuntimeError, match='Missing 1 .*confidence_head'):
+        draft.process_weights_after_loading()
+    assert draft.confidence_head is not None and not draft._weights_materialized
+
+
+@pytest.mark.parametrize('tp,initialized', [(1, True), (2, False)])
+def test_noncollective_proposal_seed(monkeypatch, tp, initialized):
+    """Keep single-rank and pre-distributed construction independent of process groups."""
+    monkeypatch.setattr(dspark, 'get_tp_world_rank', lambda layer: (tp, 0))
+    monkeypatch.setattr(dist, 'is_initialized', lambda: initialized)
+    no_group = Mock(side_effect=AssertionError('unexpected group lookup'))
+    monkeypatch.setattr(dspark, 'get_dist_group', no_group)
+    with patch.object(dist, 'broadcast') as broadcast:
+        for seed in (1, 2**64 - 1):
+            with patch.object(torch, 'initial_seed', return_value=seed):
+                assert dspark._init_proposal_seed(True) == 0xD5A4C0DE
+                assert dspark._init_proposal_seed(False) == seed
+        broadcast.assert_not_called()
+
+
+@requires_cuda
+def test_greedy_prefill_ignores_target_temperature():
+    """Exercise actual greedy Markov sampling without materializing proposal probabilities."""
+    with torch.random.fork_rng(devices=[0]):
+        draft, _, _ = _build_synthetic_dspark_model('cuda', sample_method='greedy')
+        assert draft._proposal_seed == 0xD5A4C0DE
+        width = draft.dspark_draft_query_len
+        hidden = torch.randn(1, 3 * width, draft.args.dim, dtype=draft.dtype, device='cuda')
+        ids = torch.arange(3 * width, device='cuda').reshape(1, -1)
+    policy = SimpleNamespace(max_top_k=8, temperature=torch.tensor([.4, .9], device='cuda'),
+                             top_k=None, has_greedy=False)
+    expected, _, _ = draft.sample_proposal(hidden[:, :2 * width], ids[:, :2 * width])
+    with patch.object(draft, 'sample_proposal', wraps=draft.sample_proposal) as sample:
+        tokens, _, probs = dspark.sample_dspark_from_inputs(
+            draft, {'hidden_states': hidden}, SimpleNamespace(input_ids=ids), policy, 2,
+            is_decoding_step=False)
+    assert torch.equal(tokens, expected) and probs is None
+    assert sample.call_args.kwargs.keys() == {'sync_output'}
+    assert draft._sample_probs_f32 is draft._proposal_z is draft._proposal_gather is None
+
+
+def _transfer_agent():
+    """Use real asynchronous copies and a small pinned memory pool."""
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent._out_que = asyncio.Queue()
+    agent._pending_h2d_transfers = deque()
+    agent._d2h_stream = torch.cuda.Stream()
+    agent.cache_config = SimpleNamespace(max_batches=4)
+    agent.dist_config = SimpleNamespace(dp=1)
+    agent._reset_d2h_buffers()
+    return agent
+
+
+@requires_cuda
+@pytest.mark.parametrize('drafts', [False, True])
+def test_pinned_verified_lengths_toggle(drafts):
+    """Exercise both pool size transitions, same-size reuse and delayed CPU serialization."""
+    agent = _transfer_agent()
+    previous = None
+    published = []
+    for i, has_lengths in enumerate((False, True, True, False, False, True)):
+        batch = 3 - i % 2
+        ids = torch.arange(batch * (3 if drafts else 1), device='cuda') + i
+        if drafts:
+            ids = ids.view(batch, 3)
+        extra = ARSpecExtraOutputs(ids[:, 1:]) if drafts else None
+        lengths = torch.full((batch,), i, dtype=torch.int32, device='cuda') if has_lengths else None
+        packet = BatchedOutputs(ids, torch.zeros(batch, dtype=torch.bool, device='cuda'),
+                                torch.arange(batch, device='cuda'), extra_outputs=extra,
+                                verified_lengths=lengths)
+        agent._push_output(packet)
+        buffers, pool, size, has_drafts, has_vlen = agent._d2h_slots[id(packet)]
+        assert (size, has_drafts, has_vlen) == (batch, drafts, has_lengths)
+        assert len(buffers) == 3 + drafts + has_lengths
+        assert all(buf.is_pinned() for buf in buffers)
+        if previous is not None:
+            assert (previous is buffers) == (len(previous) == len(buffers))
+        out = asyncio.run(agent.get_output_async())
+        assert pool[-1] is buffers and not agent._d2h_slots
+        previous = buffers
+        assert torch.equal(out.next_token_ids, ids.cpu())
+        assert out.stop_pos.device.type == out.stopped.device.type == 'cpu'
+        if drafts:
+            assert extra.draft_token_ids.is_cuda
+            assert torch.equal(out.extra_outputs.draft_token_ids, ids[:, 1:].cpu())
+        if has_lengths:
+            assert out.verified_lengths.device.type == 'cpu'
+            assert out.verified_lengths.data_ptr() != buffers[-1].data_ptr()
+            published.append((out, lengths.cpu()))
+        else:
+            assert out.verified_lengths is None
+    for out, expected in published:
+        assert torch.equal(out.verified_lengths, expected)
+        assert out.to_numpy().verified_lengths.tolist() == expected.tolist()
+
+
+@requires_cuda
+@pytest.mark.parametrize('device,shape', [('cuda', (2, 1)), ('cpu', (2,))])
+def test_verified_lengths_fallback(device, shape):
+    """Reject malformed or cross-device lengths before taking a pool slot."""
+    agent = _transfer_agent()
+    ids = torch.arange(2, device='cuda')
+    lengths = torch.ones(shape, device=device, dtype=torch.int32)
+    packet = BatchedOutputs(ids, ids.bool(), ids, verified_lengths=lengths)
+    ready = torch.cuda.Event()
+    ready.record()
+    assert agent._stage_decode_output(packet, ready) is ready
+    assert not agent._d2h_slots
+    agent._out_que.put_nowait((packet, ready))
+    out = asyncio.run(agent.get_output_async())
+    assert torch.equal(out.verified_lengths, lengths.cpu())
+
+
+@requires_cuda
+@pytest.mark.parametrize('rank,reduce,triton', [
+    (0, True, True), (1, True, True), (0, False, True), (0, True, False),
+])
+def test_proposal_gather_allocation(monkeypatch, rank, reduce, triton):
+    """Reserve full TP gather space only for the sharded Triton sampler's receiver."""
+    draft = _empty_module(dspark.DeepseekV41DSparkModel)
+    head = _empty_module(ParallelLMHead)
+    head.tp, head.rank, head.all_reduce, head.vocab_size_padded = 2, rank, reduce, 16
+    draft.markov_head = SimpleNamespace(markov_w2=head)
+    draft._dspark_ops = SimpleNamespace(supports_triton_kernels=triton)
+    config = SimpleNamespace(dspark=SimpleNamespace(draft_sample_method='probabilistic'))
+    agent = SimpleNamespace(specdecode_config=config, proposer=SimpleNamespace(model=draft),
+                            num_spec_tokens=5, device='cuda:0',
+                            cache_config=SimpleNamespace(max_batches=4),
+                            model_config=SimpleNamespace(vocab_size=31),
+                            _draft_probs_scratch=None)
+    monkeypatch.setattr(dspark, 'get_tp_world_rank', lambda layer: (2, rank))
+    dspark.alloc_dspark_draft_probs_scratch(agent)
+    assert (agent._draft_probs_scratch is None) == (rank != 0)
+    assert hasattr(draft, '_proposal_z') == triton
+    if triton and reduce and rank == 0:
+        assert draft._proposal_gather.shape == (2 * 4 * 5, 16)
+        assert draft._proposal_z.shape == (4 * 5, 16)
+        view = draft._sampling_buffer('_proposal_gather', 10, 16, torch.device(agent.device))
+        assert view.data_ptr() == draft._proposal_gather.data_ptr()
+    else:
+        assert not hasattr(draft, '_proposal_gather')
+
+
+def _graph_agent(device='cpu'):
+    """Build a small target/draft pair with V4.1 storage and real shared-module rebinding."""
+    target = _empty_module(DeepseekV41ForCausalLM)
+    target._prepare_replay_graphs = False
+    target.embed = nn.Embedding(2, 2, device=device)
+    target.head = nn.Linear(2, 2, bias=False, device=device)
+    target.register_buffer('hilo', torch.ones(2, 2, device=device), persistent=False)
+    target.commit_weight_update = Mock()
+    draft = _empty_module(dspark.DeepseekV41DSparkModel)
+    draft.proj = nn.Linear(2, 2, bias=False, device=device)
+    draft.sync_shared_target_weights(target)
+    draft._ctx_mat_graphs = {1: object()}
+    draft._ctx_mat_bufs = {'hidden': torch.ones(1, 2, device=device)}
+
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+    agent.dist_config = SimpleNamespace(world_size=1)
+    agent.state = SimpleNamespace(is_sleeping=False)
+    agent.patched_model = SimpleNamespace(get_model=lambda: target,
+                                          _full_graph_runners={1: object()})
+    runner = SimpleNamespace(get_model=lambda: draft, _full_graph_runners={1: object()})
+    agent.spec_agent = SimpleNamespace(get_model=lambda: draft, shares_target_weights=True,
+                                       proposer=SimpleNamespace(model=runner))
+    agent._prepare_and_validate_updated_modules = Mock()
+    agent._finalize_updated_modules = lambda: draft.sync_shared_target_weights(target)
+    agent._reset_live_weight_state = Mock()
+    agent.reset_graph_runner = Mock(side_effect=draft.clear_context_materialize_graphs)
+    agent.warmup = Mock()
+    return agent, target, draft
+
+
+@requires_cuda
+def test_awake_stable_graph_observes_new_weights():
+    """Replay genuine CUDA graphs over both updated modules and check request state is reset."""
+    agent, target, draft = _graph_agent('cuda')
+    target_graph, draft_graph = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+    with torch.cuda.graph(target_graph):
+        target_result = target.head.weight + target.hilo
+    with torch.cuda.graph(draft_graph):
+        draft_result = draft.proj.weight + draft.get_output_head().weight
+    agent.patched_model._full_graph_runners[1] = target_graph
+    agent.spec_agent.proposer.model._full_graph_runners[1] = draft_graph
+    agent._drain_weight_streams()
+    with torch.no_grad():
+        target.head.weight.fill_(3)
+        draft.proj.weight.fill_(4)
+        target.hilo.fill_(5)
+    agent._finalize_updated_weights()
+    agent.reset_graph_runner.assert_not_called()
+    agent.warmup.assert_not_called()
+    agent._reset_live_weight_state.assert_called_once_with()
+    target.commit_weight_update.assert_called_once_with()
+    assert draft._ctx_mat_graphs and not draft._defer_context_graph_reset
+    target_graph.replay()
+    draft_graph.replay()
+    assert target_result.eq(8).all() and draft_result.eq(7).all()
+
+
+@requires_cuda
+def test_graph_reuse_primes_only_invalidated_tail():
+    """Keep full graphs while rebuilding an invalidated prefill replay pool."""
+    agent, target, _ = _graph_agent()
+    agent.stream = torch.cuda.Stream()
+    target.get_replay_tail_warmup_shape = Mock(return_value=(1, 1536))
+    agent._make_prefill_warmup_inputs = Mock()
+    agent._forward_impl = Mock()
+    agent._finalize_updated_weights()
+    agent.reset_graph_runner.assert_not_called()
+    agent.warmup.assert_not_called()
+    agent._make_prefill_warmup_inputs.assert_called_once_with(1, 1536)
+    agent._forward_impl.assert_called_once_with(agent._make_prefill_warmup_inputs.return_value)
+
+
+@pytest.mark.parametrize('change', [
+    'before_finalize', 'target', 'draft', 'alias', 'stride', 'shape', 'packed', 'impl',
+    'humming', 'engram',
+    'peer', 'context', 'missing_buffers', 'uncaptured', 'inactive', 'sleeping', 'eager', 'dirty',
+])
+def test_graph_refresh_fallback(change):
+    """Reset on storage changes, incomplete state or ineligible runners."""
+    agent, target, draft = _graph_agent()
+    draft.proj._packed_fp8_weight = torch.ones(2, 2)
+    draft.proj.impl = SimpleNamespace(_packed_s=torch.ones(2),
+                                      _humming=SimpleNamespace(_ws2_1=torch.ones(2)))
+    target.embed.store = SimpleNamespace(uva_weight=torch.ones(2),
+                                         _peer_handle=SimpleNamespace(w_ptrs=torch.ones(2)))
+    if change == 'before_finalize':
+        agent._drain_weight_streams()
+        target.head.weight = nn.Parameter(target.head.weight.clone())
+    elif change == 'missing_buffers':
+        draft._ctx_mat_bufs = None
+    elif change in ('uncaptured', 'inactive'):
+        agent.spec_agent.proposer.model._full_graph_runners.clear()
+        if change == 'inactive':
+            agent.patched_model._full_graph_runners.clear()
+    elif change == 'sleeping':
+        agent.state.is_sleeping = True
+    elif change == 'eager':
+        agent.backend_config = SimpleNamespace(eager_mode=True)
+    elif change == 'dirty':
+        agent._dirty_weight_roles = {0}
+        agent._target_weights_touched = True
+
+    def finalize():
+        """Simulate independent post-load storage changes without modifying other inputs."""
+        if change == 'target':
+            target.head.weight = nn.Parameter(target.head.weight.clone())
+        elif change == 'draft':
+            draft.proj.weight = nn.Parameter(draft.proj.weight.clone())
+        elif change == 'alias':
+            draft.set_input_embeddings(nn.Embedding(2, 2))
+        elif change == 'stride':
+            target.hilo = target.hilo.t()
+        elif change == 'shape':
+            target.hilo = target.hilo.flatten()
+        elif change == 'packed':
+            draft.proj._packed_fp8_weight = draft.proj._packed_fp8_weight.clone()
+        elif change == 'impl':
+            draft.proj.impl._packed_s = draft.proj.impl._packed_s.clone()
+        elif change == 'humming':
+            draft.proj.impl._humming._ws2_1 = draft.proj.impl._humming._ws2_1.clone()
+        elif change == 'engram':
+            target.embed.store.uva_weight = target.embed.store.uva_weight.clone()
+        elif change == 'peer':
+            target.embed.store._peer_handle.w_ptrs = target.embed.store._peer_handle.w_ptrs.clone()
+        elif change == 'context':
+            draft._ctx_mat_bufs['hidden'] = draft._ctx_mat_bufs['hidden'].clone()
+
+    agent._finalize_updated_modules = finalize
+    agent._finalize_updated_weights()
+    agent.reset_graph_runner.assert_called_once_with()
+    assert not draft._ctx_mat_graphs and not draft._defer_context_graph_reset
+    assert agent.warmup.call_count == int(change not in ('inactive', 'sleeping', 'eager'))
+
+
+def _gloo_worker(rank, uri):
+    """Share rank zero's entire seed and exercise unanimous and split graph votes."""
+    dist.init_process_group('gloo', init_method=uri, rank=rank, world_size=2,
+                            timeout=timedelta(seconds=45))
+    try:
+        group = DistGroup(rank=rank, cpu_group=dist.group.WORLD)
+        config = SimpleNamespace(attn_tp=2, world_size=2, dp=1)
+        ctx = DistContext(rank=rank, dist_config=config, attn_tp_group=group,
+                          cpu_group=dist.group.WORLD)
+        seed = (1 << 63) + 123
+        torch.manual_seed(seed + rank)
+        with get_dist_manager().context(ctx), torch.inference_mode():
+            assert dspark._init_proposal_seed(False) == seed
+            assert dspark._init_proposal_seed(True) == 0xD5A4C0DE
+            ctx.attn_tp_group = DistGroup(rank=rank, gpu_group=dist.group.WORLD)
+            assert dspark._init_proposal_seed(False) == seed
+            ctx.attn_tp_group = DistGroup(rank=rank)
+            assert dspark._init_proposal_seed(False) == seed
+        for case in ('stable', 'changed', 'missing', 'different_shape'):
+            agent, target, draft = _graph_agent()
+            agent.dist_config, agent.dist_ctx = config, ctx
+            if case == 'different_shape':
+                target.get_replay_tail_warmup_shape = Mock(return_value=(1, 1024 + rank))
+            if rank and case == 'missing':
+                agent.patched_model._full_graph_runners.clear()
+                agent.spec_agent.proposer.model._full_graph_runners.clear()
+            agent._drain_weight_streams()
+            if rank and case == 'changed':
+                draft.proj.weight = nn.Parameter(draft.proj.weight.clone())
+            agent._finalize_updated_weights()
+            expected = int(case != 'stable')
+            assert agent.reset_graph_runner.call_count == agent.warmup.call_count == expected
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason='requires Gloo')
+def test_tp_seed_alignment_and_graph_votes(tmp_path, monkeypatch):
+    """Run two Gloo ranks with intentionally different process seeds and capture histories."""
+    monkeypatch.setenv('GLOO_SOCKET_IFNAME', 'lo')
+    mp.spawn(_gloo_worker, args=((tmp_path / 'store').as_uri(),), nprocs=2)
+
+
+@pytest.mark.parametrize('need_output', [False, True])
+def test_speculative_step_uses_full_logits_without_slicing(need_output):
+    """Exercise both speculative postprocessing paths with the real ARSpec strategy."""
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.rank = 0
+    agent.need_output = need_output
+    agent.cache_engine = agent.kv_connector = agent.memdecode_agent = None
+    agent.agent_strategy = ARSpecModelAgentStrategy(num_spec_tokens=2)
+    agent._slice_outs = Mock(side_effect=AssertionError('redundant speculative slice'))
+    logits = torch.randn(1, 6, 8)
+    agent._async_model_forward = AsyncMock(return_value={'logits': logits})
+    inputs = SimpleNamespace(is_dummy=True, is_decoding=True, is_chunk=False, is_first_chunk=True,
+                             is_last_chunk=True, dp_meta=None, seq_length=torch.tensor([3, 3]),
+                             input_ids=torch.zeros(1, 6, dtype=torch.long))
+    extra = ARSpecExtraInputs(next_token_ids=torch.zeros(2, dtype=torch.long))
+    agent.spec_agent = SimpleNamespace(is_enabled=lambda: True,
+                                       async_sampling_logits=AsyncMock(return_value=extra),
+                                       async_model_forward=AsyncMock(return_value=extra))
+    asyncio.run(agent._async_step(inputs, extra_inputs=extra))
+    agent._slice_outs.assert_not_called()
+    assert agent.spec_agent.async_sampling_logits.await_count == int(need_output)
+    spec = agent.spec_agent
+    call = spec.async_sampling_logits if need_output else spec.async_model_forward
+    data = call.await_args.args[1]
+    assert torch.equal(data.target_logits, logits[0])
+    if not need_output:
+        assert data.output_token_ids.shape == (2, 3)
+
+
+def test_ar_step_still_slices_last_logits():
+    """Retain ordinary next-token selection when speculation is disabled."""
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.rank = 0
+    agent.need_output = False
+    agent.cache_engine = agent.kv_connector = agent.memdecode_agent = None
+    agent.cache_config = SimpleNamespace(role=None)
+    agent.spec_agent = SimpleNamespace(is_enabled=lambda: False)
+    agent.agent_strategy = Mock()
+    agent._prepare_inputs_prefill = lambda inputs, delta: inputs
+    agent._slice_outs = Mock(return_value=torch.ones(2, 8))
+    logits = torch.randn(1, 6, 8)
+    agent._async_model_forward = AsyncMock(return_value={'logits': logits})
+    inputs = SimpleNamespace(is_dummy=False, is_decoding=True, is_chunk=False, is_first_chunk=True,
+                             is_last_chunk=True, dp_meta=None, seq_length=torch.tensor([3, 3]),
+                             input_ids=torch.zeros(1, 6, dtype=torch.long), ssm_state_meta=None,
+                             merge_into_decode=False)
+    agent._step_postprocess_without_output = AsyncMock(return_value=(inputs, None, None, None))
+    asyncio.run(agent._async_step(inputs, sampling_inputs=Mock()))
+    agent._slice_outs.assert_called_once()
+    call = agent._step_postprocess_without_output.await_args
+    assert call.args[1] is agent._slice_outs.return_value
+
+
+def test_fallback_graph_refresh_clears_replay_tail_and_votes_shape(monkeypatch):
+    """Audit #1: fallback graph reset must clear private replay-tail pools and vote shape."""
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.state = SimpleNamespace(is_sleeping=False)
+    agent.backend_config = SimpleNamespace(eager_mode=False)
+    agent.cache_config = SimpleNamespace()
+    agent.dist_config = SimpleNamespace(dp=1, world_size=2)
+    agent.dist_ctx = SimpleNamespace(cpu_group=object())
+    agent._has_distributed_error_vote = lambda: True
+    agent.spec_agent = SimpleNamespace(shares_target_weights=True, proposer=SimpleNamespace(model=None),
+                                       get_model=lambda: None)
+    cleared = []
+    target = SimpleNamespace(
+        _replay_tail_graphs={'k': object()},
+        _clear_replay_tail_graphs=lambda: cleared.append('cleared'),
+        get_replay_tail_warmup_shape=lambda _cfg: (1, 1536),
+    )
+    agent.patched_model = SimpleNamespace(get_model=lambda: target, _full_graph_runners={})
+    agent.reset_graph_runner = Mock()
+    agent.warmup = Mock()
+    agent._refresh_replay_tail = Mock()
+    monkeypatch.setattr(dist, 'is_initialized', lambda: True)
+
+    # Case 1: unanimous vote on fallback shape runs _refresh_replay_tail.
+    def _agree_reduce(tensor, op=None, group=None):
+        return None
+
+    monkeypatch.setattr(dist, 'all_reduce', _agree_reduce)
+    agent._refresh_updated_graphs()
+    assert cleared == ['cleared']
+    agent.reset_graph_runner.assert_called_once()
+    agent._refresh_replay_tail.assert_called_once_with((1, 1536))
+
+    # Case 2: disagreeing peer (peer has no shape) vetoes dummy prefill on all ranks.
+    cleared.clear()
+    agent.reset_graph_runner.reset_mock()
+    agent._refresh_replay_tail.reset_mock()
+
+    def _disagree_reduce(tensor, op=None, group=None):
+        if tensor.numel() == 5:
+            tensor[0] = 0
+
+    monkeypatch.setattr(dist, 'all_reduce', _disagree_reduce)
+    agent._refresh_updated_graphs()
+    assert cleared == ['cleared']
+    agent._refresh_replay_tail.assert_called_once_with(None)
+
+
+@pytest.mark.parametrize('role', ['target', 'draft'])
+def test_half_wo_a_update_rejected_and_clears_buffer(monkeypatch, role):
+    """Audit #3: a half wo_a weight-only update must fail validation and clear _load_buffers."""
+    import base64
+    import pickle
+    from contextlib import nullcontext
+
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_module
+    from lmdeploy.serve.openai.protocol import UpdateParamsRequest
+    from lmdeploy.utils import FlattenedTensorBucket
+
+    class _FakePairedModel(nn.Module):
+        """Minimal model mimicking wo_a buffering without incrementing write generation."""
+
+        def __init__(self):
+            super().__init__()
+            self._weights_materialized = True
+            self._has_completed_initial_load = True
+            self._online_write_generation = 0
+            self._in_online_weight_update = False
+            self._wrote_weights_in_update = False
+            self._load_buffers: dict[str, torch.Tensor] = {}
+
+        def begin_weight_update(self):
+            self._in_online_weight_update = True
+
+        def load_weights(self, weights):
+            for name, tensor in weights:
+                if name.endswith('wo_a.weight'):
+                    self._load_buffers['wo_a.weight'] = tensor.clone()
+                elif name.endswith('wo_a.scale') and 'wo_a.weight' in self._load_buffers:
+                    self._load_buffers.clear()
+                    self._online_write_generation += 1
+                    self._wrote_weights_in_update = True
+
+        def validate_weight_update(self):
+            if self._load_buffers:
+                raise RuntimeError(f'Unpaired wo_a weight/scale buffers remaining: {sorted(self._load_buffers)}')
+
+        def abort_weight_update(self, *, force: bool = True):
+            self._load_buffers.clear()
+            self._in_online_weight_update = False
+            if force or self._wrote_weights_in_update:
+                self._weights_materialized = False
+
+        def commit_weight_update(self):
+            self._in_online_weight_update = False
+            self._wrote_weights_in_update = False
+
+    target, draft = _FakePairedModel(), _FakePairedModel()
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.all_context = nullcontext
+    agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+    agent.dist_config = SimpleNamespace(dp=1, world_size=1)
+    agent.dist_ctx = SimpleNamespace(cpu_group=None, tp_group=SimpleNamespace(rank=0))
+    agent.state = SimpleNamespace(is_sleeping=False)
+    agent.patched_model = SimpleNamespace(get_model=lambda: target)
+    agent.spec_agent = SimpleNamespace(
+        shares_target_weights=True,
+        get_model=lambda: draft,
+        split_updated_weights=lambda ws: ([(n, t) for n, t in ws if not n.startswith('mtp.')],
+                                          [(n, t) for n, t in ws if n.startswith('mtp.')]),
+        allows_frozen_weight_skip=lambda: False,
+        sync_shared_target_weights=Mock(),
+        proposer=SimpleNamespace(model=None),
+    )
+    agent.reset_graph_runner = Mock()
+    agent.warmup = Mock()
+    agent._update_params_ipc_event = None
+    agent._update_params_ipc_tensor = None
+    monkeypatch.setattr(agent_module, 'process_weights_after_loading', lambda _m: None)
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
+    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
+
+    def _send(named):
+        bucket = FlattenedTensorBucket(named_tensors=named)
+        agent._update_params_ipc_tensor = bucket.get_flattened_tensor() if named else None
+        payload = base64.b64encode(pickle.dumps({'metadata': bucket.metadata})).decode()
+        agent.update_params(UpdateParamsRequest(serialized_named_tensors=payload,
+                                                load_format='flattened_bucket', finished=True))
+
+    prefix = 'layers.0' if role == 'target' else 'mtp.0'
+    victim = target if role == 'target' else draft
+    with pytest.raises(RuntimeError, match='Unpaired wo_a'):
+        _send([(f'{prefix}.attn.wo_a.weight', torch.ones(4, 4))])
+    # Buffer must be cleared while healthy materialized weights are preserved.
+    assert not victim._load_buffers and victim._weights_materialized
+    assert agent.get_weight_update_state()[1] == 0
+    # Follow-up scale-only transaction cannot silently pair with the aborted weight.
+    _send([(f'{prefix}.attn.wo_a.scale', torch.ones(1, 1))])
+    assert not victim._load_buffers and victim._online_write_generation == 0
+
+
+def test_online_fp8_accepts_uint8_ue8m0_scale():
+    """Audit #7: online _load_checkpoint_tensor accepts uint8 UE8M0 scales and decodes to 2^-5."""
+    from lmdeploy.pytorch.nn.linear.blocked_fp8 import BlockedF8Linear
+
+    model = _empty_module(DeepseekV41ForCausalLM)
+    model.config = SimpleNamespace(quantization_config={'quant_method': 'fp8'})
+    model._checkpoint_label = 'DeepSeek-V4.1'
+    model._in_online_weight_update = True
+    model._wrote_weights_in_update = False
+    model._online_write_generation = 0
+    model._online_fp8_weight_keys = set()
+    model._online_fp8_scale_keys = set()
+    model._claimed_fields = set()
+    model._auto_quantized_scale_keys = set()
+    model._claim_field = lambda key, label=None: model._claimed_fields.add(key)
+    model._mark_online_write = lambda: setattr(model, '_online_write_generation', model._online_write_generation + 1)
+
+    lin = BlockedF8Linear.__new__(BlockedF8Linear)
+    nn.Module.__init__(lin)
+    lin.checkpoint_shape = (128, 128)
+    lin.block_size = 128
+    lin.fp8_dtype = torch.float8_e4m3fn
+    lin.scale_fmt = 'ue8m0'
+    lin.is_tp = False
+    lin.colwise = True
+    lin.register_parameter('weight', nn.Parameter(torch.empty((128, 128), dtype=torch.float8_e4m3fn),
+                                                  requires_grad=False))
+    lin.register_parameter('weight_scale_inv', nn.Parameter(torch.empty((1, 1), dtype=torch.float32),
+                                                            requires_grad=False))
+    lin.register_parameter('bias', None)
+    lin.setup_loaders()
+
+    params = {
+        'layers.0.attn.wq_b.weight': lin.weight,
+        'layers.0.attn.wq_b.weight_scale_inv': lin.weight_scale_inv,
+    }
+    raw_scale = torch.full((1, 1), 122, dtype=torch.uint8)  # 2^(122-127) = 0.03125
+    model._load_checkpoint_tensor('layers.0.attn.wq_b.scale', 'layers.0.attn.wq_b.scale', raw_scale, params)
+    torch.testing.assert_close(lin.weight_scale_inv.data, torch.full((1, 1), 0.03125, dtype=torch.float32))
+    assert 'layers.0.attn.wq_b' in model._online_fp8_scale_keys
+
+
+def test_non_versioned_sleep1_update_restores_weights_on_kv_wakeup(monkeypatch):
+    """Audit #8: non-versioned sleep(1) update restores CPU weights before warmup on wakeup(['kv_cache'])."""
+    from contextlib import nullcontext
+
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_module
+    from lmdeploy.pytorch.engine.model_agent.agent import SleepWakeupState
+
+    events = []
+
+    class _CpuModel(nn.Module):
+        """Toy model tracking CPU->GPU transfer and on_wakeup ordering."""
+
+        def __init__(self, tag):
+            super().__init__()
+            self.tag = tag
+            self.w = nn.Parameter(torch.ones(1))
+
+        def to(self, *args, **kwargs):
+            target = args[0] if args else kwargs.get('device')
+            if target != 'cpu':
+                events.append((self.tag, 'to_gpu'))
+            return self
+
+        def on_wakeup(self):
+            events.append((self.tag, 'on_wakeup'))
+
+        def commit_weight_update(self):
+            events.append((self.tag, 'commit'))
+
+    model, draft = _CpuModel('target'), _CpuModel('draft')
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.memdecode_agent = None
+    agent.all_context = nullcontext
+    agent.state = SleepWakeupState()
+    agent.state.is_sleeping = True
+    agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+    agent.dist_config = SimpleNamespace(dp=1, world_size=1)
+    agent.dist_ctx = SimpleNamespace(cpu_group=None)
+    agent.state_cache_engine = None
+    agent.patched_model = SimpleNamespace(get_model=lambda: model)
+    agent.spec_agent = SimpleNamespace(
+        shares_target_weights=True,
+        get_model=lambda: draft,
+        sync_shared_target_weights=lambda _m: events.append(('sync_shared',)),
+        on_cache_wakeup=lambda: events.append(('on_cache_wakeup',)),
+        proposer=SimpleNamespace(model=None),
+    )
+    agent.reset_graph_runner = Mock()
+    agent.build_cache_engine = lambda: events.append(('build_cache_engine',))
+    agent.warmup = lambda: events.append(('warmup',))
+    agent._weights_offloaded = True
+    agent._target_weights_touched = True
+    monkeypatch.setattr(agent_module, 'process_weights_after_loading', lambda _m: None)
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
+
+    agent._finalize_updated_weights()
+    assert getattr(agent, '_pending_weight_version', None) is None
+    assert agent._pending_offloaded_restore is True
+    assert agent._weights_offloaded is True
+
+    # Management API consumed 'weights'; caller now invokes wakeup(['kv_cache']).
+    agent.wakeup(['kv_cache'])
+    assert agent._weights_offloaded is False
+    assert agent._pending_offloaded_restore is False
+    assert events.index(('target', 'to_gpu')) < events.index(('build_cache_engine',)) < events.index(('warmup',))
+    assert ('draft', 'to_gpu') in events and ('sync_shared',) in events
+    assert ('target', 'on_wakeup') in events and ('draft', 'on_wakeup') in events

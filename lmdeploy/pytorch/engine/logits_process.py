@@ -422,6 +422,7 @@ class FusedLogitsProcessor:
         self.sampling_inputs: SamplingInputs = sampling_inputs
         self.logprobs_mode = logprobs_mode
         self.guided_decoding_manager = guided_decoding_manager
+        self._prefiltered_sorted: tuple[torch.Tensor, torch.Tensor] | None = None
         if sampling_inputs.session_to_cleanup:
             self.cleanup_sessions(sampling_inputs.session_to_cleanup)
 
@@ -463,16 +464,24 @@ class FusedLogitsProcessor:
                 ready_event.record()
             await asyncio.to_thread(self._accept_guided_tokens, next_token_ids, ready_event)
 
-    async def __call__(self, scores: torch.Tensor, *,
-                       apply_custom_processors: bool = True) -> tuple[torch.Tensor, torch.Tensor | None]:
+    async def __call__(self,
+                       scores: torch.Tensor,
+                       *,
+                       apply_custom_processors: bool = True,
+                       return_filtered: bool = False,
+                       defer_processed_logprobs: bool = False) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Process scores and optionally retain raw logits or logprobs.
 
         Non-final AR prefill chunks still need the internal sampling result, but user callbacks may advance state on
-        every invocation.
+        every invocation. When ``return_filtered`` is True and ``logprobs_mode == 'processed_logprobs'`` with
+        ``max_num_logprobs >= 0``, return the single-pass FP32-filtered scores alongside their normalized logprobs so
+        speculative verification can reuse the exact same distribution without sorting twice. When
+        ``defer_processed_logprobs`` is True, keep FP32 temperature scaling active for ``processed_logprobs`` while
+        skipping the final filtering/log-softmax step so callers can apply a grammar bitmask first.
         """
         num_logprobs = self.sampling_inputs.max_num_logprobs
         # get raw logprobs
-        if num_logprobs < 0:
+        if num_logprobs is None or num_logprobs < 0:
             logprobs = None
         else:
             if self.logprobs_mode == 'raw_logits':
@@ -521,17 +530,27 @@ class FusedLogitsProcessor:
                 sampling_inputs.num_ignore_eos,
             )
 
+        want_processed_logprobs = (
+            num_logprobs is not None and num_logprobs >= 0 and self.logprobs_mode == 'processed_logprobs'
+        )
         temperature = sampling_inputs.temperature
         if temperature is not None:
-            if sampling_inputs.max_top_k == 1 and sampling_inputs.top_k is None:
-                # Greedy rows only depend on argmax; skip BF16/FP16 division to avoid
-                # low-temperature saturation or rounding ties that alter argmax.
-                pass
-            elif sampling_inputs.top_k is not None:
-                greedy_mask = sampling_inputs.top_k.to(device=temperature.device) == 1
-                effective_temperature = torch.where(greedy_mask, torch.ones_like(temperature), temperature)
-                scores = _process_temperature_(scores, effective_temperature)
+            if scores.dtype in (torch.float16, torch.bfloat16) and not want_processed_logprobs:
+                if sampling_inputs.max_top_k == 1 and sampling_inputs.top_k is None:
+                    # Greedy rows only depend on argmax; skip BF16/FP16 division to avoid
+                    # low-temperature saturation or rounding ties that alter argmax.
+                    pass
+                elif sampling_inputs.top_k is not None:
+                    top_k = sampling_inputs.top_k
+                    if top_k.device != temperature.device:
+                        top_k = top_k.to(device=temperature.device)
+                    effective_temperature = torch.where(top_k == 1, torch.ones_like(temperature), temperature)
+                    scores = _process_temperature_(scores, effective_temperature)
+                else:
+                    scores = _process_temperature_(scores, temperature)
             else:
+                if scores.dtype in (torch.float16, torch.bfloat16):
+                    scores = scores.float()
                 scores = _process_temperature_(scores, temperature)
 
         bad_words = sampling_inputs.bad_words
@@ -548,9 +567,34 @@ class FusedLogitsProcessor:
             stop_mask = torch.where(ignore_eos[:, None], stop_mask, False)
             scores = _process_bad_words_(scores, stop_words, stop_mask)
 
-        if num_logprobs >= 0 and self.logprobs_mode == 'processed_logprobs':
-            logprobs = self.processed_logprobs(scores)
+        if want_processed_logprobs and not defer_processed_logprobs:
+            if return_filtered:
+                scores, logprobs = self.filter_and_processed_logprobs(scores)
+            else:
+                logprobs = self.processed_logprobs(scores)
         return scores, logprobs
+
+    def filter_and_processed_logprobs(self, scores: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Filter scores once and return ``(filtered_scores,
+        processed_logprobs)``.
+
+        Greedy rows (``top_k == 1``) retain their unmodified ``scores`` so
+        argmax tie-breaking matches the all-greedy path. Random rows apply
+        ``top_k``/``top_p``/``min_p`` filtering in FP32 and normalize directly
+        from that filtered tensor while retaining ``(sorted_scores,
+        sorted_indices)`` on ``self._prefiltered_sorted`` for single-pass
+        descending-CDF sampling.
+        """
+        policy = self.sampling_inputs
+        filtered = scores
+        self._prefiltered_sorted = None
+        if policy.max_top_k != 1 and not policy.is_unfiltered():
+            sorted_scores, sorted_indices = self._filter_sorted_logits(scores)
+            filtered = torch.full_like(scores, -float('inf')).scatter_(1, sorted_indices, sorted_scores)
+            if policy.has_greedy:
+                filtered = torch.where(policy.top_k[:, None] == 1, scores, filtered)
+            self._prefiltered_sorted = (sorted_scores, sorted_indices)
+        return filtered, filtered.log_softmax(dim=-1, dtype=torch.float32)
 
     def processed_logprobs(self, scores: torch.Tensor) -> torch.Tensor:
         """Normalize the target scores consumed by AR and speculative sampling.
@@ -558,13 +602,7 @@ class FusedLogitsProcessor:
         Greedy rows use the scores passed to argmax. Random rows use the distribution after truncation, including top-k,
         top-p and min-p.
         """
-        policy = self.sampling_inputs
-        if policy.max_top_k != 1:
-            filtered = self.filter_logits(scores)
-            if policy.has_greedy:
-                filtered = torch.where(policy.top_k[:, None] == 1, scores, filtered)
-            scores = filtered
-        return scores.log_softmax(dim=-1, dtype=torch.float32)
+        return self.filter_and_processed_logprobs(scores)[1]
 
     def _sort_logits(self, logits: torch.Tensor):
         """Sort and apply the per-row top-k limits."""
@@ -638,11 +676,23 @@ class FusedLogitsProcessor:
         return drafts, bonus_ids
 
     @torch.inference_mode()
-    def sampling(self, logits: torch.Tensor):
-        """sampling."""
+    def sampling(
+        self,
+        logits: torch.Tensor,
+        *,
+        prefiltered: bool = False,
+        prefiltered_sorted: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ):
+        """Sample token IDs from processed or pre-filtered logits."""
         sampling_inputs = self.sampling_inputs
         if sampling_inputs.max_top_k == 1:
             return logits.argmax(-1)
+        if prefiltered:
+            order = (prefiltered_sorted if prefiltered_sorted is not None
+                     else getattr(self, '_prefiltered_sorted', None))
+            if order is not None:
+                return self._sample_sorted(logits, order[0], order[1])
+            return self._sample_sorted(logits, logits, None)
         if sampling_inputs.is_unfiltered():
             return self._sample_sorted(logits, logits, None)
         return self._sample_sorted(logits, *self._filter_sorted_logits(logits))
@@ -660,12 +710,28 @@ class FusedLogitsProcessor:
         return output
 
     @torch.inference_mode()
-    def sample_bonus_and_probs(self, logits: torch.Tensor, rows: torch.Tensor):
+    def sample_bonus_and_probs(
+        self,
+        logits: torch.Tensor,
+        rows: torch.Tensor,
+        *,
+        prefiltered: bool = False,
+        prefiltered_sorted: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ):
         """Normalize once and sample selected rows with the same CDF order as
         sampling()."""
         inputs = self.sampling_inputs
         indices = None
-        if inputs.is_unfiltered():
+        if prefiltered:
+            probs = logits.softmax(-1, dtype=torch.float32)
+            order = (prefiltered_sorted if prefiltered_sorted is not None
+                     else getattr(self, '_prefiltered_sorted', None))
+            if order is not None:
+                indices = order[1].index_select(0, rows)
+                bonus_probs = probs[rows[:, None], indices]
+            else:
+                bonus_probs = probs.index_select(0, rows)
+        elif inputs.is_unfiltered():
             probs = logits.softmax(-1, dtype=torch.float32)
             bonus_probs = probs.index_select(0, rows)
         else:

@@ -191,9 +191,9 @@ def test_target_logprobs_match_ar_and_bonus_offsets(monkeypatch, mode, kind, mix
 
     original_packed = FusedLogitsProcessor.sample_bonus_and_probs
 
-    def capture_packed(proc, scores, rows):
+    def capture_packed(proc, scores, rows, **kwargs):
         calls.append((proc.sampling_inputs.random_offsets[rows], scores[rows]))
-        return original_packed(proc, scores, rows)
+        return original_packed(proc, scores, rows, **kwargs)
 
     monkeypatch.setattr(FusedLogitsProcessor, '_sample_sorted', capture_sorted)
     monkeypatch.setattr(FusedLogitsProcessor, 'sample_bonus_and_probs', capture_packed)
@@ -207,6 +207,11 @@ def test_target_logprobs_match_ar_and_bonus_offsets(monkeypatch, mode, kind, mix
         assert torch.equal(calls[0][0], offsets + torch.tensor(lengths) - 1)
         expected_bonus = logits[torch.tensor(lengths).cumsum(0) - 1] / .65
         expected_bonus[:, 0] = -float('inf')
+        if mode == 'processed_logprobs':
+            for b in range(len(lengths)):
+                if top_k[b] > 1:
+                    row_scores = expected_bonus[b]
+                    row_scores[row_scores < row_scores.topk(4).values[-1]] = -float('inf')
         torch.testing.assert_close(calls[0][1], expected_bonus)
     row = 0
     for b, length in enumerate(lengths):
@@ -649,6 +654,8 @@ def test_full_manifest_after_empty_init(worker, monkeypatch):
     draft.on_sleep(2)
     draft.quantization_config = {'quant_method': 'fp8'}
     draft.args.n_routed_experts = 128
+    for layer in draft.layers:
+        layer.ffn.experts.num_experts = 128
     manifest = draft.expected_checkpoint_weight_names()
     assert len(manifest) == 2401
     draft.begin_weight_update()

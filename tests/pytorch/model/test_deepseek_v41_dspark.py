@@ -1396,7 +1396,7 @@ def test_dspark_av_does_not_trigger_dflash2_packed_guards():
     )
     validate_packed_dflash2_target(target_cfg, dspark_spec)
     sampling_strategy = ARSpecStrategyFactory(target_cfg, dspark_spec).build_sampling_strategy()
-    assert getattr(sampling_strategy, 'av_dist_config', None) is None
+    assert getattr(sampling_strategy, 'av_dist_config', None) is dspark_spec.dist_config
 
     bad_dflash_spec = SimpleNamespace(
         method='dflash',
