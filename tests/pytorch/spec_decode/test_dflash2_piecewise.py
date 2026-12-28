@@ -435,6 +435,7 @@ def test_bucket_bind_overwrites_only_live_rows_and_clears_tail():
 @pytest.mark.parametrize('enabled,skip,conflict', [
     (False, True, 'dp'),
     (True, False, 'adaptive'),
+    (False, False, 'eager_mode'),
     (True, False, 'moe_backend'),
     (True, False, 'custom_decode'),
     (True, False, 'piecewise'),
@@ -462,7 +463,7 @@ def test_consistent_dp_warmup_before_expert_traffic(monkeypatch, dp, enabled, sk
 
     agent = object.__new__(BaseModelAgent)
     agent.rank = 1
-    agent.backend_config = BackendConfig()
+    agent.backend_config = BackendConfig(eager_mode=False)
     agent.dist_config = _dist(dp)
     agent.dist_ctx = SimpleNamespace(cpu_group=object())
     model, _ = _runner(monkeypatch, cap=128, dp=dp)
@@ -480,6 +481,8 @@ def test_consistent_dp_warmup_before_expert_traffic(monkeypatch, dp, enabled, sk
     agent.spec_agent = SimpleNamespace(
         method='dflash', model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=['DFlash2DraftModel'])),
         get_warmup_plan=lambda *args: draft, warmup=lambda *args: events.append(args[-1]))
+    if conflict == 'eager_mode':
+        agent.spec_agent.packed_verification = object()
     agent.stream = agent.make_dummy_meta = None
     agent.all_context = nullcontext
 
@@ -499,6 +502,9 @@ def test_consistent_dp_warmup_before_expert_traffic(monkeypatch, dp, enabled, sk
             assert local.dp == dp
             if conflict == 'dp':
                 peer = replace(local, dp=4 if dp == 8 else 8)
+            elif conflict == 'eager_mode':
+                assert local.adaptive and not local.eager_mode
+                peer = replace(local, eager_mode=True)
             elif conflict in ('adaptive', 'custom_decode'):
                 peer = replace(local, **{conflict: True})
             elif conflict == 'moe_backend':

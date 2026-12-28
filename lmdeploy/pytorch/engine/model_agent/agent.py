@@ -418,6 +418,7 @@ class _WarmupPlan:
     skip_warmup: bool
     piecewise: bool
     adaptive: bool
+    eager_mode: bool
     moe_backend: str
     custom_decode: bool
     max_batches: int
@@ -642,10 +643,13 @@ class BaseModelAgent:
             decode = sorted({1, cache.max_batches}, reverse=True)
         variants = self._decode_warmup_variants() if decode else ()
         draft = self.spec_agent.get_warmup_plan(cache.max_batches, self.model_config) if include_draft else None
+        # AV profiles a different set of target shapes in eager mode even
+        # when the request buckets and KPool variants are identical.
         return _WarmupPlan(dp=self.dist_config.dp,
                            skip_warmup=_envs.skip_warmup,
                            piecewise=cache.dflash2_piecewise,
                            adaptive=adaptive,
+                           eager_mode=self.backend_config.eager_mode,
                            moe_backend=self.backend_config.moe_backend,
                            custom_decode=adaptive and cache.cudagraph_capture_batch_sizes is not None,
                            max_batches=cache.max_batches,
@@ -673,7 +677,7 @@ class BaseModelAgent:
         dist.all_gather_object(plans, local, group=self.dist_ctx.cpu_group)
         if isinstance(local, str) or any(plan != local for plan in plans):
             raise RuntimeError('DFlash2 ranks require identical warmup plans (DP, LMDEPLOY_SKIP_WARMUP, max_batches, '
-                               f'PCG, AV, MoE, prefill, decode and draft). Plans by rank: {plans}')
+                               f'PCG, AV, eager mode, MoE, prefill, decode and draft). Plans by rank: {plans}')
         # Lazy decode still uses these batch limits and graph sizes on every EP rank.
         if local.skip_warmup:
             return None
