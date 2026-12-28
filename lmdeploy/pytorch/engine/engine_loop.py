@@ -524,10 +524,15 @@ class EngineLoop:
 
             # get spec stats info
             spec_info = None
-            num_draft_tokens = self.config.num_speculative_tokens
-            if num_draft_tokens is not None and model_inputs is None and self.config.enable_metrics:
-                num_accepted_tokens = (batched_outputs.next_token_ids[idx] > -1).sum() - 1
-                spec_info = dict(num_draft_tokens=num_draft_tokens, num_accepted_tokens=num_accepted_tokens.item())
+            if self.config.num_speculative_tokens is not None and model_inputs is None and self.config.enable_metrics:
+                tokens = batched_outputs.next_token_ids[idx]
+                verified_lengths = getattr(batched_outputs, 'verified_lengths', None)
+                # AV trims verification after the full proposal has been drawn.
+                proposed = self.config.num_speculative_tokens
+                accepted = max(0, (tokens > -1).sum().item() - 1)
+                spec_info = dict(num_draft_tokens=proposed, num_accepted_tokens=accepted)
+                if verified_lengths is not None:
+                    spec_info['num_verified_tokens'] = int(verified_lengths[idx])
             if TRACE_ENABLED and len(token_ids) and not msg.resp.first_token_timestamp:
                 msg.resp.first_token_timestamp = new_token_timestamp
             cached_tokens = msg.cached_tokens
@@ -765,6 +770,13 @@ class EngineLoop:
         completed_access_id = out.ssm_state_access_id if out is not None else None
         if completed_access_id != ssm_state_access_id:
             raise RuntimeError('Compact completion does not match the submitted forward access.')
+        pd_forward_id = cache_inputs.pd_forward_id if cache_inputs is not None else None
+        if pd_forward_id is not None:
+            if out is None or out.pd_forward_id != pd_forward_id:
+                raise RuntimeError('PD completion does not match the submitted forward.')
+            released = self.scheduler.sequence_lifecycle.complete_pd_forward(pd_forward_id)
+            if released and self.scheduler.has_migration_waiting():
+                self.migration_event.set()
         if ssm_state_access_id is not None:
             # Executor has crossed all required rank events. Prefetch retains
             # its own access; never release through a mutable request/node ID.

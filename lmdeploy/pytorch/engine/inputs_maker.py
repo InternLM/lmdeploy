@@ -2171,6 +2171,12 @@ class InputsMakerAsync:
             if snapshot is not None:
                 batch_id, plan = snapshot
                 forward_inputs['cache_inputs'] = replace(carrier, decode_save_plan=plan, decode_save_id=batch_id)
+        if next_running and getattr(self.config, 'role', None) == EngineRole.Decode:
+            # Session cancellation can run during forward_async. The new
+            # forward already owns its block table at that point.
+            forward_id = self.scheduler.sequence_lifecycle.submit_pd_forward(next_running)
+            carrier = forward_inputs['cache_inputs'] or CacheCheckpointInputs()
+            forward_inputs['cache_inputs'] = replace(carrier, pd_forward_id=forward_id)
         trace_rows = next_running[inputs.num_decode_seqs:] if getattr(inputs, 'is_mixed_batch', False) else next_running
         trace_batch = begin_prefill(trace_rows, inputs) if TRACE_ENABLED else None
         try:

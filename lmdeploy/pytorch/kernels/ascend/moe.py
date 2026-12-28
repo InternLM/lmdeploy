@@ -81,6 +81,7 @@ def _grouped_mlp(
     down_weights: torch.Tensor,
     group_list: torch.Tensor,
     group_list_type: int,
+    act_func=None,
 ):
     # up sample
     up_proj = torch.ops.npu.npu_grouped_matmul(
@@ -93,7 +94,7 @@ def _grouped_mlp(
     )[0]
 
     # activation
-    gate_cache = torch.ops.npu.npu_swiglu(up_proj, -1)
+    gate_cache = torch.ops.npu.npu_swiglu(up_proj, -1) if act_func is None else act_func(up_proj)
 
     # down sample
     down_proj = torch.ops.npu.npu_grouped_matmul(
@@ -115,6 +116,7 @@ def _grouped_mlp_w8a8(
     down_scales: torch.Tensor,
     group_list: torch.Tensor,
     group_list_type: int,
+    act_func=None,
 ):
     """Public-op W8A8 MoE fallback: quant GMM1, SwiGLU, quant GMM2.
 
@@ -135,7 +137,7 @@ def _grouped_mlp_w8a8(
         output_dtype=hidden_states.dtype,
     )[0]
 
-    activated = torch.ops.npu.npu_swiglu(gate_up, -1)
+    activated = torch.ops.npu.npu_swiglu(gate_up, -1) if act_func is None else act_func(gate_up)
     activated_quant, activated_scale = torch.ops.npu.npu_dynamic_quant(activated, dst_type=torch.int8)
     return torch.ops.npu.npu_grouped_matmul(
         [activated_quant],
@@ -158,6 +160,7 @@ def apply_mlp_w8a8(
     down_scales: torch.Tensor,
     group_list: torch.Tensor,
     group_list_type: int,
+    act_func=None,
 ):
     """Apply GLM-5.2 W8A8 experts through the non-fused public-op path."""
     if gate_up_weights.size(0) > MAX_GROUP_LIST_SIZE:
@@ -170,6 +173,7 @@ def apply_mlp_w8a8(
         down_scales,
         group_list,
         group_list_type,
+        act_func=act_func,
     )
 
 
@@ -179,6 +183,7 @@ def _apply_mlp_chunked_eager(
     down_weights: torch.Tensor,
     token_counts: torch.Tensor,
     chunked_moe_layout: ChunkedMoeWeightLayout = None,
+    act_func=None,
 ):
     """Eager / prefill path for >1024 experts.
 
@@ -217,6 +222,7 @@ def _apply_mlp_chunked_eager(
                 down,
                 token_counts[start_expert:end_expert],
                 1,
+                act_func=act_func,
             )
         )
         start_expert = end_expert
@@ -231,6 +237,7 @@ def _apply_mlp_chunked_capturable(
     down_weights: torch.Tensor,
     token_counts: torch.Tensor,
     chunked_moe_layout: ChunkedMoeWeightLayout = None,
+    act_func=None,
 ):
     """NPU-graph-capturable path for >1024 experts.
 
@@ -278,7 +285,7 @@ def _apply_mlp_chunked_capturable(
         else:
             gate_up = torch.cat([zeros_up, gate_up_weights[start_expert:end_expert], zeros_up], dim=0)
             down = torch.cat([zeros_down, down_weights[start_expert:end_expert], zeros_down], dim=0)
-        chunk_out = _grouped_mlp(hidden_states, gate_up, down, group_list, 1)
+        chunk_out = _grouped_mlp(hidden_states, gate_up, down, group_list, 1, act_func=act_func)
         output = chunk_out if output is None else output + chunk_out
         start_expert = end_expert
         chunk_idx += 1
@@ -292,10 +299,11 @@ def apply_mlp(
     group_list: torch.Tensor,
     group_list_type: int = 1,
     chunked_moe_layout: ChunkedMoeWeightLayout = None,
+    act_func=None,
 ):
     num_experts = chunked_moe_layout.num_experts if chunked_moe_layout is not None else gate_up_weights.size(0)
     if num_experts <= MAX_GROUP_LIST_SIZE:
-        return _grouped_mlp(hidden_states, gate_up_weights, down_weights, group_list, group_list_type)
+        return _grouped_mlp(hidden_states, gate_up_weights, down_weights, group_list, group_list_type, act_func)
 
     # More experts than aclnnGroupedMatmulV5 supports: split into chunks of at
     # most MAX_GROUP_LIST_SIZE groups. Work in per-expert token counts
@@ -321,8 +329,11 @@ def apply_mlp(
             down_weights,
             token_counts,
             chunked_moe_layout,
+            act_func=act_func,
         )
-    return _apply_mlp_chunked_eager(hidden_states, gate_up_weights, down_weights, token_counts, chunked_moe_layout)
+    return _apply_mlp_chunked_eager(
+        hidden_states, gate_up_weights, down_weights, token_counts, chunked_moe_layout, act_func=act_func
+    )
 
 
 def moe_prepare(
@@ -405,6 +416,7 @@ def fused_moe_naive(
     chunked_moe_layout: ChunkedMoeWeightLayout = None,
     gate_up_scales: torch.Tensor = None,
     down_scales: torch.Tensor = None,
+    act_func=None,
 ):
     num_experts = chunked_moe_layout.num_experts if chunked_moe_layout is not None else gate_up_weights.size(0)
     active_num = hidden_states.size(0) * topk
@@ -437,6 +449,7 @@ def fused_moe_naive(
             expert_tokens,
             group_list_type,
             chunked_moe_layout,
+            act_func=act_func,
         )
     else:
         mlp_output = apply_mlp_w8a8(
@@ -447,6 +460,7 @@ def fused_moe_naive(
             down_scales,
             expert_tokens,
             group_list_type,
+            act_func=act_func,
         )
 
     # distribute combine
@@ -472,6 +486,7 @@ def fused_moe_mc2(
     chunked_moe_layout: ChunkedMoeWeightLayout = None,
     gate_up_scales: torch.Tensor = None,
     down_scales: torch.Tensor = None,
+    act_func=None,
 ):
     # do renormalize
     if renormalize:
@@ -533,6 +548,7 @@ def fused_moe_mc2(
             expert_tokens,
             group_list_type,
             chunked_moe_layout,
+            act_func=act_func,
         )
     else:
         mlp_output = apply_mlp_w8a8(
@@ -543,6 +559,7 @@ def fused_moe_mc2(
             down_scales,
             expert_tokens,
             group_list_type,
+            act_func=act_func,
         )
 
     # distribute combine
@@ -595,6 +612,7 @@ def fused_moe_all2all(
     chunked_moe_layout: ChunkedMoeWeightLayout = None,
     gate_up_scales: torch.Tensor = None,
     down_scales: torch.Tensor = None,
+    act_func=None,
 ):
     num_local_experts = chunked_moe_layout.num_experts if chunked_moe_layout is not None else gate_up_weights.size(0)
     num_experts = num_local_experts * ep_size
@@ -624,18 +642,14 @@ def fused_moe_all2all(
         input_splits = combined_splits[:ep_size]
         output_splits = combined_splits[ep_size:]
         num_tokens_per_local_expert = num_global_tokens_per_local_expert.sum(dim=0)
-        if num_local_experts > 1:
-            if num_global_tokens_per_local_expert is None:
-                raise ValueError('num_global_tokens_per_local_expert must be set before operations.')
-            global_input_tokens_local_experts_indices = torch.repeat_interleave(
-                expert_ids_per_ep_rank, num_global_tokens_per_local_expert.ravel()
+        if num_out_tokens:
+            permutated_local_input_tokens, reversed_local_input_permutation_mapping = (
+                torch.ops.npu.npu_moe_token_permute(tokens=hidden_states, indices=topk_ids,
+                                                   num_out_tokens=num_out_tokens)
             )
-
-        permutated_local_input_tokens, reversed_local_input_permutation_mapping = torch.ops.npu.npu_moe_token_permute(
-            tokens=hidden_states,
-            indices=topk_ids,
-            num_out_tokens=num_out_tokens,
-        )
+        else:
+            permutated_local_input_tokens = hidden_states
+            reversed_local_input_permutation_mapping = None
 
         # dispatch
         global_input_tokens = permutated_local_input_tokens.new_empty(
@@ -655,13 +669,17 @@ def fused_moe_all2all(
         # permutated_local_input_tokens.untyped_storage().resize_(0)
         del permutated_local_input_tokens
 
-        # dispatch post-process
-        if num_local_experts <= 1:
-            return global_input_tokens, None
-
-        global_input_tokens, reversed_global_input_permutation_mapping = torch.ops.npu.npu_moe_token_permute(
-            global_input_tokens, global_input_tokens_local_experts_indices
-        )
+        # Empty ranks still participate in both collectives. A single local
+        # expert already receives its rows in the required order.
+        reversed_global_input_permutation_mapping = None
+        if global_input_tokens.size(0) and num_local_experts > 1:
+            expert_indices = torch.repeat_interleave(
+                expert_ids_per_ep_rank, num_global_tokens_per_local_expert.ravel(),
+                output_size=global_input_tokens.size(0)
+            )
+            global_input_tokens, reversed_global_input_permutation_mapping = torch.ops.npu.npu_moe_token_permute(
+                global_input_tokens, expert_indices
+            )
 
         context_metadata = {
             'hidden_shape_before_permute': hidden_shape_before_permute,
@@ -689,17 +707,17 @@ def fused_moe_all2all(
         reversed_local_input_permutation_mapping,
         reversed_global_input_permutation_mapping,
     ):
-        if hidden_states.shape[0] > 0 and gate_up_weights.shape[0] > 1:
+        if reversed_global_input_permutation_mapping is not None:
             hidden_states = torch.ops.npu.npu_moe_token_unpermute(
                 hidden_states, reversed_global_input_permutation_mapping
             )
-        gloabl_output_tokens = hidden_states.new_empty(
+        global_output_tokens = hidden_states.new_empty(
             size=[sum(input_splits)] + list(hidden_states.size()[1:]),
             dtype=hidden_states.dtype,
             device=torch.npu.current_device(),
         )
         unpermute1_ep_all_to_all_handle = torch.distributed.all_to_all_single(
-            gloabl_output_tokens,
+            global_output_tokens,
             hidden_states,
             output_split_sizes=input_splits,
             input_split_sizes=output_splits,
@@ -710,8 +728,10 @@ def fused_moe_all2all(
         # hidden_states.untyped_storage().resize_(0)
         del hidden_states
 
+        if reversed_local_input_permutation_mapping is None:
+            return global_output_tokens.view(hidden_shape_before_permute)
         output = torch.ops.npu.npu_moe_token_unpermute(
-            permuted_tokens=gloabl_output_tokens,
+            permuted_tokens=global_output_tokens,
             sorted_indices=reversed_local_input_permutation_mapping.to(torch.int32),
             probs=topk_weights,
             restore_shape=hidden_shape_before_permute,
@@ -737,7 +757,9 @@ def fused_moe_all2all(
 
         # MLP
         group_list = dispatched_outputs['group_list'].to(torch.int64)
-        if gate_up_scales is None:
+        if dispatched_outputs['hidden_states'].size(0) == 0:
+            mlp_output = dispatched_outputs['hidden_states']
+        elif gate_up_scales is None:
             mlp_output = apply_mlp(
                 dispatched_outputs['hidden_states'],
                 gate_up_weights,
@@ -745,6 +767,7 @@ def fused_moe_all2all(
                 group_list,
                 dispatched_outputs['group_list_type'],
                 chunked_moe_layout,
+                act_func=act_func,
             )
         else:
             mlp_output = apply_mlp_w8a8(
@@ -755,6 +778,7 @@ def fused_moe_all2all(
                 down_scales,
                 group_list,
                 dispatched_outputs['group_list_type'],
+                act_func=act_func,
             )
 
         # distribute combine

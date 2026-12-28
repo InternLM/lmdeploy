@@ -78,7 +78,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from lmdeploy.pytorch.messages import MessageStatus, SchedulerSequence
-from lmdeploy.pytorch.prefix_cache_state import PrefixCacheExtraIdentity
+from lmdeploy.pytorch.prefix_cache_state import PrefixCacheExtraIdentity, TokenLookahead
 from lmdeploy.utils import get_logger
 
 from ..block_manager.base_block_manager import LogicalAllocator
@@ -231,12 +231,20 @@ class BlockTrie:
     @staticmethod
     def _hash_block(token_ids: np.ndarray, extra_identity: PrefixCacheExtraIdentity):
         """Hash token ids plus non-token cache identity for trie lookup."""
-        return hash(('random', tuple(token_ids), extra_identity))
+        # Hash the bytes in HistoryTokenIds' native width. This avoids
+        # boxing every token in a long prompt and keeps integer views of
+        # different widths or strides consistent with the equality check.
+        return hash((np.asarray(token_ids, dtype=np.int64).tobytes(), extra_identity))
 
     @staticmethod
     def _node_matches_block(node: Node, token_ids: np.ndarray, extra_identity: PrefixCacheExtraIdentity):
         """Check the exact key payload after the hash-table lookup."""
-        return np.array_equal(token_ids, node.token_ids) and extra_identity == node.extra_identity
+        if extra_identity != node.extra_identity:
+            return False
+        stored = node.token_ids
+        if token_ids.dtype == stored.dtype == np.int64:
+            return token_ids.shape == stored.shape and token_ids.tobytes() == stored.tobytes()
+        return np.array_equal(token_ids, stored)
 
     def _find_deepest_block_match_step(self, seq: SchedulerSequence, start_node: Node,
                                        *, include_last_full_block: bool = False):
@@ -499,17 +507,25 @@ class BlockTrie:
         node = initial_cursor
         matched_nodes: list[Node] = []
         missing_routed_experts = False
-        while node.prefix_len + block_size < seq.num_valid_ids:
+        # Reuse the history view across the entire walk. The loop always
+        # leaves at least one token for a shifted draft's dependency.
+        tokens = seq.valid_ids
+        lookahead = seq._seq_meta.prefix_cache_token_lookahead
+        plain_text = not seq.prefix_cache.multimodal_spans and lookahead in (0, 1)
+        return_routed_experts = seq.return_routed_experts
+        while node.prefix_len + block_size < len(tokens):
             start = node.prefix_len
             end = start + block_size
-            token_ids = seq.history_cache[start:end]
-            extra_identity = seq.get_prefix_cache_extra_identity(start, end)
+            token_ids = tokens[start:end]
+            if plain_text:
+                extra_identity = (TokenLookahead(end, (int(tokens[end]),)),) if lookahead else ()
+            else:
+                extra_identity = seq.get_prefix_cache_extra_identity(start, end)
 
-            block_hash = self._hash_block(token_ids, extra_identity)
-            child = node.children.get(block_hash)
+            child = node.children.get(self._hash_block(token_ids, extra_identity))
             if child is None or not self._node_matches_block(child, token_ids, extra_identity):
                 break
-            if seq.return_routed_experts and child.routed_experts is None:
+            if return_routed_experts and child.routed_experts is None:
                 missing_routed_experts = True
                 break
 
@@ -703,6 +719,10 @@ class BlockTrie:
             node = child
 
         seq.prefix_cache.trie_cursor = node
+        # Deduplication changes future tables, but a queued decode step can
+        # still write the replaced pages until all TP ranks acknowledge it.
+        if free_blocks and seq.pd_forward_id and seq.state.lifecycle.defer_pd_block_release(seq, free_blocks):
+            free_blocks = []
         self._kv_lifecycle.commit_path_extension(node, ref_blocks=ref_blocks, free_blocks=free_blocks)
 
     def attach_decode_checkpoint(self, seq: SchedulerSequence, step: int):
@@ -780,6 +800,21 @@ class BlockTrie:
             self.allocator.free(blocks)
         self._roots.clear()
         self._kv_lifecycle.leaves.clear()
+
+    def can_evict(self, num_blocks: int, projected_refs: dict[int, int]) -> bool:
+        """Check GPU capacity after candidate releases without changing
+        ownership."""
+        if num_blocks <= 0:
+            return True
+        if not self.enabled:
+            return False
+        for node in self._state_checkpoints.evictable_frozen_checkpoints():
+            block = node.state_checkpoint.frozen_block_id
+            if self.allocator.get_ref_count(block) == 1:
+                num_blocks -= 1
+                if num_blocks <= 0:
+                    return True
+        return self._kv_lifecycle.can_evict(num_blocks, projected_refs)
 
     def evict(self, max_num_blocks: int):
         """Evict checkpoint-frozen and trie-owned KV blocks.

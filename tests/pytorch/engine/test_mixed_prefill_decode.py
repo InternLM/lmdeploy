@@ -104,8 +104,9 @@ def test_dynamic_mixed_budget_caps_each_sparse_history():
 def _maker(spec=False, budget=8, max_batches=12, limit=256, *, blocks=1024, prefix=False, floor=0,
            stateful=False, method='mtp', num_spec_tokens=3):
     model = NS(bos_token_id=0)
-    factory = (ARSpecStrategyFactory(model, NS(method=method, num_speculative_tokens=num_spec_tokens))
-               if spec else ARStrategyFactory(model))
+    factory = (ARSpecStrategyFactory(
+        model, NS(method=method, num_speculative_tokens=num_spec_tokens, enable_adaptive_verification=False))
+        if spec else ARStrategyFactory(model))
     cache = CacheConfig(max_batches, 64, 0, blocks, max_prefill_token_num=limit,
                         enable_mixed_prefill_decode=True, max_mixed_prefill_tokens=budget,
                         enable_prefix_caching=prefix, mixed_prefill_min_final_chunk_tokens=floor,
@@ -470,6 +471,7 @@ def _worker(monkeypatch, factory, spec, accepted, ar_draft=False):
     draft = object.__new__(SpecModelAgent if spec else BaseSpecModelAgent)
     agent.spec_agent = draft
     draft._enabled = spec
+    draft.packed_verification = None
     draft.num_spec_tokens = factory.specdecode_config.num_speculative_tokens if spec else 0
     draft.specdecode_config = NS(target_layer_ids=(), model_config=None)
     draft.cache_engine = None
