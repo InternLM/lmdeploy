@@ -15,7 +15,6 @@ from typing import Any
 import numpy as np
 import torch
 import torch.distributed as torch_dist
-from lmdeploy.utils import get_logger
 from torch import nn
 
 import lmdeploy.pytorch.distributed as dist
@@ -23,6 +22,7 @@ from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.v41_engram import V41EngramOpsBuildSpec, V41EngramOpsImpl
 from lmdeploy.pytorch.distributed import get_dist_manager, get_tp_world_rank
 from lmdeploy.pytorch.nn.linear import build_linear
+from lmdeploy.utils import get_logger
 
 from .engram_loader import (
     PeerTableHandle,

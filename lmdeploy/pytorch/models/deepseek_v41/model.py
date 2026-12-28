@@ -12,15 +12,6 @@ from typing import Any, NamedTuple
 import torch
 import torch.distributed as torch_dist
 import torch.nn.functional as F
-from lmdeploy.pytorch.backends.rotary_embedding import RopeType, YarnParameters
-from lmdeploy.pytorch.engine.input_process import BaseModelInputProcessor, PreprocessInputResult
-from lmdeploy.pytorch.models.deepseek_v4 import DeepseekV4BMM, V4Caches, _load_vector_shard
-from lmdeploy.pytorch.models.patch import get_build_model_context
-from lmdeploy.pytorch.models.utils.model import DeployModelMixinV1, build_embedding
-from lmdeploy.pytorch.nn.moe.route import RouterGemm
-from lmdeploy.pytorch.nn.rotary_embedding import build_rotary_embedding
-from lmdeploy.utils import get_logger
-from lmdeploy.vl.constants import Modality
 from torch import nn
 
 from lmdeploy.pytorch import envs
@@ -31,6 +22,7 @@ from lmdeploy.pytorch.backends.compressor import V41CompressorBuildSpec
 from lmdeploy.pytorch.backends.hc_prepost import HCPrePostBuildSpec, HCPrePostImpl
 from lmdeploy.pytorch.backends.indexer import V41IndexerBuildSpec
 from lmdeploy.pytorch.backends.moe_router import RouterNoauxTCBuildSpec
+from lmdeploy.pytorch.backends.rotary_embedding import RopeType, YarnParameters
 from lmdeploy.pytorch.backends.v41_engram import V41EngramOpsBuildSpec
 from lmdeploy.pytorch.config import TPMode
 from lmdeploy.pytorch.configurations.deepseek_v41 import (
@@ -56,8 +48,12 @@ from lmdeploy.pytorch.consts import (
 )
 from lmdeploy.pytorch.distributed import get_dcp_world_rank, get_dist_manager, get_ep_world_rank, get_tp_world_rank
 from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheBinding, BlockCacheRequest, BlockCacheRequestContext
+from lmdeploy.pytorch.engine.input_process import BaseModelInputProcessor, PreprocessInputResult
 from lmdeploy.pytorch.model_inputs import DPMeta, StepContext, StepContextManager
+from lmdeploy.pytorch.models.deepseek_v4 import DeepseekV4BMM, V4Caches, _load_vector_shard
+from lmdeploy.pytorch.models.patch import get_build_model_context
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta, CudaGraphMixin
+from lmdeploy.pytorch.models.utils.model import DeployModelMixinV1, build_embedding
 from lmdeploy.pytorch.multimodal.data_type import MultiModalData
 from lmdeploy.pytorch.nn import ApplyRotaryEmb, HcPrePost, RMSNorm, SiluAndMul
 from lmdeploy.pytorch.nn.linear import (
@@ -67,7 +63,11 @@ from lmdeploy.pytorch.nn.linear import (
     build_rowwise_linear,
 )
 from lmdeploy.pytorch.nn.moe import FusedMoEV4FP4
+from lmdeploy.pytorch.nn.moe.route import RouterGemm
+from lmdeploy.pytorch.nn.rotary_embedding import build_rotary_embedding
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
+from lmdeploy.utils import get_logger
+from lmdeploy.vl.constants import Modality
 
 from .engram import _ENGRAM_UVA_MAX_TOKENS, EngramHasher, EngramLayout, V41Engram
 from .engram_loader import (

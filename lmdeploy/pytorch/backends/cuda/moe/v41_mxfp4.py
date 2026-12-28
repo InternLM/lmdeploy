@@ -29,12 +29,12 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
-from lmdeploy.utils import get_logger
 
 from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.backends.moe import FusedMoEV4FP4Impl
 from lmdeploy.pytorch.distributed import get_dist_manager
 from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
+from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
 
@@ -1073,7 +1073,6 @@ class HummingV41EPGemmState:
     ) -> torch.Tensor:
         """Run Humming MXFP4 grouped GEMM on low-latency masked EP buffers."""
         from lmdeploy.pytorch.backends.cuda.token_dispatcher import DisposibleTensor
-
         from lmdeploy.pytorch.kernels.cuda.moe.v4_swiglu_quant import v4_swiglu_and_quant_fp8
 
         a_q, a_s = recv_hidden

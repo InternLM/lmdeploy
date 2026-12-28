@@ -3,6 +3,9 @@ import asyncio
 from typing import Any
 
 import PIL
+
+from lmdeploy.model import MODELS, BaseChatTemplate, HFChatTemplate
+from lmdeploy.tokenizer import Tokenizer
 from lmdeploy.utils import get_logger
 from lmdeploy.vl.constants import Modality
 from lmdeploy.vl.media.audio import AudioMediaIO
@@ -10,9 +13,6 @@ from lmdeploy.vl.media.connection import load_from_url
 from lmdeploy.vl.media.image import ImageMediaIO, apply_exif_orientation
 from lmdeploy.vl.media.time_series import TimeSeriesMediaIO
 from lmdeploy.vl.media.video import VideoMediaIO
-
-from lmdeploy.model import MODELS, BaseChatTemplate, HFChatTemplate
-from lmdeploy.tokenizer import Tokenizer
 
 logger = get_logger('lmdeploy')
 

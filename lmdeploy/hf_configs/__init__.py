@@ -1,8 +1,9 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from functools import lru_cache
 
-from lmdeploy.utils import get_logger
 from transformers import AutoConfig
+
+from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
 

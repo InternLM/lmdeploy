@@ -5,9 +5,10 @@ from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import torch
-from lmdeploy.pytorch.utils import CtxMgrBase, singleton
 from torch import distributed as dist
 from torch.distributed import ProcessGroup, ReduceOp, Work  # noqa: F401
+
+from lmdeploy.pytorch.utils import CtxMgrBase, singleton
 
 from .config import DistConfig, TPMode
 

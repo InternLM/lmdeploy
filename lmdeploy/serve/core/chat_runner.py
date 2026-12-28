@@ -8,12 +8,11 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from lmdeploy.serve.parsers.tool_parser.tool_parser import ToolParser
-from lmdeploy.serve.utils.request_cleanup import cleanup_result_generators
-
 from lmdeploy.messages import GenerationConfig
 from lmdeploy.serve.core.generation_config import build_generation_config
 from lmdeploy.serve.openai.protocol import AllowedToolChoice, ChatCompletionRequest, DeltaMessage, ToolChoice
+from lmdeploy.serve.parsers.tool_parser.tool_parser import ToolParser
+from lmdeploy.serve.utils.request_cleanup import cleanup_result_generators
 
 from .content_stop import ChatContentStop
 from .exceptions import ErrorCode, RequestError

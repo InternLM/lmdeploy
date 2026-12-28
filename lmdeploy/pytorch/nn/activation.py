@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-from lmdeploy.pytorch.models.patch import get_build_model_context
 from torch import Tensor, nn
+
+from lmdeploy.pytorch.models.patch import get_build_model_context
 
 from ..backends import get_backend
 from ..backends.activation import GeluAndMulBuildSpec, SiluAndMulBuildSpec

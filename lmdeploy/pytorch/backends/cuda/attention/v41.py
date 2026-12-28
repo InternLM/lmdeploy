@@ -40,6 +40,8 @@ except ImportError:
     tl = None
     _HAS_TRITON = False
 
+from lmdeploy.pytorch.backends.attention import V41AttentionImpl
+from lmdeploy.pytorch.backends.attention import V41AttentionMetadata as BaseV41AttentionMetadata
 from lmdeploy.pytorch.backends.cuda.attention.v4 import (
     _V4DecodeCompressMeta,
     _V4DecodeWindowMeta,
@@ -49,9 +51,6 @@ from lmdeploy.pytorch.backends.cuda.attention.v4 import (
     _V4PrefillWindowMeta,
     _V4RatioMeta,
 )
-
-from lmdeploy.pytorch.backends.attention import V41AttentionImpl
-from lmdeploy.pytorch.backends.attention import V41AttentionMetadata as BaseV41AttentionMetadata
 from lmdeploy.pytorch.backends.cuda.attention.v4_utils import build_prefill_token_meta
 from lmdeploy.pytorch.backends.indexer import V4IndexerOutput
 from lmdeploy.pytorch.consts import (
@@ -1806,12 +1805,11 @@ def warmup_v41_attn_kernels(
             pass
 
         try:
+            from lmdeploy.pytorch.backends.cuda.v4_compressor import _get_v4_packed_index_cache_views
             from lmdeploy.pytorch.kernels.cuda.sparse_index_topk import (
                 is_sparse_index_topk_supported,
                 sparse_index_topk,
             )
-
-            from lmdeploy.pytorch.backends.cuda.v4_compressor import _get_v4_packed_index_cache_views
             from lmdeploy.pytorch.kernels.cuda.v4_compressor import fill_compressed_kv
             from lmdeploy.pytorch.kernels.cuda.v4_flatten_kv import flatten_v4_kv
             from lmdeploy.pytorch.kernels.cuda.v41_compressor import c2_compress_and_update_state

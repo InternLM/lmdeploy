@@ -5,13 +5,13 @@ import os
 from contextlib import contextmanager
 
 import torch
-from lmdeploy.pytorch.models.patch import get_build_model_context
 from torch import nn
 
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.moe import FusedMoEV4FP4BuildSpec
 from lmdeploy.pytorch.config import TPMode
 from lmdeploy.pytorch.distributed import get_dist_manager, get_ep_world_rank, get_tp_world_rank
+from lmdeploy.pytorch.models.patch import get_build_model_context
 
 from .base import moe_gather_inputs, moe_reduce
 from .base import split_size as _split_size

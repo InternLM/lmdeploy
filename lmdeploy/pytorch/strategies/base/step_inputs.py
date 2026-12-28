@@ -9,7 +9,6 @@ from .model_agent import ExtraInputs, ExtraOutputs, StoppingCriteria
 
 if TYPE_CHECKING:
     from lmdeploy.pytorch.compact_state import SSMStateCursor
-
     from lmdeploy.pytorch.engine.logits_process import SamplingInputsDelta
     from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta
 

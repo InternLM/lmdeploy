@@ -1,8 +1,9 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 # Modified from: https://github.com/vllm-project/vllm
 import torch
-from lmdeploy.utils import get_logger
 from torch import distributed as dist
+
+from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
 

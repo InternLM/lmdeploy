@@ -5,13 +5,13 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from lmdeploy.pytorch.paging.block_trie.node import Node
 
 from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig
 from lmdeploy.pytorch.configurations.deepseek_v41 import update_cache_config
 from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync
 from lmdeploy.pytorch.messages import SequenceMeta
 from lmdeploy.pytorch.paging.block_trie.hot_swa import HotSWAIndex, max_hit_tokens, requires_exact
+from lmdeploy.pytorch.paging.block_trie.node import Node
 from lmdeploy.pytorch.paging.prefill_scheduler import _TentativePrefixMatch
 from lmdeploy.pytorch.paging.scheduler import Scheduler
 from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy

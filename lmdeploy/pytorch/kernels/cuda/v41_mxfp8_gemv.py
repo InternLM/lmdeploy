@@ -25,9 +25,9 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-from lmdeploy.utils import get_logger
 
 from lmdeploy.pytorch import envs
+from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
 

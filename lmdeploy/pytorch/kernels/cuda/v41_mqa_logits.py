@@ -23,9 +23,9 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
-from lmdeploy.pytorch.kernels.cuda.utils import get_device_props
 
 from lmdeploy.pytorch.backends.cuda.v4_compressor import _get_v4_packed_index_cache_views
+from lmdeploy.pytorch.kernels.cuda.utils import get_device_props
 
 
 def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int]:

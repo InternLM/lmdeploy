@@ -88,10 +88,9 @@ def test_quantization_config_parses_expert_dtype():
     [([32, 32], 32), ((32, 32), 32), ([128, 128], 128), (None, 128)],
 )
 def test_linear_builders_propagate_block_size(weight_block_size, expected):
-    from lmdeploy.pytorch.models.patch import build_model_context
-
     from lmdeploy.pytorch.config import QuantizationConfig
     from lmdeploy.pytorch.model_inputs import BuildModelContext
+    from lmdeploy.pytorch.models.patch import build_model_context
     from lmdeploy.pytorch.nn.linear import (
         build_colwise_linear,
         build_gateup_linear,
@@ -128,10 +127,9 @@ def test_linear_builders_propagate_block_size(weight_block_size, expected):
 
 
 def test_linear_builder_rejects_non_square_block_size():
-    from lmdeploy.pytorch.models.patch import build_model_context
-
     from lmdeploy.pytorch.config import QuantizationConfig
     from lmdeploy.pytorch.model_inputs import BuildModelContext
+    from lmdeploy.pytorch.models.patch import build_model_context
     from lmdeploy.pytorch.nn.linear import build_linear
 
     qc = QuantizationConfig(quant_method='fp8', quant_dtype=torch.float8_e4m3fn, weight_block_size=[32, 128])

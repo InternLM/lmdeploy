@@ -5,10 +5,10 @@ import os
 import uuid
 from typing import Literal
 
-from lmdeploy.utils import get_logger
 from mmengine import Registry
 
 from lmdeploy.archs import get_model_arch
+from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
 MODELS = Registry('model', locations=['lmdeploy.model'])
@@ -600,9 +600,8 @@ class DeepseekV4ChatTemplate(BaseChatTemplate):
         return self.messages2prompt(messages, sequence_start, **kwargs)
 
     def messages2prompt(self, messages, sequence_start=True, **kwargs):
-        from lmdeploy.deepseek_v4_encoding import encode_messages
-
         from lmdeploy.deepseek_recipe_adapter import render_prompt
+        from lmdeploy.deepseek_v4_encoding import encode_messages
 
         if isinstance(messages, str):
             messages = [{'role': 'user', 'content': messages}]

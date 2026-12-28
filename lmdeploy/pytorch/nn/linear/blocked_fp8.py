@@ -2,11 +2,11 @@
 from typing import Any
 
 import torch
-from lmdeploy.pytorch.models.patch import get_build_model_context
 
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.blockedf8_modules import LinearBlockedF8BuildSpec
 from lmdeploy.pytorch.config import TPMode
+from lmdeploy.pytorch.models.patch import get_build_model_context
 from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader
 
 from ..quant_utils import quant_blocked_fp8

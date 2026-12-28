@@ -7,10 +7,10 @@ from dataclasses import replace
 from operator import index as as_index
 
 import torch
-from lmdeploy.utils import get_logger
 
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.consts import V4_PACKED_TOKEN_DIM, V41_HOT_SWA_LAYERS, V41_REPLICA_ROWS, V41_WINDOW_KV_CACHE_NAME
+from lmdeploy.utils import get_logger
 
 from ...config import CacheConfig, ModelConfig, SSMStateCapacity, StateCacheSpec
 from ...kv_connector.base import KVCachePool

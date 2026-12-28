@@ -10,11 +10,11 @@ from itertools import chain, islice
 from typing import TYPE_CHECKING
 
 import numpy as np
-from lmdeploy.utils import get_logger
 from torch.profiler import record_function
 
 from lmdeploy.messages import ScheduleMetrics
 from lmdeploy.pytorch import envs as _envs
+from lmdeploy.utils import get_logger
 
 from ..config import CacheConfig, SchedulerConfig, SSMStateCapacity
 from ..disagg.config import EngineRole

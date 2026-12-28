@@ -4,16 +4,16 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+
+import lmdeploy.pytorch.engine.cache_engine.state as state_module
+from lmdeploy.pytorch.config import CacheConfig, StateCacheSpec
+from lmdeploy.pytorch.engine.cache_engine import StateCacheEngine
 from lmdeploy.pytorch.engine.cache_engine.layout import (
     CacheAllocation,
     CachePool,
     ContiguousStateCacheLayout,
     PackedStateCacheLayout,
 )
-
-import lmdeploy.pytorch.engine.cache_engine.state as state_module
-from lmdeploy.pytorch.config import CacheConfig, StateCacheSpec
-from lmdeploy.pytorch.engine.cache_engine import StateCacheEngine
 from lmdeploy.pytorch.engine.cache_engine.schema import build_state_cache_tensor_specs
 
 
@@ -206,9 +206,8 @@ def test_glm_checkpoint_restores_the_selected_verification_position(
 @pytest.mark.parametrize('boundary_offset', [1, 2, 4])
 def test_glm_compact_checkpoint_copies_exact_accepted_state_unit(monkeypatch, boundary_offset):
     from lmdeploy.hf_configs.configuration_glm5_next import Glm5NextConfig
-    from lmdeploy.pytorch.configurations.glm5_next import Glm5NextModelConfigBuilder
-
     from lmdeploy.pytorch.config import SSMStateCapacity
+    from lmdeploy.pytorch.configurations.glm5_next import Glm5NextModelConfigBuilder
     from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
     from lmdeploy.pytorch.engine.model_agent import agent as agent_module
 

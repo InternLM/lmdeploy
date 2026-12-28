@@ -2,11 +2,11 @@
 from typing import Any
 
 import torch
-from lmdeploy.pytorch.models.patch import get_build_model_context
 from torch import nn
 
 from lmdeploy.pytorch.config import TPMode
 from lmdeploy.pytorch.distributed import get_dist_manager, get_tp_world_rank
+from lmdeploy.pytorch.models.patch import get_build_model_context
 
 from .awq import AwqLinear, MergedAwqLinear, QKVAwqLinear
 from .blocked_fp8 import BlockedF8Linear, MergedBlockedF8Linear, QKVBlockedF8Linear

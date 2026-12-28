@@ -5,6 +5,8 @@ from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 
 import torch
+
+from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.disagg.backend.backend import MIGRATION_BACKENDS
 from lmdeploy.pytorch.disagg.backend.base import MigrationBackendImpl
 from lmdeploy.pytorch.disagg.conn.protocol import (
@@ -18,8 +20,6 @@ from lmdeploy.pytorch.disagg.messages import (
     MigrationExecutionBatch,
 )
 from lmdeploy.utils import get_logger
-
-from lmdeploy.pytorch.backends import get_backend
 
 from ....messages import QuantPolicy
 from ...config import CacheConfig

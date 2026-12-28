@@ -13,9 +13,9 @@ from typing import Any, Literal
 
 import numpy as np
 import torch
-from lmdeploy.utils import get_logger
 
 from lmdeploy.pytorch import envs as _envs
+from lmdeploy.utils import get_logger
 
 from .data import (
     PUBLICATION_ID_BYTES,

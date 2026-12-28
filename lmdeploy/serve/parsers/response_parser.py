@@ -6,10 +6,10 @@ import json
 from abc import abstractmethod
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from lmdeploy.utils import get_logger
 from mmengine import Registry
 
 from lmdeploy.serve.openai.protocol import DeltaMessage, ToolChoice
+from lmdeploy.utils import get_logger
 
 from .token_id_buffer import ControlSpan, LocatedText, ParseBuffer
 from .token_id_scanner import TokenIDProfile, TokenIDScanner, build_token_profile

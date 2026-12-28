@@ -34,13 +34,13 @@ import torch.distributed as dist
 import torch.nn.functional as F
 import triton
 import triton.language as tl
-from lmdeploy.pytorch.kernels.cuda.bitonic_topk import bitonic_topk
-from lmdeploy.pytorch.kernels.cuda.ds_index import fp8_index
 
 from lmdeploy.pytorch.backends.cuda.v4_compressor import _get_v4_packed_index_cache_views
 from lmdeploy.pytorch.backends.indexer import V4IndexerOutput
 from lmdeploy.pytorch.consts import V4_INDEX_SCALE_BYTES
+from lmdeploy.pytorch.kernels.cuda.bitonic_topk import bitonic_topk
 from lmdeploy.pytorch.kernels.cuda.blocked_gemm_fp8 import quant_fp8
+from lmdeploy.pytorch.kernels.cuda.ds_index import fp8_index
 
 try:
     from lmdeploy.pytorch.kernels.cuda.sparse_index_topk import (
@@ -54,7 +54,6 @@ except ImportError:
 
     sparse_index_topk = None
 from lmdeploy.pytorch.kernels.cuda.utils import get_device_props
-
 from lmdeploy.pytorch.kernels.cuda.v41_mqa_logits import (
     candidate_fp8_paged_mqa_logits,
     r2_fp8_paged_mqa_logits,

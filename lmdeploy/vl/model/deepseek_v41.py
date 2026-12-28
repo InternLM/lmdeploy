@@ -7,8 +7,6 @@ from collections.abc import Mapping
 from typing import Any
 
 import torch
-from lmdeploy.vl.constants import Modality
-from lmdeploy.vl.model.base import VISION_MODELS, MultimodalSpecialTokens, VisionModel
 from PIL import Image
 
 from lmdeploy.deepseek_v41_encoding import (
@@ -22,6 +20,8 @@ from lmdeploy.deepseek_v41_encoding import (
 from lmdeploy.pytorch.models.deepseek_v41.image_processor import V41ImageProcessor, _unwrap_hf_tokenizer
 from lmdeploy.pytorch.multimodal.data_type import make_multimodal_content_hash
 from lmdeploy.tokenizer import Tokenizer
+from lmdeploy.vl.constants import Modality
+from lmdeploy.vl.model.base import VISION_MODELS, MultimodalSpecialTokens, VisionModel
 
 
 @VISION_MODELS.register_module()

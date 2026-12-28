@@ -6,14 +6,14 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import torch
-from lmdeploy.pytorch.backends.deepep_state import get_deepep_state
-from lmdeploy.utils import get_logger
 from packaging import version
 from torch.profiler import record_function
 
+from lmdeploy.pytorch.backends.deepep_state import get_deepep_state
 from lmdeploy.pytorch.config import ModelConfig
 from lmdeploy.pytorch.envs import enable_decode_torch_compile, fake_capture
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta
+from lmdeploy.utils import get_logger
 
 if TYPE_CHECKING:
     from lmdeploy.pytorch.model_inputs import StepContextManager

@@ -10,14 +10,14 @@ from typing import cast
 
 import torch
 import torch.distributed as dist
-from lmdeploy.pytorch.kernels.ascend.types import MoECommType as AscendMoECommType
-from lmdeploy.pytorch.kernels.ascend.types import MoeMetadata as AscendMoeMetadata
-from lmdeploy.utils import get_logger
 
 from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, ModelConfig
 from lmdeploy.pytorch.distributed import get_dist_manager
+from lmdeploy.pytorch.kernels.ascend.types import MoECommType as AscendMoECommType
+from lmdeploy.pytorch.kernels.ascend.types import MoeMetadata as AscendMoeMetadata
 from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
+from lmdeploy.utils import get_logger
 
 from ..base import ImplT
 from ..default import DefaultOpsBackend
