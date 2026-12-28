@@ -45,12 +45,13 @@ def step_sampling_delta(sampling_delta: SamplingInputsDelta,
 
 
 def _merge_right_aligned(ids0: torch.Tensor | None, ids1: torch.Tensor | None, bs0: int, bs1: int,
-                         pad_token_id: int, device: torch.device) -> torch.Tensor | None:
-    """Concatenate two right-aligned id tensors along the batch dim."""
+                         device: torch.device) -> torch.Tensor | None:
+    """Concatenate two right-aligned id tensors along the batch dim, -1 is
+    padding."""
     if ids0 is None and ids1 is None:
         return None
     max_len = max(0 if ids0 is None else ids0.size(1), 0 if ids1 is None else ids1.size(1))
-    out = torch.full((bs0 + bs1, max_len), pad_token_id, dtype=torch.int64, device=device)
+    out = torch.full((bs0 + bs1, max_len), -1, dtype=torch.int64, device=device)
     if ids0 is not None and ids0.size(1) > 0:
         out[:bs0, max_len - ids0.size(1):] = ids0
     if ids1 is not None and ids1.size(1) > 0:
@@ -61,13 +62,8 @@ def _merge_right_aligned(ids0: torch.Tensor | None, ids1: torch.Tensor | None, b
 def merge_sampling_delta(
     sampling_delta: SamplingInputsDelta,
     other: SamplingInputsDelta,
-    pad_token_id: int = 0,
 ) -> SamplingInputsDelta:
-    """Merge two sampling deltas by concatenation.
-
-    ``pad_token_id`` pads ``generated_ids``: unlike ``all_ids`` they index into the logits, so the padding has to be a
-    valid token id.
-    """
+    """Merge two sampling deltas by concatenation."""
     num_ignore_eos = torch.cat([sampling_delta.num_ignore_eos, other.num_ignore_eos], 0)
     random_offsets = torch.cat([sampling_delta.random_offsets, other.random_offsets], 0)
 
@@ -97,7 +93,6 @@ def merge_sampling_delta(
                                          other.generated_ids,
                                          sampling_delta.num_ignore_eos.size(0),
                                          other.num_ignore_eos.size(0),
-                                         pad_token_id,
                                          device=num_ignore_eos.device)
 
     return SamplingInputsDelta(
@@ -124,7 +119,8 @@ def reindex_sampling_delta(
         all_ids = all_ids[indices]
     generated_ids = sampling_delta.generated_ids
     if generated_ids is not None:
-        generated_ids = generated_ids[indices]
+        # an empty batch must not pass the width of its history on to the next requests
+        generated_ids = generated_ids[indices] if indices.numel() > 0 else None
     return SamplingInputsDelta(
         num_ignore_eos=num_ignore_eos,
         random_offsets=random_offsets,
@@ -186,7 +182,7 @@ class ARStepInputs(StepInputs):
             self.model_inputs = merge_model_inputs(self.model_inputs, inputs)
             self.extra_inputs = self.extra_inputs.merge(extra_inputs)
             self.stopping_criteria = self.stopping_criteria.merge(stopping_criteria)
-            self.sampling_delta = merge_sampling_delta(self.sampling_delta, sampling_delta, self._pad_token_id)
+            self.sampling_delta = merge_sampling_delta(self.sampling_delta, sampling_delta)
 
     def reindex(self, delta: ModelInputsDelta):
         """Shrink batch — keep only sequences at delta.indices."""

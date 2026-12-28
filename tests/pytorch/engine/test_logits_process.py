@@ -265,7 +265,7 @@ def test_sampling_delta_keeps_generated_ids_current():
         step_sampling_delta,
     )
 
-    pad = 0
+    pad = -1
     # step N: two sequences that have generated [5, 6] and [7]
     inputs = SamplingInputs(
         num_ignore_eos=torch.tensor([0, 0]),
@@ -298,10 +298,10 @@ def test_sampling_delta_keeps_generated_ids_current():
     other = SamplingInputsDelta(num_ignore_eos=torch.tensor([0]),
                                 random_offsets=torch.tensor([0]),
                                 generated_ids=torch.tensor([[3]]))
-    merged = merge_sampling_delta(delta, other, pad)
+    merged = merge_sampling_delta(delta, other)
     assert merged.generated_ids.tolist() == [[5, 6, 8], [pad, 7, 9], [pad, pad, 3]]
     no_ids = SamplingInputsDelta(num_ignore_eos=torch.tensor([0]), random_offsets=torch.tensor([0]))
-    merged = merge_sampling_delta(no_ids, other, pad)
+    merged = merge_sampling_delta(no_ids, other)
     assert merged.generated_ids.tolist() == [[pad], [3]]
 
     reindexed = reindex_sampling_delta(delta, SimpleNamespace(indices=torch.tensor([1])))
@@ -309,9 +309,9 @@ def test_sampling_delta_keeps_generated_ids_current():
 
 
 def _rolling_requests(num_requests: int, lengths: tuple[int, ...]):
-    """Deterministic token streams: request ``rid`` emits ``1 + rid * 100 +
-    pos``; 0 is the pad id and never appears in a stream."""
-    return [[1 + rid * 100 + pos for pos in range(lengths[rid % len(lengths)])] for rid in range(num_requests)]
+    """Deterministic token streams: request ``rid`` emits ``rid * 100 +
+    pos``."""
+    return [[rid * 100 + pos for pos in range(lengths[rid % len(lengths)])] for rid in range(num_requests)]
 
 
 def test_sampling_delta_generated_ids_bounded_under_rolling_batches():
@@ -334,7 +334,7 @@ def test_sampling_delta_generated_ids_bounded_under_rolling_batches():
         step_sampling_delta,
     )
 
-    pad, vocab, max_batch, penalty = 0, 2000, 2, 2.0
+    pad, vocab, max_batch, penalty = -1, 2000, 2, 2.0
     streams = _rolling_requests(12, (5, 9))
     max_len = max(len(s) for s in streams)
     pending = list(range(len(streams)))
@@ -363,11 +363,7 @@ def test_sampling_delta_generated_ids_bounded_under_rolling_batches():
         # finished rows leave the batch (reindex)
         keep = [i for i, rid in enumerate(live) if len(emitted[rid]) < len(streams[rid])]
         if len(keep) != len(live):
-            if delta is not None:
-                if keep:
-                    delta = reindex_sampling_delta(delta, SimpleNamespace(indices=torch.tensor(keep)))
-                else:
-                    delta = None
+            delta = reindex_sampling_delta(delta, SimpleNamespace(indices=torch.tensor(keep, dtype=torch.int64)))
             live = [live[i] for i in keep]
 
         # prefill of newly admitted requests, merged into the decode state
@@ -378,7 +374,7 @@ def test_sampling_delta_generated_ids_bounded_under_rolling_batches():
             prefill = build_inputs([[] for _ in new]).get_delta()
             first = torch.tensor([streams[rid][0] for rid in new])
             prefill = step_sampling_delta(prefill, first)
-            delta = prefill if delta is None else merge_sampling_delta(delta, prefill, pad)
+            delta = prefill if delta is None else merge_sampling_delta(delta, prefill)
             for rid in new:
                 emitted[rid] = [streams[rid][0]]
             live += new
@@ -470,3 +466,96 @@ def test_update_delta_generated_ids_reconciliation():
     inputs.update_delta(SamplingInputsDelta(num_ignore_eos=torch.tensor([5, 6])))
     assert inputs.num_ignore_eos.tolist() == [5, 6]
     assert inputs.generated_ids is sched
+
+
+def test_repetition_penalty_ignores_padding():
+    from lmdeploy.pytorch.engine.logits_process import _process_repetition_penalty_
+
+    generated_ids = torch.tensor([
+        [-1, -1, 5, 5],  # never generated token 0
+        [-1, 0, 5, 7],  # did generate token 0
+        [-1, -1, -1, -1],  # no history yet
+    ])
+    penalty = torch.tensor([2.0, 2.0, 2.0])
+    scores = _process_repetition_penalty_(torch.ones(3, 8), generated_ids, penalty)
+    penalized = [(row != 1).nonzero().flatten().tolist() for row in scores]
+    assert penalized == [[5], [0, 5, 7], []]
+    assert (scores[scores != 1] == 0.5).all()
+
+    # the first token of a batch has an empty history
+    scores = torch.ones(3, 8)
+    assert (_process_repetition_penalty_(scores, generated_ids[:, :0], penalty) == 1).all()
+
+
+def test_ngram_padding_is_not_a_token():
+    """The longest request of a batch finishes, and the padding of the
+    surviving row must not be counted as a generated token 0."""
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.engine.logits_process import SamplingInputs, SamplingInputsDelta, _filter_repetition_ngram_
+    from lmdeploy.pytorch.strategies.ar.step_inputs import merge_sampling_delta, reindex_sampling_delta
+
+    def make_delta(ids):
+        zeros = torch.zeros(1, dtype=torch.int64)
+        return SamplingInputsDelta(num_ignore_eos=zeros, random_offsets=zeros, generated_ids=torch.tensor([ids]))
+
+    delta = merge_sampling_delta(make_delta([1, 2, 3, 4]), make_delta([5, 0, 5]))
+    delta = reindex_sampling_delta(delta, SimpleNamespace(indices=torch.tensor([1])))
+
+    # a prefill ran in between, so the scheduler already has the latest token
+    inputs = SamplingInputs(generated_ids=torch.tensor([[5, 0, 5]]), batch_size=1)
+    inputs.update_delta(delta)
+
+    def is_stopped(ids, n, threshold):
+        scores = _filter_repetition_ngram_(torch.ones(1, 10), torch.tensor([[9]]), ids, None, torch.tensor([threshold]),
+                                           n, 1024)
+        return scores.isinf().any().item()
+
+    assert not is_stopped(inputs.generated_ids, n=2, threshold=2)
+    # fewer tokens than n
+    assert not is_stopped(torch.tensor([[-1, -1, -1, 5]]), n=2, threshold=1)
+    # a generated 0 still counts
+    assert is_stopped(torch.tensor([[-1, 0, 5, 0, 5]]), n=2, threshold=2)
+
+
+def test_ngram_size_of_one_row_does_not_affect_others():
+    """An unfiltered request is joined by requests with n-gram sizes 1 and 8,
+    the history is shorter than 8 tokens."""
+    from lmdeploy.pytorch.engine.logits_process import SamplingInputs, SamplingInputsDelta, _filter_repetition_ngram_
+    from lmdeploy.pytorch.strategies.ar.step_inputs import merge_sampling_delta
+
+    untracked = SamplingInputsDelta(num_ignore_eos=torch.tensor([0]), random_offsets=torch.tensor([0]))
+    prefill = SamplingInputsDelta(num_ignore_eos=torch.tensor([0, 0]),
+                                  random_offsets=torch.tensor([0, 0]),
+                                  generated_ids=torch.tensor([[7, 7, 7, 7], [1, 2, 3, 4]]))
+    inputs = SamplingInputs(generated_ids=torch.zeros((3, 8), dtype=torch.int64), batch_size=3)
+    inputs.update_delta(merge_sampling_delta(untracked, prefill))
+
+    scores = _filter_repetition_ngram_(torch.ones(3, 10),
+                                       torch.full((3, 1), 9),
+                                       inputs.generated_ids,
+                                       n=torch.tensor([0, 1, 8]),
+                                       threshold=torch.tensor([0, 3, 3]),
+                                       max_n=8,
+                                       max_ngram_window_size=1024)
+    assert scores.isinf().any(1).tolist() == [False, True, False]
+
+
+def test_reindex_to_empty_batch_drops_generated_ids():
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.engine.logits_process import SamplingInputsDelta
+    from lmdeploy.pytorch.strategies.ar.step_inputs import merge_sampling_delta, reindex_sampling_delta
+
+    def make_delta(ids):
+        zeros = torch.zeros(2, dtype=torch.int64)
+        return SamplingInputsDelta(num_ignore_eos=zeros, random_offsets=zeros, generated_ids=ids)
+
+    delta = make_delta(torch.ones((2, 1000), dtype=torch.int64))
+    delta = reindex_sampling_delta(delta, SimpleNamespace(indices=torch.empty(0, dtype=torch.int64)))
+    assert delta.generated_ids is None
+
+    # the next requests do not inherit the width of the finished ones
+    assert merge_sampling_delta(delta, make_delta(None)).generated_ids is None
+    merged = merge_sampling_delta(delta, make_delta(torch.tensor([[3], [4]])))
+    assert merged.generated_ids.tolist() == [[3], [4]]
