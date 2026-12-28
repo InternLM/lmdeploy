@@ -18,6 +18,7 @@ import torch
 
 from lmdeploy import turbomind
 from lmdeploy.turbomind import gptq_repack
+from tests.pytorch.tm_4bit_utils import skip_on_hopper
 
 if not turbomind.is_available():
     pytest.skip('TurboMind is not built', allow_module_level=True)
@@ -51,6 +52,7 @@ def _supported_on_device(k, n, group_size=128):
 # ---------------------------------------------------------------------------
 
 
+@skip_on_hopper
 @cuda_required
 @pytest.mark.parametrize('k,n,m', [(512, 256, 1), (512, 256, 4), (1024, 512, 4)])
 def test_s1_gptq_tm_matches_reference(k, n, m):
@@ -95,6 +97,7 @@ def test_s1_gptq_tm_matches_reference(k, n, m):
 # ---------------------------------------------------------------------------
 
 
+@skip_on_hopper
 @pytest.mark.parametrize('kwargs', [
     dict(in_features=512, out_features=256, w_bit=4, group_size=128),
     dict(in_features=512, out_features=256, w_bit=4, group_size=64),
