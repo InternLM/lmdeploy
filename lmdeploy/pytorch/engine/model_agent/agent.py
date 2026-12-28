@@ -42,7 +42,7 @@ from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta, step_ct
 from lmdeploy.pytorch.models.patch import BuildModelContext, add_adapters, build_patched_model, update_custom_module_map
 from lmdeploy.pytorch.spec_decode import build_spec_agent
 from lmdeploy.pytorch.spec_decode.packed_verification import PackedBatch
-from lmdeploy.pytorch.spec_decode.proposers.base import ProposalMethod
+from lmdeploy.pytorch.spec_decode.proposers.base import ProposalMethod, ProposalWarmupPlan
 from lmdeploy.pytorch.strategies import build_strategy_factory
 from lmdeploy.pytorch.strategies.base.model_agent import ExtraInputs, ExtraOutputs, StoppingCriteria
 from lmdeploy.pytorch.utils import get_gpu_memory, monkey_patch_hf_modules_cache, wait_for_async_tasks
@@ -410,6 +410,23 @@ def _record_forward_input_stream(forward_inputs: Mapping[str, Any], stream: torc
 SwapMap = dict[int, int]
 
 
+@dataclass(frozen=True)
+class _WarmupPlan:
+    """Ordered inputs for the target and draft warmup loops."""
+
+    dp: int
+    skip_warmup: bool
+    piecewise: bool
+    adaptive: bool
+    moe_backend: str
+    custom_decode: bool
+    max_batches: int
+    prefill_sizes: list[int]
+    decode_sizes: list[int]
+    decode_variants: tuple[dict, ...]
+    draft: tuple[list[int], ProposalWarmupPlan | None] | None
+
+
 class BaseModelAgent:
     """Base model agent.
 
@@ -615,14 +632,73 @@ class BaseModelAgent:
                                                  max_q_seqlen=max_q_seqlen, meta=self.make_dummy_meta)
         return inputs
 
-    def _warmup_prefill(self) -> None:
+    def _build_warmup_plan(self, include_draft: bool) -> _WarmupPlan:
+        cache = self.cache_config
+        runner = self.patched_model
+        prefill = sorted(runner.get_prefill_warmup_token_sizes(), reverse=True)
+        decode = [] if cache.role == EngineRole.Prefill else sorted(runner.get_capture_batch_sizes(), reverse=True)
+        adaptive = getattr(self.spec_agent, 'packed_verification', None) is not None
+        if adaptive and not decode and cache.role != EngineRole.Prefill:
+            decode = sorted({1, cache.max_batches}, reverse=True)
+        variants = self._decode_warmup_variants() if decode else ()
+        draft = self.spec_agent.get_warmup_plan(cache.max_batches, self.model_config) if include_draft else None
+        return _WarmupPlan(dp=self.dist_config.dp,
+                           skip_warmup=_envs.skip_warmup,
+                           piecewise=cache.dflash2_piecewise,
+                           adaptive=adaptive,
+                           moe_backend=self.backend_config.moe_backend,
+                           custom_decode=adaptive and cache.cudagraph_capture_batch_sizes is not None,
+                           max_batches=cache.max_batches,
+                           prefill_sizes=prefill,
+                           decode_sizes=decode,
+                           decode_variants=variants,
+                           draft=draft)
+
+    def _get_warmup_plan(self) -> _WarmupPlan | None:
+        """Agree on all EP steps before any rank can skip or start warmup."""
+        from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2, is_dflash2_ep8_topology
+
+        cfg = self.dist_config
+        if not (is_dflash2_ep8_topology(cfg) and self.spec_agent.method == 'dflash'
+                and is_dflash2(self.spec_agent.model_config.hf_config)):
+            return None if _envs.skip_warmup else self._build_warmup_plan(include_draft=False)
+
+        # Independent DP frontends can disagree. Even a skipped rank or a
+        # rank with invalid local sizes must participate in this collective.
+        try:
+            local = self._build_warmup_plan(include_draft=True)
+        except (AssertionError, ValueError, RuntimeError) as exc:
+            local = f'{type(exc).__name__}: {exc}'
+        plans = [None] * cfg.world_size
+        dist.all_gather_object(plans, local, group=self.dist_ctx.cpu_group)
+        if isinstance(local, str) or any(plan != local for plan in plans):
+            raise RuntimeError('DFlash2 ranks require identical warmup plans (DP, LMDEPLOY_SKIP_WARMUP, max_batches, '
+                               f'PCG, AV, MoE, prefill, decode and draft). Plans by rank: {plans}')
+        # Lazy decode still uses these batch limits and graph sizes on every EP rank.
+        if local.skip_warmup:
+            return None
+        if local.piecewise and not local.prefill_sizes:
+            raise RuntimeError('DFlash2 piecewise warmup requires nonempty prefill plans.')
+        return local
+
+    def _warmup_prefill(self, token_sizes: list[int] | None = None) -> None:
         """Warm the prefill shapes requested by the active graph runner."""
-        token_sizes = sorted(self.patched_model.get_prefill_warmup_token_sizes(), reverse=True)
+        if token_sizes is None:
+            token_sizes = sorted(self.patched_model.get_prefill_warmup_token_sizes(), reverse=True)
+        dflash2_piecewise = getattr(self.cache_config, 'dflash2_piecewise', False)
         if token_sizes:
+            # Large eager warmups leave cached segments that a new private
+            # pool cannot reclaim during capture. Trim between synchronized
+            # plans as the descending token budget halves.
+            trim_at = token_sizes[0] // 2
             with prefill_preparation_scope():
                 for num_tokens in tqdm(token_sizes, desc='Warming up prefill', disable=self.rank != 0):
+                    if dflash2_piecewise and num_tokens <= trim_at:
+                        torch.cuda.empty_cache()
+                        trim_at = num_tokens // 2
                     inputs = self._make_prefill_warmup_inputs(1, num_tokens)
-                    if self.dist_config.dp > 1 and self.backend_config.moe_backend == 'deepgemm_mega_moe':
+                    if self.dist_config.dp > 1 and (dflash2_piecewise
+                                                   or self.backend_config.moe_backend == 'deepgemm_mega_moe'):
                         inputs.build_dp_meta([inputs.input_ids.numel()] * self.dist_config.world_size)
                     start = time.perf_counter()
                     logger.debug('Warmup prefill num_tokens=%d start.', num_tokens)
@@ -647,7 +723,7 @@ class BaseModelAgent:
     def _decode_warmup_variants(self):
         runner = self.patched_model
         backend = getattr(runner, 'backend_config', None)
-        if (self.spec_agent.packed_verification is not None
+        if (getattr(self.spec_agent, 'packed_verification', None) is not None
                 and backend is not None
                 and backend.device_type == 'cuda' and backend.eager_mode):
             # Eager GLM still has two KPool paths even without graph capture.
@@ -658,9 +734,9 @@ class BaseModelAgent:
 
     def warmup(self):
         """warmup."""
-        from lmdeploy.pytorch.envs import skip_warmup
-        packed = self.spec_agent.packed_verification
-        if skip_warmup:
+        packed = getattr(self.spec_agent, 'packed_verification', None)
+        plan = self._get_warmup_plan()
+        if plan is None:
             if packed is not None:
                 raise ValueError('Adaptive verification needs warmup measurements. Set LMDEPLOY_SKIP_WARMUP=0.')
             if self.rank == 0:
@@ -671,7 +747,6 @@ class BaseModelAgent:
             logger.info('Starting engine warmup. This may take a while...')
 
         with self.all_context(), torch.cuda.stream(self.stream):
-            max_batches = self.cache_config.max_batches
             world_size = self.dist_config.world_size
             dp = self.dist_config.dp
 
@@ -680,21 +755,12 @@ class BaseModelAgent:
                 group = self.dist_ctx.cpu_group
                 dist.barrier(group=group)
 
-            self._warmup_prefill()
+            self._warmup_prefill(plan.prefill_sizes)
 
             # warmup decoding(with cuda graph)
-            capture_batch_sizes = self.patched_model.get_capture_batch_sizes()
-            if packed is not None and not capture_batch_sizes:
-                capture_batch_sizes = {1, max_batches}
-            capture_batch_sizes = sorted(capture_batch_sizes, reverse=True)
-            if self.cache_config.role == EngineRole.Prefill:
-                # do not warmup decoding for prefill engine
-                capture_batch_sizes = []
             if packed is not None:
-                packed.warmup_target(self, capture_batch_sizes)
-                # Also capture the regular full-block graph. AV can use it
-                # when every live replica admits every draft at the same cost.
-            for num_tokens in tqdm(capture_batch_sizes, desc='Warming up decoding', disable=self.rank != 0):
+                packed.warmup_target(self, plan.decode_sizes)
+            for num_tokens in tqdm(plan.decode_sizes, desc='Warming up decoding', disable=self.rank != 0):
                 inputs = self.inputs_strategy.make_dummy(num_tokens,
                                                          is_decoding=True,
                                                          device='cuda',
@@ -705,7 +771,7 @@ class BaseModelAgent:
                     inputs.build_dp_meta([num_tokens] * world_size)
                     inputs.dp_meta.dp_is_decoding = True
                 logger.debug(f'Warmup decoding num_tokens={num_tokens} start.')
-                for overrides in self._decode_warmup_variants():
+                for overrides in plan.decode_variants:
                     if packed is not None and packed.graphs:
                         packed.warmup_native(self, inputs, overrides)
                     else:
@@ -714,7 +780,7 @@ class BaseModelAgent:
                 logger.debug(f'Warmup decoding num_tokens={num_tokens} done.')
 
             # warmup draft model
-            self.spec_agent.warmup(max_batches, self.model_config)
+            self.spec_agent.warmup(plan.max_batches, self.model_config, plan.draft)
             if packed is not None:
                 packed.finish_warmup(self)
                 if self.need_output:
@@ -1010,6 +1076,9 @@ class BaseModelAgent:
 
         # update dp meta
         inputs.build_dp_meta(all_num_tokens)
+        if _envs.piecewise_graph_trace and not global_is_decoding:
+            inputs.dp_meta.has_active_decode = bool((gathered_meta.is_decoding.bool()
+                                                    & ~gathered_meta.is_dummy.bool()).any())
         inputs.dp_meta.dp_batches = all_batch_sizes
         inputs.dp_meta.dp_is_decoding = global_is_decoding
         inputs.dp_meta.max_kv_seqlen = int(gathered_meta.max_kv_seqlen.max())

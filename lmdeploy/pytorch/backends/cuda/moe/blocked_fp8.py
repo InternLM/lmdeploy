@@ -510,8 +510,10 @@ class FusedDeepEpMoEBlockedF8Impl(TritonFusedMoEBlockedF8Impl):
         out_states = moe.forward(hidden_states, topk_weights, topk_ids, gate_up_weights, gate_up_scale, down_weights,
                                  down_scale, expert_list, act_func=act_func)
 
-        out_states = gather_outputs_by_attn_tp(out_states, split_size)
-        return out_states
+        bridge = kwargs.get('piecewise_out')
+        if bridge is not None:
+            return gather_outputs_by_attn_tp(out_states, split_size, out=bridge)
+        return gather_outputs_by_attn_tp(out_states, split_size)
 
     def forward(self,
                 hidden_states: torch.Tensor,
@@ -552,6 +554,7 @@ class FusedDeepEpMoEBlockedF8Impl(TritonFusedMoEBlockedF8Impl):
         @eager_boundary(
             adapter_factory=ViewTolerantPaddedAdapter,
             reuse_bridge_after_next_step=True,
+            replay_out_kwarg='piecewise_out',
         )
         def run_eager_moe(
             hidden_states: torch.Tensor,
@@ -570,9 +573,12 @@ class FusedDeepEpMoEBlockedF8Impl(TritonFusedMoEBlockedF8Impl):
             execution = get_piecewise_graph_execution()
             assert execution is not None
             raw_tokens = execution.raw_tokens
-            return self._forward_moe(hidden_states[:raw_tokens], topk_weights[:raw_tokens], topk_ids[:raw_tokens],
-                                     gate_up_weights, gate_up_scale, down_weights, down_scale, gate_up_bias, down_bias,
-                                     expert_list, act_func, **kwargs)
+            if not (hidden_states.size(0) == topk_weights.size(0) == topk_ids.size(0) == raw_tokens):
+                hidden_states = hidden_states[:raw_tokens]
+                topk_weights = topk_weights[:raw_tokens]
+                topk_ids = topk_ids[:raw_tokens]
+            return self._forward_moe(hidden_states, topk_weights, topk_ids, gate_up_weights, gate_up_scale,
+                                     down_weights, down_scale, gate_up_bias, down_bias, expert_list, act_func, **kwargs)
 
         def piecewise_forward(
             hidden_states: torch.Tensor,
