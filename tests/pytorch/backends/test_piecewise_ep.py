@@ -143,3 +143,37 @@ def test_step_profiling_is_selected_at_replay(monkeypatch, active):
     monkeypatch.setattr(pcg, 'record_function', lambda name: seen.append(name) or nullcontext())
     plan.replay()
     assert seen == (['piecewise::graph:0', 'run'] if active else ['run'])
+
+
+@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason='requires CUDA tensors'))])
+def test_direct_bridge_rejects_offset_dlpack_storage(monkeypatch, device):
+    """Two distinct storage objects can cover overlapping bytes."""
+    seen = []
+
+    @pcg.eager_boundary(adapter_factory=pcg.ViewTolerantPaddedAdapter,
+                        reuse_bridge_after_next_step=True, replay_out_kwarg='out')
+    def fill(x, out=None):
+        seen.append(out is not None)
+        result = x.new_empty(8) if out is None else out
+        result.zero_()
+        result[:x.numel()].copy_(x + 1)
+        return result
+
+    x = torch.arange(8, device=device)
+
+    def forward():
+        tmp = fill(x)
+        view = torch.from_dlpack(tmp[1:])
+        assert view.untyped_storage().data_ptr() != tmp.untyped_storage().data_ptr()
+        return fill(view)
+
+    with pcg.piecewise_graph_execution(8, 8):
+        plan = _trace(monkeypatch, forward)
+        for _ in range(2):
+            seen.clear()
+            x.add_(10)
+            for step in plan.steps:
+                step.run()
+            assert seen == [True, False]
+            torch.testing.assert_close(plan.output, torch.cat([x[1:] + 2, x.new_zeros(1)]))

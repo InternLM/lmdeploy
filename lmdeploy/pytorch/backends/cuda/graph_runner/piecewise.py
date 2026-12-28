@@ -317,20 +317,24 @@ class _BridgeOutput:
 _EagerOutputBinding = _BridgeOutput | _EagerValueSlot
 
 
-def _tensor_storage_pointers(value: Any) -> tuple[int, ...]:
+def _tensor_storages(value: Any) -> Iterable[torch.UntypedStorage]:
     if isinstance(value, torch.Tensor):
-        return (value.untyped_storage().data_ptr(), )
-    if isinstance(value, (tuple, list)):
-        pointers: list[int] = []
-        for item in value:
-            pointers.extend(_tensor_storage_pointers(item))
-        return tuple(pointers)
-    if isinstance(value, dict):
-        pointers = []
-        for item in value.values():
-            pointers.extend(_tensor_storage_pointers(item))
-        return tuple(pointers)
-    return ()
+        yield value.untyped_storage()
+    elif isinstance(value, (tuple, list, dict)):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from _tensor_storages(item)
+
+
+def _disjoint_storage(output: torch.Tensor, inputs: Any) -> bool:
+    """Imported views can start inside another storage, e.g. via DLPack."""
+    storage = output.untyped_storage()
+    begin = storage.data_ptr()
+    end = begin + storage.nbytes()
+    for other in _tensor_storages(inputs):
+        address = other.data_ptr()
+        if address < end and begin < address + other.nbytes():
+            return False
+    return True
 
 
 @dataclass
@@ -377,7 +381,7 @@ class ReusableBridgePool:
 
     def release(self, bridge: Any) -> None:
         """Logically release pool-owned tensors contained in a bridge tree."""
-        pointers = frozenset(_tensor_storage_pointers(bridge))
+        pointers = frozenset(storage.data_ptr() for storage in _tensor_storages(bridge))
         for slot in self._tensor_slots:
             if slot.tensor.untyped_storage().data_ptr() in pointers:
                 slot.available = True
@@ -618,7 +622,7 @@ class _CaptureBuilder:
             # later replay. Only fixed bindings can be checked at capture.
             rebound = any(isinstance(value, (_FrameValueRef, _EagerValueSlot))
                           for value in (*replay_args, *replay_kwargs.values()))
-            if not rebound and result.untyped_storage().data_ptr() not in _tensor_storage_pointers((args, kwargs)):
+            if not rebound and _disjoint_storage(result, (args, kwargs)):
                 replay_kwargs[out_kwarg] = result
         self._steps.append(EagerStep(declaration, replay_args, replay_kwargs, output_binding))
         if declaration.reuse_bridge_after_next_step:
@@ -640,7 +644,7 @@ class _CaptureBuilder:
             self._eager_values[id(output)] = output_binding
             return output, output_binding
 
-        input_storages = frozenset(_tensor_storage_pointers(args) + _tensor_storage_pointers(kwargs))
+        input_storages = frozenset(storage.data_ptr() for storage in _tensor_storages((args, kwargs)))
         adapter = adapter_factory()
         pool = self._bridge_pool if declaration.reuse_bridge_after_next_step else None
         bridge = adapter.allocate(output, input_storages, pool)
