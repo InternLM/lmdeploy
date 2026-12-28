@@ -1006,3 +1006,74 @@ def test_mock_group_keeps_original_collective(monkeypatch, group):
     gather = DistGatherScalar(1, size=2, group=group)
     assert gather._channel is None
     worker.assert_called_once()
+
+
+async def _broadcast_rounds(rank, size, group):
+    shm._load_library()
+    before = _warm_group(group, size)
+    files = _shm_files()
+    buf = np.empty(2, dtype=np.float64)
+    packet = torch.from_numpy(buf)
+
+    assert shm.ShmBroadcastChannel.create(None) is None
+
+    for cycle in range(2):
+        channel = shm.ShmBroadcastChannel.create(group)
+        assert channel is not None
+        assert _shm_files() == files
+        if cycle == 0:
+            for bad in (
+                torch.zeros(1, dtype=torch.float64),
+                torch.zeros(3, dtype=torch.float64),
+                torch.zeros(2, dtype=torch.float32),
+                torch.zeros(4, dtype=torch.float64)[::2],
+                torch.zeros(2, dtype=torch.float64, device='meta'),
+            ):
+                with pytest.raises(ValueError, match='16-byte CPU packet'):
+                    channel.broadcast(bad)
+        for i in range(300):
+            if rank == 1 and i == 7:
+                time.sleep(0.05)  # force slot reuse to wait for our acknowledgement
+            expected = (float(i % 6), i / 301.0)
+            if rank == 0:
+                buf[0], buf[1] = expected
+            else:
+                buf[0] = buf[1] = -1.0
+            channel.broadcast(packet)
+            assert (float(buf[0]), float(buf[1])) == expected
+        channel.close(notify_peers=False)
+        channel.close()
+        dist.barrier(group=group)
+        assert _fd_count() == before
+        assert _shm_files() == files
+
+    with patch.object(shm, '_local_identity', return_value=shm._local_identity() if rank else None):
+        assert shm.ShmBroadcastChannel.create(group) is None
+    with patch.dict(os.environ, LMDEPLOY_TP_SHM_BROADCAST=str(rank)):
+        assert shm.ShmBroadcastChannel.create(group) is None
+    assert _fd_count() == before
+    assert _shm_files() == files
+
+    for failing in (0, 1):
+        channel = shm.ShmBroadcastChannel.create(group)
+        assert channel is not None
+        zero_packet = torch.zeros(2, dtype=torch.float64)
+        if rank == failing:
+            time.sleep(0.04)
+            channel.close(notify_peers=False)
+        elif rank == 0:
+            channel.broadcast(zero_packet)
+            channel.broadcast(zero_packet)
+            with pytest.raises(RuntimeError, match='aborted'):
+                channel.broadcast(zero_packet)
+        else:
+            with pytest.raises(RuntimeError, match='aborted'):
+                channel.broadcast(zero_packet)
+        channel.close()
+        dist.barrier(group=group)
+        assert _fd_count() == before
+        assert _shm_files() == files
+
+
+def test_broadcast_backpressure_fallback_reset_and_peer_loss(tmp_path):
+    _run_workers(tmp_path, 2, _broadcast_rounds)
