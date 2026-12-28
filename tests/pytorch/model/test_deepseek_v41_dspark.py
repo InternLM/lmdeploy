@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,13 +31,26 @@ from lmdeploy.pytorch.spec_decode.dspark_utils import (
     validate_dspark_target_config,
 )
 
-META_DIR = next(
-    (p for p in (
-        Path('/work/scratch/meta'),
-        Path('/tmp/daixu_v41/dspark-av/meta'),
-        Path('/home/daixu/GLM5.3-flash/ds-v41-flash-work/meta'),
-    ) if (p / 'config.json').is_file()),
-    Path('/home/daixu/GLM5.3-flash/ds-v41-flash-work/meta'),
+
+def _first_accessible_dir(*paths: str | None) -> Path:
+    """Return the first existing, traversable meta dir containing config.json,
+    ignoring OSError on unreadable parents."""
+    for p in paths:
+        if not p:
+            continue
+        try:
+            if (Path(p) / 'config.json').is_file():
+                return Path(p)
+        except OSError:  # py<=3.12: is_file() raises on unreadable parents
+            pass
+    return Path('nonexistent-meta-dir')
+
+
+META_DIR = _first_accessible_dir(
+    os.environ.get('LMDEPLOY_DSV41_TEST_META'),
+    '/work/scratch/meta',
+    '/tmp/daixu_v41/dspark-av/meta',
+    '/home/daixu/GLM5.3-flash/ds-v41-flash-work/meta',
 )
 META_CONFIG = META_DIR / 'config.json'
 META_INDEX = META_DIR / 'model.safetensors.index.json'
