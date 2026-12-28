@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Regressions for V4.1 prefix recovery, graph inputs and online weight updates."""
+"""Regressions for V4.1 prefix recovery, graph inputs and online weight
+updates."""
 import asyncio
 import base64
 import os

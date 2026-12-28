@@ -486,14 +486,19 @@ class FusedLogitsProcessor:
 
         temperature = sampling_inputs.temperature
         if temperature is not None:
-            if sampling_inputs.max_top_k == 1 and sampling_inputs.top_k is None:
-                # Greedy rows only depend on argmax; skip BF16/FP16 division to avoid
-                # low-temperature saturation or rounding ties that alter argmax.
-                pass
-            elif sampling_inputs.top_k is not None:
-                greedy_mask = sampling_inputs.top_k.to(device=temperature.device) == 1
-                effective_temperature = torch.where(greedy_mask, torch.ones_like(temperature), temperature)
-                scores = _process_temperature_(scores, effective_temperature)
+            if scores.dtype in (torch.float16, torch.bfloat16):
+                if sampling_inputs.max_top_k == 1 and sampling_inputs.top_k is None:
+                    # Greedy rows only depend on argmax; skip BF16/FP16 division to avoid
+                    # low-temperature saturation or rounding ties that alter argmax.
+                    pass
+                elif sampling_inputs.top_k is not None:
+                    top_k = sampling_inputs.top_k
+                    if top_k.device != temperature.device:
+                        top_k = top_k.to(device=temperature.device)
+                    effective_temperature = torch.where(top_k == 1, torch.ones_like(temperature), temperature)
+                    scores = _process_temperature_(scores, effective_temperature)
+                else:
+                    scores = _process_temperature_(scores, temperature)
             else:
                 scores = _process_temperature_(scores, temperature)
 
