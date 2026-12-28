@@ -23,9 +23,9 @@ For example, `LMDEPLOY_TM_KERNELS=all` forces TurboMind globally.
 
 ## Kernel classes
 
-| Class   | Formats  | `off` semantics                       |
-| ------- | -------- | ------------------------------------- |
-| `w4a16` | AWQ INT4 | Triton fallback (the historical path) |
+| Class   | Formats                                              | `off` semantics |
+| ------- | ---------------------------------------------------- | --------------- |
+| `w4a16` | Dense INT4 (AWQ, GPTQ, group-128 compressed-tensors) | AWQ Triton      |
 
 AWQ Triton cannot fuse SiLU gate/up projections. A layer that explicitly
 requests this fusion raises a build-time error if routed to Triton.
