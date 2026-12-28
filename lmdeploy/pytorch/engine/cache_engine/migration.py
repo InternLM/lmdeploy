@@ -73,9 +73,8 @@ def build_cache_pool_assignments(
         kv_pages_per_block: int = 1, pack_runs: bool = False) -> list[AssignmentInstruct | PoolRunAssignment]:
     """Map source and target block entries into contiguous byte assignments.
 
-    Only target and draft runs are scaled by kv_pages_per_block.
-    Without explicit group_pairs, both endpoints must contain only target cache pools. With pack_runs, fragmented pools
-    are expanded in the transfer worker.
+    Only target and draft runs are scaled by kv_pages_per_block. Without explicit group_pairs, both endpoints must
+    contain only target cache pools. With pack_runs, fragmented pools are expanded in the transfer worker.
     """
     if len(local_pools) != len(remote_pools):
         raise RuntimeError('PD endpoints must expose the same number of cache pools.')
