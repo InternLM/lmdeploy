@@ -1754,6 +1754,9 @@ class Glm5NextModel(nn.Module):
                                       state_ids, attn_metadata)
         if getattr(kda_metadata, 'packed_state', None) is not None:
             attn_metadata.packed_state = kda_metadata.packed_state
+        if hidden_states.device.type == 'npu' and not kda_metadata.is_decoding:
+            context = get_step_ctx_manager().current_context()
+            kda_metadata.ascend_kda_checkpoints = getattr(context, 'ascend_kda_checkpoints', None)
         if len(past_key_values) != len(self.layers):
             raise RuntimeError(
                 f'GLM-5.3 expects {len(self.layers)} layer caches, got {len(past_key_values)}.'

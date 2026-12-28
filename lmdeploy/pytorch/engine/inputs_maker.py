@@ -481,7 +481,11 @@ class _ForwardInputsTask:
             # do not send an MTP-inclusive save with stale draft rows.
             return ()
         token_lens = inputs.history_lengths + inputs.seq_length
-        return tuple(token_lens.tolist())
+        lengths = token_lens.tolist()
+        # Hash only the prefix represented by each internal KDA snapshot.
+        for row, _, step, _ in getattr(self.result.cache_inputs, 'ascend_kda_checkpoints', ()):
+            lengths[row] = step
+        return tuple(lengths)
 
     def _select_active_chunk_work(self):
         if self._should_defer_active_chunk():
@@ -1315,13 +1319,23 @@ class InputsMakerAsync:
             # still fail. The final binder owns the checkpoint transaction.
             return CacheCheckpointInputs(ssm_checkpoint_steps=steps)
 
+        # Non-compact models normally split the forward at a save boundary.
+        # Only Ascend KDA opts into internal boundaries on this path.
+        internal = ()
+        meta = getattr(messages[0], '_seq_meta', None) if messages else None
+        if (getattr(meta, 'compact_prefill_checkpoint_stride', 0)
+                and not (self.spec_decoding and any(seq.logprob_start_pos >= 0 for seq in messages))):
+            from lmdeploy.pytorch.backends.ascend.kda_checkpoint import plan_checkpoints
+
+            save_steps, internal = plan_checkpoints(messages, save_steps)
         kv_restore_plan, state_restore_plan = self._prepare_prefill_cache_restore(messages)
         kv_save_plan, state_save_plan = self._prepare_prefill_cache_save(messages, save_steps)
 
         if (kv_restore_plan is None and kv_save_plan is None and state_restore_plan is None
-                and state_save_plan is None):
+                and state_save_plan is None and not internal):
             return None
-        return CacheCheckpointInputs(kv_restore_plan=kv_restore_plan,
+        return CacheCheckpointInputs(ascend_kda_checkpoints=internal,
+                                     kv_restore_plan=kv_restore_plan,
                                      kv_save_plan=kv_save_plan,
                                      state_restore_plan=state_restore_plan,
                                      state_save_plan=state_save_plan)

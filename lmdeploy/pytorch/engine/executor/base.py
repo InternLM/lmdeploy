@@ -682,6 +682,10 @@ class ExecutorBase:
         self._sync_spec_cache_block_size()
         self._validate_memdecode_configs()
         self.cache_config.states_shapes = self.model_config.states_shapes
+        if self.cache_config.device_type == 'ascend':
+            from lmdeploy.pytorch.backends.ascend.kda_checkpoint import supports_checkpoints
+
+            self.cache_config.ascend_kda_prefill_checkpoint = supports_checkpoints(self.cache_config, self.model_config)
         self._validate_compact_state_config()
         self._validate_decode_snapshot_backend()
         if (self.cache_config.states_shapes and self.cache_config.needs_prefix_cache_identity

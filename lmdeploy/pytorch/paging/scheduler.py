@@ -120,6 +120,9 @@ class Scheduler:
         seq_meta.compact_prefill_checkpoint_stride = (
             64 if compact_capacity is not None and (cache_config.enable_prefix_caching
                                                    or cache_config.num_store_state_caches) else 0)
+        if getattr(cache_config, 'ascend_kda_prefill_checkpoint', False) is True and seq_meta.prefill_save_alignment:
+            # Reuse the planner's stride without switching to the compact allocator.
+            seq_meta.compact_prefill_checkpoint_stride = 64
         seq_meta.store_checkpoint_interval = cache_config.store_checkpoint_interval
         self.seq_meta = seq_meta
         self.seq_manager = SequenceManager(seq_meta)

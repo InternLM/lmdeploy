@@ -258,7 +258,15 @@ def _save_cache_checkpoint(inputs: ModelInputs, cache_inputs: CacheCheckpointInp
     if cache_inputs.kv_save_plan is not None:
         cache_engine.copy_logical_blocks(cache_inputs.kv_save_plan)
     if cache_inputs.state_save_plan is not None:
-        state_cache_engine.copy_slots(*cache_inputs.state_save_plan, checkpoint_only=True)
+        src, dst = cache_inputs.state_save_plan
+        if getattr(cache_inputs, 'ascend_kda_checkpoints', None):
+            # Internal destinations already contain the earlier KDA/conv state.
+            skip = {slot for _, slot, _, _ in cache_inputs.ascend_kda_checkpoints}
+            pairs = [(s, d) for s, d in zip(src, dst) if s not in skip]
+            if not pairs:
+                return
+            src, dst = zip(*pairs)
+        state_cache_engine.copy_slots(src, dst, checkpoint_only=True)
 
 
 @torch.inference_mode()
@@ -302,6 +310,12 @@ def model_forward(
 
         # Attach operator-owned block caches and configured state caches.
         context.block_caches = cache_engine.block_caches
+        if (cache_inputs is not None and getattr(cache_inputs, 'ascend_kda_checkpoints', None)
+                and cache_inputs.state_save_plan is not None):
+            from lmdeploy.pytorch.backends.ascend.kda_checkpoint import bind_checkpoints
+            context.ascend_kda_checkpoints = bind_checkpoints(
+                cache_inputs.ascend_kda_checkpoints, cache_inputs.state_save_plan,
+                state_cache_engine.cache_config.num_state_caches)
         context.named_state_caches = state_cache_engine.named_state_caches
         replay_enabled = getattr(model_config, 'enable_replayssm', False)
         context.replayssm_force_flush = None
