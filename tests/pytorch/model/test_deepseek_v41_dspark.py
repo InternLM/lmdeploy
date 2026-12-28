@@ -1387,3 +1387,62 @@ def test_dspark_av_does_not_trigger_dflash2_packed_guards():
     dflash_sampling = ARSpecStrategyFactory(target_cfg, bad_dflash_spec).build_sampling_strategy()
     assert getattr(dflash_sampling, 'av_dist_config', None) is bad_dflash_spec.dist_config
 
+
+def test_dspark_prepare_context_materialization_ignores_packed_dflash2_layout_path():
+    """Ensure DSpark decode materialization does not treat DSpark VerificationLayout as DFlash2."""
+    from lmdeploy.pytorch.model_inputs import ModelInputs
+    from lmdeploy.pytorch.models.deepseek_v41.dspark_av import VerificationLayout
+    from lmdeploy.pytorch.spec_decode.proposers.dspark import DSpark
+    from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
+
+    proposer = object.__new__(DSpark)
+    proposer.specdecode_config = SimpleNamespace(
+        method='dspark',
+        num_speculative_tokens=5,
+        enable_adaptive_verification=True,
+        dspark=SimpleNamespace(bundled_draft=True),
+    )
+    proposer.num_speculative_tokens = 5
+
+    layout = VerificationLayout(
+        verified=torch.tensor([2, 1], dtype=torch.long),
+        q_seqlens=torch.tensor([3, 2], dtype=torch.long),
+        offsets=torch.tensor([0, 3, 5], dtype=torch.long),
+        rows=torch.tensor([0, 0, 0, 1, 1], dtype=torch.long),
+        columns=torch.tensor([0, 1, 2, 0, 1], dtype=torch.long),
+        restore=torch.zeros((2, 6), dtype=torch.long),
+        anchors_only=False,
+        draft_budget=3,
+        max_spec_tokens=5,
+        batch_capacity=2,
+        token_capacity=6,
+    )
+    model_inputs = ModelInputs(
+        input_ids=torch.tensor([[10, 11, 12, 20, 21]], dtype=torch.long),
+        seq_length=torch.tensor([3, 2], dtype=torch.long),
+        history_lengths=torch.tensor([8, 4], dtype=torch.long),
+        block_offsets=torch.zeros((2, 1), dtype=torch.long),
+        is_decoding=True,
+        num_ignored_history=torch.zeros(2, dtype=torch.long),
+        max_q_seqlen=6,
+        max_kv_seqlen=16,
+        sum_kv_seqlen=17,
+        state_offsets=torch.tensor([0, 1], dtype=torch.long),
+    )
+    extra_inputs = ARSpecExtraInputs(
+        target_hidden_states=torch.zeros((1, 5, 16), dtype=torch.bfloat16),
+        num_rejected_tokens=torch.tensor([4, 4], dtype=torch.long),
+        effective_accepted=torch.tensor([2, 2], dtype=torch.long),
+        verification_layout=layout,
+    )
+    ctx_inputs, target_hidden, ctx_lens, starts = proposer._prepare_context_materialization(
+        model_inputs, extra_inputs)
+    assert torch.equal(ctx_inputs.input_ids, model_inputs.input_ids)
+    assert torch.equal(ctx_inputs.seq_length, model_inputs.seq_length)
+    assert ctx_inputs.is_decoding is True
+    assert torch.equal(ctx_inputs.state_offsets, model_inputs.state_offsets)
+    assert target_hidden.shape == (5, 16)
+    assert torch.equal(ctx_lens, torch.tensor([2, 2], dtype=torch.long))
+    assert starts is None
+
+

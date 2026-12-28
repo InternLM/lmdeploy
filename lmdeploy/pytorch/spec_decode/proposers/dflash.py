@@ -14,6 +14,7 @@ from ...strategies.base.model_agent import effective_accepted_lengths
 from ..block_parallel import context_inputs as prepare_context_inputs
 from ..block_parallel import prepare_query
 from ..packed_verification import PackedVerification, median_latency
+from ..packed_verification import VerificationLayout as PackedVerificationLayout
 from ..proposal import CandidateProposal
 from .base import (
     SPEC_PROPOSERS,
@@ -120,7 +121,7 @@ class DFlash(BaseSpecProposer):
             return None
         query_inputs = self._build_query_inputs(inputs, context_lengths, extra_inputs.next_token_ids,
                                                 query_start_positions=query_start_positions)
-        if self.specdecode_config.enable_adaptive_verification:
+        if self.specdecode_config.enable_adaptive_verification and self.specdecode_config.method == 'dflash':
             # Apply the history to the final query, before DP discards dummy
             # rows. Its width already includes the anchor.
             query_inputs = PackedVerification.profile_kv(query_inputs, cache_engine.cache_config,
@@ -266,7 +267,7 @@ class DFlash(BaseSpecProposer):
         context_lengths = self._context_lengths(model_inputs, extra_inputs)
         if model_inputs.is_decoding:
             layout = getattr(extra_inputs, 'verification_layout', None)
-            if layout is not None:
+            if isinstance(layout, PackedVerificationLayout):
                 # The target produced no hidden states for unverified
                 # suffixes. Materialize precisely the packed query ranges;
                 # rejected trial KV is hidden by the committed history.
