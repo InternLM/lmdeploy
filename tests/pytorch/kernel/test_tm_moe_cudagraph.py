@@ -31,8 +31,13 @@ import sys
 import pytest
 import torch
 
-from lmdeploy.pytorch.backends.cuda.tm_moe_modules import TurbomindMoeW4A16Impl  # noqa: E402
+from lmdeploy import turbomind
 from tests.pytorch.tm_4bit_utils import skip_on_hopper
+
+if not turbomind.is_available():
+    pytest.skip('TurboMind is not built', allow_module_level=True)
+
+from lmdeploy.pytorch.backends.cuda.tm_moe_modules import TurbomindMoeW4A16Impl  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 
@@ -393,6 +398,7 @@ def _mx_routing(num_tokens: int, sentinel: bool):
     return weights.cuda(), ids.cuda()
 
 
+@skip_on_hopper
 @torch.inference_mode()
 def test_mxfp4_capture_replay_is_bitwise_identical():
     """P4 regression: capture + bitwise replay on the mxfp4 route with bias

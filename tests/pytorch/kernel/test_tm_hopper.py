@@ -12,7 +12,9 @@ from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.backends.cuda.awq_modules import AwqLinearW4A16Impl
 from lmdeploy.pytorch.backends.cuda.tm_moe_modules import (
     tm_moe_route,
+    tm_mxfp4_route,
     turbomind_moe_support_reason,
+    turbomind_mxfp4_support_reason,
 )
 from lmdeploy.pytorch.backends.cuda.tm_probe import turbomind_support_reason
 from lmdeploy.pytorch.config import QuantizationConfig
@@ -50,13 +52,14 @@ def _reasons():
     return (
         turbomind_support_reason(512, 256, 4, 128),
         turbomind_moe_support_reason(512, 256, 4, 128),
+        turbomind_mxfp4_support_reason(512, 256),
     )
 
 
 def test_probe_preconditions_precede_device_query(monkeypatch):
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
     monkeypatch.setattr(torch.cuda, 'current_device', lambda: pytest.fail('unexpected device query'))
-    assert _reasons() == ('CUDA is unavailable',) * 2
+    assert _reasons() == ('CUDA is unavailable',) * 3
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
     assert 'w_bit' in turbomind_support_reason(512, 256, 8, 128)
     assert 'fusion_type' in turbomind_support_reason(512, 256, 4, 128, fusion_type='gelu')
@@ -101,9 +104,16 @@ def test_hopper_grouped_w4a16_route(hopper, monkeypatch):
         tm_moe_route(128, 4, torch.float16, 512, 256)
 
 
-@pytest.mark.parametrize('method', ['awq', 'gptq', 'compressed-tensors'])
+@pytest.mark.parametrize('state', ['auto', 'on'])
+def test_hopper_mxfp4_route(hopper, monkeypatch, state):
+    monkeypatch.setenv('LMDEPLOY_TM_KERNELS', f'mxfp4={state}')
+    with pytest.raises(RuntimeError, match='Hopper.*SM90'):
+        tm_mxfp4_route(torch.bfloat16, 512, 256)
+
+
+@pytest.mark.parametrize('method', ['awq', 'gptq', 'compressed-tensors', 'mxfp4'])
 def test_hopper_grouped_auto_fails_at_build(hopper, method):
-    config = QuantizationConfig(quant_method=method, bits=4, group_size=128)
+    config = QuantizationConfig(quant_method=method, bits=4, group_size=32 if method == 'mxfp4' else 128)
     with build_model_context(BuildModelContext(quant_config=config)):
         with pytest.raises(RuntimeError, match='Hopper.*SM90'):
             build_fused_moe(512, 256, 4, 2, device=hopper, quant_config={})
@@ -116,7 +126,7 @@ def test_other_devices_reach_native_availability_check(monkeypatch, capability):
     tm = SimpleNamespace(is_available=lambda: False, _import_error=error)
     monkeypatch.setattr(lmdeploy, 'turbomind', tm, raising=False)
     monkeypatch.setitem(sys.modules, 'lmdeploy.turbomind', tm)
-    assert _reasons() == ('TurboMind native modules are not built',) * 2
+    assert _reasons() == ('TurboMind native modules are not built',) * 3
 
     monkeypatch.setattr(envs, 'w4a16_gemm_backend', 'turbomind')
     with pytest.raises(RuntimeError) as exc:
