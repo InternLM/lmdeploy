@@ -9,6 +9,10 @@ from typing import Any
 import ray
 import ray.exceptions
 import torch
+from ray.util.placement_group import PlacementGroup
+from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
+
+from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.backends.selector import init_backend
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, DistConfig, MiscConfig, ModelConfig, SpecDecodeConfig
 from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
@@ -18,10 +22,6 @@ from lmdeploy.pytorch.kv_connector import KVConnectorOutputAggregator
 from lmdeploy.pytorch.ray import WORKER_CUDA_PEERS, RayContext, get_device_str
 from lmdeploy.pytorch.utils import wait_for_async_tasks
 from lmdeploy.utils import get_logger, get_model, get_runai_model_uri, try_import_deeplink
-from ray.util.placement_group import PlacementGroup
-from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
-
-from lmdeploy.pytorch import envs as _envs
 
 from .base import ExecutorBase, _WorkerCachePlanSizes
 from .base_worker import WorkerWrapperBase
@@ -246,6 +246,7 @@ class RayWorkerWrapper(WorkerWrapperBase):
         # WHY?
         logger.debug('Warmup all_reduce.')
         import torch
+
         from lmdeploy.pytorch.distributed import all_reduce, get_dist_manager
         with get_dist_manager().context(self.dist_ctx):
             group = self.dist_ctx.tp_group.gpu_group

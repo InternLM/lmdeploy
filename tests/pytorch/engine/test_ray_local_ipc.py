@@ -10,10 +10,8 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
-from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
-from lmdeploy.pytorch.engine.model_agent.agent import BatchedOutputs
-from lmdeploy.pytorch.kv_connector import KVConnectorOutputAggregator
 
+from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
 from lmdeploy.pytorch.engine.executor.ray_local_ipc import (
     LocalIPCServer,
     LocalIPCWorker,
@@ -21,6 +19,8 @@ from lmdeploy.pytorch.engine.executor.ray_local_ipc import (
     fast_loads,
     is_local_ipc_supported,
 )
+from lmdeploy.pytorch.engine.model_agent.agent import BatchedOutputs
+from lmdeploy.pytorch.kv_connector import KVConnectorOutputAggregator
 
 
 def test_fast_dumps_loads_tensors_and_edge_cases():

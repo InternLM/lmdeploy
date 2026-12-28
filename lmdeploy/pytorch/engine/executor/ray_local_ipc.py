@@ -41,6 +41,7 @@ from typing import Any
 
 import numpy as np
 import torch
+
 from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
