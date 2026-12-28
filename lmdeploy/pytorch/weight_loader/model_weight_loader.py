@@ -8,13 +8,13 @@ from contextlib import contextmanager
 
 import numpy as np
 import torch
-from lmdeploy.utils import get_logger, get_runai_model_source, get_runai_model_uri, get_runai_s3_credentials
 from safetensors.torch import safe_open
 from tqdm.auto import tqdm
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME, WEIGHTS_INDEX_NAME, WEIGHTS_NAME
 
 from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.distributed import get_world_rank
+from lmdeploy.utils import get_logger, get_runai_model_source, get_runai_model_uri, get_runai_s3_credentials
 
 logger = get_logger('lmdeploy')
 

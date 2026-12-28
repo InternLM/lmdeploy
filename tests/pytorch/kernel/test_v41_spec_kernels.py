@@ -11,13 +11,13 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from lmdeploy.pytorch.kernels.cuda.dsv4.hc_prepost import hc_post_expand, hc_pre_reduce
 
 from lmdeploy.pytorch import consts
 from lmdeploy.pytorch.backends.cuda.attention import v41 as v41_attn_mod
 from lmdeploy.pytorch.backends.cuda.attention.v41 import V41AttentionMetadata, V41AttentionRunner
 from lmdeploy.pytorch.backends.cuda.v4_compressor import _get_v4_packed_index_cache_views
 from lmdeploy.pytorch.kernels.cuda.blocked_gemm_fp8 import quant_fp8
+from lmdeploy.pytorch.kernels.cuda.dsv4.hc_prepost import hc_post_expand, hc_pre_reduce
 from lmdeploy.pytorch.kernels.cuda.dsv4.hc_shifted_5120 import (
     SHIFTED_MHC_5120_DIM,
     SHIFTED_MHC_5120_HC,
@@ -1084,7 +1084,6 @@ def test_v41_spec_rollback_packed_state_cache_layout():
     """PackedStateCacheLayout permuted [L, S, R, 584] views work in rollback,
     scratch copy, and CG."""
     from lmdeploy.pytorch.engine.cache_engine.layout import PackedStateCacheLayout
-
     from lmdeploy.pytorch.engine.cache_engine.schema import CacheDesc, CacheTensorSpec, LayerRowMap
     from lmdeploy.pytorch.kernels.cuda.v4_flatten_kv import flatten_v4_kv
     from lmdeploy.pytorch.kernels.cuda.v41_spec_rollback import copy_window_ring_to_scratch_fp8

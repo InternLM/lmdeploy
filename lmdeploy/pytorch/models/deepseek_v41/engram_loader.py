@@ -40,9 +40,9 @@ from urllib.parse import urlsplit
 
 import torch
 import torch.distributed as dist
-from lmdeploy.utils import get_logger, get_runai_s3_credentials, get_runai_s3_endpoint
 
 from lmdeploy.pytorch import envs
+from lmdeploy.utils import get_logger, get_runai_s3_credentials, get_runai_s3_endpoint
 
 logger = get_logger('lmdeploy')
 

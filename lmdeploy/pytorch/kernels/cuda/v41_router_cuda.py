@@ -31,6 +31,7 @@ import threading
 from types import ModuleType
 
 import torch
+
 from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')

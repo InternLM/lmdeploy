@@ -3,13 +3,13 @@ import functools
 
 import torch
 import torch.nn.functional as F
+
+from lmdeploy.pytorch import envs as _envs
+from lmdeploy.pytorch.kernels.cuda import v41_router
 from lmdeploy.pytorch.kernels.cuda.moe.route_noaux_tc import fused_noaux_tc_routing
 from lmdeploy.pytorch.kernels.cuda.moe.route_single_group import (
     fused_single_group_topk_router,
 )
-
-from lmdeploy.pytorch import envs as _envs
-from lmdeploy.pytorch.kernels.cuda import v41_router
 
 from ..default.moe_router import DefaultRouterNoauxTCImpl
 from ..moe_router import RouterGemmImpl

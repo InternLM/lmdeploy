@@ -91,14 +91,13 @@ def _make_vl_step_ctx(
 class TestDeepseekV41VLRegistrationAndManifest:
 
     def test_check_vl_llm_and_get_task_and_vision_registry(self, monkeypatch):
-        from lmdeploy.vl.engine import ImageEncoder
-        from lmdeploy.vl.model.base import VISION_MODELS
-
         from lmdeploy.archs import check_vl_llm, get_task
         from lmdeploy.hf_configs.configuration_deepseek_v41 import DeepseekV41Config
         from lmdeploy.messages import PytorchEngineConfig
         from lmdeploy.serve.core import AsyncEngine, VLAsyncEngine
+        from lmdeploy.vl.engine import ImageEncoder
         from lmdeploy.vl.model import builder as _vl_builder  # noqa: F401
+        from lmdeploy.vl.model.base import VISION_MODELS
         from lmdeploy.vl.model.deepseek_v41 import DeepSeekV41VisionModel
 
         cfg_vl = _make_tiny_vl_config()
@@ -135,12 +134,11 @@ class TestDeepseekV41VLRegistrationAndManifest:
     def test_full_96085_key_manifest_vl_and_language_model_only(
         self, monkeypatch, language_model_only: bool, expected_active: int, expected_unused: int
     ):
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.hf_configs import config_from_pretrained
         from lmdeploy.pytorch.model_inputs import StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
         from lmdeploy.pytorch.models.deepseek_v41 import model as v41_model_mod
+        from lmdeploy.pytorch.models.patch import build_model_context
 
         with open(META_INDEX, encoding='utf-8') as f:
             all_keys = set(json.load(f)['weight_map'].keys())
@@ -185,11 +183,10 @@ class TestDeepseekV41VLRegistrationAndManifest:
 
     @pytest.mark.skipif(not HAS_META, reason='meta/tokenizer.json not present')
     def test_vl_vision_model_preprocess_with_real_tokenizer_and_escaping(self):
-        from lmdeploy.vl.constants import Modality
-
         from lmdeploy.deepseek_v41_encoding import ASSISTANT_SP_TOKEN, IMAGE_PLACEHOLDER, _Prompt
         from lmdeploy.hf_configs import config_from_pretrained
         from lmdeploy.model import DeepseekV41ChatTemplate
+        from lmdeploy.vl.constants import Modality
         from lmdeploy.vl.model.deepseek_v41 import DeepSeekV41VisionModel
 
         if not (Path(META_DIR) / 'tokenizer.json').is_file():
@@ -245,10 +242,9 @@ class TestDeepseekV41VLRegistrationAndManifest:
             vm.preprocess(bad_msgs, [10, 20])
 
     def test_v41_input_processor_derives_token_types_and_ignores_empty_mm(self):
-        from lmdeploy.vl.constants import Modality
-
         from lmdeploy.pytorch.models.deepseek_v41.image_processor import image_token_types
         from lmdeploy.pytorch.models.deepseek_v41.model import DeepseekV41ForCausalLM, V41InputProcessor
+        from lmdeploy.vl.constants import Modality
 
         cfg = _make_tiny_vl_config()  # patch_size=4, downsample_ratio=3
         proc = V41InputProcessor(cfg, dtype=torch.bfloat16)
@@ -718,10 +714,9 @@ class TestDeepseekV41VLForward:
 
     @staticmethod
     def _pack_images(cfg, prompt_tokens: list[int], imgs: list[Image.Image]):
-        from lmdeploy.vl.constants import Modality
-
         from lmdeploy.pytorch.models.deepseek_v41.image_processor import V41ImageProcessor
         from lmdeploy.pytorch.models.deepseek_v41.model import V41InputProcessor
+        from lmdeploy.vl.constants import Modality
 
         ip = V41ImageProcessor.from_config(cfg, dtype=torch.bfloat16)
         processed = ip.process_images(imgs)
@@ -744,11 +739,10 @@ class TestDeepseekV41VLForward:
     def test_vl_forward_bias_vl_engram_isolation_chunked_and_mixed(self, tmp_path, monkeypatch):
         """Verify VL forward, bias_vl sensitivity, Engram isolation, mid-image
         chunked prefill, and mixed batch."""
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.pytorch import envs
         from lmdeploy.pytorch.model_inputs import StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.patch import build_model_context
 
         monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '1')
         monkeypatch.setenv('LMDEPLOY_ENGRAM_PLACEMENT', 'cpu')

@@ -7,11 +7,10 @@ from unittest.mock import AsyncMock, Mock
 import numpy as np
 import pytest
 import torch
-from lmdeploy.pytorch.disagg.config import EngineRole
-from lmdeploy.pytorch.paging.block_trie.checkpoint_lifecycle import CheckpointCopyPlan
 
 import lmdeploy.pytorch.engine.engine_loop as engine_loop_module
 import lmdeploy.pytorch.engine.inputs_maker as inputs_maker_module
+from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
 from lmdeploy.pytorch.engine.engine_loop import EngineLoop, EngineLoopConfig, RunableEventAsync
 from lmdeploy.pytorch.engine.inputs_maker import (
@@ -35,6 +34,7 @@ from lmdeploy.pytorch.messages import (
     StateCheckpointRestore,
     StateCheckpointSaveReservation,
 )
+from lmdeploy.pytorch.paging.block_trie.checkpoint_lifecycle import CheckpointCopyPlan
 
 
 def _logprob_seq(history, input_start, input_end, logprob_start, all_ids):

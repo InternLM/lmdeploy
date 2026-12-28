@@ -9,9 +9,9 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from lmdeploy.pytorch.kv_connector.base import KVConnectorOutput, KVConnectorOutputAggregator
 
 from lmdeploy.pytorch import envs
+from lmdeploy.pytorch.kv_connector.base import KVConnectorOutput, KVConnectorOutputAggregator
 from lmdeploy.pytorch.kv_connector.mooncake.store.data import (
     MooncakeStoreCompactStateSave,
     MooncakeStoreKeyMetadata,

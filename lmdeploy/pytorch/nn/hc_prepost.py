@@ -1,12 +1,12 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import torch
 import torch.nn.functional as F
-from lmdeploy.pytorch.models.patch import get_build_model_context
 from torch import nn
 
 from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.hc_prepost import HCPrePostBuildSpec
+from lmdeploy.pytorch.models.patch import get_build_model_context
 
 # Between sublayers, keep either a rounded FP32 copy or the inputs of a deferred Post.
 DeferredPost = tuple[torch.Tensor, torch.Tensor, torch.Tensor]

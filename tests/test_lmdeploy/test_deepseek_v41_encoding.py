@@ -1625,7 +1625,6 @@ def test_set_parsers_with_real_v41_tokenizer_succeeds() -> None:
 
 def test_validate_reasoning_effort_per_arch_isolation() -> None:
     from lmdeploy.serve.core.exceptions import ErrorCode, RequestError
-
     from lmdeploy.serve.core.generation_config import validate_reasoning_effort
 
     v41_engine = SimpleNamespace(arch='DeepseekV41ForCausalLM', model_name='ds-v41', _has_configured_model_name=True)
@@ -1783,11 +1782,11 @@ def test_update_weights_endpoint_completes_weights_on_finished() -> None:
 
 def _make_phase5_tiny_v41_model(*, quantized: bool = False):
     import torch
-    from lmdeploy.pytorch.models.patch import BuildModelContext, build_model_context
 
     from lmdeploy.hf_configs.configuration_deepseek_v41 import DeepseekV41Config
     from lmdeploy.pytorch.model_inputs import StepContextManager
     from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+    from lmdeploy.pytorch.models.patch import BuildModelContext, build_model_context
 
     quant_cfg = (
         {

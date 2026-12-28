@@ -8,10 +8,10 @@ import dataclasses
 import json
 from typing import Any
 
-from lmdeploy.utils import get_logger
 from pydantic import BaseModel
 
 from lmdeploy.messages import GenerationConfig
+from lmdeploy.utils import get_logger
 
 from .exceptions import ErrorCode, RequestError
 

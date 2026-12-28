@@ -5,7 +5,6 @@ import os
 from functools import partial
 
 import torch
-from lmdeploy.utils import get_logger
 
 from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.config import ModelConfig, StateCacheSpec
@@ -22,6 +21,7 @@ from lmdeploy.pytorch.consts import (
     V41_WINDOW_KV_CACHE_NAME,
     V41_WINDOW_SIZE,
 )
+from lmdeploy.utils import get_logger
 
 from .builder import AutoModelConfigBuilder
 

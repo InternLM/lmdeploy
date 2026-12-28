@@ -39,11 +39,11 @@ from typing import Any
 import torch
 import triton
 import triton.language as tl
-from lmdeploy.utils import get_logger
 
 from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.backends.moe import FusedMoEV4FP4Impl
 from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
+from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
 

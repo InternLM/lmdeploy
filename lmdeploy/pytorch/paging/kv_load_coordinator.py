@@ -29,11 +29,10 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from lmdeploy.trace import ENABLED as TRACE_ENABLED
-
 from lmdeploy.messages import EventType
 from lmdeploy.pytorch.kv_connector import KVLoadResult
 from lmdeploy.pytorch.messages import MessageStatus, SchedulerSequence, SchedulerSession
+from lmdeploy.trace import ENABLED as TRACE_ENABLED
 
 from .block_trie import PrefixCacheStats
 from .block_trie.hot_swa import bounded_store_step

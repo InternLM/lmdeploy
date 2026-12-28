@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
+
 from lmdeploy.pytorch.disagg.config import EngineRole
 
 if TYPE_CHECKING:

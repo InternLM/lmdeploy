@@ -2,11 +2,11 @@
 import os
 
 import torch
-from lmdeploy.utils import get_logger, get_model
-from lmdeploy.vl.model.base import VISION_MODELS
 
 from lmdeploy.archs import get_model_arch
 from lmdeploy.messages import PytorchEngineConfig, TurbomindEngineConfig
+from lmdeploy.utils import get_logger, get_model
+from lmdeploy.vl.model.base import VISION_MODELS
 
 from .cogvlm import CogVLMVisionModel  # noqa F401
 from .deepseek import DeepSeekVisionModel  # noqa F401

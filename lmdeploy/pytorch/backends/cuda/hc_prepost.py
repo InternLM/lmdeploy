@@ -1,9 +1,9 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import torch
-from lmdeploy.pytorch.kernels.cuda.dsv4.hc_prepost import hc_post_expand, hc_pre_reduce, hc_pre_reduce_norm
 from packaging.version import InvalidVersion, Version
 
 from lmdeploy.pytorch.backends.default.hc_prepost import DefaultHCPrePostImpl
+from lmdeploy.pytorch.kernels.cuda.dsv4.hc_prepost import hc_post_expand, hc_pre_reduce, hc_pre_reduce_norm
 
 try:
     from lmdeploy.pytorch.kernels.cuda.dsv4 import hc_shifted_5120 as shifted

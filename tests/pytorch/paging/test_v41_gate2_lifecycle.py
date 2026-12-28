@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
-from lmdeploy.pytorch.engine.request import RequestManager, RequestType
 
 from lmdeploy.pytorch.consts import V41_WINDOW_KV_CACHE_NAME
 from lmdeploy.pytorch.engine.engine import Engine
@@ -16,6 +15,7 @@ from lmdeploy.pytorch.engine.engine_loop import EngineLoop
 from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync
 from lmdeploy.pytorch.engine.logits_process import SamplingInputsDelta
 from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, BatchedOutputs
+from lmdeploy.pytorch.engine.request import RequestManager, RequestType
 from lmdeploy.pytorch.engine.weight_update import WeightUpdateRejected, reduce_worker_status
 from lmdeploy.pytorch.messages import MessageStatus, SamplingParam, UpdateTokenMode
 from lmdeploy.pytorch.model_inputs import ModelInputs
@@ -1213,10 +1213,10 @@ def _exercise_unfrozen_engram_updates(rank, rendezvous):
     from unittest.mock import patch
 
     import torch.distributed as dist
-    from lmdeploy.utils import FlattenedTensorBucket
 
     from lmdeploy.pytorch.engine.model_agent import agent as agent_mod
     from lmdeploy.serve.openai.protocol import UpdateParamsRequest, UpdateWeightsFromIPCRequest
+    from lmdeploy.utils import FlattenedTensorBucket
 
     timeout = timedelta(seconds=20)
     dist.init_process_group('gloo', init_method=rendezvous, world_size=2, rank=rank, timeout=timeout)
