@@ -80,6 +80,16 @@ def register(router: APIRouter, server_context) -> None:
         request_input = request.input
         model_name = request.model or async_engine.model_name
 
+        if request.dimensions is not None:
+            return create_error_response(
+                HTTPStatus.BAD_REQUEST,
+                'dimensions is not supported by /pooling.')
+        if request.encoding_format != 'float':
+            return create_error_response(
+                HTTPStatus.BAD_REQUEST,
+                f'encoding_format={request.encoding_format!r} is not supported '
+                'by /pooling; only "float" is supported.')
+
         # Normalize all inputs to be a batch (List[List[int]])
         if isinstance(request_input, str):
             input_ids = [async_engine.tokenizer.encode(request_input)]
