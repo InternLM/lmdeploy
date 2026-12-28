@@ -23,7 +23,8 @@ def _join_logprobs(decode, prefill, width):
 
 @dataclass
 class _MixedStepState:
-    """Keep rectangular decode state independent of the packed execution view."""
+    """Keep rectangular decode state independent of the packed execution
+    view."""
     decode_dense: ModelInputs
     decode_exec: ModelInputs
     decode_extra: ExtraInputs

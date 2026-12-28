@@ -219,7 +219,8 @@ def index_select_model_inputs(inputs: ModelInputs,
 
 
 def pack_mixed_model_inputs(decode: ModelInputs, prefill: ModelInputs) -> ModelInputs:
-    """Join worker-resident verification rows and fresh prompt chunks for one target forward."""
+    """Join worker-resident verification rows and fresh prompt chunks for one
+    target forward."""
     k = decode.seq_length.numel()
     m = prefill.seq_length.numel()
     layout = prefill.prefill_layout
@@ -267,10 +268,11 @@ def pack_mixed_model_inputs(decode: ModelInputs, prefill: ModelInputs) -> ModelI
 
 def select_prompt_rows(inputs: ModelInputs, *, decode_rows: int = 0, final: bool = True,
                        skip_safe_tail: int = 0):
-    """Return a dense request view and its packed token slices without a GPU length read.
+    """Return a dense request view and its packed token slices without a GPU
+    length read.
 
-    Input can be a suffix-only wire packet (decode_rows=0) or an assembled
-    forward. Preserve the entire packed verifier prefix when selecting emitters.
+    Input can be a suffix-only wire packet (decode_rows=0) or an assembled forward. Preserve the entire packed verifier
+    prefix when selecting emitters.
     """
     layout = inputs.prefill_layout
     start = inputs.input_ids.numel() - sum(layout.lengths)

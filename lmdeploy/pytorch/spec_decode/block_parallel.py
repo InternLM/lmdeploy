@@ -52,7 +52,8 @@ def context_inputs(inputs: ModelInputs) -> ModelInputs:
 
 
 def has_query(inputs: ModelInputs) -> bool:
-    """A context-only rank can still be required to run a padded query for peers."""
+    """A context-only rank can still be required to run a padded query for
+    peers."""
     if (inputs.is_dummy or getattr(inputs, 'seq_logit_length', None) is not None
             or (inputs.is_chunk and not inputs.is_last_chunk)):
         return False

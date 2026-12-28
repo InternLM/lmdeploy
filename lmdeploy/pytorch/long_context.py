@@ -10,12 +10,14 @@ from typing import TYPE_CHECKING
 from lmdeploy.pytorch import envs
 
 if TYPE_CHECKING:
-    from lmdeploy.pytorch.messages import SchedulerSequence
     from lmdeploy.pytorch.multimodal.data_type import MultiModalInputs
+
+    from lmdeploy.pytorch.messages import SchedulerSequence
 
 
 def mixed_prefill_eligible(seq: 'SchedulerSequence') -> bool:
-    """Only generate ordinary text with GPU-resident per-token sampling state."""
+    """Only generate ordinary text with GPU-resident per-token sampling
+    state."""
     param = seq.sampling_param
     return (param.max_new_tokens > 0 and seq.logprob_start_pos < 0
             and not seq.return_logits and not seq.return_ce_loss
@@ -118,10 +120,11 @@ def get_long_context_chunk_capacity(seq: 'SchedulerSequence', max_prefill_token_
 
 
 def mixed_chunk_budget(seq: 'SchedulerSequence', budget: int, floor: int, alignment: int, capacity: int) -> int:
-    """Absorb a previously reserved tail if another aligned split is impossible.
+    """Absorb a previously reserved tail if another aligned split is
+    impossible.
 
-    Only a continuation with at least a floor-sized turn may borrow from
-    the remaining physical capacity. A smaller turn must retain its context.
+    Only a continuation with at least a floor-sized turn may borrow from the remaining physical capacity. A smaller turn
+    must retain its context.
     """
     start = seq.num_history_ids
     size = seq.num_token_ids
@@ -133,7 +136,8 @@ def mixed_chunk_budget(seq: 'SchedulerSequence', budget: int, floor: int, alignm
 
 
 def _tail_safe_checkpoint(seq: 'SchedulerSequence', step: int, floor: int = 0) -> int:
-    """Apply the same absolute boundary in scheduling, chunking and checkpoint publication."""
+    """Apply the same absolute boundary in scheduling, chunking and checkpoint
+    publication."""
     floor = floor or getattr(seq._seq_meta, 'mixed_prefill_min_final_chunk_tokens', 0)
     if floor > 0:
         end = seq.num_history_ids + seq.num_token_ids

@@ -6,10 +6,10 @@ from typing import Any
 
 import numpy as np
 import torch
+from lmdeploy.pytorch.devices import is_ascend
 
 from lmdeploy.messages import LogitsProcessor
 from lmdeploy.pytorch import envs
-from lmdeploy.pytorch.devices import is_ascend
 
 from ..messages import SchedulerSequence
 from .guided_process import GuidedDecodingManager
@@ -283,7 +283,10 @@ class SamplingInputs:
     max_repetition_ngram_size: int = 0
 
     def select_rows(self, indices_or_slice) -> 'SamplingInputs':
-        """Select complete request policies. Batch extrema remain conservative on GPU."""
+        """Select complete request policies.
+
+        Batch extrema remain conservative on GPU.
+        """
         rows = indices_or_slice
         if isinstance(rows, slice):
             host = range(self.batch_size)[rows]
@@ -314,7 +317,8 @@ class SamplingInputs:
         return result
 
     def overlay_decode_delta(self, delta: SamplingInputsDelta, num_decode_seqs: int):
-        """Replace stale decode state while preserving initial prompt counters."""
+        """Replace stale decode state while preserving initial prompt
+        counters."""
         k = num_decode_seqs
         for f in fields(delta):
             old = getattr(delta, f.name)

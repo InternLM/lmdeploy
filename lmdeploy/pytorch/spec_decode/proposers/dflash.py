@@ -1,9 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
 import torch
-from torch.profiler import record_function
-
 from lmdeploy.utils import get_logger
+from torch.profiler import record_function
 
 from ...config import CacheConfig, ModelConfig
 from ...distributed import get_tp_world_rank

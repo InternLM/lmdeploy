@@ -76,10 +76,10 @@ SSM checkpoint detail:
 from dataclasses import dataclass
 
 import numpy as np
+from lmdeploy.utils import get_logger
 
 from lmdeploy.pytorch.messages import MessageStatus, SchedulerSequence
 from lmdeploy.pytorch.prefix_cache_state import PrefixCacheExtraIdentity, TokenLookahead
-from lmdeploy.utils import get_logger
 
 from ..block_manager.base_block_manager import LogicalAllocator
 from ..compact_state import SSMStateManager

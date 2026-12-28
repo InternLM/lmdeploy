@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""CPU contract tests using real admission, strategy, worker and engine-loop code."""
+"""CPU contract tests using real admission, strategy, worker and engine-loop
+code."""
 import argparse
 import asyncio
 import hashlib
@@ -12,11 +13,13 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from lmdeploy.pytorch.disagg.config import EngineRole
+from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
+from lmdeploy.pytorch.spec_decode.proposers.base import BaseSpecProposer
 
 from lmdeploy.cli.utils import ArgumentHelper
 from lmdeploy.messages import PytorchEngineConfig
 from lmdeploy.pytorch.config import CacheConfig, ModelCapabilities, SchedulerConfig
-from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.engine.config_builder import ConfigBuilder
 from lmdeploy.pytorch.engine.engine_loop import EngineLoop
 from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync, InputsMakerConfig, compute_mixed_prefill_budget
@@ -27,8 +30,6 @@ from lmdeploy.pytorch.messages import MessageStatus, SamplingParam, SequenceMeta
 from lmdeploy.pytorch.model_inputs import ModelInputs
 from lmdeploy.pytorch.paging.scheduler import Scheduler
 from lmdeploy.pytorch.spec_decode.base import BaseSpecModelAgent
-from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
-from lmdeploy.pytorch.spec_decode.proposers.base import BaseSpecProposer
 from lmdeploy.pytorch.spec_decode.proposers.dflash import DFlash
 from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
 from lmdeploy.pytorch.strategies.ar import ARStrategyFactory
@@ -1139,9 +1140,10 @@ def test_gate2_overdue_prefill_with_zero_dynamic_budget():
 
 @pytest.mark.parametrize('active_rows,dp', [((), 2), ((), 1), ((0, 2), 2)])
 def test_gate2_ar_draft_physical_rows(monkeypatch, active_rows, dp):
+    from lmdeploy.pytorch.spec_decode.proposers.base import ProposalMethod
+
     from lmdeploy.pytorch.engine.model_agent.dp_utils import DPForwardMeta
     from lmdeploy.pytorch.model_inputs import DPMeta, PrefillLayout
-    from lmdeploy.pytorch.spec_decode.proposers.base import ProposalMethod
     from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
 
     maker, factory, _ = _maker(True)
@@ -1219,7 +1221,8 @@ def test_gate2_ar_draft_physical_rows(monkeypatch, active_rows, dp):
 
 @pytest.mark.parametrize('exclusive', [False, True])
 def test_gate2_reclaim_waits_for_quiescent_boundary(exclusive):
-    """Inject conflicting owners directly to exercise the defensive reclaim paths."""
+    """Inject conflicting owners directly to exercise the defensive reclaim
+    paths."""
     maker, _, _ = _maker(blocks=2, limit=64, budget=64)
     sched = maker.scheduler
     n = 1 if exclusive else 2
@@ -1428,7 +1431,8 @@ def test_scoring_prefill_has_no_draft_query():
 
 
 def _run_spec_prefetch(maker, agent, strategy, batch, requests):
-    """Exercise the one-step overlap, including retirement of the last prefetched decode."""
+    """Exercise the one-step overlap, including retirement of the last
+    prefetched decode."""
     loop = object.__new__(EngineLoop)
     loop.scheduler, loop.seq_strategy = maker.scheduler, strategy
     loop.config = NS(num_speculative_tokens=agent.spec_agent.num_spec_tokens, enable_metrics=False)
@@ -1553,10 +1557,11 @@ def test_v2_single_mixed_preallocation_fallback(blocks, expected):
 
 
 def test_v2_microbatch_dummy_draft_graph_width(monkeypatch):
-    from lmdeploy.pytorch.engine.model_agent.dp_utils import DPForwardMeta
     from lmdeploy.pytorch.engine.model_agent.inputs_maker import DPForwardInputsMaker
-    from lmdeploy.pytorch.model_inputs import DPMeta
     from lmdeploy.pytorch.spec_decode.proposers.base import ProposalMethod
+
+    from lmdeploy.pytorch.engine.model_agent.dp_utils import DPForwardMeta
+    from lmdeploy.pytorch.model_inputs import DPMeta
     from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
     maker, factory, _ = _maker(True, method='eagle3')
     agent = _worker(monkeypatch, factory, True, 1, ar_draft=True)

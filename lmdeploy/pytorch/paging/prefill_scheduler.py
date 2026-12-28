@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from heapq import nsmallest
 from typing import TYPE_CHECKING, Any
 
+from lmdeploy.utils import get_logger
 from torch.profiler import record_function
 
 from lmdeploy.messages import EventType
@@ -27,7 +28,6 @@ from lmdeploy.pytorch.long_context import (
     plan_long_context_chunk,
     refresh_store_checkpoint_split,
 )
-from lmdeploy.utils import get_logger
 
 from ..config import CacheConfig, SchedulerConfig
 from ..messages import SchedulerSequence
@@ -982,10 +982,11 @@ class _PrefillScheduler:
                                allow_nonfinal_long_prefill=True, min_final_chunk_tokens=0,
                                chunk_alignment=0, eligible_fn=None, token_capacity=None,
                                min_prealloc_size: int | None = None):
-        """Give each candidate its own bounded turn in the existing admission transaction.
+        """Give each candidate its own bounded turn in the existing admission
+        transaction.
 
-        A shared batch budget would trigger the legacy exclusive-chunk gate.
-        The local view changes planning policy only. All resource owners are shared.
+        A shared batch budget would trigger the legacy exclusive-chunk gate. The local view changes planning policy
+        only. All resource owners are shared.
         """
         if max_seqs <= 0 or token_budget <= 0:
             return []

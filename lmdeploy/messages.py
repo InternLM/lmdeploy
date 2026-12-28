@@ -6,10 +6,9 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import torch
-from pydantic.dataclasses import dataclass as pydantic_dataclass
-
 from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.disagg.conn.protocol import MigrationRequest
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from .tokenizer import Tokenizer
 from .trace import PrefillMetrics
@@ -490,7 +489,8 @@ def validate_sm90_mega_moe_topology(dp: int, ep: int, tp: int, device_type: str 
 
 
 def _track_mixed_override(cls):
-    """Distinguish an omitted keyword from an explicit False without changing the public default."""
+    """Distinguish an omitted keyword from an explicit False without changing
+    the public default."""
     from functools import wraps
     init = cls.__init__
 

@@ -14,12 +14,15 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
+from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
+from lmdeploy.pytorch.disagg.config import EngineRole
+from lmdeploy.pytorch.trace import begin_prefill, discard_prefill
+from lmdeploy.trace import ENABLED as TRACE_ENABLED
+from lmdeploy.utils import get_logger
 from torch.profiler import record_function
 
 from lmdeploy.pytorch import envs as _envs
-from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
 from lmdeploy.pytorch.config import MixedPrefillConfig, ModelCapabilities, compute_mixed_prefill_budget
-from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.long_context import (
     get_long_context_chunk_capacity,
     get_long_context_chunk_limit,
@@ -33,22 +36,20 @@ from lmdeploy.pytorch.long_context import (
 )
 from lmdeploy.pytorch.messages import MessageStatus
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta, PrefillLayout, VisionModelInputs
-from lmdeploy.pytorch.trace import begin_prefill, discard_prefill
-from lmdeploy.trace import ENABLED as TRACE_ENABLED
-from lmdeploy.utils import get_logger
 
 from .cache_inputs import CacheCheckpointInputs, StateCacheCopyPlan
 
 if TYPE_CHECKING:
     from lmdeploy.pytorch.adapter.adapter import AdapterManager
-    from lmdeploy.pytorch.messages import SchedulerSequence
     from lmdeploy.pytorch.multimodal.data_type import MultiModalInputs
-    from lmdeploy.pytorch.paging import Scheduler
     from lmdeploy.pytorch.paging.block_trie.checkpoint_lifecycle import StateCheckpointLifecycle
     from lmdeploy.pytorch.paging.compact_state import SSMStateManager
     from lmdeploy.pytorch.strategies.base.engine import EngineStrategy
     from lmdeploy.pytorch.strategies.base.model_agent import ModelAgentStrategy
     from lmdeploy.pytorch.strategies.base.sampling import SamplingStrategy
+
+    from lmdeploy.pytorch.messages import SchedulerSequence
+    from lmdeploy.pytorch.paging import Scheduler
 
     from .engine import Engine, SeqList
     from .executor import ExecutorBase
@@ -314,7 +315,10 @@ class MixedPrefillCapacityError(RuntimeError):
 
 
 class MixedChunkQueue:
-    """Round-robin active prompts. The sequence owns the absolute cursor."""
+    """Round-robin active prompts.
+
+    The sequence owns the absolute cursor.
+    """
 
     def __init__(self):
         self.rows = deque()
@@ -335,7 +339,8 @@ class MixedChunkQueue:
                 self.remove(seq)
 
     def prioritize_tail(self, budget, floor, alignment, capacity):
-        """Let the first finishable protected tail take a full turn before sharing."""
+        """Let the first finishable protected tail take a full turn before
+        sharing."""
         if 0 < floor <= budget:
             for index, seq in enumerate(self.rows):
                 if seq.num_history_ids and 0 < seq.num_token_ids < 2 * floor:
@@ -677,7 +682,8 @@ class _ForwardInputsTask:
         return True
 
     def _mixed_budget(self, decode, delta, queue, waiting):
-        """Return the soft prefill budget and the physical ceiling for a protected tail."""
+        """Return the soft prefill budget and the physical ceiling for a
+        protected tail."""
         maker = self.maker
         cfg = maker.config
         k = len(decode)
@@ -720,7 +726,10 @@ class _ForwardInputsTask:
         return budget, capacity
 
     def _drain_mixed_chunk(self):
-        """A decode batch may disappear between chunks. Drain one prompt in prefill mode."""
+        """A decode batch may disappear between chunks.
+
+        Drain one prompt in prefill mode.
+        """
         maker = self.maker
         queue = maker.mixed_chunks
         for _ in range(len(queue)):
@@ -744,7 +753,8 @@ class _ForwardInputsTask:
         return False
 
     def _retry_lone_prompt(self, seq):
-        """Break an ancestor pin once, at a boundary with no outstanding forward."""
+        """Break an ancestor pin once, at a boundary with no outstanding
+        forward."""
         # Normal reservation already reclaimed all available leaves. Releasing
         # our own refs can expose a private suffix's canonical ancestors.
         pages = seq.num_blocks + len(seq.prefix_cache.recompute_overlap.trie_block_map)
@@ -760,7 +770,8 @@ class _ForwardInputsTask:
         return bool(self.result.running)
 
     def _reclaim_queued_prompt(self):
-        """Recompute a queued prompt only at a quiescent, decode-free boundary."""
+        """Recompute a queued prompt only at a quiescent, decode-free
+        boundary."""
         maker = self.maker
         queue = getattr(maker, 'mixed_chunks', None)
         if not queue or self.state.enable_empty or any(s.status == MessageStatus.RUNNING for s in maker.running_seqs):
@@ -1001,7 +1012,8 @@ class _ForwardInputsTask:
                                     extra_inputs=extra_inputs)
 
     def _minimum_prealloc(self) -> int | None:
-        """Keep verifier and draft writes safe when interval lookahead cannot fit."""
+        """Keep verifier and draft writes safe when interval lookahead cannot
+        fit."""
         cfg = self.maker.config
         if (cfg.role == EngineRole.Hybrid and getattr(cfg, 'model_paradigm', None) in ('ar', 'ar_spec')
                 and cfg.enable_mixed_prefill_decode):
@@ -1972,7 +1984,10 @@ class InputsMakerAsync:
             min_final_chunk_tokens=floor, chunk_alignment=cfg.mixed_prefill_chunk_alignment)
 
     def create_mixed_prefill_inputs(self, rows, k):
-        """Pack only fresh prompt bytes. Decode tokens stay on the worker."""
+        """Pack only fresh prompt bytes.
+
+        Decode tokens stay on the worker.
+        """
         ends = [s.kv_token_limit if s.kv_token_limit is not None else (s.num_history_ids + s.num_token_ids)
                 for s in rows]
         lengths = tuple(e - s.num_history_ids for s, e in zip(rows, ends))
@@ -2080,7 +2095,8 @@ class InputsMakerAsync:
             self._next_dp_round = round_id + 1 + int(prefetched_running is not None)
 
     def _dp_mixed_phase_deferred(self) -> bool:
-        """Align mixed P+D admissions across DP ranks onto shared periodic rounds."""
+        """Align mixed P+D admissions across DP ranks onto shared periodic
+        rounds."""
         period = getattr(self.config, 'dp_prefill_period', 0)
         upcoming = getattr(self, '_next_dp_round', None)
         if period <= 1 or upcoming is None:
@@ -2202,7 +2218,8 @@ class InputsMakerAsync:
         return forward_inputs, next_running
 
     def _record_dp_mixed_dispatch(self, inputs: ModelInputs | None):
-        """Track shared DP schedule phase for periodic mixed-batch alignment."""
+        """Track shared DP schedule phase for periodic mixed-batch
+        alignment."""
         if self._last_forward_kind is None or (inputs is not None and inputs.is_dummy):
             self._next_dp_round = None
             return

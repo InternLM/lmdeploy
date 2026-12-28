@@ -67,7 +67,8 @@ class BaseSpecModelAgent:
         return self._enabled
 
     def get_planned_draft_num_tokens(self, inputs: ModelInputs) -> int:
-        """Count physical first-stage tokens before the world metadata exchange."""
+        """Count physical first-stage tokens before the world metadata
+        exchange."""
         from .proposers.base import ProposalMethod
         if self.get_proposal_method() != ProposalMethod.DIFFUSION:
             return inputs.input_ids.numel()

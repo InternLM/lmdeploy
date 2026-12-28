@@ -5,14 +5,14 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
+from lmdeploy.pytorch.distributed import DistContext
+from lmdeploy.pytorch.spec_decode.packed_verification import DraftConfidence, VerificationLayout
+from lmdeploy.pytorch.spec_decode.proposal import CandidateProposal
 from torch.profiler import record_function
 
-from lmdeploy.pytorch.distributed import DistContext
 from lmdeploy.pytorch.engine.logits_process import SamplingInputs
 from lmdeploy.pytorch.messages import SchedulerSequence
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta
-from lmdeploy.pytorch.spec_decode.packed_verification import DraftConfidence, VerificationLayout
-from lmdeploy.pytorch.spec_decode.proposal import CandidateProposal
 
 from ..ar.model_agent import ARStoppingCriteria
 from ..base.model_agent import ExtraInputs, ExtraOutputs, ModelAgentStrategy
@@ -95,7 +95,8 @@ class ARSpecExtraInputs(ExtraInputs):
         return self.select_rows(delta.indices, getattr(delta, 'indice_cpu', None))
 
     def select_rows(self, indices, cpu_indices=None):
-        """Retain one emitted partition without retaining target activations."""
+        """Retain one emitted partition without retaining target
+        activations."""
         return ARSpecExtraInputs(
             output_draft_token_ids=self.output_draft_token_ids[indices],
             num_rejected_tokens=self.num_rejected_tokens[indices],

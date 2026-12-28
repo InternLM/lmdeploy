@@ -4,19 +4,19 @@ from dataclasses import dataclass, field, fields
 from math import gcd
 from typing import TYPE_CHECKING, Any
 
+# from torch import distributed as dist
+import lmdeploy.pytorch.distributed as dist
 import numpy as np
 import torch
 import torch.distributed as torch_dist
-from torch.profiler import record_function
-
-# from torch import distributed as dist
-import lmdeploy.pytorch.distributed as dist
-from lmdeploy.messages import QuantPolicy
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
-from lmdeploy.pytorch.config import CacheConfig, DLLMConfig, ModelConfig, QuantizationConfig
 from lmdeploy.pytorch.multimodal.data_type import MultiModalData
 from lmdeploy.pytorch.utils import CtxMgrBase, singleton
+from torch.profiler import record_function
+
+from lmdeploy.messages import QuantPolicy
+from lmdeploy.pytorch.config import CacheConfig, DLLMConfig, ModelConfig, QuantizationConfig
 
 if TYPE_CHECKING:
     from lmdeploy.pytorch.compact_state import SSMStateCursor
@@ -229,7 +229,8 @@ class ModelInputsDelta:
 
 @dataclass(frozen=True)
 class PrefillLayout:
-    """Small host mirror for shape decisions without synchronizing GPU masks."""
+    """Small host mirror for shape decisions without synchronizing GPU
+    masks."""
     lengths: tuple[int, ...]
     final_rows: tuple[int, ...]
     remaining: tuple[int, ...]
@@ -238,7 +239,8 @@ class PrefillLayout:
 
 
 def _is_nonfinal_with_safe_tail(batch: 'ModelInputs | StepContext', floor: int = 0) -> bool:
-    """Only skip intermediate work when the host can prove the remaining tail is sufficient."""
+    """Only skip intermediate work when the host can prove the remaining tail
+    is sufficient."""
     if batch.is_mixed_batch or not batch.is_chunk or batch.is_last_chunk:
         return False
     if not floor:
@@ -336,11 +338,13 @@ class ModelInputs:
         return _is_nonfinal_with_safe_tail(self)
 
     def has_safe_nonfinal_tail(self, floor: int) -> bool:
-        """Check the draft cache's configured floor against the same host metadata."""
+        """Check the draft cache's configured floor against the same host
+        metadata."""
         return _is_nonfinal_with_safe_tail(self, floor)
 
     def draft_batch_size(self) -> int:
-        """Real draft queries, excluding scoring, dummy and unfinished prompt rows."""
+        """Real draft queries, excluding scoring, dummy and unfinished prompt
+        rows."""
         if self.is_dummy or self.seq_logit_length is not None or (self.is_chunk and not self.is_last_chunk):
             return 0
         if self.prefill_layout is not None and not self.is_decoding:

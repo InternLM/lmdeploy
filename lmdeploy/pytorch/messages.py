@@ -6,11 +6,14 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
+from lmdeploy.pytorch.disagg.conn.protocol import MigrationRequest
+from lmdeploy.pytorch.multimodal.data_type import MultiModalInputs, make_multimodal_content_hash
+from lmdeploy.trace import ENABLED as TRACE_ENABLED
+from lmdeploy.utils import get_logger
+from lmdeploy.vl.constants import Modality
 from torch import Tensor
 
 from lmdeploy.messages import EngineEvent, EventType, GenerationConfig, LogitsProcessor
-from lmdeploy.pytorch.disagg.conn.protocol import MigrationRequest
-from lmdeploy.pytorch.multimodal.data_type import MultiModalInputs, make_multimodal_content_hash
 
 # Re-export prefix-cache state types from their state-only owner.
 from lmdeploy.pytorch.prefix_cache_state import (  # noqa: F401
@@ -24,9 +27,6 @@ from lmdeploy.pytorch.prefix_cache_state import (  # noqa: F401
     StateCheckpointSaveReservation,
     TokenLookahead,
 )
-from lmdeploy.trace import ENABLED as TRACE_ENABLED
-from lmdeploy.utils import get_logger
-from lmdeploy.vl.constants import Modality
 
 from .block import LogicalTokenBlocks
 

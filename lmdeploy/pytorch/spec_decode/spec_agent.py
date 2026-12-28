@@ -10,9 +10,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 import torch.distributed as dist
-from torch.profiler import record_function
-
 from lmdeploy.utils import get_logger
+from torch.profiler import record_function
 
 from ..backends import get_backend
 from ..config import BackendConfig, CacheConfig, MiscConfig, ModelConfig, SpecDecodeConfig
@@ -599,8 +598,8 @@ class SpecModelAgent(BaseSpecModelAgent):
     def _select_draft_emitters(inputs, extra, draft_ids, metas, hidden):
         """Compact the context pass to decode and graduating prompt rows.
 
-        A proposer can already have gathered last_token_indices (emitters
-        only) for its IDs and hidden states while returning full metadata.
+        A proposer can already have gathered last_token_indices (emitters only) for its IDs and hidden states while
+        returning full metadata.
         """
         k = inputs.num_decode_seqs
         batch = inputs.seq_length.numel()
@@ -623,7 +622,8 @@ class SpecModelAgent(BaseSpecModelAgent):
 
     @staticmethod
     def _dummy_draft_input(inputs, hidden):
-        """Join each peer draft pass with one token and no real paging identities."""
+        """Join each peer draft pass with one token and no real paging
+        identities."""
         if hidden is None:
             hidden = inputs.target_hidden_states
         return ModelInputs(
@@ -778,7 +778,10 @@ class SpecModelAgent(BaseSpecModelAgent):
         raise RuntimeError(f'Unsupported speculative proposal method: {proposal_method!r}.')
 
     def _prepare_mixed_block_inputs(self, inputs, extra):
-        """Context projection is local. Only the emitters participate in the shared query."""
+        """Context projection is local.
+
+        Only the emitters participate in the shared query.
+        """
         k = inputs.num_decode_seqs
 
         def select(final):

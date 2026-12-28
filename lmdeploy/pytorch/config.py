@@ -8,12 +8,12 @@ from math import gcd
 from typing import Any, Literal
 
 import torch
-
-from lmdeploy.messages import KVTransferConfig, PytorchEngineConfig, QuantPolicy
-from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.utils import maybe_register_config_serialize_by_value
 from lmdeploy.utils import get_logger, is_bf16_supported
+
+from lmdeploy.messages import KVTransferConfig, PytorchEngineConfig, QuantPolicy
+from lmdeploy.pytorch import envs
 
 logger = get_logger('lmdeploy')
 field = dataclasses.field
@@ -202,12 +202,12 @@ class SchedulerConfig(MixedPrefillConfig):
                                      active_decode_seqs=None, waiting_seq=None,
                                      max_prefill_token_num: int | None = None, decode_width: int = 1,
                                      capabilities: ModelCapabilities | None = None) -> int:
-        """Conservative starting policy, not a device-independent latency guarantee.
+        """Conservative starting policy, not a device-independent latency
+        guarantee.
 
-        Charge the full verification width before admission. In automatic mode,
-        scale the model's 16 ms reference chunk by free batch fraction and KV
-        read pressure. Sparse models can bound the history read per sequence.
-        The scheduler separately enforces actual KV and state availability.
+        Charge the full verification width before admission. In automatic mode, scale the model's 16 ms reference chunk
+        by free batch fraction and KV read pressure. Sparse models can bound the history read per sequence. The
+        scheduler separately enforces actual KV and state availability.
         """
         capacity = self.max_batches if max_batch is None else max_batch
         limit = self.max_prefill_token_num if max_prefill_token_num is None else max_prefill_token_num
@@ -854,9 +854,8 @@ class ModelConfig:
             hf_overrides (dict[str, Any]): overrides for the HF config.
             model_format (str): the quantization format of the model.
         """
-        from transformers import AutoConfig
-
         from lmdeploy.pytorch.transformers import config_from_pretrained
+        from transformers import AutoConfig
         hf_config = config_from_pretrained(pretrained_model_name_or_path, trust_remote_code=trust_remote_code)
         if is_draft_model and spec_method == 'dspark':
             from lmdeploy.pytorch.spec_decode.dspark_utils import prepare_dspark_hf_config

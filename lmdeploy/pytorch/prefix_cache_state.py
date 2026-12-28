@@ -141,7 +141,8 @@ class PrefixRecomputeOverlap:
         self.fresh_block_range = range(start_block_idx, end_block_idx)
 
     def finish_allocation(self, num_complete_blocks: int) -> None:
-        """A sub-page chunk does not finish the overlap, even if its KV page was reserved."""
+        """A sub-page chunk does not finish the overlap, even if its KV page
+        was reserved."""
         if self.fresh_block_range is not None and num_complete_blocks >= self.fresh_block_range.stop:
             self.clear_fresh_block_range()
 
