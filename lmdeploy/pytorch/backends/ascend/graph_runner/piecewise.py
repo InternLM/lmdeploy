@@ -28,6 +28,8 @@ NPU-specific facts this port relies on (Phase-0 gate evidence,
 from __future__ import annotations
 
 import os
+
+from lmdeploy.pytorch import envs as _envs
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -636,6 +638,13 @@ class PiecewiseGraphPlan:
             caller_stream.wait_stream(self._stream)
         return self.output
 
+    def reset(self) -> None:
+        """Release capture-time NPUGraph handles owned by this plan."""
+        for step in self.steps:
+            graph = getattr(step, 'graph', None)
+            if graph is not None and hasattr(graph, 'reset'):
+                graph.reset()
+
 
 class _CaptureBuilder:
     """Ephemeral direct-execution tracer for one piecewise plan."""
@@ -903,7 +912,9 @@ class PiecewiseGraphManager:
     def prepare(self, descriptor: Hashable, kwargs: Mapping[str, Any]) -> Any:
         """Warm up and publish one plan; any failure aborts engine warmup."""
         self._runtime.warmup(descriptor, kwargs)
-        stream = self._stream if self._stream is not None else AscendGraphAPI.current_stream()
+        # Keep stream=None so trace_piecewise_npu_graph allocates its own
+        # side stream; capturing on the default stream raises on Ascend.
+        stream = self._stream
         build = self._runtime.build(descriptor, kwargs, self._bridge_pool, stream)
         self._plans[descriptor] = build.plan
         return build.output
@@ -914,7 +925,15 @@ class PiecewiseGraphManager:
             return self._runtime.replay(self._plans[descriptor], kwargs)
 
     def reset(self) -> None:
-        """Drop every plan before releasing their shared bridge storage."""
+        """Drop every plan and reset captured step graphs before releasing
+        their shared bridge storage."""
+        for plan in self._plans.values():
+            reset = getattr(plan, 'reset', None)
+            if callable(reset):
+                try:
+                    reset()
+                except Exception:
+                    pass
         self._plans.clear()
         self._bridge_pool.reset()
 
@@ -934,12 +953,12 @@ class PiecewiseGraphManager:
 
 def piecewise_enabled() -> bool:
     """NCP_PREFILL_PIECEWISE turns the runtime on; default on (2026-12-24 ABBA), 0 disables."""
-    return os.environ.get('NCP_PREFILL_PIECEWISE', '1') == '1'
+    return _envs.ncp_prefill_piecewise
 
 
 def graph_buckets() -> list[int] | None:
     """NCP_PREFILL_GRAPH_BUCKETS overrides the auto bucket set (CSV ints)."""
-    raw = os.environ.get('NCP_PREFILL_GRAPH_BUCKETS')
+    raw = _envs.ncp_prefill_graph_buckets
     if not raw:
         return None
     try:
@@ -956,7 +975,7 @@ def piecewise_stages() -> str:
     free-run 16/16, golden real-b1 4093 / random-b1 4096). Set 'encoder' to
     revert to the encoder-only plans.
     """
-    return os.environ.get('NCP_PREFILL_STAGES', 'all').strip().lower() or 'all'
+    return _envs.ncp_prefill_stages or 'all'
 
 
 def gdn_graph_enabled() -> bool:
@@ -966,7 +985,7 @@ def gdn_graph_enabled() -> bool:
     per-step padded metadata instead of the whole-``_forward`` eager boundary;
     every replay must pass the :class:`StageLayoutKey` guard and miss -> eager.
     """
-    return os.environ.get('NCP_PREFILL_GDN_GRAPH', '0') == '1'
+    return _envs.ncp_prefill_gdn_graph
 
 
 def mla_split_enabled() -> bool:
@@ -976,7 +995,7 @@ def mla_split_enabled() -> bool:
     projection/RoPE segment and an eager page-write/attention-core boundary;
     per-head scale stays fp32-dot-then-multiply-sc (bit-identity contract).
     """
-    return os.environ.get('NCP_PREFILL_MLA_SPLIT', '0') == '1'
+    return _envs.ncp_prefill_mla_split
 
 
 # Fail-soft degradation counters (six categories, Phase-2 contract).

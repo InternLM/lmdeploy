@@ -56,12 +56,12 @@ class AscendNCPStageGraph:
         buckets = graph_buckets() or list(DEFAULT_GRAPH_BUCKETS)
         self.buckets = sorted({size for size in buckets if size <= max_tokens} or {max_tokens})
         self.manager = PiecewiseGraphManager(self)
-        self._dead_buckets: set[int] = set()
+        self._dead_descriptors: set[tuple[int, bool]] = set()
 
     def reset(self):
         """Discard this stage's prepared graph plans."""
         self.manager.reset()
-        self._dead_buckets.clear()
+        self._dead_descriptors.clear()
 
     def __call__(self, rows, routes, layout, gdn, mla, states, blocks, workspace, banks=(), aligned=None,
                  concept_rows=None):
@@ -78,9 +78,6 @@ class AscendNCPStageGraph:
         if bucket is None:
             count_failsoft('bucket_mismatch', f'stage={stack.stage} rows={n} buckets={self.buckets}')
             return eager()
-        if bucket in self._dead_buckets:
-            # Poisoned earlier this process; already counted at capture time.
-            return eager()
         # Plan-variant keying (it791): the decoder stack runs two different
         # algorithms depending on `concept_rows` (eager serving uses the
         # indexed compact geometry with source_rows gathers; warmup's dummy
@@ -92,6 +89,10 @@ class AscendNCPStageGraph:
         # variant fails soft to the eager stack.
         indexed = concept_rows is not None
         descriptor = (bucket, indexed)
+        if descriptor in self._dead_descriptors:
+            # Poisoned earlier this process (only this exact variant key);
+            # already counted at capture time.
+            return eager()
         if not self.manager.has_plan(descriptor) and not is_preparing_prefill():
             count_failsoft('no_plan',
                            f'stage={stack.stage} bucket={bucket} indexed={indexed} serving hit without plan')
@@ -114,24 +115,31 @@ class AscendNCPStageGraph:
             capacities.append(bucket)
         args = dict(inputs=inputs, capacities=capacities, indexed=indexed,
                     layout=replace(layout, num_rows=bucket), frame=frame)
+        has_plan = self.manager.has_plan(descriptor)
         with piecewise_graph_execution(n, bucket):
-            try:
-                if self.manager.has_plan(descriptor):
+            if has_plan:
+                # Replay is outside the fail-soft eager retry: a replay
+                # exception can happen after stateful GDN/MLA caches have
+                # advanced, so falling back to eager would advance state a
+                # second time. Propagate the failure instead.
+                try:
                     result = self.manager.replay(descriptor, args)
-                else:
+                except Exception as e:
+                    count_failsoft('oom' if _is_oom_error(e) else 'replay_error',
+                                   f'stage={stack.stage} bucket={bucket} indexed={indexed}: {e!r}')
+                    raise
+            else:
+                # Only pre-mutation prepare failures are fail-soft; poison only
+                # this (bucket, indexed) variant key and keep healthy plans.
+                try:
                     result = self.manager.prepare(descriptor, args)
-            except Exception as e:
-                # Fail-soft: this bucket never captures again. Only reachable
-                # during engine preparation (see module docstring).
-                category = 'oom' if _is_oom_error(e) else ('replay_error'
-                                                           if self.manager.has_plan(descriptor) else
-                                                           'capture_error')
-                count_failsoft(category, f'stage={stack.stage} bucket={bucket}: {e!r}')
-                self._dead_buckets.add(bucket)
-                self.manager.reset()
-                logger.warning(f'NCP ascend piecewise capture failed for bucket={bucket} '
-                               f'stage={stack.stage}, falling back to eager: {e!r}')
-                return eager()
+                except Exception as e:
+                    count_failsoft('oom' if _is_oom_error(e) else 'capture_error',
+                                   f'stage={stack.stage} bucket={bucket} indexed={indexed}: {e!r}')
+                    self._dead_descriptors.add(descriptor)
+                    logger.warning(f'NCP ascend piecewise capture failed for bucket={bucket} '
+                                   f'indexed={indexed} stage={stack.stage}, falling back to eager: {e!r}')
+                    return eager()
         hidden, sources = result
         return hidden[:n], tuple(s[:n] for s in sources)
 
@@ -265,6 +273,9 @@ class AscendNCPStageGraph:
                 raise ValueError(f'plan holds {len(static)} inputs but the call passes '
                                  f'{len(args["inputs"])} (indexed={args["indexed"]})')
             for dst, src in zip(static, args['inputs']):
-                dst[:len(src)].copy_(src)
+                n_src = len(src)
+                dst[:n_src].copy_(src)
+                if n_src < len(dst):
+                    dst[n_src:].zero_()
 
         return graph.replay_with_input_binder(bind, frame_inputs=args['frame'])

@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """NCP attention, normalization and MLP layers."""
+import os
 import sys
 from dataclasses import dataclass, replace
 from functools import cache
@@ -8,6 +9,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.backends.attention import AttentionMetadata
 from lmdeploy.pytorch.backends.gated_delta_chunk import (
     GatedDeltaChunkBuildSpec,
@@ -49,12 +51,10 @@ def _active_piecewise_execution():
 
 
 @cache
-def _piecewise_boundary(forward):
+def _piecewise_boundary_for_backend(forward, backend_name):
     """Share the boundary for an unbound layer method without retaining a model
-    instance."""
-    from lmdeploy.pytorch.backends import get_backend
-
-    if get_backend().get_name() == 'ascend':
+    instance (backend name is part of the cache key)."""
+    if backend_name == 'ascend':
         from lmdeploy.pytorch.backends.ascend.graph_runner.piecewise import (PaddedTensorOutputAdapter,
                                                                              eager_boundary)
     else:
@@ -64,6 +64,11 @@ def _piecewise_boundary(forward):
         adapter_factory=PaddedTensorOutputAdapter,
         reuse_bridge_after_next_step=True,
     )(forward)
+
+
+def _piecewise_boundary(forward):
+    from lmdeploy.pytorch.backends import get_backend
+    return _piecewise_boundary_for_backend(forward, get_backend().get_name())
 
 
 def refresh_buffer(module, name, value):
@@ -105,12 +110,13 @@ class NCPNorm(nn.Module):
         weight = self.weight if self.kind == 'standard' else self.effective_gain()
         if hidden.device.type == 'cuda':
             return F.rms_norm(hidden, (hidden.shape[-1],), weight, self.eps)
-        if hidden.device.type == 'npu':
+        if hidden.device.type == 'npu' and _envs.ncp_norm_npu_fast:
             # aclnnRmsNorm keeps fp32 accumulation internally and was verified
             # bit-identical to this eager fp32 chain on bf16 outputs (op-level
             # probe, eps 1e-5/1e-6, rows 1..1024: only 1-8 / 4M last-ulp mean
             # reduction diffs at 1024 rows). Replaces the 7-kernel
             # Cast/Pow/Mean/Add/Rsqrt/Mul/Mul chain (~0.15ms -> ~0.04ms/call).
+            # NCP_NORM_NPU_FAST=0 kill-switch restores the eager chain.
             from lmdeploy.pytorch.backends.default.rms_norm_fusion import fused_rms_norm
             return fused_rms_norm(hidden, weight.to(hidden.dtype), self.eps)
         hidden_f = hidden.float()
@@ -152,6 +158,13 @@ class NCPGatedDeltaNet(nn.Module):
 
     def get_state_caches(self, named_state_caches):
         return {name: named_state_caches.layer(name, self.layer_id) for name in GDN_STATE_NAMES}
+
+    def prepare_weights(self):
+        convolution = self.convolution_weight if self.convolution_weight is not None else self.conv1d.weight
+        weights = GatedDeltaChunkWeights(self.in_proj.weight, convolution.squeeze(1),
+                                         self.A_log, self.dt_bias, self.out_norm.weight, self.out_proj.weight,
+                                         self.neg_exp_a_log)
+        self.gdn.prepare_weights(weights)
 
     def forward(self, q, k, v, metadata, state_caches, workspace):
         """Consume new Q/K/V rows against this layer's framework-owned
@@ -408,6 +421,9 @@ class NCPMLAttention(nn.Module):
             pages = pages.index_select(0, requests)
         if decode_padding:
             positions = torch.nn.functional.pad(positions, (0, decode_padding))
+        totals = [h + q for h, q in zip(stage.history_lengths, stage.query_lengths) if q > 0]
+        if self.compact_cache and totals and max(totals) > pages.shape[1] * page_size:
+            raise ValueError('KV history exceeds the supplied page-table capacity.')
         positions_buffer = None
         if self.compact_cache and self._mla_split_enabled():
             # W2 split (variant B): refresh the static positions buffer for
@@ -471,6 +487,7 @@ class NCPMLAttention(nn.Module):
     def prepare_norm_gains(self):
         refresh_buffer(self.q_norm, 'gain', self.q_norm.weight + 1.0)
         refresh_buffer(self.kv_norm, 'gain', self.kv_norm.weight + 1.0)
+        self.mla_projection.prepare_weights(self._projection_weights())
 
     def prepare_key_projection(self):
         """Extract the K-only projection for new decode rows; preserve captured
@@ -530,6 +547,10 @@ class NCPLayer(nn.Module):
     def prepare_norm_gains(self):
         for norm in (self.input_norm, self.self_attn_output_norm, self.post_norm, self.mlp_output_norm):
             refresh_buffer(norm, 'gain', norm.weight + 1.0)
+        self.residual_mlp.prepare_weights(
+            self.self_attn_output_norm.effective_gain(),
+            self.post_norm.effective_gain(),
+            self.mlp_output_norm.effective_gain())
 
     def decode_input_norm(self):
         return SelfMuddInputNorm(self.input_norm.effective_gain(),
