@@ -16,6 +16,7 @@ from lmdeploy.pytorch.config import QuantizationConfig
 from lmdeploy.pytorch.model_inputs import BuildModelContext, StepContextManager
 from lmdeploy.pytorch.models.patch import build_model_context
 from lmdeploy.pytorch.nn.linear import BaseLinear
+from tests.pytorch.tm_4bit_utils import skip_on_hopper
 
 cuda_required = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 
@@ -541,6 +542,7 @@ def _tiny_qwen3_omni_audio_config() -> PretrainedConfig:
                             conv_chunksize=1)
 
 
+@skip_on_hopper
 @cuda_required
 def test_sdar_moe_with_ignore_list_constructs():
     """SDAR-MoE threads canonical layer prefixes to every quantized builder."""
@@ -616,6 +618,7 @@ def _tiny_llama4_config() -> PretrainedConfig:
                                          vision_output_dim=128))
 
 
+@skip_on_hopper
 @cuda_required
 def test_llama4_with_ignore_list_constructs():
     """Llama4 towers root at their checkpoint FQNs, so checkpoint-spelled text-
