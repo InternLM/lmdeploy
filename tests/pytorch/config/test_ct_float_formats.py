@@ -287,6 +287,17 @@ class TestParse:
         assert (bits, group_size, ct_format) == (4, 128, 'pack-quantized')
         assert ignored == []
 
+    def test_modules_to_not_convert_spelling_rejected(self):
+        """D7-7 + review #5215: `modules_to_not_convert` is AWQ/GPTQ-only
+        spelling.
+
+        The CT parser must reject it loudly — silently ignoring the key drops the exclusions, quantizes the dense
+        modules, and fails later with a misleading KeyError at weight loading.
+        """
+        config = dict(_PACK_QUANTIZED_CONFIG, modules_to_not_convert=['model.layers.0.self_attn'])
+        with pytest.raises(ValueError, match='`modules_to_not_convert`'):
+            _parse_compressed_tensors_config(config)
+
     def test_unknown_format_rejected(self):
         config = dict(_NVFP4_CONFIG, format='mystery')
         with pytest.raises(ValueError, match='Unsupported compressed-tensors `format`'):

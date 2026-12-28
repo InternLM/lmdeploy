@@ -18,7 +18,7 @@ from lmdeploy.vl.constants import Modality
 
 def add_language_root_rules(quant_config: QuantizationConfig, root: str,
                             replacement: str = '') -> QuantizationConfig:
-    """Append re-rooted spellings of every ignore rule.
+    r"""Append re-rooted spellings of every ignore rule.
 
     Wrapper checkpoints (InternVL / LLaVA / Gemma3-VL / ...) prefix the text
     tower with a root such as `language_model.` while the inner language
@@ -26,7 +26,9 @@ def add_language_root_rules(quant_config: QuantizationConfig, root: str,
     written in checkpoint spelling can never match. Each rule that starts
     with ``root`` is re-registered as ``replacement + rule[len(root):]``
     (bare stripping when ``replacement`` is empty), so both spellings are
-    known and the inner builder's spelling always matches.
+    known and the inner builder's spelling always matches. A `re:` rule
+    body may also spell the root as a non-capturing group wrapping exactly
+    it (`(?:language_model\.)`); that equivalent spelling reroots too.
     """
     if quant_config is None:
         return quant_config
@@ -36,21 +38,33 @@ def add_language_root_rules(quant_config: QuantizationConfig, root: str,
     stripped = []
     escaped_root = re.escape(root)
     escaped_replacement = re.escape(replacement)
+    # Equivalent spellings of the root prefix inside a `re:` rule body: the
+    # bare or escaped root, or a non-capturing group wrapping exactly that
+    # root (`(?:language_model\.)`). Classifying by a literal startswith
+    # missed the group spelling, so no rerooted variant was registered and
+    # the rerooted modules fell to the AWQ route (review of #5215).
+    root_prefix = re.compile(
+        rf'(?:\(\?:{re.escape(escaped_root)}\)'
+        rf'|\(\?:{re.escape(root)}\)'
+        rf'|{re.escape(escaped_root)}'
+        rf'|{re.escape(root)})')
     for rule in ignored:
         if rule.startswith('re:'):
             body = rule[3:]
             anchor = '^' if body.startswith('^') else ''
             if anchor:
                 body = body[1:]
-            if body.startswith(escaped_root):
-                suffix = body[len(escaped_root):]
-            elif body.startswith(root):
-                suffix = body[len(root):]
-            else:
+            m = root_prefix.match(body)
+            if m is None:
+                continue
+            suffix = body[m.end():]
+            if suffix.startswith('?'):
+                # `(?:root)?` already matches both spellings: no variant.
                 continue
             if not (escaped_replacement or suffix):
                 continue
             stripped.append(f're:{anchor}{escaped_replacement}{suffix}')
+            continue
         elif rule.startswith(root):
             rerooted = replacement + rule[len(root):]
             if rerooted:

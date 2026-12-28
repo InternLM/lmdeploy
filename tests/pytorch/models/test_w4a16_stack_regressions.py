@@ -736,6 +736,29 @@ def test_add_language_root_rules_and_update_quant_config_gptq_and_up_proj():
     assert 'model.layers.1.mlp.experts' in updated_awq.ignored_layers
 
 
+def test_add_language_root_rules_recognizes_equivalent_regex_spelling():
+    """Review #5215: a non-capturing group wrapping exactly the root
+    (`re:^(?:language_model\\.)model...`) is a semantically equivalent spelling
+    of the literal root.
+
+    Classifying by a literal startswith missed it, so no rerooted variant was registered and the rerooted modules fell
+    to the AWQ route. The optional-group spelling already matches both sides and must not gain a variant; bare
+    (unrooted) rules stay untouched.
+    """
+    from lmdeploy.pytorch.models.utils.model import add_language_root_rules
+
+    qc = SimpleNamespace(ignored_layers=[
+        r're:^(?:language_model\.)model\.layers\.0\.mlp\.down_proj',
+        r're:^(?:language_model\.)?model\.layers\.1\.mlp$',
+        r're:^model\.layers\.2\.mlp$',
+    ])
+    add_language_root_rules(qc, 'language_model.')
+    assert r're:^model\.layers\.0\.mlp\.down_proj' in qc.ignored_layers
+    # Optional-root and bare rules gain no variants: 3 inputs + 1 variant.
+    assert len(qc.ignored_layers) == 4
+    assert r're:^model\.layers\.1\.mlp$' not in qc.ignored_layers
+
+
 @pytest.mark.parametrize('is_decoding', [True, False])
 def test_deepseek_v2_forward_yield_reshapes_3d_shared_states(is_decoding):
     from lmdeploy.pytorch.models.deepseek_v2 import DeepseekV2DecoderLayer
