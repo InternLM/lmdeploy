@@ -673,10 +673,13 @@ def _extract_ue8m0_codes(scales: torch.Tensor, expected_rows: int, expected_cols
         if raw.shape == (expected_rows * GROUP, expected_cols):
             expanded = raw.view(expected_rows, GROUP, expected_cols)
             blocks = expanded[:, 0]
-            if not bool(torch.equal(expanded, blocks.unsqueeze(1).expand_as(expanded))):
+            valid = (expanded == blocks.unsqueeze(1)).all()
+            if blocks.numel() > 0:
+                valid = valid & (blocks.max() <= MAX_SCALE_CODE)
+            if not bool(valid.item()):
                 return None
-            raw = blocks
-        elif raw.shape != (expected_rows, expected_cols):
+            return blocks.contiguous()
+        if raw.shape != (expected_rows, expected_cols):
             return None
         if raw.numel() > 0 and int(raw.max().item()) > MAX_SCALE_CODE:
             return None
@@ -788,16 +791,14 @@ def pack_wo_a_mxfp8(
     ):
         return None
 
-    packed_ws = []
-    packed_ss = []
-    for gi in range(g):
-        res = pack_mxfp8_weight(w_3d[gi], s_3d[gi])
-        if res is None:
-            return None
-        packed_ws.append(res[0])
-        packed_ss.append(res[1])
-    pw = torch.stack(packed_ws, dim=0).contiguous()
-    ps = torch.stack(packed_ss, dim=0).contiguous()
+    # Validate and pack all groups in one batched call to avoid per-group host syncs.
+    w_2d = w_3d.contiguous().view(g * r, k)
+    s_2d = s_3d.contiguous().view(g * s_3d.shape[1], s_3d.shape[2])
+    res = pack_mxfp8_weight(w_2d, s_2d)
+    if res is None:
+        return None
+    pw = res[0].view(g, r // TILE_ROWS, k // GROUP, BLOCK_BYTES).contiguous()
+    ps = res[1].view(g, r // GROUP, k // GROUP).contiguous()
     if pw.is_cuda and not torch.cuda.is_current_stream_capturing():
         warmup_wo_a_fp8_bmm(pw)
     return pw, ps

@@ -15,6 +15,23 @@ from .base import LinearBase
 from .utils import QKVMixin, check_qkv_split_layout
 
 
+def _decode_scale_to_fp32(tensor: torch.Tensor, scale_fmt: str | None) -> torch.Tensor:
+    """Decode an FP32, E8M0, or uint8 UE8M0 scale tensor to float32."""
+    e8m0_dtype = getattr(torch, 'float8_e8m0fnu', None)
+    if e8m0_dtype is not None and tensor.dtype == e8m0_dtype:
+        return tensor.float()
+    if scale_fmt == 'ue8m0' and tensor.dtype == torch.uint8:
+        codes = tensor.to(torch.int32)
+        # E8M0: 0 -> 2^-127 (fp32 subnormal 0x00400000), 1..254 -> 2^(code-127), 255 -> NaN.
+        bits = torch.where(
+            codes == 255,
+            torch.full_like(codes, 0x7FC00000),
+            torch.where(codes == 0, torch.full_like(codes, 0x00400000), codes << 23),
+        )
+        return bits.view(torch.float32)
+    return tensor.to(torch.float32)
+
+
 class BlockedF8Linear(LinearBase):
     """Blocked f8 linear."""
 
@@ -132,8 +149,8 @@ class BlockedF8Linear(LinearBase):
 
     def weight_loader(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor):
         """Weight loader."""
-        if loaded_weight.dtype == torch.float8_e8m0fnu and param.dtype == torch.float32:
-            loaded_weight = loaded_weight.float()
+        if param.dtype == torch.float32 and loaded_weight.dtype != self.fp8_dtype:
+            loaded_weight = _decode_scale_to_fp32(loaded_weight, self.scale_fmt)
         if not self.is_tp:
             return default_weight_loader(param, loaded_weight)
 
@@ -330,7 +347,7 @@ class MergedBlockedF8Linear(BlockedF8Linear):
         """Weight loader."""
         param_w, loaded_weight = self._checkpoint_slices(param, loaded_weight, shard_id)
         if param is self.weight_scale_inv:
-            loaded_weight = loaded_weight.to(torch.float32)
+            loaded_weight = _decode_scale_to_fp32(loaded_weight, self.scale_fmt)
         param_w.copy_(loaded_weight)
 
     def weight_loader_with_quant(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor, shard_id: Any):
@@ -420,7 +437,7 @@ class QKVBlockedF8Linear(MergedBlockedF8Linear, QKVMixin):
         sec_len = num_head * head_dim
         all_out_features = self.all_out_features
         if param._weight_type == 'scales':
-            loaded_weight = loaded_weight.to(torch.float32)
+            loaded_weight = _decode_scale_to_fp32(loaded_weight, self.scale_fmt)
             all_out_features = [sec // self.block_size for sec in all_out_features]
             sec_len = sec_len // self.block_size
 

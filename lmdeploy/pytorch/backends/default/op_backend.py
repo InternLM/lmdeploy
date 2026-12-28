@@ -37,7 +37,7 @@ class DefaultOpsBackend(OpsBackend):
 
         if isinstance(spec, V41AttentionBuildSpec):
             from .v41_attention import DefaultV41AttentionImpl
-            return cast(ImplT, DefaultV41AttentionImpl(spec))
+            return cast(ImplT, DefaultV41AttentionImpl(spec, deterministic=enable_deterministic))
         if isinstance(spec, V41CompressorBuildSpec):
             from .v41_compressor import DefaultV41CompressorImpl
             return cast(ImplT, DefaultV41CompressorImpl())

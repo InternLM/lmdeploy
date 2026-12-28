@@ -119,6 +119,16 @@ def _option(cfg, name, default=None):
     return default if value is None else value
 
 
+def exact_swa_on_logprobs(cfg) -> bool:
+    """Resolve generation-logprob protection without changing the default
+    replay policy."""
+    transfer = getattr(cfg, 'kv_transfer_config', None)
+    extra = getattr(transfer, 'kv_connector_extra_config', None) or {}
+    return bool(getattr(cfg, 'swa_exact_on_logprobs', False) or getattr(cfg, 'rl_weight_versioning', False)
+                or extra.get('swa_exact_on_logprobs') or extra.get('rl_weight_versioning')
+                or envs.env_to_bool('LMDEPLOY_V41_EXACT_SWA_ON_LOGPROBS'))
+
+
 def _policy(cfg, force_exact):
     """Resolve and validate the SWA recovery policy respecting exact-mode
     flags."""
@@ -148,6 +158,7 @@ def update_cache_config(cache_config, *, state_specs=None, force_exact=False, ho
         logger.warning('DeepSeek-V4.1 sliding_window=%s requires exact state checkpoints. Disabling bounded replay.',
                        sliding_window)
         policy = 'exact'
+    cfg.swa_exact_on_logprobs = exact_swa_on_logprobs(cfg)
     cfg.swa_window_size = sliding_window
     exact = policy == 'exact'
     cfg.swa_alignment = V41_SWA_ALIGNMENT

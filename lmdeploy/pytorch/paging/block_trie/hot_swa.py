@@ -20,9 +20,21 @@ def max_hit_tokens(length: int, policy: str, lookahead: int = 0) -> int:
     return max(0, length - max(lookahead, tail)) // alignment * alignment
 
 
-def requires_exact(seq, allow_approx=False) -> bool:
-    """Return whether a sequence requires exact SWA restoration without
-    replay."""
+def requires_exact(seq, allow_approx=False, config=None) -> bool:
+    """Resolve request policy for both cache matching and host prefill
+    metadata."""
+    if config is None:
+        # These callers only have the sequence, before any trie match.
+        lifecycle = getattr(getattr(seq, 'state', None), 'lifecycle', None)
+        checkpoints = getattr(lifecycle, '_state_checkpoints', None)
+        config = getattr(checkpoints, 'swa_config', None) or getattr(seq, 'cache_config', None)
+    if getattr(config, 'swa_recovery_policy', None) == 'exact':
+        return True
+    sampling = getattr(seq, 'sampling_param', seq)
+    if getattr(sampling, 'num_logprobs', -1) >= 0:
+        from lmdeploy.pytorch.configurations.deepseek_v41 import exact_swa_on_logprobs
+        if exact_swa_on_logprobs(config) or exact_swa_on_logprobs(seq):
+            return True
     return not allow_approx and (
         getattr(seq, 'return_routed_experts', False) or getattr(seq, 'logprob_start_pos', -1) >= 0
         or getattr(seq, 'return_ce_loss', False) or getattr(seq, 'return_logits', False)
@@ -32,15 +44,16 @@ def requires_exact(seq, allow_approx=False) -> bool:
 def bounded_store_step(seq, config, candidate: int) -> int:
     """Find a remote hit with safe media boundaries at both KV end and replay
     start."""
-    if (config.encoder_swa_bounded_replay == 'off'
-            or requires_exact(seq, config.swa_allow_approx_in_exact)):
+    if ((getattr(seq, 'num_history_ids', 0) > 0 and getattr(seq, 'logical_state', -1) >= 0)
+            or config.encoder_swa_bounded_replay == 'off'
+            or requires_exact(seq, config.swa_allow_approx_in_exact, config)):
         return 0
     swa_align = getattr(config, 'swa_alignment', 0) or V41_SWA_ALIGNMENT
     align = math.lcm(config.lookup_alignment, swa_align)
     limit = max_hit_tokens(seq.num_valid_ids, config.swa_recovery_policy, config.prefix_cache_token_lookahead)
     end = seq.clamp_prefix_cache_match_step(min(candidate, limit), block_size=align)
     while end >= align:
-        if seq.is_prefix_cache_boundary_safe(end - align):
+        if seq.is_prefix_cache_boundary_safe(end - swa_align):
             return end
         end = seq.clamp_prefix_cache_match_step(end - align, block_size=align)
     return 0

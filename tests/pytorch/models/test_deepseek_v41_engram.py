@@ -1579,10 +1579,14 @@ def test_engram_online_update_frozen_and_trainable(tmp_path, monkeypatch):
         assert torch.equal(out_f32[:255], ref[:255])
         assert torch.isnan(out_f32[255]).all()
 
-    # Sleep(2) must hard-close the mutated handle instead of parking it; fresh rebuild sees orig checkpoint bytes.
+    # Sleep(2) must preserve the online-mutated CPU /dev/shm backing so wakeup does not clobber RL updates;
+    # on_release() hard-closes it so a fresh checkpoint reload sees original checkpoint bytes.
     mod_cpu.on_sleep(2)
-    assert raw_mm.closed
+    assert not raw_mm.closed
     assert orig_cache_key not in _PERSISTENT_CPU_SHM_CACHE
+    assert mod_cpu.store.is_loaded and torch.equal(mod_cpu.store.weight, new_w_u8)
+    mod_cpu.on_release()
+    assert raw_mm.closed
     mod_rebuilt = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, dev, placement='cpu')
     mod_rebuilt.load_embed_from_source(str(tmp_path), device=dev, shm_dir=str(shm_dir), chunk_bytes=512)
     assert torch.equal(mod_rebuilt.store.weight, orig_w_u8)
@@ -1933,9 +1937,12 @@ def _two_rank_dp_and_consensus_worker(rank: int, rendezvous: str, ckpt_dir: str,
             saw_r0_w = bool((mod.store.weight == 0x38).all())
             saw_r0_s = bool((mod.store.scale == 127).all())
             evicted = len(_PERSISTENT_CPU_SHM_CACHE) == 0
-            # Sleep(2) must close mutated handle rather than parking it.
+            # Sleep(2) preserves the online-mutated shared mapping; on_release() hard-closes it.
             mod.on_sleep(2)
-            closed_ok = raw_mm.closed and len(_PERSISTENT_CPU_SHM_CACHE) == 0
+            kept_ok = (not raw_mm.closed and len(_PERSISTENT_CPU_SHM_CACHE) == 0
+                       and mod.store.is_loaded and bool((mod.store.weight == 0x38).all()))
+            mod.on_release()
+            closed_ok = kept_ok and raw_mm.closed and len(_PERSISTENT_CPU_SHM_CACHE) == 0
             dist.barrier()
             out_q.put({
                 'rank': rank,
@@ -2643,7 +2650,7 @@ def test_cumem_parking_dma_uva_and_online_update(tmp_path, monkeypatch):
         assert handle._cache_key is None and handle.uva_weight.data_ptr() == ptr
         assert (mod.store.lookup_local(ids, force_uva=True) == 1).all()
         mod.on_sleep(2)
-        assert not handle.is_alive
+        assert handle.is_alive and mod.store.is_loaded
     finally:
         mod.on_release()
     assert not handle.is_alive

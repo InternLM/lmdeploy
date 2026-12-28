@@ -64,7 +64,14 @@ class DefaultV41CompressorImpl(V41CompressorImpl):
                     write_cache_row(fp8_cache, page, row, x)
                 if kv_cache is not None:
                     if kv_scale_cache is not None:
-                        scale = (x.abs().amax().clamp_min(1e-4) / 448).log2().ceil().exp2()
-                        kv_scale_cache[page, row] = scale
-                        x = (x / scale).clamp(-448, 448)
+                        num_groups = kv_scale_cache.size(-1) if kv_scale_cache.ndim >= 3 else 1
+                        if num_groups > 1 and x.numel() % num_groups == 0:
+                            grouped = x.view(num_groups, -1)
+                            scale = (grouped.abs().amax(dim=-1).clamp_min(1e-4) / 448).log2().ceil().exp2()
+                            kv_scale_cache[page, row] = scale
+                            x = (grouped / scale[:, None]).clamp(-448, 448).reshape_as(x)
+                        else:
+                            scale = (x.abs().amax().clamp_min(1e-4) / 448).log2().ceil().exp2()
+                            kv_scale_cache[page, row] = scale
+                            x = (x / scale).clamp(-448, 448)
                     kv_cache[page, row].copy_(x)

@@ -25,6 +25,7 @@ evaluates parameter and ``@cute.struct`` annotations at decoration time.
 
 import ctypes
 import math
+import threading
 from functools import cache
 
 import torch
@@ -1006,52 +1007,75 @@ if _HAS_CUTE:
         """Direct C-API launcher bypassing per-call CuTe DSL Python arg
         marshalling."""
 
-        def __init__(self, compiled, args_cls):
-            exe = compiled.to(None)
+        def __init__(self, compiled, args_cls, device_index: int):
+            with torch.cuda.device(device_index):
+                exe = compiled.to(None)
             capi = getattr(exe, 'capi_func', None)
             if capi is None:
                 raise AttributeError('JitExecutor missing capi_func')
             has_res = bool(getattr(exe, '_has_cuda_result', False))
-            kptrs = getattr(exe, '_kernel_ptrs', None)
-            extra = (1 if has_res else 0) + (len(kptrs) if kptrs else 0)
-            n = len(args_cls._fields_)
+            kptrs = tuple(getattr(exe, '_kernel_ptrs', None) or ())
             self.exe = exe
             self.capi = capi
             self.has_res = has_res
-            self.args = args_cls()
-            self.cuda_res = ctypes.c_int32(0)
-            packed = (ctypes.c_void_p * (n + extra))()
-            base = ctypes.addressof(self.args)
-            for i, (fname, _) in enumerate(args_cls._fields_):
-                packed[i] = base + getattr(args_cls, fname).offset
-            idx = n
-            if has_res:
-                packed[idx] = ctypes.addressof(self.cuda_res)
-                idx += 1
-            if kptrs:
-                for ptr in kptrs:
+            self.device_index = device_index
+            self._args_cls = args_cls
+            self._kptrs = kptrs
+            self._tls = threading.local()
+
+        def _get_slot(self):
+            slot = getattr(self._tls, 'slot', None)
+            if slot is None:
+                args_cls = self._args_cls
+                n = len(args_cls._fields_)
+                extra = (1 if self.has_res else 0) + len(self._kptrs)
+                args = args_cls()
+                cuda_res = ctypes.c_int32(0)
+                packed = (ctypes.c_void_p * (n + extra))()
+                base = ctypes.addressof(args)
+                for i, (fname, _) in enumerate(args_cls._fields_):
+                    packed[i] = base + getattr(args_cls, fname).offset
+                idx = n
+                if self.has_res:
+                    packed[idx] = ctypes.addressof(cuda_res)
+                    idx += 1
+                for ptr in self._kptrs:
                     packed[idx] = ptr
                     idx += 1
-            self.packed = packed
+                slot = (args, cuda_res, packed)
+                self._tls.slot = slot
+            return slot
+
+        @property
+        def args(self):
+            """Return the calling thread's dedicated ctypes argument struct."""
+            return self._get_slot()[0]
 
         def call(self) -> None:
+            """Launch the compiled kernel using the calling thread's bound
+            slot."""
+            _, cuda_res, packed = self._get_slot()
             if self.has_res:
-                self.cuda_res.value = 0
-            self.capi(self.packed)
-            if self.has_res and self.cuda_res.value != 0:
-                raise RuntimeError(f'v41_sparse_mla_cute CUDA launch failed with error code {self.cuda_res.value}')
+                cuda_res.value = 0
+            self.capi(packed)
+            if self.has_res and cuda_res.value != 0:
+                raise RuntimeError(f'v41_sparse_mla_cute CUDA launch failed with error code {cuda_res.value}')
 
     @cache
     def _partial_fast_launcher(device_index: int, has_compressed: bool, head_rows: int) -> _FastCuteLauncher | None:
         try:
-            return _FastCuteLauncher(_partial_kernel(device_index, has_compressed, head_rows), _PartialArgs)
+            return _FastCuteLauncher(
+                _partial_kernel(device_index, has_compressed, head_rows),
+                _PartialArgs,
+                device_index,
+            )
         except Exception:
             return None
 
     @cache
     def _merge_fast_launcher(device_index: int) -> _FastCuteLauncher | None:
         try:
-            return _FastCuteLauncher(_merge_kernel(device_index), _MergeArgs)
+            return _FastCuteLauncher(_merge_kernel(device_index), _MergeArgs, device_index)
         except Exception:
             return None
 

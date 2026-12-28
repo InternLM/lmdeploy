@@ -184,6 +184,9 @@ class BlockTrie:
             **({'attach_decode_checkpoint': self.attach_decode_checkpoint}
                if isinstance(checkpoint_state_manager, SSMStateManager) else {}),
         )
+        # Every sequence shares this lifecycle, even when local prefix caching
+        # is disabled. Keep request policy available to the inputs maker.
+        self._state_checkpoints.swa_config = self.swa_config
         self._kv_lifecycle = KVBlockLifecycle(self.allocator, self._state_checkpoints, self.hot_swa)
         self.stats = PrefixCacheStats()
         # Cumulative trie-owned KV leaves freed by eviction. Kept out of
@@ -643,13 +646,13 @@ class BlockTrie:
         seq.prefix_cache.match_start_step = seq.num_history_ids
         seq.prefix_cache.restore.clear()
         if self.hot_swa is not None:
-            self.hot_swa.release_restore(seq)
-            seq.prefix_cache.swa_kv_floor = seq.prefix_cache.swa_write_floor = 0
-            seq.prefix_cache.swa_decoder_start = 0
             if seq.num_history_ids > 0:
                 # Continuing a live session already owns its ring and block table.
                 return
-            if requires_exact(seq, self.swa_config.swa_allow_approx_in_exact):
+            self.hot_swa.release_restore(seq)
+            seq.prefix_cache.swa_kv_floor = seq.prefix_cache.swa_write_floor = 0
+            seq.prefix_cache.swa_decoder_start = 0
+            if requires_exact(seq, self.swa_config.swa_allow_approx_in_exact, self.swa_config):
                 # Bounded storage has no complete decoder checkpoint.
                 self._record_match_stats(seq, seq.num_all_ids - seq.num_history_ids)
                 return

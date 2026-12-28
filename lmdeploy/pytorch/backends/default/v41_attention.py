@@ -52,10 +52,11 @@ def _read_cache_row(cache, page, row):
 class DefaultV41AttentionImpl(V41AttentionImpl):
     """Reference PyTorch implementation of V4.1 Sparse MLA and SWA
     attention."""
-    def __init__(self, spec: V41AttentionBuildSpec):
+    def __init__(self, spec: V41AttentionBuildSpec, *, deterministic: bool = False):
         self.scale = spec.scale
         self.window_size = spec.window_size
         self.compress_ratio = spec.compress_ratio
+        self.deterministic = bool(spec.deterministic or deterministic)
 
     def pack_window_tokens_fp8(self, kv_tokens, window_state_fp8_cache, slot, positions, *,
                                dst2_cache=None, slot2=None, positions2=None):
@@ -89,10 +90,16 @@ class DefaultV41AttentionImpl(V41AttentionImpl):
         kv = kv.reshape(-1, q.size(-1))
         result = torch.zeros_like(query)
         ring = window_state_fp8.size(1)
+        cu_q_seqlens = meta.cu_q_seqlens
+        if cu_q_seqlens is None:
+            if meta.q_seqlens is not None:
+                cu_q_seqlens = torch.nn.functional.pad(meta.q_seqlens.cumsum(0, dtype=torch.int64), (1, 0))
+            else:
+                cu_q_seqlens = torch.arange(len(slot) + 1, dtype=torch.int64, device=slot.device)
         for b, page in enumerate(slot.tolist()):
             if page < 0:
                 continue
-            start, end = meta.cu_q_seqlens[b:b + 2].tolist()
+            start, end = cu_q_seqlens[b:b + 2].tolist()
             base = int(meta.kv_seqlens[b]) - (end - start)
             floor = int(meta.kv_floor[b]) if meta.kv_floor is not None else 0
             for i in range(start, end):
@@ -100,12 +107,26 @@ class DefaultV41AttentionImpl(V41AttentionImpl):
                 first = max(floor, base + stop - start - self.window_size)
                 rows = [_read_cache_row(window_state_fp8, page, j % ring) for j in range(first, base)]
                 rows.extend(kv[max(start, start + first - base):stop].float().unbind())
-                if index_out is not None and self.compress_ratio:
+                if (self.compress_ratio and compressed_kv_cache is not None
+                        and meta.block_offsets is not None and meta.block_offsets.size(1) > 0):
                     width = meta.block_size // self.compress_ratio
-                    count = int(index_out.topk_length[i])
-                    for idx in index_out.indices_in_kvcache[i].flatten()[:count].tolist():
-                        if idx >= 0:
-                            block = int(meta.block_offsets[b, idx // width])
+                    max_comp = meta.block_offsets.size(1) * width
+                    if index_out is not None:
+                        count = int(index_out.topk_length[i])
+                        comp_ids = [idx for idx in index_out.indices_in_kvcache[i].flatten()[:count].tolist()
+                                    if idx >= 0]
+                    else:
+                        visible_raw = int(meta.kv_seqlens[b]) if meta.bidirectional else (base + stop - start)
+                        num_comp = min(
+                            max(visible_raw, 0) // self.compress_ratio,
+                            int(meta.kv_seqlens[b]) // self.compress_ratio,
+                            max_comp,
+                        )
+                        comp_ids = range(num_comp)
+                    for idx in comp_ids:
+                        block_idx = idx // width
+                        if 0 <= block_idx < meta.block_offsets.size(1):
+                            block = int(meta.block_offsets[b, block_idx])
                             if block >= 0:
                                 rows.append(_read_cache_row(compressed_kv_cache, block, idx % width))
                 if extra_kv_cache is not None:

@@ -318,7 +318,7 @@ class RayExecutor(ExecutorBase):
                 from lmdeploy.pytorch.backends.cuda.comm.policy import requires_cuda_peer_visibility
 
                 self._needs_symm_mem_device_setup = requires_cuda_peer_visibility(
-                    dist_config, backend_config.moe_backend)
+                    dist_config, backend_config.moe_backend, model_config=self.model_config)
                 if self._needs_symm_mem_device_setup:
                     self._cuda_peer_devices = os.environ.get(_envs.CUDA_PEER_DEVICES_ENV)
             logger.info('Init ray cluster.')

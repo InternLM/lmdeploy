@@ -558,11 +558,12 @@ def _validate_no_image_sp_tokens(msg: dict[str, Any]) -> None:
             f"Message content contains image special token '{IMAGE_PLACEHOLDER}'. "
             'Images should be provided as image content blocks.'
         )
-    reasoning_content = msg.get('reasoning_content')
-    if isinstance(reasoning_content, str) and IMAGE_PLACEHOLDER in reasoning_content:
-        raise ValueError(
-            f"reasoning_content contains image special token '{IMAGE_PLACEHOLDER}'"
-        )
+    for key in ('reasoning_content', 'reasoning'):
+        reasoning_content = msg.get(key)
+        if isinstance(reasoning_content, str) and IMAGE_PLACEHOLDER in reasoning_content:
+            raise ValueError(
+                f"{key} contains image special token '{IMAGE_PLACEHOLDER}'"
+            )
 
 
 def process_image_messages(
@@ -805,7 +806,9 @@ def render_message(
     response_format = msg.get('response_format')
     tool_calls = msg.get('tool_calls')
     reasoning_content = msg.get('reasoning_content')
-    wo_eos = msg.get('wo_eos', False)
+    if reasoning_content is None:
+        reasoning_content = msg.get('reasoning')
+    wo_eos = msg['prefix'] if 'prefix' in msg else msg.get('wo_eos', False)
 
     if tools:
         tools = tools_from_openai_format(tools)
@@ -892,10 +895,18 @@ def render_message(
         rc = _assistant_content(reasoning_content or '')
 
         prev_has_task = index - 1 >= 0 and messages[index - 1].get('task') is not None
+        open_reasoning_prefix = (
+            wo_eos
+            and index == len(messages) - 1
+            and not summary_content
+            and not tc_content
+        )
 
         if thinking_mode == 'thinking' and not prev_has_task:
             if not drop_thinking or index > last_user_idx:
-                thinking_part = _format_prompt(thinking_template, reasoning_content=rc) + _special(thinking_end_token)
+                thinking_part = _format_prompt(thinking_template, reasoning_content=rc)
+                if not open_reasoning_prefix:
+                    thinking_part += _special(thinking_end_token)
             else:
                 thinking_part = ''
 
@@ -963,6 +974,7 @@ def _drop_thinking_messages(messages: list[dict[str, Any]]) -> list[dict[str, An
         elif role == 'assistant':
             msg = copy.copy(msg)
             msg.pop('reasoning_content', None)
+            msg.pop('reasoning', None)
             result.append(msg)
 
     return result

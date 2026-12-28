@@ -28,6 +28,7 @@ from lmdeploy.pytorch.backends.rotary_embedding import RopeType, YarnParameters
 from lmdeploy.pytorch.backends.v41_engram import V41EngramOpsBuildSpec
 from lmdeploy.pytorch.config import TPMode
 from lmdeploy.pytorch.configurations.deepseek_v41 import (
+    exact_swa_on_logprobs,
     get_v41_compress_ratios,
     get_v41_index_source_layer_ids,
     get_v41_kv_source_layer_ids,
@@ -298,6 +299,18 @@ def _has_tokenizer_json(model_path: str | None) -> bool:
     return os.path.isfile(os.path.join(model_path, 'tokenizer.json'))
 
 
+def _local_expert_id(experts, eid: int) -> int | None:
+    """Use the same contiguous EP interval as the packed weight loader."""
+    owns = getattr(experts, 'owns_expert', None)
+    if callable(owns):
+        if not owns(eid):
+            return None
+    elif getattr(experts, 'ep_size', 1) > 1:
+        if not 0 <= eid - experts.expert_offset < experts.gate_up.num_local_experts:
+            return None
+    return eid - getattr(experts, 'expert_offset', 0)
+
+
 def _local_update_key(model, name: str) -> str | None:
     """Normalize a rank-local EP shard for manifest comparison.
 
@@ -309,10 +322,10 @@ def _local_update_key(model, name: str) -> str | None:
         return name
     layer = model.layers[int(name.split('.')[1])]
     experts = layer.ffn.experts
-    if experts.ep_size <= 1:
+    if getattr(experts, 'ep_size', 1) <= 1:
         return name
-    local_id = int(match.group(1)) - experts.expert_offset
-    if not 0 <= local_id < experts.gate_up.num_local_experts:
+    local_id = _local_expert_id(experts, int(match.group(1)))
+    if local_id is None:
         return None
     return name[:match.start(1)] + str(local_id) + name[match.end(1):]
 
@@ -1144,12 +1157,12 @@ class _V41ReplayBucket(NamedTuple):
                     raise ValueError(f'Incomplete replay page table for {name}')
                 dst[:src.size(0), :live_pages].copy_(src[:, :live_pages])
                 if live_pages < pages:
-                    dst[:, live_pages:].zero_()
+                    dst[:, live_pages:].fill_(-1)
                 if self.dummy:
                     # Flatten loads compressed KV even for a negative slot. Only
                     # the first page is used (pad <= 63). Read an initialized
                     # page of the live sequence, never arbitrary physical page 0.
-                    dst[src.size(0):].zero_()
+                    dst[src.size(0):].fill_(-1)
                     dst[src.size(0):, :1].copy_(src[:1, :1])
             elif name in ('cu_q_seqlens', 'r1_cu_k'):
                 dst = buffer(name, src, (bsz + 1,))
@@ -2844,6 +2857,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         self._replay_tail_graph_blacklist: set[tuple[Any, ...]] = set()
         # Tiny/alternate architectures still rely on eager warmup for their own kernels.
         self._replay_tail_graph_warmup = 0 if args.dim == 5120 and args.index_topk == 512 else 1
+        self._replay_tail_warmed = False
         self._prepare_replay_graphs = False
         self._replay_tail_graph_pool: Any = None
         self._replay_tail_cache_ptrs: tuple[int, ...] | None = None
@@ -2936,6 +2950,9 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                     and torch.cuda.is_available()):
                 torch.cuda.synchronize()
             self._retired_replay_pools.clear()
+        if getattr(self, '_replay_tail_warmed', False):
+            self._prepare_replay_graphs = True
+        self._replay_tail_warmed = False
         self._replay_tail_graphs.clear()
         self._replay_tail_graph_seen.clear()
         self._replay_tail_graph_blacklist.clear()
@@ -2982,6 +2999,11 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         for layer in self.layers:
             if self._expert_update_pending(layer.ffn.experts):
                 raise RuntimeError('V4.1 experts have an aborted or uncommitted weight update.')
+
+    def has_deferred_weight_repack(self) -> bool:
+        """Check for CPU-staged expert weights still waiting for a CUDA
+        repack."""
+        return any(getattr(layer.ffn.experts.impl, '_needs_repack', False) for layer in self.layers)
 
     def _are_weights_materialized(self) -> bool:
         """Return whether model weights are materialized on a non-meta device
@@ -3040,6 +3062,15 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                 torch.tensor([0, 2], dtype=torch.int32, device=dev),
                 torch.tensor([0], dtype=torch.int64, device=dev),
             )
+
+    def get_replay_tail_warmup_shape(self, cache_config):
+        """Request one dummy prefill after invalidating an active private graph
+        pool."""
+        if (not self._prepare_replay_graphs or self._replay_tail_warmed or not self._are_weights_materialized()
+                or not self._can_capture_replay_tail_cudagraph(num_tokens=192)):
+            return None
+        length = min(1536, self.args.max_position_embeddings, cache_config.max_prefill_token_num)
+        return (1, length) if length >= 1024 else None
 
     def get_extra_prefill_warmup_shapes(self, cache_config: Any = None) -> tuple[tuple[int, int], ...]:
         """Return ``(batch_size, max_q_seqlen)`` dummy prefill shapes to
@@ -3468,6 +3499,17 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                 buckets.append(b)
         return tuple({'cudagraph_block_bucket': b} for b in buckets)
 
+    def can_use_decode_cuda_graph(self, inputs: Any = None) -> bool:
+        """Check graph eligibility before the runner synchronizes padded TP
+        sizes."""
+        if not self._are_weights_materialized():
+            return False
+        for layer in self.layers:
+            engram = layer.engram
+            if engram is not None and engram.store.placement == 'cpu' and not engram.store.has_uva:
+                return False
+        return True
+
     def support_cuda_graph(
         self,
         input_ids: torch.Tensor,
@@ -3477,10 +3519,8 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         inputs_embeds: torch.Tensor | None = None,
         **kwargs,
     ) -> bool:
-        """Disable CUDA graphs outside text-only decode, before weight
-        materialization, or without CPU Engram UVA."""
-        if not self._are_weights_materialized():
-            return False
+        """Only graph text decode with materialized, graph-compatible
+        weights."""
         if (
             inputs_embeds is not None
             or kwargs.get('vision_items') is not None
@@ -3488,18 +3528,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         ):
             return False
         context = self.ctx_mgr.current_context()
-        if context is None or not context.global_is_decoding():
-            return False
-        for layer in self.layers:
-            engram = layer.engram
-            if (
-                engram is not None
-                and engram.store.is_loaded
-                and engram.store.placement == 'cpu'
-                and not engram.store.has_uva
-            ):
-                return False
-        return True
+        return context is not None and context.global_is_decoding() and self.can_use_decode_cuda_graph()
 
     def get_cudagraph_extra_key(self, **kwargs) -> tuple:
         """Key decode CUDA graphs by paged block-table bucket width."""
@@ -3988,12 +4017,15 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         if restore_plan is not None and len(restore_plan) >= 2 and restore_plan[1]:
             dst = torch.tensor(restore_plan[1], dtype=torch.long, device=slots.device)
             self._store_decoder_floors(dst, torch.full_like(dst, -1), cap)
-        if (
-            (not getattr(context, 'is_chunk', False) or getattr(context, 'is_first_chunk', False))
-            and slots.numel() == 1
-        ):
-            self._store_decoder_floors(slots, torch.full_like(slots, -1), cap)
-            return None
+        if not getattr(context, 'is_chunk', False) or getattr(context, 'is_first_chunk', False):
+            # These slots can belong to new requests even at nonzero prefix hits.
+            starts = getattr(context, 'swa_decoder_start', None)
+            if starts is None:
+                self._store_decoder_floors(slots, torch.full_like(slots, -1), cap)
+                return None
+            valid = (slots >= 0) & (slots < cap) & (starts > 0) & (starts <= meta.start_pos)
+            self._store_decoder_floors(slots, torch.where(valid, starts, -1), cap)
+            return torch.where(valid, starts.long(), 0)
         fresh = meta.start_pos == 0
         clear_idx = torch.where(fresh & (slots >= 0) & (slots < cap), slots, cap)
         table.index_copy_(0, clear_idx, torch.full_like(clear_idx, -1))
@@ -4011,14 +4043,19 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
     def _swa_modes(self, context, return_ce_loss=False):
         """Keep legacy contexts working while honoring the resolved engine
         policy."""
-        cfg = getattr(context, 'cache_config', None)
+        cfg = getattr(context, 'cache_config', None) or getattr(self, '_cache_config', None)
         decoder = getattr(cfg, 'decoder_swa_bounded_replay', None)
         encoder = getattr(cfg, 'encoder_swa_bounded_replay', None)
         override = getattr(cfg, 'swa_allow_approx_in_exact', envs.v41_allow_approx_replay_in_exact)
-        if getattr(cfg, 'swa_recovery_policy', None) == 'exact':
+        if getattr(cfg, 'swa_recovery_policy', None) == 'exact' or getattr(context, 'swa_force_exact', False):
+            return 'off', 'off'
+        sampling = getattr(context, 'sampling_inputs', None)
+        count = getattr(sampling, 'max_num_logprobs', getattr(context, 'max_num_logprobs', -1))
+        if (count >= 0 or getattr(context, 'num_logprobs', -1) >= 0) and (
+                exact_swa_on_logprobs(cfg) or exact_swa_on_logprobs(context)):
             return 'off', 'off'
         if not override and (self.enable_return_routed_experts or self._any_rank_return_routed_experts
-                             or self.enable_deterministic or getattr(context, 'swa_force_exact', False)
+                             or self.enable_deterministic
                              or getattr(context, 'return_routed_experts', False)
                              or getattr(context, 'require_all_logits', False)
                              or getattr(context, 'has_logits_indices', False)
@@ -4700,6 +4737,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             if input_ids is not None
             else (inputs_embeds.size(0) * inputs_embeds.size(1) if inputs_embeds is not None else 0)
         )
+        encoder_mode, decoder_mode = self._swa_modes(context, return_ce_loss)
         saved_ctx_input_ids = None
         if (
             context is not None
@@ -4714,6 +4752,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                 attn_metadata, context, window_size=self.args.window_size, slot=safe_state_ids,
                 ring_storage_capacity=ring_capacity,
                 total_tokens=num_tokens_chk if not context.is_decoding else None,
+                force_exact_swa=not context.is_decoding and encoder_mode == decoder_mode == 'off',
             )
         finally:
             if saved_ctx_input_ids is not None:
@@ -4977,7 +5016,6 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         if replay_plan is not None:
             replay_cut, replay_rows, replay_meta, replay_dp_updates = replay_plan
 
-        encoder_mode, decoder_mode = self._swa_modes(context, return_ce_loss)
         compact_kv = encoder_mode == 'compact' and v41_meta.write_floor is not None
         compact_tail = (decoder_mode == 'compact' and getattr(cache_cfg, 'decoder_swa_bounded_replay', None)
                         and (v41_meta.max_kv_seqlen or 0) > args.window_size)
@@ -5697,6 +5735,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                     primed.append((192 if q > 128 else q, target))
                     if q == 128:
                         result = output
+        self._replay_tail_warmed = True
         logger.info('V4.1 replay-tail graphs ready (Q, KV): %s', primed)
         return result
 
@@ -6426,6 +6465,27 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             return True
         return False
 
+    def retained_cpu_engram(self):
+        """Return CPU stores that survived level-2 sleep, including incomplete
+        updates."""
+        return {layer.layer_id: layer.engram.store for layer in self.layers
+                if layer.engram is not None and layer.engram.store.placement == 'cpu'
+                and layer.engram.store.weight is not None}
+
+    def restore_cpu_engram(self, stores) -> bool:
+        """Rebind retained mappings and report whether all layers are
+        populated."""
+        for lid, store in stores.items():
+            engram = self.layers[lid].engram
+            fresh = engram.store
+            if (fresh.placement != 'cpu' or fresh.weight is not None or fresh.head_dim != store.head_dim
+                    or fresh.num_embeddings != store.num_embeddings or fresh.block_size != store.block_size):
+                raise RuntimeError(f'Incompatible Engram store after level-2 rebuild at layer {lid}')
+            engram.store = store
+            if store.is_loaded:
+                self._loaded_external_keys.update(V41Engram.embed_tensor_names(lid))
+        return all(layer.engram is None or layer.engram.store.is_loaded for layer in self.layers)
+
     def load_external_weights(
         self,
         model_path: str,
@@ -6469,7 +6529,14 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         for layer in self.layers:
             if layer.engram is None or (only_layers is not None and layer.layer_id not in only_layers):
                 continue
+            store = layer.engram.store
             weight_name, scale_name = V41Engram.embed_tensor_names(layer.layer_id)
+            if store.is_loaded:
+                self._loaded_external_keys.update((weight_name, scale_name))
+                continue
+            # An incomplete online pair must fail validation, never fall back to stale bytes.
+            if getattr(store, '_mutated_online', False):
+                continue
             prefix = f'layers.{layer.layer_id}.engram.embed'
             layer.engram.load_embed_from_source(
                 model_path=resolved_path,
@@ -6559,7 +6626,10 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                 expected.add(f'{prefix}.ffn.shared_experts.{proj}.weight')
                 if quantized:
                     expected.add(f'{prefix}.ffn.shared_experts.{proj}.scale')
+            experts = self.layers[lid].ffn.experts
             for eid in range(args.n_routed_experts):
+                if _local_expert_id(experts, eid) is None:
+                    continue
                 for proj in ('w1', 'w2', 'w3'):
                     expected.add(f'{prefix}.ffn.experts.{eid}.{proj}.weight')
                     expected.add(f'{prefix}.ffn.experts.{eid}.{proj}.scale')
