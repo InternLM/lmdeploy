@@ -23,6 +23,7 @@ Note: Do NOT add ``from __future__ import annotations`` here; CuTe DSL
 evaluates parameter and ``@cute.struct`` annotations at decoration time.
 """
 
+import ctypes
 import math
 from functools import cache
 
@@ -950,6 +951,104 @@ if _HAS_CUTE:
     def _current_cu_stream(device_index: int) -> cuda.CUstream:
         return cuda.CUstream(torch.cuda.current_stream(device_index).cuda_stream)
 
+    class _PartialArgs(ctypes.Structure):
+        _fields_ = [
+            ('q', ctypes.c_uint64),
+            ('part', ctypes.c_uint64),
+            ('stats', ctypes.c_uint64),
+            ('sink', ctypes.c_uint64),
+            ('out', ctypes.c_uint64),
+            ('swa_cache', ctypes.c_int64),
+            ('swa_idx', ctypes.c_int64),
+            ('swa_l', ctypes.c_int64),
+            ('cmp_cache', ctypes.c_int64),
+            ('cmp_idx', ctypes.c_int64),
+            ('cmp_l', ctypes.c_int64),
+            ('tokens', ctypes.c_int32),
+            ('heads', ctypes.c_int32),
+            ('q_stride', ctypes.c_int32),
+            ('swa_idx_stride', ctypes.c_int32),
+            ('swa_cols', ctypes.c_int32),
+            ('cmp_idx_stride', ctypes.c_int32),
+            ('cmp_cols', ctypes.c_int32),
+            ('swa_bs', ctypes.c_int32),
+            ('swa_bb', ctypes.c_int64),
+            ('num_swa', ctypes.c_int32),
+            ('cmp_bs', ctypes.c_int32),
+            ('cmp_bb', ctypes.c_int64),
+            ('num_cmp', ctypes.c_int32),
+            ('splits', ctypes.c_int32),
+            ('cps', ctypes.c_int32),
+            ('scale', ctypes.c_float),
+            ('out_stride', ctypes.c_int32),
+            ('stream', ctypes.c_uint64),
+        ]
+
+    class _MergeArgs(ctypes.Structure):
+        _fields_ = [
+            ('part', ctypes.c_uint64),
+            ('stats', ctypes.c_uint64),
+            ('sink', ctypes.c_uint64),
+            ('out', ctypes.c_uint64),
+            ('tokens', ctypes.c_int32),
+            ('heads', ctypes.c_int32),
+            ('splits', ctypes.c_int32),
+            ('out_stride', ctypes.c_int32),
+            ('stream', ctypes.c_uint64),
+        ]
+
+    class _FastCuteLauncher:
+        """Direct C-API launcher bypassing per-call CuTe DSL Python arg marshalling."""
+
+        def __init__(self, compiled, args_cls):
+            exe = compiled.to(None)
+            capi = getattr(exe, 'capi_func', None)
+            if capi is None:
+                raise AttributeError('JitExecutor missing capi_func')
+            has_res = bool(getattr(exe, '_has_cuda_result', False))
+            kptrs = getattr(exe, '_kernel_ptrs', None)
+            extra = (1 if has_res else 0) + (len(kptrs) if kptrs else 0)
+            n = len(args_cls._fields_)
+            self.exe = exe
+            self.capi = capi
+            self.has_res = has_res
+            self.args = args_cls()
+            self.cuda_res = ctypes.c_int32(0)
+            packed = (ctypes.c_void_p * (n + extra))()
+            base = ctypes.addressof(self.args)
+            for i, (fname, _) in enumerate(args_cls._fields_):
+                packed[i] = base + getattr(args_cls, fname).offset
+            idx = n
+            if has_res:
+                packed[idx] = ctypes.addressof(self.cuda_res)
+                idx += 1
+            if kptrs:
+                for ptr in kptrs:
+                    packed[idx] = ptr
+                    idx += 1
+            self.packed = packed
+
+        def call(self) -> None:
+            if self.has_res:
+                self.cuda_res.value = 0
+            self.capi(self.packed)
+            if self.has_res and self.cuda_res.value != 0:
+                raise RuntimeError(f'v41_sparse_mla_cute CUDA launch failed with error code {self.cuda_res.value}')
+
+    @cache
+    def _partial_fast_launcher(device_index: int, has_compressed: bool, head_rows: int) -> _FastCuteLauncher | None:
+        try:
+            return _FastCuteLauncher(_partial_kernel(device_index, has_compressed, head_rows), _PartialArgs)
+        except Exception:
+            return None
+
+    @cache
+    def _merge_fast_launcher(device_index: int) -> _FastCuteLauncher | None:
+        try:
+            return _FastCuteLauncher(_merge_kernel(device_index), _MergeArgs)
+        except Exception:
+            return None
+
 
 @cache
 def _multiprocessors(device_index: int) -> int:
@@ -1033,7 +1132,9 @@ def warmup_v41_sparse_mla_cute(
     for hr in sorted(head_rows_set):
         for has_comp in has_compressed_options:
             _partial_kernel(dev_idx, bool(has_comp), hr)
+            _partial_fast_launcher(dev_idx, bool(has_comp), hr)
     _merge_kernel(dev_idx)
+    _merge_fast_launcher(dev_idx)
 
 
 def v41_sparse_mla_cute(
@@ -1218,51 +1319,102 @@ def v41_sparse_mla_cute(
     work = 0 if splits_eff == 1 else tokens * splits_eff * heads
     part = torch.empty((work, V41_MLA_DIM), dtype=torch.float32, device=device)
     stats = torch.empty((work, 2), dtype=torch.float32, device=device)
-    stream = _current_cu_stream(dev_idx)
+    stream_ptr = torch.cuda.current_stream(dev_idx).cuda_stream
+    scale_log2 = float(scale) * _LOG2E
 
-    _partial_kernel(dev_idx, has_compressed, head_rows)(
-        _tensor_ptr(BFloat16, q_3d, 16),
-        _tensor_ptr(Float32, part, 16),
-        _tensor_ptr(Float32, stats, 8),
-        _tensor_ptr(Float32, sink, 4),
-        _tensor_ptr(BFloat16, out_work, 4),
-        Int64(swa_cache_ptr),
-        Int64(swa_idx.data_ptr()),
-        Int64(swa_l.data_ptr()),
-        Int64(cmp_cache_ptr),
-        Int64(cmp_indices_ptr),
-        Int64(cmp_lens_ptr),
-        Int32(tokens),
-        Int32(heads),
-        Int32(q_3d.stride(0)),
-        Int32(swa_idx.stride(0)),
-        Int32(swa_cols),
-        Int32(cmp_indices_stride),
-        Int32(cmp_cols),
-        Int32(swa_block_size),
-        Int64(swa_block_bytes),
-        Int32(num_swa_slots),
-        Int32(cmp_block_size),
-        Int64(cmp_block_bytes),
-        Int32(num_comp_pages),
-        Int32(splits_eff),
-        Int32(chunks_per_split),
-        Float32(float(scale) * _LOG2E),
-        Int32(out_work.stride(0)),
-        stream,
-    )
-    if splits_eff > 1:
-        _merge_kernel(dev_idx)(
+    fast_partial = _partial_fast_launcher(dev_idx, has_compressed, head_rows)
+    if fast_partial is not None:
+        pa = fast_partial.args
+        pa.q = q_3d.data_ptr()
+        pa.part = part.data_ptr()
+        pa.stats = stats.data_ptr()
+        pa.sink = sink.data_ptr()
+        pa.out = out_work.data_ptr()
+        pa.swa_cache = swa_cache_ptr
+        pa.swa_idx = swa_idx.data_ptr()
+        pa.swa_l = swa_l.data_ptr()
+        pa.cmp_cache = cmp_cache_ptr
+        pa.cmp_idx = cmp_indices_ptr
+        pa.cmp_l = cmp_lens_ptr
+        pa.tokens = tokens
+        pa.heads = heads
+        pa.q_stride = q_3d.stride(0)
+        pa.swa_idx_stride = swa_idx.stride(0)
+        pa.swa_cols = swa_cols
+        pa.cmp_idx_stride = cmp_indices_stride
+        pa.cmp_cols = cmp_cols
+        pa.swa_bs = swa_block_size
+        pa.swa_bb = swa_block_bytes
+        pa.num_swa = num_swa_slots
+        pa.cmp_bs = cmp_block_size
+        pa.cmp_bb = cmp_block_bytes
+        pa.num_cmp = num_comp_pages
+        pa.splits = splits_eff
+        pa.cps = chunks_per_split
+        pa.scale = scale_log2
+        pa.out_stride = out_work.stride(0)
+        pa.stream = stream_ptr
+        fast_partial.call()
+    else:
+        stream = _current_cu_stream(dev_idx)
+        _partial_kernel(dev_idx, has_compressed, head_rows)(
+            _tensor_ptr(BFloat16, q_3d, 16),
             _tensor_ptr(Float32, part, 16),
             _tensor_ptr(Float32, stats, 8),
             _tensor_ptr(Float32, sink, 4),
-            _tensor_ptr(BFloat16, out_work, 8),
+            _tensor_ptr(BFloat16, out_work, 4),
+            Int64(swa_cache_ptr),
+            Int64(swa_idx.data_ptr()),
+            Int64(swa_l.data_ptr()),
+            Int64(cmp_cache_ptr),
+            Int64(cmp_indices_ptr),
+            Int64(cmp_lens_ptr),
             Int32(tokens),
             Int32(heads),
+            Int32(q_3d.stride(0)),
+            Int32(swa_idx.stride(0)),
+            Int32(swa_cols),
+            Int32(cmp_indices_stride),
+            Int32(cmp_cols),
+            Int32(swa_block_size),
+            Int64(swa_block_bytes),
+            Int32(num_swa_slots),
+            Int32(cmp_block_size),
+            Int64(cmp_block_bytes),
+            Int32(num_comp_pages),
             Int32(splits_eff),
+            Int32(chunks_per_split),
+            Float32(scale_log2),
             Int32(out_work.stride(0)),
             stream,
         )
+    if splits_eff > 1:
+        fast_merge = _merge_fast_launcher(dev_idx)
+        if fast_merge is not None:
+            ma = fast_merge.args
+            ma.part = part.data_ptr()
+            ma.stats = stats.data_ptr()
+            ma.sink = sink.data_ptr()
+            ma.out = out_work.data_ptr()
+            ma.tokens = tokens
+            ma.heads = heads
+            ma.splits = splits_eff
+            ma.out_stride = out_work.stride(0)
+            ma.stream = stream_ptr
+            fast_merge.call()
+        else:
+            stream = _current_cu_stream(dev_idx)
+            _merge_kernel(dev_idx)(
+                _tensor_ptr(Float32, part, 16),
+                _tensor_ptr(Float32, stats, 8),
+                _tensor_ptr(Float32, sink, 4),
+                _tensor_ptr(BFloat16, out_work, 8),
+                Int32(tokens),
+                Int32(heads),
+                Int32(splits_eff),
+                Int32(out_work.stride(0)),
+                stream,
+            )
 
     if out_needs_copyback:
         out_3d.copy_(out_work)
