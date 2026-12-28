@@ -425,27 +425,41 @@ class Sm90V41FP4MegaMoE:
         max_rows_ep: int | None = None,
         ctx: Any = None,
     ) -> int:
-        """Compute an EP-uniform ``num_tokens_for_block_m`` across all
-        ranks."""
-        # Under DP > 1, local_rows and local AV query widths can differ across ranks!
+        """Compute an EP-uniform ``num_tokens_for_block_m`` across all ranks.
+
+        ``deep_gemm_mega.fp8_fp4_mega_moe`` requires every EP rank to pass the
+        exact same ``num_tokens_for_block_m`` because it picks the
+        symmetric-ring TMA ``BLOCK_M``.
+        """
+        del local_rows
+        # Under DP > 1, local_rows, local query_len (speculative vs dummy), and
+        # graph-vs-eager fallback (e.g. ragged AV) can differ across ranks.
         if self.dp_size > 1:
             dp_meta = getattr(ctx, 'dp_meta', None) if ctx is not None else None
             dp_counts = getattr(dp_meta, 'dp_token_counts', None) if dp_meta is not None else None
             cg_max_tokens = getattr(ctx, '_cudagraph_max_tokens', None)
             cg_max_batches = getattr(ctx, '_cudagraph_max_batches', None)
-            if cg_max_tokens is not None or cg_max_batches is not None:
-                # Target, draft and non-speculative graphs can have different widths.
-                if self.adaptive_decode_block_m and ctx is not None and ctx.global_is_decoding():
-                    if cg_max_tokens is None:
-                        cg_max_tokens = int(cg_max_batches) * self.max_decode_width
-                    return max(1, min(self.capacity, int(cg_max_tokens)))
+            # During global decode or any CUDA-graph binding/capture, always
+            # use fixed self.capacity so full-graph ranks with varying
+            # query_len and eager-fallback ranks select the same BLOCK_M
+            # (matching lmdeploy/pytorch/backends/cuda/moe/mega_moe.py).
+            if (
+                (ctx is not None and ctx.global_is_decoding())
+                or cg_max_tokens is not None
+                or cg_max_batches is not None
+                or (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+            ):
                 return self.capacity
-            if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
-                return self.capacity
+            # On non-decode steps (global prefill / DP hybrid), CUDAGraphRunner
+            # never enters full CUDA graph on any rank and MegaMoE is an eager
+            # boundary under PCG, so all EP ranks see identical dp_token_counts.
             if (self.adaptive_block_m or self.adaptive_decode_block_m) and dp_counts:
-                return max(1, min(self.capacity, triton.cdiv(sum(dp_counts), len(dp_counts))))
+                total_ep_rows = sum(n * self.attn_tp if n < self.attn_tp else n for n in dp_counts)
+                return max(1, min(self.capacity, triton.cdiv(total_ep_rows, len(dp_counts) * self.attn_tp)))
             return self.capacity
-        # Under TP == EP (dp == 1), max_rows_ep (split or unsplit) is identical on all ranks.
+        # Under TP == EP (dp == 1), all ranks run identical inputs and graph/eager paths.
+        if ctx is not None and ctx.global_is_decoding() and not self.adaptive_decode_block_m:
+            return self.capacity
         if max_rows_ep is not None and max_rows_ep > 0:
             return max(1, min(self.capacity, int(max_rows_ep)))
         if total_rows is not None and total_rows > 0:
@@ -559,7 +573,10 @@ class Sm90V41FP4MegaMoE:
         if max_rows_ep is None:
             max_rows_ep = rows
             if self.dp_size > 1 and dp_counts:
-                max_rows_ep = max(dp_counts)
+                if self.attn_tp > 1:
+                    max_rows_ep = max(c if c < self.attn_tp else triton.cdiv(c, self.attn_tp) for c in dp_counts)
+                else:
+                    max_rows_ep = max(dp_counts)
             elif total_rows is not None:
                 max_rows_ep = max(rows, triton.cdiv(total_rows, self.ep_size))
 
@@ -604,8 +621,19 @@ class Sm90V41FP4MegaMoE:
                 i_slice = topk_ids[:0]
                 chunk_dummy = True
             if self.dp_size > 1 and dp_counts:
-                chunk_sum = sum(max(0, min(ws_limit, c - start)) for c in dp_counts)
-                chunk_hint = max(1, min(ws_limit, triton.cdiv(chunk_sum, len(dp_counts))))
+                if self.attn_tp > 1:
+                    chunk_sum = 0
+                    for c in dp_counts:
+                        if c < self.attn_tp:
+                            chunk_sum += max(0, min(ws_limit, c - start)) * self.attn_tp
+                        else:
+                            base, rem = divmod(c, self.attn_tp)
+                            chunk_sum += rem * max(0, min(ws_limit, base + 1 - start))
+                            chunk_sum += (self.attn_tp - rem) * max(0, min(ws_limit, base - start))
+                    chunk_hint = max(1, min(ws_limit, triton.cdiv(chunk_sum, len(dp_counts) * self.attn_tp)))
+                else:
+                    chunk_sum = sum(max(0, min(ws_limit, c - start)) for c in dp_counts)
+                    chunk_hint = max(1, min(ws_limit, triton.cdiv(chunk_sum, len(dp_counts))))
             else:
                 chunk_hint = max(1, min(ws_limit, max_rows_ep - start))
             chunk_out = runner._run_chunk(
@@ -746,7 +774,15 @@ class Sm90V41FP4MegaMoEImpl(FusedMoEV4FP4Impl):
 
     def mark_unrepacked(self, *, gate_up: bool = True, down: bool = True) -> None:
         """Mark gate/up or down expert weights as needing repacking before
-        execution."""
+        execution.
+
+        Clearing ``_needs_repack`` is intentional for the ``abort_weight_update``
+        poison contract (matching ``FusedMoEV4FP4.abort_weight_update``): untouched
+        layers never call this method and preserve any pending CPU-staged repack,
+        whereas dirty/aborted layers must drop deferred auto-repack so a subsequent
+        ``.cuda()`` in ``_apply()`` cannot silently repack half-written CPU weights
+        instead of requiring a full local-expert reload and ``update_weights()``.
+        """
         if gate_up:
             self._gate_up_repacked = False
         if down:
@@ -907,9 +943,9 @@ class Sm90V41FP4MegaMoEImpl(FusedMoEV4FP4Impl):
         l1_weights = (gate_up_weight, view_as_sm90_mega_sf(gate_up_scale))
         l2_weights = (down_weight, view_as_sm90_mega_sf(down_scale))
 
-        # For TP8+EP8 (dp==1, attn_tp==ep>1): split replicated tokens across attn_tp ranks,
-        # run MegaMoE across EP, then all-gather back to full token sequence.
-        if self.runner.dp_size == 1 and self.runner.attn_tp > 1:
+        # For attn_tp > 1 (e.g. TP8+EP8 or DP2+TP4+EP8): split replicated tokens across
+        # attn_tp peers, run MegaMoE across EP, then all-gather back to full token sequence.
+        if self.runner.attn_tp > 1:
             from lmdeploy.pytorch.backends.cuda.moe.ep_utils import gather_outputs_by_attn_tp, split_inputs_by_attn_tp
 
             total_rows = hidden_states.size(0)
@@ -933,8 +969,8 @@ class Sm90V41FP4MegaMoEImpl(FusedMoEV4FP4Impl):
                 topk_ids,
                 l1_weights,
                 l2_weights,
-                total_rows=total_rows,
-                max_rows_ep=ep_rows_hint,
+                total_rows=total_rows if self.runner.dp_size == 1 else None,
+                max_rows_ep=ep_rows_hint if self.runner.dp_size == 1 else None,
                 apply_valid_count=split_size is None,
             )
             return gather_outputs_by_attn_tp(out_local, split_size)

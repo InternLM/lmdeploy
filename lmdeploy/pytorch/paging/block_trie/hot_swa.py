@@ -2,6 +2,7 @@
 """Scheduler ownership of canonical sliding-window snapshots."""
 from __future__ import annotations
 
+import math
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -34,7 +35,8 @@ def bounded_store_step(seq, config, candidate: int) -> int:
     if (config.encoder_swa_bounded_replay == 'off'
             or requires_exact(seq, config.swa_allow_approx_in_exact)):
         return 0
-    align = config.lookup_alignment
+    swa_align = getattr(config, 'swa_alignment', 0) or V41_SWA_ALIGNMENT
+    align = math.lcm(config.lookup_alignment, swa_align)
     limit = max_hit_tokens(seq.num_valid_ids, config.swa_recovery_policy, config.prefix_cache_token_lookahead)
     end = seq.clamp_prefix_cache_match_step(min(candidate, limit), block_size=align)
     while end >= align:

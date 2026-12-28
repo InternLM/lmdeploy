@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import importlib.util
+import os
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,16 +14,25 @@ _FP4_TABLE = torch.tensor(
     dtype=torch.float32,
 )
 
-_META_INFERENCE_DIR = next(
-    (
-        p
-        for p in (
-            Path('/work/scratch/meta/inference'),
-            Path('/home/daixu/GLM5.3-flash/ds-v41-flash-work/meta/inference'),
-        )
-        if p.is_dir()
-    ),
-    None,
+def _first_accessible_dir(*paths: str | None) -> Path | None:
+    """Return the first existing, traversable directory, ignoring OSError on
+    unreadable parents."""
+    for p in paths:
+        if not p:
+            continue
+        try:
+            if Path(p).is_dir():
+                return Path(p)
+        except OSError:  # py<=3.12: is_dir() raises on unreadable parents
+            pass
+    return None
+
+
+_meta_root = os.environ.get('LMDEPLOY_DSV41_TEST_META')
+_META_INFERENCE_DIR = _first_accessible_dir(
+    f'{_meta_root}/inference' if _meta_root else None,
+    '/work/scratch/meta/inference',
+    '/home/daixu/GLM5.3-flash/ds-v41-flash-work/meta/inference',
 )
 
 

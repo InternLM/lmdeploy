@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import random
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,12 +44,28 @@ from lmdeploy.serve.parsers import ResponseParserManager, validate_parser_names
 from lmdeploy.serve.parsers.reasoning_parser import DeepSeekV41ReasoningParser, ReasoningParserManager
 from lmdeploy.serve.parsers.tool_parser import DeepSeekV41ToolParser, ToolParserManager
 
-# Locate optional reference metadata directory (container mount or host path).
+
+def _first_accessible_dir(*paths: str | None) -> Path | None:
+    """Return the first existing, traversable directory, ignoring OSError on
+    unreadable parents."""
+    for p in paths:
+        if not p:
+            continue
+        try:
+            if Path(p).is_dir():
+                return Path(p)
+        except OSError:  # py<=3.12: is_dir() raises on unreadable parents
+            pass
+    return None
+
+
+# Locate optional reference metadata directory (env var, container mount, or host path).
 _META_CANDIDATES = (
-    Path('/work/scratch/meta'),
-    Path('/home/daixu/GLM5.3-flash/ds-v41-flash-work/meta'),
+    os.environ.get('LMDEPLOY_DSV41_TEST_META'),
+    '/work/scratch/meta',
+    '/home/daixu/GLM5.3-flash/ds-v41-flash-work/meta',
 )
-META_DIR: Path | None = next((p for p in _META_CANDIDATES if p.is_dir()), None)
+META_DIR: Path | None = _first_accessible_dir(*_META_CANDIDATES)
 ENCODING_FIXTURES_DIR: Path | None = (
     META_DIR / 'encoding' / 'tests' if META_DIR and (META_DIR / 'encoding' / 'tests').is_dir() else None
 )

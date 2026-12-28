@@ -542,6 +542,10 @@ class KVLoadCoordinator:
 
         pc.hot_swa_restore = None
         pc.swa_decoder_start = 0
+        if step < config.swa_alignment:
+            pc.swa_kv_floor = pc.swa_write_floor = 0
+            seq.set_step(0)
+            return
         pc.swa_kv_floor = step - config.swa_alignment
         if hot is not None:
             hot.index.encoder_bounded_replays += 1
