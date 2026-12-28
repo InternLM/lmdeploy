@@ -140,12 +140,14 @@ def _assert_left_packed(indices: torch.Tensor, lengths: torch.Tensor) -> None:
 
 def _load_official_compressor_ref():
     """Load Compressor class from meta/inference/model.py if available."""
+    meta_root = os.environ.get('LMDEPLOY_DSV41_TEST_META')
     for path in (
+        f'{meta_root}/inference/model.py' if meta_root else None,
         '/work/scratch/meta/inference/model.py',
         '/work/artifacts/meta/inference/model.py',
         '/home/daixu/GLM5.3-flash/ds-v41-flash-work/meta/inference/model.py',
     ):
-        if os.path.isfile(path):
+        if path and os.path.isfile(path):
             import sys
             inf_dir = os.path.dirname(path)
             inserted = inf_dir not in sys.path

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -10,9 +11,26 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-META_DIR = Path('/work/scratch/meta')
-if not META_DIR.exists():
-    META_DIR = Path('/home/daixu/GLM5.3-flash/ds-v41-flash-work/meta')
+
+def _first_accessible_dir(*paths: str | None) -> Path:
+    """Return the first existing, traversable directory, ignoring OSError on
+    unreadable parents."""
+    for p in paths:
+        if not p:
+            continue
+        try:
+            if Path(p).is_dir():
+                return Path(p)
+        except OSError:  # py<=3.12: is_dir() raises on unreadable parents
+            pass
+    return Path('nonexistent-meta-dir')
+
+
+META_DIR = _first_accessible_dir(
+    os.environ.get('LMDEPLOY_DSV41_TEST_META'),
+    '/work/scratch/meta',
+    '/home/daixu/GLM5.3-flash/ds-v41-flash-work/meta',
+)
 META_CONFIG = META_DIR / 'config.json'
 META_INDEX = META_DIR / 'model.safetensors.index.json'
 META_INFERENCE_DIR = META_DIR / 'inference'

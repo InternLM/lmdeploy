@@ -2777,7 +2777,7 @@ def test_humming_w13_adaptive_block_m_intervals(monkeypatch):
 
 
 def test_v41_mega_moe_ep_uniform_adaptive_block_m_cpu(monkeypatch):
-    """EP-uniform token hint across DP CUDA graph buckets, eager DP steps, and
+    """EP-uniform token hint across DP decode, DP prefill, attn_tp split, and
     multi-chunk loops."""
     from types import SimpleNamespace
 
@@ -2790,24 +2790,33 @@ def test_v41_mega_moe_ep_uniform_adaptive_block_m_cpu(monkeypatch):
         384, fake_group, cfg, dp_size=8, attn_tp=1, max_decode_width=6, adaptive_decode_block_m=True, provider=object()
     )
 
-    # 1. Full CUDA graph warmup/capture: identical hint across heterogeneous query widths for the same bucket.
+    # 1. Under DP > 1 global decode, heterogeneous full-graph ranks (e.g. q_len=6
+    # vs dummy q_len=1) and eager-fallback ranks (e.g. ragged AV) must all agree on
+    # fixed self.capacity so SM90 MegaMoE TMA BLOCK_M never diverges across ranks.
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
     for capturing in (False, True):
         monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda c=capturing: c)
-        ctx_q2 = SimpleNamespace(
-            _cudagraph_max_batches=4,
+        ctx_q6_graph = SimpleNamespace(
+            _cudagraph_max_batches=16,
+            _cudagraph_max_tokens=96,
             global_is_decoding=lambda: True,
-            dp_meta=SimpleNamespace(dp_token_counts=(8, 8, 8, 8, 8, 8, 8, 8)),
+            dp_meta=SimpleNamespace(dp_token_counts=(96, 1, 1, 1, 1, 1, 1, 1)),
         )
-        ctx_q6 = SimpleNamespace(
-            _cudagraph_max_batches=4,
+        ctx_q1_dummy_graph = SimpleNamespace(
+            _cudagraph_max_batches=16,
+            _cudagraph_max_tokens=16,
             global_is_decoding=lambda: True,
-            dp_meta=SimpleNamespace(dp_token_counts=(24, 24, 24, 24, 24, 24, 24, 24)),
+            dp_meta=SimpleNamespace(dp_token_counts=(96, 1, 1, 1, 1, 1, 1, 1)),
         )
-        assert runner._select_token_hint(8, ctx=ctx_q2) == 24
-        assert runner._select_token_hint(24, ctx=ctx_q6) == 24
+        ctx_ragged_eager = SimpleNamespace(
+            global_is_decoding=lambda: True,
+            dp_meta=SimpleNamespace(dp_token_counts=(96, 1, 1, 1, 1, 1, 1, 1)),
+        )
+        assert runner._select_token_hint(96, ctx=ctx_q6_graph) == 384
+        assert runner._select_token_hint(1, ctx=ctx_q1_dummy_graph) == 384
+        assert runner._select_token_hint(12, ctx=ctx_ragged_eager) == 384
 
-    # Non-decoding graph capture (e.g. replay-tail) falls back to capacity safely.
+    # Non-decoding graph binding/capture also falls back to capacity safely.
     ctx_nondec = SimpleNamespace(
         _cudagraph_max_batches=4,
         global_is_decoding=lambda: False,
@@ -2818,12 +2827,12 @@ def test_v41_mega_moe_ep_uniform_adaptive_block_m_cpu(monkeypatch):
     # Raw CUDA graph capture without CUDASingleGraphRunner metadata falls back to capacity safely.
     monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: True)
     ctx_raw = SimpleNamespace(
-        global_is_decoding=lambda: True,
+        global_is_decoding=lambda: False,
         dp_meta=SimpleNamespace(dp_token_counts=(6, 24, 6, 6, 6, 6, 6, 6)),
     )
     assert runner._select_token_hint(6, ctx=ctx_raw) == 384
 
-    # 2. Eager DP steps: EP-uniform cdiv(sum(dp_counts), len(dp_counts)) across all ranks.
+    # 2. Eager DP non-decode steps: EP-uniform cdiv(sum(dp_counts), len(dp_counts)) across all ranks.
     monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
     ctx_uneven = SimpleNamespace(
         global_is_decoding=lambda: False,
@@ -2837,12 +2846,36 @@ def test_v41_mega_moe_ep_uniform_adaptive_block_m_cpu(monkeypatch):
     assert runner._select_token_hint(24, ctx=ctx_uneven) == 56
     assert runner._select_token_hint(24, ctx=ctx_even) == 24
 
-    # 3. Kill-switch reverts decode runner to fixed self.capacity.
+    # DP > 1 with attn_tp > 1 (e.g. DP2+TP4+EP8) adjusts dp_token_counts for attn_tp split/replication.
+    runner_dp2_tp4 = mega.Sm90V41FP4MegaMoE(
+        384, fake_group, cfg, dp_size=2, attn_tp=4, max_decode_width=6, adaptive_decode_block_m=True, provider=object()
+    )
+    ctx_dp2_tp4 = SimpleNamespace(
+        global_is_decoding=lambda: False,
+        dp_meta=SimpleNamespace(dp_token_counts=(64, 2)),
+    )
+    # dp0: 64 split across 4 -> 64 total; dp1: 2 < 4 replicated across 4 -> 8 total; cdiv(72, 8) = 9.
+    assert runner_dp2_tp4._select_token_hint(16, ctx=ctx_dp2_tp4) == 9
+    assert runner_dp2_tp4._select_token_hint(2, ctx=ctx_dp2_tp4) == 9
+
+    # 3. TP == EP (dp_size == 1): all ranks run identical batches so adaptive decode hint applies,
+    # and kill-switch reverts decode to fixed self.capacity.
+    runner_tp8 = mega.Sm90V41FP4MegaMoE(
+        384, fake_group, cfg, dp_size=1, attn_tp=8, max_decode_width=6, adaptive_decode_block_m=True, provider=object()
+    )
+    ctx_tp_dec = SimpleNamespace(global_is_decoding=lambda: True)
+    assert runner_tp8._select_token_hint(16, max_rows_ep=16, ctx=ctx_tp_dec) == 16
+    runner_tp8_off = mega.Sm90V41FP4MegaMoE(
+        384, fake_group, cfg, dp_size=1, attn_tp=8, max_decode_width=6, adaptive_decode_block_m=False, provider=object()
+    )
+    assert runner_tp8_off._select_token_hint(16, max_rows_ep=16, ctx=ctx_tp_dec) == 384
+
+    # Kill-switch on DP > 1 decode runner reverts non-decode fallback to fixed self.capacity too.
     runner_off = mega.Sm90V41FP4MegaMoE(
         384, fake_group, cfg, dp_size=8, attn_tp=1, max_decode_width=6, adaptive_decode_block_m=False, provider=object()
     )
     assert runner_off._select_token_hint(24, ctx=ctx_even) == 384
-    assert runner_off._select_token_hint(24, ctx=ctx_q6) == 384
+    assert runner_off._select_token_hint(24, ctx=ctx_q6_graph) == 384
 
     # 4. Multi-chunk prefill loop computes EP-uniform per-chunk hints from dp_token_counts.
     seen_hints: list[int] = []
@@ -2893,6 +2926,8 @@ def test_graph_bind_mega_moe_token_hint_cpu(tokens):
     runner = mega.Sm90V41FP4MegaMoE(
         384, SimpleNamespace(size=lambda: 8), mega.V41MegaMoEConfig(5120, 2304, 384, 6, 10.0),
         dp_size=8, max_decode_width=6, adaptive_decode_block_m=True, provider=object())
-    assert runner._select_token_hint(2, ctx=ctx) == tokens
+    # Under DP > 1, different per-rank query widths (tokens=24 vs 20 vs 4) must all
+    # resolve to identical EP-uniform capacity so MegaMoE BLOCK_M matches across ranks.
+    assert runner._select_token_hint(2, ctx=ctx) == runner.capacity
     ctx.global_is_decoding = lambda: False
     assert runner._select_token_hint(2, ctx=ctx) == runner.capacity

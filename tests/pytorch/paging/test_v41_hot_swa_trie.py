@@ -10,7 +10,7 @@ from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig
 from lmdeploy.pytorch.configurations.deepseek_v41 import update_cache_config
 from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync
 from lmdeploy.pytorch.messages import SequenceMeta
-from lmdeploy.pytorch.paging.block_trie.hot_swa import HotSWAIndex, max_hit_tokens, requires_exact
+from lmdeploy.pytorch.paging.block_trie.hot_swa import HotSWAIndex, bounded_store_step, max_hit_tokens, requires_exact
 from lmdeploy.pytorch.paging.block_trie.node import Node
 from lmdeploy.pytorch.paging.prefill_scheduler import _TentativePrefixMatch
 from lmdeploy.pytorch.paging.scheduler import Scheduler
@@ -259,3 +259,37 @@ def test_ragged_host_prefill_metadata():
     assert packet.swa_sum_uncompressed_kv == 128 + 200 + 256
     assert packet.swa_q_lengths == (128, 200, 256)
     assert not packet.swa_force_exact
+
+
+def test_resume_bounded_swa_below_alignment_clamps_to_zero():
+    """Defensive clamp prevents negative step when step < swa_alignment."""
+    from lmdeploy.pytorch.paging.kv_load_coordinator import KVLoadCoordinator
+
+    scheduler = _scheduler()
+    seq = scheduler.add_session(7).add_sequence(list(range(384)))
+    coord = KVLoadCoordinator(
+        lookup_enabled=False,
+        connector=None,
+        block_manager=scheduler.block_manager,
+        block_trie=scheduler.block_trie,
+        sessions=scheduler.sessions,
+        cache_config=scheduler.cache_config,
+    )
+    coord._resume_bounded_swa(seq, 64, scheduler.cache_config)
+    assert seq.prefix_cache.swa_kv_floor == 0
+    assert seq.prefix_cache.swa_write_floor == 0
+    assert seq.prefix_cache.swa_decoder_start == 0
+    assert seq.num_history_ids == 0
+    assert seq.num_token_ids == 384
+
+    # bounded_store_step also enforces at least swa_alignment even if lookup_alignment is smaller.
+    sub_aligned_cfg = SimpleNamespace(
+        encoder_swa_bounded_replay='compact',
+        swa_allow_approx_in_exact=False,
+        swa_recovery_policy=HOT,
+        prefix_cache_token_lookahead=0,
+        lookup_alignment=64,
+        swa_alignment=128,
+    )
+    assert bounded_store_step(seq, sub_aligned_cfg, 64) == 0
+    assert bounded_store_step(seq, sub_aligned_cfg, 192) == 128
