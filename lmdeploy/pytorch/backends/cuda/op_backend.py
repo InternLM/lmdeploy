@@ -39,6 +39,7 @@ class CudaOpsBackend(DefaultOpsBackend):
         from ..blockedf8_modules import LinearBlockedF8BuildSpec, V41GroupedWoABuildSpec
         from ..causal_conv1d import CausalConv1dBuildSpec
         from ..compressor import V4CompressorBuildSpec, V41CompressorBuildSpec
+        from ..dspark import DSparkOpsBuildSpec
         from ..flash_attention import FlashAttentionBuildSpec
         from ..gated_delta_rule import GatedDeltaMetaBuildSpec, GatedDeltaRuleBuildSpec
         from ..hc_prepost import HCPrePostBuildSpec
@@ -77,6 +78,9 @@ class CudaOpsBackend(DefaultOpsBackend):
         if isinstance(spec, V41EngramOpsBuildSpec):
             from .v41_engram import CudaV41EngramOpsImpl
             return cast(ImplT, CudaV41EngramOpsImpl())
+        if isinstance(spec, DSparkOpsBuildSpec):
+            from .dspark import CudaDSparkOpsImpl
+            return cast(ImplT, CudaDSparkOpsImpl())
         if isinstance(spec, SiluAndMulBuildSpec):
             from .activation import TritonSiluAndMulImpl
             return cast(ImplT, TritonSiluAndMulImpl(spec.inplace, spec.swiglu_limit, enable_deterministic))

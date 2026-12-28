@@ -15,7 +15,6 @@ Implements:
 
 from __future__ import annotations
 
-import os
 import re
 from collections.abc import Iterable
 from typing import Any
@@ -26,7 +25,8 @@ import torch.nn.functional as F
 from torch import nn
 from torch.profiler import record_function
 
-from lmdeploy.pytorch.backends.cuda.attention.v41 import _pad_query_heads
+from lmdeploy.pytorch.backends import get_backend
+from lmdeploy.pytorch.backends.dspark import DSparkOpsBuildSpec, default_dspark_ops
 from lmdeploy.pytorch.backends.rotary_embedding import RopeType
 from lmdeploy.pytorch.consts import (
     V4_FLASHMLA_D_NOPE,
@@ -105,36 +105,9 @@ from .model import (
 )
 
 try:
-    from lmdeploy.pytorch.kernels.cuda.dsv4.hc_shifted_5120 import (
-        SHIFTED_MHC_5120_MAX_TOKENS,
-        can_use_shifted_mhc_5120,
-        hc_mixes_prefill,
-        shifted_mhc_post_proj_norm,
-        split_hc_fn_bf16x2,
-        warmup_shifted_mhc_5120,
-    )
-except ImportError:
-    SHIFTED_MHC_5120_MAX_TOKENS = 128
-
-    def can_use_shifted_mhc_5120(*_args: Any, **_kwargs: Any) -> bool:
-        return False
-
-    hc_mixes_prefill = None
-    shifted_mhc_post_proj_norm = None
-    split_hc_fn_bf16x2 = None
-    warmup_shifted_mhc_5120 = None
-
-try:
     from .model import V41GroupedWoA as _V41GroupedWoA
 except ImportError:  # Base commits before Stack-1 V41GroupedWoA landed
     _V41GroupedWoA = DeepseekV4BMM
-
-try:
-    import triton
-    import triton.language as tl
-except ImportError:  # pragma: no cover - CPU-only environments
-    triton = None
-    tl = None
 
 logger = get_logger('lmdeploy')
 
@@ -195,17 +168,7 @@ def _pack_window_tokens_fp8_ref(
 
 def _unpack_window_tokens_fp8_ref(window_state_fp8: torch.Tensor) -> torch.Tensor:
     """Dequantize split 584-byte FP8 window cache ``[S, R, 584]`` to ``[S, R, 512]`` FP32."""
-    num_slots, ring_cap, _ = window_state_fp8.shape
-    nope_rope_stride = V4_FLASHMLA_D_NOPE + 2 * V4_FLASHMLA_D_ROPE
-    flat = window_state_fp8.view(torch.uint8).view(num_slots, ring_cap * V4_PACKED_TOKEN_DIM)
-    nope_rope = flat[:, : ring_cap * nope_rope_stride].view(num_slots, ring_cap, nope_rope_stride)
-    nope_fp8 = nope_rope[:, :, :V4_FLASHMLA_D_NOPE].view(torch.float8_e4m3fn).float()
-    rope_bf16 = nope_rope[:, :, V4_FLASHMLA_D_NOPE:].view(torch.bfloat16).float()
-    scale_u8 = flat[:, ring_cap * nope_rope_stride :].view(num_slots, ring_cap, 8)[:, :, :V4_FLASHMLA_NUM_TILES]
-    scales = torch.exp2(scale_u8.to(torch.float32) - 127.0)
-    nope = (nope_fp8.view(num_slots, ring_cap, V4_FLASHMLA_NUM_TILES, V4_FLASHMLA_TILE_SIZE) * scales.unsqueeze(-1))
-    nope = nope.reshape(num_slots, ring_cap, V4_FLASHMLA_D_NOPE)
-    return torch.cat([nope, rope_bf16], dim=-1)
+    return default_dspark_ops().unpack_window_tokens_fp8_ref(window_state_fp8)
 
 
 def _pack_window_tokens_fp8(
@@ -218,20 +181,7 @@ def _pack_window_tokens_fp8(
     slot2: torch.Tensor | None = None,
     positions2: torch.Tensor | None = None,
 ) -> None:
-    if kv_tokens.is_cuda and triton is not None:
-        from lmdeploy.pytorch.kernels.cuda.v4_pack_window import pack_window_tokens_fp8
-
-        pack_window_tokens_fp8(
-            kv_tokens.contiguous(),
-            window_state_fp8,
-            slot.contiguous(),
-            positions.contiguous(),
-            dst2_cache=dst2_cache,
-            slot2=slot2.contiguous() if slot2 is not None else None,
-            positions2=positions2.contiguous() if positions2 is not None else None,
-        )
-        return
-    _pack_window_tokens_fp8_ref(
+    default_dspark_ops().pack_window_tokens_fp8(
         kv_tokens,
         window_state_fp8,
         slot,
@@ -242,173 +192,16 @@ def _pack_window_tokens_fp8(
     )
 
 
-if triton is not None:
-
-    @triton.jit(do_not_specialize=['stride_i_t', 'stride_i_k'])
-    def _build_dspark_draft_indices_kernel(
-        history_ptr,
-        slot_ptr,
-        indices_ptr,
-        topk_len_ptr,
-        stride_i_t,
-        stride_i_k,
-        QUERY_LEN: tl.constexpr,
-        WINDOW_SIZE: tl.constexpr,
-        RING_CAPACITY: tl.constexpr,
-        PADDED_TOPK: tl.constexpr,
-        BLOCK: tl.constexpr,
-        FLASHMLA_PAD_LEN: tl.constexpr,
-    ):
-        tok = tl.program_id(0)
-        tile = tl.program_id(1)
-        offs = tile * BLOCK + tl.arange(0, BLOCK)
-        batch = tok // QUERY_LEN
-
-        sid = tl.load(slot_ptr + batch).to(tl.int32)
-        hist = tl.load(history_ptr + batch).to(tl.int32)
-        is_padded = sid < 0
-        win_len = tl.minimum(tl.maximum(hist, 0), WINDOW_SIZE)
-        first_abs = hist - win_len
-        total_k = win_len + QUERY_LEN
-
-        in_region_a = offs < win_len
-        in_region_b = (offs >= win_len) & (offs < total_k)
-        ring_a = (first_abs + offs) % WINDOW_SIZE
-        ring_b = WINDOW_SIZE + (offs - win_len)
-        row = tl.where(in_region_a, ring_a, ring_b)
-        phys = sid * RING_CAPACITY + row
-        valid = (~is_padded) & (in_region_a | in_region_b)
-        vals = tl.where(valid, phys, -1)
-
-        tl.store(indices_ptr + tok * stride_i_t + offs * stride_i_k, vals, mask=offs < PADDED_TOPK)
-        if tile == 0:
-            tl.store(topk_len_ptr + tok, tl.where(is_padded, FLASHMLA_PAD_LEN, total_k))
-
-    @triton.jit(do_not_specialize=['bsz', 'total_tokens', 'cap_tokens', 'max_q'])
-    def _prepare_dspark_ctx_meta_kernel(
-        hist_ptr,
-        q_ptr,
-        acc_ptr,
-        slot_ptr,
-        override_pos_ptr,
-        out_pos_ptr,
-        out_slot_ptr,
-        out_ring_ptr,
-        bsz,
-        total_tokens,
-        cap_tokens,
-        max_q,
-        WINDOW_SIZE: tl.constexpr,
-        WINDOW_IS_POW2: tl.constexpr,
-        HAS_OVERRIDE_POS: tl.constexpr,
-        BLOCK_B: tl.constexpr,
-        BLOCK_PAD: tl.constexpr,
-    ):
-        """Fused single-CTA prep of ``(pos_1d, tok_slot, tok_ring_pos)`` + padded tail."""
-        b_offs = tl.arange(0, BLOCK_B)
-        b_mask = b_offs < bsz
-        q_b = tl.load(q_ptr + b_offs, mask=b_mask, other=0).to(tl.int64)
-        acc_b = tl.maximum(tl.load(acc_ptr + b_offs, mask=b_mask, other=0).to(tl.int64), 0)
-        hist_b = tl.load(hist_ptr + b_offs, mask=b_mask, other=0).to(tl.int64)
-        slot_b = tl.load(slot_ptr + b_offs, mask=b_mask, other=-1).to(tl.int64)
-        cu_end = tl.cumsum(q_b, axis=0)
-        cu_start = cu_end - q_b
-
-        for k in range(0, max_q):
-            active = b_mask & (k < q_b)
-            tok_idx = cu_start + k
-            if HAS_OVERRIDE_POS:
-                pos = tl.load(override_pos_ptr + tok_idx, mask=active, other=0).to(tl.int64)
-            else:
-                pos = hist_b + k
-            valid = active & (slot_b >= 0) & (k < acc_b)
-            if WINDOW_IS_POW2:
-                ring = pos & (WINDOW_SIZE - 1)
-            else:
-                pos_nn = tl.maximum(pos, 0).to(tl.uint64)
-                ring = (pos_nn % WINDOW_SIZE).to(tl.int64)
-            tl.store(out_pos_ptr + tok_idx, pos, mask=active)
-            tl.store(out_slot_ptr + tok_idx, tl.where(valid, slot_b, -1), mask=active)
-            tl.store(out_ring_ptr + tok_idx, tl.where(valid, ring, -1), mask=active)
-
-        for p in range(total_tokens, cap_tokens, BLOCK_PAD):
-            po = p + tl.arange(0, BLOCK_PAD)
-            pm = po < cap_tokens
-            tl.store(out_pos_ptr + po, 0, mask=pm)
-            tl.store(out_slot_ptr + po, -1, mask=pm)
-            tl.store(out_ring_ptr + po, -1, mask=pm)
-
-    @triton.jit(do_not_specialize=['v_local', 'vocab_start', 'chunk_size', 'stride_base_b', 'stride_bias_b'])
-    def _fused_add_argmax_vocab_kernel(
-        base_ptr,
-        bias_ptr,
-        out_packed_ptr,
-        v_local,
-        vocab_start,
-        chunk_size,
-        stride_base_b: tl.int64,
-        stride_bias_b: tl.int64,
-        BLOCK_V: tl.constexpr,
-        USE_ATOMIC: tl.constexpr,
-    ):
-        """Fused ``argmax(base + bias)`` packed into non-negative int64 for TP MAX-reduce.
-
-        Maps every non-NaN IEEE-754 FP32 value monotonically to ``[0x007FFFFF, 0xFF800000]``
-        (NaN -> 0), then packs ``(ord_f32 << 24) | (0xFFFFFF - global_tok_id)`` into a
-        strictly non-negative signed int64 so ``dist.all_reduce(MAX)`` gives bit-exact
-        full-vocab ``argmax`` with left tie-breaking.
-        """
-        row = tl.program_id(0).to(tl.int64)
-        tile_id = tl.program_id(1).to(tl.int64)
-        base_row = base_ptr + row * stride_base_b
-        bias_row = bias_ptr + row * stride_bias_b
-
-        chunk_start = tile_id * chunk_size
-        chunk_end = tl.minimum(chunk_start + chunk_size, v_local)
-        best = tl.zeros([BLOCK_V], dtype=tl.int64)
-        for start in range(chunk_start, chunk_end, BLOCK_V):
-            offs = start + tl.arange(0, BLOCK_V)
-            mask = offs < chunk_end
-            a = tl.load(base_row + offs, mask=mask, other=0.0)
-            b = tl.load(bias_row + offs, mask=mask, other=0.0)
-            s = (a + b).to(tl.float32)
-            s = tl.where(s == 0.0, 0.0, s)
-            is_nan = s != s
-            i = s.to(tl.int32, bitcast=True)
-            ord_i64 = tl.where(i < 0, (~i).to(tl.int64), i.to(tl.int64) + 0x80000000)
-            ord_i64 = tl.where(is_nan, tl.zeros([BLOCK_V], dtype=tl.int64), ord_i64)
-            inv_id = 0xFFFFFF - (vocab_start + offs.to(tl.int64))
-            packed = (ord_i64 << 24) | inv_id
-            packed = tl.where(mask, packed, 0)
-            best = tl.maximum(best, packed)
-        chunk_best = tl.max(best, axis=0)
-        if USE_ATOMIC:
-            tl.atomic_max(out_packed_ptr + row, chunk_best)
-        else:
-            tl.store(out_packed_ptr + row, chunk_best)
-
-
 def _pack_local_argmax_i64_ref(
     local_base: torch.Tensor,
     local_bias: torch.Tensor,
     vocab_start: int,
     valid_local_v: int,
 ) -> torch.Tensor:
-    """Pure PyTorch reference matching ``_fused_add_argmax_vocab_kernel`` bit-for-bit."""
-    batch_size = int(local_base.size(0))
-    device = local_base.device
-    if batch_size == 0 or valid_local_v <= 0:
-        return torch.zeros((batch_size,), dtype=torch.int64, device=device)
-    s = (local_base[:, :valid_local_v] + local_bias[:, :valid_local_v]).to(torch.float32)
-    s = torch.where(s == 0.0, torch.zeros_like(s), s)
-    is_nan = torch.isnan(s)
-    i = s.view(torch.int32)
-    ord_i64 = torch.where(i < 0, (~i).to(torch.int64), i.to(torch.int64) + 0x80000000)
-    ord_i64 = torch.where(is_nan, torch.zeros_like(ord_i64), ord_i64)
-    offs = torch.arange(valid_local_v, dtype=torch.int64, device=device)
-    inv_id = _VOCAB_ID_MASK - (int(vocab_start) + offs)
-    packed = (ord_i64 << _VOCAB_ID_BITS) | inv_id.unsqueeze(0)
-    return packed.max(dim=-1).values
+    """Pure PyTorch reference matching the fused TP vocab argmax kernel bit-for-bit."""
+    from lmdeploy.pytorch.backends.default.dspark import DefaultDSparkOpsImpl
+
+    return DefaultDSparkOpsImpl().fused_add_argmax_vocab_i64(local_base, local_bias, vocab_start, valid_local_v)
 
 
 def fused_add_argmax_vocab_i64(
@@ -418,46 +211,7 @@ def fused_add_argmax_vocab_i64(
     valid_local_v: int,
 ) -> torch.Tensor:
     """Compute bit-packed ``(max_val, left_argmax_global_id)`` over ``[B, valid_local_v]``."""
-    batch_size = int(local_base.size(0))
-    device = local_base.device
-    if batch_size == 0 or valid_local_v <= 0:
-        return torch.zeros((batch_size,), dtype=torch.int64, device=device)
-    if (
-        local_base.is_cuda
-        and local_bias.is_cuda
-        and triton is not None
-        and local_base.stride(-1) == 1
-        and local_bias.stride(-1) == 1
-    ):
-        # Split across SMs for small batches so B=1 saturates H200 instead of 1 CTA.
-        target_ctas = 128
-        max_chunks = max(1, target_ctas // max(batch_size, 1))
-        min_chunk = 2048
-        num_chunks = min(max_chunks, max(1, (valid_local_v + min_chunk - 1) // min_chunk))
-        chunk_size = (valid_local_v + num_chunks - 1) // num_chunks
-        use_atomic = num_chunks > 1
-        out = (
-            torch.zeros((batch_size,), dtype=torch.int64, device=device)
-            if use_atomic
-            else torch.empty((batch_size,), dtype=torch.int64, device=device)
-        )
-        block_v = min(4096, triton.next_power_of_2(max(128, min(chunk_size, valid_local_v))))
-        num_warps = 8 if block_v >= 2048 else 4
-        _fused_add_argmax_vocab_kernel[(batch_size, num_chunks)](
-            local_base,
-            local_bias,
-            out,
-            int(valid_local_v),
-            int(vocab_start),
-            int(chunk_size),
-            local_base.stride(0),
-            local_bias.stride(0),
-            BLOCK_V=block_v,
-            USE_ATOMIC=use_atomic,
-            num_warps=num_warps,
-        )
-        return out
-    return _pack_local_argmax_i64_ref(local_base, local_bias, vocab_start, valid_local_v)
+    return default_dspark_ops().fused_add_argmax_vocab_i64(local_base, local_bias, vocab_start, valid_local_v)
 
 
 def build_dspark_draft_sparse_indices(
@@ -471,54 +225,15 @@ def build_dspark_draft_sparse_indices(
     block: int = 128,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Build bidirectional two-region indices ``[B*Q, 1, padded_topk]`` & ``topk_len [B*Q]``."""
-    bsz = int(history_lengths.numel())
-    total_q = bsz * query_len
-    padded_topk = ((window_size + query_len + block - 1) // block) * block
-    device = history_lengths.device
-    indices = torch.full((total_q, 1, padded_topk), -1, dtype=torch.int32, device=device)
-    topk_len = torch.empty((total_q,), dtype=torch.int32, device=device)
-    if total_q == 0:
-        return indices, topk_len
-
-    if history_lengths.is_cuda and triton is not None:
-        hist_i32 = history_lengths.to(dtype=torch.int32).contiguous()
-        slot_i32 = slot.to(dtype=torch.int32).contiguous()
-        grid = (total_q, padded_topk // block)
-        _build_dspark_draft_indices_kernel[grid](
-            hist_i32,
-            slot_i32,
-            indices,
-            topk_len,
-            stride_i_t=indices.stride(0),
-            stride_i_k=indices.stride(2),
-            QUERY_LEN=query_len,
-            WINDOW_SIZE=window_size,
-            RING_CAPACITY=ring_capacity,
-            PADDED_TOPK=padded_topk,
-            BLOCK=block,
-            FLASHMLA_PAD_LEN=flashmla_pad_len,
-        )
-        return indices, topk_len
-
-    # Pure PyTorch reference (CPU or non-Triton).
-    offs = torch.arange(padded_topk, dtype=torch.int64, device=device).unsqueeze(0)
-    hist = history_lengths.to(dtype=torch.int64).clamp_min(0)
-    sid = slot.to(dtype=torch.int64)
-    win_len = hist.clamp_max(window_size)
-    first_abs = hist - win_len
-    total_k = win_len + query_len
-    in_a = offs < win_len.unsqueeze(1)
-    in_b = (offs >= win_len.unsqueeze(1)) & (offs < total_k.unsqueeze(1))
-    ring_a = (first_abs.unsqueeze(1) + offs) % window_size
-    ring_b = window_size + (offs - win_len.unsqueeze(1))
-    row = torch.where(in_a, ring_a, ring_b)
-    phys = sid.unsqueeze(1) * ring_capacity + row
-    valid = (sid >= 0).unsqueeze(1) & (in_a | in_b)
-    per_batch_idx = torch.where(valid, phys, torch.full_like(phys, -1)).to(torch.int32)
-    per_batch_len = torch.where(sid < 0, torch.full_like(total_k, flashmla_pad_len), total_k).to(torch.int32)
-    indices = per_batch_idx.repeat_interleave(query_len, dim=0).unsqueeze(1).contiguous()
-    topk_len = per_batch_len.repeat_interleave(query_len, dim=0).contiguous()
-    return indices, topk_len
+    return default_dspark_ops().build_draft_sparse_indices(
+        history_lengths,
+        slot,
+        query_len,
+        window_size,
+        ring_capacity,
+        flashmla_pad_len=flashmla_pad_len,
+        block=block,
+    )
 
 
 class DSparkConfidenceHead(nn.Module):
@@ -634,39 +349,7 @@ class DeepseekV41DSparkAttention(nn.Module):
             prefix=f'mtp.{stage_id}.attn.wo_b',
         )
         self.apply_rotary = ApplyRotaryEmb(enable_fp32_compute=True)
-        self._flash_mla = None
-        self._cute_mla = None
-        self._cute_checked = False
-
-    def _get_flash_mla(self):
-        if self._flash_mla is None:
-            import flash_mla
-
-            self._flash_mla = flash_mla
-        return self._flash_mla
-
-    def _maybe_get_cute_mla(self, device: torch.device, total_tokens: int):
-        """Return CuTe unpadded sparse MLA when Stack-1 kernel is present & Pareto-optimal."""
-        mode = os.environ.get('LMDEPLOY_V41_UNPADDED_MLA', '1').strip().lower()
-        if mode in ('0', 'false', 'off', 'no'):
-            return None
-        if mode != 'force':
-            h = self.n_local_heads
-            if h >= 64 or (h > 16 and total_tokens > 16) or (h > 8 and total_tokens > 64):
-                return None
-        if not self._cute_checked:
-            self._cute_checked = True
-            try:
-                from lmdeploy.pytorch.kernels.cuda.v41_sparse_mla_cute import (
-                    is_v41_sparse_mla_cute_available,
-                    v41_sparse_mla_cute,
-                )
-
-                if is_v41_sparse_mla_cute_available(device):
-                    self._cute_mla = v41_sparse_mla_cute
-            except ImportError:
-                self._cute_mla = None
-        return self._cute_mla
+        self._dspark_ops = get_backend().build_op(DSparkOpsBuildSpec())
 
     def _sparse_attn_ref(
         self,
@@ -678,24 +361,9 @@ class DeepseekV41DSparkAttention(nn.Module):
     ) -> torch.Tensor:
         """Reference FP32 sparse attention with ``attn_sink`` matching ``meta/inference/model.py``."""
         del sched_meta
-        total_q, num_heads, head_dim = q.shape
-        kv_flat = _unpack_window_tokens_fp8_ref(window_state_fp8).reshape(-1, head_dim)
-        idx_2d = indices[:, 0, :].long()
-        k_width = idx_2d.size(1)
-        col_offs = torch.arange(k_width, device=q.device).unsqueeze(0)
-        valid = (idx_2d >= 0) & (col_offs < topk_len.unsqueeze(1).long())
-        safe_idx = idx_2d.clamp(0, max(kv_flat.size(0) - 1, 0))
-        kv = kv_flat.index_select(0, safe_idx.reshape(-1)).view(total_q, k_width, head_dim)
-
-        scores = torch.einsum('thd,tkd->thk', q.float(), kv) * self.softmax_scale
-        scores = scores.masked_fill(~valid.unsqueeze(1), float('-inf'))
-        sink = self.attn_sink.float().view(1, num_heads, 1).expand(total_q, num_heads, 1)
-        all_scores = torch.cat([scores, sink], dim=-1)
-        probs = torch.softmax(all_scores, dim=-1)[..., :-1]
-        out = torch.einsum('thk,tkd->thd', probs, kv).to(q.dtype)
-        # Zero padded rows cleanly (topk_len == 0 or all indices invalid).
-        any_valid = valid.any(dim=-1, keepdim=True).unsqueeze(-1)
-        return torch.where(any_valid, out, torch.zeros_like(out))
+        return self._dspark_ops.draft_sparse_attention_ref(
+            q, window_state_fp8, indices, topk_len, self.attn_sink, self.softmax_scale
+        )
 
     def forward(
         self,
@@ -745,7 +413,9 @@ class DeepseekV41DSparkAttention(nn.Module):
 
         # Write ephemeral draft query KV ONLY to Region B (rows >= window_size),
         # leaving persistent Region A (rows 0..window_size-1) untouched.
-        _pack_window_tokens_fp8(kv.reshape(total_tokens, self.head_dim), window_state_fp8, write_slot, write_pos)
+        self._dspark_ops.pack_window_tokens_fp8(
+            kv.reshape(total_tokens, self.head_dim), window_state_fp8, write_slot, write_pos
+        )
 
         q_flat = q.reshape(total_tokens, self.n_local_heads, self.head_dim).contiguous()
         if q.is_cuda:
@@ -769,39 +439,15 @@ class DeepseekV41DSparkAttention(nn.Module):
         topk_len: torch.Tensor,
         sched_meta: Any = None,
     ) -> torch.Tensor:
-        total_tokens = q_flat.size(0)
-        cute_fn = self._maybe_get_cute_mla(q_flat.device, total_tokens)
-        if cute_fn is not None and q_flat.dtype == torch.bfloat16:
-            return cute_fn(
-                q_flat,
-                window_state_fp8,
-                indices,
-                topk_len,
-                attn_sink=self.attn_sink,
-                scale=self.softmax_scale,
-            )
-        q_4d = q_flat.unsqueeze(1)
-        padded_q, padded_sink, orig_heads = _pad_query_heads(q_4d, self.attn_sink.contiguous())
-        k_cache = window_state_fp8.unsqueeze(2) if window_state_fp8.dim() == 3 else window_state_fp8
-        flash_mla = self._get_flash_mla()
-        if sched_meta is None:
-            sched_meta, _ = flash_mla.get_mla_metadata()
-
-        output, _ = flash_mla.flash_mla_with_kvcache(
-            padded_q,
-            k_cache=k_cache,
-            block_table=None,
-            cache_seqlens=None,
-            head_dim_v=self.head_dim,
-            tile_scheduler_metadata=sched_meta,
-            softmax_scale=self.softmax_scale,
-            causal=False,
-            is_fp8_kvcache=True,
-            indices=indices,
-            attn_sink=padded_sink,
-            topk_length=topk_len,
+        return self._dspark_ops.draft_sparse_attention(
+            q_flat,
+            window_state_fp8,
+            indices,
+            topk_len,
+            self.attn_sink,
+            self.softmax_scale,
+            sched_meta=sched_meta,
         )
-        return output[:, 0, :orig_heads].reshape(total_tokens, orig_heads, self.head_dim)
 
 
 class DeepseekV41DSparkBlock(nn.Module):
@@ -845,12 +491,19 @@ class DeepseekV41DSparkBlock(nn.Module):
         self.register_buffer('_hc_ffn_fn_lo', None, persistent=False)
 
     def update_weights(self) -> None:
-        if self.enable_deterministic or split_hc_fn_bf16x2 is None or self.hc_attn_fn.device.type != 'cuda':
+        hc_impl = self.hc_prepost.impl
+        if self.enable_deterministic or self.hc_attn_fn.device.type != 'cuda':
             self._hc_attn_fn_hi = self._hc_attn_fn_lo = None
             self._hc_ffn_fn_hi = self._hc_ffn_fn_lo = None
             return
-        self._hc_attn_fn_hi, self._hc_attn_fn_lo = split_hc_fn_bf16x2(self.hc_attn_fn.detach())
-        self._hc_ffn_fn_hi, self._hc_ffn_fn_lo = split_hc_fn_bf16x2(self.hc_ffn_fn.detach())
+        attn_split = hc_impl.split_hc_fn_bf16x2(self.hc_attn_fn.detach())
+        ffn_split = hc_impl.split_hc_fn_bf16x2(self.hc_ffn_fn.detach())
+        if attn_split is None or ffn_split is None:
+            self._hc_attn_fn_hi = self._hc_attn_fn_lo = None
+            self._hc_ffn_fn_hi = self._hc_ffn_fn_lo = None
+            return
+        self._hc_attn_fn_hi, self._hc_attn_fn_lo = attn_split
+        self._hc_ffn_fn_hi, self._hc_ffn_fn_lo = ffn_split
 
     def compute_hc_mixes(
         self,
@@ -861,18 +514,18 @@ class DeepseekV41DSparkBlock(nn.Module):
         scale: torch.Tensor,
         base: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        hc_impl = self.hc_prepost.impl
         num_tokens = x.numel() // (x.size(-2) * x.size(-1))
         if (
             not self.enable_deterministic
-            and hc_mixes_prefill is not None
             and fn_hi is not None
             and fn_lo is not None
-            and num_tokens > SHIFTED_MHC_5120_MAX_TOKENS
+            and num_tokens > hc_impl.shifted_mhc_max_tokens
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and fn_hi.device == x.device
         ):
-            return hc_mixes_prefill(
+            fused = hc_impl.hc_mixes_prefill(
                 x,
                 fn_hi,
                 fn_lo,
@@ -883,6 +536,8 @@ class DeepseekV41DSparkBlock(nn.Module):
                 hc_mult=self.hc_mult,
                 sinkhorn_iters=self.hc_sinkhorn_iters,
             )
+            if fused is not None:
+                return fused
         return self.hc_prepost.hc_mixes(x, fn, scale, base, self.norm_eps)
 
 
@@ -1136,6 +791,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         self._ctx_mat_graphs: dict[tuple[Any, ...], torch.cuda.CUDAGraph] = {}
         self._ctx_mat_graph_pool: Any = None
         self._ctx_mat_bufs: dict[str, torch.Tensor] | None = None
+        self._dspark_ops = get_backend().build_op(DSparkOpsBuildSpec())
 
     def _iter_unique_moe_workspace_owners(self):
         """Yield deduplicated MegaMoE runners/impls owning shared symmetric workspaces."""
@@ -1273,10 +929,13 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         cos, sin = self._compute_rotary_pair(pos_1d)
         rd = self.args.rope_head_dim
         has_dst2 = tok_slot2 is not None and tok_ring_pos2 is not None
+        ops = getattr(self, '_dspark_ops', None)
+        if ops is None:
+            ops = default_dspark_ops()
         for layer, raw_kv, window_state in zip(self.layers, all_kv, window_states):
             kv = layer.attn.kv_norm(raw_kv.contiguous())
             _apply_rotary_single_inplace(layer.attn.apply_rotary, kv[:, None, -rd:], cos, sin)
-            _pack_window_tokens_fp8(
+            ops.pack_window_tokens_fp8(
                 kv,
                 window_state,
                 tok_slot,
@@ -1448,63 +1107,23 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         out_slot: torch.Tensor,
         out_ring: torch.Tensor,
     ) -> None:
-        bsz = int(q_seqlens.numel())
-        win = self.args.window_size
-        if q_seqlens.is_cuda and triton is not None and 0 < bsz <= 512:
-            block_b = triton.next_power_of_2(max(16, bsz))
-            has_override = target_pos is not None
-            override_ptr = target_pos.reshape(-1).contiguous() if has_override else out_pos
-            win_pow2 = (win > 0) and ((win & (win - 1)) == 0)
-            _prepare_dspark_ctx_meta_kernel[(1,)](
-                history_lengths.contiguous(),
-                q_seqlens.contiguous(),
-                accepted_lengths.contiguous(),
-                state_ids.contiguous(),
-                override_ptr,
-                out_pos,
-                out_slot,
-                out_ring,
-                bsz,
-                total_tokens,
-                cap_tokens,
-                max(1, eff_max_q),
-                WINDOW_SIZE=win,
-                WINDOW_IS_POW2=win_pow2,
-                HAS_OVERRIDE_POS=has_override,
-                BLOCK_B=block_b,
-                BLOCK_PAD=128,
-                num_warps=4 if block_b <= 128 else 8,
-            )
-            return
-
-        device = q_seqlens.device
-        q_l = q_seqlens.long()
-        acc_l = accepted_lengths.long().clamp_min(0)
-        hist_l = history_lengths.long()
-        slot_l = state_ids.long()
-        cu_q = torch.zeros((bsz + 1,), dtype=torch.long, device=device)
-        if bsz > 0:
-            torch.cumsum(q_l, dim=0, out=cu_q[1:])
-        tok_seq = torch.repeat_interleave(
-            torch.arange(bsz, dtype=torch.long, device=device), q_l, output_size=total_tokens
+        ops = getattr(self, '_dspark_ops', None)
+        if ops is None:
+            ops = default_dspark_ops()
+        ops.prepare_ctx_meta(
+            history_lengths,
+            q_seqlens,
+            accepted_lengths,
+            state_ids,
+            target_pos,
+            total_tokens,
+            cap_tokens,
+            eff_max_q,
+            self.args.window_size,
+            out_pos,
+            out_slot,
+            out_ring,
         )
-        local_pos = torch.arange(total_tokens, dtype=torch.long, device=device) - cu_q.index_select(0, tok_seq)
-        pos_1d = (
-            target_pos.reshape(-1).long()
-            if target_pos is not None
-            else hist_l.index_select(0, tok_seq) + local_pos
-        )
-        tok_slot_raw = slot_l.index_select(0, tok_seq)
-        tok_acc = acc_l.index_select(0, tok_seq)
-        valid_tok = (tok_slot_raw >= 0) & (local_pos < tok_acc)
-        neg = torch.full_like(pos_1d, -1)
-        out_pos[:total_tokens].copy_(pos_1d)
-        out_slot[:total_tokens].copy_(torch.where(valid_tok, tok_slot_raw, neg))
-        out_ring[:total_tokens].copy_(torch.where(valid_tok, torch.remainder(pos_1d, win), neg))
-        if cap_tokens > total_tokens:
-            out_pos[total_tokens:cap_tokens].zero_()
-            out_slot[total_tokens:cap_tokens].fill_(-1)
-            out_ring[total_tokens:cap_tokens].fill_(-1)
 
     @record_function('dflash_context_materialize')
     @torch.inference_mode()
@@ -1549,7 +1168,10 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
     @torch.no_grad()
     def warmup_decode(self, cache_engine, device, *, eager_mode=False):
         """Cover context sizes independent of the fixed draft query graph."""
-        if device.type != 'cuda' or triton is None or not self._are_weights_materialized():
+        ops = getattr(self, '_dspark_ops', None)
+        if ops is None:
+            ops = default_dspark_ops()
+        if device.type != 'cuda' or not ops.supports_triton_kernels or not self._are_weights_materialized():
             return
         if not eager_mode and not self.enable_deterministic:
             states = self._context_window_states(cache_engine)
@@ -1654,11 +1276,14 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
             return
 
         # Path B: Decode / small-M hot path -> rank-local CUDA graph when eligible.
+        ops = getattr(self, '_dspark_ops', None)
+        if ops is None:
+            ops = default_dspark_ops()
         use_graph = (
             target_hidden.is_cuda
             and not eager_mode
             and not self.enable_deterministic
-            and triton is not None
+            and ops.supports_triton_kernels
             and 0 < total_tokens <= _CTX_MAT_MAX_TOKENS
             and 0 < bsz <= 512
             and target_hidden.dtype == self.dtype
@@ -1936,7 +1561,10 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         markov_embeds: list[torch.Tensor] = []
         use_probabilistic = temperature is not None
 
-        can_shard = (generator is None and sample_hidden.is_cuda and triton is not None and batch_size > 0
+        ops = getattr(self, '_dspark_ops', None)
+        if ops is None:
+            ops = default_dspark_ops()
+        can_shard = (generator is None and sample_hidden.is_cuda and ops.supports_triton_kernels and batch_size > 0
                      if use_probabilistic else not return_draft_probs)
         sharded = self._compute_sharded_local_base_logits(sample_hidden) if can_shard else None
         if sharded is not None:
@@ -1955,7 +1583,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
                 if sampler is not None:
                     packed_i64 = sampler.draw(base, local_bias, idx, vocab_start, valid_local_v)
                 elif valid_local_v:
-                    packed_i64 = fused_add_argmax_vocab_i64(base, local_bias, vocab_start, valid_local_v)
+                    packed_i64 = ops.fused_add_argmax_vocab_i64(base, local_bias, vocab_start, valid_local_v)
                 else:
                     packed_i64 = torch.zeros((batch_size,), dtype=torch.int64, device=sample_hidden.device)
                 if needs_all_reduce:
@@ -2099,7 +1727,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
             bsz
         )
         write_pos = torch.where(write_slot >= 0, write_pos, torch.full_like(write_pos, -1))
-        indices, topk_len = build_dspark_draft_sparse_indices(
+        indices, topk_len = self._dspark_ops.build_draft_sparse_indices(
             history_lengths,
             safe_slots,
             query_len,
@@ -2110,15 +1738,19 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
 
         cos, sin = self._compute_rotary_pair(position_ids)
         rotary_pos_emb = (cos, sin, -sin)
-        sched_meta = None
-        if h_emb.is_cuda and len(self.layers) > 0:
-            sched_meta, _ = self.layers[0].attn._get_flash_mla().get_mla_metadata()
+        sched_meta = (
+            self._dspark_ops.get_draft_mla_metadata(h_emb.device)
+            if h_emb.is_cuda and len(self.layers) > 0
+            else None
+        )
 
         args = self.args
+        hc_impl = self.layers[0].hc_prepost.impl if len(self.layers) > 0 else None
         use_fused_mhc = (
-            not self.enable_deterministic
+            hc_impl is not None
+            and not self.enable_deterministic
             and self.dtype == torch.bfloat16
-            and can_use_shifted_mhc_5120(
+            and hc_impl.can_use_shifted_mhc(
                 num_tokens, args.hc_mult, args.dim, args.hc_sinkhorn_iters, h_emb.dtype, h_emb.device
             )
         )
@@ -2130,7 +1762,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         for stage_id, layer in enumerate(self.layers):
             if pending_post is not None:
                 sub_out, prev_res, prev_pre, prev_post, prev_comb = pending_post
-                h, attn_in, attn_pre, attn_post, attn_comb = shifted_mhc_post_proj_norm(
+                h, attn_in, attn_pre, attn_post, attn_comb = layer.hc_prepost.impl.shifted_post_proj_norm(
                     sub_out,
                     prev_res,
                     prev_pre,
@@ -2168,7 +1800,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
             )
 
             if use_fused_mhc:
-                h, ffn_in, ffn_pre, ffn_post, ffn_comb = shifted_mhc_post_proj_norm(
+                h, ffn_in, ffn_pre, ffn_post, ffn_comb = layer.hc_prepost.impl.shifted_post_proj_norm(
                     attn_out,
                     h,
                     attn_pre,
@@ -2223,12 +1855,12 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
                                past_key_values: list, attn_metadata: Any, inputs_embeds: torch.Tensor | None = None,
                                **kwargs):
         """DSpark addresses flat SWA rings by state ID and never reads the target page table."""
-        from lmdeploy.pytorch.kernels.cuda.step_metadata.fill_graph_common_inputs import (
-            fill_v41_dspark_decode_graph_inputs,
-        )
+        ops = getattr(self, '_dspark_ops', None)
+        if ops is None:
+            ops = default_dspark_ops()
         return super().fill_buffers_cudagraph(
             graph_meta, input_ids, position_ids, past_key_values, attn_metadata, inputs_embeds,
-            decode_staging=fill_v41_dspark_decode_graph_inputs, paged_blocks=False, **kwargs)
+            decode_staging=ops.decode_graph_staging, paged_blocks=False, **kwargs)
 
     def get_outputs_cudagraph(
         self,
@@ -2489,12 +2121,15 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
                 release_ws()
 
     def _warmup_draft_triton_kernels(self, dev: torch.device) -> None:
-        """Pre-compile DSpark draft & AV Triton kernels before live serving."""
-        if dev.type != 'cuda' or triton is None:
+        """Pre-compile DSpark draft & AV backend kernels before live serving."""
+        ops = getattr(self, '_dspark_ops', None)
+        if ops is None:
+            ops = default_dspark_ops()
+        if dev.type != 'cuda' or not ops.supports_triton_kernels:
             return
         hist = torch.zeros((2,), dtype=torch.int32, device=dev)
         slot = torch.zeros((2,), dtype=torch.int32, device=dev)
-        build_dspark_draft_sparse_indices(
+        ops.build_draft_sparse_indices(
             hist, slot, self.dspark_draft_query_len, self.args.window_size, self.ring_storage_capacity
         )
         out_p = torch.zeros((16,), dtype=torch.int64, device=dev)
@@ -2514,10 +2149,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         local_v = max(1, min(local_v, int(self.args.vocab_size)))
         for batch in (1, 32, 64, 128):
             dummy = torch.zeros((batch, local_v), dtype=self.dtype, device=dev)
-            fused_add_argmax_vocab_i64(dummy, dummy, 0, local_v)
-        from .dspark_av import warmup_dspark_av_kernels
-
-        warmup_dspark_av_kernels(dev, self.dspark_num_speculative_tokens)
+            ops.fused_add_argmax_vocab_i64(dummy, dummy, 0, local_v)
+        ops.warmup_av_kernels(dev, self.dspark_num_speculative_tokens)
 
     def process_weights_after_loading(self) -> None:
         try:
@@ -2550,25 +2183,17 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
                 dev = self.layers[0].hc_attn_fn.device
                 if dev.type == 'cuda':
                     self._warmup_draft_triton_kernels(dev)
-                    try:
-                        from lmdeploy.pytorch.kernels.cuda.v41_sparse_mla_cute import warmup_v41_sparse_mla_cute
-
-                        if self.layers[0].attn.n_local_heads < 64:
-                            warmup_v41_sparse_mla_cute(
-                                dev, heads=self.layers[0].attn.n_local_heads, has_compressed_options=(False,)
-                            )
-                    except ImportError:
-                        pass
+                    self._dspark_ops.warmup_draft_sparse_mla(dev, self.layers[0].attn.n_local_heads)
+                hc_impl = self.layers[0].hc_prepost.impl
                 if (
                     dev.type == 'cuda'
                     and not self.enable_deterministic
-                    and warmup_shifted_mhc_5120 is not None
                     and not self._shifted_mhc_warmed
-                    and can_use_shifted_mhc_5120(
+                    and hc_impl.can_use_shifted_mhc(
                         1, self.args.hc_mult, self.args.dim, self.args.hc_sinkhorn_iters, self.dtype, dev
                     )
                 ):
-                    warmup_shifted_mhc_5120(dev, rms_norm_eps=self.args.norm_eps, hc_eps=self.args.hc_eps)
+                    hc_impl.warmup_shifted_mhc_5120(dev, rms_norm_eps=self.args.norm_eps)
                     self._shifted_mhc_warmed = True
         except Exception:
             self.abort_weight_update(force=not self._in_online_weight_update)
@@ -2640,7 +2265,10 @@ def alloc_dspark_draft_probs_scratch(agent: Any) -> None:
         return
     if isinstance(draft_model, DeepseekV41DSparkModel) and torch.device(agent.device).type == 'cuda':
         w2 = draft_model.markov_head.markov_w2
-        if isinstance(w2, ParallelLMHead) and triton is not None:
+        ops = getattr(draft_model, '_dspark_ops', None)
+        if ops is None:
+            ops = default_dspark_ops()
+        if isinstance(w2, ParallelLMHead) and ops.supports_triton_kernels:
             draft_model._sampling_buffer('_proposal_z', agent.cache_config.max_batches * agent.num_spec_tokens,
                                          w2.vocab_size_padded, torch.device(agent.device))
     if get_tp_world_rank('attn')[1] == 0:

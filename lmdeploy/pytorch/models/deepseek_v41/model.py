@@ -20,6 +20,7 @@ from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.attention import V41AttentionBuildSpec, V41AttentionMetadata
 from lmdeploy.pytorch.backends.blockedf8_modules import V41GroupedWoABuildSpec
 from lmdeploy.pytorch.backends.compressor import V41CompressorBuildSpec
+from lmdeploy.pytorch.backends.dspark import DSparkOpsBuildSpec, default_dspark_ops
 from lmdeploy.pytorch.backends.hc_prepost import HCPrePostBuildSpec, HCPrePostImpl
 from lmdeploy.pytorch.backends.indexer import V41IndexerBuildSpec
 from lmdeploy.pytorch.backends.moe_router import RouterNoauxTCBuildSpec
@@ -2683,6 +2684,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         self._attn_metadata_cls = backend.get_v41_attention_metadata_cls()
         self._attn_impl = backend.build_op(
             V41AttentionBuildSpec(args.head_dim, args.head_dim**-0.5, args.window_size, 0, self.enable_deterministic))
+        self._dspark_ops = backend.build_op(DSparkOpsBuildSpec())
         self._hc_impl = self.layers[0].hc_prepost.impl if self.layers else backend.build_op(
             HCPrePostBuildSpec(args.hc_mult, args.hc_sinkhorn_iters, args.hc_eps),
             enable_deterministic=self.enable_deterministic)
@@ -3418,12 +3420,12 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                 raise ValueError(
                     f'block_offsets width {bo.size(1)} exceeds CUDA graph bucket capacity {graph_cols}.'
                 )
-        from lmdeploy.pytorch.kernels.cuda.step_metadata.fill_graph_common_inputs import (
-            fill_v41_dspark_decode_graph_inputs,
-        )
+        dspark_ops = getattr(self, '_dspark_ops', None)
+        if dspark_ops is None:
+            dspark_ops = default_dspark_ops()
         new_inputs = super().fill_buffers_cudagraph(
             graph_meta, input_ids, position_ids, past_key_values, attn_metadata, inputs_embeds,
-            decode_staging=fill_v41_dspark_decode_graph_inputs, **kwargs
+            decode_staging=dspark_ops.decode_graph_staging, **kwargs
         )
         in_ids_buf = new_inputs.get('input_ids')
         if in_ids_buf is not None:

@@ -2,64 +2,9 @@
 """Vocabulary-parallel Markov draws and owner-only proposal probabilities."""
 import torch
 import torch.distributed as dist
-import triton
-import triton.language as tl
 
-
-@triton.jit(do_not_specialize=['counter', 'step', 'seed'])
-def _gumbel_kernel(Base, Bias, Temp, Greedy, Packed, Z, Max, Sum, seed, counter, step,
-                    base_stride, bias_stride, start, valid, shard, steps, BLOCK: tl.constexpr):
-    row = tl.program_id(0)
-    temp = tl.maximum(tl.load(Temp + row).to(tl.float32), 1.e-5)
-    index = row * steps + step
-    maximum = -float('inf')
-    mass = 0.
-    best = tl.full((), 0, tl.int64)
-    for off in range(0, valid, BLOCK):
-        ids = off + tl.arange(0, BLOCK)
-        live = ids < valid
-        base = tl.load(Base + row * base_stride + ids, live, 0.).to(tl.float32)
-        bias = tl.load(Bias + row * bias_stride + ids, live, 0.).to(tl.float32)
-        logits = base + bias
-        z = tl.where(live, logits / temp, -float('inf'))
-        if Z is not None:
-            tl.store(Z + index * shard + ids, z, live)
-            # Online softmax statistics exclude noise, padding and masked tiles.
-            new_max = tl.maximum(maximum, tl.max(z, 0))
-            origin = tl.where(new_max == -float('inf'), 0., new_max)
-            mass = mass * tl.exp(maximum - origin) + tl.sum(tl.exp(z - origin), 0)
-            maximum = new_max
-
-        # Counter space is disjoint from verification and AR. Global IDs make
-        # the same draw independent of tensor-parallel partition boundaries.
-        bits, _, _, _ = tl.philox(seed, (start + ids).to(tl.uint32), row.to(tl.uint32),
-                                 counter.to(tl.uint32), (counter.to(tl.uint64) >> 32).to(tl.uint32))
-        u = tl.minimum((bits.to(tl.float32) + .5) * 2.3283064365386963e-10, 1. - 5.960464477539063e-8)
-        score = z - tl.log(-tl.log(u))
-        if Greedy is not None:
-            score = tl.where(tl.load(Greedy + row), logits, score)
-        value, col = tl.max(tl.where(live, score, -float('inf')), 0, return_indices=True)
-        # Monotone float ordering, including signed zeros. MAX breaks ties by
-        # the lowest global ID, both within the shard and across TP ranks.
-        i = tl.where(value == 0., 0., value).to(tl.int32, bitcast=True)
-        ordered = tl.where(i < 0, (~i).to(tl.int64), i.to(tl.int64) + 0x80000000)
-        packed = (ordered << 24) | (0xFFFFFF - (start + off + col)).to(tl.int64)
-        best = tl.maximum(best, packed)
-    tl.store(Packed + row, best)
-    if Z is not None:
-        tl.store(Max + index, maximum)
-        tl.store(Sum + index, mass)
-
-
-@triton.jit
-def _normalize_kernel(Z, Max, Sum, shard, valid, BLOCK: tl.constexpr):
-    row = tl.program_id(0)
-    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    ptr = Z + row * shard + cols
-    z = tl.load(ptr, cols < valid, -float('inf'))
-    # Keeping the normalizer split avoids losing log(sum) for large logits.
-    p = tl.exp(z - tl.load(Max + row)) / tl.load(Sum + row)
-    tl.store(ptr, tl.where(cols < valid, p, 0.), cols < shard)
+from lmdeploy.pytorch.backends import get_backend
+from lmdeploy.pytorch.backends.dspark import DSparkOpsBuildSpec
 
 
 def _unshard(out, gathered):
@@ -79,6 +24,9 @@ class ShardedProposal:
         self.batch, self.steps = ids.shape
         self.head = head
         self.model = model
+        self._dspark_ops = getattr(model, '_dspark_ops', None)
+        if self._dspark_ops is None:
+            self._dspark_ops = get_backend().build_op(DSparkOpsBuildSpec())
         self.shard = head.vocab_size_padded  # ParallelLMHead already divided by TP.
         if isinstance(temperature, torch.Tensor):
             self.temp = temperature.float().expand(self.batch).contiguous()
@@ -104,10 +52,10 @@ class ShardedProposal:
                 self.maximum[:, step].fill_(-torch.inf)
                 self.mass[:, step].zero_()
         else:
-            _gumbel_kernel[(self.batch,)](
+            self._dspark_ops.sharded_gumbel_draw(
                 base, bias, self.temp, self.greedy, self.packed, self.z, self.maximum, self.mass,
-                self.seed, self.counter + step, step, base.stride(0), bias.stride(0), start, valid,
-                self.shard, self.steps, BLOCK=4096, num_warps=8)
+                self.seed, self.counter + step, step, start, valid, self.shard, self.steps,
+            )
         return self.packed
 
     def probabilities(self, valid, out):
@@ -120,8 +68,7 @@ class ShardedProposal:
             dist.all_reduce(maximum, op=dist.ReduceOp.MAX, group=head.tp_group)
             self.mass.mul_(self.maximum.sub_(maximum).exp_())
             dist.all_reduce(self.mass, op=dist.ReduceOp.SUM, group=head.tp_group)
-        _normalize_kernel[(self.batch * self.steps, triton.cdiv(self.shard, 1024))](
-            self.z, maximum, self.mass, self.shard, valid, BLOCK=1024)
+        self._dspark_ops.sharded_normalize(self.z, maximum, self.mass, self.shard, valid, self.batch * self.steps)
         local = self.z.view(self.batch, self.steps, self.shard)
         gathered = None
         if head.all_reduce:

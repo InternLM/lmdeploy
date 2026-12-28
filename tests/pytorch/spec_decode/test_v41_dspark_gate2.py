@@ -209,6 +209,8 @@ for rollback in (True, False, None):
 
 def _check_stop_checkpoint(monkeypatch, rollback):
 
+    from lmdeploy.pytorch.backends import get_backend
+    from lmdeploy.pytorch.backends.attention import V41AttentionBuildSpec
     from lmdeploy.pytorch.consts import (
         V41_COMPRESS_STATE_R2_CACHE_NAME,
         V41_ENGRAM_HISTORY_CACHE_NAME,
@@ -231,6 +233,7 @@ def _check_stop_checkpoint(monkeypatch, rollback):
     state = {V41_WINDOW_KV_CACHE_NAME: win, V41_COMPRESS_STATE_R2_CACHE_NAME: r2, V41_ENGRAM_HISTORY_CACHE_NAME: eng}
     target = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
     torch.nn.Module.__init__(target)
+    target._attn_impl = get_backend().build_op(V41AttentionBuildSpec(512, 512**-0.5, 128, 0))
     tx = begin_v41_spec_transaction(inputs.state_offsets, inputs.history_lengths, 6, window_state_fp8=win,
                                     r2_state=r2, engram_history=eng, total_tokens=6)
     target._pending_spec_tx = tx if rollback else None

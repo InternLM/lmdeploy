@@ -1,0 +1,204 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""Backend interface for DeepSeek-V4.1 DSpark draft, AV, and sampling operators."""
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+
+from .base import BuildSpec
+
+
+class DSparkOpsImpl(ABC):
+    """Device-agnostic operator contract for DeepSeek-V4.1 DSpark."""
+
+    supports_triton_kernels: bool = False
+    decode_graph_staging: Any = None
+
+    @abstractmethod
+    def pack_window_tokens_fp8(
+        self,
+        kv_tokens: torch.Tensor,
+        window_state_fp8: torch.Tensor,
+        slot: torch.Tensor,
+        positions: torch.Tensor,
+        *,
+        dst2_cache: torch.Tensor | None = None,
+        slot2: torch.Tensor | None = None,
+        positions2: torch.Tensor | None = None,
+    ) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def unpack_window_tokens_fp8_ref(self, window_state_fp8: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError
+
+    @abstractmethod
+    def draft_sparse_attention_ref(
+        self,
+        q_flat: torch.Tensor,
+        window_state_fp8: torch.Tensor,
+        indices: torch.Tensor,
+        topk_len: torch.Tensor,
+        attn_sink: torch.Tensor,
+        softmax_scale: float,
+    ) -> torch.Tensor:
+        raise NotImplementedError
+
+    def draft_sparse_attention(
+        self,
+        q_flat: torch.Tensor,
+        window_state_fp8: torch.Tensor,
+        indices: torch.Tensor,
+        topk_len: torch.Tensor,
+        attn_sink: torch.Tensor,
+        softmax_scale: float,
+        *,
+        sched_meta: Any = None,
+    ) -> torch.Tensor:
+        del sched_meta
+        return self.draft_sparse_attention_ref(
+            q_flat, window_state_fp8, indices, topk_len, attn_sink, softmax_scale
+        )
+
+    def get_draft_mla_metadata(self, device: torch.device) -> Any:
+        del device
+        return None
+
+    def warmup_draft_sparse_mla(self, device: torch.device, num_local_heads: int) -> None:
+        del device, num_local_heads
+
+    @abstractmethod
+    def build_draft_sparse_indices(
+        self,
+        history_lengths: torch.Tensor,
+        slot: torch.Tensor,
+        query_len: int,
+        window_size: int,
+        ring_capacity: int,
+        *,
+        flashmla_pad_len: int = 1,
+        block: int = 128,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        raise NotImplementedError
+
+    @abstractmethod
+    def prepare_ctx_meta(
+        self,
+        history_lengths: torch.Tensor,
+        q_seqlens: torch.Tensor,
+        accepted_lengths: torch.Tensor,
+        state_ids: torch.Tensor,
+        target_pos: torch.Tensor | None,
+        total_tokens: int,
+        cap_tokens: int,
+        eff_max_q: int,
+        window_size: int,
+        out_pos: torch.Tensor,
+        out_slot: torch.Tensor,
+        out_ring: torch.Tensor,
+    ) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def fused_add_argmax_vocab_i64(
+        self,
+        local_base: torch.Tensor,
+        local_bias: torch.Tensor,
+        vocab_start: int,
+        valid_local_v: int,
+    ) -> torch.Tensor:
+        raise NotImplementedError
+
+    @abstractmethod
+    def sharded_gumbel_draw(
+        self,
+        base: torch.Tensor,
+        bias: torch.Tensor,
+        temp: torch.Tensor,
+        greedy: torch.Tensor | None,
+        packed: torch.Tensor,
+        z: torch.Tensor | None,
+        maximum: torch.Tensor | None,
+        mass: torch.Tensor | None,
+        seed: int,
+        counter: int,
+        step: int,
+        start: int,
+        valid: int,
+        shard: int,
+        steps: int,
+    ) -> torch.Tensor:
+        raise NotImplementedError
+
+    @abstractmethod
+    def sharded_normalize(
+        self,
+        z: torch.Tensor,
+        maximum: torch.Tensor,
+        mass: torch.Tensor,
+        shard: int,
+        valid: int,
+        total_rows: int,
+    ) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def assign_draft_token_budget(
+        self,
+        confidence_probs: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        capacities: torch.Tensor,
+        draft_budget: int,
+        survival_scratch: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        raise NotImplementedError
+
+    def can_pack_layout(self, slot_ids: torch.Tensor) -> bool:
+        del slot_ids
+        return False
+
+    @abstractmethod
+    def pack_layout(
+        self,
+        caps: torch.Tensor,
+        width: int,
+        total: int,
+        dense: torch.Tensor | None = None,
+        packed: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        raise NotImplementedError
+
+    def warmup_av_kernels(self, device: torch.device | str, num_spec_tokens: int = 5) -> None:
+        del device, num_spec_tokens
+
+    def warmup_rejection(
+        self,
+        device: torch.device | str,
+        steps: int,
+        vocab: int,
+        probabilistic: bool,
+    ) -> None:
+        del device, steps, vocab, probabilistic
+
+
+@dataclass(frozen=True)
+class DSparkOpsBuildSpec(BuildSpec[DSparkOpsImpl]):
+    """Build specification for DeepSeek-V4.1 DSpark operators."""
+
+
+_CACHED_DSPARK_OPS: dict[type, DSparkOpsImpl] = {}
+
+
+def default_dspark_ops() -> DSparkOpsImpl:
+    """Return a cached DSparkOpsImpl for standalone helpers and ``__new__`` test stubs."""
+    from .selector import get_backend
+
+    backend = get_backend()
+    ops = _CACHED_DSPARK_OPS.get(backend)
+    if ops is None:
+        ops = backend.build_op(DSparkOpsBuildSpec())
+        _CACHED_DSPARK_OPS[backend] = ops
+    return ops

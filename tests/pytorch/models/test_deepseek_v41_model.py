@@ -4858,10 +4858,6 @@ class TestDeepseekV41TurboHotfixes:
             lambda dev, heads: called.append(f'indexer:{heads}'))
         if not HAS_CUDA:
             monkeypatch.setattr(model, '_has_r2_layers', False)  # C2 warmup allocates real CUDA tensors.
-        # This CPU policy test mocks CUDA availability and both warmup
-        # callbacks. Do not issue real auxiliary Triton warmup allocations.
-        if not HAS_CUDA:
-            monkeypatch.setattr(v41_model_mod, 'triton', None)
         model.warmup_kernels(torch.device('cuda:0'))
         assert called == [f'attn:({model.layers[0].attn.n_local_heads},)', f'indexer:{model.args.index_n_heads}',
                           'router']

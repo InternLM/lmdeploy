@@ -18,17 +18,12 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+from lmdeploy.pytorch.backends import get_backend
+from lmdeploy.pytorch.backends.dspark import DSparkOpsBuildSpec, default_dspark_ops
 from lmdeploy.pytorch.backends.rejection_sampling import PLACEHOLDER_TOKEN_ID
 from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, SamplingInputs
 from lmdeploy.pytorch.model_inputs import ModelInputs
 from lmdeploy.utils import get_logger
-
-try:
-    import triton
-    import triton.language as tl
-except ImportError:  # pragma: no cover - CPU-only fallback environments
-    triton = None
-    tl = None
 
 logger = get_logger('lmdeploy')
 
@@ -127,167 +122,18 @@ def has_guided_response_formats(sampling_inputs: Any) -> bool:
     return bool(rfs) and any(rf is not None for rf in rfs)
 
 
-if triton is not None:
-
-    @triton.jit
-    def _count_survival_at_least(
-        survival_ptr,
-        num_slots,
-        threshold,
-        BLOCK_SIZE: tl.constexpr,
-    ):
-        count = 0
-        for start in range(0, num_slots, BLOCK_SIZE):
-            offsets = start + tl.arange(0, BLOCK_SIZE)
-            bits = tl.load(survival_ptr + offsets, mask=offsets < num_slots, other=-1)
-            count += tl.sum((bits >= threshold).to(tl.int32))
-        return count
-
-    @triton.jit(do_not_specialize=['num_reqs', 'draft_budget'])
-    def _assign_draft_token_budget_kernel(
-        confidence_probs_ptr,
-        confidence_probs_stride,
-        idx_mapping_ptr,
-        capacities_ptr,
-        survival_ptr,
-        num_reqs,
-        draft_budget,
-        NUM_STEPS: tl.constexpr,
-        BLOCK_REQS: tl.constexpr,
-        BLOCK_SIZE: tl.constexpr,
-    ):
-        # Non-negative FP32 probabilities order identically under int32 bitcast.
-        for start in range(0, num_reqs, BLOCK_REQS):
-            reqs = start + tl.arange(0, BLOCK_REQS)
-            mask = reqs < num_reqs
-            req_idx = tl.load(idx_mapping_ptr + reqs, mask=mask, other=0)
-            cap = tl.load(capacities_ptr + reqs, mask=mask, other=0)
-            survival = tl.full([BLOCK_REQS], 1.0, tl.float32)
-            for step in tl.static_range(NUM_STEPS):
-                prob = tl.load(
-                    confidence_probs_ptr + req_idx * confidence_probs_stride + step,
-                    mask=mask,
-                    other=0.0,
-                )
-                prob = tl.where(prob >= 0.0, tl.minimum(prob, 1.0), 0.0)
-                survival *= prob
-                bits = tl.where(step < cap, survival.to(tl.int32, bitcast=True), -1)
-                tl.store(survival_ptr + reqs * NUM_STEPS + step, bits, mask=mask)
-        tl.debug_barrier()
-
-        num_slots = num_reqs * NUM_STEPS
-        lo = 0
-        hi = 0x7F800000
-        while lo < hi:
-            mid = lo + (hi - lo + 1) // 2
-            if _count_survival_at_least(survival_ptr, num_slots, mid, BLOCK_SIZE) >= draft_budget:
-                lo = mid
-            else:
-                hi = mid - 1
-        ties_left = draft_budget - _count_survival_at_least(survival_ptr, num_slots, lo + 1, BLOCK_SIZE)
-
-        for start in range(0, num_reqs, BLOCK_REQS):
-            reqs = start + tl.arange(0, BLOCK_REQS)
-            mask = reqs < num_reqs
-            num_above = tl.zeros([BLOCK_REQS], tl.int32)
-            num_tied = tl.zeros([BLOCK_REQS], tl.int32)
-            for step in tl.static_range(NUM_STEPS):
-                bits = tl.load(survival_ptr + reqs * NUM_STEPS + step, mask=mask, other=-1)
-                num_above += (bits > lo).to(tl.int32)
-                num_tied += (bits == lo).to(tl.int32)
-            tied_before = tl.cumsum(num_tied, axis=0) - num_tied
-            num_taken = tl.minimum(num_tied, tl.maximum(ties_left - tied_before, 0))
-            tl.store(capacities_ptr + reqs, num_above + num_taken, mask=mask)
-            ties_left -= tl.sum(num_tied)
-
-
-    @triton.jit(do_not_specialize=['batch', 'total'])
-    def _pack_layout_kernel(Caps, Storage, Dense, Packed, total,
-                            batch, WIDTH: tl.constexpr, BLOCK: tl.constexpr, TILE: tl.constexpr):
-        # One CTA scans all requests. Only live columns write to the packed outputs.
-        Lengths = Storage
-        Verified = Lengths + batch
-        Offsets = Verified + batch
-        Rows = Offsets + batch + 1
-        Columns = Rows + total
-        Restore = Columns + total + ((batch + 1) % 2)
-        base = 0
-        cols = tl.arange(0, TILE)
-        for start in range(0, batch, BLOCK):
-            rows = start + tl.arange(0, BLOCK)
-            active = rows < batch
-            lengths = tl.load(Caps + rows, active, -1) + 1
-            offsets = base + tl.cumsum(lengths, 0) - lengths
-            tl.store(Verified + rows, lengths - 1, active)
-            tl.store(Lengths + rows, lengths, active)
-            tl.store(Offsets + rows, offsets, active)
-            dense = rows[:, None] * WIDTH + cols[None, :]
-            dest = offsets[:, None] + cols[None, :]
-            live = cols[None, :] < lengths[:, None]
-            restore = offsets[:, None] + tl.minimum(cols[None, :], lengths[:, None] - 1)
-            tl.store(Restore + dense, restore, active[:, None] & (cols[None, :] < WIDTH))
-            tl.store(Rows + dest, rows[:, None], live)
-            tl.store(Columns + dest, cols[None, :], live)
-            if Dense is not None:
-                tl.store(Packed + dest, tl.load(Dense + dense, live, 0), live)
-            base += tl.sum(lengths, 0)
-        tl.store(Offsets + batch, base)
-
-
 def _pack_layout(caps, width, total, dense=None, packed=None):
-    batch = caps.numel()
-    # Keep lengths and restore 16-byte aligned like the warmup inputs, even
-    # for odd live counts. Otherwise downstream Triton kernels re-specialize.
-    sizes = (batch, batch, batch + 1, total, total, (batch + 1) % 2, batch * width)
-    storage = caps.new_empty(sum(sizes), dtype=torch.long)
-    lengths, verified, offsets, rows, cols, _, restore = storage.split(sizes)
-    _pack_layout_kernel[(1,)](caps, storage, dense, packed, total, batch,
-                              WIDTH=width, BLOCK=128, TILE=triton.next_power_of_2(width))
-    return verified, lengths, offsets, rows, cols, restore.view(batch, width)
+    return default_dspark_ops().pack_layout(caps, width, total, dense, packed)
 
 
 def warmup_dspark_av_kernels(device: torch.device | str, num_spec_tokens: int = 5) -> None:
-    """Pre-compile DSpark AV Triton kernels so step 1 incurs zero JIT latency."""
-    dev = torch.device(device)
-    if dev.type != 'cuda' or triton is None or not torch.cuda.is_available():
-        return
-    num_steps = max(1, int(num_spec_tokens))
-    max_width = num_steps + 1
-    conf = torch.full((2, num_steps), 0.9, dtype=torch.float32, device=dev)
-    idx_map = torch.arange(2, dtype=torch.long, device=dev)
-    caps = torch.full((2,), num_steps, dtype=torch.int32, device=dev)
-    scratch = torch.empty((2 * num_steps,), dtype=torch.int32, device=dev)
-    assign_draft_token_budget(conf, idx_map, caps, num_steps, scratch)
-    for dtype in (torch.long, torch.int32):
-        dense = torch.zeros((2, max_width), device=dev, dtype=dtype)
-        _pack_layout(caps, max_width, 2 + num_steps, dense, dense.new_empty(2 + num_steps))
+    """Pre-compile DSpark AV backend kernels so step 1 incurs zero JIT latency."""
+    default_dspark_ops().warmup_av_kernels(device, num_spec_tokens=num_spec_tokens)
 
 
 def warmup_dspark_rejection(device, steps, vocab, probabilistic):
     """Compile the owner's packed and rectangular verification kernels."""
-    from lmdeploy.pytorch.backends.cuda.rejection_sampling import CudaRejectionSamplingImpl
-    from lmdeploy.pytorch.kernels.cuda.multinomial_sampling import multinomial_sampling
-
-    impl = CudaRejectionSamplingImpl()
-    ids = torch.zeros((2, steps), device=device, dtype=torch.long)
-    bonus = ids.new_zeros(2)
-    greedy = torch.zeros(2, dtype=torch.bool, device=device)
-    logits = torch.zeros((2, steps, vocab), device=device, dtype=torch.float32)
-    draft = torch.full_like(logits, 1. / vocab) if probabilistic else None
-    rows = torch.arange(2 * (steps + 1), device=device).view(2, -1)
-    seeds = rows[:, 0]
-    packed = logits.flatten(0, 1)
-    probs = packed.softmax(-1)
-    # restore[:, :-1] has a non-unit batch stride, even for truncated rows.
-    row_map = rows[:, :-1]
-    row_map[1].sub_(1)
-    impl.forward_greedy(rows, ids)
-    for stride_seeds, mapping in ((bonus, row_map), (seeds, None)):
-        multinomial_sampling(probs[:2], stride_seeds, stride_seeds)
-        for mask in (None, greedy):
-            impl.forward(packed if mapping is not None else logits, ids, bonus, is_greedy=mask,
-                         random_seeds=stride_seeds, random_offsets=stride_seeds, draft_probs=draft,
-                         target_probs_precomputed=probs if mapping is not None else None, target_row_map=mapping)
+    default_dspark_ops().warmup_rejection(device, steps, vocab, probabilistic)
 
 
 def assign_draft_token_budget(
@@ -304,51 +150,9 @@ def assign_draft_token_budget(
     because survival probability ``prod_{j<=i} p_j`` is monotonically
     non-increasing). Exact tie-breaking favors lower request indices.
     """
-    num_reqs = int(idx_mapping.numel())
-    if num_reqs == 0:
-        return capacities
-    if draft_budget <= 0:
-        capacities.zero_()
-        return capacities
-
-    num_steps = int(confidence_probs.size(1))
-    if confidence_probs.is_cuda and triton is not None:
-        idx_l = idx_mapping.to(dtype=torch.int64, device=confidence_probs.device).contiguous()
-        caps_i32 = capacities.to(dtype=torch.int32, device=confidence_probs.device).contiguous()
-        needed = num_reqs * num_steps
-        if survival_scratch is None or survival_scratch.numel() < needed or survival_scratch.device != caps_i32.device:
-            survival_scratch = torch.empty((needed,), dtype=torch.int32, device=caps_i32.device)
-        conf_f32 = confidence_probs.float().contiguous()
-        _assign_draft_token_budget_kernel[(1,)](
-            conf_f32,
-            conf_f32.stride(0),
-            idx_l,
-            caps_i32,
-            survival_scratch,
-            num_reqs,
-            int(draft_budget),
-            NUM_STEPS=num_steps,
-            BLOCK_REQS=256,
-            BLOCK_SIZE=1024,
-            num_warps=8,
-        )
-        capacities.copy_(caps_i32)
-        return capacities
-
-    # Deterministic CPU / fallback reference matching the Triton kernel bit-for-bit.
-    rows = confidence_probs.float().index_select(0, idx_mapping.long()).nan_to_num(nan=0.0).clamp(0.0, 1.0)
-    surv = torch.cumprod(rows, dim=1)
-    steps = torch.arange(num_steps, device=rows.device).unsqueeze(0)
-    eligible = steps < capacities.unsqueeze(1)
-    surv_bits = torch.where(eligible, surv.view(torch.int32), torch.full_like(surv, -1, dtype=torch.int32))
-    flat_bits = surv_bits.reshape(-1)
-    # Stable row-major ordering admits earlier rows first on equal survival.
-    # Masking ineligible entries also handles budgets exceeding the capacity.
-    ranked = flat_bits.argsort(descending=True, stable=True)[:draft_budget]
-    chosen = torch.zeros_like(flat_bits)
-    chosen.scatter_(0, ranked, 1)
-    capacities.copy_((chosen.view_as(eligible) * eligible).sum(dim=1))
-    return capacities
+    return default_dspark_ops().assign_draft_token_budget(
+        confidence_probs, idx_mapping, capacities, draft_budget, survival_scratch
+    )
 
 
 def fit_verify_cost_model(
@@ -656,6 +460,7 @@ class DSparkAdaptiveVerification:
             self.max_slots, self.num_spec_tokens, self.device, ring_depth=self._ring_depth
         )
         self._survival_scratch: torch.Tensor | None = None
+        self._dspark_ops = get_backend().build_op(DSparkOpsBuildSpec())
 
     def sync_cache_config(self, cache_config: Any) -> None:
         """Expand state-slot tracking after executor resolves ``num_state_caches``."""
@@ -912,10 +717,12 @@ class DSparkAdaptiveVerification:
             if confidence_probs is not None:
                 # Directly rank supplied per-batch confidences (shape [B, K]).
                 idx_map = torch.arange(batch_size, dtype=torch.int64, device=device)
-                assign_draft_token_budget(confidence_probs, idx_map, capacities, draft_budget, scratch)
+                self._dspark_ops.assign_draft_token_budget(confidence_probs, idx_map, capacities, draft_budget, scratch)
             else:
                 idx_map = slot_ids.long().clamp(0, self.max_slots - 1)
-                assign_draft_token_budget(self._ring.lagged_gpu, idx_map, capacities, draft_budget, scratch)
+                self._dspark_ops.assign_draft_token_budget(
+                    self._ring.lagged_gpu, idx_map, capacities, draft_budget, scratch
+                )
             dev_tp_group = (
                 getattr(tp_group, 'gpu_group', tp_group)
                 if device.type == 'cuda'
@@ -926,9 +733,9 @@ class DSparkAdaptiveVerification:
                 dist.broadcast(capacities, src=src_global, group=dev_tp_group)
 
         anchors_only = draft_budget <= 0
-        if slot_ids.is_cuda and triton is not None and batch_size:
+        if self._dspark_ops.can_pack_layout(slot_ids) and batch_size:
             total_tokens = batch_size + max(0, draft_budget)
-            verified, q_seqlens, offsets, rows, columns, restore = _pack_layout(
+            verified, q_seqlens, offsets, rows, columns, restore = self._dspark_ops.pack_layout(
                 capacities, self.max_width, total_tokens, None if dense_ids is None else dense_ids.contiguous(),
                 packed_ids)
         else:
