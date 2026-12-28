@@ -502,6 +502,15 @@ class Scheduler:
                 continue
             if self.kv_load_coordinator.defer_stop_if_loading(seq):
                 continue
+            state_manager = self.state_manager
+            if (isinstance(state_manager, SSMStateManager) and state_manager.capacity.bank_width == 1
+                    and state_manager.is_allocated(seq)
+                    and (not seq.state.can_release_blocks()
+                         or any(access.bank_ids for access in state_manager.bank_for(seq).accesses))):
+                # A queued forward can outlive cancellation and advance the
+                # single native state unit; physical KV blocks are held by
+                # SequenceLifecycle until forward completion.
+                seq._recompute_compact_on_resume = True
             seq.state.stop()
 
     def end_session(self, session_id: int):

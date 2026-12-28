@@ -157,8 +157,8 @@ class Qwen4GatedResidual(nn.Module):
                                                     tiled=tiled_norm)
             down, inject = self.input_mix_weight_down, self.block_inject_weight
             rows = normalized.numel() // weight.numel()
-            long_prefill = is_qwen4_long_prefill(rows)
-            packed = self._packed_weights() if rows <= 64 or long_prefill else None
+            long_prefill = rows > 64
+            packed = self._packed_weights()
             if packed is not None and not (_plain_linear(down) and _plain_linear(inject)):
                 packed = None
             down_silu = _get_hc_down_silu(normalized.device) if packed is not None and not long_prefill else None
@@ -230,7 +230,7 @@ class Qwen4GatedResidual(nn.Module):
             short = hyper_input.ndim == 3 and hyper_input.size(0) == 1 and 0 < hyper_input.size(1) <= 64
             # The projection can leave padding between its four logits; the
             # SM90 combine_norm kernels accept any unit-inner-stride injection view.
-            if short or (injection.stride(-1) == 1 and hyper_input.numel() // 8192 in qwen4_prefill_tokens()):
+            if short or injection.stride(-1) == 1:
                 from ..kernels.cuda.qwen4_hc import _try_hc_combine_norm_sm90
 
                 norm = next_hc.hc_norm
@@ -273,7 +273,7 @@ class Qwen4GatedResidual(nn.Module):
                 and (self.hc_count, self.hidden_size, next_hc.hc_count, next_hc.hidden_size) == (4, 2048, 4, 2048)
                 and not torch.is_grad_enabled() and _sm90(hyper_input.device)):
             short = hyper_input.ndim == 3 and hyper_input.size(0) == 1 and 0 < hyper_input.size(1) <= 64
-            if short or (injection.stride(-1) == 1 and hyper_input.numel() // 8192 in qwen4_prefill_tokens()):
+            if short or injection.stride(-1) == 1:
                 from ..kernels.cuda.qwen4_hc import try_moe_hc_combine_norm_sm90
 
                 norm = next_hc.hc_norm

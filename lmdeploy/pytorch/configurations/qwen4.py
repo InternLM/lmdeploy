@@ -49,16 +49,11 @@ def _validate_cache_config(cache_config, *, use_mrope=False):
     if cache_config.enable_prefix_caching:
         if cache_config.prefill_save_alignment % cache_config.block_size:
             raise ValueError('Qwen4 prefill_save_alignment must be a multiple of the cache block size.')
-        from lmdeploy.pytorch.qwen4_prefill import (
-            LONG_PREFILL_TOKENS,
-            MULTIMODAL_PREFILL_TOKENS,
-            plan_qwen4_prefill_dispatch,
-        )
+        from lmdeploy.pytorch.qwen4_prefill import plan_qwen4_prefill_dispatch
 
         cache_config.prefix_cache_block_aligned = True
         cache_config.prefix_cache_exact_kv = True
-        prefill_tokens = MULTIMODAL_PREFILL_TOKENS if use_mrope else LONG_PREFILL_TOKENS
-        cache_config.prefill_checkpoint_planner = partial(plan_qwen4_prefill_dispatch, prefill_tokens=prefill_tokens)
+        cache_config.prefill_checkpoint_planner = plan_qwen4_prefill_dispatch
 
 
 class Qwen4ModelConfigBuilder(AutoModelConfigBuilder):

@@ -154,6 +154,7 @@ class SSMPrefillMetadata:
     checkpoint_cu_starts: torch.Tensor | None = None
     checkpoint_requests: torch.Tensor | None = None
     use_indexed_gdn: bool = False
+    has_active_checkpoints: bool = field(init=False, default=True)
     needs_interior_checkpoint: bool = field(init=False, default=True)
 
     def __post_init__(self):
@@ -207,10 +208,13 @@ class SSMPrefillMetadata:
         # Recompute after the scheduler replaces placeholder IDs with actual reservations.
         # Device-only construction keeps the conservative default without reading GPU lengths.
         if self.checkpoint_ids is None:
+            object.__setattr__(self, 'has_active_checkpoints', False)
             object.__setattr__(self, 'needs_interior_checkpoint', False)
         elif self.cu_seqlens.device.type == 'cpu':
-            interior = (self.checkpoint_ids > 0) & (self.checkpoint_offsets > 0) & (
+            active = self.checkpoint_ids > 0
+            interior = active & (self.checkpoint_offsets > 0) & (
                 self.checkpoint_offsets < self.cu_seqlens.diff())
+            object.__setattr__(self, 'has_active_checkpoints', bool(active.any()))
             object.__setattr__(self, 'needs_interior_checkpoint', bool(interior.any()))
 
     @classmethod

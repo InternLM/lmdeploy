@@ -9,7 +9,7 @@ pytestmark = pytest.mark.skipif(
 @torch.inference_mode()
 @pytest.mark.parametrize('include_long_request', [False, True])
 def test_prefill_gated_norm_uses_request_lengths_under_batch_reordering(include_long_request):
-    from lmdeploy.pytorch.kernels.cuda.qwen4_gated_norm import prefill_sigmoid_rms_norm, sigmoid_rms_norm
+    from lmdeploy.pytorch.kernels.cuda.qwen4_gated_norm import sigmoid_rms_norm
     from lmdeploy.pytorch.qwen4_prefill import LONG_PREFILL_TOKENS
 
     heads = 32
@@ -22,31 +22,24 @@ def test_prefill_gated_norm_uses_request_lengths_under_batch_reordering(include_
               for length in lengths]
     weight = torch.randn(128, **options)
 
-    def run(order, sources):
+    def run(order):
         lengths_in_order = [lengths[i] for i in order]
         x, gate = (torch.cat([inputs[i][j] for i in order]) for j in (0, 1))
-        lengths_tensor = torch.tensor(lengths_in_order, device='cuda')
-        cu = torch.cat((lengths_tensor.new_zeros(1), lengths_tensor.cumsum(0)))
-        seq = torch.arange(len(order), device='cuda', dtype=torch.int32).repeat_interleave(lengths_tensor)
-        result = prefill_sigmoid_rms_norm(x, weight, gate, 1e-6, seq, cu, torch.tensor(sources, device='cuda'), heads)
+        result = sigmoid_rms_norm(x, weight, gate, 1e-6)
         return result.split([n * heads for n in lengths_in_order])
 
-    independent = [run([i], [0])[0] for i in range(len(lengths))]
+    independent = [run([i])[0] for i in range(len(lengths))]
     order = list(range(len(lengths)))
     for order in (order, order[::-1]):
-        packed = run(order, [0] * len(order))
+        packed = run(order)
         for result, index in zip(packed, order, strict=True):
             assert torch.equal(result.view(torch.int16), independent[index].view(torch.int16))
-
-    index = len(lengths) - 1
-    continued = run([index], [1])[0]
-    x, gate = inputs[index]
-    assert torch.equal(continued.view(torch.int16), sigmoid_rms_norm(x, weight, gate, 1e-6).view(torch.int16))
 
 
 @pytest.mark.parametrize('rows', [49, 192])
 @torch.inference_mode()
-def test_interleaved_bf16_experts_keep_the_triton_fallback_after_two_loads(rows):
+def test_interleaved_bf16_experts_keep_the_triton_fallback_after_two_loads(monkeypatch, rows):
+    from lmdeploy.pytorch.backends.cuda.moe import qwen4_bf16
     from lmdeploy.pytorch.backends.cuda.moe.qwen4_bf16 import Qwen4Bf16MoEImpl
     from lmdeploy.pytorch.kernels.cuda.moe.fused_moe import fused_moe
 
@@ -72,6 +65,15 @@ def test_interleaved_bf16_experts_keep_the_triton_fallback_after_two_loads(rows)
     route_weights, ids = rand(rows, experts).float().softmax(-1).topk(top_k)
     native = fused_moe(x, w1.transpose(1, 2).contiguous().transpose(1, 2),
                        w2.transpose(1, 2).contiguous().transpose(1, 2), route_weights, ids, top_k)
+
+    # Verify FlashInfer SM90 path covers the former 49..511 dead zone
+    # (outputs reach ~100 in BF16 where 1 ULP is 0.5).
+    if qwen4_bf16.has_flashinfer_moe():
+        fi_out = impl.forward(x, route_weights, ids, packed, w2)
+        torch.testing.assert_close(fi_out, native, atol=0.5, rtol=2e-2)
+
+    # Verify Triton fallback remains bit-exact after two in-place loads.
+    monkeypatch.setattr(qwen4_bf16, 'has_flashinfer_moe', lambda: False)
     actual = impl.forward(x, route_weights, ids, packed, w2)
     assert torch.equal(actual.view(torch.int16), native.view(torch.int16))
 

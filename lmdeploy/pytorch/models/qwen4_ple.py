@@ -223,10 +223,16 @@ class _PLEBatch:
         self.lengths = context.q_seqlens.long()
         self.num_tokens = input_ids.numel()
         self.rows = torch.arange(self.lengths.numel(), device=input_ids.device)
-        indices = torch.arange(self.num_tokens, device=input_ids.device)
-        self.token_rows = torch.searchsorted(self.starts, indices, right=True) - 1
-        self.token_positions = indices - self.starts[self.token_rows]
-        self.valid_tokens = self.token_positions < self.lengths[self.token_rows]
+        if context.is_decoding and self.num_tokens == self.lengths.numel():
+            # Lightweight single-token decode metadata: avoid searchsorted.
+            self.token_rows = self.rows
+            self.token_positions = torch.zeros_like(self.rows)
+            self.valid_tokens = self.lengths > 0
+        else:
+            indices = torch.arange(self.num_tokens, device=input_ids.device)
+            self.token_rows = torch.searchsorted(self.starts, indices, right=True) - 1
+            self.token_positions = indices - self.starts[self.token_rows]
+            self.valid_tokens = self.token_positions < self.lengths[self.token_rows]
 
         state_meta = context.ssm_state_meta
         if state_meta is None:
@@ -468,15 +474,10 @@ class Qwen4PLE(nn.Module):
         token_cache = context.named_state_caches.layer(PLE_TOKEN_STATE, self.layer_idx)
         conv_cache = context.named_state_caches.layer(PLE_CONV_STATE, self.layer_idx)
 
-        batch_cache = getattr(context, '_qwen4_ple_batch_cache', None)
-        if batch_cache is not None:
-            cache_key = (id(input_ids), input_ids.data_ptr(), input_ids.numel())
-            batch = batch_cache.get(cache_key)
-            if batch is None:
-                batch = _PLEBatch(context, input_ids)
-                batch_cache[cache_key] = batch
-        else:
+        batch = getattr(context, '_qwen4_ple_batch', None)
+        if batch is None or batch.num_tokens != input_ids.numel():
             batch = _PLEBatch(context, input_ids)
+            context._qwen4_ple_batch = batch
 
         capturing = hidden.is_cuda and torch.cuda.is_current_stream_capturing()
         side_stream = _get_ple_side_stream(hidden.device) if capturing else None
@@ -539,8 +540,8 @@ class Qwen4PLE(nn.Module):
         output = None
         conv_saved = False
         if (hidden.is_cuda and torch.version.cuda is not None and self.dilation == 3 and batch.prefill is not None
-                and batch.prefill.checkpoint_ids is None and batch.lengths.numel() == 1 and not context.is_dummy
-                and input_ids.numel() == context.max_q_seqlen and input_ids.numel() in qwen4_prefill_tokens(context)):
+                and not batch.prefill.has_active_checkpoints and batch.lengths.numel() == 1 and not context.is_dummy
+                and input_ids.numel() == context.max_q_seqlen):
             from ..kernels.cuda.qwen4_ple import try_ple_prefill_conv_residual
 
             output = try_ple_prefill_conv_residual(conv_input, hidden, gated_value, self.conv1d.weight[:, 0],

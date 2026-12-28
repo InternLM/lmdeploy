@@ -826,7 +826,7 @@ class HFChatTemplate(BaseChatTemplate):
                                                  **kwargs)
         if continue_assistant:
             # Qwen4 terminates each historical assistant turn with IM_END and a newline.
-            suffix = self.tokenizer.encode('<|im_end|>\n')
+            suffix = self.tokenizer.encode('<|im_end|>\n', add_special_tokens=False)
             if not suffix or ids[-len(suffix):] != suffix:
                 raise ValueError('Unexpected Qwen4 assistant turn terminator.')
             ids = ids[:-len(suffix)]

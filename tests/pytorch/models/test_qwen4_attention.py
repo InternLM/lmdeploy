@@ -274,11 +274,10 @@ def test_qsa_scores_visible_groups_and_expands_only_topk_plus_tail():
 
 
 @_INTERPRETER
-@pytest.mark.parametrize('hopper_reference', [False, True])
-def test_qsa_sparse_reader_gets_stable_group_order_and_cutoff_ties(monkeypatch, hopper_reference):
+def test_qsa_sparse_reader_gets_stable_group_order_and_cutoff_ties(monkeypatch):
     from lmdeploy.pytorch.kernels.cuda import sparse_index_topk
 
-    model = Qwen4Attention(_config(), device='cpu', hopper_reference=hopper_reference)
+    model = Qwen4Attention(_config(), device='cpu')
     pages = list(range(1, 34))
     step = _step([pages, [34] + [0] * 32], [1, 1], [2052, 1], page_size=64, is_decoding=True)
     metadata = _metadata(step)
@@ -291,7 +290,7 @@ def test_qsa_sparse_reader_gets_stable_group_order_and_cutoff_ties(monkeypatch, 
     scores = torch.zeros(2, 513)
     scores[0, -1] = 1
     def score(*args, fp16_decode=False):
-        assert fp16_decode is hopper_reference
+        assert fp16_decode is True
         return scores
 
     monkeypatch.setattr(qwen4_qsa, 'score_qsa_index', score)

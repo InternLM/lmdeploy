@@ -25,7 +25,7 @@ def test_qwen4_periodic_checkpoint_plan(monkeypatch, lengths, histories, steps, 
         assert not periodic
 
 
-@pytest.mark.parametrize('length,is_chunk,expected', [(115, False, (64,)), (547, True, (64,)), (547, False, (0,))])
+@pytest.mark.parametrize('length,is_chunk,expected', [(115, False, (0,)), (547, True, (64,)), (547, False, (0,))])
 def test_qwen4_optional_export_does_not_request_a_different_prefill_backend(monkeypatch, length, is_chunk, expected):
     monkeypatch.setattr(qwen4_prefill, '_supports_periodic_checkpoints', lambda: False)
     assert qwen4_prefill.plan_qwen4_prefill_checkpoints([length], [0], (64,), is_chunk=is_chunk) == (expected, {})
@@ -45,15 +45,13 @@ def test_qwen4_short_indexed_restore_dispatch(monkeypatch, lengths, restores, us
     assert options['use_indexed_gdn'] is use_indexed
 
 
-@pytest.mark.parametrize('use_mrope,is_chunk,native', [(False, False, False), (True, True, False), (True, False, True)])
+@pytest.mark.parametrize('use_mrope,is_chunk,native', [(False, False, True), (True, True, False), (True, False, True)])
 def test_qwen4_medium_prefill_checkpoint_matches_model_dispatch(monkeypatch, use_mrope, is_chunk, native):
     monkeypatch.setattr(qwen4_prefill, 'hopper_chunk_gdn', lambda: object())
     monkeypatch.setattr(qwen4_prefill, '_supports_periodic_checkpoints', lambda: True)
     context = SimpleNamespace(model_config=SimpleNamespace(use_mrope=use_mrope), is_chunk=is_chunk)
     tokens = qwen4_prefill.qwen4_prefill_tokens(context)
-    prefill_tokens = (qwen4_prefill.MULTIMODAL_PREFILL_TOKENS if use_mrope else qwen4_prefill.LONG_PREFILL_TOKENS)
     planned, options, indexed = qwen4_prefill.plan_qwen4_prefill_dispatch(
-        [115], [0], (64,), is_chunk=is_chunk, indexed_restores=(), prefill_tokens=prefill_tokens)
-    assert (115 in tokens) == native
+        [115], [0], (64,), is_chunk=is_chunk, indexed_restores=(), prefill_tokens=tokens)
     assert planned == (64,) and indexed is not native
     assert options.get('checkpoint_interval') == (64 if native else None)

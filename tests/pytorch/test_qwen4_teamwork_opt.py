@@ -1,8 +1,5 @@
 """Unit and SM90 parity tests for Qwen4 H200 optimization invariants and Opus P0/P1 hardening."""
 
-import asyncio
-import json
-from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import numpy as np
@@ -11,13 +8,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from lmdeploy.messages import GenerationConfig
 from lmdeploy.pytorch.backends.cuda.graph_runner.runner import CUDAGraphRunner
-from lmdeploy.pytorch.block import LogicalTokenBlocks
-from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig, SSMStateCapacity
-from lmdeploy.pytorch.disagg.config import EngineRole
-from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync, InputsMakerConfig
-from lmdeploy.pytorch.engine.logits_process import SamplingInputs
 from lmdeploy.pytorch.kernels.cuda import qwen4_fast_topk, qwen4_gated_delta, qwen4_nvfp4_reader
 from lmdeploy.pytorch.kernels.cuda.qwen4_qsa import (
     _fill_decode_coordinates,
@@ -26,34 +17,14 @@ from lmdeploy.pytorch.kernels.cuda.qwen4_qsa import (
 )
 from lmdeploy.pytorch.kernels.cuda.qwen4_small_m_gemm import small_m_bf16_linear, small_m_bf16_linear_argmax
 from lmdeploy.pytorch.kernels.cuda.sparse_index_topk import sparse_index_topk
-from lmdeploy.pytorch.messages import SequenceMeta
 from lmdeploy.pytorch.models.qwen4 import (
     Qwen4MoeForConditionalGeneration,
     _pad_decode_graph_buffers_kernel,
 )
 from lmdeploy.pytorch.models.qwen4_hc import _has_no_global_hooks, _is_unhooked_module
-from lmdeploy.pytorch.paging import Scheduler
-from lmdeploy.pytorch.paging.block_trie import BlockTrie
-from lmdeploy.pytorch.paging.compact_state import SSMStateManager
-from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
-from lmdeploy.serve.core.async_engine import AsyncEngine, PreprocessedRequest
-from lmdeploy.serve.openai.protocol import (
-    ChatCompletionRequest,
-    ChatCompletionResponseStreamChoice,
-    ChatCompletionStreamResponse,
-    DeltaMessage,
-)
-from lmdeploy.serve.parsers.reasoning_parser import ReasoningParser
-from lmdeploy.serve.parsers.response_parser import BaseResponseParser
-from lmdeploy.tokenizer import DetokenizeState, Tokenizer
 
 _IS_SM90 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
 _SM90_SKIP = pytest.mark.skipif(not _IS_SM90, reason='Requires SM90 GPU')
-_QWEN4_TOK_CANDIDATES = (
-    '/mnt/shared-storage-user/gpfs2-shared-public/huggingface/hub/'
-    'models--Qwen--Qwen4-35B-A3B-FP8/snapshots/4d35041fcd017a5608bd83bb65388757919d029c',
-    '/checkpoints/models--Qwen--Qwen4-35B-A3B-FP8/snapshots/4d35041fcd017a5608bd83bb65388757919d029c',
-)
 
 
 
@@ -609,15 +580,14 @@ def test_qwen4_hc_combine_norm_1cta_strided_z_and_up_gate_mix_parity():
     z_strided = z_full[..., 8192:].unflatten(-1, (32, 128))
     nw = torch.randn((128,), device=device, dtype=torch.bfloat16) * 0.1
     with torch.no_grad():
-        got_z = try_sigmoid_rms_norm_strided_z(core.reshape(-1, 128), nw, z_strided[0], 1e-6, hopper_reference=True)
-        ref_z = try_sigmoid_rms_norm(core.reshape(-1, 128), nw, z_strided.reshape(-1, 128).contiguous(), 1e-6,
-                                     hopper_reference=True)
+        got_z = try_sigmoid_rms_norm_strided_z(core.reshape(-1, 128), nw, z_strided[0], 1e-6)
+        ref_z = try_sigmoid_rms_norm(core.reshape(-1, 128), nw, z_strided.reshape(-1, 128).contiguous(), 1e-6)
     assert got_z is not None and ref_z is not None
     assert torch.equal(got_z.view(torch.uint8), ref_z.view(torch.uint8))
 
-    # 3. HcUpGateMixSmallM parity across row_groups_per_cta regimes (8, 24, 48).
+    # 3. HcUpGateMixSmallM parity across row_groups_per_cta regimes (8, 17, 24, 48).
     up_w = torch.randn((8192, 256), device=device, dtype=torch.bfloat16) * 0.05
-    for m in (8, 24, 48):
+    for m in (8, 17, 24, 48):
         low = torch.randn((1, m, 256), device=device, dtype=torch.bfloat16) * 0.2
         xn = torch.randn((1, m, 8192), device=device, dtype=torch.bfloat16) * 0.2
         with torch.no_grad():

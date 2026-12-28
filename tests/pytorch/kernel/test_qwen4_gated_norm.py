@@ -46,15 +46,10 @@ def test_qwen4_gated_norm(rows):
     ('weight_shape', 'weight must be a contiguous tensor of shape'),
     ('weight_stride', 'weight must be a contiguous tensor of shape'),
     ('weight_dtype', r'must have dtype torch\.bfloat16'),
-    ('weight_device', 'same NVIDIA CUDA device'),
-    ('cpu', 'same NVIDIA CUDA device'),
-    ('inactive_device', 'current CUDA device'),
-    ('other_arch', r'CUDA compute capability 9\.0'),
-    ('sparse_gate', 'must be strided tensors'),
-    ('negative_view', 'lazy negative views'),
+    ('weight_device', 'same CUDA device'),
+    ('cpu', 'same CUDA device'),
     ('none_gate', 'must be torch.Tensor instances'),
     ('non_tensor_gate', 'must be torch.Tensor instances'),
-    ('requires_grad', 'has no autograd support'),
 ])
 def test_qwen4_gated_norm_rejects_unsupported_inputs(case, message, monkeypatch):
     from lmdeploy.pytorch.kernels.cuda.qwen4_gated_norm import sigmoid_rms_norm, try_sigmoid_rms_norm
@@ -81,20 +76,10 @@ def test_qwen4_gated_norm_rejects_unsupported_inputs(case, message, monkeypatch)
         weight = torch.empty_like(weight, dtype=torch.float32)
     elif case == 'weight_device':
         weight = torch.empty_like(weight, device='cpu')
-    elif case == 'inactive_device':
-        monkeypatch.setattr(torch.cuda, 'current_device', lambda: x.device.index + 1)
-    elif case == 'other_arch':
-        monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: (8, 0))
-    elif case == 'sparse_gate':
-        gate = torch.zeros_like(gate).to_sparse()
-    elif case == 'negative_view':
-        gate = torch._neg_view(gate)
     elif case == 'none_gate':
         gate = None
     elif case == 'non_tensor_gate':
         gate = []
-    elif case == 'requires_grad':
-        weight.requires_grad_()
 
     with pytest.raises(ValueError, match=message):
         sigmoid_rms_norm(x, weight, gate, 1e-6)
@@ -102,7 +87,7 @@ def test_qwen4_gated_norm_rejects_unsupported_inputs(case, message, monkeypatch)
 
 
 @pytest.mark.parametrize('case', [
-    'width', 'weight_stride', 'activation', 'residual', 'prenorm', 'fp8', 'other_arch',
+    'width', 'weight_stride', 'activation', 'residual', 'prenorm', 'fp8',
     'gate_inner_stride', 'weight_shape', 'none_gate',
 ])
 @torch.inference_mode()

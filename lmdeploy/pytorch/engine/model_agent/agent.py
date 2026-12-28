@@ -858,6 +858,11 @@ class BaseModelAgent:
     async def async_sampling_logits(self, logits: torch.Tensor, inputs: ModelInputs,
                                     extra_inputs: ExtraInputs, sampling_inputs: SamplingInputs):
         """Sampling logits."""
+        if sampling_inputs.session_to_cleanup:
+            if self.guided_decoding_manager is not None:
+                for session_id in sampling_inputs.session_to_cleanup:
+                    self.guided_decoding_manager.remove_processor(session_id)
+            sampling_inputs.session_to_cleanup = []
         if self.spec_agent.is_enabled():
             target_logits = getattr(extra_inputs, 'target_logits', None)
             if target_logits is not None and target_logits.device.type == 'npu':

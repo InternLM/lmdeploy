@@ -171,7 +171,6 @@ def try_hc_up_gate_mix_small_m(low: torch.Tensor, xn: torch.Tensor, weight: torc
                               hc_count: int) -> torch.Tensor | None:
     """Use the native Hopper schedule for the Qwen4-35B-A3B decode geometry."""
     if (hc_count == 4 and low.size(-1) == 256 and 0 < low.numel() <= 64 * 256
-            and low.numel() != 17 * 256
             and xn.size(-1) == 8192 and low.shape[:-1] == xn.shape[:-1] and weight.shape == (8192, 256)
             and low.dtype == xn.dtype == weight.dtype == torch.bfloat16
             and low.is_cuda and low.device == xn.device == weight.device

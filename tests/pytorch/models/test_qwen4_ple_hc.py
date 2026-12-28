@@ -62,7 +62,7 @@ def _run(model, caches, ids, hidden, lengths, histories, source_ids, output_ids,
     context = SimpleNamespace(q_start_loc=lengths_tensor.cumsum(0) - lengths_tensor,
                               q_seqlens=lengths_tensor, kv_seqlens=lengths_tensor + torch.tensor(histories),
                               state_offsets=inputs, ssm_state_meta=state, ssm_prefill_meta=prefill,
-                              named_state_caches=caches)
+                              named_state_caches=caches, is_decoding=False)
     return model(hidden, ids, context)
 
 

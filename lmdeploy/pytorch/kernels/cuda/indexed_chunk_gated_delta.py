@@ -19,7 +19,7 @@ from fla.ops.kda.gate import kda_gate_chunk_cumsum
 from fla.ops.utils import chunk_local_cumsum
 from fla.ops.utils.constant import RCP_LN2
 
-from .indexed_chunk_state import _is_h200, indexed_chunk_state_fwd
+from .indexed_chunk_state import _is_sm90, indexed_chunk_state_fwd
 
 
 @cache
@@ -42,7 +42,7 @@ def _try_wide_gdn_output(q, k, v, h, g, scale, cu_seqlens, chunk_indices, state_
     if (q.shape[0] != 1 or q.shape[1] < 512 or q.shape[1] % 64 or q.shape[2:] not in ((16, 128), (32, 128))
             or k.shape != q.shape or v.shape != (*q.shape[:2], 32, 128) or q.dtype != torch.bfloat16
             or not q.is_cuda or not state_v_first or cu_seqlens is None
-            or cu_seqlens.numel() != 2 or not _is_h200(q.device)):
+            or cu_seqlens.numel() != 2 or not _is_sm90(q.device)):
         return None
     kernel = _wide_output_kernel()
     if kernel is None:

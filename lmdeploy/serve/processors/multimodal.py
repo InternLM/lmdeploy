@@ -521,6 +521,8 @@ class MultimodalProcessor:
                                                            **expanded_kwargs)
                 if image_tokens_expanded and results['input_ids'] != supplied_ids:
                     raise RuntimeError('Expanded image preprocessing changed the submitted token IDs.')
+                if kwargs.get('need_prompt_text', False) and results.get('prompt') is None and 'input_ids' in results:
+                    results['prompt'] = chat_template.tokenizer.decode(results['input_ids'])
             else:
                 results = await self.vl_encoder.preprocess(messages,
                                                            mm_processor_kwargs=mm_processor_kwargs)

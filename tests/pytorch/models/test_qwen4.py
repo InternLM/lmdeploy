@@ -18,9 +18,7 @@ from lmdeploy.pytorch.engine.cache_engine.view import NamedCacheView
 from lmdeploy.pytorch.engine.model_agent.agent import model_forward
 from lmdeploy.pytorch.model_inputs import BuildModelContext, ModelInputs
 from lmdeploy.pytorch.models.patch import build_patched_model
-from lmdeploy.pytorch.models.qwen3_vl import Qwen3VLVisionModel, Qwen3VLVisionPatchEmbed
-from lmdeploy.pytorch.models.qwen4 import Qwen4GatedRMSNorm, Qwen4MoeTopKRouter
-from lmdeploy.pytorch.models.qwen4_attention import Qwen4Attention, Qwen4Indexer
+from lmdeploy.pytorch.models.qwen4 import Qwen4MoeTopKRouter
 from lmdeploy.pytorch.nn.moe.blocked_fp8 import FusedMoEBlockedF8
 from lmdeploy.pytorch.nn.moe.default import FusedMoE
 from lmdeploy.pytorch.strategies.ar import ARStrategyFactory
@@ -98,42 +96,6 @@ def _build_cpu_model(fp8=False, *, multimodal=False, language_model_only=False, 
     cpu = torch.device('cpu') if device is None else device
     model = build_patched_model(model_config, device=cpu, build_model_ctx=build_ctx)
     return model, model_config
-
-
-@pytest.mark.parametrize('numerics, message', [('unknown', 'must be default or hopper_reference'),
-                                               ('hopper_reference', 'requires an NVIDIA SM90 GPU')])
-def test_qwen4_rejects_unsupported_numerics_on_cpu(numerics, message):
-    config = _config()
-    config.lmdeploy_qwen4_numerics = numerics
-    model_config = AutoModelConfigBuilder.build(config, device_type='cuda')
-    model_config.dtype = torch.bfloat16
-    with pytest.raises(ValueError, match=message):
-        build_patched_model(model_config, device=torch.device('cpu'))
-
-
-@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
-                    reason='Requires CUDA SM90')
-def test_qwen4_hopper_reference_is_selected_per_model():
-    from lmdeploy.pytorch.config import override_hf_config
-
-    def build(hopper_reference, value_head_dim=128):
-        config = _config()
-        config.text_config.linear_key_head_dim = 128
-        config.text_config.linear_value_head_dim = value_head_dim
-        model_config = AutoModelConfigBuilder.build(config, device_type='cuda')
-        model_config.dtype = torch.bfloat16
-        if hopper_reference:
-            override_hf_config(model_config.hf_config, {'lmdeploy_qwen4_numerics': 'hopper_reference'})
-        build_ctx = BuildModelContext(state_cache_is_indexed=True)
-        return build_patched_model(model_config, build_model_ctx=build_ctx)
-
-    default, reference = build(False), build(True)
-    for model, expected in ((default, False), (reference, True), (build(False), False)):
-        for module_type, count in ((Qwen4GatedRMSNorm, 3), (Qwen4Attention, 1), (Qwen4Indexer, 1)):
-            modes = [module.hopper_reference for module in model.modules() if isinstance(module, module_type)]
-            assert modes == [expected] * count
-    with pytest.raises(ValueError, match='128-wide GDN value heads'):
-        build(True, value_head_dim=64)
 
 
 @pytest.mark.parametrize('spec_options', [
@@ -290,10 +252,13 @@ def test_qwen4_only_admits_new_graphs_with_device_headroom(monkeypatch):
     monkeypatch.setattr(torch.cuda, 'mem_get_info', lambda _: (available, 100 * 1024**3))
     keys = [(3, True, False, 1, width) for width in range(64, 8 * 64 + 1, 64)]
     key = (3, True, False, 1, 9 * 64)
+    key2 = (3, True, False, 1, 10 * 64)
     assert not model.can_capture_cudagraph(key, (), device)
     available = 20 * 1024**3
-    assert model.can_capture_cudagraph(key, (), device)
-    assert not model.can_capture_cudagraph(key, keys, device)
+    # Rejected keys are cached so a later step does not re-probe headroom.
+    assert not model.can_capture_cudagraph(key, (), device)
+    assert model.can_capture_cudagraph(key2, (), device)
+    assert not model.can_capture_cudagraph(key2, keys, device)
     assert model.can_capture_cudagraph((3, True, False, 1, 2051, 5120), keys, device)
 
 
@@ -544,50 +509,6 @@ def test_qwen4_eager_runner_routes_ple_gdn_qsa_and_final_mixer(monkeypatch):
         output = runner(**inputs)
     assert events == [('gdn', 0), ('ple', 1), ('gdn', 1), ('qsa', 2), ('gdn', 3), ('mix', 4)]
     torch.testing.assert_close(output['hidden_states'], torch.full((1, 2, 128), 2, dtype=torch.bfloat16))
-
-
-@pytest.mark.parametrize('tokens', [2, 512])
-@pytest.mark.parametrize('observer', ['lambda', 'hook'])
-@torch.inference_mode()
-def test_qwen4_hc_fusion_preserves_legacy_layer_dispatch(monkeypatch, tokens, observer):
-    from lmdeploy.pytorch.models import qwen4
-
-    text = qwen4.Qwen4TextModel.__new__(qwen4.Qwen4TextModel)
-    torch.nn.Module.__init__(text)
-    text.hc_count = 4
-    text.conv_kernel_size = 4
-    text.embed_tokens = lambda ids: torch.zeros((*ids.shape, 2048), dtype=torch.bfloat16)
-    text.rotary_emb = lambda hidden, positions: (hidden, hidden)
-    text.gated_delta_meta_builder = lambda *args: None
-    text.hyper_connection_mixer = SimpleNamespace(mix=lambda residual: (residual[..., :2048], None))
-    layer = qwen4.Qwen4DecoderLayer.__new__(qwen4.Qwen4DecoderLayer)
-    torch.nn.Module.__init__(layer)
-    layer.ple = None
-    text.layers = torch.nn.ModuleList([layer])
-    calls = []
-
-    def legacy_forward(residual, *args):
-        calls.append('forward')
-        return residual
-
-    if observer == 'lambda':
-        monkeypatch.setattr(layer, 'forward', legacy_forward)
-    else:
-        monkeypatch.setattr(type(layer), 'forward', lambda self, *args: legacy_forward(*args))
-
-        def observe(module, inputs, result):
-            assert module is layer and result is inputs[0]
-            calls.append('hook')
-
-        layer.register_forward_hook(observe)
-
-    monkeypatch.setattr(qwen4, '_sm90', lambda device: True)
-    decoding = tokens == 2
-    context = SimpleNamespace(state_offsets=None, global_is_decoding=lambda: decoding,
-                              is_decoding=decoding, is_dummy=False)
-    ids = torch.ones(1, tokens, dtype=torch.int64)
-    assert text(ids, ids, context, None).shape == (1, tokens, 2048)
-    assert calls == (['forward'] if observer == 'lambda' else ['forward', 'hook'])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),

@@ -126,10 +126,12 @@ def test_exact_kv_end_session_keeps_private_tail_until_forward_completes():
     assert scheduler.schedule(is_prefill=True).running == [seq]
     full, tail = seq.logical_blocks.get_real_blocks()
     access = owner.submit_prefill((owner.bank_for(seq),))
+    forward_id = scheduler.sequence_lifecycle.submit_pd_forward([seq])
     scheduler.end_session(0)
     assert scheduler.block_manager.allocator.get_ref_count(full) == 2  # Trie plus the submitted work.
     assert scheduler.block_manager.allocator.get_ref_count(tail) == 1
     owner.acknowledge(access.access_id)
+    scheduler.sequence_lifecycle.complete_pd_forward(forward_id)
     assert scheduler.block_manager.allocator.get_ref_count(full) == 1
     assert scheduler.block_manager.allocator.get_ref_count(tail) == 0
 

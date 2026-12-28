@@ -9,7 +9,6 @@ from inspect import signature
 import torch
 
 from lmdeploy.pytorch.kernels.cuda.moe.fused_moe import fused_moe
-from lmdeploy.pytorch.qwen4_prefill import is_qwen4_long_prefill
 from lmdeploy.utils import get_logger
 
 from .default import TritonFusedMoEImpl
@@ -74,7 +73,8 @@ class Qwen4Bf16MoEImpl(TritonFusedMoEImpl):
         rows = hidden_states.size(0)
         if rows == 0:
             return torch.empty_like(hidden_states)
-        if rows > 48 and not is_qwen4_long_prefill(rows):
+        if (gate_up_bias is not None or down_bias is not None or expert_list is not None
+                or act_func is not None or not has_flashinfer_moe()):
             return fused_moe(hidden_states, gate_up_weights, down_weights, topk_weights, topk_ids, self.top_k,
                              w1_up_gate_interleave=_INTERLEAVE)
 

@@ -1754,7 +1754,8 @@ class InputsMakerAsync:
             if snapshot is not None:
                 batch_id, plan = snapshot
                 forward_inputs['cache_inputs'] = replace(carrier, decode_save_plan=plan, decode_save_id=batch_id)
-        if next_running and getattr(self.config, 'role', None) == EngineRole.Decode:
+        if next_running and (getattr(self.config, 'role', None) == EngineRole.Decode
+                             or self.compact_state_manager is not None):
             # Session cancellation can run during forward_async. The new
             # forward already owns its block table at that point.
             forward_id = self.scheduler.sequence_lifecycle.submit_pd_forward(next_running)
