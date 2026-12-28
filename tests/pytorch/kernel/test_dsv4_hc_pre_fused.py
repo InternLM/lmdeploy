@@ -129,7 +129,7 @@ def test_pre_norm_matches_unfused_and_replays(rows, sinkhorn_iters, monkeypatch)
         return _unfused_pre(x, mixes, scale, base, weight, sinkhorn_iters, 1e-5)
 
     _assert_exact(run(), reference())
-    assert bool(calls) == (rows <= 64)
+    assert bool(calls) == (rows <= 512)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):

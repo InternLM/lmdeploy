@@ -123,12 +123,12 @@ def _get_grouped_project_kernel(device_index: int):
 
 def hc_project_mixes(x_fp32: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     rows = x_fp32.numel() // 16384
-    grouped = _get_grouped_project_kernel(x_fp32.device.index) if rows >= 128 else None
-    compact = grouped is not None and rows >= 256
+    grouped = _get_grouped_project_kernel(x_fp32.device.index) if rows > 32 else None
+    compact = grouped is not None
     channels = 24 if compact else 32
     partials = torch.empty((rows, 128, channels), device=x_fp32.device, dtype=torch.float32)
     out = torch.empty((*x_fp32.shape[:-1], 24), device=x_fp32.device, dtype=torch.float32)
-    if rows >= 128:
+    if rows > 32:
         if grouped is not None:
             # Retain the measured 128-row fast path without specializing every extent.
             row_arg = tl.constexpr(rows) if rows == 128 else rows

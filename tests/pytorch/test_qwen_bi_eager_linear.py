@@ -19,13 +19,14 @@ def env(monkeypatch):
     import lmdeploy.pytorch.backends.cuda.batch_invariant as policy
     import lmdeploy.pytorch.model_inputs as inputs
     state=NS(enabled=True, compiling=False, capture=False, model='qwen3_5_moe', major=9,
-             manager=True, context=True)
+             manager=True, context=True, max_q_seqlen=None)
     monkeypatch.setattr(policy, 'is_batch_invariant_policy_enabled', lambda: state.enabled)
     monkeypatch.setattr(torch.compiler, 'is_compiling', lambda: state.compiling)
     monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: state.capture)
     monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda _: (state.major,0))
     def manager():
-        ctx=NS(model_config=NS(hf_config=NS(model_type=state.model))) if state.context else None
+        ctx = NS(max_q_seqlen=state.max_q_seqlen,
+                 model_config=NS(hf_config=NS(model_type=state.model))) if state.context else None
         return NS(current_context=lambda:ctx) if state.manager else None
     monkeypatch.setattr(inputs,'get_step_ctx_manager',manager)
     legacy = Mock()
@@ -104,3 +105,24 @@ def test_legacy_glm_unchanged(env,k,n):
     legacy.assert_called_once()
     runtime.assert_not_called()
     assert mod.try_small_m_bf16_linear(tensor((1,33,k)),tensor((n,k))) is None
+
+
+@pytest.mark.parametrize('m', [2048, 4135, 8192])
+@pytest.mark.parametrize('n', [8, 64, 256])
+def test_qwen_prefill(env, m, n):
+    state, legacy, runtime, out = env
+    x, w = tensor((1, m, 2048)), tensor((n, 2048))
+    state.max_q_seqlen = 231
+    assert mod.try_small_m_bf16_linear(x, w) is None
+    state.max_q_seqlen = m
+    assert mod.try_small_m_bf16_linear(x, w) is out
+    state.model = 'glm5_next'
+    assert mod.try_small_m_bf16_linear(x, w) is None
+    runtime.assert_called_once()
+    legacy.assert_not_called()
+
+
+@pytest.mark.parametrize('m,n', [(2047, 8), (8193, 256), (4135, 128), (4135, 2048)])
+def test_qwen_prefill_fallback(env, m, n):
+    env[0].max_q_seqlen = m
+    assert mod.try_small_m_bf16_linear(tensor((m, 2048)), tensor((n, 2048))) is None

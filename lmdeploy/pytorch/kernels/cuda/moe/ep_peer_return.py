@@ -15,9 +15,9 @@ from ..symm_mem_allgather import _get_tid_x
 PEER_RETURN_CAPACITY = 2048
 
 
-@triton.jit(do_not_specialize=['Rows'])
+@triton.jit(do_not_specialize=['Rows', 'RowStart', 'RowEnd'])
 def _put_terms_striped(Experts,Indices,Ids,SourceRows,RankPrefix,Peers,
-                       Rows,Hidden:tl.constexpr,TopK:tl.constexpr,
+                       Rows,RowStart,RowEnd,Hidden:tl.constexpr,TopK:tl.constexpr,
                        World:tl.constexpr,Rank:tl.constexpr,Capacity:tl.constexpr,
                        ExpertStride:tl.constexpr,I0:tl.constexpr,I1:tl.constexpr,
                        T0:tl.constexpr,T1:tl.constexpr,Lanes:tl.constexpr,
@@ -31,13 +31,14 @@ def _put_terms_striped(Experts,Indices,Ids,SourceRows,RankPrefix,Peers,
     row=start+lane
     while row<end:
         source_row=tl.load(SourceRows+row)
-        for slot in tl.static_range(TopK):
-            expert=tl.load(Ids+row*T0+slot*T1)
-            index=tl.load(Indices+row*I0+slot*I1)
-            if (expert>=0) & (index>=0):
-                value=tl.load(Experts+index*ExpertStride+col,col<Hidden,other=0)
-                tl.store(target+(source_row*TopK+slot)*Hidden+col,value,
-                         (col<Hidden) & (source_row>=0) & (source_row<Capacity))
+        local_row=source_row-RowStart
+        if (source_row>=RowStart) & (source_row<RowEnd) & (local_row<Capacity):
+            for slot in tl.static_range(TopK):
+                expert=tl.load(Ids+row*T0+slot*T1)
+                index=tl.load(Indices+row*I0+slot*I1)
+                if (expert>=0) & (index>=0):
+                    value=tl.load(Experts+index*ExpertStride+col,col<Hidden,other=0)
+                    tl.store(target+(local_row*TopK+slot)*Hidden+col,value,col<Hidden)
         row+=Lanes
 
 
@@ -153,22 +154,46 @@ class PeerExpertReturn:
         dist.barrier(group=group)
         return owner
 
-    def combine(self, experts, indices, recv_ids, ingress_handle, ids, weights, scale, dtype):
+    def combine(self, experts, indices, recv_ids, ingress_handle, ids, weights, scale, dtype,
+                *, max_num_tokens=None):
         """Return expert terms to their owner rank and reduce them in slot
-        order."""
+        order, chunking across PEER_RETURN_CAPACITY windows when needed."""
         from .ep_invariant import reduce_expert_slots
-        assert ids.size(0) <= PEER_RETURN_CAPACITY
-        # Use the existing system-scope release/acquire CAS epoch protocol.
-        _peer_barrier[(1,)](self.signals, self.rank, self.world, num_warps=4)
-        if recv_ids.size(0):
-            _put_terms_striped[(self.world, 64)](
-                experts, indices, recv_ids, ingress_handle[3], ingress_handle[0], self.peers,
-                recv_ids.size(0), self.hidden, self.topk, self.world,
-                self.rank, PEER_RETURN_CAPACITY, experts.stride(0),
-                *indices.stride(), *recv_ids.stride(), 64, triton.next_power_of_2(self.hidden),
-                num_warps=8)
-        _peer_barrier[(1,)](self.signals, self.rank, self.world, num_warps=4)
-        return reduce_expert_slots(self.storage[:ids.size(0)], ids, weights, scale, dtype)
+        num_tokens = ids.size(0)
+        total = num_tokens if max_num_tokens is None else max(num_tokens, int(max_num_tokens))
+        if total <= PEER_RETURN_CAPACITY:
+            # Use the existing system-scope release/acquire CAS epoch protocol.
+            _peer_barrier[(1,)](self.signals, self.rank, self.world, num_warps=4)
+            if recv_ids.size(0):
+                _put_terms_striped[(self.world, 64)](
+                    experts, indices, recv_ids, ingress_handle[3], ingress_handle[0], self.peers,
+                    recv_ids.size(0), 0, PEER_RETURN_CAPACITY, self.hidden, self.topk, self.world,
+                    self.rank, PEER_RETURN_CAPACITY, experts.stride(0),
+                    *indices.stride(), *recv_ids.stride(), 64, triton.next_power_of_2(self.hidden),
+                    num_warps=8)
+            _peer_barrier[(1,)](self.signals, self.rank, self.world, num_warps=4)
+            return reduce_expert_slots(self.storage[:num_tokens], ids, weights, scale, dtype)
+        out = torch.empty((num_tokens, self.hidden), dtype=dtype, device=self.storage.device)
+        block = triton.next_power_of_2(self.hidden)
+        for row_start in range(0, total, PEER_RETURN_CAPACITY):
+            row_end = row_start + PEER_RETURN_CAPACITY
+            _peer_barrier[(1,)](self.signals, self.rank, self.world, num_warps=4)
+            if recv_ids.size(0):
+                _put_terms_striped[(self.world, 64)](
+                    experts, indices, recv_ids, ingress_handle[3], ingress_handle[0], self.peers,
+                    recv_ids.size(0), row_start, row_end, self.hidden, self.topk, self.world,
+                    self.rank, PEER_RETURN_CAPACITY, experts.stride(0),
+                    *indices.stride(), *recv_ids.stride(), 64, block,
+                    num_warps=8)
+            _peer_barrier[(1,)](self.signals, self.rank, self.world, num_warps=4)
+            if row_start < num_tokens:
+                local_end = min(row_end, num_tokens)
+                count = local_end - row_start
+                reduce_expert_slots(
+                    self.storage[:count], ids[row_start:local_end],
+                    weights[row_start:local_end], scale, dtype,
+                    out=out[row_start:local_end])
+        return out
 
     def close(self):
         """Synchronize outstanding arena accesses before releasing CUDA IPC

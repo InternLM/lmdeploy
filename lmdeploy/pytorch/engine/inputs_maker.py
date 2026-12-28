@@ -412,6 +412,8 @@ class _ForwardInputsTask:
         # engine-local runnable work, so they are considered before waiting
         # scheduler prefill. Without an active chunk, honor do_prefill().
         imported = self.scheduler.schedule_pd_decode() if maker.config.role == EngineRole.Decode else []
+        bi_restored = ([] if imported else self.scheduler.schedule_bi_evict_restore(
+            prealloc_size=maker.engine_strategy.get_prealloc_size(True)))
         maker.long_context_chunker.check_enable()
         if imported:
             inputs = maker.create_model_inputs(imported, False)
@@ -421,6 +423,11 @@ class _ForwardInputsTask:
                                  maker.model_agent_strategy.make_extra_inputs(imported, inputs), cache_inputs=carrier)
             for seq in imported:
                 seq.pd_decode_pending = False
+        elif bi_restored:
+            inputs = maker.create_model_inputs(bi_restored, False)
+            delta, maker.running_seqs, _ = maker.create_model_inputs_delta_valid_only()
+            self.result.set_work(bi_restored, inputs, delta,
+                                 maker.model_agent_strategy.make_extra_inputs(bi_restored, inputs))
         elif maker.long_context_chunker.enabled():
             seq = maker.long_context_chunker.seq
             if seq._seq_meta.store_checkpoint_interval:
@@ -776,6 +783,7 @@ class _ForwardInputsTask:
             cache_inputs=result.cache_inputs,
             swap_in_map=result.swap_in_map,
             swap_out_map=result.swap_out_map,
+            bi_evict_ops=self.scheduler.take_bi_evict_ops(),
             sampling_inputs=sampling_inputs,
             stopping_criteria=stopping_criteria,
             return_logits=self._need_logits(),
@@ -1103,8 +1111,9 @@ class InputsMakerAsync:
         if inputs is not None:
             if inputs.ssm_state_meta is not None:
                 raise ValueError('Fresh compact packets must be unbound.')
-            # First-token IDs identify a migrated request's first decode dispatch.
-            if inputs.is_decoding and carrier.pd_first_token_ids is None:
+            # First-token IDs or BI evict restore identify a fresh decode dispatch.
+            if (inputs.is_decoding and carrier.pd_first_token_ids is None
+                    and not ((bi_ops := payload.get('bi_evict_ops')) is not None and bi_ops.evict_in)):
                 raise ValueError('Only migrated requests can initialize fresh decode inputs.')
             if (inputs.state_offsets is None or inputs.state_offsets.device.type != 'cpu'
                     or inputs.state_offsets.tolist() != [bank.auxiliary_id for bank in banks]):

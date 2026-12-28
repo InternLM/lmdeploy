@@ -79,4 +79,10 @@ class CudaSoftmaxTopKImpl(DefaultSoftmaxTopKImpl):
             topk_weights = topk_weights.flatten(-2, -1)
             return _canonicalize_topk(topk_weights, topk_ids)
 
+        if (self.top_k == 8 and routing_weights.ndim == 2 and routing_weights.size(1) == 256
+                and routing_weights.is_cuda and routing_weights.is_contiguous() and routing_weights.numel()):
+            import triton.language as tl
+            if hasattr(tl, 'topk'):
+                from lmdeploy.pytorch.kernels.cuda.moe.route_single_group import top8_softmax_probs
+                return top8_softmax_probs(routing_weights)
         return self._flashinfer_topk(routing_weights, self.top_k)

@@ -159,9 +159,9 @@ class Sm90MegaMoE:
             # Never let another rank switch a live token to DeepEP arithmetic.
             if not counts:
                 raise RuntimeError('Batch-invariant MegaMoE requires synchronized EP token counts.')
-            limit = min(self.capacity, context.cache_config.max_prefill_token_num)
+            limit = self.capacity
             if max(counts) > limit:
-                raise RuntimeError(f'Batch-invariant MegaMoE got {max(counts)} prefill rows, limit is {limit}.')
+                raise RuntimeError(f'Batch-invariant MegaMoE got {max(counts)} rows, capacity limit is {limit}.')
             return self
         if not counts:
             return None

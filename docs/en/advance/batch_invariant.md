@@ -11,6 +11,8 @@ In the validated configurations below, the raw logits at a given token position 
 
 Use the PyTorch engine on NVIDIA Hopper.
 
+When using BI with MTP, leave ReplaySSM disabled. Enabling all three is not supported.
+
 ## Install and run
 
 The default Linux CUDA installation includes `flashinfer-python` for routing; no BI-specific extra is needed. Qwen non-MLA attention additionally requires a `flash-attn-3` wheel matching the worker’s PyTorch and CUDA ABI. Use the wheel prepared by this revision’s LMDeploy CUDA image build.
@@ -40,3 +42,11 @@ With BI, the target model's routed layers use a single fixed-capacity workspace 
 - To replay random sampling, fix the request seed and sampling parameters. See the [API guide](../llm/api_server.md#lmdeploy_auto_seed) for automatic seeds on single-output requests. Measure peak sampling memory at your intended batch size and MTP depth.
 - Start with the settings above and keep the default unquantized KV cache. To reuse prefixes across requests, enable [local prefix caching](prefix_caching.md).
 - Compare BI ON/OFF in separate processes. If your application initializes CUDA before the engine, set `CUBLAS_WORKSPACE_CONFIG=:16:8` and `CUBLASLT_WORKSPACE_SIZE=1` before starting the process.
+
+## CPU snapshots during eviction
+
+BI reserves up to 4 GiB per worker for snapshot data by default. Set `LMDEPLOY_BI_SNAPSHOT_MAX_BYTES` to a nonnegative byte count before startup. This budget covers tensor data and excludes allocator overhead. Even a finished request can retain a snapshot until its session resumes or ends.
+
+If a snapshot would exceed the budget, the scheduler warns and keeps the data on the GPU to avoid recomputation. New requests may wait if no blocks can be freed. End idle sessions to release their snapshots or increase the budget at the next startup.
+
+When the remaining budget may be insufficient for concurrent snapshots, the scheduler estimates KV growth up to each request's output limit and can delay admission. If eviction is denied and waiting requests hold the blocks needed for progress, the stall check ends one blocked session with an explicit error once no runnable work or pending releases remain.

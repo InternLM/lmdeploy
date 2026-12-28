@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Fixed-K BF16 eager projection.
 
-Graph and large-M work stay with cuBLASLt.
+Graph and unvalidated shapes stay with cuBLASLt.
 """
 import torch
 import triton
@@ -47,8 +47,9 @@ _QWEN_BF16_SHAPES = frozenset({(2048, 2048), (2048, 1024), (2048, 16),
 
 
 def _qwen_eager_eligible(x, weight, m, n, k, dtype):
-    if (dtype != torch.bfloat16 or not 1 <= m <= 512
-            or (k, n) not in _QWEN_BF16_SHAPES
+    small = 1 <= m <= 512 and (k, n) in _QWEN_BF16_SHAPES
+    prefill = 2048 <= m <= 8192 and k == 2048 and n in (8, 64, 256)
+    if (dtype != torch.bfloat16 or not (small or prefill)
             or x.storage_offset() or weight.storage_offset()):
         return False
     if torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad):
@@ -58,6 +59,9 @@ def _qwen_eager_eligible(x, weight, m, n, k, dtype):
     from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
     manager = get_step_ctx_manager()
     ctx = manager.current_context() if manager is not None else None
+    # Keep batches of short prompts on their original projection path.
+    if prefill and (getattr(ctx, 'max_q_seqlen', None) or 0) < 2048:
+        return False
     config = getattr(ctx, 'model_config', None)
     hf_config = getattr(config, 'hf_config', None)
     return getattr(hf_config, 'model_type', None) == 'qwen3_5_moe'
@@ -93,6 +97,7 @@ def try_small_m_bf16_linear(x, weight, *, out_dtype=None):
         return None
     y = torch.empty((*x.shape[:-1], n), device=x.device, dtype=dtype)
     kernel = _fixed_bf16_runtime_m_kernel if qwen else _fixed_bf16_linear_kernel
+    stages = 4 if (k == 8192 and n == 4096) else 2
     kernel[(triton.cdiv(n, 64), triton.cdiv(m, 16))](
-        x, weight, y, m, n, k, k, k, num_warps=4, num_stages=2)
+        x, weight, y, m, n, k, k, k, num_warps=4, num_stages=stages)
     return y

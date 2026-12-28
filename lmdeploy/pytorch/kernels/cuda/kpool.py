@@ -745,6 +745,24 @@ def _project_kpool_head_gate_pairwise_kernel(
     tl.store(Out + row * HEADS + head, value)
 
 
+@triton.jit(do_not_specialize=['num_tokens'],
+            do_not_specialize_on_alignment=['Hidden', 'Weight', 'Out'])
+def _project_kpool_head_gate_pairwise_tiled_kernel(
+    Hidden, Weight, Out, num_tokens,
+    WIDTH: tl.constexpr, HEADS: tl.constexpr, BLOCK_H: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0)
+    h0 = tl.program_id(1) * BLOCK_H
+    dims = tl.arange(0, BLOCK_K)
+    x = tl.load(Hidden + row * WIDTH + dims, dims < WIDTH, 0).to(tl.float32)
+    for i in tl.static_range(BLOCK_H):
+        head = h0 + i
+        if head < HEADS:
+            w = tl.load(Weight + head * WIDTH + dims, dims < WIDTH, 0).to(tl.float32)
+            value = tl.sum(x * w, 0)
+            tl.store(Out + row * HEADS + head, value)
+
+
 def project_kpool_head_gate(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """Batch-invariant FP32 KPool projection, before the head-count scale.
 
@@ -758,8 +776,15 @@ def project_kpool_head_gate(hidden: torch.Tensor, weight: torch.Tensor) -> torch
     out = torch.empty((*hidden.shape[:-1], heads), device=hidden.device, dtype=torch.float32)
     if rows:
         if width == 4096 and heads == 32:
-            _project_kpool_head_gate_pairwise_kernel[(rows, heads)](
-                hidden, weight, out, rows, width, heads, width, num_warps=4, enable_fp_fusion=False)
+            if rows >= 512:
+                _project_kpool_head_gate_pairwise_tiled_kernel[(rows, 1)](
+                    hidden, weight, out, rows, width, heads, 32, width, num_warps=4, enable_fp_fusion=False)
+            elif rows >= 32:
+                _project_kpool_head_gate_pairwise_tiled_kernel[(rows, 4)](
+                    hidden, weight, out, rows, width, heads, 8, width, num_warps=4, enable_fp_fusion=False)
+            else:
+                _project_kpool_head_gate_pairwise_kernel[(rows, heads)](
+                    hidden, weight, out, rows, width, heads, width, num_warps=4, enable_fp_fusion=False)
         else:
             _project_kpool_head_gate_kernel[(triton.cdiv(rows, 16), triton.cdiv(heads, 32))](
                 hidden, weight, out, rows, heads, width, 16, 32, num_warps=4, num_stages=1)

@@ -24,7 +24,7 @@ def test_dp_global_bound(monkeypatch, counts, local, expected):
 
 
 @pytest.mark.parametrize('maximum,local,want_peer', [(2048, 1, True), (2048, 64, True),
-    (2048, 2048, True), (2049, 1, False), (None, 1, False), ('no-manager', 1, False)])
+    (2048, 2048, True), (2049, 1, True), (None, 1, False), ('no-manager', 1, False)])
 def test_global_not_local_capacity_selects_transport(monkeypatch, maximum, local, want_peer):
     from lmdeploy.pytorch import model_inputs
     from lmdeploy.pytorch.backends.cuda.token_dispatcher import DeepEPBuffer

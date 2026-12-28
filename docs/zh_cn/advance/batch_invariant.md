@@ -11,6 +11,8 @@
 
 适用于 NVIDIA Hopper 上的 PyTorch 引擎。BI 通过固定各 token 的归约顺序等方式避免批次变化引入舍入差异，见 [KDA、GDN 和 DSA 实现笔记](batch_invariant_design.md)。
 
+BI 与 MTP 同时开启时，请保持 ReplaySSM 关闭。暂不支持三者同时启用。
+
 ## 安装并启动
 
 Linux CUDA 默认安装已包含路由器所需的 `flashinfer-python`，不需要 BI 专用安装选项。Qwen 的非 MLA 注意力另需与 worker 的 PyTorch/CUDA ABI 匹配的 `flash-attn-3`；可使用本版本 LMDeploy CUDA 镜像构建流程准备的 wheel。
@@ -40,3 +42,11 @@ BI 下，主模型的路由层共用固定容量的 workspace 和固定的分块
 - 随机生成还需固定每个请求的 seed 和采样参数；单输出 API 的自动 seed 见 [API 指南](../llm/api_server.md#lmdeploy_auto_seed)。随机采样可能增加峰值显存，请按目标 batch 和 MTP 深度实测。
 - 从上面的启动配置开始，保留默认的非量化 KV cache；需要跨请求复用前缀时，可开启[本地前缀缓存](prefix_caching.md)。
 - 在独立进程中对照 BI ON/OFF。如果应用先于引擎初始化 CUDA，在进程启动前设置 `CUBLAS_WORKSPACE_CONFIG=:16:8` 和 `CUBLASLT_WORKSPACE_SIZE=1`。
+
+## 驱逐时的 CPU 快照
+
+BI 默认允许每个 worker 使用最多 4 GiB 的快照预算。启动前可将 `LMDEPLOY_BI_SNAPSHOT_MAX_BYTES` 设为非负整数字节数。预算只计张量数据，不计内存分配器开销。请求完成后，如果保留会话，快照可能一直保留到会话恢复或结束。
+
+如果快照会超出预算，调度器会告警并将数据保留在 GPU 上，避免重算。没有可释放的块时，新请求可能等待。可结束闲置会话以释放快照，或在下次启动时调高预算。
+
+当剩余快照预算不足以覆盖同时运行的请求时，调度器会估算请求生成至各自长度上限所需的 KV 空间，必要时推迟新请求准入。如果预算拒绝驱逐后，等待中的请求互相占用所需的 GPU 块，且没有可运行的请求或在途释放，调度器会在停滞检查时明确报错并结束一个阻塞会话，释放资源。

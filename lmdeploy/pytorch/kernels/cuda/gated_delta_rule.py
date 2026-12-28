@@ -347,11 +347,18 @@ def fused_recurrent_gated_delta_rule_fwd(SEQLEN,
         desired = T.ceildiv(V, num_warps)
         v_per_warp = T.ceildiv(min(desired, max_v_per_warp), min_v_per_warp) * min_v_per_warp
         v_per_warp = max(v_per_warp, min_v_per_warp)
+        # Indexed FP32 GDN writes every speculative state. Give each CTA
+        # one independent V tile without changing the warp's K reduction.
+        split_gdn = (transpose_state_layout and use_output_state_indices and not channelwise_g
+                     and state_num_bits == 32 and K == V == 128 and SEQLEN == 4)
+        if split_gdn:
+            v_per_warp = 8
         if stream_kda_replay:
             v_per_warp = 4
         # Channelwise KDA has independent V tiles. Distribute them across
         # CTAs instead of serial state waves, especially for small batches.
-        target_v_per_cta = v_per_warp * num_warps if channelwise_g and K == V == 128 else V
+        split_v = split_gdn or (channelwise_g and K == V == 128)
+        target_v_per_cta = v_per_warp * num_warps if split_v else V
     else:
         target_v_per_cta = max(V, v_per_warp * num_warps * 2)
 

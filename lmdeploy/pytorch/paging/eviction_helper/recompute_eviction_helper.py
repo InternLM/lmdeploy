@@ -24,12 +24,14 @@ class RecomputeEvictionHelper:
         state_manager: StateManager,
         load_coordinator: KVLoadCoordinator,
         is_ssm: bool,
+        on_bi_evict_out=None,
     ) -> None:
         self.block_manager = block_manager
         self.block_trie = block_trie
         self.state_manager = state_manager
         self.load_coordinator = load_coordinator
         self._is_ssm = is_ssm
+        self._on_bi_evict_out = on_bi_evict_out
 
     def try_make_capacity_for(
         self,
@@ -110,6 +112,8 @@ class RecomputeEvictionHelper:
                 and (not self._is_ssm or seq.logical_state < 0)):
             return False
 
+        if self._on_bi_evict_out is not None and self._on_bi_evict_out(seq) is False:
+            return False
         if self.block_trie.enabled or self.load_coordinator.connector is not None:
             seq.prefix_cache.suppress_match_stats = True
         # Keep soft admission accounting aligned with released resources.

@@ -94,7 +94,7 @@ class TritonHCPrePostImpl(HCPrePostImpl):
         """Turn projected mixing logits into pre, post and residual-combination
         coefficients."""
         if (self.hc_mult == 4 and x.is_cuda and x.shape[-2:] == (4, 4096)
-                and 0 < x.numel() // (4 * 4096) <= 64
+                and 0 < x.numel() // (4 * 4096) <= 512
                 and x.dtype == out_dtype == torch.bfloat16 and x.is_contiguous()
                 and mixes.dtype == torch.float32 and mixes.is_contiguous()
                 and norm_weight is not None and norm_weight.dtype == torch.bfloat16

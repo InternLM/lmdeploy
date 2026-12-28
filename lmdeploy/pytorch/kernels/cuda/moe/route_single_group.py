@@ -141,3 +141,26 @@ def fused_single_group_topk_router(
         num_stages=1,
     )
     return weights, ids
+
+
+@triton.jit
+def _top8_softmax_probs_kernel(Probs, Weights, Ids):
+    row = tl.program_id(0)
+    experts = tl.arange(0, 256)
+    probs = tl.load(Probs + row * 256 + experts)
+    # Nonnegative FP32 probabilities sort by their bits. Append the
+    # reversed ID so a tie at the cutoff always favors the smaller ID.
+    bits = probs.to(tl.int32, bitcast=True).to(tl.int64)
+    selected = tl.topk((bits << 8) | (255 - experts), 8)
+    ids = tl.sort(255 - (selected & 255).to(tl.int32))
+    out = row * 8 + tl.arange(0, 8)
+    tl.store(Ids + out, ids)
+    tl.store(Weights + out, tl.load(Probs + row * 256 + ids))
+
+
+def top8_softmax_probs(probs: torch.Tensor):
+    """Select eight of 256 contiguous FP32 probabilities in expert ID order."""
+    weights = probs.new_empty((probs.size(0), 8))
+    ids = torch.empty_like(weights, dtype=torch.int64)
+    _top8_softmax_probs_kernel[(probs.size(0), )](probs, weights, ids, num_warps=1)
+    return weights, ids

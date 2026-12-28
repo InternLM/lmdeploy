@@ -194,6 +194,12 @@ class _FakeScheduler:
     def resume_completed_migrations(self):
         pass
 
+    def schedule_bi_evict_restore(self, prealloc_size):
+        return []
+
+    def take_bi_evict_ops(self):
+        return None
+
     def schedule_pd_decode(self):
         return []
 
@@ -407,6 +413,7 @@ def test_engine_loop_keeps_state_save_pinned_until_output_boundary():
     loop = EngineLoop.__new__(EngineLoop)
     loop.config = EngineLoopConfig(role=EngineRole.Hybrid)
     loop.scheduler = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_batch_invariant=False),
         resume_completed_migrations=lambda: None,
         prefetch_kv_lookups=lambda: events.append(('lookup', state_checkpoints.pinned)))
     loop.state_checkpoints = state_checkpoints
@@ -507,7 +514,8 @@ def test_engine_loop_skips_prefetch_when_sleep_requested_but_unpins_state_save()
 
     state_checkpoints = _StateCheckpoints()
     loop = EngineLoop.__new__(EngineLoop)
-    loop.scheduler = SimpleNamespace(resume_completed_migrations=lambda: None)
+    loop.scheduler = SimpleNamespace(resume_completed_migrations=lambda: None,
+                                     cache_config=SimpleNamespace(enable_batch_invariant=False))
     loop.state_checkpoints = state_checkpoints
     loop.inputs_maker = _InputsMaker()
     loop.executor = _Executor()
@@ -2233,6 +2241,7 @@ def test_dp_feedback_across_prefetched_poll_and_idle_peer(peer_did_work):
     loop.config = SimpleNamespace(role=EngineRole.Hybrid)
     loop.inputs_maker = maker
     loop.scheduler = Mock()
+    loop.scheduler.cache_config.enable_batch_invariant = False
     loop.state_checkpoints = Mock()
     loop.executor = Mock()
     row = SimpleNamespace(ssm_checkpoint_state_ids=None)
@@ -2259,24 +2268,31 @@ def test_dp_feedback_across_prefetched_poll_and_idle_peer(peer_did_work):
     assert loop._prefill_stall is None
 
 
-@pytest.mark.parametrize('role,bi,retained,stops,other,expected', [
-    (EngineRole.Prefill, False, True, True, False, ['prefetch', 'output', 'apply']),
-    (EngineRole.Hybrid, True, False, True, False, ['prefetch', 'output', 'apply']),
-    (EngineRole.Decode, True, True, True, False, ['output', 'apply']),
-    (EngineRole.Hybrid, True, True, True, False, ['prefetch', 'output', 'apply']),
-    (EngineRole.Prefill, True, True, True, False, ['output', 'apply']),
-    (EngineRole.Prefill, True, True, False, False, ['output', 'apply', 'prefetch']),
-    (EngineRole.Prefill, True, True, True, True, ['output', 'apply', 'prefetch']),
+@pytest.mark.parametrize('role,bi,retained,stops,other,replay,expected', [
+    (EngineRole.Prefill, False, True, True, False, False, ['prefetch', 'output', 'apply']),
+    (EngineRole.Hybrid, True, False, True, False, False, ['prefetch', 'output', 'apply']),
+    (EngineRole.Decode, True, True, True, False, False, ['output', 'apply']),
+    (EngineRole.Hybrid, True, True, True, False, False, ['prefetch', 'output', 'apply']),
+    (EngineRole.Prefill, True, True, True, False, False, ['output', 'apply']),
+    (EngineRole.Prefill, True, True, False, False, False, ['output', 'apply', 'prefetch']),
+    (EngineRole.Prefill, True, True, True, True, False, ['output', 'apply', 'prefetch']),
+    (EngineRole.Hybrid, True, False, True, False, True, ['prefetch', 'output', 'apply']),
+    (EngineRole.Hybrid, False, False, True, False, True, ['prefetch', 'output', 'apply']),
 ])
-def test_only_pd_handoff_waits_for_confirmation(role, bi, retained, stops, other, expected):
+def test_handoff_and_replay_confirmation(role, bi, retained, stops, other, replay, expected):
     from lmdeploy.pytorch.messages import MessageStatus
 
     seq = SimpleNamespace(preserve_cache=retained, _seq_meta=SimpleNamespace(enable_batch_invariant=bi),
                           status=MessageStatus.RUNNING)
     loop = EngineLoop.__new__(EngineLoop)
-    loop.config = EngineLoopConfig(role=role)
+    # BI + ReplaySSM is admitted only for AR. BI OFF can still use MTP.
+    loop.config = EngineLoopConfig(role=role, num_speculative_tokens=None if bi and replay else 3)
     loop.scheduler = SimpleNamespace(num_running=lambda: int(seq.status == MessageStatus.RUNNING) + int(other))
+    loop.scheduler.cache_config = SimpleNamespace(enable_batch_invariant=bi, enable_replayssm=replay)
+    loop.scheduler.is_ssm = False
+    loop.scheduler.block_manager = SimpleNamespace(num_required_blocks=lambda *_: 0, get_num_free_gpu_blocks=lambda: 1)
     loop.inputs_maker = SimpleNamespace(update_running_seqs=lambda *_: None)
+    loop.inputs_maker.engine_strategy = _FakeEngineStrategy()
     loop.state_checkpoints = SimpleNamespace(finish_forward_dispatch=lambda *a, **kw: None,
                                             unpin_saves=lambda *_: None)
     calls = []

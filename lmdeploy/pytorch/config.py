@@ -211,6 +211,10 @@ class CacheConfig:
     migration_backend: MigrationBackend = MigrationBackend.DLSlime
     kv_transfer_config: KVTransferConfig | None = None
     requires_single_prefill: bool = False
+    enable_batch_invariant: bool = False
+    moe_backend: str = 'default'
+    bi_snapshot_block_bytes: int = 0
+    bi_snapshot_state_bytes: int = 0
 
     def __post_init__(self):
         """Post init."""

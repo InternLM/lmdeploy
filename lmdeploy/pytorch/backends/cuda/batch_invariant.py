@@ -101,7 +101,7 @@ def _set_torch_precision_policy():
         if hasattr(matmul_backend, attr_name):
             try:
                 setattr(matmul_backend, attr_name, (False, False))
-            except TypeError:
+            except (TypeError, RuntimeError):
                 setattr(matmul_backend, attr_name, False)
         split_k_attr_name = f'{attr_name}_split_k'
         if hasattr(matmul_backend, split_k_attr_name):
@@ -155,7 +155,7 @@ def apply_batch_invariant_policy(config: BackendConfig,
 
 def _is_qwen35_fp8(model_config, tp_size, dp_size, ep_size):
     hf = model_config.hf_config
-    if getattr(hf, 'model_type', None) != 'qwen3_5_moe' or (dp_size, ep_size) != (1, 1):
+    if getattr(hf, 'model_type', None) != 'qwen3_5_moe':
         return False
     # Identify the validated 35B-A3B architecture, not the checkpoint directory name.
     text = hf.text_config
@@ -171,9 +171,12 @@ def validate_batch_invariant_quantization(model_config, *, ep_size: int = 1, tp_
     """Limit quantized BI to validated model, topology and FP8 recipes."""
     quant = model_config.quant_config
     if quant.quant_method is None:
-        if ep_size > 1 and not (getattr(getattr(model_config, 'hf_config', None), 'model_type', None) == 'glm5_next'
-                                and getattr(model_config, 'dtype', None) == torch.bfloat16 and ep_size in (4, 8)):
-            raise ValueError('enable_batch_invariant BF16 EP requires GLM-5.3 BF16 and EP4/EP8.')
+        if ep_size > 1 and not (
+            getattr(getattr(model_config, 'hf_config', None), 'model_type', None) in ('glm5_next', 'qwen3_5_moe')
+            and getattr(model_config, 'dtype', None) == torch.bfloat16
+            and ep_size in (4, 8)
+        ):
+            raise ValueError('enable_batch_invariant BF16 EP requires GLM-5.3 or Qwen3.5 MoE BF16 and EP4/EP8.')
         return
     supported = (
         (getattr(model_config.hf_config, 'model_type', None) == 'glm5_next'

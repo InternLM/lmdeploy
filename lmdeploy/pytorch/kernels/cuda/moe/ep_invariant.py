@@ -137,12 +137,13 @@ def _reduce_expert_slots_kernel(
     tl.store(Out + offset, acc, valid)
 
 
-def reduce_expert_slots(packed, ids, weights, scale, dtype):
+def reduce_expert_slots(packed, ids, weights, scale, dtype, *, out=None):
     """Apply routing weights and accumulate the packed slots in a fixed
     order."""
     num_tokens, top_k = ids.shape
     hidden = packed.size(1) // top_k
-    out = torch.empty((num_tokens, hidden), dtype=dtype, device=packed.device)
+    if out is None:
+        out = torch.empty((num_tokens, hidden), dtype=dtype, device=packed.device)
     if out.numel():
         _reduce_expert_slots_kernel[(triton.cdiv(out.numel(), 512), )](
             packed, ids, weights, out, num_tokens, hidden, top_k,
@@ -232,13 +233,14 @@ def combine_expert_terms(dispatcher, experts, indices, recv_ids, hidden_states,
     context = manager.current_context() if manager is not None else None
     meta = getattr(context, 'dp_meta', None)
     maximum = getattr(meta, 'max_num_tokens', None)
-    if (maximum is not None and maximum <= 2048 and len(dispatcher.handle) == 6
+    if (maximum is not None and len(dispatcher.handle) == 6
             and experts.dtype == torch.bfloat16):
         from lmdeploy.pytorch.backends.cuda.token_dispatcher import DeepEPBuffer
         peer = DeepEPBuffer.get_peer_return(dispatcher.group, experts.size(1), topk_ids.size(1))
         if peer is not None:
             output = peer.combine(experts, indices, recv_ids, dispatcher.handle,
-                                  topk_ids, topk_weights, output_scale, out_dtype)
+                                  topk_ids, topk_weights, output_scale, out_dtype,
+                                  max_num_tokens=maximum)
             dispatcher.release()
             return output
     width = hidden_states.size(-1) * topk_ids.size(1)

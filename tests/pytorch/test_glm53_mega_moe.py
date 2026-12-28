@@ -387,8 +387,8 @@ def test_model_workspace_build_uses_configured_limits(monkeypatch, size, prefill
         assert allocated == [max(capacities)]
         ctx = SimpleNamespace(global_is_decoding=lambda: False, dp_meta=None,
                               cache_config=SimpleNamespace(max_prefill_token_num=prefill_limit))
-        limit = min(prefill_limit, runner.capacity)
-        for rows in (1, limit):
+        limit = runner.capacity
+        for rows in (1, min(prefill_limit, limit), limit):
             ctx.dp_meta = DPMeta(dp_token_counts=[0] * (size - 1) + [rows])
             assert runner.for_step(ctx) is runner
         for counts in (None, [limit + 1] + [0] * (size - 1)):

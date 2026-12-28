@@ -43,11 +43,6 @@ class ConfigBuilder:
 
         if engine_config.enable_batch_invariant:
             unsupported = []
-            transfer = engine_config.kv_transfer_config
-            if transfer is not None and transfer.kv_connector == 'MooncakeStoreConnector':
-                # Remote KV/state keys do not encode BI arithmetic history.
-                # Reject both producers and consumers before accessing the Store.
-                unsupported.append('MooncakeStoreConnector (unversioned arithmetic history)')
             if engine_config.ep > 1:
                 if not valid_dp_ep_layout(engine_config.dp, engine_config.ep, engine_config.attn_tp_size,
                                           engine_config.mlp_tp_size or engine_config.tp):
@@ -56,19 +51,13 @@ class ConfigBuilder:
                     unsupported.append('TP-sharded routed experts (requires moe_tp_size=1)')
             if engine_config.enable_microbatch:
                 unsupported.append('microbatch (requires execution without microbatch)')
-            if engine_config.dp > 1 and engine_config.ep == 1:
-                # Normalize layer-specific TP sizes before checking DP-TP collectives.
-                if engine_config.tp > 1 or any(size and size > 1 for size in (
-                        engine_config.attn_tp_size, engine_config.mlp_tp_size, engine_config.moe_tp_size)):
-                    topology = DistConfig.from_engine_config(engine_config)
-                    if max(topology.attn_tp, topology.mlp_tp, topology.moe_tp) > 1:
-                        unsupported.append('combined DP and TP without EP')
             if engine_config.enable_eplb:
                 unsupported.append('EPLB')
             if engine_config.dcp > 1:
                 unsupported.append('decode context parallelism (dcp > 1)')
-            if engine_config.quant_policy != 0:
-                unsupported.append('quantized KV cache')
+            from lmdeploy.messages import QuantPolicy
+            if engine_config.quant_policy not in (QuantPolicy.NONE, QuantPolicy.FP8, QuantPolicy.FP8_E5M2):
+                unsupported.append('non-FP8 quantized KV cache')
             if unsupported:
                 unsupported_features = ', '.join(unsupported)
                 raise ValueError(f'enable_batch_invariant currently does not support {unsupported_features}.')
@@ -144,7 +133,9 @@ class ConfigBuilder:
             role=engine_config.role,
             # reserve 1 blocks for dummy input and padding
             num_reserved_gpu_blocks=1,
-            kv_transfer_config=copy.deepcopy(engine_config.kv_transfer_config))
+            kv_transfer_config=copy.deepcopy(engine_config.kv_transfer_config),
+            enable_batch_invariant=engine_config.enable_batch_invariant,
+            moe_backend=engine_config.moe_backend)
         return cache_config
 
     @staticmethod

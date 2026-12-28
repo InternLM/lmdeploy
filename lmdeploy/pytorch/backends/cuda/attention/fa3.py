@@ -401,6 +401,8 @@ class FA3Impl(TritonAttentionImpl):
         v_cache: torch.Tensor,
         attn_metadata: TritonAttentionMetadata,
         max_q_seqlen: int,
+        k_scales_zeros: torch.Tensor = None,
+        v_scales_zeros: torch.Tensor = None,
     ) -> torch.Tensor:
         """Speculative decoding with multi-token queries.
 
@@ -419,9 +421,25 @@ class FA3Impl(TritonAttentionImpl):
             Attention output tensor.
         """
         quant_policy = attn_metadata.quant_policy
-        if is_batch_invariant_policy_enabled() and quant_policy != QuantPolicy.NONE:
-            raise RuntimeError(
-                'enable_batch_invariant does not support quantized KV cache with FA3 attention.')
+        if quant_policy in (QuantPolicy.FP8, QuantPolicy.FP8_E5M2):
+            attn_output = self.paged_attention_fwd(
+                query,
+                k_cache,
+                v_cache,
+                cache_seqlens=attn_metadata.kv_seqlens,
+                page_table=attn_metadata.block_offsets,
+                cu_seqlens_q=None,
+                max_seqlen_q=max_q_seqlen,
+                scheduler_metadata=None,
+                softmax_scale=self.scale,
+                causal=self.causal,
+                softcap=self.logit_softcapping,
+                window_size=self.sliding_window,
+                k_scales_zeros=k_scales_zeros,
+                v_scales_zeros=v_scales_zeros,
+                quant_policy=quant_policy,
+            )
+            return attn_output.unflatten(0, (-1, max_q_seqlen))
 
         # TurboQuant stores packed uint8 data in cache, which FA3's native
         # flash_attn_with_kvcache cannot dequantize directly.
@@ -483,8 +501,16 @@ class FA3Impl(TritonAttentionImpl):
         Returns:
             Attention output tensor.
         """
-        if is_batch_invariant_policy_enabled():
-            return self._decoding_speculative(query, k_cache, v_cache, attn_metadata, max_q_seqlen).flatten(0, 1)
+        if is_batch_invariant_policy_enabled() and attn_metadata.quant_policy == QuantPolicy.NONE:
+            return self._decoding_speculative(
+                query,
+                k_cache,
+                v_cache,
+                attn_metadata,
+                max_q_seqlen,
+                k_scales_zeros=k_scales_zeros,
+                v_scales_zeros=v_scales_zeros,
+            ).flatten(0, 1)
         block_offsets = attn_metadata.block_offsets
         quant_policy = attn_metadata.quant_policy
 
@@ -552,9 +578,12 @@ class FA3Impl(TritonAttentionImpl):
                 query.unflatten(0, (-1, max_q_seqlen)), k_cache, v_cache,
                 cache_seqlens=lengths, cache_leftpad=leftpad, page_table=attn_metadata.block_offsets,
                 max_seqlen_q=max_q_seqlen, softmax_scale=self.scale, causal=True,
-                softcap=self.logit_softcapping)
+                softcap=self.logit_softcapping,
+                num_splits=get_fa3_decode_num_splits())
         if max_q_seqlen > 1:
-            return self._decoding_speculative(query, k_cache, v_cache, attn_metadata, max_q_seqlen)
+            return self._decoding_speculative(
+                query, k_cache, v_cache, attn_metadata, max_q_seqlen,
+                k_scales_zeros=k_scales_zeros, v_scales_zeros=v_scales_zeros)
         return self._decoding_standard(
             query,
             k_cache,
@@ -597,9 +626,13 @@ class FA3Impl(TritonAttentionImpl):
         kv_seqlens = attn_metadata.kv_seqlens
         kv_flatten_size = attn_metadata.kv_flatten_size
         quant_policy = attn_metadata.quant_policy
-        if is_batch_invariant_policy_enabled() and quant_policy != QuantPolicy.NONE:
+        if is_batch_invariant_policy_enabled() and quant_policy not in (
+            QuantPolicy.NONE,
+            QuantPolicy.FP8,
+            QuantPolicy.FP8_E5M2,
+        ):
             raise RuntimeError(
-                'enable_batch_invariant does not support quantized KV cache with FA3 attention.')
+                'enable_batch_invariant supports only NONE or FP8 quantized KV cache with FA3 attention.')
 
         # Flatten KV cache for varlen attention
         block_size = k_cache.size(1)

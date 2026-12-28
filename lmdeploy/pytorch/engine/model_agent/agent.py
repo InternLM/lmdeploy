@@ -31,6 +31,7 @@ from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.distributed import DistContext, get_dist_manager
 from lmdeploy.pytorch.engine.cache_engine import CacheEngine, StateCacheEngine
+from lmdeploy.pytorch.engine.cache_engine.bi_evict_snapshot import BIEvictSnapshotManager, BIEvictStepOps
 from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_requests
 from lmdeploy.pytorch.engine.cache_engine.plan import build_block_cache_plan
 from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
@@ -487,6 +488,7 @@ class BaseModelAgent:
         # Exact target/draft bytes used when cache capacity was calculated.
         self._cache_plan_block_nbytes: tuple[int, int]
         self.state_cache_engine = None
+        self.bi_evict_snapshot = BIEvictSnapshotManager() if backend_config.enable_batch_invariant else None
         self.kv_connector = None
         self.profiler: AgentProfiler = None
         try:
@@ -1195,6 +1197,7 @@ class BaseModelAgent:
         extra_inputs: ExtraInputs = None,
         cache_inputs: CacheCheckpointInputs | None = None,
         kv_connector_metadata=None,
+        bi_evict_ops: BIEvictStepOps | None = None,
     ):
         """Asyc forward task."""
 
@@ -1215,6 +1218,17 @@ class BaseModelAgent:
             self.kv_connector,
             kv_connector_metadata,
         )
+        # apply BI mid-decode evict snapshots before any cache writes
+        if bi_evict_ops is not None and self.bi_evict_snapshot is not None:
+            spec_ce = self.spec_agent.cache_engine if self.spec_agent is not None else None
+            self.bi_evict_snapshot.apply(
+                bi_evict_ops,
+                self.cache_engine,
+                self.state_cache_engine,
+                spec_ce,
+                ssm_state_cursor=self.ssm_state_cursor,
+            )
+
         if inputs is None and delta is None:
             assert dp == 1, 'DP connector-only steps must carry dummy model inputs.'
             # Loads and saves finish asynchronously, so progress must still be

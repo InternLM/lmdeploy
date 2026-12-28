@@ -23,6 +23,7 @@ def build_eviction_helper(
     state_manager: StateManager,
     load_coordinator: KVLoadCoordinator,
     is_ssm: bool,
+    on_bi_evict_out=None,
 ) -> RecomputeEvictionHelper:
     """Build eviction helper."""
     if eviction_type == 'copy':
@@ -37,6 +38,7 @@ def build_eviction_helper(
             state_manager=state_manager,
             load_coordinator=load_coordinator,
             is_ssm=is_ssm,
+            on_bi_evict_out=on_bi_evict_out,
         )
     else:
         raise TypeError(f'Unknown eviction type: {eviction_type}')

@@ -31,6 +31,15 @@ from .qwen3_5 import Qwen3_5VisionModel as Qwen3_5MoeVisionModel
 from .qwen3_vl import Qwen3VLInputProcessor as Qwen3_5MoeInputProcessor
 
 
+def _gate_linear(x, weight):
+    if x.is_cuda and x.numel() >= 2048 * 2048 and not torch.compiler.is_compiling():
+        from lmdeploy.pytorch.kernels.cuda.small_m_bf16_linear import try_small_m_bf16_linear
+        out = try_small_m_bf16_linear(x, weight)
+        if out is not None:
+            return out
+    return F.linear(x, weight)
+
+
 class Qwen3_5MoeTopKRouter(nn.Module):
 
     def __init__(self, config, dtype: torch.dtype | None = None, device: torch.device | None = None):
@@ -43,7 +52,7 @@ class Qwen3_5MoeTopKRouter(nn.Module):
 
     def forward(self, hidden_states):
         hidden_states = hidden_states.reshape(-1, self.hidden_dim)
-        router_logits = F.linear(hidden_states, self.weight)  # (seq_len, num_experts)
+        router_logits = _gate_linear(hidden_states, self.weight)  # (seq_len, num_experts)
         router_top_value, router_indices = self.softmax_topk(router_logits)
         router_top_value /= router_top_value.sum(dim=-1, keepdim=True)
         router_scores = router_top_value
@@ -76,7 +85,7 @@ class Qwen3_5MoeSharedExpertGate(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor):
         """Forward."""
-        gate = F.linear(hidden_states, self.weight)
+        gate = _gate_linear(hidden_states, self.weight)
         if self.enable_batch_invariant:
             gate = gate[..., :1]
         return gate.sigmoid()

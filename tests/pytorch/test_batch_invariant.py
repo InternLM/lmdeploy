@@ -224,7 +224,7 @@ def test_glm_fp8_quantization_scope(change):
 
 
 @pytest.mark.parametrize('field,value', [
-    (None, None), ('tp_size', 1), ('dp_size', 4), ('ep_size', 4), ('fp32_lm_head', False),
+    (None, None), ('tp_size', 1), ('fp32_lm_head', False),
     ('num_hidden_layers', 48), ('model_type', 'qwen3_5'), ('fp8_quant_scope', None),
     ('lmdeploy_patched', False), ('activation_scheme', 'static'), ('quant_dtype', torch.float8_e5m2),
     ('weight_block_size', (64, 128)), ('dtype', torch.float16),
@@ -247,6 +247,8 @@ def test_qwen35_online_moe_only_bi_scope(field, value):
         model.fp32_lm_head = False
         for tp in (1, 2, 4, 8):
             validate_batch_invariant_quantization(model, tp_size=tp)
+        validate_batch_invariant_quantization(model, dp_size=4, tp_size=1, ep_size=4)
+        validate_batch_invariant_quantization(model, dp_size=2, tp_size=2, ep_size=1)
         return
     if field in topology:
         topology[field] = value
@@ -314,13 +316,36 @@ def test_bf16_ep_scope(ep, supported):
             validate_batch_invariant_quantization(model, ep_size=ep)
 
 
-@pytest.mark.parametrize('kwargs', [dict(tp=4, enable_microbatch=True), dict(dp=2, tp=4),
-                                   dict(dp=4, tp=4), dict(dp=2, tp=1, mlp_tp_size=4)])
+@pytest.mark.parametrize('kwargs', [dict(tp=4, enable_microbatch=True)])
 def test_non_ep_topology_holes_rejected_before_policy(monkeypatch, kwargs):
     from lmdeploy.pytorch.engine import config_builder as mod
     monkeypatch.setattr(mod, 'apply_backend_policy', lambda *args: pytest.fail('unsupported policy applied'))
-    with pytest.raises(ValueError, match='microbatch|combined DP and TP'):
+    with pytest.raises(ValueError, match='microbatch'):
         mod.ConfigBuilder.update_engine_config(PytorchEngineConfig(enable_batch_invariant=True, **kwargs))
+
+
+@pytest.mark.parametrize('kwargs', [dict(dp=2, tp=4), dict(dp=4, tp=4), dict(dp=2, tp=1, mlp_tp_size=4)])
+def test_dp_tp_without_ep_allowed_under_bi(monkeypatch, kwargs):
+    from lmdeploy.pytorch.engine import config_builder as mod
+    monkeypatch.setattr(mod, 'apply_backend_policy', lambda *args: None)
+    cfg = mod.ConfigBuilder.update_engine_config(PytorchEngineConfig(enable_batch_invariant=True, **kwargs))
+    assert cfg.enable_batch_invariant is True
+
+
+@pytest.mark.parametrize('quant_name,allowed', [
+    ('NONE', True), ('FP8', True), ('FP8_E5M2', True), ('INT4', False), ('INT8', False),
+])
+def test_bi_quant_policy_scope(monkeypatch, quant_name, allowed):
+    from lmdeploy.pytorch.config import QuantPolicy
+    from lmdeploy.pytorch.engine import config_builder as mod
+    quant_policy = getattr(QuantPolicy, quant_name)
+    monkeypatch.setattr(mod, 'apply_backend_policy', lambda *args: None)
+    cfg = PytorchEngineConfig(enable_batch_invariant=True, quant_policy=quant_policy)
+    if allowed:
+        assert mod.ConfigBuilder.update_engine_config(cfg).quant_policy == quant_policy
+    else:
+        with pytest.raises(ValueError, match='quantized KV cache'):
+            mod.ConfigBuilder.update_engine_config(cfg)
 
 
 @pytest.mark.parametrize('first', [False, True])
@@ -436,8 +461,6 @@ def test_mooncake_store_requires_bi_off_before_io(monkeypatch, mode, role):
     monkeypatch.setattr(policy, '_cuda_engine_mode', None)  # independent engine mode per case
     cfg = PytorchEngineConfig(max_batch_size=4, enable_batch_invariant=mode == 'flag',
                               kv_transfer_config={'kv_connector': 'MooncakeStoreConnector', 'kv_role': role})
-    if mode == 'off':
-        assert mod.ConfigBuilder.update_engine_config(cfg).kv_transfer_config.kv_role == role
-    else:
-        with pytest.raises(ValueError, match='MooncakeStoreConnector'):
-            mod.ConfigBuilder.update_engine_config(cfg)
+    updated = mod.ConfigBuilder.update_engine_config(cfg)
+    assert updated.kv_transfer_config.kv_role == role
+    assert updated.enable_batch_invariant == (mode == 'flag')
