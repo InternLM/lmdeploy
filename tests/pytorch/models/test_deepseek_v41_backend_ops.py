@@ -379,3 +379,35 @@ def test_dspark_model_caches_ops_without_altering_module_hierarchy():
     assert not any('_dspark_ops' in name for name, _ in model.named_modules())
     assert not any('_dspark_ops' in name for name, _ in model.named_parameters())
     assert not any('_dspark_ops' in name for name in model.state_dict())
+
+
+def test_multinomial_sampling_caches_impl_per_backend(monkeypatch):
+    from lmdeploy.pytorch.nn import multinomial_sampling as ms_mod
+
+    builds = 0
+    calls = 0
+
+    class _FakeImpl:
+
+        def forward(self, scores, seeds, offsets, indices=None):
+            nonlocal calls
+            calls += 1
+            return torch.zeros(scores.size(0), dtype=torch.long)
+
+    class _FakeBackend:
+
+        @classmethod
+        def build_op(cls, spec):
+            nonlocal builds
+            builds += 1
+            return _FakeImpl()
+
+    monkeypatch.setattr(ms_mod, 'get_backend', lambda: _FakeBackend)
+    try:
+        scores = torch.ones((2, 4))
+        seeds = torch.zeros(2, dtype=torch.long)
+        ms_mod.multinomial_sampling(scores, seeds, seeds)
+        ms_mod.multinomial_sampling(scores, seeds, seeds)
+        assert builds == 1 and calls == 2
+    finally:
+        ms_mod._MULTINOMIAL_SAMPLING_IMPL_CACHE.pop(_FakeBackend, None)
