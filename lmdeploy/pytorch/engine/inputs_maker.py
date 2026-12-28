@@ -2142,6 +2142,12 @@ class InputsMakerAsync:
         if swa_prefill:
             for seq in next_running:
                 seq.prefix_cache.swa_prefill_inflight += 1
+        if next_running and getattr(self.config, 'role', None) == EngineRole.Decode:
+            # Session cancellation can run during forward_async. The new
+            # forward already owns its block table at that point.
+            forward_id = self.scheduler.sequence_lifecycle.submit_pd_forward(next_running)
+            carrier = forward_inputs['cache_inputs'] or CacheCheckpointInputs()
+            forward_inputs['cache_inputs'] = replace(carrier, pd_forward_id=forward_id)
         trace_batch = begin_prefill(next_running, inputs) if TRACE_ENABLED else None
         try:
             receipt = await self.executor.forward_async(forward_inputs)

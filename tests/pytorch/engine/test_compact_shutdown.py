@@ -185,7 +185,7 @@ def test_shutdown_waits_for_real_shielded_spec_postprocess(monkeypatch, child_fa
                                               make_dummy_next_token=lambda *args: (torch.tensor([2]), extra),
                                               make_extra_outputs=lambda _: None)
         agent.dist_ctx = SimpleNamespace()
-        agent.spec_agent = SimpleNamespace(cache_engine=None, is_enabled=lambda: True,
+        agent.spec_agent = SimpleNamespace(packed_verification=None, cache_engine=None, is_enabled=lambda: True,
                                            async_model_forward=spec_forward,
                                            post_broadcast=lambda *args: nullcontext())
         inputs = SimpleNamespace(is_dummy=False, is_decoding=True, ssm_state_meta=object(),

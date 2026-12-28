@@ -182,11 +182,11 @@ def test_target_logprobs_match_ar_and_bonus_offsets(monkeypatch, mode, kind, mix
                               draft_probs=torch.full((6, 5, 19), 1 / 19) if mixed else None,
                               verification_layout=layout)
     calls = []
-    original = FusedLogitsProcessor.sampling
+    original_sorted = FusedLogitsProcessor._sample_sorted
 
-    def capture(proc, scores):
+    def capture_sorted(proc, scores, sorted_scores, indices):
         calls.append((proc.sampling_inputs.random_offsets.clone(), scores.clone()))
-        return original(proc, scores)
+        return original_sorted(proc, scores, sorted_scores, indices)
 
     original_packed = FusedLogitsProcessor.sample_bonus_and_probs
 
@@ -194,7 +194,7 @@ def test_target_logprobs_match_ar_and_bonus_offsets(monkeypatch, mode, kind, mix
         calls.append((proc.sampling_inputs.random_offsets[rows], scores[rows]))
         return original_packed(proc, scores, rows)
 
-    monkeypatch.setattr(FusedLogitsProcessor, 'sampling', capture)
+    monkeypatch.setattr(FusedLogitsProcessor, '_sample_sorted', capture_sorted)
     monkeypatch.setattr(FusedLogitsProcessor, 'sample_bonus_and_probs', capture_packed)
     torch.manual_seed(0)
     with forbid_cuda_sync(guard_all_tensors=True):

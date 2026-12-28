@@ -268,15 +268,17 @@ class SamplingInputs:
     def __post_init__(self):
         if self.has_random_top_k is None and self.top_k is not None and self.top_k.device.type == 'cpu':
             self.has_random_top_k = any(k > 1 or (k == 1 and not self.has_greedy) for k in self.top_k.tolist())
-        if self.min_top_p is None:
+        if self.min_top_p is None and self.top_p is not None:
             # Direct callers may omit the summary. Be conservative on device.
-            self.min_top_p = 1.0 if self.top_p is None else 0.0
-            if self.top_p is not None and self.top_p.device.type == 'cpu' and self.top_p.numel():
+            self.min_top_p = 0.0
+            if self.top_p.device.type == 'cpu' and self.top_p.numel():
                 self.min_top_p = float(self.top_p.min())
 
     def is_unfiltered(self) -> bool:
         """Whether random rows can sample directly in vocabulary order."""
-        if self.max_top_k > 0 or self.min_p is not None or (self.top_p is not None and self.min_top_p < 1):
+        if self.max_top_k > 0 or self.min_p is not None:
+            return False
+        if self.top_p is not None and (self.min_top_p is None or self.min_top_p < 1):
             return False
         return self.top_k is None or self.has_random_top_k is False
 
@@ -553,8 +555,8 @@ class FusedLogitsProcessor:
             scores = filtered
         return scores.log_softmax(dim=-1, dtype=torch.float32)
 
-    def _filter_sorted_logits(self, logits: torch.Tensor):
-        """Shared top-k/top-p/min-p policy for sampling and verification."""
+    def _sort_logits(self, logits: torch.Tensor):
+        """Sort and apply the per-row top-k limits."""
         sampling_inputs = self.sampling_inputs
         max_topk = sampling_inputs.max_top_k
         top_k = sampling_inputs.top_k
@@ -567,24 +569,61 @@ class FusedLogitsProcessor:
             scores, indices = _torch_topk(logits, max_topk, dim=1)
         if top_k is not None:
             scores = _filter_topk_sorted_(scores, top_k)
+        return scores, indices
+
+    def _filter_probs_(self, scores: torch.Tensor):
+        """Apply probability thresholds in the original scan shape."""
+        sampling_inputs = self.sampling_inputs
         if sampling_inputs.top_p is not None:
             scores = _filter_topp_sorted_(scores, sampling_inputs.top_p)
         if sampling_inputs.min_p is not None:
             scores = _filter_minp_sorted_(scores, sampling_inputs.min_p)
-        return scores, indices
+        return scores
+
+    def _filter_sorted_logits(self, logits: torch.Tensor):
+        scores, indices = self._sort_logits(logits)
+        return self._filter_probs_(scores), indices
 
     @torch.inference_mode()
     def filter_logits(self, logits: torch.Tensor):
-        """Apply sampling filters in vocabulary order without modifying logits.
-
-        Speculative verification needs the same target distribution as AR, but its backend consumes logits rather than
-        sampled token IDs.
-        """
+        """Apply sampling filters in vocabulary order without modifying logits."""
         inputs = self.sampling_inputs
         if inputs.is_unfiltered():
             return logits
         scores, indices = self._filter_sorted_logits(logits)
         return torch.full_like(logits, -float('inf')).scatter_(1, indices, scores)
+
+    @torch.inference_mode()
+    def filter_spec_logits(self, logits: torch.Tensor, bonus_inputs: SamplingInputs):
+        """Filter [batch, drafts + 1, vocab] once and sample the bonus rows."""
+        inputs = self.sampling_inputs
+        batch, width, _ = logits.shape
+        bonus = FusedLogitsProcessor(bonus_inputs)
+        if inputs.max_top_k <= 0 and inputs.top_k is None and inputs.min_p is None:
+            if inputs.top_p is None:
+                return logits[:, :-1], bonus.sampling(logits[:, -1])
+            if logits.is_cuda and torch.version.cuda is not None and logits.dtype == torch.bfloat16:
+                from lmdeploy.pytorch.kernels.cuda.spec_topp import try_spec_topp
+
+                filtered = try_spec_topp(logits, inputs.top_p)
+                if filtered is not None:
+                    drafts, scores, indices = filtered
+                    return drafts, bonus._sample_sorted(logits[:, -1], scores, indices)
+
+        scores, indices = self._sort_logits(logits.flatten(0, 1))
+        # ATen chooses its cumsum tree from both dimensions. Share the sort,
+        # but preserve [B, K] for sampling and [B * width, K] for verification.
+        bonus_scores = scores[width - 1::width]
+        if inputs.top_p is not None or inputs.min_p is not None:
+            bonus_scores = bonus._filter_probs_(bonus_scores.clone())
+            self._filter_probs_(scores)
+        scores = scores.view(batch, width, -1)
+        indices = indices.view(batch, width, -1)
+        bonus_ids = bonus._sample_sorted(logits[:, -1], bonus_scores, indices[:, -1])
+        # Only the draft positions need to be restored to vocabulary order.
+        drafts = logits.new_full(logits[:, :-1].shape, -float('inf'))
+        drafts.scatter_(-1, indices[:, :-1], scores[:, :-1])
+        return drafts, bonus_ids
 
     @torch.inference_mode()
     def sampling(self, logits: torch.Tensor):
@@ -593,9 +632,12 @@ class FusedLogitsProcessor:
         if sampling_inputs.max_top_k == 1:
             return logits.argmax(-1)
         if sampling_inputs.is_unfiltered():
-            scores, indices = logits, None
-        else:
-            scores, indices = self._filter_sorted_logits(logits)
+            return self._sample_sorted(logits, logits, None)
+        return self._sample_sorted(logits, *self._filter_sorted_logits(logits))
+
+    def _sample_sorted(self, logits, scores, indices):
+        """Sample filtered scores using the original logits for greedy ties."""
+        sampling_inputs = self.sampling_inputs
         # Use the same precision as the rejection sampler's target p.
         output = _multinomial_sampling(scores.softmax(1, dtype=torch.float32), sampling_inputs.random_seeds,
                                        sampling_inputs.random_offsets, indices)

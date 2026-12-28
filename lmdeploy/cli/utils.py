@@ -93,7 +93,8 @@ def get_speculative_config(args):
     from lmdeploy.messages import SpeculativeConfig
     speculative_config = None
     dflash_block_size = getattr(args, 'speculative_dflash_block_size', None)
-    enable_av = bool(getattr(args, 'speculative_enable_adaptive_verification', False))
+    enable_av = bool(getattr(args, 'enable_adaptive_verification', False)
+                     or getattr(args, 'speculative_enable_adaptive_verification', False))
     draft_sample_method = getattr(args, 'speculative_draft_sample_method', None)
     confidence_threshold = getattr(args, 'speculative_confidence_threshold', None)
     if args.speculative_algorithm is not None:
@@ -109,7 +110,9 @@ def get_speculative_config(args):
     elif dflash_block_size is not None:
         raise ValueError('--speculative-dflash-block-size requires --speculative-algorithm dflash.')
     elif enable_av or confidence_threshold is not None or draft_sample_method is not None:
-        raise ValueError('DSpark adaptive verification / sampling flags require --speculative-algorithm dspark.')
+        raise ValueError(
+            '--enable-adaptive-verification (DFlash2/DSpark adaptive verification / sampling flags) '
+            'requires --speculative-algorithm.')
     return speculative_config
 
 
@@ -949,18 +952,20 @@ class ArgumentHelper:
                                 help='The number of speculative tokens to generate per step')
 
         spec_group.add_argument(
+            '--enable-adaptive-verification',
+            '--speculative-enable-adaptive-verification',
+            dest='enable_adaptive_verification',
+            action='store_true',
+            default=False,
+            help='Enable adaptive verification width pruning for DFlash2 or DSpark.')
+
+        spec_group.add_argument(
             '--speculative-dflash-block-size',
             type=int,
             default=None,
             help='DFlash only. Runtime draft block length, including the current target token. '
             'Overrides --speculative-num-draft-tokens with block_size - 1 proposed tokens and must not exceed '
             'the DFlash checkpoint block_size.')
-
-        spec_group.add_argument(
-            '--speculative-enable-adaptive-verification',
-            action='store_true',
-            default=False,
-            help='DSpark only. Enable confidence-gated adaptive verification width pruning.')
 
         spec_group.add_argument(
             '--speculative-draft-sample-method',

@@ -182,7 +182,6 @@ class CacheConfig:
     cache_max_entry_count: float = 0.8
     max_prefill_token_num: int = 8192
     cudagraph_capture_batch_sizes: list[int] | None = None
-    max_session_len: int | None = field(default=None, kw_only=True)
     enable_prefix_caching: bool = False
     quant_policy: QuantPolicy = QuantPolicy.NONE
     device_type: str = 'cuda'
@@ -226,6 +225,19 @@ class CacheConfig:
     swa_require_exact: bool = False
     swa_allow_approx_in_exact: bool = False
     hot_swa_layers: int = 0
+    max_session_len: int | None = None
+    # Extra positions visible to decode kernels before stopping is checked.
+    decode_lookahead: int = 0
+
+    def resolve_session_len(self, session_len: int | None) -> int:
+        """Limit a session to the usable unsharded cache, reserving one spare
+        block."""
+        block_size = self.block_size * self.dcp
+        capacity = (self.num_gpu_blocks - self.num_reserved_gpu_blocks) * block_size
+        if 0 < self.window_size <= capacity:
+            capacity = (1 << 63) - 1
+        limit = capacity - block_size
+        return limit if session_len is None else min(limit, session_len)
 
     @property
     def bounded_swa(self) -> bool:
@@ -754,6 +766,11 @@ class ModelConfig:
 
     # update cache config
     update_cache_config_func: Any = None
+    validate_cache_config_func: Callable | None = None
+    draft_weight_names: tuple[str, ...] = ()
+    uses_device_sparse_mla: bool = False
+    # Per-token temporary storage retained for the lifetime of the KV cache.
+    cache_workspace_bytes_per_token: int = 0
 
     # Number of contiguous TP ranks that own the same logical KV-head shard.
     num_replicate_key_value_heads: int = 1
@@ -1258,6 +1275,8 @@ class SpecDecodeConfig:
                                        kernel_block_size=target_cache_cfg.kernel_block_size,
                                        num_cpu_blocks=target_cache_cfg.num_cpu_blocks,
                                        num_gpu_blocks=target_cache_cfg.num_gpu_blocks,
+                                       max_session_len=target_cache_cfg.max_session_len,
+                                       decode_lookahead=target_cache_cfg.decode_lookahead,
                                        cache_max_entry_count=target_cache_cfg.cache_max_entry_count,
                                        max_prefill_token_num=target_cache_cfg.max_prefill_token_num,
                                        cudagraph_capture_batch_sizes=target_cache_cfg.cudagraph_capture_batch_sizes,
@@ -1403,13 +1422,13 @@ class QuantizationConfig:
             expert_dtype=expert_dtype,
         )
 
-    def get_quant_method(self, prefix: str = '', module_kind: str = 'linear'):
+    def get_quant_method(self, prefix: str = '', module_kind: str = 'linear', *, num_experts: int | None = None):
         """Get quant method for module."""
         if module_kind not in {'linear', 'moe', 'norm'}:
             raise ValueError(f'Unsupported quant module kind: {module_kind}')
         if self.quant_method == 'modelslim':
             from lmdeploy.pytorch.backends.ascend.modelslim import get_modelslim_quant_method
-            return get_modelslim_quant_method(self, prefix, module_kind)
+            return get_modelslim_quant_method(self, prefix, module_kind, num_experts)
         if self.quant_method == 'compressed-tensors':
             if module_kind == 'norm':
                 return None

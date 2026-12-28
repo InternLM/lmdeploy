@@ -94,7 +94,12 @@ class ExecutorBase:
             cache_config.bind_store_state_specs(specs)
         self._validate_compact_state_config()
         cache_config.validate_decode_store_layout()
-        from lmdeploy.pytorch.spec_decode.dflash_utils import uses_paired_dflash2_store, validate_dflash2_prefix_config
+        from lmdeploy.pytorch.spec_decode.dflash_utils import (
+            uses_paired_dflash2_store,
+            validate_dflash2_prefix_config,
+            validate_packed_dflash2_target,
+        )
+        validate_packed_dflash2_target(model_config, specdecode_config)
         if validate_dflash2_prefix_config(model_config, cache_config, dist_config, specdecode_config):
             # The target builder cannot see the external draft architecture.
             # Replace its conservative method-only rejection after pair validation.
@@ -834,6 +839,10 @@ class ExecutorBase:
         )
         free_mems = self._reserve_runtime_mem(free_mems, cache_block_sizes, spec_cache_config)
         self._update_num_gpu_blocks(free_mems, cache_block_sizes, spec_cache_config)
+        if self.cache_config.max_session_len is None:
+            self.cache_config.max_session_len = self.cache_config.resolve_session_len(None)
+        if spec_cache_config is not None:
+            spec_cache_config.max_session_len = self.cache_config.max_session_len
 
         self.set_cache_config(self.cache_config, spec_cache_config)
         self.set_model_config(self.model_config, spec_model_config)

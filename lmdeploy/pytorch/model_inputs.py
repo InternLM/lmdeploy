@@ -365,6 +365,12 @@ class ModelInputs:
     block_table_parent_version: int = 0
     block_copy_col_start: int = 0
 
+    # Each packed AV query is a one-token causal attention row. Keep the
+    # original request boundaries for recurrent states and raw KPool writes.
+    packed_q_lengths: torch.Tensor | None = None
+    # Shared physical capacities (request state rows, packed target queries).
+    packed_graph_shape: tuple[int, int] | None = None
+
     def __post_init__(self):
         ids = self.ssm_source_state_ids
         if ids is not None and (ids.ndim != 1 or ids.dtype != torch.int64 or not ids.is_contiguous()):
@@ -565,6 +571,9 @@ class StepContext:
     # Only a proven append from this exact version permits a partial graph refresh.
     block_table_parent_version: int = 0
     block_copy_col_start: int = 0
+    packed_q_lengths: torch.Tensor | None = None
+    # Shared physical capacities (request state rows, packed target queries).
+    packed_graph_shape: tuple[int, int] | None = None
 
     # Prefill only. Prefix IDs and image flags are right-aligned [B, lookback].
     engram_prefix_ids: torch.Tensor | None = None
@@ -689,6 +698,8 @@ class StepContext:
             swa_save_offsets=inputs.swa_save_offsets,
             ssm_state_meta=inputs.ssm_state_meta,
             ssm_prefill_meta=inputs.ssm_prefill_meta,
+            packed_q_lengths=inputs.packed_q_lengths,
+            packed_graph_shape=inputs.packed_graph_shape,
             target_hidden_states=inputs.target_hidden_states,
             target_inputs_embeds=inputs.target_inputs_embeds,
             mrope_position_ids=inputs.mrope_pos_ids,

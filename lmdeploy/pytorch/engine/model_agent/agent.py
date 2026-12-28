@@ -59,6 +59,7 @@ from lmdeploy.pytorch.memdecode import build_memdecode_agent
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta, step_ctx_manager
 from lmdeploy.pytorch.models.patch import BuildModelContext, add_adapters, build_patched_model, update_custom_module_map
 from lmdeploy.pytorch.spec_decode import build_spec_agent
+from lmdeploy.pytorch.spec_decode.packed_verification import PackedBatch
 from lmdeploy.pytorch.spec_decode.proposers.base import ProposalMethod
 from lmdeploy.pytorch.strategies import build_strategy_factory
 from lmdeploy.pytorch.strategies.base.model_agent import (
@@ -231,6 +232,8 @@ class BatchedOutputs:
     spec_state_committed: bool = False
     # A draft cache alone cannot prove the target rolled back to the stop.
     target_state_committed: bool = False
+    pd_forward_id: int | None = None
+    verified_lengths: torch.Tensor | None = None
 
     @classmethod
     def connector_only(cls, output: KVConnectorOutput | None) -> 'BatchedOutputs':
@@ -814,10 +817,25 @@ class BaseModelAgent:
                     torch.cuda.synchronize()
                     logger.debug('Warmup extra prefill batch=%d q_len=%d done.', extra_bs, extra_q)
 
+    def _decode_warmup_variants(self):
+        runner = self.patched_model
+        backend = getattr(runner, 'backend_config', None)
+        if (getattr(self.spec_agent, 'packed_verification', None) is not None
+                and backend is not None
+                and backend.device_type == 'cuda' and backend.eager_mode):
+            # Eager GLM still has two KPool paths even without graph capture.
+            variants = getattr(runner.get_model(), 'get_decode_warmup_variants', None)
+            if variants is not None:
+                return variants()
+        return runner.get_decode_warmup_variants()
+
     def warmup(self):
         """warmup."""
         from lmdeploy.pytorch.envs import skip_warmup
+        packed = getattr(self.spec_agent, 'packed_verification', None)
         if skip_warmup:
+            if packed is not None:
+                raise ValueError('Adaptive verification needs warmup measurements. Set LMDEPLOY_SKIP_WARMUP=0.')
             if self.rank == 0:
                 logger.warning('Engine warmup is skipped. Set LMDEPLOY_SKIP_WARMUP=0 to enable warmup.')
             return
@@ -839,12 +857,18 @@ class BaseModelAgent:
 
             # warmup decoding(with cuda graph)
             capture_batch_sizes = self.patched_model.get_capture_batch_sizes()
+            if packed is not None and not capture_batch_sizes:
+                capture_batch_sizes = {1, max_batches}
             capture_batch_sizes = sorted(capture_batch_sizes, reverse=True)
             if self.cache_config.role == EngineRole.Prefill:
                 # do not warmup decoding for prefill engine
                 capture_batch_sizes = []
             av = getattr(self.spec_agent, 'adaptive_verification', None)
             av_widths = tuple(range(1, self.spec_agent.num_spec_tokens + 1)) if av is not None else ()
+            if packed is not None:
+                packed.warmup_target(self, capture_batch_sizes)
+                # Also capture the regular full-block graph. AV can use it
+                # when every live replica admits every draft at the same cost.
             for batch_size in tqdm(capture_batch_sizes, desc='Warming up decoding', disable=self.rank != 0):
                 inputs = self.inputs_strategy.make_dummy(batch_size,
                                                          is_decoding=True,
@@ -856,9 +880,12 @@ class BaseModelAgent:
                     inputs.build_dp_meta([num_tokens] * world_size)
                     inputs.dp_meta.dp_is_decoding = True
                 logger.debug(f'Warmup decoding batch_size={batch_size} start.')
-                decode_variants = self.patched_model.get_decode_warmup_variants()
+                decode_variants = self._decode_warmup_variants()
                 for overrides in decode_variants:
-                    self._forward_impl(inputs, decode_warmup_kwargs=overrides)
+                    if packed is not None and packed.graphs:
+                        packed.warmup_native(self, inputs, overrides)
+                    else:
+                        self._forward_impl(inputs, decode_warmup_kwargs=overrides)
                 for q_avg in av_widths:
                     av_toks = batch_size * q_avg
                     av_mrope = (inputs.mrope_pos_ids[:, :av_toks].contiguous()
@@ -880,6 +907,11 @@ class BaseModelAgent:
 
             # warmup draft model
             self.spec_agent.warmup(max_batches, self.model_config)
+            if packed is not None:
+                packed.finish_warmup(self)
+                if self.need_output:
+                    logger.info('DFlash2 Adaptive Verification: fixed D=%d, packed graph sizes=%s.',
+                                packed.width - 1, packed.graphs)
         elapsed_seconds = time.perf_counter() - warmup_start
         if self.rank == 0:
             logger.info(f'Engine warmup completed in {elapsed_seconds:.2f} seconds.')
@@ -1140,6 +1172,7 @@ class BaseModelAgent:
     async def _prepare_dp_v1(
         self,
         inputs: ModelInputs,
+        verification: PackedBatch | None = None,
         *,
         planned_num_tokens: int | None = None,
         av: Any = None,
@@ -1192,18 +1225,20 @@ class BaseModelAgent:
             dp_forward_meta.enable_microbatch = enable_microbatch
         group = self.dist_ctx.cpu_group
         device = 'cpu'
+        fields = dp_forward_meta.values(
+            is_spec_enabled=is_spec_enabled,
+            is_microbatch_enabled=is_microbatch_enabled,
+            is_block_spec_enabled=is_block_spec_enabled,
+        )
         gathered_meta = DistGatherScalar(
-            dp_forward_meta.values(
-                is_spec_enabled=is_spec_enabled,
-                is_microbatch_enabled=is_microbatch_enabled,
-                is_block_spec_enabled=is_block_spec_enabled,
-            ),
+            fields if verification is None else fields + verification.values(),
             world_size,
             device=device,
             group=group,
         )
+        gathered = (await gathered_meta.async_wait()).cpu()
         gathered_meta = GatheredDPForwardMeta.from_values(
-            await gathered_meta.async_wait(),
+            gathered[:, :len(fields)],
             is_spec_enabled=is_spec_enabled,
             is_microbatch_enabled=is_microbatch_enabled,
             is_block_spec_enabled=is_block_spec_enabled,
@@ -1218,7 +1253,12 @@ class BaseModelAgent:
         is_all_sleeping = gathered_meta.is_all_sleeping
         all_batch_sizes = gathered_meta.all_batch_sizes
         if is_all_dummy:
+            if verification is not None and verification.policy.timing is not None:
+                verification.policy.timing.previous = None
             return None, is_all_sleeping
+
+        if verification is not None:
+            inputs = verification.resolve(inputs, gathered_meta, gathered[:, len(fields):])
 
         # pad batch size for decoding
         all_num_tokens = gathered_meta.all_num_tokens
@@ -1268,8 +1308,10 @@ class BaseModelAgent:
                             target_position_ids=None,
                         )
             else:
-                padding_batch_size = max(all_num_tokens)
-                padding_batch_size = self.spec_agent.get_padding_batch_size(padding_batch_size)
+                if verification is None:
+                    padding_batch_size = self.spec_agent.get_padding_batch_size(max(all_num_tokens))
+                else:
+                    padding_batch_size = max(all_batch_sizes) if verification.full_block else max(all_num_tokens)
                 meta = self.patched_model.get_meta()
                 meta.padding_batch_size = padding_batch_size
                 logger.debug(f'padding_batch_size={padding_batch_size}')
@@ -1738,6 +1780,7 @@ class BaseModelAgent:
         dp = dist_config.dp
         need_update_inputs = False
         ssm_state_access_id = cache_inputs.ssm_state_access_id if cache_inputs is not None else None
+        pd_forward_id = cache_inputs.pd_forward_id if cache_inputs is not None else None
         if ssm_state_access_id is not None and inputs is None and delta is None:
             raise ValueError('Compact access completion requires model work, not a connector-only step.')
         if getattr(cache_inputs, 'hot_swa_flush_plan', None):
@@ -1796,6 +1839,10 @@ class BaseModelAgent:
 
         spec_agent = getattr(self, 'spec_agent', None)
         av = getattr(spec_agent, 'adaptive_verification', None)
+        plan = None
+        if getattr(spec_agent, 'packed_verification', None) is not None:
+            plan, inputs = await spec_agent.prepare_verification(
+                self, inputs, extra_inputs, stopping_criteria, delta, sampling_inputs)
         guided_active = bool(
             av is not None and sampling_inputs is not None
             and (any(rf is not None for rf in (getattr(sampling_inputs, 'response_formats', None) or ()))
@@ -1837,6 +1884,8 @@ class BaseModelAgent:
                 )
                 extra_inputs = extra_inputs_box[0]
                 dp_handled_av = True
+            elif plan is not None:
+                inputs, is_all_sleeping = await self._prepare_dp_v1(inputs, plan)
             else:
                 inputs, is_all_sleeping = await self._prepare_dp_v1(inputs)
             # skip dummy forward.
@@ -1899,6 +1948,9 @@ class BaseModelAgent:
             **fwd_kwargs,
         )
 
+        if plan is not None:
+            inputs = plan.restore(inputs, output)
+
         if inputs.is_dummy and not self.spec_agent.is_enabled():
             # skip dummy forward output
             # There is no speculative forward on this path, so the target
@@ -1938,9 +1990,11 @@ class BaseModelAgent:
                 output.all_routed_experts = all_routed_experts
             else:
                 output = BatchedOutputs(next_token_ids=None, stopped=None)
-            if self.need_output or connector_output is not None or ssm_state_access_id is not None:
+            if (self.need_output or connector_output is not None or ssm_state_access_id is not None
+                    or pd_forward_id is not None):
                 output.kv_connector_output = connector_output
                 output.ssm_state_access_id = ssm_state_access_id
+                output.pd_forward_id = pd_forward_id
                 self._push_output(output)
             if inputs.is_chunk and not inputs.is_last_chunk:
                 self._prev_chunk_output = {'model_metas': model_metas}
@@ -2006,6 +2060,9 @@ class BaseModelAgent:
                 positions = torch.arange(tokens.size(1), device=tokens.device)
                 batched_output.next_token_ids = tokens.masked_fill(positions >= accepted[:, None], -1).view_as(
                     batched_output.next_token_ids)
+
+        if plan is not None:
+            plan.complete(extra_inputs, batched_output, stopping_criteria)
         if cache_inputs is not None and cache_inputs.decode_save_plan is not None:
             self._save_decode_checkpoints(cache_inputs, inputs, batched_output, extra_inputs)
 
@@ -2032,11 +2089,13 @@ class BaseModelAgent:
         # envelope so the executor can wait for all-rank completion.
         connector_output = finish_kv_connector_step(self.kv_connector, connector_step)
         pd_export = cache_inputs is not None and cache_inputs.pd_export
-        if batched_output is None and (connector_output is not None or ssm_state_access_id is not None or pd_export):
+        if batched_output is None and (connector_output is not None or ssm_state_access_id is not None or pd_export
+                                       or pd_forward_id is not None):
             batched_output = BatchedOutputs(next_token_ids=None, stopped=None)
         if batched_output is not None:
             batched_output.kv_connector_output = connector_output
             batched_output.ssm_state_access_id = ssm_state_access_id
+            batched_output.pd_forward_id = pd_forward_id
             if pd_export:
                 ids = (inputs.ssm_state_meta.output_state_ids[:, 0] if inputs.ssm_state_meta is not None
                        else torch.empty(0, dtype=torch.long, device=self.device))

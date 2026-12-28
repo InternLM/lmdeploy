@@ -1227,6 +1227,7 @@ def try_pure_greedy_rejection_sample(
         proposal=None,
         draft_probs=None,
         verification_layout=None,
+        verification_processors=None,
     )
 
 

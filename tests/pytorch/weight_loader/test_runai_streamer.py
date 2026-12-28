@@ -134,9 +134,27 @@ def test_runai_s3_metadata_selects_pytorch_backend(tmp_path):
     available.assert_not_called()
 
 
-def test_runai_single_file_ignores_other_safetensors(tmp_path):
+@pytest.mark.parametrize('suffix', ['weight_scale', 'deq_scale', 'weight'])
+def test_runai_modelslim_standard_index(tmp_path, suffix):
+    _write_cache_source(tmp_path, 's3://test-bucket/model')
+    index = {'weight_map': {'proj.' + suffix: 'shard.safetensors'}}
+    (tmp_path / 'model.safetensors.index.json').write_text(json.dumps(index))
+    loader = ModelWeightLoader(str(tmp_path), quant_method='modelslim')
+    assert loader._is_sharded == (suffix != 'weight')
+    assert loader._runai_weight == ('quant_model_weights.safetensors' if suffix == 'weight' else 'model.safetensors')
+
+
+@pytest.mark.parametrize('filename', [
+    'model.safetensors', 'quant_model_weights.safetensors', 'quant-shard.safetensors'
+])
+def test_runai_selects_safetensors(tmp_path, filename):
     model_uri = 's3://test-bucket/model'
     _write_cache_source(tmp_path, model_uri)
+    if filename.startswith('quant'):
+        (tmp_path / 'quant_model_description.json').write_text('{}')
+    if filename == 'quant-shard.safetensors':
+        index = dict(weight_map={'model.x': filename})
+        (tmp_path / 'quant_model_weights.safetensors.index.json').write_text(json.dumps(index))
     requested = []
 
     class FakeStreamer:
@@ -158,8 +176,9 @@ def test_runai_single_file_ignores_other_safetensors(tmp_path):
     with patch.dict('sys.modules', {'runai_model_streamer': fake_runai}), patch(
             'lmdeploy.pytorch.weight_loader.model_weight_loader.get_runai_s3_credentials', return_value=None):
         model = _Model()
-        ModelWeightLoader(str(tmp_path)).load_model_weights(model)
-    assert requested == [model_uri + '/model.safetensors']
+        method = 'modelslim' if filename.startswith('quant') else None
+        ModelWeightLoader(str(tmp_path), quant_method=method).load_model_weights(model)
+    assert requested == [model_uri + '/' + filename]
     assert model.loaded['model.x'].tolist() == [1]
 
 
@@ -368,8 +387,8 @@ def test_runai_metadata_cache_uses_full_signature(tmp_path):
 
 
 def test_runai_metadata_cache_refreshes_after_remote_change(tmp_path):
-    pytest.importorskip('boto3')
-    state = {'config_etag': 'v1', 'config': '{"version": 1}', 'weight_etag': 'weight-v1', 'tokenizer': False}
+    state = dict(config_etag='v1', config='{"version": 1}', weight_etag='weight-v1', tokenizer=False,
+                 filename='model.safetensors')
     pulls = []
 
     class S3Client:
@@ -379,7 +398,7 @@ def test_runai_metadata_cache_refreshes_after_remote_change(tmp_path):
             assert kwargs['Prefix'] == 'model/'
             objects = [
                 {'Key': 'model/config.json', 'ETag': state['config_etag'], 'Size': len(state['config'])},
-                {'Key': 'model/model.safetensors', 'ETag': state['weight_etag'], 'Size': 100},
+                {'Key': 'model/' + state['filename'], 'ETag': state['weight_etag'], 'Size': 100},
             ]
             if state['tokenizer']:
                 objects.append({'Key': 'model/tokenizer.json', 'ETag': 'tokenizer-v1', 'Size': 2})
@@ -392,10 +411,16 @@ def test_runai_metadata_cache_refreshes_after_remote_change(tmp_path):
         if state['tokenizer']:
             (Path(dst) / 'tokenizer.json').write_text('{}')
 
-    with patch('boto3.client', return_value=S3Client()), patch.dict(
-            'sys.modules', {'runai_model_streamer': SimpleNamespace(pull_files=pull_metadata)}):
+    modules = {
+        'boto3': SimpleNamespace(client=Mock(return_value=S3Client())),
+        'botocore': SimpleNamespace(UNSIGNED=object()),
+        'botocore.config': SimpleNamespace(Config=Mock()),
+        'runai_model_streamer': SimpleNamespace(pull_files=pull_metadata),
+    }
+    with patch.dict('sys.modules', modules):
         first = get_model('s3://bucket/model', download_dir=str(tmp_path))
         assert get_model('s3://bucket/model', download_dir=str(tmp_path)) == first
+        assert ModelWeightLoader(first, quant_method='modelslim')._runai_weight == 'model.safetensors'
         state['weight_etag'] = 'weight-v2'
         assert get_model('s3://bucket/model', download_dir=str(tmp_path)) == first
         state['config_etag'] = 'v2'
@@ -403,9 +428,12 @@ def test_runai_metadata_cache_refreshes_after_remote_change(tmp_path):
         second = get_model('s3://bucket/model', download_dir=str(tmp_path))
         state['tokenizer'] = True
         third = get_model('s3://bucket/model', download_dir=str(tmp_path))
+        state['filename'] = 'quant_model_weights.safetensors'
+        fourth = get_model('s3://bucket/model', download_dir=str(tmp_path))
+        assert ModelWeightLoader(fourth, quant_method='modelslim')._runai_weight == state['filename']
 
-    assert len(pulls) == 3
-    assert len({first, second, third}) == 3
+    assert len(pulls) == 4
+    assert len({first, second, third, fourth}) == 4
     assert json.loads(Path(first, 'config.json').read_text()) == {'version': 1}
     assert json.loads(Path(second, 'config.json').read_text()) == {'version': 2}
     assert Path(third, 'tokenizer.json').exists()
