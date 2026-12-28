@@ -307,6 +307,12 @@ class IterationStats:
         req_stats.lastest_token_time = outputs.req_metrics.token_timestamp
         req_stats.generation_tokens += new_generation_tokens
 
+def format_spec_acceptance_rates(accepted: np.ndarray, verified: np.ndarray) -> str:
+    """Leave unverified positions undefined instead of counting rejections."""
+    rates = np.divide(accepted, verified, out=np.full(verified.shape, np.nan), where=verified > 0)
+    return ', '.join(f'{p:.3f}' for p in rates)
+
+
 # modify from vllm
 @dataclass
 class SpeculativeDecodingStats:
@@ -317,26 +323,29 @@ class SpeculativeDecodingStats:
     num_draft_tokens: int = 0
     num_accepted_tokens: int = 0
     num_accepted_tokens_per_pos: np.ndarray = None
+    num_draft_tokens_per_pos: np.ndarray = None
 
     def __post_init__(self):
         assert self.num_spec_tokens > 0
         self.num_accepted_tokens_per_pos = np.zeros(self.num_spec_tokens)
+        self.num_draft_tokens_per_pos = np.zeros(self.num_spec_tokens)
 
     def update_from_output(self, outputs: EngineOutput):
         """Update from engine output."""
         spec_info = getattr(outputs.req_metrics, 'spec_info', None)
         if spec_info:
-            self.num_drafts += 1
-            self.num_draft_tokens += spec_info['num_draft_tokens']
-            self.num_accepted_tokens += spec_info['num_accepted_tokens']
-            self.num_accepted_tokens_per_pos[:spec_info['num_accepted_tokens']] += 1
+            self.update_per_draft(spec_info['num_draft_tokens'], spec_info['num_accepted_tokens'],
+                                  spec_info.get('num_verified_tokens'))
 
-    def update_per_draft(self, num_draft_tokens: int, num_accepted_tokens: int):
-        """Update with per draft stats."""
+    def update_per_draft(self, num_draft_tokens: int, num_accepted_tokens: int, num_verified_tokens: int | None = None):
+        """Count proposals globally and verified prefixes per position."""
+        if num_verified_tokens is None:
+            num_verified_tokens = num_draft_tokens
+        self.num_drafts += 1
         if num_draft_tokens > 0:
-            self.num_drafts += 1
             self.num_draft_tokens += num_draft_tokens
             self.num_accepted_tokens += num_accepted_tokens
+            self.num_draft_tokens_per_pos[:num_verified_tokens] += 1
             self.num_accepted_tokens_per_pos[:num_accepted_tokens] += 1
 
     def __repr__(self):
@@ -347,10 +356,7 @@ class SpeculativeDecodingStats:
         mean_acceptance_length = 1 + (self.num_accepted_tokens /
                                       self.num_drafts) if self.num_drafts > 0 else float('nan')
 
-        acceptance_rates = self.num_accepted_tokens_per_pos / self.num_drafts if self.num_drafts > 0 else [
-            float('nan')
-        ] * self.num_accepted_tokens
-        rates_str = ', '.join(f'{p:.3f}' for p in acceptance_rates)
+        rates_str = format_spec_acceptance_rates(self.num_accepted_tokens_per_pos, self.num_draft_tokens_per_pos)
 
         return ('SpeculativeDecodingStats('
                 f'num_spec_tokens={self.num_spec_tokens}, '

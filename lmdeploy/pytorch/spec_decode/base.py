@@ -44,6 +44,7 @@ class BaseSpecModelAgent:
         dist_ctx: DistContext,
         device: str = 'cuda',
     ):
+        self.packed_verification = None
         self._enabled = specdecode_config is not None
         self.specdecode_config = specdecode_config
         self.num_spec_tokens = specdecode_config.num_speculative_tokens if specdecode_config is not None else 0
