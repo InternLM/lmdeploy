@@ -62,8 +62,6 @@ def _prefill_host_lengths(inputs: ModelInputs, seq_lengths=None, history_lengths
             seq_lengths = inputs.prefill_seq_lengths
         elif inputs.sequence_info is not None:
             seq_lengths = inputs.sequence_info.query_lengths
-            if history_lengths is None:
-                history_lengths = inputs.sequence_info.history_lengths
         elif inputs.seq_length.device.type == 'cpu':
             seq_lengths = tuple(int(v) for v in inputs.seq_length)
         else:
@@ -73,6 +71,8 @@ def _prefill_host_lengths(inputs: ModelInputs, seq_lengths=None, history_lengths
     if history_lengths is None:
         if inputs.prefill_history_lengths is not None:
             history_lengths = inputs.prefill_history_lengths
+        elif inputs.sequence_info is not None:
+            history_lengths = inputs.sequence_info.history_lengths
         elif inputs.history_lengths.device.type == 'cpu':
             history_lengths = tuple(int(v) for v in inputs.history_lengths)
         else:

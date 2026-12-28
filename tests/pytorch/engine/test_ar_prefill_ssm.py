@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from lmdeploy.pytorch.engine.logits_process import SamplingInputsDelta
-from lmdeploy.pytorch.model_inputs import ModelInputs
+from lmdeploy.pytorch.model_inputs import ModelInputs, SequenceInfo
 from lmdeploy.pytorch.strategies.ar.model_agent import ARModelAgentStrategy, ARStoppingCriteria
 from lmdeploy.pytorch.strategies.ar.model_inputs import select_prefill_model_inputs
 from lmdeploy.pytorch.strategies.ar.step_inputs import ARStepInputs, merge_sampling_delta
@@ -190,3 +190,42 @@ def test_select_prefill_model_inputs_rejects_device_readback_without_host_metada
             prefill_seq_lengths=None, prefill_history_lengths=None)
     with pytest.raises(ValueError, match='host seq_lengths metadata'):
         select_prefill_model_inputs(inputs, [0])
+
+
+def test_select_prefill_model_inputs_mixed_host_sources_and_validation():
+    info = SequenceInfo(history_lengths=(11, 13), query_lengths=(2, 4),
+                        prompt_lengths=(9, 9), state_ids=(1, 2))
+    inputs = ModelInputs(
+        input_ids=torch.tensor([[0, 1, 2, 3, 4, 5]], dtype=torch.long),
+        seq_length=torch.tensor([2, 4], dtype=torch.long),
+        history_lengths=torch.tensor([11, 13], dtype=torch.long),
+        block_offsets=torch.zeros((2, 1), dtype=torch.long),
+        is_decoding=False,
+        num_ignored_history=torch.zeros(2, dtype=torch.long),
+        max_q_seqlen=4,
+        max_kv_seqlen=17,
+        sum_kv_seqlen=30,
+        sequence_info=info,
+        # Only one host field present: history falls back independently to SequenceInfo.
+        prefill_seq_lengths=(2, 4),
+        prefill_history_lengths=None,
+    ).clone(history_lengths=torch.empty(2, dtype=torch.long, device='meta'))
+    selected = select_prefill_model_inputs(inputs, [1])
+    assert selected.input_ids.tolist() == [[2, 3, 4, 5]]
+    assert selected.prefill_seq_lengths == (4,)
+    assert selected.prefill_history_lengths == (13,)
+    assert selected.sequence_info.history_lengths == (13,)
+
+    # Explicit history source and mismatched host lengths must be validated.
+    from_seq = select_prefill_model_inputs(
+        inputs.clone(history_lengths=torch.tensor([11, 13], dtype=torch.long)), [0],
+        history_lengths=(21, 23))
+    assert from_seq.prefill_history_lengths == (21,)
+    assert from_seq.max_kv_seqlen == 23
+    with pytest.raises(ValueError, match='must match the batch size'):
+        select_prefill_model_inputs(inputs, [0], seq_lengths=(2, 4, 6))
+    # Missing both host history sources on a device tensor must fail cleanly.
+    with pytest.raises(ValueError, match='host history_lengths metadata'):
+        select_prefill_model_inputs(
+            inputs.clone(sequence_info=None, prefill_seq_lengths=(2, 4),
+                         prefill_history_lengths=None), [0])
