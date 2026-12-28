@@ -6,9 +6,9 @@ import os
 from typing import Any
 
 import torch
-from lmdeploy.pytorch.backends.multinomial_sampling import MultinomialSamplingBuildSpec
 
 from lmdeploy.pytorch.backends.cuda.attention.v41 import _pad_query_heads
+from lmdeploy.pytorch.backends.multinomial_sampling import MultinomialSamplingBuildSpec
 from lmdeploy.pytorch.backends.rejection_sampling import RejectionSamplingBuildSpec
 from lmdeploy.pytorch.kernels.cuda.step_metadata.fill_graph_common_inputs import (
     fill_v41_dspark_decode_graph_inputs,

@@ -17,11 +17,11 @@ from uuid import uuid4
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from lmdeploy.pytorch.backends.selector import init_backend
-from lmdeploy.utils import get_logger, try_import_deeplink
 
+from lmdeploy.pytorch.backends.selector import init_backend
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, DistConfig, MiscConfig, ModelConfig, SpecDecodeConfig
 from lmdeploy.pytorch.engine.weight_update import WeightUpdateState, aggregate_weight_update_state
+from lmdeploy.utils import get_logger, try_import_deeplink
 
 from .base import ExecutorBase, _WorkerCachePlanSizes
 from .base_worker import WorkerWrapperBase

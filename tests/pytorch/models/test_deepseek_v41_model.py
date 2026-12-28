@@ -173,9 +173,8 @@ def _build_ctx_for_config(
     enable_deterministic: bool = False,
     language_model_only: bool = False,
 ):
-    from lmdeploy.pytorch.models.patch import BuildModelContext
-
     from lmdeploy.pytorch.config import QuantizationConfig
+    from lmdeploy.pytorch.models.patch import BuildModelContext
 
     qcfg = QuantizationConfig.from_config(hf_config)
     return BuildModelContext(
@@ -290,15 +289,14 @@ class TestDeepseekV41CacheCollectionAndManifest:
 
     @pytest.mark.skipif(not HAS_META, reason='meta/ not present')
     def test_collect_block_cache_requests_4_owners_only(self):
-        from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_requests
-        from lmdeploy.pytorch.engine.cache_engine.plan import build_block_cache_plan
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.hf_configs import config_from_pretrained
         from lmdeploy.pytorch.config import CacheConfig, ModelConfig
+        from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_requests
+        from lmdeploy.pytorch.engine.cache_engine.plan import build_block_cache_plan
         from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheGeometry, BlockCacheRequestContext
         from lmdeploy.pytorch.model_inputs import StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.patch import build_model_context
 
         hf_config = config_from_pretrained(str(META_CONFIG))
         model_cfg = ModelConfig.from_hf_config(
@@ -354,12 +352,11 @@ class TestDeepseekV41CacheCollectionAndManifest:
 
     @pytest.mark.skipif(not HAS_META, reason='meta/model.safetensors.index.json not present')
     def test_full_96085_key_manifest(self, monkeypatch):
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.hf_configs import config_from_pretrained
         from lmdeploy.pytorch.model_inputs import StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
         from lmdeploy.pytorch.models.deepseek_v41 import model as v41_model_mod
+        from lmdeploy.pytorch.models.patch import build_model_context
 
         with open(META_INDEX, encoding='utf-8') as f:
             weight_map = json.load(f)['weight_map']
@@ -454,9 +451,8 @@ class TestDeepseekV41MathParity:
 
     def test_dual_rope_and_yarn_parity(self):
         from lmdeploy.pytorch.backends.rotary_embedding import RopeType, YarnParameters
-        from lmdeploy.pytorch.nn.rotary_embedding import build_rotary_embedding
-
         from lmdeploy.pytorch.nn import ApplyRotaryEmb
+        from lmdeploy.pytorch.nn.rotary_embedding import build_rotary_embedding
 
         dim = 64
         max_pos = 1024
@@ -616,10 +612,9 @@ class TestDeepseekV41TinyForward:
         weight_std: float = 0.05,
         expert_scale_exp: int = 122,
     ):
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.pytorch.model_inputs import StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.patch import build_model_context
         from lmdeploy.pytorch.weight_loader.model_weight_loader import process_weights_after_loading
 
         bm_ctx = _build_ctx_for_config(
@@ -661,7 +656,6 @@ class TestDeepseekV41TinyForward:
 
     def _allocate_caches(self, model, cfg, device, num_blocks: int = 8, num_slots: int = 4):
         from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_requests
-
         from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheGeometry, BlockCacheRequestContext
 
         geom = BlockCacheGeometry(logical_block_size=64, kernel_block_size=64)
@@ -1013,10 +1007,9 @@ class TestDeepseekV41TinyForward:
     def test_tiny_quantized_block32_load_and_forward(self):
         """Exercise FP8 [32, 32] UE8M0 linear + wo_a scale-before-weight +
         strict load_weights + forward."""
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.pytorch.model_inputs import StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.patch import build_model_context
         from lmdeploy.pytorch.weight_loader.model_weight_loader import process_weights_after_loading
 
         device = torch.device('cuda')
@@ -1123,9 +1116,8 @@ class TestDeepseekV41TinyForward:
     def test_engram_block32_quant_config(self, tmp_path):
         """Verify V41Engram works cleanly with block_size=32 FP8
         quant_config."""
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.pytorch.models.deepseek_v41.engram import EngramLayout, V41Engram
+        from lmdeploy.pytorch.models.patch import build_model_context
 
         cfg = _make_tiny_v41_config(num_layers=6, quantized=True)
         layout = EngramLayout.from_config({
@@ -2431,10 +2423,9 @@ class TestDeepseekV41C8dPerf:
     def test_v41_shared_expert_tp_sharding_bf16_and_fp8(self, quantized: bool):
         """Verify V41SharedExpert shards along attn_tp (not moe_tp) for TP=1,
         4, 8 and matches unsharded sum."""
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.pytorch.distributed import get_dist_manager
         from lmdeploy.pytorch.models.deepseek_v41.model import V41SharedExpert
+        from lmdeploy.pytorch.models.patch import build_model_context
         from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
         torch.manual_seed(17)
@@ -2505,11 +2496,10 @@ class TestDeepseekV41C8dPerf:
     def test_v41_moe_fused_shared_all_reduce_matrix(self, monkeypatch):
         """Verify exact shared_experts TP/all_reduce and single fused AR across
         all parallel layouts."""
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.pytorch.backends import get_backend
         from lmdeploy.pytorch.distributed import get_dist_manager
         from lmdeploy.pytorch.models.deepseek_v41.model import V41Args, V41MoE
+        from lmdeploy.pytorch.models.patch import build_model_context
         from lmdeploy.pytorch.nn.moe import v4_fp4 as nn_v4
 
         device = torch.device('cuda:0')
@@ -2593,10 +2583,9 @@ class TestDeepseekV41C8dPerf:
     def test_v41_gate_router_gemm_and_fused_router_parity(self, monkeypatch):
         """Verify V41Gate RouterGemm + v41_fused_router parity, VL bias,
         ids_dtype, and direct R3 write."""
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.pytorch.kernels.cuda import v41_router
         from lmdeploy.pytorch.models.deepseek_v41.model import V41Args, V41Gate
+        from lmdeploy.pytorch.models.patch import build_model_context
 
         torch.manual_seed(23)
         device = torch.device('cuda:0')
@@ -2682,12 +2671,11 @@ class TestDeepseekV41C8dPerf:
     def test_v41_compressor_r2_router_gemm_bf16x2_parity(self):
         """Verify ratio-2 V41Compressor BF16x2 RouterGemm matches exact FP32
         for exact-BF16 and general FP32."""
-        from lmdeploy.pytorch.models.deepseek_v4 import V4Caches
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.pytorch.backends.cuda.attention.v41 import V41AttentionMetadata
         from lmdeploy.pytorch.consts import V41_COMPRESS_STATE_R2_CACHE_NAME
+        from lmdeploy.pytorch.models.deepseek_v4 import V4Caches
         from lmdeploy.pytorch.models.deepseek_v41.model import V41Args, V41Compressor
+        from lmdeploy.pytorch.models.patch import build_model_context
 
         torch.manual_seed(31)
         device = torch.device('cuda:0')
@@ -3081,10 +3069,9 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
     def test_partial_online_update_wo_a_clone_and_on_sleep_clear(self):
         """Verify strict initial load, partial RL updates, cloned cross-bucket
         wo_a buffer, and on_sleep(2) clear."""
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.pytorch.model_inputs import StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.patch import build_model_context
         from lmdeploy.pytorch.weight_loader.model_weight_loader import process_weights_after_loading
 
         torch.manual_seed(53)
@@ -3254,10 +3241,9 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
     def test_fused_wq_a_wkv_parity_and_partial_update(self, quantized: bool):
         """Verify fused wq_a_wkv matches separate wq_a/wkv (BF16 & block-32
         FP8) and supports partial update."""
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.pytorch.model_inputs import StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.patch import build_model_context
         from lmdeploy.pytorch.nn.linear import build_colwise_linear
         from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight, process_weights_after_loading
 
@@ -3349,13 +3335,12 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         import subprocess
         import sys
 
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.hf_configs.configuration_deepseek_v41 import DeepseekV41Config
         from lmdeploy.pytorch import envs
         from lmdeploy.pytorch.configurations.deepseek_v41 import DeepseekV41ModelConfigBuilder, update_cache_config
         from lmdeploy.pytorch.model_inputs import StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.patch import build_model_context
 
         # A01: importing image_processor must not pull deepseek_v41.model or flash_mla/tilelang.
         code = (
@@ -3426,12 +3411,11 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         cache, Mooncake; warmup variants."""
         from types import SimpleNamespace
 
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.pytorch import envs
         from lmdeploy.pytorch.backends.cuda.attention.v41 import V41AttentionMetadata
         from lmdeploy.pytorch.model_inputs import StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.patch import build_model_context
 
         cfg = _make_tiny_v41_config(num_layers=6, quantized=False)
         cfg.compress_ratios = [0, 2, 1, 1, 1, 1]
@@ -3560,11 +3544,10 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
     def test_wo_a_bf16_online_tp_shard_and_single_child_refresh_and_fp32_head(self, monkeypatch):
         """R18, P3-1, C07, R14: BF16 wo_a direct load, TP-sliced FP8 wo_a, 1x
         child update_weights, fp32_lm_head."""
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.pytorch.model_inputs import StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
         from lmdeploy.pytorch.models.deepseek_v41 import model as v41_model_mod
+        from lmdeploy.pytorch.models.patch import build_model_context
         from lmdeploy.pytorch.weight_loader.model_weight_loader import process_weights_after_loading
 
         device = torch.device('cuda:0')
@@ -3644,10 +3627,9 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
     def test_empty_init_online_load_autoload_engram_sleep2_wakeup_and_frozen_guard(self, tmp_path, monkeypatch):
         """R01, R02, R03: empty_init completeness check, frozen Engram guard,
         auto-load on finalize, sleep(2)/wakeup."""
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.pytorch.model_inputs import StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.patch import build_model_context
         from lmdeploy.pytorch.weight_loader.model_weight_loader import process_weights_after_loading
 
         monkeypatch.setenv('LMDEPLOY_ENGRAM_PLACEMENT', 'cpu')
@@ -3835,12 +3817,11 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
     def test_r01_r03_n01_n12_transactional_load_external_validation_and_release(self, tmp_path, monkeypatch):
         """R01, R03, N01, N12: transactional first load, empty finalize
         rejection, multi-rank no-autoload, release."""
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.pytorch.model_inputs import StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
         from lmdeploy.pytorch.models.deepseek_v41 import engram_loader as loader_mod
         from lmdeploy.pytorch.models.deepseek_v41 import model as v41_model_mod
+        from lmdeploy.pytorch.models.patch import build_model_context
 
         monkeypatch.setenv('LMDEPLOY_ENGRAM_PLACEMENT', 'cpu')
         monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '0')
@@ -3952,10 +3933,9 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
     def test_n05_n06_wo_a_strict_dense_whitelist_and_bf16_autoquant_manifest(self, monkeypatch):
         """N05, R3-N05 & N06: strict wo_a dense dtype/shape/conflict checks &
         BF16 auto-quant invalidation."""
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.pytorch.model_inputs import StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.patch import build_model_context
 
         cfg = _make_tiny_v41_config(num_layers=2, quantized=True)
         bm_ctx = _build_ctx_for_config(cfg, enable_return_routed_experts=False, enable_deterministic=True)
@@ -4015,10 +3995,9 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         when current_context() is None."""
         from types import SimpleNamespace
 
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.pytorch.model_inputs import StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.patch import build_model_context
 
         cfg = _make_tiny_v41_config(num_layers=2, quantized=False)
         bm_ctx = _build_ctx_for_config(cfg, enable_return_routed_experts=False)
@@ -4056,13 +4035,12 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         monkeypatch.setenv('LMDEPLOY_V41_SWA_RECOVERY_POLICY', 'exact')
         from types import SimpleNamespace
 
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.pytorch.config import CacheConfig
         from lmdeploy.pytorch.configurations.deepseek_v41 import DeepseekV41ModelConfigBuilder
         from lmdeploy.pytorch.consts import V41_DEFAULT_PREFILL_SAVE_ALIGNMENT, V41_DEFAULT_PREFIX_CACHE_STATE_BUDGET
         from lmdeploy.pytorch.model_inputs import StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.patch import build_model_context
 
         cfg = _make_engram_v41_config(hidden_size=256, hc_sinkhorn_iters=5, engram_layer_ids=[1])
         mcfg = DeepseekV41ModelConfigBuilder.build(cfg, tp=1)
@@ -4147,10 +4125,9 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         """Phase 2: {16K..256K} CUDA graph buckets (256..4096) capped by set_session_len & num_gpu_blocks."""
         from types import SimpleNamespace
 
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.pytorch.model_inputs import StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.patch import build_model_context
 
         cfg = _make_tiny_v41_config(num_layers=2, quantized=False)
         bm_ctx = _build_ctx_for_config(cfg, enable_return_routed_experts=False)
@@ -4183,11 +4160,10 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         import sys
         import types
 
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.pytorch.model_inputs import StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
         from lmdeploy.pytorch.models.deepseek_v41.model import V41GroupedWoA
+        from lmdeploy.pytorch.models.patch import build_model_context
 
         cfg = _make_tiny_v41_config(num_layers=2, quantized=True)
         bm_ctx = _build_ctx_for_config(cfg, enable_return_routed_experts=False, enable_deterministic=False)
@@ -4275,8 +4251,6 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
 
     def test_phase2_commit_spec_state_rollback_and_wraparound(self, monkeypatch):
         """Phase 2: snapshot_spec_state & commit_spec_state rollback (ring wrap-around, r2 parity, engram, slot<0)."""
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.pytorch.consts import (
             V4_PACKED_TOKEN_DIM,
             V41_COMPRESS_STATE_R2_CACHE_NAME,
@@ -4285,6 +4259,7 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         )
         from lmdeploy.pytorch.model_inputs import StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.patch import build_model_context
 
         cfg = _make_tiny_v41_config(num_layers=6, quantized=False)
         bm_ctx = _build_ctx_for_config(cfg, enable_return_routed_experts=False, enable_deterministic=True)
@@ -4448,10 +4423,9 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
 
     def test_phase2_get_outputs_cudagraph_slices_aux_hidden_states(self):
         """Phase 2: get_outputs_cudagraph slices hidden_states, all_routed_experts, and aux_hidden_states."""
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.pytorch.model_inputs import StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.patch import build_model_context
 
         cfg = _make_tiny_v41_config(num_layers=2, quantized=False)
         bm_ctx = _build_ctx_for_config(cfg, enable_return_routed_experts=True)
@@ -4478,10 +4452,9 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         cfg = _make_engram_v41_config(hidden_size=256, hc_sinkhorn_iters=5, engram_layer_ids=[])
         bm_ctx = _build_ctx_for_config(cfg, enable_return_routed_experts=False, enable_deterministic=False)
         bm_ctx.spec_model_ctx = SpecModelBuildContext(target_aux_hidden_state_layers=(2, 3))
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.pytorch.model_inputs import StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.patch import build_model_context
 
         ctx_mgr = StepContextManager(bm_ctx)
         with build_model_context(bm_ctx):
@@ -4608,12 +4581,12 @@ def _two_rank_dp_replay_worker(rank: int, rendezvous: str, out_q):
     from types import SimpleNamespace
 
     import torch.distributed as dist
-    from lmdeploy.pytorch.models.patch import build_model_context
 
     from lmdeploy.pytorch import envs
     from lmdeploy.pytorch.backends.cuda.attention.v41 import V41AttentionMetadata
     from lmdeploy.pytorch.model_inputs import DPMeta, StepContextManager
     from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+    from lmdeploy.pytorch.models.patch import build_model_context
 
     try:
         dist.init_process_group('gloo', init_method=rendezvous, rank=rank, world_size=2)
@@ -4709,7 +4682,6 @@ class TestDeepseekV41TurboHotfixes:
         import pickle
         from types import SimpleNamespace
 
-        from lmdeploy.pytorch.models.patch import build_model_context
         from transformers import LlamaConfig
 
         from lmdeploy.pytorch import envs
@@ -4718,6 +4690,7 @@ class TestDeepseekV41TurboHotfixes:
         from lmdeploy.pytorch.configurations.deepseek_v41 import DeepseekV41ModelConfigBuilder
         from lmdeploy.pytorch.model_inputs import StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+        from lmdeploy.pytorch.models.patch import build_model_context
 
         cfg = _make_engram_v41_config(hidden_size=256, hc_sinkhorn_iters=5, engram_layer_ids=[1])
 
@@ -4843,14 +4816,13 @@ class TestDeepseekV41TurboHotfixes:
         import os
         from types import SimpleNamespace
 
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.pytorch import envs
         from lmdeploy.pytorch.backends.cuda.attention import v41 as v41_attention
         from lmdeploy.pytorch.kernels.cuda import v41_engram, v41_indexer, v41_router
         from lmdeploy.pytorch.model_inputs import ModelInputs, StepContext, StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
         from lmdeploy.pytorch.models.deepseek_v41 import model as v41_model_mod
+        from lmdeploy.pytorch.models.patch import build_model_context
         from lmdeploy.pytorch.models.utils import cudagraph as cudagraph_mod
         from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta, CudaGraphMixin
 
@@ -5264,8 +5236,6 @@ class TestDeepseekV41Wave3InternalCheckpoint:
         agent hooks, and CG TP guard."""
         from types import SimpleNamespace
 
-        from lmdeploy.pytorch.models.patch import build_model_context
-
         from lmdeploy.pytorch import envs
         from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig
         from lmdeploy.pytorch.configurations.deepseek_v41 import DeepseekV41ModelConfigBuilder
@@ -5280,6 +5250,7 @@ class TestDeepseekV41Wave3InternalCheckpoint:
         from lmdeploy.pytorch.model_inputs import ModelInputs, StepContext, StepContextManager, step_ctx_manager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
         from lmdeploy.pytorch.models.deepseek_v41 import model as v41_model_mod
+        from lmdeploy.pytorch.models.patch import build_model_context
         from lmdeploy.pytorch.paging.scheduler import Scheduler
 
         # 1. Config builder sets internal_prefill_checkpoint_stride=128 in exact mode (0 under bounded replay);
@@ -6282,10 +6253,9 @@ def test_v41_prefill_sp_tp2(tmp_path, backend):
 
 
 def _gate2_cpu_model(layers=4, engram=False, device='cpu'):
-    from lmdeploy.pytorch.models.patch import build_model_context
-
     from lmdeploy.pytorch.model_inputs import StepContextManager
     from lmdeploy.pytorch.models.deepseek_v41.model import DeepseekV41ForCausalLM
+    from lmdeploy.pytorch.models.patch import build_model_context
 
     cfg = _make_engram_v41_config(engram_layer_ids=[1] if engram else [])
     cfg.text_config.num_hidden_layers = layers
@@ -7111,8 +7081,8 @@ def _exercise_p1_s1_1_sp_full_cut_and_exact_aux(rank, rendezvous):
     from unittest.mock import patch
 
     import torch.distributed as dist
-    from lmdeploy.pytorch.backends.default.norm import DefaultRMSNormImpl
 
+    from lmdeploy.pytorch.backends.default.norm import DefaultRMSNormImpl
     from lmdeploy.pytorch.config import DistConfig
     from lmdeploy.pytorch.distributed import DistContext, DistGroup, get_dist_manager
     from lmdeploy.pytorch.models.deepseek_v41 import model as mod

@@ -272,9 +272,9 @@ def _exercise_failed_tp_commit(rank, rendezvous):
 
     import torch
     import torch.distributed as dist
-    from lmdeploy.utils import FlattenedTensorBucket
 
     from lmdeploy.serve.openai.protocol import UpdateParamsRequest
+    from lmdeploy.utils import FlattenedTensorBucket
 
     dist.init_process_group('gloo', init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=20))
     try:

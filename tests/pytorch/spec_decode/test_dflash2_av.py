@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+
 from lmdeploy.pytorch.models.qwen3_dflash2 import CandidateSelector, DFlash2SelectorGraph
 
 

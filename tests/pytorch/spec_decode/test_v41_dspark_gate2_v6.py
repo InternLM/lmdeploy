@@ -6,9 +6,9 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from lmdeploy.pytorch.engine.request import RequestType
 
 from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor
+from lmdeploy.pytorch.engine.request import RequestType
 from lmdeploy.pytorch.nn.moe import v4_fp4
 from lmdeploy.pytorch.utils import forbid_cuda_sync
 from tests.pytorch.spec_decode import test_v41_dspark_gate2 as gate

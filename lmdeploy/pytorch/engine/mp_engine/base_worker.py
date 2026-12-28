@@ -4,14 +4,13 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from lmdeploy.messages import EngineOutput, ResponseType
 from lmdeploy.pytorch.disagg.conn.protocol import (
     DistServeConnectionRequest,
     DistServeDropConnectionRequest,
     DistServeInitRequest,
 )
 from lmdeploy.utils import get_logger
-
-from lmdeploy.messages import EngineOutput, ResponseType
 
 logger = get_logger('lmdeploy')
 

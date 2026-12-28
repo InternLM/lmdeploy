@@ -15,9 +15,9 @@ from collections.abc import Mapping
 from typing import Any
 
 import torch
-from lmdeploy.pytorch.configurations.builder import AutoModelConfigBuilder
 
 from lmdeploy.pytorch.config import ModelConfig, StateCacheSpec
+from lmdeploy.pytorch.configurations.builder import AutoModelConfigBuilder
 from lmdeploy.pytorch.consts import V4_PACKED_TOKEN_DIM, V41_BLOCK_SIZE, V41_SWA_RING_CAPACITY
 
 V41_DSPARK_WINDOW_KV_CACHE_NAME = 'v41_dspark_window_kv_fp8'

@@ -8,7 +8,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
-from lmdeploy.pytorch.models.patch import build_model_context
 
 from lmdeploy.hf_configs.configuration_deepseek_v41 import DeepseekV41Config
 from lmdeploy.pytorch.consts import V4_PACKED_TOKEN_DIM
@@ -24,6 +23,7 @@ from lmdeploy.pytorch.models.deepseek_v41.dspark import (
     is_deepseek_v41_bundled_dspark,
     prepare_v41_dspark_hf_config,
 )
+from lmdeploy.pytorch.models.patch import build_model_context
 from lmdeploy.pytorch.spec_decode.dspark_utils import (
     parse_dspark_config,
     prepare_dspark_hf_config,

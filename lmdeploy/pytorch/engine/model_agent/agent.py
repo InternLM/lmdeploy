@@ -21,26 +21,12 @@ import pybase64
 import torch
 import torch.distributed as dist
 import zmq
-from lmdeploy.pytorch.backends.graph_runner import prefill_preparation_scope
-from lmdeploy.pytorch.disagg.config import EngineRole
-from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_requests
-from lmdeploy.pytorch.engine.cache_engine.plan import build_block_cache_plan
-from lmdeploy.pytorch.engine.guided_process import GuidedDecodingManager
-from lmdeploy.pytorch.memdecode import build_memdecode_agent
-from lmdeploy.pytorch.models.patch import BuildModelContext, add_adapters, build_patched_model, update_custom_module_map
-from lmdeploy.pytorch.spec_decode.packed_verification import PackedBatch
-from lmdeploy.utils import (
-    FlattenedTensorBucket,
-    FlattenedTensorMetadata,
-    get_logger,
-    get_runai_model_uri,
-    init_custom_process_group,
-)
 from torch.profiler import record_function
 from tqdm.auto import tqdm
 
 from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.backends import get_backend
+from lmdeploy.pytorch.backends.graph_runner import prefill_preparation_scope
 from lmdeploy.pytorch.config import (
     BackendConfig,
     CacheConfig,
@@ -51,10 +37,14 @@ from lmdeploy.pytorch.config import (
 )
 from lmdeploy.pytorch.consts import GDN_REPLAY_CURSOR_CACHE_NAME
 from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
+from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.distributed import DistContext, get_dist_manager
 from lmdeploy.pytorch.engine.cache_engine import CacheEngine, StateCacheEngine
+from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_requests
+from lmdeploy.pytorch.engine.cache_engine.plan import build_block_cache_plan
 from lmdeploy.pytorch.engine.cache_engine.state import swa_window_cache
 from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
+from lmdeploy.pytorch.engine.guided_process import GuidedDecodingManager
 from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, SamplingInputs, _torch_topk
 from lmdeploy.pytorch.engine.weight_update import (
     WeightManifest,
@@ -65,8 +55,11 @@ from lmdeploy.pytorch.engine.weight_update import (
     validate_weight_update_dp,
 )
 from lmdeploy.pytorch.kv_connector import KVConnectorOutput, KVConnectorRole, build_kv_connector
+from lmdeploy.pytorch.memdecode import build_memdecode_agent
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta, step_ctx_manager
+from lmdeploy.pytorch.models.patch import BuildModelContext, add_adapters, build_patched_model, update_custom_module_map
 from lmdeploy.pytorch.spec_decode import build_spec_agent
+from lmdeploy.pytorch.spec_decode.packed_verification import PackedBatch
 from lmdeploy.pytorch.spec_decode.proposers.base import ProposalMethod
 from lmdeploy.pytorch.strategies import build_strategy_factory
 from lmdeploy.pytorch.strategies.base.model_agent import (
@@ -89,6 +82,13 @@ from lmdeploy.serve.openai.protocol import (
     UpdateWeightsFromIPCRequest,
 )
 from lmdeploy.tokenizer import Tokenizer
+from lmdeploy.utils import (
+    FlattenedTensorBucket,
+    FlattenedTensorMetadata,
+    get_logger,
+    get_runai_model_uri,
+    init_custom_process_group,
+)
 
 from .dp_utils import DistGatherScalar, DPForwardMeta, GatheredDPForwardMeta
 from .inputs_maker import build_inputs_maker

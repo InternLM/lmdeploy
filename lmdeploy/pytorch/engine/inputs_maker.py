@@ -15,16 +15,11 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
-from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
-from lmdeploy.pytorch.disagg.config import EngineRole
-from lmdeploy.pytorch.strategies.ar.engine import AREngineStrategy
-from lmdeploy.pytorch.strategies.ar_spec.engine import ARSpecEngineStrategy
-from lmdeploy.pytorch.trace import begin_prefill, discard_prefill
-from lmdeploy.trace import ENABLED as TRACE_ENABLED
-from lmdeploy.utils import get_logger
 from torch.profiler import record_function
 
 from lmdeploy.pytorch import envs as _envs
+from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
+from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.long_context import (
     get_long_context_chunk_capacity,
     get_long_context_chunk_limit,
@@ -36,21 +31,25 @@ from lmdeploy.pytorch.long_context import (
 )
 from lmdeploy.pytorch.messages import MessageStatus
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta, VisionModelInputs
+from lmdeploy.pytorch.strategies.ar.engine import AREngineStrategy
+from lmdeploy.pytorch.strategies.ar_spec.engine import ARSpecEngineStrategy
+from lmdeploy.pytorch.trace import begin_prefill, discard_prefill
+from lmdeploy.trace import ENABLED as TRACE_ENABLED
+from lmdeploy.utils import get_logger
 
 from .cache_inputs import CacheCheckpointInputs, StateCacheCopyPlan
 from .logits_process import SamplingInputs
 
 if TYPE_CHECKING:
     from lmdeploy.pytorch.adapter.adapter import AdapterManager
-    from lmdeploy.pytorch.paging.block_trie.checkpoint_lifecycle import StateCheckpointLifecycle
-    from lmdeploy.pytorch.paging.compact_state import SSMStateManager
-    from lmdeploy.pytorch.strategies.base.engine import EngineStrategy
-    from lmdeploy.pytorch.strategies.base.sampling import SamplingStrategy
-
     from lmdeploy.pytorch.messages import SchedulerSequence
     from lmdeploy.pytorch.multimodal.data_type import MultiModalInputs
     from lmdeploy.pytorch.paging import Scheduler
+    from lmdeploy.pytorch.paging.block_trie.checkpoint_lifecycle import StateCheckpointLifecycle
+    from lmdeploy.pytorch.paging.compact_state import SSMStateManager
+    from lmdeploy.pytorch.strategies.base.engine import EngineStrategy
     from lmdeploy.pytorch.strategies.base.model_agent import ModelAgentStrategy
+    from lmdeploy.pytorch.strategies.base.sampling import SamplingStrategy
 
     from .engine import Engine, SeqList
     from .executor import ExecutorBase

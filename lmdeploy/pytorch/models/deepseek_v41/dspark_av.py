@@ -17,13 +17,13 @@ from typing import Any
 import numpy as np
 import torch
 import torch.distributed as dist
-from lmdeploy.utils import get_logger
 
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.dspark import DSparkOpsBuildSpec, default_dspark_ops
 from lmdeploy.pytorch.backends.rejection_sampling import PLACEHOLDER_TOKEN_ID
 from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, SamplingInputs
 from lmdeploy.pytorch.model_inputs import ModelInputs
+from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
 

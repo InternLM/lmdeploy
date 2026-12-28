@@ -22,17 +22,12 @@ from typing import Any
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from lmdeploy.pytorch.backends.rotary_embedding import RopeType
-from lmdeploy.pytorch.models.deepseek_v4 import DeepseekV4BMM, V4Caches, _load_vector_shard
-from lmdeploy.pytorch.models.dspark_heads import build_dspark_head
-from lmdeploy.pytorch.models.patch import get_build_model_context
-from lmdeploy.pytorch.nn.rotary_embedding import build_rotary_embedding
-from lmdeploy.utils import get_logger
 from torch import nn
 from torch.profiler import record_function
 
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.dspark import DSparkOpsBuildSpec, default_dspark_ops
+from lmdeploy.pytorch.backends.rotary_embedding import RopeType
 from lmdeploy.pytorch.consts import (
     V4_FLASHMLA_D_NOPE,
     V4_FLASHMLA_D_ROPE,
@@ -42,6 +37,9 @@ from lmdeploy.pytorch.consts import (
 )
 from lmdeploy.pytorch.distributed import get_dist_group, get_tp_world_rank
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
+from lmdeploy.pytorch.models.deepseek_v4 import DeepseekV4BMM, V4Caches, _load_vector_shard
+from lmdeploy.pytorch.models.dspark_heads import build_dspark_head
+from lmdeploy.pytorch.models.patch import get_build_model_context
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta, CudaGraphMixin
 from lmdeploy.pytorch.nn import ApplyRotaryEmb, HcPrePost, RMSNorm
 from lmdeploy.pytorch.nn.embedding import DEFAULT_VOCAB_PADDING_SIZE, ParallelLMHead, pad_vocab_size
@@ -51,6 +49,8 @@ from lmdeploy.pytorch.nn.linear import (
     build_o_proj,
 )
 from lmdeploy.pytorch.nn.moe import FusedMoEV4FP4
+from lmdeploy.pytorch.nn.rotary_embedding import build_rotary_embedding
+from lmdeploy.utils import get_logger
 
 from .dspark_config import (
     V41_DSPARK_DEFAULT_WINDOW_SIZE as V41_DSPARK_DEFAULT_WINDOW_SIZE,

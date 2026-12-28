@@ -10,10 +10,22 @@ from copy import deepcopy
 from typing import Any, Literal
 
 import torch
+
 from lmdeploy._guided_decoding import ensure_response_format_compilable
+from lmdeploy.archs import get_model_arch
 from lmdeploy.logger import RequestLogger
+from lmdeploy.messages import (
+    EngineOutput,
+    GenerationConfig,
+    PytorchEngineConfig,
+    Response,
+    ResponseType,
+    SpeculativeConfig,
+    TurbomindEngineConfig,
+)
 from lmdeploy.metrics.metrics_processor import metrics_processor
 from lmdeploy.metrics.stats import IterationStats, RequestStats, SpeculativeDecodingStats
+from lmdeploy.model import ChatTemplateConfig, get_chat_template
 from lmdeploy.pytorch.disagg.conn.protocol import (
     DistServeConnectionRequest,
     DistServeDropConnectionRequest,
@@ -27,22 +39,10 @@ from lmdeploy.serve.observability.request_trace import (
     trace_generate,
     trace_preprocess,
 )
-from lmdeploy.utils import _get_and_verify_max_len, _stop_words, get_hf_gen_cfg, get_logger
-from lmdeploy.vl.media.base import MediaInputError
-
-from lmdeploy.archs import get_model_arch
-from lmdeploy.messages import (
-    EngineOutput,
-    GenerationConfig,
-    PytorchEngineConfig,
-    Response,
-    ResponseType,
-    SpeculativeConfig,
-    TurbomindEngineConfig,
-)
-from lmdeploy.model import ChatTemplateConfig, get_chat_template
 from lmdeploy.serve.processors import MultimodalProcessor
 from lmdeploy.tokenizer import DetokenizeState, Tokenizer
+from lmdeploy.utils import _get_and_verify_max_len, _stop_words, get_hf_gen_cfg, get_logger
+from lmdeploy.vl.media.base import MediaInputError
 
 from .content_stop import BufferedEngineStream, ChatContentStop
 from .exceptions import ErrorCode, RequestError, SafeRunException

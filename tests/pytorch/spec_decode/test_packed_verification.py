@@ -5,7 +5,9 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+
 from lmdeploy.pytorch.compact_state import SSMStateMetadata
+from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, SamplingInputs
 from lmdeploy.pytorch.spec_decode.packed_verification import (
     AcceptanceEstimator,
     DecodeTiming,
@@ -22,12 +24,10 @@ from lmdeploy.pytorch.spec_decode.packed_verification import (
     packed_graph_shape,
     padded_tokens,
 )
-from lmdeploy.pytorch.strategies.base.model_inputs import make_dummy_inputs
-
-from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, SamplingInputs
 from lmdeploy.pytorch.spec_decode.reject_sampler import RejectionSampler
 from lmdeploy.pytorch.spec_decode.spec_agent import _expand_sampling_inputs
 from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
+from lmdeploy.pytorch.strategies.base.model_inputs import make_dummy_inputs
 
 
 def test_fit_against_direct_newton_solve():
@@ -145,12 +145,11 @@ def test_capture_state_capacity_and_refill(buckets):
 def test_packed_graph_block_table_reuse_and_refill(monkeypatch, device):
     from contextlib import nullcontext
 
-    from lmdeploy.pytorch.strategies.ar_spec.cudagraph import ARSpecCudagraphStrategy
-    from lmdeploy.pytorch.strategies.base.model_inputs import MakeDummyMeta
-
     from lmdeploy.pytorch.backends.cuda.graph_runner import full_graph, runner
     from lmdeploy.pytorch.config import BackendConfig, CacheConfig, ModelConfig
     from lmdeploy.pytorch.models.utils import cudagraph
+    from lmdeploy.pytorch.strategies.ar_spec.cudagraph import ARSpecCudagraphStrategy
+    from lmdeploy.pytorch.strategies.base.model_inputs import MakeDummyMeta
 
     if device == 'cuda' and not torch.cuda.is_available():
         pytest.skip('CUDA required')

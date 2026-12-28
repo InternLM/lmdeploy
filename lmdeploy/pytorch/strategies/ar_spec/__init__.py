@@ -1,18 +1,16 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from typing import TYPE_CHECKING
 
+from lmdeploy.pytorch.config import ModelConfig, SpecDecodeConfig
 from lmdeploy.pytorch.strategies.base.sequence import SequenceStrategy
 
-from lmdeploy.pytorch.config import ModelConfig, SpecDecodeConfig
-
 if TYPE_CHECKING:
+    from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig
     from lmdeploy.pytorch.strategies.base.cudagraph import CudagraphStrategy
     from lmdeploy.pytorch.strategies.base.engine import EngineStrategy
+    from lmdeploy.pytorch.strategies.base.model_agent import ModelAgentStrategy
     from lmdeploy.pytorch.strategies.base.model_inputs import ModelInputsStrategy
     from lmdeploy.pytorch.strategies.base.sampling import SamplingStrategy
-
-    from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig
-    from lmdeploy.pytorch.strategies.base.model_agent import ModelAgentStrategy
     from lmdeploy.pytorch.strategies.base.step_inputs import StepInputs
 
 from ..base import StrategyFactoryBase

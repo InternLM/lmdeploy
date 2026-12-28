@@ -14,7 +14,6 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
-from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
 
 from lmdeploy.pytorch.backends.default.multinomial_sampling import DefaultMultinomialSamplingImpl
 from lmdeploy.pytorch.backends.default.rejection_sampling import DefaultRejectionSamplingImpl
@@ -26,6 +25,7 @@ from lmdeploy.pytorch.messages import SamplingParam, SequenceMeta, UpdateTokenMo
 from lmdeploy.pytorch.model_inputs import ModelInputs
 from lmdeploy.pytorch.models.deepseek_v41.dspark_av import DSparkAdaptiveVerification
 from lmdeploy.pytorch.paging.scheduler import Scheduler
+from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
 from lmdeploy.pytorch.spec_decode.reject_sampler import RejectionSampler
 from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
 from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
@@ -371,10 +371,9 @@ class _Target(torch.nn.Module):
 
 
 def _draft():
-    from lmdeploy.pytorch.models.patch import BuildModelContext, build_model_context
-
     from lmdeploy.pytorch.model_inputs import SpecModelBuildContext, StepContextManager
     from lmdeploy.pytorch.models.deepseek_v41.dspark import DeepseekV41DSparkModel, prepare_v41_dspark_hf_config
+    from lmdeploy.pytorch.models.patch import BuildModelContext, build_model_context
     from tests.pytorch.model.test_deepseek_v41_dspark import _make_tiny_v41_bundled_hf_config
 
     cfg = prepare_v41_dspark_hf_config(_make_tiny_v41_bundled_hf_config(dspark_n_routed_experts=4))
@@ -447,9 +446,8 @@ def worker(monkeypatch):
 
 
 def _params(agent, weights, finished=True):
-    from lmdeploy.utils import FlattenedTensorBucket
-
     from lmdeploy.serve.openai.protocol import UpdateParamsRequest
+    from lmdeploy.utils import FlattenedTensorBucket
 
     # Actor transport sends separate homogeneous weight and scale buckets.
     groups = {}
@@ -795,7 +793,6 @@ def test_humming_full_pair_updated_once_and_other_stages_clean(worker):
 @pytest.mark.parametrize('frozen', [True, False])
 def test_bundled_empty_init_loads_only_frozen_draft(frozen, monkeypatch):
     from lmdeploy.pytorch.models.patch import BuildModelContext
-
     from lmdeploy.pytorch.spec_decode.proposers.base import BaseSpecProposer
     from lmdeploy.pytorch.spec_decode.proposers.dspark import DSpark
 

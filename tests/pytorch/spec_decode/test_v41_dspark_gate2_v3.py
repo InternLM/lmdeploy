@@ -7,10 +7,10 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from lmdeploy.pytorch.engine.request import RequestType
-from tests.pytorch.engine.test_engine_sleep import _build_sleeping_test_engine
 
 from lmdeploy.pytorch.engine.model_agent import agent as agent_module
+from lmdeploy.pytorch.engine.request import RequestType
+from tests.pytorch.engine.test_engine_sleep import _build_sleeping_test_engine
 from tests.pytorch.spec_decode import test_v41_dspark_gate2 as gate
 from tests.pytorch.spec_decode import test_v41_dspark_staging_and_overlap as staging
 from tests.pytorch.spec_decode.test_v41_dspark_rl_exactness_and_update import _distributed, _model_inputs, _params
@@ -210,11 +210,10 @@ def _pass_one(model, cfg):
 
 @pytest.fixture
 def two_tables(tmp_path, monkeypatch):
-    from lmdeploy.pytorch.models.patch import build_model_context
-
     from lmdeploy.pytorch.model_inputs import StepContextManager
     from lmdeploy.pytorch.models.deepseek_v41.engram import V41Engram
     from lmdeploy.pytorch.models.deepseek_v41.model import DeepseekV41ForCausalLM
+    from lmdeploy.pytorch.models.patch import build_model_context
     from tests.pytorch.models.test_deepseek_v41_model import (
         _build_ctx_for_config,
         _make_engram_v41_config,

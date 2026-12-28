@@ -7,10 +7,9 @@ from lmdeploy.pytorch.messages import MessageStatus, SchedulerSequence, Sequence
 
 if TYPE_CHECKING:
     from lmdeploy.pytorch.kv_connector.base import KVConnectorBase
+    from lmdeploy.pytorch.paging.block_manager import BaseBlockManager
     from lmdeploy.pytorch.paging.block_trie.checkpoint_lifecycle import StateCheckpointLifecycle
     from lmdeploy.pytorch.paging.state_manager import StateManager
-
-    from lmdeploy.pytorch.paging.block_manager import BaseBlockManager
 
 
 class SequenceLifecycle:

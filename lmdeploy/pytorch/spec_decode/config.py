@@ -3,12 +3,11 @@
 import copy
 import os
 
+from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig
+from lmdeploy.pytorch.config import CacheConfig, DistConfig, SpecDecodeConfig
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.transformers import config_from_pretrained
 from lmdeploy.utils import get_model
-
-from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig
-from lmdeploy.pytorch.config import CacheConfig, DistConfig, SpecDecodeConfig
 
 _EAGLE3_DEEPSEEK_ARCH = 'Eagle3DeepseekV2ForCausalLM'
 

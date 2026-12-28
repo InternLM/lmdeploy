@@ -1061,9 +1061,8 @@ def test_busy_budget_counts_all_short_prefill_rows():
 
 def _make_hybrid_inputs_maker(scheduler, busy_budget):
     from lmdeploy.pytorch.disagg.config import EngineRole
-    from lmdeploy.pytorch.strategies.ar.engine import AREngineStrategy
-
     from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync, InputsMakerConfig
+    from lmdeploy.pytorch.strategies.ar.engine import AREngineStrategy
     from lmdeploy.pytorch.strategies.ar.model_agent import ARModelAgentStrategy
     from lmdeploy.pytorch.strategies.ar.sampling import ARSamplingStrategy
 

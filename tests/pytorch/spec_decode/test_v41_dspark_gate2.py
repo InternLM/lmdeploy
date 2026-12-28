@@ -352,10 +352,9 @@ def test_failed_ipc_before_write_preserves_frozen_draft(worker, monkeypatch, fai
 
 
 def test_in_place_target_abort_rejects_empty_finalize(worker):
-    from lmdeploy.pytorch.models.patch import build_model_context
-
     from lmdeploy.pytorch.model_inputs import StepContextManager
     from lmdeploy.pytorch.models.deepseek_v41.model import DeepseekV41ForCausalLM
+    from lmdeploy.pytorch.models.patch import build_model_context
     from tests.pytorch.models.test_deepseek_v41_model import _build_ctx_for_config, _make_tiny_v41_config
 
     cfg = _make_tiny_v41_config()
@@ -446,13 +445,12 @@ def test_live_actor_drain_then_invalidate_worker_state(worker):
 
 @pytest.mark.parametrize('entry', ['params', 'distributed', 'ipc'])
 def test_live_engine_drain_invalidates_real_prefix_and_state(entry):
-    from lmdeploy.pytorch.engine.request import RequestType
-    from tests.pytorch.engine.test_engine_sleep import _build_sleeping_test_engine
-
     from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig
+    from lmdeploy.pytorch.engine.request import RequestType
     from lmdeploy.pytorch.messages import SequenceMeta
     from lmdeploy.pytorch.paging.scheduler import Scheduler
     from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
+    from tests.pytorch.engine.test_engine_sleep import _build_sleeping_test_engine
 
     async def check():
         engine, _ = _build_sleeping_test_engine(asyncio.get_running_loop())
@@ -564,11 +562,10 @@ def test_shared_weight_policy_delegates_to_spec_agent(worker, monkeypatch):
 
 @pytest.fixture
 def fp8_draft():
-    from lmdeploy.pytorch.models.patch import BuildModelContext, build_model_context
-
     from lmdeploy.pytorch.config import QuantizationConfig
     from lmdeploy.pytorch.model_inputs import SpecModelBuildContext, StepContextManager
     from lmdeploy.pytorch.models.deepseek_v41.dspark import DeepseekV41DSparkModel, prepare_v41_dspark_hf_config
+    from lmdeploy.pytorch.models.patch import BuildModelContext, build_model_context
     from tests.pytorch.model.test_deepseek_v41_dspark import _make_tiny_v41_bundled_hf_config
 
     cfg = prepare_v41_dspark_hf_config(_make_tiny_v41_bundled_hf_config(dspark_n_routed_experts=4, quantized=True))
@@ -688,13 +685,12 @@ def _policy_row(seq_id, generated=(), penalty=2., n=0):
 
 @pytest.mark.parametrize('spec', [False, True])
 def test_worker_prefetch_repetition_probability(spec):
-    from lmdeploy.pytorch.strategies.ar_spec.sampling import ARSpecSamplingStrategy
-
     from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync
     from lmdeploy.pytorch.model_inputs import ModelInputsDelta
     from lmdeploy.pytorch.strategies.ar.sampling import ARSamplingStrategy
     from lmdeploy.pytorch.strategies.ar.step_inputs import ARStepInputs
     from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraOutputs
+    from lmdeploy.pytorch.strategies.ar_spec.sampling import ARSpecSamplingStrategy
     from lmdeploy.pytorch.strategies.ar_spec.step_inputs import ARSpecStepInputs
 
     maker = InputsMakerAsync.__new__(InputsMakerAsync)
@@ -726,11 +722,10 @@ def test_worker_prefetch_repetition_probability(spec):
 
 
 def test_committed_history_merge_import_stop_reindex_and_ngram():
-    from lmdeploy.pytorch.strategies.ar_spec.sampling import ARSpecSamplingStrategy
-
     from lmdeploy.pytorch.engine.logits_process import SamplingInputsDelta, _process_repetition_penalty_, ngram
     from lmdeploy.pytorch.model_inputs import ModelInputsDelta
     from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraOutputs
+    from lmdeploy.pytorch.strategies.ar_spec.sampling import ARSpecSamplingStrategy
     from lmdeploy.pytorch.strategies.ar_spec.step_inputs import ARSpecStepInputs
     strategy = ARSpecSamplingStrategy(99, 2)
     step = ARSpecStepInputs(_num_spec_tokens=2)
@@ -1071,10 +1066,9 @@ def test_weight_and_scale_cannot_cross_group(worker, monkeypatch, fp8_draft):
 
 @pytest.mark.parametrize('failure', ['weight_only', 'scale_only', 'post_finalize', 'mid_stream', 'frozen'])
 def test_engram_abort_requires_complete_external_reload(monkeypatch, failure):
-    from lmdeploy.pytorch.models.patch import build_model_context
-
     from lmdeploy.pytorch.model_inputs import StepContextManager
     from lmdeploy.pytorch.models.deepseek_v41.model import DeepseekV41ForCausalLM
+    from lmdeploy.pytorch.models.patch import build_model_context
     from tests.pytorch.models.test_deepseek_v41_model import _build_ctx_for_config, _make_engram_v41_config
 
     monkeypatch.setenv('LMDEPLOY_ENGRAM_PLACEMENT', 'cpu')

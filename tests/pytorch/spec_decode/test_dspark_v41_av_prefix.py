@@ -6,12 +6,12 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from lmdeploy.pytorch.disagg.config import EngineRole
 
 from lmdeploy.messages import SpeculativeConfig
 from lmdeploy.pytorch.backends.rejection_sampling import PLACEHOLDER_TOKEN_ID
 from lmdeploy.pytorch.config import CacheConfig, DistConfig, DSparkConfig, ModelConfig, SpecDecodeConfig, StateCacheSpec
 from lmdeploy.pytorch.consts import V4_PACKED_TOKEN_DIM
+from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.engine.logits_process import SamplingInputs
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta
 from lmdeploy.pytorch.models.deepseek_v41.dspark import V41_DSPARK_WINDOW_KV_CACHE_NAME
@@ -559,10 +559,9 @@ def test_cuda_state_cache_engine_prefix_restore_and_real_rejection_impl():
 def test_av_batch_multiple_budget_cudagraph_step_decode_and_state_budget_sync():
     """Verify AV CUDA-graph batch-multiple packing, StepContext positions,
     step_decode, and 1024-budget sync."""
-    from lmdeploy.pytorch.strategies.ar_spec.cudagraph import ARSpecCudagraphStrategy
-
     from lmdeploy.pytorch.engine.executor.base import ExecutorBase
     from lmdeploy.pytorch.model_inputs import StepContext
+    from lmdeploy.pytorch.strategies.ar_spec.cudagraph import ARSpecCudagraphStrategy
     from lmdeploy.pytorch.strategies.ar_spec.step_inputs import ARSpecStepInputs
 
     # 1) sync_cache_config expands ring max_slots from 130 -> 1154 when prefix_cache_state_budget=1024 resolves.
@@ -745,10 +744,9 @@ def test_wave3_attn_tp_cost_tables_and_pure_greedy_fast_path(monkeypatch):
     (pure-greedy fast path)."""
     import asyncio
 
-    from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
-
     from lmdeploy.pytorch.config import CacheConfig, DistConfig, SpecDecodeConfig
     from lmdeploy.pytorch.models.deepseek_v41.dspark_av import maybe_build_dspark_av
+    from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
     from lmdeploy.pytorch.spec_decode.reject_sampler import RejectionSampler
     from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent, _expand_sampling_inputs
 
@@ -905,10 +903,9 @@ def test_wave3_probabilistic_acceptance_uplift_and_scratch_continuous_batching()
     target==draft (including temperature=None -> T=1.0 and merge/update)."""
     import asyncio
 
-    from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
-
     from lmdeploy.pytorch.config import SpecDecodeConfig
     from lmdeploy.pytorch.models.deepseek_v41.dspark import sample_dspark_from_inputs
+    from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
     from lmdeploy.pytorch.spec_decode.reject_sampler import RejectionSampler
     from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
     from tests.pytorch.model.test_deepseek_v41_dspark import _build_synthetic_dspark_model
@@ -1410,7 +1407,6 @@ def test_phase5_stack2_p0_2_b03_av_logprobs_and_r3_routed_experts_remap():
     import asyncio
 
     from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
-
     from lmdeploy.pytorch.spec_decode.reject_sampler import RejectionSampler
     from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
 
@@ -1740,8 +1736,6 @@ def test_phase5_stack2_b05_repetition_penalty_draft_prefix_expansion():
 def test_phase5_stack2_b06_a10_a15_opus_p2_9_draft_lifecycle():
     """B06 + A10 + A15 + Opus P2-9: empty post-sleep(2) check, E5M2 wo_a,
     MegaMoE workspaces, scratch sleep/wakeup."""
-    from lmdeploy.pytorch.models.patch import BuildModelContext, build_model_context
-
     from lmdeploy.hf_configs.configuration_deepseek_v41 import DeepseekV41Config
     from lmdeploy.pytorch.model_inputs import SpecModelBuildContext, StepContextManager
     from lmdeploy.pytorch.models.deepseek_v41.dspark import (
@@ -1749,6 +1743,7 @@ def test_phase5_stack2_b06_a10_a15_opus_p2_9_draft_lifecycle():
         alloc_dspark_draft_probs_scratch,
         prepare_v41_dspark_hf_config,
     )
+    from lmdeploy.pytorch.models.patch import BuildModelContext, build_model_context
 
     raw_cfg = DeepseekV41Config(
         architectures=['DeepseekV41ForCausalLM'],
@@ -1860,9 +1855,8 @@ def test_phase5_stack2_opus_p1_1_p1_2_neon_p1_2_guided_bonus_nie_and_stop_words_
     Neon P1-2 (stop_words=[0, -1])."""
     import asyncio
 
-    from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
-
     from lmdeploy.pytorch.models.deepseek_v41.dspark_av import try_pure_greedy_rejection_sample
+    from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
     from lmdeploy.pytorch.spec_decode.reject_sampler import RejectionSampler
     from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
 

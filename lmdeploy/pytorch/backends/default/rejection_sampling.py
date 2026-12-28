@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import torch
+
 from lmdeploy.pytorch.kernels.default.random import rejection_uniform
 
 from ..rejection_sampling import (

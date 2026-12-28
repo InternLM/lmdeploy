@@ -8,6 +8,7 @@ from inspect import Parameter, Signature
 from typing import Generic, TypeVar
 
 import psutil
+
 from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
