@@ -1485,7 +1485,7 @@ class BaseModelAgent:
             raise ValueError('Compact model work requires an owner access identity on every dispatch.')
 
         plan = None
-        if self.spec_agent.packed_verification is not None:
+        if getattr(self.spec_agent, 'packed_verification', None) is not None:
             plan, inputs = await self.spec_agent.prepare_verification(
                 self, inputs, extra_inputs, stopping_criteria, delta, sampling_inputs)
 

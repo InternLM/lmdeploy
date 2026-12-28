@@ -532,6 +532,15 @@ class FusedLogitsProcessor:
         return self._filter_probs_(scores), indices
 
     @torch.inference_mode()
+    def filter_logits(self, logits: torch.Tensor):
+        """Apply sampling filters in vocabulary order without modifying logits."""
+        inputs = self.sampling_inputs
+        if inputs.max_top_k <= 0 and inputs.top_k is None and inputs.top_p is None and inputs.min_p is None:
+            return logits
+        scores, indices = self._filter_sorted_logits(logits)
+        return torch.full_like(logits, -float('inf')).scatter_(1, indices, scores)
+
+    @torch.inference_mode()
     def filter_spec_logits(self, logits: torch.Tensor, bonus_inputs: SamplingInputs):
         """Filter [batch, drafts + 1, vocab] once and sample the bonus rows."""
         inputs = self.sampling_inputs

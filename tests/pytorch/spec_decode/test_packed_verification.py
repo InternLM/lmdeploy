@@ -791,7 +791,7 @@ def test_packed_random_filter_and_bonus_rng(mixed, monkeypatch):
                             random_seeds=torch.tensor([7, 5, 3, 9]), random_offsets=torch.arange(4) * 19)
     observed = {}
 
-    def sample(processor, values):
+    def sample(processor, values, *args):
         config = processor.sampling_inputs
         observed['bonus'] = (values, config.random_seeds, config.random_offsets)
         return values.argmax(-1)
@@ -804,6 +804,7 @@ def test_packed_random_filter_and_bonus_rng(mixed, monkeypatch):
         return torch.cat((ids, bonus[:, None]), 1), torch.zeros_like(bonus), bonus
 
     monkeypatch.setattr(FusedLogitsProcessor, 'sampling', sample)
+    monkeypatch.setattr(FusedLogitsProcessor, '_sample_sorted', sample)
     sampler = RejectionSampler.__new__(RejectionSampler)
     torch.nn.Module.__init__(sampler)
     sampler._impl = SimpleNamespace(forward=verify)
