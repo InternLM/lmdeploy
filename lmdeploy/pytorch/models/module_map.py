@@ -212,6 +212,13 @@ MODULE_MAP.update({
     f'{LMDEPLOY_PYTORCH_MODEL_PATH}.qwen3_5_moe.Qwen3_5MoeForConditionalGeneration',
 })
 
+# qwen4
+MODULE_MAP.update({
+    'Qwen4MoeForConditionalGeneration':
+    f'{LMDEPLOY_PYTORCH_MODEL_PATH}.qwen4.Qwen4MoeForConditionalGeneration',
+    'Qwen4MoeForCausalLM': f'{LMDEPLOY_PYTORCH_MODEL_PATH}.qwen4.Qwen4MoeForConditionalGeneration',
+})
+
 # interns2preview
 MODULE_MAP.update({
     'InternS2PreviewForConditionalGeneration':

@@ -120,6 +120,7 @@ class Scheduler:
         seq_meta.compact_prefill_checkpoint_stride = (
             64 if compact_capacity is not None and (cache_config.enable_prefix_caching
                                                    or cache_config.num_store_state_caches) else 0)
+        seq_meta.preserve_prefill_chunks = cache_config.prefill_checkpoint_planner is not None
         seq_meta.store_checkpoint_interval = cache_config.store_checkpoint_interval
         self.seq_meta = seq_meta
         self.seq_manager = SequenceManager(seq_meta)
@@ -146,7 +147,8 @@ class Scheduler:
                                    block_size=scheduler_block_size,
                                    enabled=self.cache_config.enable_prefix_caching,
                                    preserve_writable_blocks=bool(cache_config.num_store_state_caches),
-                                   checkpoint_state_manager=checkpoint_state_manager)
+                                   checkpoint_state_manager=checkpoint_state_manager,
+                                   exact_kv=cache_config.prefix_cache_exact_kv)
         self.sequence_lifecycle = SequenceLifecycle(
             seq_manager=self.seq_manager,
             block_manager=self.block_manager,

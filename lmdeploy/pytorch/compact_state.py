@@ -148,6 +148,12 @@ class SSMPrefillMetadata:
     is_init_token: torch.Tensor
     checkpoint_ids: torch.Tensor | None = None
     checkpoint_offsets: torch.Tensor | None = None
+    # Some native kernels export periodic states to a packed scratch buffer.
+    # Each export maps back to a request row, or -1 when no slot will use it.
+    checkpoint_interval: int = 0
+    checkpoint_cu_starts: torch.Tensor | None = None
+    checkpoint_requests: torch.Tensor | None = None
+    use_indexed_gdn: bool = False
     needs_interior_checkpoint: bool = field(init=False, default=True)
 
     def __post_init__(self):
@@ -170,6 +176,33 @@ class SSMPrefillMetadata:
         for tensor in (self.checkpoint_ids, self.checkpoint_offsets):
             if tensor is not None and tensor.shape != (batch,):
                 raise ValueError('Checkpoint metadata must match prefill rows.')
+        starts, requests = self.checkpoint_cu_starts, self.checkpoint_requests
+        if self.checkpoint_interval:
+            if (self.checkpoint_interval <= 0 or self.checkpoint_interval % 64
+                    or self.checkpoint_ids is None or starts is None or requests is None
+                    or starts.shape != (batch + 1,) or requests.ndim != 1 or not 0 < requests.numel() <= batch):
+                raise ValueError('Periodic checkpoint export requires at most one scratch row per request.')
+            for tensor, dtype in ((starts, torch.int32), (requests, torch.int64)):
+                if tensor.device != self.cu_seqlens.device or tensor.dtype != dtype or not tensor.is_contiguous():
+                    raise ValueError('Periodic checkpoint export must use packed index tensors on the layout device.')
+            if starts.device.type == 'cpu':
+                lengths = self.cu_seqlens.diff()
+                if (starts[0] != 0 or starts[-1] != requests.numel()
+                        or not torch.equal(starts.diff(), lengths // self.checkpoint_interval)
+                        or ((requests < -1) | (requests >= batch)).any()):
+                    raise ValueError('Periodic checkpoint counts must match the packed sequence lengths.')
+                selected = requests >= 0
+                selected_rows = requests[selected]
+                periodic_offsets = (torch.arange(requests.numel())[selected]
+                                    - starts[selected_rows] + 1) * self.checkpoint_interval
+                if (not torch.equal(periodic_offsets, self.checkpoint_offsets[selected_rows])
+                        or ((periodic_offsets <= 0) | (periodic_offsets >= lengths[selected_rows])).any()):
+                    raise ValueError('Periodic exports must select the requested interior checkpoints.')
+                actual = (self.checkpoint_ids > 0) & (self.checkpoint_offsets < lengths)
+                if (actual & (torch.bincount(selected_rows, minlength=batch) != 1)).any():
+                    raise ValueError('Each reserved interior checkpoint requires one periodic export.')
+        elif starts is not None or requests is not None:
+            raise ValueError('Periodic checkpoint export requires an interval.')
 
         # Recompute after the scheduler replaces placeholder IDs with actual reservations.
         # Device-only construction keeps the conservative default without reading GPU lengths.

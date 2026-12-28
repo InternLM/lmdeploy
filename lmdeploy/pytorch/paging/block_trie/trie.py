@@ -149,12 +149,14 @@ class BlockTrie:
                  block_size: int,
                  enabled: bool,
                  preserve_writable_blocks: bool = False,
-                 checkpoint_state_manager: StateManager | SSMStateManager | None = None):
+                 checkpoint_state_manager: StateManager | SSMStateManager | None = None,
+                 exact_kv: bool = False):
         self.allocator = allocator
         self.block_size = block_size
         self.enabled = enabled
         self._preserve_writable_blocks = preserve_writable_blocks
         self._use_checkpoints = checkpoint_state_manager is not None
+        self._exact_kv = exact_kv
 
         # caches with different adapter should not be shared.
         self._roots: dict[str, Node] = dict()
@@ -173,7 +175,7 @@ class BlockTrie:
             state_manager=checkpoint_state_manager,
             index=self._checkpoint_index,
             snapshot_match_data=self._snapshot_checkpoint_match_data,
-            **({'attach_decode_checkpoint': self.attach_decode_checkpoint}
+            **({'attach_decode_checkpoint': self.attach_decode_checkpoint, 'exact_kv': exact_kv}
                if isinstance(checkpoint_state_manager, SSMStateManager) else {}),
         )
         self._kv_lifecycle = KVBlockLifecycle(self.allocator, self._state_checkpoints)
@@ -369,7 +371,8 @@ class BlockTrie:
         block_ids = seq.logical_blocks.get_real_blocks()[:num_full_blocks].copy()
         if len(block_ids) != num_full_blocks:
             raise RuntimeError(f'{mismatch}: logical block path is incomplete.')
-        seq.prefix_cache.recompute_overlap.apply_trie_blocks(block_ids)
+        if not self._exact_kv:
+            seq.prefix_cache.recompute_overlap.apply_trie_blocks(block_ids)
         if num_full_blocks > 0:
             owner_start = anchor_step - self.block_size
             block_extra_identity = seq.get_prefix_cache_extra_identity(owner_start, anchor_step)
@@ -477,6 +480,10 @@ class BlockTrie:
                 continue
             key = self._checkpoint_index.make_request_key(seq, step)
             for node in self._checkpoint_index.candidates(key):
+                checkpoint = node.state_checkpoint
+                if (self._exact_kv and checkpoint is not None and checkpoint.state_reference is not None
+                        and checkpoint.state_reference.producing):
+                    continue
                 verification = self._checkpoint_index.verify_candidate(seq, node, key)
                 if verification.status != StateCheckpointVerifyStatus.HIT:
                     self._reject_state_checkpoint_candidate(seq, node, key, verification)
@@ -668,7 +675,16 @@ class BlockTrie:
             if child is not None and not self._node_matches_block(child, token_ids, extra_identity):
                 break
 
-            if child is not None and (preserve_blocks or (keep_private and end > seq.num_history_ids)):
+            if self._exact_kv and child is not None and child.block_id != block_id:
+                # A private recompute may have used different prefill geometry. Never
+                # publish its state or descendants against another forward's KV pages.
+                reclaimed = self._kv_lifecycle.evict_unreferenced_branch(child)
+                if not reclaimed:
+                    break
+                self._kv_evicted_blocks += reclaimed
+                child = None
+
+            if not self._exact_kv and child is not None and (preserve_blocks or (keep_private and end > seq.num_history_ids)):
                 # An async Store save can still read the trie page. Keep
                 # prefill writes private and leave prefetched decode tables
                 # intact, but index the canonical path for future matches.
@@ -676,7 +692,7 @@ class BlockTrie:
                 node = child
                 continue
 
-            if fresh_block_range is not None and block_idx in fresh_block_range:
+            if not self._exact_kv and fresh_block_range is not None and block_idx in fresh_block_range:
                 # Traverse an existing identity path while retaining the fresh,
                 # writable sequence block. A missing child ends path extension:
                 # the private block must not become trie-owned before forward.

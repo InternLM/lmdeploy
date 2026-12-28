@@ -30,6 +30,7 @@ from .qwen2 import Qwen2VLModel  # noqa F401
 from .qwen3 import Qwen3VLModel  # noqa F401
 from .qwen3_5 import Qwen3_5Model  # noqa F401
 from .qwen3_omni import Qwen3OmniModel  # noqa F401
+from .qwen4 import Qwen4VisionModel  # noqa F401
 
 logger = get_logger('lmdeploy')
 

@@ -167,6 +167,7 @@ class ChatRunner:
                 media_io_kwargs=parsed_request.media_io_kwargs,
                 image_tokens_expanded=parsed_request.image_tokens_expanded,
                 mm_processor_kwargs=parsed_request.mm_processor_kwargs,
+                need_prompt_text=parsed_request.return_prompt_text,
                 **options.preprocess_kwargs,
             )
             if getattr(response_parser, 'requires_output_chunks', False):

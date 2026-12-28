@@ -425,6 +425,7 @@ class StepContext:
     packed_q_lengths: torch.Tensor | None = None
     # Shared physical capacities (request state rows, packed target queries).
     packed_graph_shape: tuple[int, int] | None = None
+    _deferred_meta: bool = False
 
     @classmethod
     def new(
@@ -435,6 +436,8 @@ class StepContext:
         kv_caches: list | None = None,
         state_caches: list | None = None,
         kv_quant_policy: QuantPolicy = QuantPolicy.NONE,
+        *,
+        skip_meta_prepare: bool = False,
     ):
         """Build step context.
 
@@ -504,7 +507,10 @@ class StepContext:
             is_last_chunk=inputs.is_last_chunk,
         )
 
-        ret = get_backend().update_step_context(ret)
+        if skip_meta_prepare:
+            ret = get_backend().update_step_context(ret, defer_prepare=True)
+        else:
+            ret = get_backend().update_step_context(ret)
         return ret
 
     def global_is_decoding(self) -> bool:
@@ -634,6 +640,8 @@ class StepContextManager(CtxMgrBase[StepContext]):
         kv_caches: list | None = None,
         state_caches: list | None = None,
         kv_quant_policy: QuantPolicy = QuantPolicy.NONE,
+        *,
+        skip_meta_prepare: bool = False,
     ):
         """Build context."""
         return StepContext.new(
@@ -643,6 +651,7 @@ class StepContextManager(CtxMgrBase[StepContext]):
             kv_caches,
             state_caches,
             kv_quant_policy,
+            skip_meta_prepare=skip_meta_prepare,
         )
 
 

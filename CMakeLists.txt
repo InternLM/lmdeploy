@@ -379,6 +379,14 @@ add_subdirectory(src)
 if(BUILD_PY_FFI)
   set(_TURBOMIND_PYTHON_PACKAGE_DIR "${CMAKE_SOURCE_DIR}/lmdeploy/turbomind")
 
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_subdirectory(src/pytorch/qwen4_selector)
+    if(TARGET lmdeploy_qwen4_sampled_topk)
+      set_target_properties(lmdeploy_qwen4_sampled_topk PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY "$<1:${_TURBOMIND_PYTHON_PACKAGE_DIR}/lib>")
+    endif()
+  endif()
+
   set_target_properties(
     _turbomind
     PROPERTIES

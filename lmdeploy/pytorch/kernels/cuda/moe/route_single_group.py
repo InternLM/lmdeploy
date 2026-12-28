@@ -30,23 +30,18 @@ def _single_group_topk_router_kernel(
         mask=expert_mask,
         other=0.0,
     ).to(tl.float32)
-    bias = tl.load(
-        bias_ptr + expert_offsets,
-        mask=expert_mask,
-        other=0.0,
-    ).to(tl.float32)
-    choice_scores = tl.where(
-        expert_mask,
-        scores + bias,
-        -float('inf'),
-    )
+    choice_scores = scores
+    if bias_ptr is not None:
+        bias = tl.load(bias_ptr + expert_offsets, mask=expert_mask, other=0.0).to(tl.float32)
+        choice_scores += bias
+    choice_scores = tl.where(expert_mask, choice_scores, -float('inf'))
 
     output_offsets = tl.arange(0, TOP_K)
     selected_ids = tl.zeros((TOP_K,), dtype=tl.int32)
     selected_weights = tl.zeros((TOP_K,), dtype=tl.float32)
 
     for index in tl.static_range(0, TOP_K):
-        selected_id = tl.argmax(choice_scores, axis=0)
+        selected_id = tl.argmax(choice_scores, axis=0, tie_break_left=True)
         selected_weight = tl.sum(
             tl.where(
                 expert_offsets == selected_id,
@@ -95,22 +90,23 @@ def _single_group_topk_router_kernel(
 
 def fused_single_group_topk_router(
     scores: torch.Tensor,
-    bias: torch.Tensor,
+    bias: torch.Tensor | None,
     *,
     num_experts: int,
     top_k: int,
     routed_scaling_factor: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fuse single-group top-k routing after score computation."""
-    assert num_experts == 192
+    assert num_experts in (192, 256)
     assert top_k == 8
     assert scores.dtype == torch.float32
-    assert bias.dtype == torch.float32
     assert scores.shape[-1] == num_experts
-    assert bias.numel() == num_experts
+    if bias is not None:
+        assert bias.dtype == torch.float32
+        assert bias.numel() == num_experts
+        bias = bias.contiguous()
 
     scores = scores.contiguous()
-    bias = bias.contiguous()
     batch_size = scores.shape[0]
     weights = torch.empty(
         batch_size,
@@ -124,6 +120,8 @@ def fused_single_group_topk_router(
         dtype=torch.int64,
         device=scores.device,
     )
+    if batch_size == 0:
+        return weights, ids
     _single_group_topk_router_kernel[(batch_size,)](
         scores,
         bias,
