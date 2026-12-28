@@ -146,6 +146,30 @@ def test_nvfp4_dequant_e2m1_table():
     assert torch.equal(weight.flatten(), expected)
 
 
+def test_nvfp4_reference_sign_roundtrip():
+    """-x and +x must roundtrip to distinct, correctly signed values
+    (review of #5173). Matching the signed scaled weights against the
+    magnitude-only e2m1 grid pulled every negative onto code 0 — the sign
+    bit then encoded -0.0 and the reference (with it, every parity test)
+    silently lost the sign path. amax=6 makes the per-group scale exactly
+    e4m3(448) and global_scale 448, so every |value| lands on a grid point
+    and both the codes and the reconstruction are fully specified."""
+    from tests.turbomind.nvfp4_reference import _dequant_nvfp4_core, _quantize_nvfp4_core
+
+    row = [-6.0, 6.0, -4.0, 4.0, -3.0, 3.0, -2.0, 2.0, -1.5, 1.5, -1.0, 1.0, -0.5, 0.5, -4.0, 4.0]
+    w = torch.tensor([row], dtype=torch.float32)
+    bits, scale, global_scale = _quantize_nvfp4_core(w)
+
+    assert torch.equal(scale.float(), torch.full((1, 1), 448.0))
+    assert torch.equal(global_scale.float(), torch.tensor(448.0))
+    # nibble = magnitude code | (sign << 3); even k rides the low nibble.
+    expected_bits = torch.tensor([[0x7F, 0x6E, 0x5D, 0x4C, 0x3B, 0x2A, 0x19, 0x6E]], dtype=torch.uint8)
+    assert torch.equal(bits, expected_bits)
+
+    back = _dequant_nvfp4_core(bits, scale, global_scale)
+    torch.testing.assert_close(back, w, rtol=0, atol=0)
+
+
 def test_nvfp4_dequant_fractional_code_is_not_truncated():
     fmt = NVFP4Format()
     codes = torch.zeros((16, 1), dtype=torch.uint8)
