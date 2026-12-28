@@ -1,9 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Single-stream, same-host DP metadata all-gather.
 
-Every rank publishes exactly once per round and finishes reading before
-publishing the next round. Thus seeing *all* publications for r+1 guarantees
-that nobody can still be reading slot r when its owner reuses it for r+2.
+Every rank publishes exactly once per round and finishes reading before publishing the next round. Thus seeing *all*
+publications for r+1 guarantees that nobody can still be reading slot r when its owner reuses it for r+2.
 """
 import array
 import asyncio
@@ -27,9 +26,9 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
+from lmdeploy.utils import get_logger
 
 from lmdeploy.pytorch import envs
-from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
 MAX_FIELDS = 32  # Each rank owns four 64-byte cache lines per slot.
@@ -193,6 +192,8 @@ int wait_futex(control *base, int size, int64_t round, int64_t *out, int n, int 
 
 
 def _cache_dir():
+    """Return the cache directory used for compiled shared-memory gather
+    helpers."""
     override = os.getenv('LMDEPLOY_SHM_GATHER_CACHE_DIR')
     home = os.getenv('XDG_CACHE_HOME') or os.path.expanduser('~/.cache')
     path = Path(override) if override else Path(home) / 'lmdeploy' / 'shm_dist_gather'
@@ -209,6 +210,7 @@ def _cache_dir():
 
 @lru_cache(maxsize=1)
 def _load_library():
+    """Compile or load the native shared-memory futex gather helper library."""
     import fcntl
 
     source = f'#define MAX_FIELDS {MAX_FIELDS}\n{_SOURCE}'.encode()
@@ -240,6 +242,8 @@ def _load_library():
 
 
 def _local_identity():
+    """Return the machine and namespace identity used to verify same-host
+    peers."""
     try:
         if os.path.isdir('/dev/shm') and os.access('/dev/shm', os.W_OK | os.X_OK):
             return (Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
@@ -251,11 +255,15 @@ def _local_identity():
 
 
 def _map_size(size):
+    """Compute the page-aligned shared-memory mapping size for the given world
+    size."""
     required = 64 + size * 64 + 2 * size * MAX_FIELDS * 8
     return (required + 4095) & ~4095
 
 
 def _reserve(fd, length):
+    """Pre-allocate backing storage of the requested length on a shared-memory
+    fd."""
     os.ftruncate(fd, length)
     # Reserve the pages up front so a full tmpfs cannot SIGBUS a worker.
     os.posix_fallocate(fd, 0, length)
@@ -268,6 +276,7 @@ class _PeerFdTable:
         self.fds = (ctypes.c_int * size)(*([-1] * size))
 
     def close(self):
+        """Close all duplicated peer file descriptors owned by this table."""
         for rank, fd in enumerate(self.fds):
             if fd >= 0:
                 self.fds[rank] = -1
@@ -277,6 +286,8 @@ class _PeerFdTable:
 
 
 def _anonymous_fd(stack, length):
+    """Create and register an anonymous shared-memory file descriptor of given
+    length."""
     if hasattr(os, 'memfd_create'):
         fd = os.memfd_create('lmdeploy_dp_shm', os.MFD_CLOEXEC)
         stack.callback(os.close, fd)
@@ -287,6 +298,8 @@ def _anonymous_fd(stack, length):
 
 
 def _pipe():
+    """Create a non-blocking pipe pair for cross-thread wakeup
+    notifications."""
     if hasattr(os, 'pipe2'):
         return os.pipe2(os.O_CLOEXEC)
     reader, writer = os.pipe()
@@ -301,6 +314,8 @@ def _pipe():
 
 
 def _send_fds(conn, message, fds):
+    """Send a control message together with file descriptors over a Unix
+    socket."""
     rights = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', fds))]
     if conn.sendmsg([message], rights) != len(message):
         raise OSError('Short DP shared memory handshake')
@@ -308,6 +323,8 @@ def _send_fds(conn, message, fds):
 
 def _recv_fds(conn, length, count):
     # recv_fds ignores flags on some Python versions. Install CLOEXEC atomically.
+    """Receive a control message and expected count of file descriptors from a
+    Unix socket."""
     fds = array.array('i')
     space = socket.CMSG_SPACE(count * fds.itemsize)
     message, ancillary, flags, _ = conn.recvmsg(length, space, socket.MSG_CMSG_CLOEXEC)
@@ -322,7 +339,8 @@ def _recv_fds(conn, length, count):
 
 
 def _serve_fds(listener, token, memfd, reader, peers):
-    """Collect one unique reader per rank before distributing any descriptor tables."""
+    """Collect one unique reader per rank before distributing any descriptor
+    tables."""
     deadline = time.monotonic() + _SETUP_TIMEOUT
     size = len(peers.fds)
     connections = {}
@@ -348,7 +366,10 @@ def _serve_fds(listener, token, memfd, reader, peers):
 
 @contextmanager
 def _anonymous_mapping(group, size, rank, length):
-    """Exchange read ends only. Each writer belongs exclusively to its rank."""
+    """Exchange read ends only.
+
+    Each writer belongs exclusively to its rank.
+    """
     with ExitStack() as lifetime:
         peers = _PeerFdTable(size)
         lifetime.callback(peers.close)
@@ -397,6 +418,8 @@ def _anonymous_mapping(group, size, rank, length):
 
 
 def _setup(group, size):
+    """Bootstrap the shared-memory ring and peer file descriptors across local
+    ranks."""
     rank = dist.get_rank(group)
     try:
         enabled = bool(envs.dp_shm_gather and envs.env_to_bool('LMDEPLOY_DP_SHM_GATHER', True))
@@ -432,7 +455,10 @@ def _setup(group, size):
 
 
 def get_channel(group, size):
-    """Negotiate once. A failed live channel must never switch transport locally."""
+    """Negotiate once.
+
+    A failed live channel must never switch transport locally.
+    """
     try:
         channel = _channels[group]
     except KeyError:
@@ -453,8 +479,8 @@ def get_channel(group, size):
 class _GatherWait(Coroutine):
     """Own a published round even before the task's first send(None).
 
-    asyncio can throw CancelledError into an unstarted coroutine, bypassing
-    every try/finally in its body. Only a successful read ends ownership.
+    asyncio can throw CancelledError into an unstarted coroutine, bypassing every try/finally in its body. Only a
+    successful read ends ownership.
     """
 
     __slots__ = ('_channel', '_coro')
@@ -465,6 +491,8 @@ class _GatherWait(Coroutine):
 
     @property
     def done(self):
+        """Return whether the asynchronous shared-memory gather wait has
+        completed."""
         return self._channel is None
 
     def __await__(self):
@@ -474,6 +502,7 @@ class _GatherWait(Coroutine):
         return self.send(None)
 
     def send(self, value):
+        """Advance the wrapped gather coroutine with the provided value."""
         try:
             return self._coro.send(value)
         except StopIteration:
@@ -481,11 +510,13 @@ class _GatherWait(Coroutine):
             raise
 
     def throw(self, *exc):
+        """Forward an exception into the wrapped gather coroutine."""
         if self._channel is not None:
             self._channel.close()
         return self._coro.throw(*exc)
 
     def close(self):
+        """Close the wrapped gather coroutine and release its waiter state."""
         if self._channel is not None:
             self._channel.close()
             self._coro.close()
@@ -494,7 +525,10 @@ class _GatherWait(Coroutine):
 
 
 class ShmGatherChannel:
-    """A group-owned channel. Only the long wait runs on a background thread."""
+    """A group-owned channel.
+
+    Only the long wait runs on a background thread.
+    """
 
     def __init__(self, lib, mapping, size, rank, peer_fds, writer):
         self.size = size
@@ -516,6 +550,8 @@ class ShmGatherChannel:
         self._mapping = (ctypes.c_char * len(mapping)).from_buffer(mapping)
 
     def publish(self, values, nfields, is_scalar):
+        """Publish this rank's scalar or vector payload into the shared-memory
+        slot."""
         with self._lock:
             if self._closed:
                 raise RuntimeError('DP shared-memory gather channel is closed')
@@ -535,13 +571,19 @@ class ShmGatherChannel:
     def _wait_futex(self, mapping, peer_fds, round_id, output, nfields):
         # Pin the descriptors as well as both buffers: cancellation must not
         # let the OS reuse a descriptor while a worker can still poll it.
+        """Block on the native futex helper until all peers complete the
+        current round."""
         return self._lib.wait_futex(mapping, self.size, round_id, output.data_ptr(), nfields,
                                     output.ndim == 1, ctypes.byref(self._abort), peer_fds.fds, _POLL_MS)
 
     def wait(self, output, nfields):
+        """Start waiting asynchronously for all peers to publish the current
+        gather round."""
         return _GatherWait(self, self._wait(output, nfields))
 
     async def _wait(self, output, nfields):
+        """Await peer completion and copy gathered fields into the output
+        buffer."""
         with self._lock:
             mapping = self._mapping
             if self._closed or mapping is None:
@@ -581,6 +623,8 @@ class ShmGatherChannel:
             mapping = None
 
     def close(self, *, notify_peers=True):
+        """Close the shared-memory gather channel and optionally wake waiting
+        peers."""
         with self._lock:
             if self._closed:
                 return

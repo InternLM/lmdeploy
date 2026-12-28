@@ -9,13 +9,13 @@ from unittest.mock import Mock
 import pybase64
 import pytest
 import torch
-
 from lmdeploy.pytorch.engine.logits_process import SamplingInputs
-from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 from lmdeploy.pytorch.model_inputs import ModelInputs
 from lmdeploy.pytorch.spec_decode.base import BaseSpecModelAgent
 from lmdeploy.serve.openai.protocol import UpdateParamsRequest
 from lmdeploy.utils import FlattenedTensorBucket
+
+from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 
 
 @pytest.mark.parametrize('history_len', [0, 7])
@@ -24,7 +24,6 @@ from lmdeploy.utils import FlattenedTensorBucket
     not torch.cuda.is_available(), reason='CUDA is not available'))])
 def test_prefill_conv_short_chunks_keep_their_own_history(monkeypatch, history_len, num_spec_tokens, device):
     import torch.nn.functional as F
-
     from lmdeploy.pytorch.backends import gated_delta_rule as meta_module
     from lmdeploy.pytorch.backends.cuda.causal_conv1d import CausalConv1dTilelangImpl
     from lmdeploy.pytorch.backends.cuda.utils import has_tilelang
@@ -394,8 +393,9 @@ def test_mtp_sampling_still_delegates_generated_rows():
 
 
 def test_mtp_replayssm_commit_uses_rejection_count_not_stop_position(monkeypatch):
-    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
     from lmdeploy.pytorch.kernels.cuda import gated_delta_replayssm_spec
+
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 
     calls = []
 
@@ -682,6 +682,7 @@ def test_model_agent_reset_runtime_state_discards_decode_and_chunk_carry():
 def test_model_agent_builds_and_retains_worker_local_cache_plans(graph_wrapped):
     from lmdeploy.pytorch.config import CacheConfig, ModelConfig
     from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheBinding, BlockCacheRequest
+
     from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 
     request = BlockCacheRequest('operator_cache', (64, 3), torch.float16)
@@ -863,8 +864,9 @@ def test_build_spec_agent_shares_guided_helper_with_proposer(monkeypatch):
 
 def _make_minimal_build_agent(target_layer_ids, mask_token_id=99):
     from lmdeploy.pytorch.config import BackendConfig
-    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
     from lmdeploy.pytorch.spec_decode.base import BaseSpecModelAgent
+
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 
     spec_agent = SimpleNamespace(
         _enabled=True,
@@ -971,6 +973,7 @@ def test_spec_agent_build_model_context_is_capability_based():
 )
 def test_model_forward_orders_kv_and_state_checkpoint_copies(monkeypatch, is_dummy, expected_events):
     from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
+
     from lmdeploy.pytorch.engine.model_agent import agent as agent_module
 
     events = []
@@ -1062,8 +1065,9 @@ def test_model_forward_orders_kv_and_state_checkpoint_copies(monkeypatch, is_dum
 
 
 def test_model_forward_r3_ignores_cuda_graph_padding(monkeypatch):
-    from lmdeploy.pytorch.engine.model_agent import agent as agent_module
     from lmdeploy.pytorch.kernels.cuda import routed_experts as routed_module
+
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_module
 
     inputs = SimpleNamespace(
         is_dummy=False, ssm_state_meta=None, ssm_prefill_meta=None,
@@ -1130,12 +1134,13 @@ def test_model_forward_cudagraph_checkpoint_publish_restore_and_continue():
     )
     from lmdeploy.pytorch.engine.cache_engine.state import StateCacheEngine
     from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
-    from lmdeploy.pytorch.engine.model_agent.agent import model_forward
     from lmdeploy.pytorch.kernels.cuda.gated_delta_replayssm import (
         fused_recurrent_gdn_replayssm_decode,
     )
     from lmdeploy.pytorch.kernels.cuda.gated_delta_rule import fused_recurrent_gated_delta_rule
     from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMixin
+
+    from lmdeploy.pytorch.engine.model_agent.agent import model_forward
 
     batch, slots, h, hv, kdim, vdim, length = 1, 4, 1, 2, 32, 48, 8
     device = torch.device('cuda')
@@ -1507,9 +1512,10 @@ def test_record_forward_input_stream_requires_payload_protocol():
 
 
 def test_strategy_inputs_record_stream_tensor_fields():
-    from lmdeploy.pytorch.engine.model_agent.agent import _record_forward_input_stream
     from lmdeploy.pytorch.strategies.ar.model_agent import ARStoppingCriteria
     from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
+
+    from lmdeploy.pytorch.engine.model_agent.agent import _record_forward_input_stream
 
     recorded = []
 
@@ -1638,6 +1644,7 @@ def test_record_forward_input_stream_defers_origin_stream_reuse():
 
 def test_async_model_forward_preserves_cache_inputs_through_forward_impl():
     from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
+
     from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 
     model_inputs = SimpleNamespace(
@@ -1816,9 +1823,10 @@ class TestDPForwardInputsMaker:
     @pytest.mark.parametrize('compact', [False, True])
     def test_dummy_uses_current_metadata_after_kv_wakeup(self, monkeypatch, num_spec_tokens, compact):
         from lmdeploy.pytorch.disagg.config import EngineRole
-        from lmdeploy.pytorch.engine.model_agent.inputs_maker import DPForwardInputsMaker
         from lmdeploy.pytorch.strategies.ar.model_inputs import ARModelInputsStrategy
         from lmdeploy.pytorch.strategies.ar_spec.model_inputs import ARSpecModelInputsStrategy
+
+        from lmdeploy.pytorch.engine.model_agent.inputs_maker import DPForwardInputsMaker
 
         strategy = (ARSpecModelInputsStrategy(num_spec_tokens) if num_spec_tokens else ARModelInputsStrategy())
         config = SimpleNamespace(states_shapes=[(1,)], use_mrope=False, vocab_size=16)
@@ -2326,8 +2334,9 @@ class TestModelAgentWakeup:
     @pytest.mark.parametrize('dp', [1, 2])
     @pytest.mark.parametrize('pageable_offload', [False, True])
     def test_sleep_clears_middle_chunk_carryover_state(self, event_loop, monkeypatch, pageable_offload, dp):
-        from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, SleepWakeupState
         from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
+
+        from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, SleepWakeupState
 
         events = []
 
@@ -2527,8 +2536,9 @@ class TestCheckpointEngineWeightUpdate:
     ])
     @pytest.mark.parametrize('shared', [False, True])
     def test_update_receives_buckets_and_finalizes_once(self, monkeypatch, store, version, fail, shared):
-        from lmdeploy.pytorch.engine.model_agent import agent as agent_module
         from lmdeploy.serve.openai.protocol import UpdateWeightsFromIPCRequest
+
+        from lmdeploy.pytorch.engine.model_agent import agent as agent_module
 
         events = []
         agent = self._make_agent(events)
@@ -2610,8 +2620,9 @@ class TestCheckpointEngineWeightUpdate:
         ]
 
     def test_rejected_update_does_not_load_weights(self, monkeypatch):
-        from lmdeploy.pytorch.engine.model_agent import agent as agent_module
         from lmdeploy.serve.openai.protocol import UpdateWeightsFromIPCRequest
+
+        from lmdeploy.pytorch.engine.model_agent import agent as agent_module
 
         events = []
         agent = self._make_agent(events)
@@ -2981,7 +2992,6 @@ def test_checkpoint_engine_final_extraction_failure_never_commits(monkeypatch, g
     from concurrent.futures import ThreadPoolExecutor
 
     import zmq
-
     from lmdeploy.serve.openai.protocol import UpdateWeightsFromIPCRequest
 
     worker = pytest.importorskip('checkpoint_engine.worker')

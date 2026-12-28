@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
-
 from lmdeploy.pytorch.disagg.config import EngineRole
 
 from .dp_utils import wait_dist_work
@@ -34,7 +33,8 @@ _FOLLOWUP_INPUT_GRACE_INTERVAL = 0.003
 
 
 def _create_ready_event():
-    """Create a blocking CUDA event, falling back when unsupported by backend."""
+    """Create a blocking CUDA event, falling back when unsupported by
+    backend."""
     try:
         return torch.cuda.Event(blocking=True)
     except TypeError:
@@ -103,7 +103,8 @@ class DPForwardInputsMaker:
         self._dummy_signature = None
 
     def _make_dummy_forward_inputs(self):
-        """Reuse read-only tensor storage, never the mutable per-step wrappers."""
+        """Reuse read-only tensor storage, never the mutable per-step
+        wrappers."""
         cache_config = getattr(self.model_agent, 'cache_config', self.cache_config)
         is_decoding = cache_config.role != EngineRole.Prefill
         dist_config = self.dist_ctx.dist_config
@@ -278,7 +279,8 @@ class DPForwardInputsMaker:
         return forward_inputs
 
     async def _wait_for_inputs_or_ready_event(self):
-        """Wait until real inputs arrive, the worker sleeps, or the previous GPU step completes."""
+        """Wait until real inputs arrive, the worker sleeps, or the previous
+        GPU step completes."""
         wake_event = self._get_input_wake_event()
         while not self._is_sleeping() and not self._has_pending_real_inputs() and not self._ready_event.query():
             if wake_event is None:
@@ -305,7 +307,8 @@ class DPForwardInputsMaker:
                         await wake_task
 
     async def _wait_for_followup_real_input(self):
-        """Give engine_loop a brief event-driven grace window after a real step."""
+        """Give engine_loop a brief event-driven grace window after a real
+        step."""
         if not getattr(self, '_prev_step_real', False):
             return
         if self._is_sleeping() or self._has_pending_real_inputs():
@@ -359,7 +362,8 @@ class DPForwardInputsMaker:
         self._ready_event.record()
 
     def close(self):
-        """Shut down the background event-synchronization executor if created."""
+        """Shut down the background event-synchronization executor if
+        created."""
         self.clear_dummy_cache()
         if getattr(self.model_agent, '_inputs_maker', None) is self:
             self.model_agent._inputs_maker = None

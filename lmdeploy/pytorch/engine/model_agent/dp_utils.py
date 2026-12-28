@@ -7,7 +7,6 @@ from typing import ClassVar
 import numpy as np
 import torch
 import torch.distributed as dist
-
 from lmdeploy.utils import get_logger
 
 from .shm_dist_gather import MAX_FIELDS, get_channel
@@ -23,7 +22,8 @@ _FUTURE_STALL_WARN_INTERVAL = 30.0
 
 
 async def wait_dist_work(work, timeout: float = 0.001) -> None:
-    """Await a torch.distributed async Work without timer polling when possible."""
+    """Await a torch.distributed async Work without timer polling when
+    possible."""
     is_completed = getattr(work, 'is_completed', None)
     if callable(is_completed) and is_completed():
         work.wait()
@@ -153,6 +153,7 @@ async def wait_dist_work(work, timeout: float = 0.001) -> None:
 
 
 def _gloo_row(val, device):
+    """Build the CPU tensor row used for Gloo scalar all-gather fallback."""
     if isinstance(val, torch.Tensor) and torch.device(device).type != 'cpu':
         return val.detach().to(device=device, copy=True, memory_format=torch.contiguous_format).unsqueeze(0)
     try:
@@ -232,11 +233,15 @@ class DistGatherScalar:
         self.worker = dist.all_gather_into_tensor(output, local, group=pg, async_op=True)
 
     def async_wait(self, timeout: float = 0.001):
+        """Return an awaitable that resolves when all DP ranks finish gathering
+        scalars."""
         if self._channel is not None and not self._wait.done:
             return self._wait
         return self._result(timeout)
 
     async def _result(self, timeout):
+        """Poll the underlying gather operation and return the collected per-
+        rank values."""
         if self.worker is not None:
             await wait_dist_work(self.worker, timeout=timeout)
         return self.all_vals
