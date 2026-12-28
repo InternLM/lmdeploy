@@ -70,3 +70,52 @@ class AscendCacheBackend(DefaultCacheBackend):
     @classmethod
     def build_state_layout(cls, tensor_specs):
         return ContiguousStateCacheLayout(tuple(tensor_specs))
+
+    @staticmethod
+    def get_decode_save_mask(plan: torch.Tensor, history: torch.Tensor, query_lengths: torch.Tensor,
+                             tokens: torch.Tensor, stop_pos: torch.Tensor, *, is_decoding: bool,
+                             lookahead: int) -> torch.Tensor:
+        """Validate decode checkpoint boundaries without a host round-trip.
+
+        Mirrors ``kernels/cuda/copy_cache.py:decode_save_mask`` in device-side
+        torch operations so Ascend can use prefix-cache decode snapshots.
+        """
+        device = plan.device
+        rows = plan[0].to(device=device, dtype=torch.long)
+        boundaries = plan[1].to(device=device, dtype=torch.long)
+        history = history.to(device=device, dtype=torch.long)
+        query_lengths = query_lengths.to(device=device, dtype=torch.long)
+        stop_pos = stop_pos.to(device=device, dtype=torch.long)
+        start = history.index_select(0, rows)
+        query_len = query_lengths.index_select(0, rows)
+        num_rows = history.numel()
+        num_outputs = tokens.numel() // num_rows
+        token_rows = tokens.reshape(num_rows, num_outputs).to(device=device)
+        accepted = (token_rows.index_select(0, rows) >= 0).to(torch.long).sum(dim=1)
+        stop = stop_pos.index_select(0, rows)
+        accepted = torch.where(stop >= 0, torch.minimum(accepted, stop + 1), accepted)
+        computed = start + (accepted if is_decoding else query_len)
+        valid = ((accepted > 0) & (boundaries > start) & (boundaries <= computed)
+                 & (boundaries <= start + query_len)
+                 & (boundaries + lookahead <= computed + 1))
+        if not is_decoding:
+            # Prefill exposes one final state, not every intermediate token state.
+            valid = valid & (boundaries == computed)
+        return valid
+
+    @staticmethod
+    def copy_decode_slots(slot_tensors: tuple[tuple[torch.Tensor, int], ...],
+                          plan: torch.Tensor, copy_mask: torch.Tensor) -> None:
+        """Copy selected state slots on the forward stream.
+
+        The mask selects at most a handful of checkpoint pairs, so host indexing avoids allocating a pool-sized
+        temporary on Ascend.
+        """
+        src_slots = plan[2].tolist()
+        dst_slots = plan[3].tolist()
+        keep = copy_mask.tolist()
+        for src, dst, selected in zip(src_slots, dst_slots, keep):
+            if not selected:
+                continue
+            for tensor, slot_axis in slot_tensors:
+                tensor.select(slot_axis, int(dst)).copy_(tensor.select(slot_axis, int(src)))

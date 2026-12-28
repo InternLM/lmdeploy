@@ -1,11 +1,14 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
 import contextlib
+import hashlib
 import importlib
+import importlib.util
 import inspect
 import os.path as osp
 import re
 import sys
+from contextvars import ContextVar
 from typing import Any
 
 import torch
@@ -19,6 +22,9 @@ from ..devices import get_device_manager
 from .module_map import CUSTOM_MODULE_MAP, DEVICE_SPECIAL_MODULE_MAP, MODULE_MAP, REMOVED_MODEL_MAP
 
 logger = get_logger('lmdeploy')
+
+# Nested model builds (e.g. a multimodal model's language backbone) inherit only the active engine's overrides.
+_active_module_map: ContextVar[dict[str, str] | None] = ContextVar('active_module_map', default=None)
 
 
 def _get_rewrite_qualname(origin_qualname: str, module_map: dict[str, str]) -> str:
@@ -112,45 +118,80 @@ def _get_module_map():
         module_map.update(device_map)
     # add custom module map
     module_map.update(CUSTOM_MODULE_MAP)
+    if overrides := _active_module_map.get():
+        module_map.update(overrides)
     return module_map
 
 
-def update_custom_module_map(module_map_path: str):
-    """Moad custom module map from file."""
-    from importlib.machinery import SourceFileLoader
-
+def _load_module_map(path: str) -> dict[str, str]:
+    """Import a trusted registration file and qualify classes defined in it."""
     from lmdeploy.pytorch.models.module_map import LMDEPLOY_PYTORCH_MODEL_PATH
-    assert osp.exists(module_map_path), (f'custom module map path: "{module_map_path}" not exists.')
 
-    module_map_path = osp.abspath(module_map_path)
-    folder = osp.split(module_map_path)[0]
-    sys.path.append(folder)
-    custom_mod = SourceFileLoader('map_mod', module_map_path).load_module()
-    sys.modules[f'{LMDEPLOY_PYTORCH_MODEL_PATH}._custom_mod'] = custom_mod
+    # Different files may define classes with identical names in the same worker.
+    suffix = hashlib.sha256(path.encode()).hexdigest()
+    name = f'{LMDEPLOY_PYTORCH_MODEL_PATH}._custom_mod_{suffix}'
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f'Cannot load custom module map from {path!r}.')
+    module = importlib.util.module_from_spec(spec)
+    previous = sys.modules.get(name)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+        mappings = {}
+        for key in ('MODULE_MAP', 'CUSTOM_MODULE_MAP'):
+            if hasattr(module, key):
+                entries = getattr(module, key)
+                if not isinstance(entries, dict):
+                    raise TypeError(f'{key} in {path!r} must be a dictionary.')
+                mappings.update(entries)
+        if not any(hasattr(module, key) for key in ('MODULE_MAP', 'CUSTOM_MODULE_MAP')):
+            raise RuntimeError(f'Found no map in "{path}".')
+        return {k: v if '.' in v else f'{name}.{v}' for k, v in mappings.items()}
+    except BaseException:
+        if previous is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = previous
+        raise
 
-    new_mod_map = dict()
-    has_map = False
-    if hasattr(custom_mod, 'MODULE_MAP'):
-        has_map = True
-        mod_map = custom_mod.MODULE_MAP
-        assert isinstance(mod_map, dict)
-        new_mod_map.update(mod_map)
 
-    if hasattr(custom_mod, 'CUSTOM_MODULE_MAP'):
-        has_map = True
-        mod_map = custom_mod.CUSTOM_MODULE_MAP
-        assert isinstance(mod_map, dict)
-        new_mod_map.update(mod_map)
+def update_custom_module_map(module_map_path: str):
+    """Explicitly register a module map for the entire process."""
+    path = osp.abspath(module_map_path)
+    folder = osp.dirname(path)
+    if folder not in sys.path:
+        sys.path.append(folder)
+    CUSTOM_MODULE_MAP.update(_load_module_map(path))
 
-    if not has_map:
-        raise RuntimeError(f'Found no map in "{module_map_path}".')
 
-    for k, v in new_mod_map.items():
-        if '.' not in v:
-            v = f'{LMDEPLOY_PYTORCH_MODEL_PATH}._custom_mod.{v}'
-            new_mod_map[k] = v
+@contextlib.contextmanager
+def _model_module_map(custom_module_map: str | dict[str, str] | None):
+    """Keep engine-specific overrides local to this model build."""
+    if custom_module_map is None:
+        yield
+        return
 
-    CUSTOM_MODULE_MAP.update(new_mod_map)
+    folder = None
+    try:
+        if isinstance(custom_module_map, dict):
+            overrides = custom_module_map
+            if any(not isinstance(v, str) or '.' not in v for v in overrides.values()):
+                raise ValueError('custom_module_map requires fully qualified class names in a dictionary.')
+        else:
+            path = osp.abspath(custom_module_map)
+            if osp.dirname(path) not in sys.path:
+                folder = osp.dirname(path)
+                sys.path.append(folder)
+            overrides = _load_module_map(path)
+        token = _active_module_map.set(overrides)
+        try:
+            yield
+        finally:
+            _active_module_map.reset(token)
+    finally:
+        if folder is not None:
+            sys.path.remove(folder)
 
 
 def _raise_if_removed_model(arch: str):
@@ -233,7 +274,7 @@ def build_patched_model(config: ModelConfig, device: torch.device = None, build_
     model_config = config.hf_config
     dtype = config.dtype
     ctx_mgr = StepContextManager(build_model_ctx)
-    with get_backend().model_build_context(ctx_mgr):
+    with _model_module_map(config.custom_module_map), get_backend().model_build_context(ctx_mgr):
         return build_model_from_hf_config(
             model_config,
             dtype=dtype,

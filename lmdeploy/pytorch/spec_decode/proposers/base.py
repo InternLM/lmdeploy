@@ -14,7 +14,7 @@ from lmdeploy.utils import get_logger
 from ...config import CacheConfig, ModelConfig, SpecDecodeConfig
 from ...engine.cache_engine import CacheEngine
 from ...model_inputs import ModelInputs, step_ctx_manager
-from ...models.patch import build_patched_model, update_custom_module_map
+from ...models.patch import build_patched_model
 from ...strategies.base.model_agent import ExtraInputs
 from ...weight_loader.model_weight_loader import load_model_weights
 from ..guided_spec_helper import GuidedSpecHelper
@@ -112,9 +112,6 @@ class BaseSpecProposer:
             return
         model_path = self.specdecode_config.model
         model_config = self.specdecode_config.model_config
-        custom_module_map = model_config.custom_module_map
-        if custom_module_map is not None:
-            update_custom_module_map(custom_module_map)
         logger.debug('build draft model')
         patched_model = build_patched_model(
             model_config,

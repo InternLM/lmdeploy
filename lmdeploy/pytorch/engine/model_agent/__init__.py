@@ -29,7 +29,6 @@ def build_model_agent(
         adapters (dict): lora adapters
         tp (int): the number of devices to be used in tensor parallelism
         dtype (str): the data type of model weights and activations
-        custom_module_map (str): customized nn module map
     """
 
     if device_ctx is None:

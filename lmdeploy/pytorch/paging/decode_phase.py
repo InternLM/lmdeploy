@@ -3,13 +3,23 @@
 from functools import lru_cache
 from itertools import combinations, product
 
+_PERIOD = 4
+_PREDICTOR_COST = 0.85
+_REINDEX_COST = 0.25
+# Charge for draining every held step and reindexing its rows. Two phases
+# that meet can then save one Predictor launch per complete cycle. Cap the
+# estimate at the first full cycle that repays the longest transition.
+_MAX_HOLDS = _PERIOD - 1
+_BREAK_EVEN_CYCLES = int(_MAX_HOLDS * (1.0 + _REINDEX_COST) / _PREDICTOR_COST) + 1
+_MAX_LOOKAHEAD = _MAX_HOLDS + _PERIOD * _BREAK_EVEN_CYCLES
+
 
 @lru_cache(maxsize=128)
 def _transitions(phases):
     """Enumerate shortest ways to meet a moving, occupied phase."""
     options = []
     for anchor in phases:
-        waits = tuple((p - anchor) % 4 for p in phases)
+        waits = tuple((p - anchor) % _PERIOD for p in phases)
         span = max(waits)
         for holds in product(*(combinations(range(span), n) for n in waits)):
             options.append(tuple(tuple(p for p, hold in zip(phases, holds) if t in hold) for t in range(span)))
@@ -19,27 +29,27 @@ def _transitions(phases):
 def _cost(counts, steps, holds):
     """Compare equal output counts, including the smaller draining batches."""
     remaining = [steps if count else 0 for count in counts]
-    pos = list(range(4))
+    pos = list(range(_PERIOD))
     cost = 0.
     for t in range(steps + len(holds)):
         wait = holds[t] if t < len(holds) else ()
-        active = [p for p in range(4) if remaining[p] and p not in wait]
+        active = [p for p in range(_PERIOD) if remaining[p] and p not in wait]
         text = sum(counts[p] for p in active)
-        concept = sum(counts[p] for p in active if pos[p] == 3)
+        concept = sum(counts[p] for p in active if pos[p] == _PERIOD - 1)
         # One text backbone launch per nonempty step, one Predictor per occupied
         # concept step. Row-linear terms cancel when each row emits equal work.
         if text:
             # H200 BF16 B1..32: text-only body 3.1..3.7 ms; starting the
             # Predictor added 3.1..3.6 ms. Discount its gain to include the LM head.
-            cost += 1.0 + 0.85 * bool(concept)
+            cost += 1.0 + _PREDICTOR_COST * bool(concept)
         for p in active:
             remaining[p] -= 1
-            pos[p] = (pos[p] + 1) % 4
+            pos[p] = (pos[p] + 1) % _PERIOD
     return cost
 
 
 @lru_cache(maxsize=256)
-def choose_transition(counts, steps):
+def choose_transition(counts, steps, target_phase=None):
     phases = tuple(p for p, count in enumerate(counts) if count)
     if len(phases) < 2:
         return ()
@@ -47,9 +57,11 @@ def choose_transition(counts, steps):
     best = (baseline, 0, 0)
     selected = ()
     for holds in _transitions(phases):
+        if target_phase is not None and any(target_phase in mask for mask in holds):
+            continue
         deferred = sum(counts[p] for row in holds for p in row)
         # Reindex and restore on each transition. A tie keeps the full batch.
-        estimate = _cost(counts, steps, holds) + .25 * len(holds)
+        estimate = _cost(counts, steps, holds) + _REINDEX_COST * len(holds)
         score = (round(estimate, 6), deferred, len(holds))
         if score < best:
             best, selected = score, holds
@@ -66,19 +78,22 @@ class DecodePhasePolicy:
 
     def reset(self):
         self.positions = {}
-        self.held_before = set()
+        self.target_phase = None
         self.cohort = None
         self.plan = []
         self.bypasses = {}
 
     def after_dispatch(self, rows, inputs):
+        dec = len(rows) if inputs is None else getattr(inputs, 'num_decode_requests', 0)
+        # A mixed step advances the resident requests too. A pure prefill does not.
+        if dec and self.target_phase is not None:
+            self.target_phase = (self.target_phase + 1) % _PERIOD
         if inputs is None:
             for s in rows:
                 self.positions[s.seq_id] += 1
             return
         self.plan.clear()
         self.cohort = None
-        dec = getattr(inputs, 'num_decode_requests', 0)
         for s in rows[:dec]:
             self.positions[s.seq_id] += 1
         info = inputs.sequence_info
@@ -88,7 +103,10 @@ class DecodePhasePolicy:
 
     def forget_finished(self, live):
         self.positions = {k: v for k, v in self.positions.items() if k in live}
-        self.held_before.intersection_update(live)
+        if not self.positions:
+            self.target_phase = None
+            self.cohort = None
+            self.plan.clear()
 
     def held_rows(self, rows, has_waiters=False):
         if (not self.allow_alignment or has_waiters or len(rows) < 2
@@ -102,23 +120,31 @@ class DecodePhasePolicy:
             self.plan.clear()
             if not ids.issubset(self.positions):
                 return ()
-            groups = [[] for _ in range(4)]
+            groups = [[] for _ in range(_PERIOD)]
             for s in rows:
-                groups[self.positions[s.seq_id] % 4].append(s.seq_id)
+                groups[self.positions[s.seq_id] % _PERIOD].append(s.seq_id)
             # A capped horizon avoids assuming every request reaches max_new_tokens.
-            steps = min(16, min(s.sampling_param.max_new_tokens - s.num_new_tokens for s in rows))
-            if steps < 4:
+            remaining = min(s.sampling_param.max_new_tokens - s.num_new_tokens - getattr(s, 'output_pending', False)
+                            for s in rows)
+            steps = min(_MAX_LOOKAHEAD, remaining)
+            if steps < _PERIOD:
                 return ()
-            masks = choose_transition(tuple(map(len, groups)), steps)
-            plan = [frozenset(k for p in mask for k in groups[p]) for mask in masks]
-            if any(held & self.held_before for held in plan):
+            # Keep aligned rows moving across admissions. Each hold reduces
+            # (row_phase - target_phase) % _PERIOD by one, bounding the total wait
+            # at three steps even if a new prefill interrupts every transition.
+            if self.target_phase is not None:
+                while not groups[self.target_phase]:
+                    self.target_phase = (self.target_phase + 1) % _PERIOD
+            masks = choose_transition(tuple(map(len, groups)), steps, self.target_phase)
+            if not masks:
                 return ()
-            self.plan = plan
+            if self.target_phase is None:
+                delayed = {p for mask in masks for p in mask}
+                self.target_phase = next(p for p, group in enumerate(groups) if group and p not in delayed)
+            self.plan = [frozenset(k for p in mask for k in groups[p]) for mask in masks]
         if not self.plan:
             return ()
-        held = self.plan.pop(0)
-        self.held_before.update(held)
-        return held
+        return self.plan.pop(0)
 
     def order_prefill(self, waiting, slots, budget, reorderer, mixed, turn_policy):
         """Preserve the original priority lanes and serve repeatedly bypassed
@@ -153,19 +179,19 @@ class DecodePhasePolicy:
             return chosen
 
         regular = preview(prefix)
-        resident = {(h + int(mixed)) % 4 for h in self.positions.values()}
-        phases = {s.seq_id: s.num_valid_ids % 4 for s in prefix}
+        resident = {(h + int(mixed)) % _PERIOD for h in self.positions.values()}
+        phases = {s.seq_id: s.num_valid_ids % _PERIOD for s in prefix}
 
         def score(rows):
             return len(resident.union(phases[s.seq_id] for s in rows))
 
         best = score(regular)
-        if best <= 1 or len(resident) == 4:
+        if best <= 1 or len(resident) == _PERIOD:
             return waiting
         urgent = {k for k in phases if self.bypasses.get(k, 0) >= 3}
         chosen = None
         must_serve = urgent.intersection(s.seq_id for s in regular)
-        for target in range(4):
+        for target in range(_PERIOD):
             order = sorted(prefix, key=lambda s: (s.seq_id not in urgent, phases[s.seq_id] != target))
             selected = preview(order)
             if (len(selected) != len(regular) or score(selected) >= best
