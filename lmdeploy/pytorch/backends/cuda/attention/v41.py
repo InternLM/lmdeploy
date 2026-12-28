@@ -40,7 +40,8 @@ except ImportError:
     tl = None
     _HAS_TRITON = False
 
-from lmdeploy.pytorch.backends.attention import V4AttentionMetadata
+from lmdeploy.pytorch.backends.attention import V41AttentionImpl
+from lmdeploy.pytorch.backends.attention import V41AttentionMetadata as BaseV41AttentionMetadata
 from lmdeploy.pytorch.backends.cuda.attention.v4 import (
     _V4DecodeCompressMeta,
     _V4DecodeWindowMeta,
@@ -60,7 +61,11 @@ from lmdeploy.pytorch.consts import (
     V41_WINDOW_KV_CACHE_NAME,
     V41_WINDOW_SIZE,
 )
-from lmdeploy.pytorch.kernels.cuda.v4_pack_window import pack_prefill_swa_fp8
+from lmdeploy.pytorch.kernels.cuda.v4_pack_window import (
+    copy_ring_to_replica_fp8,
+    pack_prefill_swa_fp8,
+    pack_window_tokens_fp8,
+)
 from lmdeploy.pytorch.kernels.cuda.v4_sparse_indices import (
     build_decode_compressed_sparse_indices,
     build_decode_prefix_compressed_sparse_indices,
@@ -82,7 +87,11 @@ from lmdeploy.pytorch.kernels.cuda.v41_sparse_mla_cute import (
     v41_sparse_mla_cute,
     warmup_v41_sparse_mla_cute,
 )
-from lmdeploy.pytorch.kernels.cuda.v41_spec_rollback import copy_window_ring_to_scratch_fp8
+from lmdeploy.pytorch.kernels.cuda.v41_spec_rollback import (
+    begin_v41_spec_transaction,
+    commit_v41_spec_state,
+    copy_window_ring_to_scratch_fp8,
+)
 
 
 def _unpadded_mla_env_mode() -> str:
@@ -140,33 +149,27 @@ class _V41PrefillSwaMeta:
 
 
 @dataclass
-class V41AttentionMetadata(V4AttentionMetadata):
+class V41AttentionMetadata(BaseV41AttentionMetadata):
     """Step-level DeepSeek-V4.1 attention metadata shared across all layers."""
 
     decode_window: _V4DecodeWindowMeta | None = None
-    decode_window_topk_length_cute: torch.Tensor | None = None
     decode_verify: _V41DecodeVerifyMeta | None = None
     prefill_window: _V4PrefillWindowMeta | None = None
     prefill_shared: _V4PrefillSharedMeta | None = None
     prefill_swa: _V41PrefillSwaMeta | None = None
-    prefill_swa_fp8_buf: torch.Tensor | None = None
     prefill_index_k_cache: dict[
         tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
     ] = field(default_factory=dict)
     ratio_meta: dict[int, _V4RatioMeta] = field(default_factory=dict)
-    kv_floor: torch.Tensor | None = None
-    write_floor: torch.Tensor | None = None
-    sum_q_seqlen: int | None = None
-    decode_ones: torch.Tensor | None = None
-    decode_zeros: torch.Tensor | None = None
     decode_comp_cache: dict[
         tuple[int, int],
         tuple[V4IndexerOutput, torch.Tensor, torch.Tensor | None, torch.Tensor | None],
     ] = field(default_factory=dict)
-    flash_mla_sched_cache: dict[tuple[int, ...], object] = field(default_factory=dict)
-    ring_storage_capacity: int | None = None
-    bidirectional: bool = False
     window_snapshot_fn: Callable[[torch.Tensor, torch.Tensor, V41AttentionMetadata], None] | None = None
+
+    @staticmethod
+    def paged_prefill_enabled(*args, **kwargs):
+        return V41AttentionRunner.paged_prefill_enabled(*args, **kwargs)
 
     @property
     def is_single_decode(self) -> bool:
@@ -963,8 +966,6 @@ class V41AttentionRunner:
     @property
     def _pack_window_fp8(self):
         if self._pack_window_fp8_fn is None:
-            from lmdeploy.pytorch.kernels.cuda.v4_pack_window import pack_window_tokens_fp8
-
             self._pack_window_fp8_fn = pack_window_tokens_fp8
         return self._pack_window_fp8_fn
 
@@ -1772,7 +1773,6 @@ def warmup_v41_attn_kernels(
             )
             from lmdeploy.pytorch.kernels.cuda.v4_compressor import fill_compressed_kv
             from lmdeploy.pytorch.kernels.cuda.v4_flatten_kv import flatten_v4_kv
-            from lmdeploy.pytorch.kernels.cuda.v4_pack_window import pack_window_tokens_fp8
             from lmdeploy.pytorch.kernels.cuda.v41_compressor import c2_compress_and_update_state
             from lmdeploy.pytorch.kernels.cuda.v41_indexer import (
                 _fill_prefix_topk_kernel,
@@ -1784,10 +1784,6 @@ def warmup_v41_attn_kernels(
                 candidate_fp8_paged_mqa_logits,
                 r2_fp8_paged_mqa_logits,
                 sm90_wgmma_mqa_supported,
-            )
-            from lmdeploy.pytorch.kernels.cuda.v41_spec_rollback import (
-                begin_v41_spec_transaction,
-                commit_v41_spec_state,
             )
 
             h0 = heads[0] if isinstance(heads, (tuple, list)) else int(heads)
@@ -1963,3 +1959,19 @@ def warmup_v41_attn_kernels(
         except Exception:
             pass
         torch.cuda.synchronize(dev)
+
+
+class CudaV41AttentionImpl(V41AttentionRunner, V41AttentionImpl):
+    """Use the runner directly, retaining its dispatch and per-layer kernel caches."""
+
+    pack_window_tokens_fp8 = staticmethod(pack_window_tokens_fp8)
+    copy_ring_to_replica_fp8 = staticmethod(copy_ring_to_replica_fp8)
+    begin_spec_transaction = staticmethod(begin_v41_spec_transaction)
+    commit_spec_state = staticmethod(commit_v41_spec_state)
+
+    def warmup_attention(self, device, head_dim, num_local_heads):
+        warmup_v41_attn_kernels(device, heads=(num_local_heads,), window_size=self.window_size,
+                                block_size=V41_BLOCK_SIZE)
+
+    def supports_spec_transaction(self, state_offsets):
+        return state_offsets.is_cuda

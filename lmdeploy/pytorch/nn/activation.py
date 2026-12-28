@@ -10,10 +10,10 @@ from ..backends.activation import GeluAndMulBuildSpec, SiluAndMulBuildSpec
 class SiluAndMul(nn.Module):
     """Silu and elementwise multiple."""
 
-    def __init__(self, inplace: bool = True):
+    def __init__(self, inplace: bool = True, swiglu_limit: float | None = None):
         super().__init__()
         self.impl = get_backend().build_op(
-            SiluAndMulBuildSpec(inplace=inplace),
+            SiluAndMulBuildSpec(inplace=inplace, swiglu_limit=swiglu_limit),
             enable_deterministic=get_build_model_context().enable_deterministic,
         )
 

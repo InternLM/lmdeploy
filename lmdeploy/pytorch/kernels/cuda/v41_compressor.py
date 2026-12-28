@@ -389,3 +389,118 @@ def c2_compress_and_update_state(
         num_warps=2,
     )
     return out
+
+
+@triton.jit(do_not_specialize=['stride_kv_t', 'stride_sc_t', 'stride_st_s'])
+def _v41_c2_internal_save_kernel(
+    kv_ptr,
+    score_ptr,
+    state_ptr,
+    dst_slots_ptr,
+    save_offsets_ptr,
+    cu_q_seqlens_ptr,
+    start_pos_ptr,
+    stride_kv_t,
+    stride_kv_d: tl.constexpr,
+    stride_sc_t,
+    stride_sc_d: tl.constexpr,
+    stride_st_s,
+    stride_st_k: tl.constexpr,
+    stride_st_r: tl.constexpr,
+    stride_st_d: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Export exact ratio-2 parity state at ``start_pos + save_off`` into ``dst_slot``."""
+    d_tile = tl.program_id(0)
+    b = tl.program_id(1)
+    dst = tl.load(dst_slots_ptr + b).to(tl.int64)
+    save_off = tl.load(save_offsets_ptr + b).to(tl.int64)
+    if dst < 0 or save_off <= 0:
+        return
+    seq_start = tl.load(cu_q_seqlens_ptr + b).to(tl.int64)
+    sp = tl.load(start_pos_ptr + b).to(tl.int64)
+    last_abs = sp + save_off - 1
+    if last_abs < 0:
+        return
+    offs_d = d_tile * BLOCK_D + tl.arange(0, BLOCK_D)
+    mask_d = offs_d < D
+    st_base = state_ptr + dst * stride_st_s + offs_d * stride_st_d
+    last_tok = seq_start + save_off - 1
+    last_slot = last_abs & 1
+    last_kv = tl.load(kv_ptr + last_tok * stride_kv_t + offs_d * stride_kv_d, mask=mask_d, other=0.0).to(
+        tl.float32
+    )
+    last_sc = tl.load(score_ptr + last_tok * stride_sc_t + offs_d * stride_sc_d, mask=mask_d, other=0.0).to(
+        tl.float32
+    )
+    tl.store(st_base + last_slot * stride_st_r, last_kv, mask=mask_d)
+    tl.store(st_base + stride_st_k + last_slot * stride_st_r, last_sc, mask=mask_d)
+    if save_off >= 2:
+        prev_tok = last_tok - 1
+        prev_slot = 1 - last_slot
+        prev_kv = tl.load(kv_ptr + prev_tok * stride_kv_t + offs_d * stride_kv_d, mask=mask_d, other=0.0).to(
+            tl.float32
+        )
+        prev_sc = tl.load(score_ptr + prev_tok * stride_sc_t + offs_d * stride_sc_d, mask=mask_d, other=0.0).to(
+            tl.float32
+        )
+        tl.store(st_base + prev_slot * stride_st_r, prev_kv, mask=mask_d)
+        tl.store(st_base + stride_st_k + prev_slot * stride_st_r, prev_sc, mask=mask_d)
+
+
+def _v41_c2_internal_save(
+    kv: torch.Tensor,
+    score: torch.Tensor,
+    state: torch.Tensor,
+    dst_slots: torch.Tensor,
+    save_offsets: torch.Tensor,
+    cu_q_seqlens: torch.Tensor,
+    start_pos: torch.Tensor,
+) -> None:
+    """Write ratio-2 compressor state at internal prefill boundary ``start_pos + save_offsets``."""
+    bsz = dst_slots.numel()
+    if bsz == 0 or kv.size(0) == 0:
+        return
+    dim = kv.size(1)
+    if kv.is_cuda:
+        block_d = 128
+        n_tiles = triton.cdiv(dim, block_d)
+        _v41_c2_internal_save_kernel[(n_tiles, bsz)](
+            kv,
+            score,
+            state,
+            dst_slots.contiguous(),
+            save_offsets.contiguous(),
+            cu_q_seqlens.contiguous(),
+            start_pos.contiguous(),
+            kv.stride(0),
+            kv.stride(1),
+            score.stride(0),
+            score.stride(1),
+            state.stride(0),
+            state.stride(1),
+            state.stride(2),
+            state.stride(3),
+            D=dim,
+            BLOCK_D=block_d,
+        )
+        return
+    for b in range(bsz):
+        dst = int(dst_slots[b].item())
+        save_off = int(save_offsets[b].item())
+        if dst < 0 or save_off <= 0:
+            continue
+        seq_start = int(cu_q_seqlens[b].item())
+        sp = int(start_pos[b].item())
+        last_abs = sp + save_off - 1
+        if last_abs < 0:
+            continue
+        last_tok = seq_start + save_off - 1
+        last_slot = last_abs & 1
+        state[dst, 0, last_slot].copy_(kv[last_tok].float())
+        state[dst, 1, last_slot].copy_(score[last_tok].float())
+        if save_off >= 2:
+            prev_slot = 1 - last_slot
+            state[dst, 0, prev_slot].copy_(kv[last_tok - 1].float())
+            state[dst, 1, prev_slot].copy_(score[last_tok - 1].float())

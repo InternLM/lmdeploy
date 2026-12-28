@@ -19,12 +19,12 @@ import torch
 from safetensors.torch import save_file
 
 from lmdeploy.pytorch import envs
+from lmdeploy.pytorch.backends.default.v41_engram import _dequant_fp8_e8m0_cpu
 from lmdeploy.pytorch.distributed import DistGroup
 from lmdeploy.pytorch.models.deepseek_v41.engram import (
     EngramHasher,
     EngramLayout,
     V41Engram,
-    _dequant_fp8_e8m0_cpu,
     build_compressed_token_map,
     is_prime,
     resolve_engram_placement,
@@ -2423,8 +2423,12 @@ def test_fused_hasher_jagged_history_and_image_spans(monkeypatch):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 @torch.inference_mode()
 def test_engram_fused_post_wkv_matches_deterministic():
+    from lmdeploy.pytorch.backends import get_backend
+    from lmdeploy.pytorch.backends.v41_engram import V41EngramOpsBuildSpec
+
     mod = V41Engram.__new__(V41Engram)
     torch.nn.Module.__init__(mod)
+    mod._ops = get_backend().build_op(V41EngramOpsBuildSpec())
     mod.hc_mult, mod.hidden_size = 4, 5120
     mod.norm_eps, mod.clamp_value = 1e-20, 1e-6
     mod.layout = SimpleNamespace(n_hash_cols=1, head_dim=1)

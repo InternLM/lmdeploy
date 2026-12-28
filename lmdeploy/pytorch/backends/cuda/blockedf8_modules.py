@@ -12,7 +12,7 @@ from lmdeploy.pytorch.envs import blocked_fp8_gemm_backend
 from lmdeploy.pytorch.kernels.cuda.blocked_gemm_fp8 import blocked_gemm_fp8, deep_gemm_fp8, quant_fp8, quant_fp8_tma
 from lmdeploy.utils import get_logger
 
-from ..blockedf8_modules import LinearBlockedF8BuildSpec, LinearBlockedF8Impl
+from ..blockedf8_modules import LinearBlockedF8BuildSpec, LinearBlockedF8Impl, V41GroupedWoAImpl
 from .warmup_manager import WarmupMeta, get_warmup_manager
 
 logger = get_logger('lmdeploy')
@@ -611,3 +611,44 @@ def _build_linear_blocked_f8(
         impl = impl_cls(spec.in_features, spec.out_features, spec.block_size, spec.output_dtype, spec.fp8_dtype)
     impl.set_scale_fmt(spec.scale_fmt)
     return impl
+
+
+class CudaV41GroupedWoAImpl(V41GroupedWoAImpl):
+
+    def __init__(self, num_groups, enable_deterministic=False):
+        self.num_groups = num_groups
+        self.enable_deterministic = enable_deterministic
+        self._kernel = None
+
+    def is_available(self, device=None):
+        if self.enable_deterministic:
+            return False
+        try:
+            from importlib import import_module
+            kernel = import_module('lmdeploy.pytorch.kernels.cuda.v41_mxfp8_gemv')
+        except ImportError:
+            return False
+        self._kernel = kernel
+        fn = getattr(kernel, 'v41_wo_a_fp8_bmm', None)
+        if fn is None:
+            return False
+        self.supports_counters = getattr(fn, '_supports_counters_kwarg', False)
+        return getattr(fn, '_allow_cpu', False) or (
+            torch.cuda.is_available() if device is None else torch.device(device).type == 'cuda')
+
+    def pack_weights(self, weight, scale):
+        pack = getattr(self._kernel, 'pack_wo_a_mxfp8', None)
+        return pack(weight, scale) if pack else (weight, scale)
+
+    def alloc_counters(self, packed_weight):
+        if self.supports_counters and hasattr(self._kernel, 'alloc_wo_a_counters'):
+            return self._kernel.alloc_wo_a_counters(packed_weight)
+
+    def get_max_tokens(self):
+        fn = getattr(self._kernel, 'get_wo_a_fp8_max_tokens', None)
+        return fn(self.num_groups) if fn else getattr(self._kernel, 'V41_WO_A_FP8_MAX_TOKENS', 24)
+
+    def forward_bmm(self, x, weight, scale, output, *, counters=None):
+        if counters is not None:
+            return self._kernel.v41_wo_a_fp8_bmm(x, weight, scale, output, counters=counters)
+        return self._kernel.v41_wo_a_fp8_bmm(x, weight, scale, output)

@@ -1921,8 +1921,6 @@ def test_phase5_a01_decoder_replay_disabled_on_return_ce_loss(monkeypatch) -> No
 def test_phase5_a02_spec_verify_capture_preserves_pending_spec_tx(monkeypatch) -> None:
     import torch
 
-    from lmdeploy.pytorch.models.deepseek_v41 import model as v41_model_mod
-
     model, ctx_mgr, _ = _make_phase5_tiny_v41_model()
     model.update_weights()
 
@@ -1938,7 +1936,7 @@ def test_phase5_a02_spec_verify_capture_preserves_pending_spec_tx(monkeypatch) -
     monkeypatch.setattr(model, 'snapshot_spec_state', lambda *a, **kw: captured_tx)
     monkeypatch.setattr(model.embed, 'forward', lambda *_a, **_kw: (_ for _ in ()).throw(_StopAfterSnap()))
     monkeypatch.setattr(
-        v41_model_mod.V41AttentionMetadata,
+        model._attn_metadata_cls,
         'from_step_context',
         staticmethod(
             lambda *a, **kw: SimpleNamespace(
@@ -1996,8 +1994,6 @@ def test_phase5_a02_spec_verify_capture_preserves_pending_spec_tx(monkeypatch) -
 def test_phase5_a03_a12_a15_lifecycle_materialization_abort_and_megamoe_workspaces(monkeypatch) -> None:
     import torch
 
-    from lmdeploy.pytorch.models.deepseek_v41 import model as v41_model_mod
-
     model, ctx_mgr, _ = _make_phase5_tiny_v41_model()
 
     # A03: Fresh empty-init model starts unmaterialized -> support_cuda_graph False, non-dummy forward raises.
@@ -2030,7 +2026,7 @@ def test_phase5_a03_a12_a15_lifecycle_materialization_abort_and_megamoe_workspac
         assert model.support_cuda_graph(ids, pos, []) is False
 
     monkeypatch.setattr(
-        v41_model_mod.V41AttentionMetadata,
+        model._attn_metadata_cls,
         'from_step_context',
         staticmethod(
             lambda *a, **kw: SimpleNamespace(
@@ -2536,16 +2532,10 @@ def test_phase5_opus_p2_1_tp_disagreement_updates_all_tp_ranks_in_gathered(monke
 def test_phase5_neon_p1_3_hc_shifted_5120_missing_import_graceful_fallback(monkeypatch) -> None:
     import torch
 
-    from lmdeploy.pytorch.models.deepseek_v41 import model as v41_model_mod
+    from lmdeploy.pytorch.backends.cuda import hc_prepost
 
     model, _, _ = _make_phase5_tiny_v41_model()
-    monkeypatch.setattr(v41_model_mod, '_hc_shifted_5120_mod', None)
-    monkeypatch.setattr(v41_model_mod, 'can_use_shifted_mhc_5120', lambda *a, **kw: False)
-    monkeypatch.setattr(v41_model_mod, 'split_hc_fn_bf16x2', None)
-    monkeypatch.setattr(v41_model_mod, 'hc_mixes_prefill', None)
-    monkeypatch.setattr(v41_model_mod, 'l0_hc_mixes', None)
-    monkeypatch.setattr(v41_model_mod, 'presum_hc_fn', None)
-    monkeypatch.setattr(v41_model_mod, 'warmup_shifted_mhc_5120', None)
+    monkeypatch.setattr(hc_prepost, 'shifted', None)
 
     model._refresh_l0_hc_presum()
     assert model._l0_hc_attn_fn_sum is None

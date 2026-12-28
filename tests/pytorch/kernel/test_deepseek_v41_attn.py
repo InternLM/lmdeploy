@@ -1781,6 +1781,8 @@ def test_c2_compress_out_dtype(out_dtype: torch.dtype):
 
 @pytest.mark.parametrize('ratio', [1, 2])
 def test_prefill_index_k_cache_cpu(monkeypatch, ratio):
+    from lmdeploy.pytorch.backends.compressor import V41CompressorBuildSpec
+    from lmdeploy.pytorch.backends.cuda.op_backend import CudaOpsBackend
     from lmdeploy.pytorch.models.deepseek_v41 import model
 
     block_offsets = torch.zeros(1, 1, dtype=torch.int32)
@@ -1821,9 +1823,10 @@ def test_prefill_index_k_cache_cpu(monkeypatch, ratio):
     meta.prefill_index_k_cache[key] = (packed.clone(), *meta.prefill_index_k_cache[key][1:])
     assert torch.equal(first, run()) and len(gathers) == 2
     monkeypatch.setattr(model, '_apply_rotary_single_inplace', lambda *args: None)
-    monkeypatch.setattr(model, 'fill_compressed_kv', lambda *a, **kw: packed.fill_(1))
+    compressor = CudaOpsBackend.build_op(V41CompressorBuildSpec(ratio, 128))
+    monkeypatch.setattr(compressor, 'fill_compressed_kv', lambda *a, **kw: packed.fill_(1))
     layer = SimpleNamespace(wk=torch.clone, k_norm=torch.clone, apply_rotary=None,
-                            head_dim=128, rope_head_dim=64, compress_ratio=ratio)
+                            head_dim=128, rope_head_dim=64, compress_ratio=ratio, _compressor_impl=compressor)
     model.V41Indexer.write_k(layer, q[0], packed, meta, (None, None))
     assert key not in meta.prefill_index_k_cache
     assert run()[0, 0] == 0 and len(gathers) == 3

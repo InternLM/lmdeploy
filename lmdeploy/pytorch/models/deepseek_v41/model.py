@@ -1,8 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from __future__ import annotations
 
-import importlib
-import inspect
 import os
 import re
 from collections.abc import Iterable, Mapping
@@ -17,10 +15,15 @@ import torch.nn.functional as F
 from torch import nn
 
 from lmdeploy.pytorch import envs
-from lmdeploy.pytorch.backends.cuda.attention import v41 as _v41_attn_mod
-from lmdeploy.pytorch.backends.cuda.attention.v41 import V41AttentionMetadata, V41AttentionRunner
-from lmdeploy.pytorch.backends.cuda.v4_compressor import _get_v4_packed_index_cache_views
+from lmdeploy.pytorch.backends import get_backend
+from lmdeploy.pytorch.backends.attention import V41AttentionBuildSpec, V41AttentionMetadata
+from lmdeploy.pytorch.backends.blockedf8_modules import V41GroupedWoABuildSpec
+from lmdeploy.pytorch.backends.compressor import V41CompressorBuildSpec
+from lmdeploy.pytorch.backends.hc_prepost import HCPrePostBuildSpec, HCPrePostImpl
+from lmdeploy.pytorch.backends.indexer import V41IndexerBuildSpec
+from lmdeploy.pytorch.backends.moe_router import RouterNoauxTCBuildSpec
 from lmdeploy.pytorch.backends.rotary_embedding import RopeType, YarnParameters
+from lmdeploy.pytorch.backends.v41_engram import V41EngramOpsBuildSpec
 from lmdeploy.pytorch.config import TPMode
 from lmdeploy.pytorch.configurations.deepseek_v41 import (
     get_v41_compress_ratios,
@@ -46,19 +49,8 @@ from lmdeploy.pytorch.consts import (
 from lmdeploy.pytorch.distributed import get_dcp_world_rank, get_dist_manager, get_ep_world_rank, get_tp_world_rank
 from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheBinding, BlockCacheRequest, BlockCacheRequestContext
 from lmdeploy.pytorch.engine.input_process import BaseModelInputProcessor, PreprocessInputResult
-from lmdeploy.pytorch.kernels.cuda import v41_indexer as _v41_indexer_mod
-from lmdeploy.pytorch.kernels.cuda import v41_router as _v41_router_mod
-from lmdeploy.pytorch.kernels.cuda.v4_compressor import fill_compressed_kv
-from lmdeploy.pytorch.kernels.cuda.v41_compressor import c2_compress_and_update_state
-from lmdeploy.pytorch.kernels.cuda.v41_indexer import V41IndexerRunner
-from lmdeploy.pytorch.kernels.cuda.v41_router import (
-    V41_ROUTER_MAX_EXPERTS,
-    V41_ROUTER_MAX_TOPK,
-    v41_fused_router,
-    v41_swiglu_clamp,
-)
 from lmdeploy.pytorch.model_inputs import DPMeta, StepContext, StepContextManager
-from lmdeploy.pytorch.models.deepseek_v4 import DeepseekV4BMM, V4Caches, _load_vector_shard, _v4_swiglu_impl
+from lmdeploy.pytorch.models.deepseek_v4 import DeepseekV4BMM, V4Caches, _load_vector_shard
 from lmdeploy.pytorch.models.patch import get_build_model_context
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta, CudaGraphMixin
 from lmdeploy.pytorch.models.utils.model import DeployModelMixinV1, build_embedding
@@ -94,32 +86,6 @@ from .vision import (
     expected_vl_weight_names,
 )
 
-try:
-    from lmdeploy.pytorch.kernels.cuda.dsv4 import hc_shifted_5120 as _hc_shifted_5120_mod
-    from lmdeploy.pytorch.kernels.cuda.dsv4.hc_shifted_5120 import (
-        SHIFTED_MHC_5120_MAX_TOKENS,
-        can_use_shifted_mhc_5120,
-        hc_mixes_prefill,
-        l0_hc_mixes,
-        presum_hc_fn,
-        shifted_mhc_post_proj_norm,
-        split_hc_fn_bf16x2,
-        warmup_shifted_mhc_5120,
-    )
-except ImportError:
-    _hc_shifted_5120_mod = None
-    SHIFTED_MHC_5120_MAX_TOKENS = 48
-
-    def can_use_shifted_mhc_5120(*_args: Any, **_kwargs: Any) -> bool:
-        return False
-
-    hc_mixes_prefill = None
-    l0_hc_mixes = None
-    presum_hc_fn = None
-    shifted_mhc_post_proj_norm = None
-    split_hc_fn_bf16x2 = None
-    warmup_shifted_mhc_5120 = None
-
 logger = get_logger('lmdeploy')
 
 _LAYER_PREFIX_RE = re.compile(r'^layers\.(\d+)\.')
@@ -148,129 +114,6 @@ _V41_REPLAY_KV_BUCKETS = (512, 2048, 4096, 8704, 16384, 32767, 33280, 65536)
 _V41_FLASHINFER_MAX_TOKEN_NUM = 2048
 _V41_WINDOW_VAL_BYTES = V4_FLASHMLA_D_NOPE + 2 * V4_FLASHMLA_D_ROPE  # 576 bytes/token
 _V41_WINDOW_SCALE_BYTES = V4_PACKED_TOKEN_DIM - _V41_WINDOW_VAL_BYTES  # 8 bytes/token
-
-try:
-    import triton
-    import triton.language as tl
-except ImportError:  # pragma: no cover
-    triton = None
-    tl = None
-
-if triton is not None:
-
-    @triton.jit(do_not_specialize=['stride_kv_t', 'stride_sc_t', 'stride_st_s'])
-    def _v41_c2_internal_save_kernel(
-        kv_ptr,
-        score_ptr,
-        state_ptr,
-        dst_slots_ptr,
-        save_offsets_ptr,
-        cu_q_seqlens_ptr,
-        start_pos_ptr,
-        stride_kv_t,
-        stride_kv_d: tl.constexpr,
-        stride_sc_t,
-        stride_sc_d: tl.constexpr,
-        stride_st_s,
-        stride_st_k: tl.constexpr,
-        stride_st_r: tl.constexpr,
-        stride_st_d: tl.constexpr,
-        D: tl.constexpr,
-        BLOCK_D: tl.constexpr,
-    ):
-        """Export exact ratio-2 parity state at ``start_pos + save_off`` into ``dst_slot``."""
-        d_tile = tl.program_id(0)
-        b = tl.program_id(1)
-        dst = tl.load(dst_slots_ptr + b).to(tl.int64)
-        save_off = tl.load(save_offsets_ptr + b).to(tl.int64)
-        if dst < 0 or save_off <= 0:
-            return
-        seq_start = tl.load(cu_q_seqlens_ptr + b).to(tl.int64)
-        sp = tl.load(start_pos_ptr + b).to(tl.int64)
-        last_abs = sp + save_off - 1
-        if last_abs < 0:
-            return
-        offs_d = d_tile * BLOCK_D + tl.arange(0, BLOCK_D)
-        mask_d = offs_d < D
-        st_base = state_ptr + dst * stride_st_s + offs_d * stride_st_d
-        last_tok = seq_start + save_off - 1
-        last_slot = last_abs & 1
-        last_kv = tl.load(kv_ptr + last_tok * stride_kv_t + offs_d * stride_kv_d, mask=mask_d, other=0.0).to(
-            tl.float32
-        )
-        last_sc = tl.load(score_ptr + last_tok * stride_sc_t + offs_d * stride_sc_d, mask=mask_d, other=0.0).to(
-            tl.float32
-        )
-        tl.store(st_base + last_slot * stride_st_r, last_kv, mask=mask_d)
-        tl.store(st_base + stride_st_k + last_slot * stride_st_r, last_sc, mask=mask_d)
-        if save_off >= 2:
-            prev_tok = last_tok - 1
-            prev_slot = 1 - last_slot
-            prev_kv = tl.load(kv_ptr + prev_tok * stride_kv_t + offs_d * stride_kv_d, mask=mask_d, other=0.0).to(
-                tl.float32
-            )
-            prev_sc = tl.load(score_ptr + prev_tok * stride_sc_t + offs_d * stride_sc_d, mask=mask_d, other=0.0).to(
-                tl.float32
-            )
-            tl.store(st_base + prev_slot * stride_st_r, prev_kv, mask=mask_d)
-            tl.store(st_base + stride_st_k + prev_slot * stride_st_r, prev_sc, mask=mask_d)
-
-
-def _v41_c2_internal_save(
-    kv: torch.Tensor,
-    score: torch.Tensor,
-    state: torch.Tensor,
-    dst_slots: torch.Tensor,
-    save_offsets: torch.Tensor,
-    cu_q_seqlens: torch.Tensor,
-    start_pos: torch.Tensor,
-) -> None:
-    """Write ratio-2 compressor state at internal prefill boundary ``start_pos + save_offsets``."""
-    bsz = dst_slots.numel()
-    if bsz == 0 or kv.size(0) == 0:
-        return
-    dim = kv.size(1)
-    if kv.is_cuda and triton is not None:
-        block_d = 128
-        n_tiles = triton.cdiv(dim, block_d)
-        _v41_c2_internal_save_kernel[(n_tiles, bsz)](
-            kv,
-            score,
-            state,
-            dst_slots.contiguous(),
-            save_offsets.contiguous(),
-            cu_q_seqlens.contiguous(),
-            start_pos.contiguous(),
-            kv.stride(0),
-            kv.stride(1),
-            score.stride(0),
-            score.stride(1),
-            state.stride(0),
-            state.stride(1),
-            state.stride(2),
-            state.stride(3),
-            D=dim,
-            BLOCK_D=block_d,
-        )
-        return
-    for b in range(bsz):
-        dst = int(dst_slots[b].item())
-        save_off = int(save_offsets[b].item())
-        if dst < 0 or save_off <= 0:
-            continue
-        seq_start = int(cu_q_seqlens[b].item())
-        sp = int(start_pos[b].item())
-        last_abs = sp + save_off - 1
-        if last_abs < 0:
-            continue
-        last_tok = seq_start + save_off - 1
-        last_slot = last_abs & 1
-        state[dst, 0, last_slot].copy_(kv[last_tok].float())
-        state[dst, 1, last_slot].copy_(score[last_tok].float())
-        if save_off >= 2:
-            prev_slot = 1 - last_slot
-            state[dst, 0, prev_slot].copy_(kv[last_tok - 1].float())
-            state[dst, 1, prev_slot].copy_(score[last_tok - 1].float())
 
 
 def _build_internal_window_save(
@@ -331,19 +174,6 @@ def _apply_rotary_single_inplace(
             apply_rotary(x_3d, dummy_k, cos, sin, inplace=True, complex_mode=True)
             return
     apply_rotary.forward_single(x, cos, sin, inplace=True, complex_mode=True)
-
-
-# Stack 1B accepts a host token count. Keep compatibility with the pre-merge backend.
-_REPLAY_HAS_SUM_Q = 'sum_q_seqlen' in inspect.signature(V41AttentionMetadata.build_replay).parameters
-
-
-def _build_tail_meta(meta, kept, floor, slots, window, max_q, total, uncompressed):
-    if getattr(meta, 'kv_floor', None) is not None:
-        floor = torch.maximum(floor, meta.kv_floor)
-    kwargs = {'sum_q_seqlen': total} if _REPLAY_HAS_SUM_Q else {}
-    return V41AttentionMetadata.build_replay(
-        meta, kept, floor, slots, window_size=window, max_q_seqlen=max_q,
-        sum_uncompressed_kv=uncompressed, **kwargs)
 
 
 def _has_lora(context, *modules):
@@ -653,6 +483,7 @@ class V41Compressor(nn.Module):
         compress_ratio: int,
         dtype: torch.dtype,
         device: torch.device | str | None,
+        hc_impl: HCPrePostImpl | None = None,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -661,6 +492,11 @@ class V41Compressor(nn.Module):
         r2_sources = tuple(lid for lid in args.kv_source_layer_ids if args.compress_ratios[lid] == 2)
         self._r2_layer_idx: int = r2_sources.index(layer_id) if layer_id in r2_sources else -1
         self.enable_deterministic = get_build_model_context().enable_deterministic
+        self._hc_impl = hc_impl or get_backend().build_op(
+            HCPrePostBuildSpec(args.hc_mult, args.hc_sinkhorn_iters, args.hc_eps),
+            enable_deterministic=self.enable_deterministic)
+        self.impl = get_backend().build_op(
+            V41CompressorBuildSpec(compress_ratio, args.head_dim), enable_deterministic=self.enable_deterministic)
         self.norm = RMSNorm(args.head_dim, args.norm_eps, dtype=dtype, device=device)
         self.register_buffer('_wkv_hi', None, persistent=False)
         self.register_buffer('_wkv_lo', None, persistent=False)
@@ -698,15 +534,15 @@ class V41Compressor(nn.Module):
         if (
             self.compress_ratio != 2
             or self.enable_deterministic
-            or split_hc_fn_bf16x2 is None
+            or not self._hc_impl.supports_shifted_mhc_prefill_fusion()
             or self.wkv.weight.device.type != 'cuda'
             or not self._ensure_router_gemm(self.wkv.weight.device)
         ):
             self._wkv_hi = self._wkv_lo = self._wgate_hi = self._wgate_lo = None
             return
         assert self.wgate is not None
-        wkv_hi, wkv_lo = split_hc_fn_bf16x2(self.wkv.weight.detach())
-        wgate_hi, wgate_lo = split_hc_fn_bf16x2(self.wgate.weight.detach())
+        wkv_hi, wkv_lo = self._hc_impl.split_hc_fn_bf16x2(self.wkv.weight.detach())
+        wgate_hi, wgate_lo = self._hc_impl.split_hc_fn_bf16x2(self.wgate.weight.detach())
         self._wkv_hi = wkv_hi
         self._wkv_lo = wkv_lo if bool(wkv_lo.any().item()) else None
         self._wgate_hi = wgate_hi
@@ -732,7 +568,7 @@ class V41Compressor(nn.Module):
             and x.dtype == torch.bfloat16
             and x.numel() > 0
             and self._wkv_hi.device == x.device
-            and self._ensure_router_gemm(x.device)
+            and self._can_use_router_gemm
             and self.router_gemm is not None
         ):
             x_2d = x.reshape(-1, x.size(-1))
@@ -754,16 +590,16 @@ class V41Compressor(nn.Module):
             else None
         )
         if rollback_cap is not None:
-            pooled = c2_compress_and_update_state(kv, score, state, slot, v41_meta, rollback_capture=rollback_cap)
+            pooled = self.impl.compress_r2(kv, score, state, slot, v41_meta, rollback_capture=rollback_cap)
         else:
-            pooled = c2_compress_and_update_state(kv, score, state, slot, v41_meta)
+            pooled = self.impl.compress_r2(kv, score, state, slot, v41_meta)
         if (
             shared_state is not None
             and shared_state.internal_save_dst_slots is not None
             and shared_state.internal_save_offsets is not None
             and not v41_meta.is_decoding
         ):
-            _v41_c2_internal_save(
+            self.impl.save_c2_internal_state(
                 kv,
                 score,
                 state,
@@ -831,7 +667,9 @@ class V41Indexer(nn.Module):
             self.wk = None
             self.k_norm = None
 
-        self.runner = V41IndexerRunner(
+        backend = get_backend()
+        self._compressor_impl = backend.build_op(V41CompressorBuildSpec(compress_ratio, self.head_dim))
+        self.runner = backend.build_op(V41IndexerBuildSpec(
             index_topk=args.index_topk,
             compress_ratio=compress_ratio,
             num_heads=self.n_heads,
@@ -841,7 +679,7 @@ class V41Indexer(nn.Module):
             candidate_topk_blocks=args.candidate_topk_blocks,
             candidate_block_size=args.candidate_block_size,
             deterministic=get_build_model_context().enable_deterministic,
-        )
+        ))
         self.apply_rotary = ApplyRotaryEmb(enable_fp32_compute=True)
 
     def write_k(
@@ -858,11 +696,11 @@ class V41Indexer(nn.Module):
         k = self.k_norm(self.wk(latent))
         k_rope = k[..., -rd:].unsqueeze(1)
         _apply_rotary_single_inplace(self.apply_rotary, k_rope, cos_c, sin_c)
-        k_values, k_scales = _get_v4_packed_index_cache_views(index_k_cache, self.head_dim)
+        k_values, k_scales = self._compressor_impl.get_packed_index_cache_views(index_k_cache, self.head_dim)
         cache = getattr(v41_meta, 'prefill_index_k_cache', None)
         if cache is not None:
             cache.pop((id(index_k_cache), self.compress_ratio), None)
-        fill_compressed_kv(
+        self._compressor_impl.fill_compressed_kv(
             k,
             k_values,
             v41_meta.cu_q_seqlens,
@@ -936,6 +774,9 @@ class V41GroupedWoA(DeepseekV4BMM):
     ):
         super().__init__(batch, in_features, out_features, dtype=dtype, device=device)
         self.enable_deterministic: bool = get_build_model_context().enable_deterministic
+        self._mxfp8_impl = get_backend().build_op(
+            V41GroupedWoABuildSpec(self.batch, in_features, out_features, dtype),
+            enable_deterministic=self.enable_deterministic)
         self.register_buffer('_fp8_weight', None, persistent=False)
         self.register_buffer('_fp8_scale', None, persistent=False)
         self._fp8_block_size: tuple[int, int] | None = None
@@ -1028,50 +869,27 @@ class V41GroupedWoA(DeepseekV4BMM):
         ):
             self._clear_packed_fp8()
             return
-        try:
-            v41_mxfp8_gemv = importlib.import_module('lmdeploy.pytorch.kernels.cuda.v41_mxfp8_gemv')
-        except ImportError:
+        impl = self._mxfp8_impl
+        if not impl.is_available(self._fp8_weight.device):
             self._clear_packed_fp8()
             return
-
-        bmm_fn = getattr(v41_mxfp8_gemv, 'v41_wo_a_fp8_bmm', None)
-        pack_fn = getattr(v41_mxfp8_gemv, 'pack_wo_a_mxfp8', None)
-        if bmm_fn is None:
+        packed = impl.pack_weights(self._fp8_weight, self._fp8_scale)
+        if packed is None:
             self._clear_packed_fp8()
             return
-        if self._fp8_weight.device.type != 'cuda' and not getattr(bmm_fn, '_allow_cpu', False):
-            self._clear_packed_fp8()
-            return
-
-        meta = None
-        if pack_fn is not None:
-            packed = pack_fn(self._fp8_weight, self._fp8_scale)
-            if packed is None:
-                self._clear_packed_fp8()
-                return
-            if len(packed) == 2:
-                pw, ps = packed
-            elif len(packed) == 3:
-                pw, ps, meta = packed
-            else:
-                raise ValueError(f'pack_wo_a_mxfp8 must return 2 or 3 items, got {len(packed)}.')
-        else:
-            pw, ps = self._fp8_weight, self._fp8_scale
+        if len(packed) not in (2, 3):
+            raise ValueError(f'pack_wo_a_mxfp8 must return 2 or 3 items, got {len(packed)}.')
+        pw, ps = packed[:2]
+        meta = packed[2] if len(packed) == 3 else None
 
         target_dev = self._fp8_weight.device
         self._packed_fp8_weight = self._copy_or_replace(self._packed_fp8_weight, pw, target_dev)
         self._packed_fp8_scale = self._copy_or_replace(self._packed_fp8_scale, ps, target_dev)
         self._packed_fp8_meta = meta
-        self._fp8_kernel_fn = bmm_fn
-        max_fn = getattr(v41_mxfp8_gemv, 'get_wo_a_fp8_max_tokens', None)
-        if callable(max_fn):
-            self._fp8_max_tokens = int(max_fn(self.batch))
-        else:
-            self._fp8_max_tokens = int(
-                getattr(v41_mxfp8_gemv, 'V41_WO_A_FP8_MAX_TOKENS', _V41_WO_A_FP8_DEFAULT_MAX_TOKENS))
-        alloc = getattr(v41_mxfp8_gemv, 'alloc_wo_a_counters', None)
+        self._fp8_kernel_fn = impl.forward_bmm
+        self._fp8_max_tokens = impl.get_max_tokens()
         packed_w = self._packed_fp8_weight
-        if getattr(bmm_fn, '_supports_counters_kwarg', False) and packed_w.is_cuda and callable(alloc):
+        if packed_w.is_cuda:
             # One ticket per packed output tile across the local groups.
             size = packed_w.size(0) * packed_w.size(1) if packed_w.ndim == 4 else packed_w.size(0)
             shape = (size,)
@@ -1081,7 +899,7 @@ class V41GroupedWoA(DeepseekV4BMM):
                         and counters.device == packed_w.device and not counters.is_inference()):
                     counters.zero_()
                 else:
-                    self._fp8_counters = alloc(packed_w)
+                    self._fp8_counters = impl.alloc_counters(packed_w)
         else:
             self._fp8_counters = None
 
@@ -1118,13 +936,9 @@ class V41GroupedWoA(DeepseekV4BMM):
             and x.dtype == torch.bfloat16
             and 0 < x.size(0) <= self._fp8_max_tokens
             and self._packed_fp8_weight.device == x.device
-            and (x.is_cuda or getattr(self._fp8_kernel_fn, '_allow_cpu', False))
         ):
-            if self._fp8_counters is not None and getattr(self._fp8_kernel_fn, '_supports_counters_kwarg', False):
-                res = self._fp8_kernel_fn(x, self._packed_fp8_weight, self._packed_fp8_scale, output,
-                                          counters=self._fp8_counters)
-            else:
-                res = self._fp8_kernel_fn(x, self._packed_fp8_weight, self._packed_fp8_scale, output)
+            res = self._fp8_kernel_fn(x, self._packed_fp8_weight, self._packed_fp8_scale, output,
+                                      counters=self._fp8_counters)
             if res is not None:
                 if res is not output:
                     output.copy_(res)
@@ -1178,6 +992,8 @@ class _V41ReplayBucket(NamedTuple):
         length = int(meta.max_kv_seqlen or 0)
         q = int(meta.max_q_seqlen or 0)
         ratio = meta.get_ratio_meta(1)
+        if ratio is None:
+            return None
         idx = ratio.index_score_meta
         if (not 0 < length <= _V41_REPLAY_TAIL_GRAPH_MAX_KV_SEQLEN or meta.sum_kv_seqlen != length
                 or not (q == 1 or 128 <= q <= 192) or meta.kv_floor is None
@@ -1324,7 +1140,7 @@ def _static_replay_meta(meta, inputs, bucket: _V41ReplayBucket | None):
                        compress_width=max_kv)
         idx = replace(idx, max_k_seqlen=max_kv)
     r1 = replace(ratio, prefill=flat, index_score_meta=idx, decode=None, flash_mla_sched_meta=None)
-    return V41AttentionMetadata(
+    return type(meta)(
         is_decoding=False, block_offsets=inputs['block_offsets'], cu_q_seqlens=inputs['cu_q_seqlens'],
         kv_seqlens=inputs['kv_seqlens'], q_seqlens=inputs['q_seqlens'], start_pos=inputs['start_pos'],
         max_kv_seqlen=max_kv, max_q_seqlen=max_q, block_size=meta.block_size,
@@ -1409,6 +1225,7 @@ class V41Attention(nn.Module):
         args: V41Args,
         dtype: torch.dtype,
         device: torch.device | str | None,
+        hc_impl: HCPrePostImpl | None = None,
     ):
         super().__init__()
         quant_config = getattr(config, 'quantization_config', None)
@@ -1493,19 +1310,19 @@ class V41Attention(nn.Module):
         self.indexer: V41Indexer | None = None
         if self.is_kv_source:
             self.cache_owner = V41CacheOwner(self.compress_ratio, self.head_dim, args.index_head_dim)
-            self.compressor = V41Compressor(args, layer_id, self.compress_ratio, dtype=dtype, device=device)
+            self.compressor = V41Compressor(args, layer_id, self.compress_ratio, dtype, device, hc_impl)
         if self.is_index_source:
             self.indexer = V41Indexer(
                 config, args, layer_id, self.compress_ratio, owns_k=self.is_kv_source, dtype=dtype, device=device
             )
 
-        self.attn_runner = V41AttentionRunner(
+        self.attn_runner = get_backend().build_op(V41AttentionBuildSpec(
             head_dim=self.head_dim,
             scale=self.softmax_scale,
             window_size=self.window_size,
             compress_ratio=self.compress_ratio,
             deterministic=self.enable_deterministic,
-        )
+        ))
         self.apply_rotary = ApplyRotaryEmb(enable_fp32_compute=True)
 
     def _project_q_kv(self, x: torch.Tensor, meta: V41AttentionMetadata,
@@ -1557,7 +1374,7 @@ class V41Attention(nn.Module):
         cos_c, sin_c = compress_pos_emb
         latent_rope = latent[..., -rd:].unsqueeze(1)
         _apply_rotary_single_inplace(self.apply_rotary, latent_rope, cos_c, sin_c)
-        fill_compressed_kv(
+        self.compressor.impl.fill_compressed_kv(
             latent,
             None,
             v41_meta.cu_q_seqlens,
@@ -1659,7 +1476,7 @@ class V41Attention(nn.Module):
                 cos_c, sin_c = compress_pos_emb
                 latent_rope = latent[..., -rd:].unsqueeze(1)
                 _apply_rotary_single_inplace(self.apply_rotary, latent_rope, cos_c, sin_c)
-                fill_compressed_kv(
+                self.compressor.impl.fill_compressed_kv(
                     latent,
                     None,
                     v41_meta.cu_q_seqlens,
@@ -1693,10 +1510,8 @@ class V41Attention(nn.Module):
             )
             prefill_window = v41_meta.prefill_window
             if prefill_window is not None and kv.numel() > 0:
-                from lmdeploy.pytorch.kernels.cuda.v4_pack_window import pack_window_tokens_fp8
-
                 slot2, ring_pos2 = internal_win_save
-                pack_window_tokens_fp8(
+                self.attn_runner.pack_window_tokens_fp8(
                     kv.reshape(-1, self.head_dim),
                     window_state_fp8,
                     prefill_window.slot,
@@ -1727,13 +1542,22 @@ class V41Attention(nn.Module):
 class V41Gate(nn.Module):
     """Ungrouped MoE router (``sqrtsoftplus`` + ``noaux_tc`` with text/VL bias)."""
 
-    def __init__(self, args: V41Args, dtype: torch.dtype, device: torch.device | str | None):
+    def __init__(self, args: V41Args, dtype: torch.dtype, device: torch.device | str | None,
+                 hc_impl: HCPrePostImpl | None = None):
         super().__init__()
         self.topk = args.n_activated_experts
         self.score_func = args.score_func
         self.norm_topk_prob = args.norm_topk_prob
         self.route_scale = args.route_scale
-        self.enable_deterministic = get_build_model_context().enable_deterministic
+        self._enable_deterministic = get_build_model_context().enable_deterministic
+        self._hc_impl = hc_impl or get_backend().build_op(
+            HCPrePostBuildSpec(args.hc_mult, args.hc_sinkhorn_iters, args.hc_eps),
+            enable_deterministic=self.enable_deterministic)
+        self.router_impl = get_backend().build_op(
+            RouterNoauxTCBuildSpec(scoring_func=self.score_func, top_k=self.topk, n_group=1, top_k_group=1,
+                                   n_routed_experts=args.n_routed_experts, routed_scaling_factor=self.route_scale,
+                                   renormalize=self.norm_topk_prob),
+            enable_deterministic=self.enable_deterministic)
         self.weight = nn.Parameter(
             torch.empty(args.n_routed_experts, args.dim, dtype=dtype, device=device), requires_grad=False
         )
@@ -1763,12 +1587,10 @@ class V41Gate(nn.Module):
     def update_weights(self) -> None:
         """Cache BF16x2 split only when ``weight`` is non-BF16 (BF16 runs ``RouterGemm`` directly)."""
         if not self.enable_deterministic and self.weight.device.type == 'cuda':
-            warmup_router = getattr(_v41_router_mod, 'warmup_v41_router_cuda', None)
-            if warmup_router is not None:
-                warmup_router(self.weight.device)
+            self.router_impl.warmup(self.weight.device)
         if (
             self.enable_deterministic
-            or split_hc_fn_bf16x2 is None
+            or not self._hc_impl.supports_shifted_mhc_prefill_fusion()
             or self.weight.device.type != 'cuda'
             or not self._ensure_router_gemm(self.weight.device)
             or self.weight.dtype == torch.bfloat16
@@ -1776,9 +1598,18 @@ class V41Gate(nn.Module):
             self._weight_hi = None
             self._weight_lo = None
             return
-        w_hi, w_lo = split_hc_fn_bf16x2(self.weight.detach())
+        w_hi, w_lo = self._hc_impl.split_hc_fn_bf16x2(self.weight.detach())
         self._weight_hi = w_hi
         self._weight_lo = w_lo if bool(w_lo.any().item()) else None
+
+    @property
+    def enable_deterministic(self):
+        return self._enable_deterministic
+
+    @enable_deterministic.setter
+    def enable_deterministic(self, value):
+        self._enable_deterministic = value
+        self.router_impl.enable_deterministic = value
 
     def forward(
         self,
@@ -1797,31 +1628,18 @@ class V41Gate(nn.Module):
             and 1 <= x.size(0) <= 8
             and self.score_func == 'sqrtsoftplus'
         ):
-            fused_gate = getattr(_v41_router_mod, 'try_v41_fused_gate_router', None)
-            if fused_gate is not None:
-                fused_out = fused_gate(
-                    x,
-                    self.weight,
-                    self.bias,
-                    topk=self.topk,
-                    routed_scaling_factor=self.route_scale,
-                    norm_topk_prob=self.norm_topk_prob,
-                    eps=1e-20,
-                    bias_vl=self.bias_vl,
-                    image_mask=image_mask,
-                    out_routed_experts=out_routed_experts,
-                    layer_id=layer_id,
-                    ids_dtype=ids_dtype,
-                )
-                if fused_out is not None:
-                    return fused_out
+            fused_out = self.router_impl.try_fused_gate_router(
+                x, self.weight, self.bias, bias_vl=self.bias_vl, image_mask=image_mask,
+                out_routed_experts=out_routed_experts, layer_id=layer_id, ids_dtype=ids_dtype)
+            if fused_out is not None:
+                return fused_out
         if (
             not self.enable_deterministic
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and x.dim() == 2
             and x.numel() > 0
-            and self._ensure_router_gemm(x.device)
+            and self._can_use_router_gemm
             and self.router_gemm is not None
         ):
             if self.weight.dtype == torch.bfloat16:
@@ -1835,52 +1653,9 @@ class V41Gate(nn.Module):
         else:
             logits = F.linear(x.float(), self.weight.float())
 
-        if (
-            logits.is_cuda
-            and logits.dim() == 2
-            and not self.enable_deterministic
-            and self.score_func == 'sqrtsoftplus'
-            and 1 <= logits.size(-1) <= V41_ROUTER_MAX_EXPERTS
-            and 1 <= self.topk <= V41_ROUTER_MAX_TOPK
-            and self.topk <= logits.size(-1)
-        ):
-            return v41_fused_router(
-                logits,
-                self.bias,
-                topk=self.topk,
-                routed_scaling_factor=self.route_scale,
-                norm_topk_prob=self.norm_topk_prob,
-                eps=1e-20,
-                bias_vl=self.bias_vl,
-                image_mask=image_mask,
-                out_routed_experts=out_routed_experts,
-                layer_id=layer_id,
-                ids_dtype=ids_dtype,
-            )
-
-        if self.score_func == 'sqrtsoftplus':
-            scores = F.softplus(logits).sqrt()
-        elif self.score_func == 'sigmoid':
-            scores = logits.sigmoid()
-        elif self.score_func == 'softmax':
-            scores = logits.softmax(dim=-1)
-        else:
-            raise ValueError(f'Unsupported DeepSeek-V4.1 scoring_func: {self.score_func!r}.')
-
-        bias = self.bias
-        if image_mask is not None:
-            bias = torch.where(image_mask.unsqueeze(-1), self.bias_vl, bias)
-        indices = (scores + bias).topk(self.topk, dim=-1).indices
-        weights = scores.gather(1, indices)
-        if self.norm_topk_prob and self.topk > 1:
-            weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
-        weights = weights * self.route_scale
-        if out_routed_experts is not None and x.size(0) > 0:
-            # Record logical expert ids before EP dispatch.
-            out_routed_experts[: x.size(0), layer_id, :] = indices.to(out_routed_experts.dtype)
-        if indices.dtype != ids_dtype:
-            indices = indices.to(ids_dtype)
-        return weights, indices
+        return self.router_impl.forward(
+            logits, self.bias, bias_vl=self.bias_vl, image_mask=image_mask,
+            out_routed_experts=out_routed_experts, layer_id=layer_id, ids_dtype=ids_dtype)
 
 
 class V41SharedExpert(nn.Module):
@@ -1905,7 +1680,7 @@ class V41SharedExpert(nn.Module):
         quant_config = getattr(config, 'quantization_config', None)
         self.is_tp = is_tp
         self.swiglu_limit = swiglu_limit
-        self.enable_deterministic = get_build_model_context().enable_deterministic
+        self._enable_deterministic = get_build_model_context().enable_deterministic
         self.w13 = build_merged_colwise_linear(
             dim,
             [inter_dim, inter_dim],
@@ -1938,18 +1713,19 @@ class V41SharedExpert(nn.Module):
             layer_type='attn',
             prefix=f'layers.{layer_id}.ffn.shared_experts.w2',
         )
-        self.act_fn = SiluAndMul(inplace=True)
+        self.act_fn = SiluAndMul(inplace=False, swiglu_limit=swiglu_limit)
+
+    @property
+    def enable_deterministic(self):
+        return self._enable_deterministic
+
+    @enable_deterministic.setter
+    def enable_deterministic(self, value):
+        self._enable_deterministic = value
+        self.act_fn.impl.enable_deterministic = value
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate_up = self.w13(x)
-        if self.swiglu_limit is not None:
-            if self.swiglu_limit > 0 and gate_up.is_cuda and not self.enable_deterministic:
-                x = v41_swiglu_clamp(gate_up, limit=self.swiglu_limit)
-            else:
-                x = _v4_swiglu_impl(gate_up, self.swiglu_limit)
-        else:
-            x = self.act_fn(gate_up)
-        return self.w2(x)
+        return self.w2(self.act_fn(self.w13(x)))
 
 
 class V41MoE(nn.Module):
@@ -1962,11 +1738,12 @@ class V41MoE(nn.Module):
         args: V41Args,
         dtype: torch.dtype,
         device: torch.device | str | None,
+        hc_impl: HCPrePostImpl | None = None,
     ):
         super().__init__()
         self.layer_id = layer_id
         self.dim = args.dim
-        self.gate = V41Gate(args, dtype=dtype, device=device)
+        self.gate = V41Gate(args, dtype, device, hc_impl)
         self.experts = FusedMoEV4FP4(
             args.dim,
             args.moe_inter_dim,
@@ -2075,8 +1852,9 @@ class V41Block(nn.Module):
         self.hc_eps = args.hc_eps
         self.hc_sinkhorn_iters = args.hc_sinkhorn_iters
         self.enable_deterministic = get_build_model_context().enable_deterministic
-        self.attn = V41Attention(config, layer_id, args, dtype=dtype, device=device)
-        self.ffn = V41MoE(config, layer_id, args, dtype=dtype, device=device)
+        hc_prepost = HcPrePost(args.hc_mult, args.hc_sinkhorn_iters, args.hc_eps)
+        self.attn = V41Attention(config, layer_id, args, dtype=dtype, device=device, hc_impl=hc_prepost.impl)
+        self.ffn = V41MoE(config, layer_id, args, dtype=dtype, device=device, hc_impl=hc_prepost.impl)
         self.engram: V41Engram | None = None
         if engram_layout is not None and layer_id in engram_layout.layer_ids:
             self.engram = V41Engram(
@@ -2095,8 +1873,8 @@ class V41Block(nn.Module):
 
         self.attn_norm = RMSNorm(args.dim, args.norm_eps, dtype=dtype, device=device)
         self.ffn_norm = RMSNorm(args.dim, args.norm_eps, dtype=dtype, device=device)
-        self.hc_prepost = HcPrePost(args.hc_mult, args.hc_sinkhorn_iters, args.hc_eps)
 
+        self.hc_prepost = hc_prepost
         mix_hc = (2 + args.hc_mult) * args.hc_mult
         hc_dim = args.hc_mult * args.dim
         with _set_default_dtype(torch.float32):
@@ -2135,13 +1913,14 @@ class V41Block(nn.Module):
 
     def _refresh_hc_hilo(self):
         self._hc_hilo_needs_refresh = not self.hc_attn_fn.is_cuda
-        if self.enable_deterministic or split_hc_fn_bf16x2 is None or self.hc_attn_fn.device.type != 'cuda':
+        impl = self.hc_prepost.impl
+        if self.enable_deterministic or not self.hc_attn_fn.is_cuda or not impl.supports_shifted_mhc_prefill_fusion():
             self._hc_attn_fn_hilo = self._hc_ffn_fn_hilo = None
         else:
             with torch.inference_mode(False), torch.no_grad():
-                attn_hilo = torch.cat(split_hc_fn_bf16x2(self.hc_attn_fn.detach()))
+                attn_hilo = torch.cat(impl.split_hc_fn_bf16x2(self.hc_attn_fn.detach()))
                 self._hc_attn_fn_hilo = _refresh_hc_buffer(self._hc_attn_fn_hilo, attn_hilo)
-                ffn_hilo = torch.cat(split_hc_fn_bf16x2(self.hc_ffn_fn.detach()))
+                ffn_hilo = torch.cat(impl.split_hc_fn_bf16x2(self.hc_ffn_fn.detach()))
                 self._hc_ffn_fn_hilo = _refresh_hc_buffer(self._hc_ffn_fn_hilo, ffn_hilo)
         self._bind_hc_views()
 
@@ -2150,7 +1929,8 @@ class V41Block(nn.Module):
         return (not self.enable_deterministic and x.is_cuda
                 and x.dtype == torch.bfloat16 and self.hc_mult == 4 and x.size(-1) == 5120
                 and self._hc_attn_fn_hi is not None and self._hc_ffn_fn_hi is not None
-                and x.size(1) > SHIFTED_MHC_5120_MAX_TOKENS and _hc_shifted_5120_mod is not None)
+                and x.size(1) > self.hc_prepost.impl.shifted_mhc_max_tokens
+                and self.hc_prepost.impl.supports_shifted_mhc_prefill_fusion())
 
     def compute_hc_mixes(
         self,
@@ -2166,10 +1946,10 @@ class V41Block(nn.Module):
         num_tokens = x.numel() // (x.size(-2) * x.size(-1))
         if (
             not self.enable_deterministic
-            and hc_mixes_prefill is not None
+            and self.hc_prepost.impl.supports_shifted_mhc_prefill_fusion()
             and fn_hi is not None
             and fn_lo is not None
-            and num_tokens > SHIFTED_MHC_5120_MAX_TOKENS
+            and num_tokens > self.hc_prepost.impl.shifted_mhc_max_tokens
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and fn_hi.device == x.device
@@ -2179,7 +1959,7 @@ class V41Block(nn.Module):
                 hilo = self._hc_attn_fn_hilo
             elif fn_hi is self._hc_ffn_fn_hi and fn_lo is self._hc_ffn_fn_lo:
                 hilo = self._hc_ffn_fn_hilo
-            return hc_mixes_prefill(
+            return self.hc_prepost.impl.hc_mixes_prefill(
                 x,
                 fn_hi,
                 fn_lo,
@@ -2233,7 +2013,7 @@ class V41Block(nn.Module):
         )
         ffn_in = inv_ffn = None
         if self.use_prefill_fusion(x, v41_meta):
-            x, ffn_in, inv_ffn = _hc_shifted_5120_mod.hc_post_expand_rms_norm(
+            x, ffn_in, inv_ffn = self.hc_prepost.impl.hc_post_expand_rms_norm(
                 x, residual, attn_post, attn_comb, attn_pre, self.ffn_norm.weight, self.norm_eps, return_inv_rms=True)
         else:
             x = self.hc_prepost.post_expand(x, residual, attn_post, attn_comb)
@@ -2450,6 +2230,10 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             if lid < args.n_layers
             for name in V41Engram.embed_tensor_names(lid)
         )
+        # The tokenizer may become available only after a meta model is materialized.
+        # Resolve its operations now so even a lazy hasher needs no backend lookup.
+        backend = get_backend()
+        self._engram_ops = backend.build_op(V41EngramOpsBuildSpec()) if self.engram_layout is not None else None
         self.engram_hasher: EngramHasher | None = None
         if self.engram_layout is not None and (self.device is None or self.device.type != 'meta'):
             model_path = self._resolve_model_path()
@@ -2556,6 +2340,16 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             self.image_newline = None
         self.input_processor = V41InputProcessor(config, dtype=self.dtype)
 
+        self._attn_metadata_cls = backend.get_v41_attention_metadata_cls()
+        self._attn_impl = backend.build_op(
+            V41AttentionBuildSpec(args.head_dim, args.head_dim**-0.5, args.window_size, 0, self.enable_deterministic))
+        self._hc_impl = self.layers[0].hc_prepost.impl if self.layers else backend.build_op(
+            HCPrePostBuildSpec(args.hc_mult, args.hc_sinkhorn_iters, args.hc_eps),
+            enable_deterministic=self.enable_deterministic)
+        self._indexer_impl = next((layer.attn.indexer.runner for layer in self.layers
+                                   if layer.attn.indexer is not None), None)
+        self._compressor_impl = next((layer.attn.compressor.impl for layer in self.layers
+                                      if layer.attn.compress_ratio == 2 and layer.attn.compressor is not None), None)
         self._has_r2_layers = any(r == 2 for r in args.compress_ratios)
         self._load_buffers: dict[str, torch.Tensor] = {}
         self._loaded_checkpoint_keys: set[str] = set()
@@ -2627,6 +2421,9 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         for layer in layers:
             layer.enable_deterministic = flag
             layer.attn.enable_deterministic = flag
+            layer.attn.attn_runner.deterministic = flag
+            layer.hc_prepost.impl.enable_deterministic = flag
+            layer.attn.wo_a._mxfp8_impl.enable_deterministic = flag
             if layer.engram is not None:
                 layer.engram.enable_deterministic = flag
             layer.attn.wo_a.enable_deterministic = flag
@@ -2739,24 +2536,17 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                                        and self.args.window_size == 128
                                        and self._are_weights_materialized())
         local_heads = self.layers[0].attn.n_local_heads if len(self.layers) > 0 else self.args.n_heads
-        for mod in (_v41_attn_mod, _v41_indexer_mod):
-            warmup_attn = getattr(mod, 'warmup_v41_attn_kernels', None)
-            if callable(warmup_attn):
-                try:
-                    warmup_attn(dev, heads=(local_heads,), window_size=self.args.window_size, block_size=V41_BLOCK_SIZE)
-                except TypeError:
-                    warmup_attn(dev)
-                break
-        if _hc_shifted_5120_mod is not None and self.args.dim == 5120:
-            _hc_shifted_5120_mod.warmup_mhc_prefill(dev)
-        _v41_indexer_mod.warmup_v41_indexer_prefill(dev, self.args.index_n_heads)
-        warmup_router = getattr(_v41_router_mod, 'warmup_v41_router_cuda', None)
-        if callable(warmup_router):
-            warmup_router(dev)
-        if self._has_r2_layers and triton is not None:
+        self._attn_impl.warmup_attention(dev, self.args.head_dim, local_heads)
+        if not self._shifted_mhc_warmed:
+            self._hc_impl.warmup_shifted_mhc(dev, self.args.norm_eps, self.args.dim)
+        if self._indexer_impl is not None:
+            self._indexer_impl.warmup_prefill(dev)
+        if self.layers:
+            self.layers[0].ffn.gate.router_impl.warmup(dev)
+        if self._has_r2_layers and self._compressor_impl is not None:
             _kv = torch.zeros((2, self.args.head_dim), dtype=torch.float32, device=dev)
             _st = torch.zeros((1, 2, 2, self.args.head_dim), dtype=torch.float32, device=dev)
-            _v41_c2_internal_save(
+            self._compressor_impl.save_c2_internal_state(
                 _kv,
                 _kv,
                 _st,
@@ -2902,6 +2692,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             compressed_vocab_size=self.args.engram_compressed_vocab_size,
             pad_token_id=self.args.engram_pad_token_id,
             device=target_device,
+            ops=self._engram_ops,
         )
         self.engram_hasher.enable_deterministic = self.enable_deterministic
 
@@ -2923,8 +2714,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         """Cache ``presum_hc_fn(layers[0].hc_attn_fn)`` for identical L0 input streams."""
         if (
             self.enable_deterministic
-            or presum_hc_fn is None
-            or l0_hc_mixes is None
+            or not self._hc_impl.supports_shifted_mhc_prefill_fusion()
             or len(self.layers) == 0
             or self.layers[0].engram is not None
         ):
@@ -2935,10 +2725,16 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             self._l0_hc_attn_fn_sum = self._l0_hc_attn_fn_sum_hilo = None
             return
         with torch.inference_mode(False), torch.no_grad():
-            fn_sum = presum_hc_fn(hc_fn.detach(), self.args.hc_mult)
+            fn_sum = self._hc_impl.presum_hc_fn(hc_fn.detach(), self.args.hc_mult)
+            if fn_sum is None:
+                self._l0_hc_attn_fn_sum = self._l0_hc_attn_fn_sum_hilo = None
+                return
             self._l0_hc_attn_fn_sum = _refresh_hc_buffer(self._l0_hc_attn_fn_sum, fn_sum)
-            if split_hc_fn_bf16x2 is not None:
-                hilo = torch.cat(split_hc_fn_bf16x2(fn_sum))
+            split = self._hc_impl.split_hc_fn_bf16x2(fn_sum)
+            if split is None:
+                self._l0_hc_attn_fn_sum_hilo = None
+            else:
+                hilo = torch.cat(split)
                 self._l0_hc_attn_fn_sum_hilo = _refresh_hc_buffer(self._l0_hc_attn_fn_sum_hilo, hilo)
 
     def _ensure_engram_stream(self, device: torch.device) -> None:
@@ -3373,10 +3169,9 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         min_dropped = max(int(envs.v41_decoder_replay_min_dropped), 1)
         # A different MQA dispatch path can also imply a different gather sequence.
         device = self.layers[0].hc_attn_fn.device if self.layers else self.device
-        contig = (device is not None and device.type == 'cuda'
-                  and _v41_indexer_mod.deep_gemm_prefill_mqa_supported(device, self.args.index_n_heads))
-        candidate = (device is not None and device.type == 'cuda' and _v41_indexer_mod.sm90_wgmma_mqa_supported(
-            device, self.args.index_head_dim, self.args.index_n_heads))
+        use_indexer = device is not None and device.type == 'cuda' and self._indexer_impl is not None
+        contig = use_indexer and self._indexer_impl.supports_prefill_contig_mqa(device)
+        candidate = use_indexer and self._indexer_impl.supports_candidate_wgmma_mqa(device)
         local = (sp_min, wqa_min, index, cg, live, tail_lora, (contig, candidate),
                  bool(envs.v41_decoder_replay and not self.enable_deterministic),
                  placeholder_ok, min_dropped)
@@ -3644,6 +3439,13 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                            start_pos=meta.start_pos + skip, max_q_seqlen=min(count, meta.max_q_seqlen))
         attn.forward_kv(x, caches, meta, rope, shared_state, slots)
 
+    def _build_tail_meta(self, meta, kept, floor, slots, window, max_q, total, uncompressed):
+        if getattr(meta, 'kv_floor', None) is not None:
+            floor = torch.maximum(floor, meta.kv_floor)
+        return self._attn_metadata_cls.build_replay(
+            meta, kept, floor, slots, window_size=window, max_q_seqlen=max_q,
+            sum_uncompressed_kv=uncompressed, sum_q_seqlen=total)
+
     def _build_local_decoder_replay(
         self,
         context: StepContext,
@@ -3741,7 +3543,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             if getattr(context, 'swa_decoder_start', None) is not None:
                 kv_floor = torch.maximum(kv_floor, context.swa_decoder_start.to(kv_floor.dtype))
             uncomp = total_kept + (bsz * window_size if kept_len == max_q else 0)
-            replay_meta = _build_tail_meta(v41_meta, kept_q_seqlens, kv_floor, safe_state_ids,
+            replay_meta = self._build_tail_meta(v41_meta, kept_q_seqlens, kv_floor, safe_state_ids,
                                            window_size, kept_len, total_kept, uncomp)
             return rows, replay_meta, total_kept
 
@@ -3795,7 +3597,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         if getattr(context, 'swa_decoder_start', None) is not None:
             kv_floor = torch.maximum(kv_floor, context.swa_decoder_start.to(kv_floor.dtype))
         untrimmed_seqs = sum(1 for q, k in zip(q_lens_host, kept_lens_host) if q == k and k > 0)
-        replay_meta = _build_tail_meta(v41_meta, kept_q_seqlens, kv_floor, safe_state_ids, window_size,
+        replay_meta = self._build_tail_meta(v41_meta, kept_q_seqlens, kv_floor, safe_state_ids, window_size,
                                        max(kept_lens_host), total_kept, total_kept + untrimmed_seqs * window_size)
         return rows, replay_meta, total_kept
 
@@ -4262,7 +4064,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             saved_ctx_input_ids = context.input_ids
             context.input_ids = input_ids
         try:
-            v41_meta = V41AttentionMetadata.from_step_context(
+            v41_meta = self._attn_metadata_cls.from_step_context(
                 attn_metadata, context, window_size=self.args.window_size, slot=safe_state_ids,
                 ring_storage_capacity=ring_capacity,
                 total_tokens=num_tokens_chk if not context.is_decoding else None,
@@ -4441,7 +4243,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                             image_mask.reshape(ids_1d.numel()).bool(), self.engram_hasher.DEAD, compressed
                         )
                     save_cu_ends = v41_meta.cu_q_seqlens[:-1].to(torch.long) + save_offsets
-                    self.engram_hasher._update_history_cache(
+                    self._engram_ops.update_history_cache(
                         history_cache,
                         compressed,
                         save_offsets,
@@ -4486,14 +4288,13 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         use_fused_mhc = (
             not self.enable_deterministic and not reference_prefill
             and self.dtype == torch.bfloat16
-            and can_use_shifted_mhc_5120(
+            and self._hc_impl.can_use_shifted_mhc(
                 num_tokens, args.hc_mult, args.dim, args.hc_sinkhorn_iters, h_emb.dtype, h_emb.device
             )
         )
         l0_fn_sum = self._l0_hc_attn_fn_sum
         use_l0_presum = (
             not self.enable_deterministic
-            and l0_hc_mixes is not None
             and num_tokens > 0
             and l0_fn_sum is not None
             and len(self.layers) > 0
@@ -4575,10 +4376,10 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             if replica is not None:
                 shared_state.replica_buf = replica
                 if getattr(context, 'swa_seed_replica', False):
-                    from lmdeploy.pytorch.kernels.cuda.v4_pack_window import copy_ring_to_replica_fp8
                     window = caches.named_state_caches[V41_WINDOW_KV_CACHE_NAME]
-                    copy_ring_to_replica_fp8(window, replica, safe_state_ids, safe_state_ids, context.swa_seed_pos,
-                                             num_layers=replica.size(1), end_pos=v41_meta.start_pos)
+                    self._attn_impl.copy_ring_to_replica_fp8(
+                        window, replica, safe_state_ids, safe_state_ids, context.swa_seed_pos,
+                        num_layers=replica.size(1), end_pos=v41_meta.start_pos)
                 shared_state.replica_save = _build_internal_window_save(
                     v41_meta, safe_state_ids, context.swa_attach_pos, V41_REPLICA_ROWS, replica=True)
         saved_dp_meta: dict[str, Any] | None = None
@@ -4598,7 +4399,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             if use_l0_presum:
                 assert l0_fn_sum is not None
                 l0 = self.layers[0]
-                l0_attn_mixes = l0_hc_mixes(
+                l0_attn_mixes = self._hc_impl.l0_hc_mixes(
                     h_emb,
                     l0_fn_sum,
                     l0.hc_attn_scale,
@@ -4643,7 +4444,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 if not use_fused_mhc and pending_post is not None and (lid not in aux_layer_set or lid == replay_cut):
                     sub_out, prev_res, pre_mix, prev_post, prev_comb = pending_post
                     if prefill_fusion:
-                        h, pre_attn_in, inv_attn = _hc_shifted_5120_mod.hc_post_expand_rms_norm(
+                        h, pre_attn_in, inv_attn = self._hc_impl.hc_post_expand_rms_norm(
                             sub_out, prev_res, prev_post, prev_comb, pre_mix, layer.attn_norm.weight, args.norm_eps,
                             return_inv_rms=True)
                     else:
@@ -4651,7 +4452,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                     pending_post = None
                 if active_floor is not None and lid == self._decoder_replay_cut and replay_rows is None:
                     # Full-logit, deterministic, LoRA and DP fallback still need the read floor.
-                    v41_meta = _build_tail_meta(
+                    v41_meta = self._build_tail_meta(
                         v41_meta, v41_meta.q_seqlens, active_floor, safe_state_ids, args.window_size,
                         v41_meta.max_q_seqlen, num_tokens, num_tokens + safe_state_ids.numel() * args.window_size)
                 if replay_cut is not None and lid == replay_cut:
@@ -4682,7 +4483,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                                 floor = tail if floor is None else torch.maximum(tail, floor)
                             if active_floor is not None:
                                 floor = active_floor if floor is None else torch.maximum(active_floor, floor)
-                            v41_meta = _build_tail_meta(
+                            v41_meta = self._build_tail_meta(
                                 v41_meta, v41_meta.q_seqlens, floor, safe_state_ids, args.window_size,
                                 v41_meta.max_q_seqlen, num_tokens,
                                 num_tokens + safe_state_ids.numel() * args.window_size)
@@ -4735,7 +4536,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                         use_fused_mhc = (
                             not self.enable_deterministic
                             and self.dtype == torch.bfloat16
-                            and can_use_shifted_mhc_5120(
+                            and self._hc_impl.can_use_shifted_mhc(
                                 kept_tokens, args.hc_mult, args.dim, args.hc_sinkhorn_iters, h.dtype, h.device
                             )
                         )
@@ -4802,15 +4603,13 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 if lid in aux_layer_set:
                     if pending_post is not None:
                         sub_out, prev_res, prev_pre, prev_post, prev_comb = pending_post
-                        fused_post_norm = getattr(_hc_shifted_5120_mod, 'hc_post_expand_rms_norm', None)
-                        fused_post_aux = getattr(_hc_shifted_5120_mod, 'hc_post_expand_aux_mean', None)
                         if (
-                            fused_post_norm is not None
+                            self._hc_impl.supports_shifted_mhc_prefill_fusion()
                             and not self.enable_deterministic
                             and h.is_cuda
                             and pre_attn_in is None
                         ):
-                            boundary = fused_post_norm(
+                            boundary = self._hc_impl.hc_post_expand_rms_norm(
                                 sub_out,
                                 prev_res,
                                 prev_post,
@@ -4828,8 +4627,9 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                             pre_mix = prev_pre
                             pending_post = None
                             aux_hidden_by_layer[lid] = aux_mean
-                        elif fused_post_aux is not None and not self.enable_deterministic and h.is_cuda:
-                            h, aux_mean = fused_post_aux(
+                        elif (self._hc_impl.supports_shifted_mhc_prefill_fusion()
+                              and not self.enable_deterministic and h.is_cuda):
+                            h, aux_mean = self._hc_impl.hc_post_expand_aux_mean(
                                 sub_out, prev_res, prev_post, prev_comb, hc_mult=args.hc_mult
                             )
                             pre_mix = prev_pre
@@ -4877,7 +4677,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                     attn_pre, attn_post, attn_comb = l0_attn_mixes
                 elif pending_post is not None:
                     sub_out, prev_res, prev_pre, prev_post, prev_comb = pending_post
-                    h, attn_in, attn_pre, attn_post, attn_comb = shifted_mhc_post_proj_norm(
+                    h, attn_in, attn_pre, attn_post, attn_comb = self._hc_impl.shifted_post_proj_norm(
                         sub_out,
                         prev_res,
                         prev_pre,
@@ -4922,7 +4722,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 )
 
                 if use_fused_mhc:
-                    h, ffn_in, ffn_pre, ffn_post, ffn_comb = shifted_mhc_post_proj_norm(
+                    h, ffn_in, ffn_pre, ffn_post, ffn_comb = self._hc_impl.shifted_post_proj_norm(
                         attn_out,
                         h,
                         attn_pre,
@@ -4940,7 +4740,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 else:
                     inv_ffn = None
                     if prefill_fusion:
-                        h, ffn_in, inv_ffn = _hc_shifted_5120_mod.hc_post_expand_rms_norm(
+                        h, ffn_in, inv_ffn = self._hc_impl.hc_post_expand_rms_norm(
                             attn_out, h, attn_post, attn_comb, attn_pre, layer.ffn_norm.weight, args.norm_eps,
                             return_inv_rms=True)
                     else:
@@ -5016,7 +4816,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
     def _replay_uses_shifted_mhc(self, h: torch.Tensor, tokens: int) -> bool:
         args = self.args
         return (not self.enable_deterministic and self.dtype == torch.bfloat16
-                and can_use_shifted_mhc_5120(
+                and self._hc_impl.can_use_shifted_mhc(
                     tokens, args.hc_mult, args.dim, args.hc_sinkhorn_iters, h.dtype, h.device,
                 ))
 
@@ -5053,10 +4853,9 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             aux_mean = None
             if pending_post is not None and (emit_aux or not use_fused_mhc):
                 sub_out, prev_res, cur_pre_mix, prev_post, prev_comb = pending_post
-                fused_post_norm = getattr(_hc_shifted_5120_mod, 'hc_post_expand_rms_norm', None)
-                if (fused_post_norm is not None and layer_pre_attn is None
+                if (self._hc_impl.supports_shifted_mhc_prefill_fusion() and layer_pre_attn is None
                         and (prefill_fusion or (emit_aux and h.is_cuda and not self.enable_deterministic))):
-                    boundary = fused_post_norm(
+                    boundary = self._hc_impl.hc_post_expand_rms_norm(
                         sub_out, prev_res, prev_post, prev_comb, cur_pre_mix, layer.attn_norm.weight,
                         rms_norm_eps=args.norm_eps, hc_mult=args.hc_mult,
                         return_aux_mean=emit_aux, return_inv_rms=prefill_fusion,
@@ -5089,7 +4888,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 continue
             if pending_post is not None:
                 sub_out, prev_res, prev_pre, prev_post, prev_comb = pending_post
-                h, attn_in, attn_pre, attn_post, attn_comb = shifted_mhc_post_proj_norm(
+                h, attn_in, attn_pre, attn_post, attn_comb = self._hc_impl.shifted_post_proj_norm(
                     sub_out,
                     prev_res,
                     prev_pre,
@@ -5131,7 +4930,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 write_window=write_window,
             )
             if use_fused_mhc:
-                h, ffn_in, ffn_pre, ffn_post, ffn_comb = shifted_mhc_post_proj_norm(
+                h, ffn_in, ffn_pre, ffn_post, ffn_comb = self._hc_impl.shifted_post_proj_norm(
                     attn_out,
                     h,
                     attn_pre,
@@ -5145,7 +4944,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                     hc_eps=args.hc_eps,
                 )
             else:
-                h, ffn_in, inv_ffn = _hc_shifted_5120_mod.hc_post_expand_rms_norm(
+                h, ffn_in, inv_ffn = self._hc_impl.hc_post_expand_rms_norm(
                     attn_out, h, attn_post, attn_comb, attn_pre, layer.ffn_norm.weight,
                     rms_norm_eps=args.norm_eps, hc_mult=args.hc_mult, return_inv_rms=True,
                 )
@@ -5218,7 +5017,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             step['write_window'] = q != 1
             step['use_fused_mhc'] = self._replay_uses_shifted_mhc(kwargs['h'], q)
             kept = meta.q_seqlens.new_full((1,), q)
-            step['v41_meta'] = _build_tail_meta(meta, kept, meta.kv_seqlens.long() - q, slots, 128, q, q, q)
+            step['v41_meta'] = self._build_tail_meta(meta, kept, meta.kv_seqlens.long() - q, slots, 128, q, q, q)
             internal = (slots.new_full((q,), -1), slots.new_full((q,), -1)) if q > 128 else None
             step['shared_state'] = replace(kwargs['shared_state'], internal_win_save=internal,
                                            candidate_blocks=None, index_out=None)
@@ -5252,6 +5051,8 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
     ) -> tuple[Any, ...] | None:
         """Build a strictly TP-rank-invariant cache key (no ``data_ptr()`` values)."""
         r1_meta = v41_meta.get_ratio_meta(1)
+        if r1_meta is None:
+            return None
         prefill_r1 = r1_meta.prefill
         pw = v41_meta.prefill_window
         ps = v41_meta.prefill_shared
@@ -5266,13 +5067,14 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             return None
         # The static metadata uses the bucket capacity for dispatch, even if the
         # live prompt is shorter. Never reuse a graph across a dispatch change.
+        paged_prefill = getattr(v41_meta, 'paged_prefill_enabled', V41AttentionMetadata.paged_prefill_enabled)
         if bucket is not None:
-            paged = V41AttentionRunner.paged_prefill_enabled(
+            paged = paged_prefill(
                 bucket.kv, bucket.q, compress_ratio=1,
                 sum_kv_seqlen=bucket.kv + (V41_BLOCK_SIZE if bucket.dummy else 0),
             )
         else:
-            paged = V41AttentionRunner.paged_prefill_enabled(
+            paged = paged_prefill(
                 v41_meta.max_kv_seqlen, v41_meta.sum_q_seqlen or h.size(1),
                 compress_ratio=1, sum_kv_seqlen=v41_meta.sum_kv_seqlen,
             )
@@ -5666,13 +5468,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         and ``history_lengths`` + ``max_q_seqlen`` are supplied; otherwise captures a PyTorch dict.
         """
         if history_lengths is not None and max_q_seqlen is not None:
-            try:
-                from lmdeploy.pytorch.kernels.cuda.v41_spec_rollback import begin_v41_spec_transaction
-            except ImportError:
-                begin_v41_spec_transaction = None
-            if begin_v41_spec_transaction is not None and (
-                state_offsets.is_cuda or getattr(begin_v41_spec_transaction, '_allow_cpu', False)
-            ):
+            if self._attn_impl.supports_spec_transaction(state_offsets):
                 win_t = self._resolve_stacked_state_cache(state_caches, V41_WINDOW_KV_CACHE_NAME, expected_ndim=4)
                 r2_t = self._resolve_stacked_state_cache(
                     state_caches, V41_COMPRESS_STATE_R2_CACHE_NAME, expected_ndim=5
@@ -5681,7 +5477,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                     state_caches, V41_ENGRAM_HISTORY_CACHE_NAME, expected_ndim=2
                 )
                 if win_t is not None or r2_t is not None or eng_t is not None:
-                    return begin_v41_spec_transaction(
+                    return self._attn_impl.begin_spec_transaction(
                         state_offsets,
                         history_lengths,
                         int(max_q_seqlen),
@@ -5774,8 +5570,6 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 return
 
         if not isinstance(snapshot, Mapping):
-            from lmdeploy.pytorch.kernels.cuda.v41_spec_rollback import commit_v41_spec_state
-
             win_t = self._resolve_stacked_state_cache(state_caches, V41_WINDOW_KV_CACHE_NAME, expected_ndim=4)
             r2_t = self._resolve_stacked_state_cache(state_caches, V41_COMPRESS_STATE_R2_CACHE_NAME, expected_ndim=5)
             eng_t = self._resolve_stacked_state_cache(state_caches, V41_ENGRAM_HISTORY_CACHE_NAME, expected_ndim=2)
@@ -5791,7 +5585,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 # Graph capture includes padded rows with negative state slots.
                 accepted_lengths = torch.nn.functional.pad(
                     accepted_lengths.reshape(-1), (0, snap_slot.numel() - accepted_lengths.numel()))
-            commit_v41_spec_state(
+            self._attn_impl.commit_spec_state(
                 accepted_lengths,
                 snapshot,
                 window_state_fp8=win_t,
@@ -6216,11 +6010,10 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         args = self.args
         if (
             not self.enable_deterministic
-            and warmup_shifted_mhc_5120 is not None
             and not self._shifted_mhc_warmed
-            and can_use_shifted_mhc_5120(1, args.hc_mult, args.dim, args.hc_sinkhorn_iters, self.dtype, dev)
+            and self._hc_impl.can_use_shifted_mhc(1, args.hc_mult, args.dim, args.hc_sinkhorn_iters, self.dtype, dev)
         ):
-            warmup_shifted_mhc_5120(dev, rms_norm_eps=args.norm_eps, hc_eps=args.hc_eps)
+            self._hc_impl.warmup_shifted_mhc(dev, args.norm_eps, args.dim)
             self._shifted_mhc_warmed = True
         if self.engram_layout is not None:
             self._ensure_engram_stream(dev)

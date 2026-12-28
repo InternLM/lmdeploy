@@ -1448,8 +1448,8 @@ class TestDeepseekV41C8cPerfAndCudaGraph:
         if torch.cuda.get_device_capability()[0] < 9:
             pytest.skip('SM90+ required for shifted_mhc_5120')
 
+        from lmdeploy.pytorch.kernels.cuda.dsv4 import hc_shifted_5120 as mhc
         from lmdeploy.pytorch.kernels.cuda.dsv4.hc_shifted_5120 import presum_hc_fn
-        from lmdeploy.pytorch.models.deepseek_v41 import model as v41_model_mod
 
         monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '1')
         monkeypatch.setenv('LMDEPLOY_ENGRAM_PLACEMENT', 'cpu')
@@ -1489,8 +1489,8 @@ class TestDeepseekV41C8cPerfAndCudaGraph:
                     blk.ffn.gate.bias.zero_()
                     blk.ffn.gate.bias[lid % 4] = 2.0
 
-            orig_fused = v41_model_mod.shifted_mhc_post_proj_norm
-            orig_l0 = v41_model_mod.l0_hc_mixes
+            orig_fused = mhc.shifted_mhc_post_proj_norm
+            orig_l0 = mhc.l0_hc_mixes
             counts = {'fused': 0, 'l0': 0}
 
             def _spy_fused(*args, **kwargs):
@@ -1501,8 +1501,8 @@ class TestDeepseekV41C8cPerfAndCudaGraph:
                 counts['l0'] += 1
                 return orig_l0(*args, **kwargs)
 
-            monkeypatch.setattr(v41_model_mod, 'shifted_mhc_post_proj_norm', _spy_fused)
-            monkeypatch.setattr(v41_model_mod, 'l0_hc_mixes', _spy_l0)
+            monkeypatch.setattr(mhc, 'shifted_mhc_post_proj_norm', _spy_fused)
+            monkeypatch.setattr(mhc, 'l0_hc_mixes', _spy_l0)
 
             def _compare_run(
                 tokens: list[int],
@@ -1583,8 +1583,8 @@ class TestDeepseekV41C8cPerfAndCudaGraph:
             _compare_run([42], is_decoding=True, expected_fused=6)
 
             # Verify dim=5120 fused mHC + L0 pre-sum + UVA Engram captures and replays with zero host syncs.
-            monkeypatch.setattr(v41_model_mod, 'shifted_mhc_post_proj_norm', orig_fused)
-            monkeypatch.setattr(v41_model_mod, 'l0_hc_mixes', orig_l0)
+            monkeypatch.setattr(mhc, 'shifted_mhc_post_proj_norm', orig_fused)
+            monkeypatch.setattr(mhc, 'l0_hc_mixes', orig_l0)
             st_g, bc_g = self._allocate_caches(model, cfg, device, num_blocks=4, num_slots=2)
             st_e, bc_e = self._allocate_caches(model, cfg, device, num_blocks=4, num_slots=2)
             ctx_w, kw_w = _make_batch_step([5], [1], [1], [0], [[0, 1]], st_g, bc_g, device, is_decoding=True)
@@ -2287,7 +2287,7 @@ class TestDeepseekV41C12aDecoderReplay:
     def test_decoder_replay_multi_chunk_and_dim5120_mhc(self, monkeypatch):
         """Verify multi-chunk prefill (200+200+16) KV parity and dim=5120 fused mHC activation on trimmed L2..L3."""
         from lmdeploy.pytorch import envs
-        from lmdeploy.pytorch.models.deepseek_v41 import model as v41_model_mod
+        from lmdeploy.pytorch.kernels.cuda.dsv4 import hc_shifted_5120 as mhc
 
         device = torch.device('cuda:0')
         cfg = _make_engram_v41_config(hidden_size=256, hc_sinkhorn_iters=5, engram_layer_ids=[])
@@ -2318,7 +2318,6 @@ class TestDeepseekV41C12aDecoderReplay:
             cfg_5120, device, enable_return_routed_experts=False, weight_std=0.01, expert_scale_exp=116
         )
         st5, bc5 = self._allocate_caches(m5120, cfg_5120, device, num_blocks=8, num_slots=2)
-        mhc = v41_model_mod._hc_shifted_5120_mod
         orig_fused = mhc.hc_post_expand_rms_norm
         fused_tokens: list[int] = []
 
@@ -2558,7 +2557,7 @@ class TestDeepseekV41C8dPerf:
 
     def test_v41_gate_router_gemm_and_fused_router_parity(self, monkeypatch):
         """Verify V41Gate RouterGemm + v41_fused_router parity, VL bias, ids_dtype, and direct R3 write."""
-        from lmdeploy.pytorch.models.deepseek_v41 import model as v41_model_mod
+        from lmdeploy.pytorch.kernels.cuda import v41_router
         from lmdeploy.pytorch.models.deepseek_v41.model import V41Args, V41Gate
         from lmdeploy.pytorch.models.patch import build_model_context
 
@@ -2566,8 +2565,8 @@ class TestDeepseekV41C8dPerf:
         device = torch.device('cuda:0')
         fused_calls = {'n': 0}
         fused_gate_calls = {'n': 0}
-        orig_fused = v41_model_mod.v41_fused_router
-        orig_try_gate = getattr(v41_model_mod._v41_router_mod, 'try_v41_fused_gate_router', None)
+        orig_fused = v41_router.v41_fused_router
+        orig_try_gate = getattr(v41_router, 'try_v41_fused_gate_router', None)
 
         def _spy_fused(*a, **k):
             fused_calls['n'] += 1
@@ -2579,9 +2578,9 @@ class TestDeepseekV41C8dPerf:
                 fused_gate_calls['n'] += 1
             return res
 
-        monkeypatch.setattr(v41_model_mod, 'v41_fused_router', _spy_fused)
+        monkeypatch.setattr(v41_router, 'v41_fused_router', _spy_fused)
         if orig_try_gate is not None:
-            monkeypatch.setattr(v41_model_mod._v41_router_mod, 'try_v41_fused_gate_router', _spy_try_gate)
+            monkeypatch.setattr(v41_router, 'try_v41_fused_gate_router', _spy_try_gate)
 
         for num_experts, topk, dim in ((384, 6, 5120), (128, 3, 256)):
             cfg = _make_tiny_v41_config(num_layers=1)
@@ -2703,7 +2702,7 @@ class TestDeepseekV41C8dPerf:
             pytest.skip('SM90+ required for dim=5120 shifted mHC prefill test')
 
         from lmdeploy.pytorch import envs
-        from lmdeploy.pytorch.models.deepseek_v41 import model as v41_model_mod
+        from lmdeploy.pytorch.kernels.cuda.dsv4 import hc_shifted_5120 as mhc
 
         # Explicitly disable decoder replay so all 4 layers execute full-length hc_mixes_prefill at M=256.
         monkeypatch.setattr(envs, 'v41_decoder_replay', False)
@@ -2731,8 +2730,8 @@ class TestDeepseekV41C8dPerf:
                     assert hi.data_ptr() == getattr(layer, f'_hc_{kind}_fn_hi').data_ptr()
                     assert lo.data_ptr() == getattr(layer, f'_hc_{kind}_fn_lo').data_ptr()
             counts = {'prefill': 0, 'decode_fused': 0}
-            orig_prefill = v41_model_mod.hc_mixes_prefill
-            orig_fused = v41_model_mod.shifted_mhc_post_proj_norm
+            orig_prefill = mhc.hc_mixes_prefill
+            orig_fused = mhc.shifted_mhc_post_proj_norm
 
             def _spy_prefill(*a, **k):
                 counts['prefill'] += 1
@@ -2742,8 +2741,8 @@ class TestDeepseekV41C8dPerf:
                 counts['decode_fused'] += 1
                 return orig_fused(*a, **k)
 
-            monkeypatch.setattr(v41_model_mod, 'hc_mixes_prefill', _spy_prefill)
-            monkeypatch.setattr(v41_model_mod, 'shifted_mhc_post_proj_norm', _spy_fused)
+            monkeypatch.setattr(mhc, 'hc_mixes_prefill', _spy_prefill)
+            monkeypatch.setattr(mhc, 'shifted_mhc_post_proj_norm', _spy_fused)
 
             toks = [i % 200 + 3 for i in range(256)]
             st_f, bc_f = self._allocate_caches(model, cfg, device, num_blocks=8, num_slots=2)
@@ -4239,9 +4238,6 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
 
     def test_phase2_commit_spec_state_rollback_and_wraparound(self, monkeypatch):
         """Phase 2: snapshot_spec_state & commit_spec_state rollback (ring wrap-around, r2 parity, engram, slot<0)."""
-        import sys
-        import types
-
         from lmdeploy.pytorch.consts import (
             V4_PACKED_TOKEN_DIM,
             V41_COMPRESS_STATE_R2_CACHE_NAME,
@@ -4380,7 +4376,7 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
             assert torch.equal(eng_c[0], exp_eng0)
             assert torch.equal(eng_c[2], exp_eng2)
 
-        # Verify lazy delegation to a81d0405 begin_v41_spec_transaction + commit_v41_spec_state(accepted, tx, ...).
+        # The cached attention backend owns both transaction hooks.
         delegated: list[tuple[tuple, dict]] = []
         sentinel_tx = object()
 
@@ -4391,11 +4387,9 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         def _fake_commit(acc_lens, tx, **kw):
             delegated.append(((acc_lens, tx), kw))
 
-        _fake_begin._allow_cpu = True
-        fake_rb = types.ModuleType('lmdeploy.pytorch.kernels.cuda.v41_spec_rollback')
-        fake_rb.begin_v41_spec_transaction = _fake_begin
-        fake_rb.commit_v41_spec_state = _fake_commit
-        monkeypatch.setitem(sys.modules, 'lmdeploy.pytorch.kernels.cuda.v41_spec_rollback', fake_rb)
+        monkeypatch.setattr(model._attn_impl, 'supports_spec_transaction', lambda slots: True)
+        monkeypatch.setattr(model._attn_impl, 'begin_spec_transaction', _fake_begin)
+        monkeypatch.setattr(model._attn_impl, 'commit_spec_state', _fake_commit)
         stacked_caches = {
             V41_WINDOW_KV_CACHE_NAME: torch.zeros(
                 (6, num_slots, win_size, V4_PACKED_TOKEN_DIM), dtype=torch.float8_e4m3fn
@@ -4805,9 +4799,10 @@ class TestDeepseekV41TurboHotfixes:
         from types import SimpleNamespace
 
         from lmdeploy.pytorch import envs
+        from lmdeploy.pytorch.backends.cuda.attention import v41 as v41_attention
+        from lmdeploy.pytorch.kernels.cuda import v41_engram, v41_indexer, v41_router
         from lmdeploy.pytorch.model_inputs import ModelInputs, StepContext, StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
-        from lmdeploy.pytorch.models.deepseek_v41 import engram as engram_mod
         from lmdeploy.pytorch.models.deepseek_v41 import model as v41_model_mod
         from lmdeploy.pytorch.models.patch import build_model_context
         from lmdeploy.pytorch.models.utils import cudagraph as cudagraph_mod
@@ -4819,15 +4814,14 @@ class TestDeepseekV41TurboHotfixes:
         assert v41_model_mod._V41_REPLAY_TAIL_GRAPH_MAX_ENTRIES == 32
         assert v41_model_mod._V41_REPLAY_TAIL_GRAPH_MAX_KV_SEQLEN == 65536
         assert envs.v41_cudagraph_warmup_max_len == 262144 or 'LMDEPLOY_V41_CUDAGRAPH_WARMUP_MAX_LEN' in os.environ
-        if engram_mod.triton is not None:
-            for kname in (
-                '_update_engram_history_kernel',
-                '_engram_dequant_fp8_kernel',
-                '_engram_gather_dequant_fp8_kernel',
-                '_engram_gather_dequant_peer_fp8_kernel',
-            ):
-                kern = getattr(engram_mod, kname)
-                assert len(getattr(kern, 'do_not_specialize', ())) > 0, f'{kname} missing do_not_specialize'
+        for kname in (
+            '_update_engram_history_kernel',
+            '_engram_dequant_fp8_kernel',
+            '_engram_gather_dequant_fp8_kernel',
+            '_engram_gather_dequant_peer_fp8_kernel',
+        ):
+            kern = getattr(v41_engram, kname)
+            assert len(getattr(kern, 'do_not_specialize', ())) > 0, f'{kname} missing do_not_specialize'
 
         # P0-3: warmup_kernels & get_extra_prefill_warmup_shapes.
         cfg = _make_tiny_v41_config(num_layers=4, quantized=False)
@@ -4866,19 +4860,19 @@ class TestDeepseekV41TurboHotfixes:
         called: list[str] = []
         monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
         monkeypatch.setattr(
-            v41_model_mod._v41_attn_mod,
+            v41_attention,
             'warmup_v41_attn_kernels',
             lambda dev, **kw: called.append(f'attn:{kw.get("heads")}'),
             raising=False,
         )
         monkeypatch.setattr(
-            v41_model_mod._v41_router_mod,
+            v41_router,
             'warmup_v41_router_cuda',
             lambda dev: called.append('router'),
             raising=False,
         )
         monkeypatch.setattr(
-            v41_model_mod._v41_indexer_mod, 'warmup_v41_indexer_prefill',
+            v41_indexer, 'warmup_v41_indexer_prefill',
             lambda dev, heads: called.append(f'indexer:{heads}'))
         if not HAS_CUDA:
             monkeypatch.setattr(model, '_has_r2_layers', False)  # C2 warmup allocates real CUDA tensors.
@@ -5070,7 +5064,7 @@ class TestDeepseekV41TurboHotfixes:
             seen_gate.append(x.size(0))
             return None  # fall back cleanly to default path
 
-        monkeypatch.setattr(v41_model_mod._v41_router_mod, 'try_v41_fused_gate_router', _fake_fused_gate, raising=False)
+        monkeypatch.setattr(gate.router_impl, 'try_fused_gate_router', _fake_fused_gate)
         w_out, idx_out = gate(x_small)
         exp_shape = (2, cfg.num_experts_per_tok)
         assert seen_gate == [2] and w_out.shape == exp_shape and idx_out.shape == exp_shape
@@ -6459,6 +6453,34 @@ def test_online_moe_abort_requires_all_touched_layers(monkeypatch, late_vote):
     assert model._are_weights_materialized() and not (a._aborted_dirty or b._aborted_dirty)
 
 
+def test_engram_internal_checkpoint_reuses_cached_ops(monkeypatch):
+    from lmdeploy.pytorch.models.deepseek_v41 import engram
+    from lmdeploy.pytorch.models.deepseek_v41 import model as model_mod
+
+    model = _gate2_cpu_model(engram=True)
+    device = torch.device('cpu')
+    state, blocks = TestDeepseekV41TinyForward()._allocate_caches(model, model.config, device)
+    ctx, kwargs = _make_batch_step([4, 5, 6, 7], [4], [4], [0], [[1]], state, blocks, device, is_decoding=False)
+    ctx.state_save_dst_slots = torch.tensor([1])
+    ctx.state_save_offsets = torch.tensor([2])
+    monkeypatch.setattr(model_mod, '_has_tokenizer_json', lambda path: True)
+    monkeypatch.setattr(engram, 'build_compressed_token_map', lambda path: (list(range(256)), 256))
+    monkeypatch.setattr(engram, 'get_backend', lambda: pytest.fail('unexpected hasher backend lookup'))
+    monkeypatch.setattr(model_mod, 'get_backend', lambda: pytest.fail('unexpected forward backend lookup'))
+
+    class HistorySaved(Exception):
+        pass
+
+    def stop_after_history(ids):
+        raise HistorySaved
+
+    monkeypatch.setattr(model.embed, 'forward', stop_after_history)
+    with model.ctx_mgr.context(ctx), pytest.raises(HistorySaved):
+        model(**kwargs)
+    history = state.layer('v41_engram_history', 0)
+    assert history[:2].tolist() == [[5, 6, 7], [-1, 4, 5]]
+
+
 def test_online_update_tx_id_rolls_back_only_on_zero_write_abort():
     model = _gate2_cpu_model()
     model._online_update_tx_id = 7
@@ -6812,7 +6834,6 @@ def test_decoder_floor_poisoned_ring_end_to_end(monkeypatch, chunks, replay_last
 
 def test_tp_rebind_eager_preserves_peer_graph_collective_width(monkeypatch):
     from lmdeploy.pytorch.backends.cuda.attention.v41 import V41AttentionMetadata
-    from lmdeploy.pytorch.models.deepseek_v41 import model as model_mod
     from lmdeploy.pytorch.models.deepseek_v41.model import V41SharedStepState
 
     model = _gate2_cpu_model()
@@ -6840,7 +6861,7 @@ def test_tp_rebind_eager_preserves_peer_graph_collective_width(monkeypatch):
         assert all((v[132:] == -1).all() for v in kwargs['shared_state'].internal_win_save)
         return kwargs['pre_attn_in'], kwargs['h'][:, :, 1]
 
-    monkeypatch.setattr(model_mod, 'can_use_shifted_mhc_5120', can_use)
+    monkeypatch.setattr(model._hc_impl, 'can_use_shifted_mhc', can_use)
     monkeypatch.setattr(model, '_run_replay_tail_eager', eager)
     out, aux = model._run_padded_tail_fallback(
         2, h, torch.ones(1, 132, 4), x, meta, slots, None, shared, (x[0],) * 3, (3,), True)
@@ -6867,8 +6888,6 @@ def test_l0_hilo_refresh_preserves_graph_storage():
 def test_replay_tail_prefill_aux_reuses_inverse_rms(monkeypatch):
     from types import SimpleNamespace
 
-    from lmdeploy.pytorch.models.deepseek_v41 import model as mod
-
     model = _gate2_cpu_model()
     h = torch.randn(1, 64, 4, model.args.dim, dtype=torch.bfloat16)
     pre_attn = h[:, :, 0].contiguous()
@@ -6891,7 +6910,7 @@ def test_replay_tail_prefill_aux_reuses_inverse_rms(monkeypatch):
         attn_args.append((x, skip_kv_write))
         return torch.ones_like(x)
 
-    monkeypatch.setattr(mod._hc_shifted_5120_mod, 'hc_post_expand_rms_norm', fused)
+    monkeypatch.setattr(model._hc_impl, 'hc_post_expand_rms_norm', fused)
     for layer in model.layers[2:]:
         monkeypatch.setattr(layer, 'use_prefill_fusion', lambda h, meta: True)
         monkeypatch.setattr(layer, 'compute_hc_mixes', compute)
@@ -7004,7 +7023,7 @@ def test_replay_startup_selects_mhc_for_each_q_bucket(monkeypatch):
         calls.add((q, step['warmup_kv'], step['use_fused_mhc'], step['write_window']))
         return pre_attn, None
 
-    monkeypatch.setattr(mod, 'can_use_shifted_mhc_5120', lambda tokens, *args: tokens <= 48)
+    monkeypatch.setattr(model._hc_impl, 'can_use_shifted_mhc', lambda tokens, *args: tokens <= 48)
     monkeypatch.setattr(model, '_maybe_run_replay_tail_cudagraph', capture)
     model._warmup_replay_tail(
         cut=2, h=h, pre_mix=h[:, :, :, 0], pre_attn_in=pre_attn, v41_meta=meta, safe_state_ids=slots,

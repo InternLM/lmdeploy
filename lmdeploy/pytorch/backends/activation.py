@@ -18,7 +18,8 @@ class SiluAndMulImpl(ABC):
 class SiluAndMulBuildSpec(BuildSpec[SiluAndMulImpl]):
     """Immutable requirements for constructing a SiLU-and-multiply operator."""
 
-    inplace: bool
+    inplace: bool = True
+    swiglu_limit: float | None = None
 
 
 class GeluAndMulImpl(ABC):

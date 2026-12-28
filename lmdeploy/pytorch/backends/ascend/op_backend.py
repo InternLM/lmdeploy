@@ -204,6 +204,8 @@ class AscendOpsBackend(DefaultOpsBackend):
         from ..rotary_embedding import RotaryEmbeddingBuildSpec
 
         if isinstance(spec, SiluAndMulBuildSpec):
+            if spec.swiglu_limit is not None:
+                return super().build_op(spec, enable_deterministic=enable_deterministic)
             from .activation import AscendSiluAndMulImpl
 
             return cast(ImplT, AscendSiluAndMulImpl())

@@ -2,16 +2,22 @@
 import torch
 from packaging.version import InvalidVersion, Version
 
-from lmdeploy.pytorch.backends.hc_prepost import HCPrePostImpl
+from lmdeploy.pytorch.backends.default.hc_prepost import DefaultHCPrePostImpl
 from lmdeploy.pytorch.kernels.cuda.dsv4.hc_prepost import hc_post_expand, hc_pre_reduce, hc_pre_reduce_norm
 
+try:
+    from lmdeploy.pytorch.kernels.cuda.dsv4 import hc_shifted_5120 as shifted
+except ImportError:
+    shifted = None
 
-class TritonHCPrePostImpl(HCPrePostImpl):
 
-    def __init__(self, hc_mult: int, sinkhorn_iters: int, eps: float):
-        self.hc_mult = hc_mult
-        self.sinkhorn_iters = sinkhorn_iters
-        self.eps = eps
+class TritonHCPrePostImpl(DefaultHCPrePostImpl):
+
+    shifted_mhc_max_tokens = getattr(shifted, 'SHIFTED_MHC_5120_MAX_TOKENS', 48)
+
+    def __init__(self, hc_mult: int, sinkhorn_iters: int, eps: float, enable_deterministic: bool = False):
+        super().__init__(hc_mult, sinkhorn_iters, eps)
+        self.enable_deterministic = enable_deterministic
         import triton
         try:
             self._gluon = Version('3.6.0') <= Version(triton.__version__) < Version('3.8.0')
@@ -72,6 +78,8 @@ class TritonHCPrePostImpl(HCPrePostImpl):
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 1e-6,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if not x.is_cuda:
+            return super().pre(x, mixes, hc_scale, hc_base, out_dtype, norm_weight, norm_eps)
         if (self.hc_mult == 4 and x.is_cuda and x.shape[-2:] == (4, 4096)
                 and 0 < x.numel() // (4 * 4096) <= 64
                 and x.dtype == out_dtype == torch.bfloat16 and x.is_contiguous()
@@ -82,9 +90,7 @@ class TritonHCPrePostImpl(HCPrePostImpl):
 
             return hc_pre_fused(x, mixes, hc_scale, hc_base, norm_weight,
                                 self.sinkhorn_iters, self.eps, norm_eps)
-        from lmdeploy.pytorch.kernels.cuda.dsv4.hc_split_sinkhorn import hc_split_sinkhorn
-        pre, post, comb = hc_split_sinkhorn(
-            mixes, hc_scale, hc_base, self.hc_mult, self.sinkhorn_iters, self.eps)
+        pre, post, comb = self.split_sinkhorn(mixes, hc_scale, hc_base)
         if norm_weight is None:
             y = self.pre_reduce(x, pre, out_dtype)
         else:
@@ -92,62 +98,83 @@ class TritonHCPrePostImpl(HCPrePostImpl):
         return y, post, comb
 
     def pre_reduce(self, x: torch.Tensor, pre: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+        if not x.is_cuda:
+            return super().pre_reduce(x, pre, out_dtype)
         return hc_pre_reduce(x, pre, self.hc_mult, out_dtype=out_dtype)
 
     def post_expand(self, x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor,
                     comb: torch.Tensor) -> torch.Tensor:
+        if not x.is_cuda:
+            return super().post_expand(x, residual, post, comb)
         return hc_post_expand(x, residual, post, comb, self.hc_mult)
 
     def post_expand_with_fp32(self, x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor,
                               comb: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if not x.is_cuda:
+            return super().post_expand_with_fp32(x, residual, post, comb)
         fp32 = torch.empty((*x.shape[:-1], self.hc_mult, x.size(-1)), device=x.device, dtype=torch.float32)
         out = hc_post_expand(x, residual, post, comb, self.hc_mult, out_fp32=fp32)
         return out, fp32
 
     def supports_shifted_mhc_5120(self, x: torch.Tensor, norm_weight: torch.Tensor) -> bool:
         """Return whether fused TileLang shifted mHC-5120 applies to ``x``."""
-        from lmdeploy.pytorch.kernels.cuda.dsv4.hc_shifted_5120 import can_use_shifted_mhc_5120
-
         if x.ndim < 3 or norm_weight.dtype != torch.bfloat16 or norm_weight.shape != (x.size(-1), ):
             return False
         hc_mult, dim = x.shape[-2:]
         if hc_mult != self.hc_mult:
             return False
         num_tokens = x.numel() // (hc_mult * dim)
-        return can_use_shifted_mhc_5120(num_tokens, hc_mult, dim, self.sinkhorn_iters, x.dtype, x.device)
+        return self.can_use_shifted_mhc(num_tokens, hc_mult, dim, self.sinkhorn_iters, x.dtype, x.device)
 
-    def shifted_post_proj_norm(
-        self,
-        out: torch.Tensor,
-        residual: torch.Tensor,
-        prev_pre: torch.Tensor,
-        prev_post: torch.Tensor,
-        prev_comb: torch.Tensor,
-        next_hc_fn: torch.Tensor,
-        next_hc_scale: torch.Tensor,
-        next_hc_base: torch.Tensor,
-        norm_weight: torch.Tensor,
-        rms_norm_eps: float,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run fused TileLang shifted mHC-5120 post+project+collapse+norm."""
-        from lmdeploy.pytorch.kernels.cuda.dsv4.hc_shifted_5120 import shifted_mhc_post_proj_norm
+    def split_sinkhorn(self, mixes, hc_scale, hc_base):
+        if not mixes.is_cuda:
+            return super().split_sinkhorn(mixes, hc_scale, hc_base)
+        from lmdeploy.pytorch.kernels.cuda.dsv4.hc_split_sinkhorn import hc_split_sinkhorn
+        return hc_split_sinkhorn(mixes, hc_scale, hc_base, self.hc_mult, self.sinkhorn_iters, self.eps)
 
-        return shifted_mhc_post_proj_norm(
-            out,
-            residual,
-            prev_pre,
-            prev_post,
-            prev_comb,
-            next_hc_fn,
-            next_hc_scale,
-            next_hc_base,
-            norm_weight,
-            rms_norm_eps=rms_norm_eps,
-            hc_eps=self.eps,
-        )
+    def supports_shifted_mhc_prefill_fusion(self) -> bool:
+        return shifted is not None and not self.enable_deterministic
 
-    def warmup_shifted_mhc_5120(self, device: torch.device | str, rms_norm_eps: float = 1e-20) -> None:
-        """Pre-compile shifted mHC-5120 TileLang kernels before graph capture."""
-        from lmdeploy.pytorch.kernels.cuda.dsv4.hc_shifted_5120 import warmup_shifted_mhc_5120
+    def can_use_shifted_mhc(self, num_tokens, hc_mult, dim, sinkhorn_iters, dtype, device) -> bool:
+        return self.supports_shifted_mhc_prefill_fusion() and shifted.can_use_shifted_mhc_5120(
+            num_tokens, hc_mult, dim, sinkhorn_iters, dtype, device)
 
-        warmup_shifted_mhc_5120(device, rms_norm_eps=rms_norm_eps, hc_eps=self.eps)
+    def split_hc_fn_bf16x2(self, fn):
+        if self.supports_shifted_mhc_prefill_fusion():
+            return shifted.split_hc_fn_bf16x2(fn)
+
+    def presum_hc_fn(self, fn, hc_mult):
+        if self.supports_shifted_mhc_prefill_fusion():
+            return shifted.presum_hc_fn(fn, hc_mult)
+
+    def l0_hc_mixes(self, *args, **kwargs):
+        if self.supports_shifted_mhc_prefill_fusion():
+            return shifted.l0_hc_mixes(*args, **kwargs)
+
+    def hc_mixes_prefill(self, *args, **kwargs):
+        if self.supports_shifted_mhc_prefill_fusion():
+            return shifted.hc_mixes_prefill(*args, **kwargs)
+
+    def hc_post_expand_rms_norm(self, *args, **kwargs):
+        if self.supports_shifted_mhc_prefill_fusion():
+            return shifted.hc_post_expand_rms_norm(*args, **kwargs)
+
+    def hc_post_expand_aux_mean(self, *args, **kwargs):
+        if self.supports_shifted_mhc_prefill_fusion():
+            return shifted.hc_post_expand_aux_mean(*args, **kwargs)
+
+    def shifted_post_proj_norm(self, out, residual, prev_pre, prev_post, prev_comb, next_hc_fn, next_hc_scale,
+                               next_hc_base, norm_weight, rms_norm_eps, hc_eps=None):
+        if self.supports_shifted_mhc_prefill_fusion():
+            return shifted.shifted_mhc_post_proj_norm(
+                out, residual, prev_pre, prev_post, prev_comb, next_hc_fn, next_hc_scale, next_hc_base,
+                norm_weight, rms_norm_eps=rms_norm_eps, hc_eps=self.eps if hc_eps is None else hc_eps)
+
+    def warmup_shifted_mhc_5120(self, device, rms_norm_eps=1e-20):
+        if self.supports_shifted_mhc_prefill_fusion():
+            shifted.warmup_shifted_mhc_5120(device, rms_norm_eps=rms_norm_eps, hc_eps=self.eps)
+
+    def warmup_shifted_mhc(self, device, rms_norm_eps=1e-20, dim=5120):
+        if dim == 5120 and self.supports_shifted_mhc_prefill_fusion():
+            self.warmup_shifted_mhc_5120(device, rms_norm_eps)
+            shifted.warmup_mhc_prefill(device)

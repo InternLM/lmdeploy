@@ -108,7 +108,6 @@ class HcPrePost(nn.Module):
         norm_eps: float,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute shifted hyper-connection ``(pre, post, comb)`` mixes."""
-        from lmdeploy.pytorch.kernels.cuda.dsv4.hc_split_sinkhorn import hc_split_sinkhorn
         from lmdeploy.pytorch.nn.norm import rms_scale
 
         x_flat = x.flatten(2)
@@ -119,7 +118,7 @@ class HcPrePost(nn.Module):
         mixes = F.linear(x_flat, hc_fn)
         scaled_mixes = self.impl.try_scale_mixes(mixes, x_flat, norm_eps)
         mixes = scaled_mixes if scaled_mixes is not None else rms_scale(mixes, x_flat, eps=norm_eps)
-        return hc_split_sinkhorn(mixes, hc_scale, hc_base, self.hc_mult, self.sinkhorn_iters, self.eps)
+        return self.impl.split_sinkhorn(mixes, hc_scale, hc_base)
 
     def pre_reduce(self, x: torch.Tensor, pre: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
         return self.impl.pre_reduce(x, pre, out_dtype)
