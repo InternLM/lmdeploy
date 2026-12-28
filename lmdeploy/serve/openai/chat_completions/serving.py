@@ -8,6 +8,7 @@ from http import HTTPStatus
 
 import shortuuid
 from fastapi import APIRouter, Depends, Request
+
 from lmdeploy.serve.core.chat_runner import (
     ChatRunner,
     ChatRunnerOptions,

@@ -10,8 +10,8 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 import zmq
-from lmdeploy.messages import EngineOutput, ResponseType
 
+from lmdeploy.messages import EngineOutput, ResponseType
 from lmdeploy.pytorch.engine.mp_engine.base_worker import MPStreamError, StreamError, StreamMailbox, StreamPollResult
 from lmdeploy.pytorch.engine.mp_engine.zmq_rpc import AsyncRPCClient, AsyncRPCServer, RPCServerDeadError
 
@@ -1185,9 +1185,10 @@ async def _chat_stream_response(monkeypatch, request, chunks, prompt_text=None):
 
 @_run_async
 async def test_sse_rejects_invalid_finish_reason(monkeypatch):
+    from pydantic import ValidationError
+
     from lmdeploy.serve.core.chat_runner import ChatStreamChunk
     from lmdeploy.serve.openai.protocol import ChatCompletionRequest, DeltaMessage
-    from pydantic import ValidationError
 
     request = ChatCompletionRequest(model='test', messages=[], stream=True)
     delta = DeltaMessage(role='assistant', content='ok')
@@ -1207,6 +1208,7 @@ async def test_sse_rejects_invalid_finish_reason(monkeypatch):
 async def test_sse_matches_pydantic_wire_format(monkeypatch, trace, include_usage, prompt, ids):
     from lmdeploy.serve.core.chat_runner import ChatStreamChunk
     from lmdeploy.serve.observability import request_trace
+    from lmdeploy.serve.openai.chat_completions import serving
     from lmdeploy.serve.openai.protocol import (
         ChatCompletionRequest,
         ChatCompletionResponseStreamChoice,
@@ -1214,8 +1216,6 @@ async def test_sse_matches_pydantic_wire_format(monkeypatch, trace, include_usag
         DeltaMessage,
         UsageInfo,
     )
-
-    from lmdeploy.serve.openai.chat_completions import serving
 
     model = '模型 "x"\\\n'
     text = '你好 🦊\n\t"café"\\\r\u2028'
@@ -1286,7 +1286,6 @@ async def test_sse_matches_pydantic_wire_format(monkeypatch, trace, include_usag
 def test_parser_fast_and_buffered_parity(monkeypatch, thinking, kind):
     from lmdeploy.serve.openai.protocol import ChatCompletionRequest
     from lmdeploy.serve.parsers.reasoning_parser import ReasoningParser
-
     from lmdeploy.serve.parsers.response_parser import BaseResponseParser
 
     class Parser(BaseResponseParser):
@@ -1323,9 +1322,8 @@ def test_parser_fast_and_buffered_parity(monkeypatch, thinking, kind):
 def test_parser_strict_spans_pending_and_mode_checks():
     from lmdeploy.serve.openai.protocol import ChatCompletionRequest
     from lmdeploy.serve.parsers.reasoning_parser import ReasoningParser
-    from lmdeploy.serve.parsers.token_id_buffer import ControlSpan, LocatedText, ParseBuffer
-
     from lmdeploy.serve.parsers.response_parser import BaseResponseParser
+    from lmdeploy.serve.parsers.token_id_buffer import ControlSpan, LocatedText, ParseBuffer
 
     class Parser(BaseResponseParser):
         reasoning_parser_cls = ReasoningParser
@@ -1352,9 +1350,8 @@ def test_parser_strict_spans_pending_and_mode_checks():
 @_run_async
 async def test_engine_iteration_stats_only_when_consumed(monkeypatch, mode):
     from lmdeploy.messages import GenerationConfig
-    from lmdeploy.serve.core.content_stop import ChatContentStop
-
     from lmdeploy.serve.core import async_engine
+    from lmdeploy.serve.core.content_stop import ChatContentStop
 
     processor = async_engine.metrics_processor
     queue = asyncio.Queue()

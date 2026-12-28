@@ -16,9 +16,10 @@ import torch
 import torch.multiprocessing  # Registers PyTorch's shared-storage reducers.
 import zmq
 import zmq.asyncio
+from zmq.asyncio import Context
+
 from lmdeploy.messages import EngineOutput
 from lmdeploy.utils import get_logger
-from zmq.asyncio import Context
 
 from .base_worker import EngineOutputGather, StreamError, StreamMailbox, StreamPollResult, iter_stream_poll_outputs
 

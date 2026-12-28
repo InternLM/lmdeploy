@@ -10,6 +10,7 @@ from copy import deepcopy
 from typing import Any, Literal
 
 import torch
+
 from lmdeploy._guided_decoding import ensure_response_format_compilable
 from lmdeploy.archs import get_model_arch
 from lmdeploy.logger import RequestLogger
