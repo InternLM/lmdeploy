@@ -76,6 +76,7 @@ SSM checkpoint detail:
 from dataclasses import dataclass
 
 import numpy as np
+
 from lmdeploy.pytorch.messages import SchedulerSequence
 from lmdeploy.pytorch.prefix_cache_state import PrefixCacheExtraIdentity, TokenLookahead
 from lmdeploy.utils import get_logger

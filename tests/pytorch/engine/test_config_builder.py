@@ -2,9 +2,9 @@
 from types import SimpleNamespace
 
 import pytest
-from lmdeploy.pytorch.disagg.config import EngineRole
 
 from lmdeploy.messages import PytorchEngineConfig
+from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.engine.config_builder import ConfigBuilder
 from lmdeploy.pytorch.engine.inputs_maker import InputsMakerConfig
 
