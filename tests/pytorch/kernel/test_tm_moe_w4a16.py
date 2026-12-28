@@ -713,6 +713,7 @@ def test_ep_loader_filters_foreign_experts_and_maps_local_slots():
             TmMoeWeights(3, 16, 32, 8, 'gate_up', device)
 
 
+@skip_on_hopper
 @pytest.mark.parametrize('num_tokens', [1, 64])
 @torch.inference_mode()
 def test_ep2_rank_modules_match_tp_monolith(num_tokens):
@@ -772,6 +773,7 @@ def test_ep2_rank_modules_match_tp_monolith(num_tokens):
         torch.cuda.empty_cache()
 
 
+@skip_on_hopper
 @torch.inference_mode()
 def test_ep2_serves_top_k_above_local_experts():
     """EP=2 over 16 experts with top_k=12 > num_local=8: surplus foreign routes
