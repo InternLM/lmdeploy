@@ -17,6 +17,7 @@ from lmdeploy.serve.utils.streaming_response import ManagedStreamingResponse
 
 from ..adapter import (
     build_message_content_blocks,
+    enabled_tools,
     map_finish_reason,
     normalize_tool_choice,
     resolve_thinking,
@@ -67,6 +68,10 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
             except ValueError as err:
                 return create_error_response(HTTPStatus.BAD_REQUEST, str(err))
 
+        # Let ChatCompletionRequest choose its tools-dependent default when omitted.
+        choice_kwargs = {}
+        if request.tool_choice is not None:
+            choice_kwargs['tool_choice'] = normalize_tool_choice(request.tool_choice)
         openai_request = ChatCompletionRequest(
             model=request.model,
             messages=parser_messages or [],
@@ -76,10 +81,10 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
             top_k=request.top_k,
             repetition_penalty=request.repetition_penalty,
             media_io_kwargs=request.media_io_kwargs,
+            image_tokens_expanded=request.image_tokens_expanded,
             mm_processor_kwargs=request.mm_processor_kwargs,
             stop=request.stop_sequences,
-            tools=to_openai_tools(request.tools),
-            tool_choice=normalize_tool_choice(request.tool_choice),
+            tools=to_openai_tools(enabled_tools(request)),
             return_logprob=bool(request.return_logprob),
             return_token_ids=bool(request.return_token_ids),
             return_routed_experts=bool(request.return_routed_experts),
@@ -87,9 +92,12 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
             include_stop_str_in_output=bool(request.include_stop_str_in_output),
             reasoning_effort=reasoning_effort,
             chat_template_kwargs=template_kwargs,
+            **choice_kwargs,
         )
         try:
-            pd_options = parse_pd_request(await raw_request.json(), server_context.async_engine)
+            pd_options = parse_pd_request(
+                await raw_request.json(), server_context.async_engine,
+                expanded_image_ids=request.input_ids if request.image_tokens_expanded else None)
             chat_runner = await ChatRunner.prepare(
                 server_context,
                 openai_request,

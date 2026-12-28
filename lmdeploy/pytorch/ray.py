@@ -116,8 +116,18 @@ def init_ray_cluster(world_size: int, ray_address: str = None, dp: int = 1, devi
         try:
             num_cpus = world_size
             object_store_memory = _get_obj_store_memory(dp=dp)
-            ctx = ray.init(address=ray_address, ignore_reinit_error=True, num_cpus=num_cpus,
-                           object_store_memory=object_store_memory, runtime_env=runtime_env)
+            init_kwargs = dict(
+                address=ray_address,
+                ignore_reinit_error=True,
+                num_cpus=num_cpus,
+                object_store_memory=object_store_memory,
+                runtime_env=runtime_env,
+            )
+            if device_type == 'maca' and ray_address is None and not os.getenv('RAY_ADDRESS'):
+                import torch
+
+                init_kwargs['num_gpus'] = torch.cuda.device_count()
+            ctx = ray.init(**init_kwargs)
             logger.info(f'Ray initialized with address: {ctx.address_info["address"]}')
         except ValueError as e:
             if e.args is not None and len(e.args) >= 1 and e.args[

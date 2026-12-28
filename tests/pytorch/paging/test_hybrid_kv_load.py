@@ -1,4 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import asyncio
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -730,8 +731,8 @@ def test_remote_r3_publishes_only_after_all_ranks_and_returns_full_history(
     seq.append_routed_experts(suffix)
     complete = np.concatenate((routes, suffix), axis=0)
     response = SimpleNamespace(type=ResponseType.FINISH, data={'routed_experts': seq.all_routed_experts.get_real()})
-    result = EngineInstance._get_extra_outputs(
-        SimpleNamespace(_enable_transfer_obj_ref=False), response, 22, routed_experts_start_len)
+    result = asyncio.run(EngineInstance._get_extra_outputs(
+        SimpleNamespace(_enable_transfer_obj_ref=False), response, 22, routed_experts_start_len))
     np.testing.assert_array_equal(result['routed_experts'], complete[routed_experts_start_len:])
     # Response cropping must not truncate the restored prefix used by later cache operations.
     np.testing.assert_array_equal(seq.all_routed_experts.get_real(), complete)

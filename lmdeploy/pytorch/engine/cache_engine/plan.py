@@ -26,6 +26,7 @@ class BlockCachePlan:
     tensor_specs: tuple[CacheTensorSpec, ...]
     layout: BlockCacheLayout
     kernel_blocks_per_logical_block: int
+    workspace_bytes_per_block: int = 0
 
     def __post_init__(self):
         if self.kernel_blocks_per_logical_block <= 0:
@@ -78,8 +79,8 @@ class BlockCachePlan:
 
     @property
     def logical_block_nbytes(self) -> int:
-        """Return owning storage bytes required by one logical block."""
-        return self.allocate(num_logical_blocks=1, device='meta').nbytes
+        """Return allocation and retained workspace bytes per logical block."""
+        return self.allocate(num_logical_blocks=1, device='meta').nbytes + self.workspace_bytes_per_block
 
 
 def build_block_cache_plan(
@@ -112,4 +113,5 @@ def build_block_cache_plan(
         tensor_specs=tensor_specs,
         layout=layout,
         kernel_blocks_per_logical_block=geometry.kernel_blocks_per_logical_block,
+        workspace_bytes_per_block=cache_config.block_size * getattr(model_config, 'cache_workspace_bytes_per_token', 0),
     )

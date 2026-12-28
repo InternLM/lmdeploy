@@ -109,6 +109,46 @@ def test_prefill_and_decode_keep_native_protocol(api, path, payload):
             assert field in response.json()
 
 
+@pytest.mark.parametrize('path', ['/v1/chat/completions', '/v1/messages'])
+@pytest.mark.parametrize('submitted', [[1, 7, 3], [2, 7, 7]])
+def test_expanded_decode_rejects_different_submitted_ids_before_stream(api, path, submitted):
+    client, engine = api
+    migration = dict(protocol=2, remote_engine_id='prefill', remote_session_id=1,
+                     handoff=dict(HANDOFF, multimodal_spans=[(1, 3, 'image', 'hash')]),
+                     prompt_token_ids=[1, 7, 7])
+    payload = dict(model='model', messages=[], image_data=['unused.png'], max_tokens=3, stream=True,
+                   image_tokens_expanded=True, migration_request=migration)
+    response = client.post(path, json=dict(payload, input_ids=submitted))
+    assert response.status_code == 400 and 'handoff prompt_token_ids' in response.text
+    assert not engine.calls and not engine.session_mgr.sessions
+    assert client.post(path, json=dict(payload, input_ids=[1, 7, 7])).status_code == 200
+
+
+@pytest.mark.parametrize('path', ['/v1/chat/completions', '/v1/messages'])
+@pytest.mark.parametrize('images,modalities,valid', [
+    ('a.png', ['image', 'image'], False),
+    (['a.png', 'b.png', 'c.png'], ['image', 'image'], False),
+    (['a.png', 'b.png'], ['image', 'video'], False),
+    (['a.png', 'b.png'], ['image', 'image'], True),
+    ({'url': 'a.png'}, ['image'], True),
+])
+def test_expanded_decode_checks_handoff_images_before_stream(api, monkeypatch, path, images, modalities, valid):
+    client, engine = api
+    ids = [7, 1, 7] if len(modalities) == 2 else [7, 1, 2]
+    spans = [(2 * i, 2 * i + 1, modality, 'hash') for i, modality in enumerate(modalities)]
+    migration = dict(protocol=2, remote_engine_id='prefill', remote_session_id=1,
+                     handoff=dict(HANDOFF, multimodal_spans=spans), prompt_token_ids=ids)
+    if not valid:
+        monkeypatch.setattr(engine.session_mgr, 'get', lambda *_: pytest.fail('Created a Decode session'))
+    res = client.post(path, json=dict(model='model', messages=[], image_data=images, input_ids=ids, stream=True,
+                                      max_tokens=3, image_tokens_expanded=True, migration_request=migration))
+    if valid:
+        assert res.status_code == 200 and res.headers['content-type'].startswith('text/event-stream')
+    else:
+        assert res.status_code == 400 and res.headers['content-type'].startswith('application/json')
+        assert 'image span' in res.text and not engine.calls
+
+
 @pytest.mark.parametrize('path,payload', CASES)
 def test_invalid_pd_control_never_starts_generation(api, path, payload):
     client, engine = api

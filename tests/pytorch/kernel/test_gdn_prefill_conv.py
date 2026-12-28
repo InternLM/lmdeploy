@@ -698,6 +698,69 @@ def test_qwen3_5_gdn_allow_fused_prefill_quantized():
         assert fp16_layer.allow_fused_prefill is False
 
 
+@pytest.mark.parametrize(('cuda_ver', 'capability', 'expected', 'expect_cap_called'), [
+    (None, None, False, False),
+    (None, (9, 0), False, False),
+    ('12.8', None, False, True),
+    ('12.8', (7, 5), False, True),
+    ('12.8', (8, 0), True, True),
+])
+def test_qwen3_5_gdn_allow_fused_prefill_requires_cuda_capability(
+    monkeypatch,
+    cuda_ver,
+    capability,
+    expected,
+    expect_cap_called,
+):
+    from lmdeploy.pytorch.model_inputs import BuildModelContext
+    from lmdeploy.pytorch.models import qwen3_5 as qwen3_5_mod
+    from lmdeploy.pytorch.models.patch import build_model_context
+    from lmdeploy.pytorch.models.qwen3_5 import Qwen3_5GatedDeltaNet
+
+    class _DummyConv(torch.nn.Module):
+        tp = 1
+        bias = None
+        causal_conv1d_func = SimpleNamespace(activation='silu')
+
+    class _DummyGDN(torch.nn.Module):
+        impl = SimpleNamespace(indexed_state=True)
+        use_qk_l2norm_in_kernel = True
+
+    monkeypatch.setattr(qwen3_5_mod, 'CausalConv1d', lambda *a, **kw: _DummyConv())
+    monkeypatch.setattr(qwen3_5_mod, 'build_colwise_linear', lambda *a, **kw: torch.nn.Identity())
+    monkeypatch.setattr(qwen3_5_mod, 'build_merged_colwise_linear', lambda *a, **kw: torch.nn.Identity())
+    monkeypatch.setattr(qwen3_5_mod, 'build_o_proj', lambda *a, **kw: torch.nn.Identity())
+    monkeypatch.setattr(qwen3_5_mod, 'RMSNormGated', lambda *a, **kw: torch.nn.Identity())
+    monkeypatch.setattr(qwen3_5_mod, 'GatedDelta', lambda *a, **kw: _DummyGDN())
+    monkeypatch.setattr(Qwen3_5GatedDeltaNet, 'make_params', lambda self, *a, **kw: None)
+    monkeypatch.setattr(Qwen3_5GatedDeltaNet, '_patch_qkv_weight_loader', lambda self, *a, **kw: None)
+    monkeypatch.setattr(torch.version, 'cuda', cuda_ver)
+
+    called = []
+
+    def _fake_cap(dev):
+        called.append(dev)
+        return capability
+
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', _fake_cap)
+
+    cfg = SimpleNamespace(
+        hidden_size=256,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+        hidden_act='silu',
+        rms_norm_eps=1e-6,
+    )
+    with build_model_context(BuildModelContext(state_cache_is_indexed=True)):
+        layer = Qwen3_5GatedDeltaNet(cfg, 0, dtype=torch.bfloat16, device='cuda:0')
+
+    assert layer.allow_fused_prefill is expected
+    assert bool(called) is expect_cap_called
+
+
 @pytest.mark.skipif(not _has_gdn_prefill_deps(), reason='CUDA BF16, triton, tilelang and fla are required')
 @torch.inference_mode()
 def test_conv_prepare_strided_qkvz_split_slice():

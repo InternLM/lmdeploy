@@ -485,6 +485,31 @@ def test_ray_worker_wrapper_sleep_pauses_outputs_then_inputs_and_recovers():
     asyncio.run(wrapper2.sleep(2))
     assert events == ['pause_outputs', 'agent_sleep:2', 'pause']
 
+    # 3. weight_version is forwarded through both RayExecutor.sleep and RayWorkerWrapper.sleep.
+    from lmdeploy.pytorch.engine.executor.ray_executor import RayExecutor
+
+    calls = []
+    wrapper3 = RayWorkerWrapper.__new__(RayWorkerWrapper)
+    wrapper3._local_ipc = SimpleNamespace(epoch=6, pause_outputs=AsyncMock(), pause=AsyncMock(), resume=AsyncMock())
+    wrapper3.model_agent = SimpleNamespace(
+        state=SimpleNamespace(is_sleeping=True),
+        sleep=AsyncMock(side_effect=lambda level, weight_version=None: calls.append((level, weight_version))),
+    )
+    asyncio.run(wrapper3.sleep(1, weight_version='v2'))
+    assert calls == [(1, 'v2')]
+    wrapper3._local_ipc.pause_outputs.assert_awaited_once_with()
+    wrapper3._local_ipc.pause.assert_awaited_once_with()
+
+    ex = RayExecutor.__new__(RayExecutor)
+    ex._output_steps = deque([(False, None)])
+    ex._kv_output_aggregator = KVConnectorOutputAggregator(1)
+    ex._local_ipc = Mock(epoch=6)
+    ex.collective_rpc_async = AsyncMock()
+    asyncio.run(ex.sleep(1, weight_version='v2'))
+    ex.collective_rpc_async.assert_awaited_once_with('sleep', (1, 'v2'))
+    ex._local_ipc.bump_epoch.assert_called_once_with()
+    assert len(ex._output_steps) == 0
+
 
 @pytest.mark.skipif(not is_local_ipc_supported(), reason='Linux AF_UNIX SOCK_SEQPACKET + /dev/shm required')
 def test_local_ipc_send_all_propagates_cross_loop_error():

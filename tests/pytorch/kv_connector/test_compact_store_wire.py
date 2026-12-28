@@ -459,13 +459,15 @@ def test_compact_worker_publication_mode_does_not_depend_on_local_r3_pool(tmp_pa
         worker.shutdown()
 
 
-@pytest.mark.parametrize('mixed_state', [False, True])
-def test_interval_state_roundtrip_across_dp_workers(tmp_path, monkeypatch, mixed_state):
+@pytest.mark.parametrize('mixed_state', ['none', 'deep', 'all'])
+@pytest.mark.parametrize('strict', [False, True])
+def test_interval_state_roundtrip_across_dp_workers(tmp_path, monkeypatch, mixed_state, strict):
     from lmdeploy.pytorch import envs
     from lmdeploy.pytorch.messages import InputEmbeddings
     from lmdeploy.pytorch.multimodal.data_type import MultiModalData
     from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker, _maker
 
+    monkeypatch.setattr(envs, 'mooncake_store_strict_state_publication', strict)
     monkeypatch.setattr(envs, 'store_checkpoint_interval', 256)
     monkeypatch.setattr(envs, 'store_checkpoint_keep', -1)
     monkeypatch.setattr(worker_module.torch.cuda, 'Event', FakeCudaEvent)
@@ -528,8 +530,9 @@ def test_interval_state_roundtrip_across_dp_workers(tmp_path, monkeypatch, mixed
             producer.scheduler.update_connector_output(sender.get_finished())
         assert depths == [192, 448, 704]
         assert len(set(publications)) == 1
-        if mixed_state:
-            for key in state_keys:
+        mixed_depths = {'none': (), 'deep': (448,), 'all': depths}[mixed_state]
+        for key, depth in zip(state_keys, depths):
+            if depth in mixed_depths:
                 tag = shared.values[key][-1]
                 shared.values[key][-1] = bytes([tag[0] ^ 1]) + tag[1:]
 
@@ -546,20 +549,28 @@ def test_interval_state_roundtrip_across_dp_workers(tmp_path, monkeypatch, mixed
                 adapter_name='other' if variant == 'adapter' else None)
             assert store.get_num_new_matched_tokens(req, 0) == (expected, expected > 0)
             if expected:
-                assert consumer.scheduler.schedule(is_prefill=True).running == []
-                metadata = consumer.scheduler.build_connector_meta([])
-                load, = metadata.load_requests
-                dst.fill_(0)
-                target_kv.fill_(0)
-                receiver.start_load_kv(metadata)
-                receiver.kv_recv_thread.request_queue.join()
-                consumer.scheduler.update_connector_output(receiver.get_finished())
-                assert (dst[load.state_unit_id, :24] == expected // 64).all()
-                assert (dst[load.state_unit_id, 256:280] == expected // 64 + 1).all()
-                assert torch.equal(target_kv[list(load.block_ids)], source_kv[list(published_kv[:expected // 64])])
+                attempts = [expected]
+                if strict and expected == 448 and expected in mixed_depths:
+                    attempts.append(192)
+                for depth in attempts:
+                    assert consumer.scheduler.schedule(is_prefill=True).running == []
+                    metadata = consumer.scheduler.build_connector_meta([])
+                    load, = metadata.load_requests
+                    assert load.remote_block_count * 64 == depth
+                    dst.fill_(0)
+                    target_kv.fill_(0)
+                    receiver.start_load_kv(metadata)
+                    receiver.kv_recv_thread.request_queue.join()
+                    output = receiver.get_finished()
+                    rejected = strict and depth in mixed_depths
+                    assert output.state_publication_mismatches == ({req.seq_id} if rejected else set())
+                    consumer.scheduler.update_connector_output(output)
+                    assert (dst[load.state_unit_id, :24] == depth // 64).all()
+                    assert (dst[load.state_unit_id, 256:280] == depth // 64 + 1).all()
+                    assert torch.equal(target_kv[list(load.block_ids)], source_kv[list(published_kv[:depth // 64])])
                 packet = consumer._make_forward_inputs(True)
-                assert packet['inputs'].history_lengths.tolist() == [0 if mixed_state else expected]
-                if not mixed_state:
+                assert packet['inputs'].history_lengths.tolist() == [0 if rejected else attempts[-1]]
+                if not rejected:
                     assert packet['inputs'].ssm_source_state_ids.tolist() == [load.state_unit_id]
                 ticket = packet['cache_inputs'].ssm_state_access_id
                 consumer.compact_state_manager.acknowledge(ticket)

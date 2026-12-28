@@ -199,13 +199,16 @@ def test_hybrid_multimodal_save_lookup_and_load_without_local_prefix_cache(
     config = replace(_hybrid_cache_config('kv_consumer'), prefill_save_alignment=lookup_alignment)
     consumer = MooncakeStoreScheduler(config)
     # Exercise the real lookup algorithm over saved keys without CUDA or IPC.
+    def lookup(keys, **kwargs):
+        return [int(key in stored_keys) for key in keys]
+
     worker = MooncakeStoreWorker.__new__(MooncakeStoreWorker)
     worker._store_routes = False
     worker._cache_config = config
     worker.key_metadata = metadata
     worker.global_rank = worker.tp_rank = 0
     worker.tp_size = 1
-    worker.store = SimpleNamespace(batch_is_exist=lambda keys: [int(key in stored_keys) for key in keys])
+    worker.store = SimpleNamespace(batch_is_exist=lookup, batch_probe_key=lookup)
     consumer.client.lookup = Mock(
         side_effect=lambda req_id, token_len, hashes, non_block, recompute_blocks: worker.lookup(
             token_len, hashes, recompute_blocks=recompute_blocks))

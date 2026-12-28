@@ -25,6 +25,7 @@ class AscendAttentionMetadata(AttentionMetadata):
     spec_conv_offsets: Sequence[Tensor] | None = None
     spec_state_offsets: Sequence[Tensor] | None = None
     cache_seqlens: Tensor | None = None
+    cache_write_mask: Tensor | None = None
 
 
 class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
@@ -43,7 +44,8 @@ class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):
         causal: bool = True,
         **kwargs,
     ):
-        assert causal
+        if not causal:
+            raise NotImplementedError('Noncausal attention is not supported by ascend')
         super().__init__(
             num_heads,
             head_size,

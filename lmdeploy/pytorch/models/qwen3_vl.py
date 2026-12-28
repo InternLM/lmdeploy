@@ -7,6 +7,7 @@ from typing import Any
 import numpy as np
 import torch
 from torch import nn
+from torch.nn import functional as F
 from transformers.configuration_utils import PretrainedConfig
 
 from lmdeploy.pytorch.engine.input_process import BaseModelInputProcessor, PreprocessInputResult
@@ -127,11 +128,14 @@ class Qwen3VLVisionPatchEmbed(nn.Module):
                               device=device)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        target_dtype = self.proj.weight.dtype
+        weight = self.proj.weight
         hidden_states = hidden_states.view(-1, self.in_channels, self.temporal_patch_size, self.patch_size,
-                                           self.patch_size)
-        hidden_states = self.proj(hidden_states.to(dtype=target_dtype)).view(-1, self.embed_dim)
-        return hidden_states
+                                           self.patch_size).to(dtype=weight.dtype)
+        if weight.is_cuda:
+            # Each packed patch is one kernel window. Use GEMM to avoid the
+            # CUDA slow_conv3d fallback on large batches of patches.
+            return F.linear(hidden_states.flatten(1), weight.flatten(1), self.proj.bias)
+        return self.proj(hidden_states).view(-1, self.embed_dim)
 
 
 class Qwen3VLVisionMLP(nn.Module):

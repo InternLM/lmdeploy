@@ -14,6 +14,7 @@ from typing import Any, Literal
 import numpy as np
 import torch
 
+from lmdeploy.pytorch import envs as _envs
 from lmdeploy.utils import get_logger
 
 from .data import (
@@ -244,18 +245,20 @@ class KVCacheStoreSendingThread(threading.Thread):
             compact = isinstance(state, MooncakeStoreCompactStateSave)
             if compact != (self.key_metadata.state_schema is not None):
                 raise ValueError('Store save state source does not match registered schema mode.')
+            block_size = self.key_metadata.block_size
+            boundary_index = state.boundary_tokens // block_size - 1 - request.start_block
             if compact:
-                block_size = self.key_metadata.block_size
                 if (state.boundary_tokens % block_size
                         or (request.start_block + len(request.block_ids)) * block_size > state.forward_end):
                     raise ValueError('Compact save needs an aligned checkpoint and completed KV blocks.')
-                boundary_index = state.boundary_tokens // block_size - 1 - request.start_block
                 if (0 <= boundary_index < len(request.block_hashes)
                         and state.boundary_hash != request.block_hashes[boundary_index]):
                     raise ValueError('Compact state identity differs from its checkpoint prefix.')
                 block_hash, source = state.boundary_hash, state.unit_id
             else:
-                block_hash, source = request.block_hashes[-1], state.snapshot_slot
+                if state.boundary_tokens % block_size or not 0 <= boundary_index < len(request.block_hashes):
+                    raise ValueError('State checkpoint must match an aligned KV block in the save.')
+                block_hash, source = request.block_hashes[boundary_index], state.snapshot_slot
             entries.append(_SaveEntry(
                 key=build_store_key(self.key_metadata, self.tp_rank, block_hash, group_id=1),
                 cache_kind='linear_attention',
@@ -618,6 +621,7 @@ class KVCacheStoreRecvingThread(threading.Thread):
 
     def _load(self, request: MooncakeStoreLoadRequest, ready_event: Any = None) -> bool:
         self.publication_digest = None
+        self.state_publication_mismatch = False
         ready_wait_ms = 0.0
         try:
             keys, addresses, sizes = self._load_entries(request)
@@ -700,13 +704,17 @@ class KVCacheStoreRecvingThread(threading.Thread):
                     kv_tags, tags[num_blocks:2 * num_blocks]):
                 logger.warning('Rejecting mixed Store KV/R3 publications: request_id=%s', request.request_id)
                 return False
-            # Group-1 is state-only; compare with KV, not the optional last R3 object.
-            if request.state_destination is not None and (not num_blocks or not np.array_equal(tags[-1], kv_tags[-1])):
-                logger.warning('Rejecting mixed Store KV/state publications: request_id=%s tp_rank=%d',
-                               request.request_id, self.tp_rank)
-                return False
             common_tags = kv_tags.tobytes()
             if request.state_destination is not None:
+                # A shared prefix can acquire its state after the boundary KV was written.
+                if not num_blocks:
+                    return False
+                if _envs.mooncake_store_strict_state_publication and not np.array_equal(tags[-1], kv_tags[-1]):
+                    self.state_publication_mismatch = True
+                    logger.warning('Rejecting mixed Store KV/state publications: request_id=%s tp_rank=%d',
+                                   request.request_id, self.tp_rank)
+                    return False
+                # Always include state in the cross-TP consistency check.
                 common_tags += tags[-1].tobytes()
             self.publication_digest = hashlib.sha256(common_tags).digest()
         return True
@@ -774,6 +782,8 @@ class KVCacheStoreRecvingThread(threading.Thread):
                     if self.publication_digest is not None:
                         kwargs['publication_digest'] = self.publication_digest
                     self.completion_callback(*args, **kwargs)
+                elif self.state_publication_mismatch:
+                    self.completion_callback(request.request_id, False, state_publication_mismatch=True)
                 else:
                     self.completion_callback(request.request_id, success)
                 logger.info(

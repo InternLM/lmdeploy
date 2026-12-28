@@ -68,9 +68,15 @@ class MPEngine(EngineBase):
         cleanup."""
         return await self._collective_rpc_async('get_sleep_error', level)
 
-    async def sleep(self, level: int):
+    async def can_reuse_weight_version(self, weight_version: str) -> bool:
+        """Ask the engine workers whether the Store version can be reused."""
+        return await self._collective_rpc_async('can_reuse_weight_version', weight_version)
+
+    async def sleep(self, level: int, weight_version: str | None = None):
         """sleep."""
-        return await self._collective_rpc_async('sleep', level)
+        if weight_version is None:
+            return await self._collective_rpc_async('sleep', level)
+        return await self._collective_rpc_async('sleep', level, weight_version=weight_version)
 
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""

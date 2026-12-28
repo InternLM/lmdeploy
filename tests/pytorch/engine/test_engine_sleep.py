@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import torch
@@ -169,13 +169,16 @@ def test_failed_pd_drain_restores_admission_and_allows_sleep_retry(event_loop, p
 
 
 @pytest.mark.parametrize('failure', ['pd_drain', 'worker_sleep', 'unreachable'])
-def test_frontend_sleep_failure_uses_authoritative_backend_state(event_loop, failure):
+@pytest.mark.parametrize('version', [None, 'v1'])
+def test_frontend_sleep_failure_uses_authoritative_backend_state(event_loop, failure, version):
     from lmdeploy.serve.core.async_engine import AsyncEngine
 
     backend, _ = _build_sleeping_test_engine(event_loop)
     frontend = AsyncEngine.__new__(AsyncEngine)
     frontend.backend = 'pytorch'
     frontend.engine = backend
+    frontend.backend = 'pytorch'
+    backend.executor.can_reuse_weight_version = AsyncMock(return_value=True)
     frontend.is_sleeping, frontend.sleeping_tags = False, set()
 
     async def stop_sessions():
@@ -189,7 +192,8 @@ def test_frontend_sleep_failure_uses_authoritative_backend_state(event_loop, fai
     def reject_drain():
         raise RuntimeError('PD cache is still owned')
 
-    async def reject_worker_sleep(level):
+    async def reject_worker_sleep(level, weight_version=None):
+        assert weight_version == version
         raise RuntimeError('worker sleep failed')
 
     frontend.stop_all_session = stop_sessions
@@ -199,7 +203,7 @@ def test_frontend_sleep_failure_uses_authoritative_backend_state(event_loop, fai
     else:
         backend.executor.sleep = reject_worker_sleep
     with pytest.raises(RuntimeError):
-        event_loop.run_until_complete(frontend.sleep())
+        event_loop.run_until_complete(frontend.sleep(weight_version=version))
     assert frontend.is_sleeping == (failure != 'pd_drain')
     assert frontend.sleeping_tags == (set() if failure == 'pd_drain' else {'weights', 'kv_cache'})
     assert backend.req_manager.is_request_blocked(RequestType.ADD_MESSAGE) == (failure != 'pd_drain')
@@ -346,3 +350,52 @@ def test_engine_instance_new_request_after_sleep_returns_cancel(event_loop):
     assert len(outputs) == 1
     assert outputs[0].status == ResponseType.CANCEL
     assert engine.req_manager._loop_task is None
+
+
+def test_mismatched_sleep_does_not_drain_or_end_sessions(event_loop):
+    engine, resp = _build_sleeping_test_engine(event_loop)
+    engine.executor.can_reuse_weight_version = AsyncMock(return_value=False)
+
+    with pytest.raises(ValueError, match='not committed'):
+        event_loop.run_until_complete(engine.sleep(level=1, weight_version='stale'))
+
+    assert not engine.events and not engine._sleeping_tags
+    assert not engine.req_manager.is_request_blocked(RequestType.ADD_MESSAGE)
+    assert not engine.req_manager.is_request_blocked(RequestType.ADD_SESSION)
+    assert not engine.scheduler.ended_sessions and not resp.is_done
+
+
+def test_late_migration_output_skips_removed_response():
+    from lmdeploy.pytorch.engine.engine_loop import EngineLoop
+
+    loop = EngineLoop.__new__(EngineLoop)
+    loop.resp_queue = asyncio.Queue()
+    asyncio.run(loop._migration_loop_get_outputs([SimpleNamespace(session_id=1, resp=None)]))
+    assert loop.resp_queue.get_nowait() == {}
+
+
+@pytest.mark.parametrize('terminal', [ResponseType.FINISH, ResponseType.CANCEL])
+def test_sleep_during_route_publication_preserves_terminal_type(event_loop, terminal):
+    from unittest.mock import Mock
+
+    engine, resp = _build_sleeping_test_engine(event_loop)
+    resp.type = terminal
+    resp.data = dict(token_ids=torch.tensor([1, 8]))
+    instance = Mock(max_input_len=8)
+    instance.req_sender.send_async.side_effect = [SimpleNamespace(is_done=True), resp]
+    instance.req_sender.async_recv = AsyncMock(return_value=resp)
+
+    async def publish(*args):
+        await asyncio.sleep(0)
+        engine._cancel_and_end_all_sessions()
+        assert resp.type == ResponseType.CANCEL
+        return dict(routed_experts='key')
+
+    instance._get_extra_outputs = publish
+
+    async def run():
+        return [out async for out in EngineInstance.async_stream_infer(instance, 1, [1, 2])]
+
+    output, = event_loop.run_until_complete(run())
+    assert output.status == terminal
+    assert output.routed_experts == 'key'

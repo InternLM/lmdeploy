@@ -1,15 +1,18 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from __future__ import annotations
 
+import asyncio
 import os
+from functools import wraps
 from http import HTTPStatus
 
 from fastapi import APIRouter, Depends, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, Response
 
 from lmdeploy.serve.core.exceptions import RequestError
-from lmdeploy.serve.openai.errors import create_error_response
+from lmdeploy.serve.openai.errors import create_error_response, create_request_error_response
 from lmdeploy.serve.openai.protocol import (
     AbortRequest,
     DestroyWeightsUpdateGroupRequest,
@@ -23,6 +26,44 @@ from lmdeploy.serve.utils.server_utils import validate_json_request
 
 
 def register(router: APIRouter, server_context) -> None:
+
+    lifecycle_lock = asyncio.Lock()
+    inflight = set()  # Keep admitted operations alive even if their HTTP waiter leaves.
+
+    def finished(task):
+        """Release admission when the operation itself is done."""
+        inflight.remove(task)
+        lifecycle_lock.release()
+
+    def report_detached_error(task):
+        """Report failures with no HTTP waiter left to observe them."""
+        if not task.cancelled() and (error := task.exception()) is not None:
+            task.get_loop().call_exception_handler({
+                'message': 'Lifecycle operation failed after HTTP cancellation', 'exception': error, 'task': task,
+            })
+
+    def serialize_lifecycle(handler):
+        """Keep version admission, session shutdown and weight/KV transitions
+        ordered."""
+        @wraps(handler)
+        async def serialized(*args, **kwargs):
+            # Queued requests remain cancellable. Once admitted, the operation
+            # owns the lock until the RPC and completion bookkeeping finish.
+            await lifecycle_lock.acquire()
+            try:
+                task = asyncio.create_task(handler(*args, **kwargs))
+            except BaseException:
+                lifecycle_lock.release()
+                raise
+            inflight.add(task)
+            task.add_done_callback(finished)
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                task.add_done_callback(report_detached_error)
+                raise
+
+        return serialized
 
     @router.get('/health')
     async def health() -> JSONResponse:
@@ -55,10 +96,11 @@ def register(router: APIRouter, server_context) -> None:
 
     @router.post('/update_weights',
                  dependencies=[Depends(validate_json_request)])
-    def update_params(request: UpdateParamsRequest,
+    @serialize_lifecycle
+    async def update_params(request: UpdateParamsRequest,
                       raw_request: Request = None):
         """Update weights for the model."""
-        server_context.async_engine.engine.update_params(request)
+        await run_in_threadpool(server_context.async_engine.engine.update_params, request)
         return JSONResponse(content=None)
 
     def _check_pytorch_backend_for_disagg_weight_update():
@@ -118,6 +160,7 @@ def register(router: APIRouter, server_context) -> None:
 
     @router.post('/update_weights_from_ipc',
                  dependencies=[Depends(validate_json_request)])
+    @serialize_lifecycle
     async def update_weights_from_ipc(request: UpdateWeightsFromIPCRequest,
                                       raw_request: Request = None):
         """Receive weights from checkpoint-engine through CUDA IPC."""
@@ -163,6 +206,7 @@ def register(router: APIRouter, server_context) -> None:
         dependencies=[Depends(validate_json_request)],
         description=('Receive a bucket of weights through a previously initialized weights-\n'
                      'update group and load them into the running model.'))
+    @serialize_lifecycle
     async def update_weights_from_distributed(
             request: UpdateWeightsFromDistributedRequest,
             raw_request: Request = None):
@@ -199,6 +243,7 @@ def register(router: APIRouter, server_context) -> None:
             status_code=200 if success else HTTPStatus.BAD_REQUEST)
 
     @router.post('/sleep', dependencies=[Depends(validate_json_request)])
+    @serialize_lifecycle
     async def sleep(raw_request: Request = None):
         level = raw_request.query_params.get('level', '1')
         try:
@@ -212,13 +257,21 @@ def register(router: APIRouter, server_context) -> None:
                 HTTPStatus.BAD_REQUEST,
                 'The "level" query parameter must be 1 or 2.')
         async_engine = server_context.async_engine
-        try:
-            await async_engine.sleep(level)
-        except RequestError as exc:
-            return create_error_response(exc.status_code, exc.message)
+        weight_version = raw_request.query_params.get('weight_version')
+        if weight_version is not None:
+            try:
+                await async_engine.sleep(level, weight_version=weight_version)
+            except RequestError as exc:
+                return create_request_error_response(exc, param='weight_version')
+        else:
+            try:
+                await async_engine.sleep(level)
+            except RequestError as exc:
+                return create_error_response(exc.status_code, exc.message)
         return Response(status_code=200)
 
     @router.post('/wakeup', dependencies=[Depends(validate_json_request)])
+    @serialize_lifecycle
     async def wakeup(raw_request: Request = None):
         tags = raw_request.query_params.getlist('tags')
         tags = tags or None

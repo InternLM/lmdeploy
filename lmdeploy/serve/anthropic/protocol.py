@@ -85,6 +85,12 @@ class ToolChoiceAnyParam(BaseModel):
     type: Literal['any'] = 'any'
 
 
+class ToolChoiceNoneParam(BaseModel):
+    """Disable tool use for this request."""
+
+    type: Literal['none'] = 'none'
+
+
 class ToolChoiceToolParam(BaseModel):
     """Require one concrete tool by name."""
 
@@ -92,7 +98,8 @@ class ToolChoiceToolParam(BaseModel):
     name: str
 
 
-ToolChoiceParam = ToolChoiceAutoParam | ToolChoiceAnyParam | ToolChoiceToolParam
+ToolChoiceParam = (ToolChoiceAutoParam | ToolChoiceAnyParam | ToolChoiceNoneParam | ToolChoiceToolParam
+                   | Literal['auto', 'any', 'none'])
 
 
 class ThinkingConfig(BaseModel):
@@ -127,7 +134,7 @@ class MessagesRequest(BaseModel):
     output_config: OutputConfig | None = None
     metadata: dict[str, Any] | None = None
     tools: list[ToolParam] | None = None
-    tool_choice: ToolChoiceParam | Literal['auto', 'any'] | None = None
+    tool_choice: ToolChoiceParam | None = None
     service_tier: Literal['auto', 'standard_only'] | None = None
     # LMDeploy-compatible generation extensions.
     repetition_penalty: float | None = Field(default=None, gt=0, allow_inf_nan=False)
@@ -143,6 +150,7 @@ class MessagesRequest(BaseModel):
         description=('Token IDs as input. Only used when messages is empty. '
                      'Mutually exclusive with non-empty messages.'),
     )
+    image_tokens_expanded: bool = Field(default=False, strict=True)
     # Mirrors ImageDataFormat from lmdeploy/serve/openai/protocol.py
     image_data: str | dict | list[str | dict] | None = Field(
         default=None,
@@ -406,6 +414,7 @@ class CountTokensRequest(BaseModel):
     messages: list[MessageParam]
     system: str | list[ContentBlockParam] | None = None
     tools: list[ToolParam] | None = None
+    tool_choice: ToolChoiceParam | None = None
     thinking: ThinkingConfig | None = None
     output_config: OutputConfig | None = None
 

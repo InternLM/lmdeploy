@@ -533,6 +533,7 @@ def test_model_agent_dp_connector_only_step_finishes_after_rendezvous(monkeypatc
 
     outputs = []
     agent = agent_module.BaseModelAgent.__new__(agent_module.BaseModelAgent)
+    agent.spec_agent = SimpleNamespace(packed_verification=None)
     agent.rank = 2
     agent.kv_connector = _Connector()
     agent._prepare_dp_v1 = prepare_dp
@@ -712,7 +713,7 @@ def test_model_agent_restores_both_caches_and_saves_after_speculative_forward(mo
     agent.ssm_state_cursor = None
     agent.rank = 0
     agent.kv_connector = _Connector()
-    agent.spec_agent = SimpleNamespace(is_enabled=lambda: True,
+    agent.spec_agent = SimpleNamespace(packed_verification=None, is_enabled=lambda: True,
                                        get_proposal_method=lambda: None,
                                        cache_engine=SimpleNamespace(copy_logical_blocks=copy_mtp_blocks))
     agent.need_output = False
@@ -768,7 +769,8 @@ def test_scoring_and_connector_replies_report_last_nonempty_dp_round(monkeypatch
     agent._out_que = asyncio.Queue()
     agent.state = SimpleNamespace(is_sleeping=False)
     agent.enable_microbatch = False
-    agent.spec_agent = SimpleNamespace(is_enabled=lambda: False, get_proposal_method=lambda: None)
+    agent.spec_agent = SimpleNamespace(packed_verification=None,
+                                       is_enabled=lambda: False, get_proposal_method=lambda: None)
     agent.kv_connector = Mock(get_finished=Mock(return_value=KVConnectorOutput()))
     agent.need_output = True
     agent.memdecode_agent = agent.cache_engine = agent.ssm_state_cursor = None

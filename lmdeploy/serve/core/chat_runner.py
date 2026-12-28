@@ -165,6 +165,7 @@ class ChatRunner:
                 chat_template_kwargs=_chat_template_kwargs_from_request(parsed_request),
                 input_ids=input_ids,
                 media_io_kwargs=parsed_request.media_io_kwargs,
+                image_tokens_expanded=parsed_request.image_tokens_expanded,
                 mm_processor_kwargs=parsed_request.mm_processor_kwargs,
                 **options.preprocess_kwargs,
             )

@@ -509,6 +509,7 @@ def fused_moe(
     renormalize: bool,
     moe_metadata: MoeMetadata,
     chunked_moe_layout=None,
+    act_func=None,
 ) -> Tensor:
     """Implement the Fused Mixture of Experts (MoE) model.
 
@@ -526,8 +527,7 @@ def fused_moe(
     Returns:
         Tensor: The output tensor of the Fused Mixture of Experts (MoE) model.
     """
-    fused_moe_impl = npu_ops.fused_moe
-    args = (
+    return npu_ops.fused_moe(
         hidden_states,
         gate_up_weights,
         down_weights,
@@ -536,10 +536,9 @@ def fused_moe(
         topk,
         renormalize,
         moe_metadata,
+        chunked_moe_layout,
+        act_func=act_func,
     )
-    if chunked_moe_layout is None:
-        return fused_moe_impl(*args)
-    return fused_moe_impl(*args, chunked_moe_layout)
 
 
 def fused_moe_w8a8(
@@ -553,6 +552,7 @@ def fused_moe_w8a8(
     topk: int,
     renormalize: bool,
     moe_metadata: MoeMetadata,
+    act_func=None,
 ) -> Tensor:
     """Run dynamic W8A8 MoE through the vendor's non-fused fallback.
 
@@ -572,6 +572,7 @@ def fused_moe_w8a8(
         topk,
         renormalize,
         moe_metadata,
+        act_func=act_func,
     )
 
 
