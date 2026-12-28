@@ -37,7 +37,11 @@ def _quantize_nvfp4_core(w_dense: torch.Tensor):
     scaled = groups * ((2688.0 / amax_w) / scale)
 
     grid = torch.tensor(_E2M1_VALUES, device=w_dense.device)
-    mag = torch.argmin((scaled.unsqueeze(-1) - grid).abs(), dim=-1)  # [N, K/16, 16]
+    # The grid stores magnitudes: quantize |scaled|, then apply the sign
+    # bit. Matching the signed values against the non-negative grid pulled
+    # every negative magnitude onto code 0 (-0.0 after the sign), silently
+    # dropping the sign path from the roundtrip (review of #5173).
+    mag = torch.argmin((scaled.abs().unsqueeze(-1) - grid).abs(), dim=-1)  # [N, K/16, 16]
     sign = (scaled < 0).to(torch.uint8)
     codes = ((mag.to(torch.uint8) & 0x7) | (sign << 3)).view(n, k)  # [N, K]
     # Two codes per byte: even k in the low nibble, odd k in the high nibble.

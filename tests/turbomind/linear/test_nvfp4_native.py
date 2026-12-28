@@ -26,6 +26,42 @@ def _dequant_nvfp4(bits: torch.Tensor, scale: torch.Tensor, global_scale: torch.
     return _dequant_nvfp4_core(bits, scale, global_scale).t().contiguous()
 
 
+def _supported_plan_dtype() -> torch.dtype:
+    """Plan dtype the local registry actually serves for NVFP4.
+
+    The SM80/SM86 lanes ship an fp16 family; SM90+ only a bf16 one (review of #5173). Hardcoding fp16 aborted the whole
+    suite on Hopper with `no GEMM family accepts` before any assertion ran.
+    """
+    from lmdeploy.turbomind.linear import get_linear
+
+    linear = get_linear()
+    with linear._activate():
+        for dtype in (torch.float16, torch.bfloat16):
+            try:
+                linear.get_weight_plan(weight_format=NVFP4Format(), dtype=dtype)
+            except NotImplementedError:
+                continue
+            return dtype
+    pytest.fail('no GEMM family accepts the NVFP4 format on this device')
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+def test_fp16_plan_rejection_is_loud():
+    """fp16 is not a portable NVFP4 plan dtype: where the local registry
+    ships no fp16 family (e.g. SM90), the query must fail loudly instead of
+    silently substituting another lane (review of #5173)."""
+    from lmdeploy.turbomind.linear import get_linear
+
+    linear = get_linear()
+    with linear._activate():
+        try:
+            linear.get_weight_plan(weight_format=NVFP4Format(), dtype=torch.float16)
+            pytest.skip('this device ships an fp16 NVFP4 family')
+        except NotImplementedError as exc:
+            assert 'no GEMM family accepts' in str(exc)
+            assert 'torch.float16' in str(exc)
+
+
 def test_split_qkv_passes_global_scale_through():
     """Per-tensor global_scale bypasses output-dim transforms (split/fuse)
     and lands in every output Linear: the fold path used to pop the tensor,
@@ -168,6 +204,7 @@ def test_nvfp4_native_forward_matches_reference():
     """
     from lmdeploy.turbomind.linear import get_linear
 
+    plan_dtype = _supported_plan_dtype()
     torch.manual_seed(0)
     fmt = NVFP4Format()
     for K, N, M in ((512, 128, 64), (2048, 256, 8)):
@@ -185,7 +222,7 @@ def test_nvfp4_native_forward_matches_reference():
 
         linear = get_linear()
         with linear._activate():
-            plan = linear.get_weight_plan(weight_format=fmt, dtype=torch.float16)
+            plan = linear.get_weight_plan(weight_format=fmt, dtype=plan_dtype)
             # prepare_weight finalizes internally: the raw checkpoint
             # global scale (a divisor) goes in as-is.
             weight = linear.prepare_weight(
@@ -194,10 +231,10 @@ def test_nvfp4_native_forward_matches_reference():
                 scales=scale.to(torch.float8_e4m3fn).cuda(),
                 global_scale=global_scale.reshape(1).cuda(),
             )
-            x = torch.randn(M, K, device='cuda', dtype=torch.float16)
+            x = torch.randn(M, K, device='cuda', dtype=plan_dtype)
             exec_plan, out, _ = linear.tune(x, weight)
 
-        assert out.dtype == torch.float16
+        assert out.dtype == plan_dtype
 
         # Reference 1: exact fp32 reconstruction of the raw bundle.
         w_ref = _dequant_nvfp4(bits, scale, global_scale)  # [K, N]
@@ -248,14 +285,15 @@ def test_nvfp4_grouped_forward_matches_reference():
             assert not torch.allclose(gs_l[i].cpu(), gs_l[j].cpu()), \
                 f'global scales must be pairwise distinct (experts {i},{j})'
 
+    plan_dtype = _supported_plan_dtype()
     linear = get_linear()
     with linear._activate():
-        plan = linear.get_weight_plan(weight_format=fmt, dtype=torch.float16, grouped=True)
+        plan = linear.get_weight_plan(weight_format=fmt, dtype=plan_dtype, grouped=True)
         weight = linear.prepare_weight(bits_l, plan=plan, scales=scales_l, global_scale=gs_l)
 
-        x = torch.randn(T, K, device='cuda', dtype=torch.float16)
+        x = torch.randn(T, K, device='cuda', dtype=plan_dtype)
         exec_plan, out, _ = linear.tune(x, weight, offsets=offsets)
-        assert out.dtype == torch.float16
+        assert out.dtype == plan_dtype
 
     # Reference: each expert's segment against its own dequantized weight.
     # The kernel writes the output dtype; on bf16 lanes rounding the FP32
@@ -297,7 +335,7 @@ def test_fuse_weight_rejects_global_scale():
 
     linear = get_linear()
     with linear._activate():
-        plan = linear.get_weight_plan(weight_format=NVFP4Format(), dtype=torch.float16)
+        plan = linear.get_weight_plan(weight_format=NVFP4Format(), dtype=_supported_plan_dtype())
         w = torch.zeros(16, 64, dtype=torch.uint8)
         with pytest.raises(ValueError, match='global scale'):
             linear.fuse_weight((w, w), plan=plan, global_scale=torch.tensor([2.0]))
@@ -316,9 +354,10 @@ def test_cpu_source_packing_parity():
     w_dense = torch.randn(N, K) * (0.1 / math.sqrt(K))
     bits, scale, global_scale = _quantize_nvfp4(w_dense)
 
+    plan_dtype = _supported_plan_dtype()
     linear = get_linear()
     with linear._activate():
-        plan = linear.get_weight_plan(weight_format=fmt, dtype=torch.float16)
+        plan = linear.get_weight_plan(weight_format=fmt, dtype=plan_dtype)
         weight_cpu = linear.prepare_weight(
             bits,
             plan=plan,
@@ -331,7 +370,7 @@ def test_cpu_source_packing_parity():
             scales=scale.to(torch.float8_e4m3fn).cuda(),
             global_scale=global_scale.reshape(1).cuda(),
         )
-        x = torch.randn(M, K, device='cuda', dtype=torch.float16)
+        x = torch.randn(M, K, device='cuda', dtype=plan_dtype)
         _, out_cpu, _ = linear.tune(x, weight_cpu)
         _, out_gpu, _ = linear.tune(x, weight_gpu)
 
