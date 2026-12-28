@@ -159,6 +159,11 @@ with set_envs():
     ncp_mla_fused_sk = env_to_bool('NCP_MLA_FUSED_SK', False)
     ncp_mla_headinner = env_to_int('NCP_MLA_HEADINNER', 3)
     ncp_mla_idx_fuse = env_to_bool('NCP_MLA_IDX_FUSE', True)
+    # Dynamic-length decode graph: MLA decode kernels read device kv_seqlens
+    # and page tables at replay time (sequence length no longer in graph key).
+    ncp_mla_dyn_window = env_to_bool('NCP_MLA_DYN_WINDOW', True)
+    ncp_mla_dyn_splits = env_to_int('NCP_MLA_DYN_SPLITS', 16)
+    ncp_mla_dyn_block_n = env_to_int('NCP_MLA_DYN_BLOCK_N', 16)
     ncp_mla_prefill_vect_cells = env_to_int('NCP_MLA_PREFILL_VECT_CELLS', 1 << 18)
     ncp_mla_triton = env_to_bool('NCP_MLA_TRITON', True)
     ncp_wide_rms_fused = env_to_bool('NCP_WIDE_RMS_FUSED', True)

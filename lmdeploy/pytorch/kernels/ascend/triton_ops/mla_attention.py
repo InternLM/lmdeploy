@@ -178,6 +178,71 @@ def _mla_sk_partial_kernel(
 
 
 @triton.jit
+def _mla_dyn_sk_partial_kernel(
+    # Dynamic-length decode split-K phase 1. Unlike the static-window SK
+    # kernel, the per-row sequence length is read from the device
+    # ``kv_seqlens`` buffer inside the kernel and slots are computed from the
+    # refreshed device block table on the fly. Grid is fixed by (rows, heads,
+    # NUM_SPLITS), so an NPUGraph captured once replays for any sequence length
+    # that fits the captured page-table width (vllm-ascend full-graph model).
+    qa_ptr, blocks_ptr, pages_ptr, scales_ptr, kv_seqlens_ptr, part_ptr,
+    stride_qa_r, stride_qa_h, stride_blocks_r,
+    stride_pg_s, stride_sc_s, stride_sc_h,
+    stride_part_r, stride_part_h, stride_part_b,
+    SCALE: tl.constexpr, RANK: tl.constexpr, D: tl.constexpr,
+    BLOCK_N: tl.constexpr, PAGE_SIZE: tl.constexpr, NUM_SPLITS: tl.constexpr,
+):
+    pid_r = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    pid_s = tl.program_id(2)
+    offs_lat = tl.arange(0, RANK)
+    offs_pos = tl.arange(0, D - RANK)
+    qa_lat = tl.load(qa_ptr + pid_r * stride_qa_r + pid_h * stride_qa_h + offs_lat).to(tl.float32)
+    qa_pos = tl.load(qa_ptr + pid_r * stride_qa_r + pid_h * stride_qa_h + RANK + offs_pos).to(tl.float32)
+    kv_len = tl.load(kv_seqlens_ptr + pid_r).to(tl.int32)
+    total_blocks = (kv_len + BLOCK_N - 1) // BLOCK_N
+    q = total_blocks // NUM_SPLITS
+    r = total_blocks - q * NUM_SPLITS
+    b_start = pid_s * q + tl.minimum(pid_s, r)
+    b_end = b_start + q + tl.where(pid_s < r, 1, 0)
+    m = -1.0e30
+    l = 0.0
+    acc = tl.zeros((RANK,), dtype=tl.float32)
+    for blk in tl.range(b_start, b_end):
+        offs_n = blk * BLOCK_N + tl.arange(0, BLOCK_N)
+        active = offs_n < kv_len
+        page_cols = offs_n // PAGE_SIZE
+        in_page = offs_n - page_cols * PAGE_SIZE
+        block_ids = tl.load(blocks_ptr + pid_r * stride_blocks_r + page_cols,
+                            mask=active, other=0)
+        slot = block_ids.to(tl.int64) * PAGE_SIZE + in_page.to(tl.int64)
+        rec_lat = tl.load(pages_ptr + slot[:, None] * stride_pg_s + offs_lat[None, :],
+                          mask=active[:, None], other=0.0).to(tl.float32)
+        s_lat = tl.sum(qa_lat[None, :] * rec_lat, axis=1)
+        sc = tl.load(scales_ptr + slot * stride_sc_s + pid_h * stride_sc_h,
+                     mask=active, other=0.0)
+        rec_pos = tl.load(pages_ptr + slot[:, None] * stride_pg_s + RANK + offs_pos[None, :],
+                          mask=active[:, None], other=0.0).to(tl.float32)
+        s_pos = tl.sum(qa_pos[None, :] * rec_pos, axis=1)
+        score = (s_lat * sc + s_pos) * SCALE
+        score = tl.where(active, score, -1.0e30)
+        m_b = tl.max(score, axis=0)
+        p = tl.where(active, tl.exp(score - m_b), 0.0)
+        l_b = tl.sum(p, axis=0)
+        acc_b = tl.sum(p[:, None] * rec_lat, axis=0)
+        m_new = tl.maximum(m, m_b)
+        corr = tl.exp(m - m_new)
+        corr_b = tl.exp(m_b - m_new)
+        l = l * corr + l_b * corr_b
+        acc = acc * corr + acc_b * corr_b
+        m = m_new
+    base = pid_r * stride_part_r + pid_h * stride_part_h + pid_s * stride_part_b
+    tl.store(part_ptr + base + offs_lat, acc)
+    tl.store(part_ptr + base + RANK, m)
+    tl.store(part_ptr + base + RANK + 1, l)
+
+
+@triton.jit
 def _mla_sk_merge_kernel(
     # Phase A-SK phase 2 kernel, grid (rows, heads): online-merge of the
     # per-block partials (standard flash-attention rescale, one pass, no
@@ -421,6 +486,91 @@ def _validate_mla_inputs(q_all, gain, content_key_weight, value_weight_t, idx, p
     for tensor in (gain, content_key_weight, value_weight_t, idx, pages_flat, scales_flat, tokend):
         if tensor.device != device:
             raise ValueError('all MLA kernel inputs must be on the same device.')
+
+
+def _validate_dynamic_mla_inputs(q_all, gain, content_key_weight, value_weight_t, blocks,
+                                pages_flat, scales_flat, kv_seqlens, rank, qk_dim, v_dim,
+                                heads, dtype, page_size, num_splits, block_n):
+    """Validate the dynamic-length decode graph MLA path before kernel launch."""
+    if q_all.device.type != 'npu':
+        raise ValueError('dynamic MLA attention requires NPU tensors.')
+    if q_all.dtype != torch.bfloat16 or dtype != torch.bfloat16:
+        raise ValueError('dynamic MLA attention requires bfloat16 q_all and dtype.')
+    if q_all.dim() != 3 or q_all.shape[1] != heads:
+        raise ValueError('q_all must have shape [rows, heads, qk_dim + pos_dim].')
+    if heads <= 0 or rank <= 0 or qk_dim <= 0 or v_dim <= 0:
+        raise ValueError('dynamic MLA dimensions must be positive.')
+    pos_dim = q_all.shape[-1] - qk_dim
+    if pos_dim <= 0 or pos_dim % 64 != 0:
+        raise ValueError('position width must be a positive multiple of 64.')
+    if rank & (rank - 1) != 0:
+        raise ValueError('rank must be a power of two for dynamic MLA kernels.')
+    if page_size <= 0 or page_size & (page_size - 1) != 0:
+        raise ValueError('page_size must be a power of two.')
+    if num_splits <= 0 or block_n <= 0 or block_n & (block_n - 1) != 0:
+        raise ValueError('num_splits and power-of-two block_n must be positive.')
+    if gain.dtype not in (torch.bfloat16, torch.float32) or gain.shape != (qk_dim,):
+        raise ValueError('gain must be bfloat16 or float32 [qk_dim].')
+    if content_key_weight.dtype != torch.bfloat16 or content_key_weight.shape != (heads, qk_dim, rank):
+        raise ValueError('content_key_weight must be bfloat16 [heads, qk_dim, rank].')
+    if value_weight_t.dtype != torch.bfloat16 or value_weight_t.shape != (heads, rank, v_dim):
+        raise ValueError('value_weight_t must be bfloat16 [heads, rank, v_dim].')
+    rows = q_all.shape[0]
+    if (blocks.dim() != 2 or blocks.shape[0] != rows or blocks.shape[1] <= 0
+            or blocks.dtype not in (torch.int32, torch.int64) or blocks.stride(-1) != 1):
+        raise ValueError('blocks must be contiguous [rows, pages] int32/int64.')
+    if (pages_flat.dtype != torch.bfloat16 or pages_flat.dim() != 2
+            or pages_flat.shape[1] < rank + pos_dim or pages_flat.stride(-1) != 1):
+        raise ValueError('pages_flat must be bfloat16 [nslots, rank + pos_dim] with unit inner stride.')
+    if (scales_flat.dtype != torch.float32 or scales_flat.dim() != 2
+            or scales_flat.shape[0] != pages_flat.shape[0] or scales_flat.shape[1] != heads
+            or scales_flat.stride(-1) != 1):
+        raise ValueError('scales_flat must be float32 [nslots, heads] with unit inner stride.')
+    if (kv_seqlens.dtype != torch.int32 or kv_seqlens.dim() != 1
+            or kv_seqlens.shape[0] != rows or kv_seqlens.stride(0) != 1):
+        raise ValueError('kv_seqlens must be contiguous int32 [rows].')
+    device = q_all.device
+    for tensor in (gain, content_key_weight, value_weight_t, blocks, pages_flat,
+                   scales_flat, kv_seqlens):
+        if tensor.device != device:
+            raise ValueError('all dynamic MLA kernel inputs must be on the same device.')
+
+
+def batched_mla_attention_dynamic_decode(q_all, gain, content_key_weight, value_weight_t,
+                                         blocks, pages_flat, scales_flat, kv_seqlens,
+                                         scale_factor, rank, qk_dim, v_dim, heads, dtype,
+                                         *, page_size, num_splits=16, block_n=16):
+    """Sequence-length-independent decode MLA attention for full-graph replay.
+
+    ``kv_seqlens`` and ``blocks`` are fixed-address device buffers refreshed by
+    the decode graph fill kernel every replay; the Triton kernel reads them on
+    device, so one captured NPUGraph serves any history length that fits the
+    captured page-table width. Returns [rows, heads, v_dim] bf16 with padding
+    rows (kv_seqlens == 0) exactly zero.
+    """
+    _validate_dynamic_mla_inputs(q_all, gain, content_key_weight, value_weight_t, blocks,
+                                 pages_flat, scales_flat, kv_seqlens, rank, qk_dim, v_dim,
+                                 heads, dtype, page_size, num_splits, block_n)
+    rows = q_all.shape[0]
+    d = rank + q_all.shape[-1] - qk_dim
+    q_scaled = q_all[:, :, :qk_dim] * gain
+    absorbed = torch.matmul(q_scaled.transpose(0, 1), content_key_weight).transpose(0, 1)
+    qa = torch.cat((absorbed, q_all[:, :, qk_dim:]), dim=-1).float().contiguous()
+    part = q_all.new_empty((rows, heads, num_splits, rank + 2), dtype=torch.float32)
+    _mla_dyn_sk_partial_kernel[(rows, heads, num_splits)](
+        qa, blocks, pages_flat, scales_flat, kv_seqlens, part,
+        qa.stride(0), qa.stride(1), blocks.stride(0),
+        pages_flat.stride(0), scales_flat.stride(0), scales_flat.stride(1),
+        part.stride(0), part.stride(1), part.stride(2),
+        SCALE=scale_factor, RANK=rank, D=d, BLOCK_N=block_n, PAGE_SIZE=page_size,
+        NUM_SPLITS=num_splits, num_warps=4)
+    latent = q_all.new_empty((rows, heads, rank), dtype=dtype)
+    _mla_sk_merge_kernel[(rows, heads)](
+        part, latent, part.stride(0), part.stride(1), part.stride(2),
+        latent.stride(0), latent.stride(1), num_splits, RANK=rank, num_warps=4)
+    out = torch.matmul(latent.transpose(0, 1), value_weight_t).transpose(0, 1)
+    live = (kv_seqlens > 0).unsqueeze(-1).unsqueeze(-1)
+    return torch.where(live, out, torch.zeros_like(out))
 
 
 def batched_mla_attention_fused_decode(q_all, gain, content_key_weight, value_weight_t, idx,

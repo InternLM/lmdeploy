@@ -261,6 +261,19 @@ class NCPGraphMixin(CudaGraphMixin):
     # only needs to check the request-shape conditions below.
     _graph_backends = ('cuda', 'ascend')
 
+    def _dynamic_window_eligible(self) -> bool:
+        """Whether the compact MLA decode path can replay arbitrary-length
+        context inside one captured graph (device kv_seqlens/block-table)."""
+        from lmdeploy.pytorch import envs as _envs
+        if not _envs.ncp_mla_dyn_window:
+            return False
+        config = getattr(self, 'config', None)
+        if config is None:
+            return False
+        rank = int(getattr(config, 'kv_lora_rank', 0) or 0)
+        pos_dim = int(getattr(config, 'qk_pos_emb_head_dim', 0) or 0)
+        return rank > 0 and rank % 128 == 0 and rank & (rank - 1) == 0 and pos_dim > 0 and pos_dim % 64 == 0
+
     def support_cuda_graph(self, **kwargs):
         """Check that all text requests and active concept requests can use
         whole-model decode."""
@@ -273,18 +286,19 @@ class NCPGraphMixin(CudaGraphMixin):
         if data is None or kwargs.get('is_dummy') or kwargs.get('inputs_embeds') is not None:
             return False
         if get_backend().get_name() == 'ascend':
-            # Only the default compact MLA graph path reads a static
-            # graph_read_window(); it masks lanes past the fill-refreshed
-            # kv_seqlens inside the graph. Longer requests stay on the eager
-            # decode path. CUDA's compact MLA guards history per call and the
-            # FA3/FlashMLA paths keep the existing CUDA behaviour, so no
-            # session-length gate applies there.
-            from lmdeploy.pytorch.backends.default.graph_utils import graph_read_window
-            window = graph_read_window()
-            if max(data.text.history_lengths, default=0) + 1 > window:
-                return False
-            if max(data.concept.history_lengths, default=0) + 1 > window:
-                return False
+            # With the dynamic-window MLA decode kernels the captured graph
+            # reads the fill-refreshed device kv_seqlens/blocks at replay, so
+            # sequence length is no longer part of the graph key (only the
+            # page-table capacity must fit the captured buffer). Keep the
+            # legacy static read-window gate for shapes/configs that do not
+            # take the dynamic path or when explicitly disabled.
+            if not self._dynamic_window_eligible():
+                from lmdeploy.pytorch.backends.default.graph_utils import graph_read_window
+                window = graph_read_window()
+                if max(data.text.history_lengths, default=0) + 1 > window:
+                    return False
+                if max(data.concept.history_lengths, default=0) + 1 > window:
+                    return False
         return (kwargs['input_ids'].numel() == len(data.text.query_lengths)
                 and all(q == 1 for q in data.text.query_lengths)
                 and min(data.text.history_lengths, default=0) > 0

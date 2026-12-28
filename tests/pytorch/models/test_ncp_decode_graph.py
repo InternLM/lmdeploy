@@ -65,6 +65,17 @@ def test_decode_page_reservation_covers_growth_and_skew(histories, widths):
     assert decode_key(metadata, 64, reserved_pages=40)[1:] == widths
 
 
+def test_dynamic_window_decode_key_is_stable_across_context_lengths():
+    # With reserved page capacity covering the full session, the graph key no
+    # longer changes when a decode request's history crosses 2048/4096 tokens.
+    keys = []
+    for history in (1024, 2048, 4096):
+        histories = (history, history, history, history)
+        metadata = NCPMetadata.build(SequenceInfo(histories, (1,) * 4, histories, (1, 2, 3, 4)))
+        keys.append(decode_key(metadata, 64, reserved_pages=4096))
+    assert keys[0] == keys[1] == keys[2]
+
+
 def test_decode_warmup_covers_both_clocks_and_respects_capacity():
     sizes = text_capture_sizes(23)
     assert sizes == [1, 2, 4, 8, 16, 23]
@@ -187,21 +198,41 @@ def test_support_cuda_graph_history_window_is_ascend_only(monkeypatch, backend_n
             concept=SimpleNamespace(history_lengths=(min(history, 4),)),
         )
 
-    def support(history, window):
+    def support(history, window, *, dynamic=False):
         monkeypatch.setattr(_envs, 'ncp_graph_window', window, raising=False)
         meta = build_meta(history)
         kw = dict(input_ids=torch.tensor([[1]]), ncp_metadata=meta, is_dummy=False, inputs_embeds=None)
         monkeypatch.setattr(_dg, 'get_backend',
                             lambda: SimpleNamespace(get_name=lambda: backend_name))
-        return _dg.NCPGraphMixin().support_cuda_graph(**kw)
+        mixin = _dg.NCPGraphMixin()
+        if dynamic:
+            mixin.config = SimpleNamespace(kv_lora_rank=512, qk_pos_emb_head_dim=64)
+        return mixin.support_cuda_graph(**kw)
 
     assert support(100, 2048) is True
     assert support(2047, 2048) is True
+    # Dynamic-window eligibility also requires compatible MLA geometry.
+    monkeypatch.setattr(_envs, 'ncp_mla_dyn_window', True, raising=False)
+    mixin_small = _dg.NCPGraphMixin()
+    mixin_small.config = SimpleNamespace(kv_lora_rank=8, qk_pos_emb_head_dim=64)
+    assert mixin_small._dynamic_window_eligible() is False
+    mixin_ok = _dg.NCPGraphMixin()
+    mixin_ok.config = SimpleNamespace(kv_lora_rank=512, qk_pos_emb_head_dim=64)
+    assert mixin_ok._dynamic_window_eligible() is True
+    monkeypatch.setattr(_envs, 'ncp_mla_dyn_window', False, raising=False)
+    assert mixin_ok._dynamic_window_eligible() is False
+    monkeypatch.setattr(_envs, 'ncp_mla_dyn_window', True, raising=False)
     if backend_name == 'cuda':
         # No session-length gate on CUDA.
         assert support(2048, 2048) is True
         assert support(4096, 2048) is True
     else:
+        monkeypatch.setattr(_envs, 'ncp_mla_dyn_window', False, raising=False)
         # The static read window keeps longer requests on the eager path.
         assert support(2048, 2048) is False
         assert support(4096, 2048) is False
+        # Dynamic-window compact MLA graph has no sequence-length gate.
+        monkeypatch.setattr(_envs, 'ncp_mla_dyn_window', True, raising=False)
+        assert support(2048, 2048, dynamic=True) is True
+        assert support(4096, 2048, dynamic=True) is True
+        assert support(16384, 2048, dynamic=True) is True

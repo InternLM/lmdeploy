@@ -84,6 +84,14 @@ try:
 except ImportError:  # pragma: no cover - non-NPU / no-triton environments
     _HAS_TRITON_MLA = False
 
+try:
+    from ...kernels.ascend.triton_ops.mla_attention import (
+        batched_mla_attention_dynamic_decode as _dynamic_decode_fn)
+    _HAS_DYN_MLA = True
+except ImportError:  # pragma: no cover - older triton module without dynamic kernel
+    _dynamic_decode_fn = None
+    _HAS_DYN_MLA = False
+
 # Phase-A fused decode softmax kernel (mla_fullchain_fusion). Same import
 # module as the round2 kernels; a missing symbol keeps the round2 path.
 try:
@@ -125,6 +133,10 @@ except ImportError:  # pragma: no cover
 # (daemon re-run); NCP_MLA_TRITON=0 is the kill-switch.
 def _triton_mla_enabled() -> bool:
     return _envs.ncp_mla_triton
+
+
+def _dynamic_window_enabled() -> bool:
+    return _envs.ncp_mla_dyn_window
 
 
 def mla_split_enabled() -> bool:
@@ -963,6 +975,30 @@ class DefaultMLAProjectionImpl(MLAProjectionImpl):
 
         decode_all = decode_like and (sum(query_lengths) == len(q_all) or capturing)
         if decode_all:
+            if (capturing and _HAS_DYN_MLA and _dynamic_window_enabled() and _triton_mla_enabled()
+                    and q_all.device.type == 'npu' and q_all.dtype == torch.bfloat16
+                    and rank > 0 and rank % 128 == 0 and rank & (rank - 1) == 0
+                    and pos_dim > 0 and pos_dim % 64 == 0):
+                # Dynamic-window decode graph: once the graph gate admits
+                # arbitrary sequence lengths, capture MUST use the dynamic
+                # kernel; silently falling back to the static read-window path
+                # would bake a 2048-lane limit into a graph expected to replay
+                # longer contexts.
+                if (pages_flat is None or scales_flat is None
+                        or metadata.kv_seqlens is None
+                        or metadata.kv_seqlens.dtype != torch.int32
+                        or metadata.kv_seqlens.shape[0] != len(q_all)
+                        or blocks.shape[0] != len(q_all)):
+                    raise ValueError('Dynamic-window decode graph capture requires contiguous compact '
+                                     'pages/scales and capacity-sized kv_seqlens/block_offsets.')
+                num_splits = max(1, int(_envs.ncp_mla_dyn_splits))
+                block_n = max(1, int(_envs.ncp_mla_dyn_block_n))
+                return _dynamic_decode_fn(
+                    q_all, weights.k_content_norm, content_key_weight,
+                    self._value_weight_t(weights), blocks, pages_flat, scales_flat,
+                    metadata.kv_seqlens, total_dim ** -0.5, rank, qk_dim, v_dim,
+                    heads, dtype, page_size=page_size, num_splits=num_splits,
+                    block_n=block_n)
             if _idx_fuse_enabled():
                 # decode_b16_index_gather_fuse phaseA: per-step window table
                 # built from the live block table (no cross-step state),
