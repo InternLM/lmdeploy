@@ -6481,21 +6481,33 @@ def test_engram_internal_checkpoint_reuses_cached_ops(monkeypatch):
     assert history[:2].tolist() == [[5, 6, 7], [-1, 4, 5]]
 
 
-def test_online_update_tx_id_rolls_back_only_on_zero_write_abort():
+def test_online_update_tx_id_resets_to_committed_on_any_abort():
     model = _gate2_cpu_model()
+    model._committed_online_tx_id = 7
     model._online_update_tx_id = 7
     model.begin_weight_update()
-    model.begin_weight_update()  # A second bucket must keep the original snapshot.
+    model.begin_weight_update()  # A second bucket must keep the same pending tx_id.
     assert model._online_update_tx_id == 8
     model.abort_weight_update()
     assert model._online_update_tx_id == 7
 
+    # Even after a partial regular-weight mutation, abort MUST reset tx_id to the unanimous
+    # committed baseline so peers that did not write never diverge on the next full reload.
     model.begin_weight_update()
     model.load_weights([('embed.weight', torch.zeros_like(model.embed.weight))])
+    assert model._online_update_tx_id == 8
     model.abort_weight_update()
+    assert model._online_update_tx_id == 7
+    model.abort_weight_update()  # Repeated abort stays idempotent.
+    assert model._online_update_tx_id == 7
+
+    # Only unanimous global commit advances the committed baseline.
+    model.begin_weight_update()
     assert model._online_update_tx_id == 8
-    model.abort_weight_update()  # The loader and the transaction owner can both abort.
-    assert model._online_update_tx_id == 8
+    model.commit_weight_update()
+    assert model._committed_online_tx_id == 8 and model._online_update_tx_id == 8
+    model.begin_weight_update()
+    assert model._online_update_tx_id == 9
 
 
 def test_online_update_fences_forward_and_graph_fill(monkeypatch):
@@ -6524,6 +6536,7 @@ def test_online_update_fences_forward_and_graph_fill(monkeypatch):
         with pytest.raises(RuntimeError, match='in progress'):
             model.get_logits(hidden)
         model.process_weights_after_loading()
+        model.commit_weight_update()
         assert model.support_cuda_graph(None, None, [])
         assert model.get_logits(hidden).shape == (1, 1, model.args.vocab_size)
         model.begin_weight_update()

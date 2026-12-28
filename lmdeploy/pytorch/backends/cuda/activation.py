@@ -14,8 +14,10 @@ class TritonSiluAndMulImpl(DefaultSiluAndMulImpl):
 
     def forward(self, x):
         """forward."""
+        if not x.is_cuda:
+            return super().forward(x)
         if self.swiglu_limit is not None:
-            if x.is_cuda and not self.enable_deterministic:
+            if not self.enable_deterministic:
                 return v41_swiglu_clamp(x, limit=self.swiglu_limit)
             return super().forward(x)
         out = None

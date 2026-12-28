@@ -10,7 +10,7 @@ class DefaultSiluAndMulImpl(SiluAndMulImpl):
     """Silu + multiple residual fused implementation."""
 
     def __init__(self, inplace: bool, swiglu_limit: float | None = None):
-        self.swiglu_limit = swiglu_limit
+        self.swiglu_limit = swiglu_limit if (swiglu_limit is not None and swiglu_limit > 0) else None
         self.inplace = inplace
         self.silu = nn.SiLU(inplace)
 

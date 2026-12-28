@@ -2405,9 +2405,48 @@ class BaseModelAgent:
             return frozenset(getattr(model, '_engram_embed_names', None) or ())
         return frozenset()
 
-    def _vote_engram_bucket(self, embeds, local_error: str | None) -> str | None:
+    def _stage_deferred_engram_embed(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
+        """Validate and stage an unfrozen Engram IPC tensor off GPU HBM."""
+        patched = getattr(self, 'patched_model', None)
+        model = patched.get_model() if patched is not None and hasattr(patched, 'get_model') else patched
+        engram = None
+        if model is not None and hasattr(model, 'layers'):
+            parts = name.split('.')
+            if len(parts) >= 2 and parts[0] == 'layers' and parts[1].isdigit():
+                lid = int(parts[1])
+                if 0 <= lid < len(model.layers):
+                    engram = getattr(model.layers[lid], 'engram', None)
+        if engram is not None:
+            validate = getattr(engram, '_validate_online_embed_inputs', None)
+            if callable(validate):
+                validate(name, tensor, need_data=False)
+            store = getattr(engram, 'store', None)
+            if (
+                store is not None
+                and getattr(store, 'placement', None) == 'cpu'
+                and getattr(store, '_shm_handle', None) is not None
+                and getattr(store, '_shm_pg', None) is not None
+                and getattr(store, '_shm_world_size', 1) > 1
+                and getattr(store, '_shm_rank', 0) != 0
+            ):
+                return torch.empty(1, dtype=tensor.dtype, device='cpu').expand(tensor.shape)
+        return tensor.detach().to('cpu', copy=True)
+
+    def _vote_engram_bucket(
+        self,
+        embeds,
+        local_error: str | None,
+        *,
+        sort_signature: bool = True,
+    ) -> str | None:
         """All ranks must agree before any rank enters the Engram process group."""
-        signature = None if local_error is not None else tuple(sorted((name, str(t.dtype)) for name, t in embeds))
+        if local_error is not None:
+            signature = None
+        else:
+            entries = [(name, str(getattr(t, 'dtype', ''))) for name, t in embeds]
+            if sort_signature:
+                entries.sort()
+            signature = tuple(entries)
         vote = (signature, local_error)
         votes = [vote] * self.dist_config.world_size
         dist.all_gather_object(votes, vote, group=self.dist_ctx.cpu_group)
@@ -2632,8 +2671,9 @@ class BaseModelAgent:
                     regular_w, engram_w = [], []
                     for name, tensor in weights:
                         if name in defer_engram_names:
-                            # The transport can reuse the IPC buffer as soon as this callback returns.
-                            engram_w.append((name, tensor.detach().clone()))
+                            # The transport can reuse the IPC buffer as soon as this callback returns;
+                            # stage on host RAM (0 GiB GPU HBM) and use a 1-byte stub on non-writer SHM ranks.
+                            engram_w.append((name, self._stage_deferred_engram_embed(name, tensor)))
                         else:
                             regular_w.append((name, tensor))
                     self.__dict__.setdefault('_deferred_engram_embeds', []).extend(engram_w)
@@ -2823,7 +2863,7 @@ class BaseModelAgent:
                 # Vote on every bucket, including empty buckets and local preparation failures.
                 if embed_names:
                     embeds = [(n, t) for _, weights, _ in prepared for n, t in weights if n in embed_names]
-                    local_error = self._vote_engram_bucket(embeds, local_error)
+                    local_error = self._vote_engram_bucket(embeds, local_error, sort_signature=False)
                 if local_error is None:
                     try:
                         loaded_targets = _apply_bucket(prepared)

@@ -153,6 +153,25 @@ def test_non_cuda_clamp_dispatch():
         torch.testing.assert_close(backend.build_op(spec).forward(x), expected)
 
 
+@pytest.mark.parametrize('limit', [0.0, -1.0])
+def test_swiglu_limit_nonpositive_disables_clamping(limit):
+    from lmdeploy.pytorch.backends.cuda.activation import TritonSiluAndMulImpl
+    from lmdeploy.pytorch.backends.default.activation import DefaultSiluAndMulImpl
+
+    spec = SiluAndMulBuildSpec(inplace=False, swiglu_limit=limit)
+    assert spec.swiglu_limit is None
+    x = torch.tensor([[9., -3., -6., 5.]])
+    expected = F.silu(torch.tensor([[9., -3.]])) * torch.tensor([[-6., 5.]])
+    for impl in (
+        DefaultSiluAndMulImpl(False, limit),
+        TritonSiluAndMulImpl(False, limit),
+        DefaultOpsBackend.build_op(spec),
+        CudaOpsBackend.build_op(spec),
+    ):
+        assert impl.swiglu_limit is None
+        torch.testing.assert_close(impl.forward(x), expected)
+
+
 def test_cuda_cached_hooks_and_deterministic_dispatch(monkeypatch):
     from lmdeploy.pytorch.kernels.cuda import v41_router, v41_spec_rollback
 

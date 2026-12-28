@@ -947,7 +947,13 @@ class V41Engram(nn.Module):
         """Hard-release all GPU/offloaded/cached ``/dev/shm`` Engram resources."""
         self.store.on_release()
 
-    def _validate_online_embed_inputs(self, name: str, tensor: torch.Tensor) -> tuple[bool, torch.Tensor]:
+    def _validate_online_embed_inputs(
+        self,
+        name: str,
+        tensor: torch.Tensor,
+        *,
+        need_data: bool = True,
+    ) -> tuple[bool, torch.Tensor]:
         """Validate online Engram update preconditions and return ``(is_weight, raw_uint8_view)``."""
         if _engram_frozen_enabled():
             raise RuntimeError(
@@ -984,6 +990,8 @@ class V41Engram(nn.Module):
 
         # Always view as raw uint8 before any slicing/copy so float8_e8m0fnu bytes are never cast numerically.
         raw = tensor.detach()
+        if not need_data:
+            return is_weight, raw
         try:
             src_u8 = raw.view(torch.uint8)
         except RuntimeError:
@@ -1016,7 +1024,7 @@ class V41Engram(nn.Module):
             src_u8: torch.Tensor | None = None
             local_err = prior_error
             try:
-                is_weight, src_u8 = self._validate_online_embed_inputs(name, tensor)
+                is_weight, src_u8 = self._validate_online_embed_inputs(name, tensor, need_data=(shm_rank == 0))
                 if self.store.has_uva and torch.cuda.is_available() and torch.cuda.is_initialized():
                     torch.cuda.synchronize()
             except Exception as exc:

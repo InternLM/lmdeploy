@@ -21,6 +21,10 @@ class SiluAndMulBuildSpec(BuildSpec[SiluAndMulImpl]):
     inplace: bool = True
     swiglu_limit: float | None = None
 
+    def __post_init__(self):
+        if self.swiglu_limit is not None and self.swiglu_limit <= 0:
+            object.__setattr__(self, 'swiglu_limit', None)
+
 
 class GeluAndMulImpl(ABC):
     """Gelu + multiple residual fused implementation."""

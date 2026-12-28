@@ -1240,6 +1240,17 @@ def _exercise_unfrozen_engram_updates(rank, rendezvous):
                 with pytest.raises((RuntimeError, pickle.UnpicklingError), match=error):
                     agent.update_params(req)
                 assert not loads and not agent._weight_update_mutated
+
+            # P1-NORM-3: reversed [weight, scale] vs [scale, weight] order in update_params
+            # must be rejected in pre-vote before load_weights() writes any regular weights.
+            p0 = payload([('regular', torch.ones(1)), (weight, torch.ones(1)), (scale, torch.ones(1))])
+            p1 = payload([('regular', torch.ones(1)), (scale, torch.ones(1)), (weight, torch.ones(1))])
+            agent._update_params_ipc_tensor = torch.ones(3)
+            req = UpdateParamsRequest(serialized_named_tensors=[p0, p1],
+                                      load_format='flattened_bucket', finished=True)
+            with pytest.raises(RuntimeError, match='manifest'):
+                agent.update_params(req)
+            assert not loads and not agent._weight_update_mutated
     finally:
         dist.destroy_process_group()
 
@@ -1249,3 +1260,50 @@ def test_unfrozen_engram_ipc_and_update_params_pre_vote(tmp_path, monkeypatch):
         pytest.skip('Gloo required')
     monkeypatch.setenv('LMDEPLOY_V41_ENGRAM_FROZEN', '0')
     torch.multiprocessing.spawn(_exercise_unfrozen_engram_updates, args=((tmp_path / 'engram').as_uri(),), nprocs=2)
+
+
+def test_p1_norm_2_engram_ipc_host_staging_and_shm_non_writer_stub(monkeypatch):
+    """P1-NORM-2: deferred unfrozen Engram IPC staging validates eagerly, avoids GPU HBM, and stubs non-rank0 SHM."""
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+    from lmdeploy.pytorch.models.deepseek_v41.engram import V41Engram
+
+    monkeypatch.setenv('LMDEPLOY_V41_ENGRAM_FROZEN', '0')
+    store = SimpleNamespace(
+        placement='cpu',
+        num_embeddings=16,
+        head_dim=32,
+        block_size=32,
+        _offloaded_weight=None,
+        _offloaded_scale=None,
+        _shm_handle=object(),
+        _shm_pg=object(),
+        _shm_world_size=8,
+        _shm_rank=0,
+    )
+    engram = V41Engram.__new__(V41Engram)
+    engram.store = store
+    model = SimpleNamespace(layers=[SimpleNamespace(engram=None), SimpleNamespace(engram=engram)])
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.patched_model = SimpleNamespace(get_model=lambda: model)
+
+    name = 'layers.1.engram.embed.weight'
+    src = torch.full((16, 32), 7, dtype=torch.uint8)
+
+    # Writer rank (shm_rank=0): stages full independent CPU copy.
+    staged0 = agent._stage_deferred_engram_embed(name, src)
+    assert staged0.device.type == 'cpu' and staged0.shape == (16, 32) and staged0.dtype == torch.uint8
+    assert staged0.data_ptr() != src.data_ptr()
+    src.zero_()
+    assert staged0.eq(7).all()
+
+    # Non-writer SHM rank (shm_rank=3): keeps exact shape/dtype in a 1-byte stride-0 CPU view (0 full-table copy).
+    store._shm_rank = 3
+    src2 = torch.full((16, 32), 9, dtype=torch.uint8)
+    staged3 = agent._stage_deferred_engram_embed(name, src2)
+    assert staged3.device.type == 'cpu' and staged3.shape == (16, 32) and staged3.dtype == torch.uint8
+    assert staged3.untyped_storage().nbytes() == 1
+    assert engram._validate_online_embed_inputs(name, staged3, need_data=False)[0] is True
+
+    # Invalid shape/dtype fails eagerly during staging while the IPC handle is still open.
+    with pytest.raises(ValueError, match='Shape mismatch'):
+        agent._stage_deferred_engram_embed(name, torch.zeros((4, 32), dtype=torch.uint8))
