@@ -9,10 +9,6 @@ from typing import Any
 import ray
 import ray.exceptions
 import torch
-from ray.util.placement_group import PlacementGroup
-from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
-
-from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.backends.selector import init_backend
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, DistConfig, MiscConfig, ModelConfig, SpecDecodeConfig
 from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
@@ -22,6 +18,10 @@ from lmdeploy.pytorch.kv_connector import KVConnectorOutputAggregator
 from lmdeploy.pytorch.ray import WORKER_CUDA_PEERS, RayContext, get_device_str
 from lmdeploy.pytorch.utils import wait_for_async_tasks
 from lmdeploy.utils import get_logger, get_model, get_runai_model_uri, try_import_deeplink
+from ray.util.placement_group import PlacementGroup
+from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
+
+from lmdeploy.pytorch import envs as _envs
 
 from .base import ExecutorBase, _WorkerCachePlanSizes
 from .base_worker import WorkerWrapperBase
@@ -246,7 +246,6 @@ class RayWorkerWrapper(WorkerWrapperBase):
         # WHY?
         logger.debug('Warmup all_reduce.')
         import torch
-
         from lmdeploy.pytorch.distributed import all_reduce, get_dist_manager
         with get_dist_manager().context(self.dist_ctx):
             group = self.dist_ctx.tp_group.gpu_group
@@ -290,7 +289,8 @@ class RayWorkerWrapper(WorkerWrapperBase):
             await local_ipc.close()
 
     async def sleep(self, level: int = 1, weight_version: str | None = None):
-        """Pause local IPC output push before sleep, then pause inputs after sleep settles."""
+        """Pause local IPC output push before sleep, then pause inputs after
+        sleep settles."""
         local_ipc = self._local_ipc
         if local_ipc is not None:
             await local_ipc.pause_outputs()
@@ -593,7 +593,8 @@ class RayExecutor(ExecutorBase):
             logger.debug(f'{task.get_name()} task failed.')
 
     def _try_start_local_ipc(self):
-        """Attach a same-node AF_UNIX data plane when all workers share the driver host."""
+        """Attach a same-node AF_UNIX data plane when all workers share the
+        driver host."""
         self._close_local_ipc()
         if not _envs.ray_local_ipc or not is_local_ipc_supported() or not self.workers:
             return

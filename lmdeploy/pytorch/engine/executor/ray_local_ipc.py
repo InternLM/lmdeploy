@@ -41,7 +41,6 @@ from typing import Any
 
 import numpy as np
 import torch
-
 from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
@@ -119,7 +118,8 @@ def _rebuild_tensor_from_numpy(arr: np.ndarray, is_bf16: bool = False) -> torch.
 
 
 def _rebuild_tensor_from_raw(arr: np.ndarray, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
-    """Reconstruct a writable CPU torch.Tensor from a pickled uint8 byte array."""
+    """Reconstruct a writable CPU torch.Tensor from a pickled uint8 byte
+    array."""
     if arr.dtype != np.uint8:
         raise ValueError(f'Expected uint8 raw tensor buffer, got {arr.dtype}')
     if not arr.flags.writeable or not arr.flags.c_contiguous:
@@ -128,7 +128,8 @@ def _rebuild_tensor_from_raw(arr: np.ndarray, shape: tuple[int, ...], dtype: tor
 
 
 def _tensor_reducer_override(obj: torch.Tensor):
-    """Reduce strided CPU tensors via NumPy or raw uint8 bytes to avoid UntypedStorage.dtype failures."""
+    """Reduce strided CPU tensors via NumPy or raw uint8 bytes to avoid
+    UntypedStorage.dtype failures."""
     if (obj.device.type == 'cpu' and obj.layout == torch.strided and not obj.is_quantized
             and not obj.requires_grad and not obj.is_conj() and not obj.is_neg()):
         dtype = obj.dtype
@@ -154,7 +155,8 @@ def _get_cloud_pickler_cls():
         import cloudpickle
 
         class _CloudFastPickler(cloudpickle.CloudPickler):
-            """CloudPickler preserving fast/safe CPU tensor reduction for newer dtypes."""
+            """CloudPickler preserving fast/safe CPU tensor reduction for newer
+            dtypes."""
 
             def reducer_override(self, obj: Any):
                 if type(obj) is torch.Tensor:
@@ -166,7 +168,8 @@ def _get_cloud_pickler_cls():
 
 
 def _configure_socket_buffers(sock: socket.socket) -> int:
-    """Request comfortable socket buffers and return a safe inline payload cap."""
+    """Request comfortable socket buffers and return a safe inline payload
+    cap."""
     target = max(_RECV_BUF_SIZE * 4, 262144)
     for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
         with contextlib.suppress(OSError):
@@ -179,7 +182,8 @@ def _configure_socket_buffers(sock: socket.socket) -> int:
 
 
 class _FastPickler(pickle.Pickler):
-    """Pickle strided CPU tensors via NumPy or raw uint8 bytes for fast, safe IPC."""
+    """Pickle strided CPU tensors via NumPy or raw uint8 bytes for fast, safe
+    IPC."""
 
     def reducer_override(self, obj: Any):
         obj_type = type(obj)
@@ -196,7 +200,8 @@ class _FastPickler(pickle.Pickler):
 
 
 def _fast_dumps_buffer(obj: Any) -> tuple[bytes | memoryview, io.BytesIO | None]:
-    """Serialize ``obj`` returning a buffer view to avoid an extra copy for SHM frames."""
+    """Serialize ``obj`` returning a buffer view to avoid an extra copy for SHM
+    frames."""
     buf = io.BytesIO()
     try:
         _FastPickler(buf, protocol=pickle.HIGHEST_PROTOCOL).dump(obj)
@@ -209,7 +214,8 @@ def _fast_dumps_buffer(obj: Any) -> tuple[bytes | memoryview, io.BytesIO | None]
 
 
 def fast_dumps(obj: Any) -> bytes:
-    """Serialize ``obj`` using fast tensor reduction with cloudpickle fallback."""
+    """Serialize ``obj`` using fast tensor reduction with cloudpickle
+    fallback."""
     buf = io.BytesIO()
     try:
         _FastPickler(buf, protocol=pickle.HIGHEST_PROTOCOL).dump(obj)
@@ -227,7 +233,8 @@ def fast_loads(data: bytes | bytearray | memoryview | mmap.mmap) -> Any:
 
 
 def _select_socket_base_dir() -> str | None:
-    """Return a temp base directory short enough for Linux AF_UNIX sun_path (108 bytes)."""
+    """Return a temp base directory short enough for Linux AF_UNIX sun_path
+    (108 bytes)."""
     default_dir = tempfile.gettempdir()
     sample = os.path.join(default_dir, 'lmdeploy_ipc_12345678', 's').encode('utf-8')
     if len(sample) < _SUN_PATH_SAFE_MAX:
@@ -263,7 +270,8 @@ def _encode_frame(epoch: int,
 
 
 def _send_datagram_nowait(sock: socket.socket, data: bytes, shm_file) -> None:
-    """Send a single SEQPACKET datagram (and optional SCM_RIGHTS fd) without blocking."""
+    """Send a single SEQPACKET datagram (and optional SCM_RIGHTS fd) without
+    blocking."""
     if shm_file is None:
         sock.send(data, _MSG_NOSIGNAL)
     else:
@@ -306,7 +314,8 @@ def _recv_frame_nowait(sock: socket.socket) -> tuple[int, int, Any] | None:
 
 
 class _SharedFileRef:
-    """Reference-counted wrapper so an anonymous SHM file closes after all peers send it."""
+    """Reference-counted wrapper so an anonymous SHM file closes after all
+    peers send it."""
 
     __slots__ = ('file', '_refs')
 
@@ -324,7 +333,8 @@ class _SharedFileRef:
 
 
 class _AsyncSeqPacketChannel:
-    """Non-blocking ``AF_UNIX`` ``SOCK_SEQPACKET`` helper with async write queuing."""
+    """Non-blocking ``AF_UNIX`` ``SOCK_SEQPACKET`` helper with async write
+    queuing."""
 
     def __init__(self, sock: socket.socket, on_frame: Callable[[int, int, Any], None],
                  on_error: Callable[[BaseException], None]):
@@ -453,7 +463,8 @@ class _AsyncSeqPacketChannel:
 
 
 class LocalIPCServer:
-    """Driver-side local IPC coordinator managing one socket per local worker."""
+    """Driver-side local IPC coordinator managing one socket per local
+    worker."""
 
     def __init__(self, num_workers: int):
         if num_workers <= 0:
@@ -472,7 +483,8 @@ class LocalIPCServer:
         self._closed = False
 
     def prepare_listen(self) -> tuple[str, bytes]:
-        """Create a private listening socket and return ``(sock_path, auth_token)``."""
+        """Create a private listening socket and return ``(sock_path,
+        auth_token)``."""
         tmpdir = tempfile.mkdtemp(prefix='lmdeploy_ipc_', dir=_select_socket_base_dir())
         os.chmod(tmpdir, 0o700)
         sock_path = os.path.join(tmpdir, 's')
@@ -490,7 +502,8 @@ class LocalIPCServer:
         return sock_path, os.urandom(_HANDSHAKE_TOKEN_LEN)
 
     def accept_all(self, token: bytes, connect_fn: Callable[[], None], timeout: float = _HANDSHAKE_TIMEOUT) -> None:
-        """Accept connections from all workers while ``connect_fn`` dispatches attach RPCs."""
+        """Accept connections from all workers while ``connect_fn`` dispatches
+        attach RPCs."""
         assert self._listen_sock is not None
         srv = self._listen_sock
         srv.settimeout(0.2)
@@ -639,7 +652,8 @@ class LocalIPCServer:
         self._mark_failed(RuntimeError(f'Local IPC worker rank {rank} disconnected: {exc}'))
 
     def mark_closing(self) -> None:
-        """Mark the server as shutting down so expected worker EOFs are not logged as crashes."""
+        """Mark the server as shutting down so expected worker EOFs are not
+        logged as crashes."""
         self._closing = True
 
     def _mark_failed(self, exc: BaseException) -> None:
@@ -651,7 +665,8 @@ class LocalIPCServer:
                 q.put_nowait((_ERR_SENTINEL, exc))
 
     def send_all(self, payload: Any) -> None:
-        """Broadcast ``payload`` to every worker without waiting for acknowledgement."""
+        """Broadcast ``payload`` to every worker without waiting for
+        acknowledgement."""
         if self._error is not None:
             raise self._error
         if self._closed:
@@ -696,7 +711,8 @@ class LocalIPCServer:
         return item
 
     def bump_epoch(self) -> int:
-        """Advance epoch and drop any buffered stale outputs (used across sleep/wakeup)."""
+        """Advance epoch and drop any buffered stale outputs (used across
+        sleep/wakeup)."""
         self.epoch += 1
         for ch in self._channels:
             if ch is not None:
@@ -705,7 +721,8 @@ class LocalIPCServer:
         return self.epoch
 
     def clear_queues(self) -> None:
-        """Discard any queued outputs without discarding a recorded fatal error."""
+        """Discard any queued outputs without discarding a recorded fatal
+        error."""
         for early in self._early_items:
             early.clear()
         if self._queues is not None:
@@ -729,7 +746,8 @@ class LocalIPCServer:
 
 
 class LocalIPCWorker:
-    """Worker-side endpoint receiving inputs and proactively pushing completed outputs."""
+    """Worker-side endpoint receiving inputs and proactively pushing completed
+    outputs."""
 
     def __init__(self,
                  sock_path: str,
@@ -826,7 +844,8 @@ class LocalIPCWorker:
             self._send_error(exc)
 
     async def pause_outputs(self) -> None:
-        """Stop pushing outputs while still delivering current-epoch inputs until sleep settles."""
+        """Stop pushing outputs while still delivering current-epoch inputs
+        until sleep settles."""
         self._outputs_paused = True
         task = self._output_task
         self._output_task = None
@@ -864,7 +883,8 @@ class LocalIPCWorker:
                 await task
 
     def close_nowait(self) -> None:
-        """Best-effort synchronous close for teardown paths without an await."""
+        """Best-effort synchronous close for teardown paths without an
+        await."""
         self._closed = True
         self._paused = True
         self._outputs_paused = True

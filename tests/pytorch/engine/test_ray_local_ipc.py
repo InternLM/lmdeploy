@@ -10,8 +10,10 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
-
 from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
+from lmdeploy.pytorch.engine.model_agent.agent import BatchedOutputs
+from lmdeploy.pytorch.kv_connector import KVConnectorOutputAggregator
+
 from lmdeploy.pytorch.engine.executor.ray_local_ipc import (
     LocalIPCServer,
     LocalIPCWorker,
@@ -19,8 +21,6 @@ from lmdeploy.pytorch.engine.executor.ray_local_ipc import (
     fast_loads,
     is_local_ipc_supported,
 )
-from lmdeploy.pytorch.engine.model_agent.agent import BatchedOutputs
-from lmdeploy.pytorch.kv_connector import KVConnectorOutputAggregator
 
 
 def test_fast_dumps_loads_tensors_and_edge_cases():
@@ -544,7 +544,8 @@ def test_local_ipc_prepare_listen_handles_long_tmpdir(monkeypatch):
 
 
 def test_fast_dumps_loads_uint_and_fp8_dtypes():
-    """Cover uint16/32/64 (e.g. R3 routed_experts), bfloat16 scalars, and FP8/FP4 dtypes."""
+    """Cover uint16/32/64 (e.g. R3 routed_experts), bfloat16 scalars, and
+    FP8/FP4 dtypes."""
     payload = {
         'bf16_scalar': torch.tensor(1.5, dtype=torch.bfloat16),
         'bf16_noncontig': torch.arange(12, dtype=torch.bfloat16).reshape(3, 4).t(),
@@ -589,7 +590,8 @@ def test_fast_dumps_loads_uint_and_fp8_dtypes():
 
 @pytest.mark.skipif(not is_local_ipc_supported(), reason='Linux AF_UNIX SOCK_SEQPACKET + /dev/shm required')
 def test_local_ipc_routed_experts_uint16_inline_and_shm():
-    """Verify BatchedOutputs-like uint16 routed_experts over both inline and SHM frames."""
+    """Verify BatchedOutputs-like uint16 routed_experts over both inline and
+    SHM frames."""
     if not hasattr(torch, 'uint16'):
         pytest.skip('torch.uint16 not supported')
     ctx = mp.get_context('spawn')
@@ -635,7 +637,8 @@ def test_local_ipc_routed_experts_uint16_inline_and_shm():
 
 
 def test_fast_dumps_cloudpickle_mixed_with_uint_and_fp8_tensors():
-    """Verify cloudpickle fallback (lambda/__main__) still handles uint16/32/64 & FP8/FP4 tensors."""
+    """Verify cloudpickle fallback (lambda/__main__) still handles uint16/32/64
+    & FP8/FP4 tensors."""
     pytest.importorskip('cloudpickle')
     from lmdeploy.pytorch.engine.executor.ray_local_ipc import (
         _fast_dumps_buffer,
@@ -714,7 +717,8 @@ def test_fast_dumps_cloudpickle_mixed_with_uint_and_fp8_tensors():
 
 @pytest.mark.skipif(not is_local_ipc_supported(), reason='Linux AF_UNIX SOCK_SEQPACKET + /dev/shm required')
 def test_local_ipc_pause_outputs_allows_inflight_input_before_pause():
-    """Verify pause_outputs() keeps delivering current-epoch inputs until pause() after sleep settles."""
+    """Verify pause_outputs() keeps delivering current-epoch inputs until
+    pause() after sleep settles."""
     async def _run():
         server = LocalIPCServer(1)
         sock_path, token = server.prepare_listen()
