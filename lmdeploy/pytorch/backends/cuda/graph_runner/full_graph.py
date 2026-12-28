@@ -193,7 +193,9 @@ class CUDASingleGraphRunner:
         # Use the same bucket bounds on all EP ranks during warmup and capture.
         context._cudagraph_max_batches = self.meta.max_batchs
         context._cudagraph_max_tokens = self.meta.max_tokens
-        context._cudagraph_is_replay = bool(self._use_graph and self._graph is not None)
+        context._cudagraph_is_replay = bool(
+            getattr(self, '_use_graph', False) and getattr(self, '_graph', None) is not None
+        )
         # DP1 can still use DeepEP; keep dummy route masking dynamic during replay.
         if context.dp_meta is not None or get_deepep_state().enabled():
             if self._moe_valid_token_count is None:
