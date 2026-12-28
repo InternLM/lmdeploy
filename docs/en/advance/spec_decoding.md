@@ -299,6 +299,21 @@ DP/EP also requires `moe_tp_size == 1`. AV supports CUDA Graph replay and
 local prefix reuse for prefill checkpoints only. KV transfer, including Mooncake Store,
 microbatch overlap, ReplaySSM and routed-expert output are unsupported.
 
+To enable piecewise CUDA graphs (PCG) for the target with AV, keep the block size
+at 8 and use the DP4/TP2/EP8 example above or change it to `--dp 8 --tp 1 --ep 8`.
+Add the same options on every replica.
+
+```shell
+--enable-prefix-caching --prefix-cache-state-budget 16 --prefill-save-alignment 1024 \
+  --max-prefill-token-num 8192 --piecewise-cudagraph-max-tokens 8192
+```
+
+PCG replays matching prefill shapes in both prefill-only and mixed rounds.
+In mixed rounds, packed verification and small decode batches run eagerly.
+Decode-only rounds keep their full CUDA graphs. Captured plans reserve GPU memory
+and may reduce KV cache capacity. On supported hardware, the same settings work
+with `--moe-backend deepgemm_mega_moe`.
+
 #### GLM-5.3
 
 Use **zai-org/GLM-5.3** revision
@@ -382,7 +397,8 @@ replacement are unsupported. The sampling and level-2 sleep restrictions above a
 
 DP4/TP2/EP8 and DP8/TP1/EP8 can use piecewise CUDA graphs for the target model.
 For eight single-GPU replicas, set `--dp 8 --tp 1 --ep 8` with the Ray executor.
-Use the default MoE backend and local prefix caching without KV transfer or routed expert output.
+Choose the default MoE backend or `deepgemm_mega_moe` and use local prefix caching
+without KV transfer or routed expert output.
 Replace the block size in the Flash example with `--speculative-dflash-block-size 8` (K=7).
 Set `--max-prefill-token-num 8192 --piecewise-cudagraph-max-tokens 8192` on every replica.
 Matching prefill and mixed rounds replay captured shapes. Other shapes run eagerly.
