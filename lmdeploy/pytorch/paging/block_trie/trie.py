@@ -767,6 +767,11 @@ class BlockTrie:
         self._roots.clear()
         self._kv_lifecycle.leaves.clear()
 
+    def has_evictable_blocks(self) -> bool:
+        """Return whether at least one cached KV block can be evicted on demand."""
+        return self.enabled and (self._state_checkpoints.has_evictable_frozen_checkpoints()
+                                 or self._kv_lifecycle.has_evictable_leaf())
+
     def evict(self, max_num_blocks: int):
         """Evict checkpoint-frozen and trie-owned KV blocks.
 

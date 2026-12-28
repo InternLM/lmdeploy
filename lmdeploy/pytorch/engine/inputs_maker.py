@@ -180,7 +180,8 @@ class InputsMakerConfig:
             enable_chunked_prefill=engine.misc_config.enable_chunked_prefill,
             requires_single_prefill=single_prefill,
             interleaved_prefill_tokens=0 if single_prefill else max(0, _envs.interleaved_prefill_tokens),
-            dp_prefill_period=max(0, _envs.dp_prefill_period),
+            dp_prefill_period=(max(0, _envs.dp_prefill_period)
+                               if engine.dist_config.dp > 1 and cache_config.role == EngineRole.Hybrid else 0),
             enable_prefill_delayer=getattr(engine.misc_config, 'enable_prefill_delayer', False),
             prefill_delayer_max_delay_passes=getattr(engine_config, 'prefill_delayer_max_delay_passes', 6),
             prefill_delayer_token_usage_low_watermark=getattr(
@@ -1676,13 +1677,50 @@ class InputsMakerAsync:
             self._next_dp_round = round_id + 1 + int(prefetched_running is not None)
         if target_round is not None:
             self._dp_prefill_target_round = max(getattr(self, '_dp_prefill_target_round', None) or 0, target_round)
+        if getattr(self, '_deferred_prefill_rounds', 0) == 0:
+            self._dp_last_unheld_round = max(getattr(self, '_dp_last_unheld_round', 0), round_id)
 
     def _prefill_delayer_active(self) -> bool:
         return (bool(getattr(self.config, 'enable_prefill_delayer', False))
                 and self.config.role == EngineRole.Hybrid and getattr(self.config, 'dp', 1) > 1)
 
+    def _dp_period_active(self) -> bool:
+        return (getattr(self.config, 'dp_prefill_period', 0) > 1
+                and getattr(self.config, 'role', EngineRole.Hybrid) == EngineRole.Hybrid)
+
     def _dp_alignment_enabled(self) -> bool:
-        return getattr(self.config, 'dp_prefill_period', 0) > 1 or self._prefill_delayer_active()
+        return self._dp_period_active() or self._prefill_delayer_active()
+
+    def _has_reclaimable_gpu_blocks(self) -> bool:
+        scheduler = self.scheduler
+        bm = getattr(scheduler, 'block_manager', None)
+        if bm is None or bm.get_num_free_gpu_blocks() > 0:
+            return True
+        block_trie = getattr(scheduler, 'block_trie', None)
+        if block_trie is not None and getattr(block_trie, 'enabled', False) and block_trie.has_evictable_blocks():
+            return True
+        load_coord = getattr(scheduler, 'kv_load_coordinator', None)
+        for seq in getattr(scheduler, 'hanging', ()):
+            if getattr(seq, 'num_blocks', 0) > 0 and (load_coord is None or not load_coord.is_remote_ready(seq)):
+                return True
+        return False
+
+    def _active_gpu_block_usage(self) -> float | None:
+        scheduler = self.scheduler
+        bm = getattr(scheduler, 'block_manager', None)
+        if bm is None:
+            return None
+        total = bm.num_gpu_blocks
+        if total <= 0:
+            return 0.0
+        block_trie = getattr(scheduler, 'block_trie', None)
+        has_cached_or_stopped = (
+            (block_trie is not None and getattr(block_trie, 'enabled', False))
+            or any(getattr(seq, 'num_blocks', 0) > 0 for seq in getattr(scheduler, 'hanging', ()))
+        )
+        if has_cached_or_stopped and hasattr(scheduler, '_get_request_cache_usage'):
+            return scheduler._get_request_cache_usage(total)
+        return (total - bm.get_num_free_gpu_blocks()) / total
 
     def _has_prefillable_work(self) -> bool:
         if self.has_pending_long_context_chunk():
@@ -1690,8 +1728,7 @@ class InputsMakerAsync:
         scheduler = self.scheduler
         if not scheduler.has_waiting() or scheduler.num_ready() + scheduler.num_running() >= self.config.max_batches:
             return False
-        bm = getattr(scheduler, 'block_manager', None)
-        return bm is None or bm.get_num_free_gpu_blocks() > 0
+        return self._has_reclaimable_gpu_blocks()
 
     def _delayer_should_release(self) -> bool:
         """A shared target overrides local interval, occupancy and chunk gates."""
@@ -1715,10 +1752,14 @@ class InputsMakerAsync:
         """Keep a submitted prompt or prefix chunk from repeatedly displacing
         decode."""
         if self._prefill_delayer_active():
-            return self._delayer_should_hold()
+            if self._delayer_should_release():
+                return False
+            if self._delayer_should_hold():
+                return True
+            return getattr(self, '_decode_turn_pending', False) and self.busy_prefill_budget() is not None
         period = getattr(self.config, 'dp_prefill_period', 0)
         upcoming = getattr(self, '_next_dp_round', None)
-        if period > 1 and upcoming is not None:
+        if self._dp_period_active() and upcoming is not None:
             # Delay only when the rank can do useful decode work. A local
             # bound still admits a waiter if asynchronous input delivery
             # repeatedly misses the shared phase.
@@ -1785,11 +1826,10 @@ class InputsMakerAsync:
         must = False
         if has_waiting and kind == 'decode':
             low_wm = getattr(self.config, 'prefill_delayer_token_usage_low_watermark', None)
-            bm = getattr(self.scheduler, 'block_manager', None)
             below_wm = False
-            if low_wm is not None and bm is not None:
-                total = bm.num_gpu_blocks
-                below_wm = (total - bm.get_num_free_gpu_blocks()) / max(1, total) < low_wm
+            if low_wm is not None:
+                usage = self._active_gpu_block_usage()
+                below_wm = usage is not None and usage < low_wm
 
             upcoming = getattr(self, '_next_dp_round', None)
             target = getattr(self, '_dp_prefill_target_round', None)
@@ -1843,7 +1883,7 @@ class InputsMakerAsync:
         self._last_forward_kind = kind
         if self._interleaved_prefill_enabled():
             self._record_interleaved_dispatch(inputs)
-        elif getattr(self.config, 'dp_prefill_period', 0) > 1 or delayer:
+        elif self._dp_period_active() or delayer:
             self._record_dp_alignment_dispatch(inputs)
         self.scheduler.tick()
         self.forward_inputs = forward_inputs

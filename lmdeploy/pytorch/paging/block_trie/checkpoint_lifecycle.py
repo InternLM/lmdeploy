@@ -400,6 +400,16 @@ class StateCheckpointLifecycle:
         """Evict published checkpoints without removing trie nodes."""
         return self._evict_checkpoints(self._index.unique_nodes(), max_num_checkpoints)
 
+    def has_evictable_frozen_checkpoints(self) -> bool:
+        """Return whether any published, unpinned checkpoint holds a frozen KV block."""
+        if not self._state_checkpoints_enabled:
+            return False
+        return any(
+            node.state_checkpoint is not None and node.state_checkpoint.frozen_block_id >= 0
+            and self._is_evictable_checkpoint(node)
+            for node in self._index.unique_nodes()
+        )
+
     def evict_frozen_checkpoints(self, max_num_blocks: int):
         """Evict checkpoints that each release one frozen KV block."""
         nodes = (node for node in self._index.unique_nodes()

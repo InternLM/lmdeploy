@@ -101,6 +101,15 @@ class KVBlockLifecycle:
             access_time = self.allocator.get_access_time(parent.block_id)
             heapq.heappush(candidate_heap, (access_time, id(parent), parent))
 
+    def has_evictable_leaf(self) -> bool:
+        """Return whether at least one trie-only, unpinned KV leaf can be evicted."""
+        for leaf in self.leaves:
+            if (self._is_leaf_eviction_candidate(leaf)
+                    and not self.state_checkpoints.is_pinned(leaf)
+                    and int(self.allocator.get_ref_count(leaf.block_id)) == 1):
+                return True
+        return False
+
     def evict(self, max_num_blocks: int):
         """Evict least-recently-used trie-owned KV leaf blocks."""
         if len(self.leaves) == 0:

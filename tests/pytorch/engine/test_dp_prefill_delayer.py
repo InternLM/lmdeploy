@@ -94,16 +94,18 @@ def test_executor_rejects_dllm_before_worker_launch(monkeypatch):
 def make_maker(request):
     """Use real scheduling and paged KV accounting with a CPU-only executor."""
     def make(**kwargs):
+        dp = kwargs.pop('dp', 8)
+        role = kwargs.pop('role', EngineRole.Hybrid)
         cache = CacheConfig(max_batches=4, block_size=16, num_cpu_blocks=0, num_gpu_blocks=64,
                             max_prefill_token_num=32)
         sched = SchedulerConfig(max_batches=cache.max_batches, max_session_len=512)
         scheduler = Scheduler(sched, cache, seq_meta=SequenceMeta(cache.block_size, strategy=ARSequenceStrategy()))
         request.addfinalizer(scheduler.shutdown)
         config = InputsMakerConfig(max_batches=cache.max_batches, max_prefill_token_num=cache.max_prefill_token_num,
-                                   role=EngineRole.Hybrid, block_size=cache.block_size,
+                                   role=role, block_size=cache.block_size,
                                    kernel_block_size=cache.block_size,
                                    window_size=-1, enable_prefix_caching=False, prefix_cache_decode_state_interval=0,
-                                   dp=8, **kwargs)
+                                   dp=dp, **kwargs)
         return InputsMakerAsync(SimpleNamespace(device_type='cpu', forward_async=AsyncMock()), scheduler,
                                 scheduler.state_checkpoints, SimpleNamespace(num_adapters=lambda: 0),
                                 AREngineStrategy(sched, cache), ARSamplingStrategy(0), ARModelAgentStrategy(), config)
@@ -532,3 +534,126 @@ def test_target_passed_without_local_waiters_does_not_shorten_new_wait(make_make
     maker.scheduler.add_session(1).add_sequence([1])
     for _ in range(2):
         assert not _submit(maker)['dp_must_prefill']
+
+
+def test_warm_prefix_trie_zero_free_blocks_preserves_delayer_and_low_watermark(request):
+    cache = CacheConfig(max_batches=4, block_size=16, num_cpu_blocks=0, num_gpu_blocks=8,
+                        max_prefill_token_num=32, enable_prefix_caching=True)
+    sched = SchedulerConfig(max_batches=cache.max_batches, max_session_len=512)
+    scheduler = Scheduler(sched, cache, seq_meta=SequenceMeta(cache.block_size, strategy=ARSequenceStrategy()))
+    request.addfinalizer(scheduler.shutdown)
+    config = InputsMakerConfig(
+        max_batches=cache.max_batches, max_prefill_token_num=cache.max_prefill_token_num, role=EngineRole.Hybrid,
+        block_size=cache.block_size, kernel_block_size=cache.block_size, window_size=-1,
+        enable_prefix_caching=True, prefix_cache_decode_state_interval=0, dp=8,
+        enable_prefill_delayer=True, prefill_delayer_token_usage_low_watermark=0.5,
+    )
+    maker = InputsMakerAsync(
+        SimpleNamespace(device_type='cpu', forward_async=AsyncMock()), scheduler, scheduler.state_checkpoints,
+        SimpleNamespace(num_adapters=lambda: 0), AREngineStrategy(sched, cache), ARSamplingStrategy(0),
+        ARModelAgentStrategy(), config,
+    )
+
+    # Warm BlockTrie until only 1 GPU block remains, then start 1 active 1-block decode
+    # so get_num_free_gpu_blocks() == 0 while cold cached blocks are immediately evictable.
+    sid = 10
+    while scheduler.block_manager.get_num_free_gpu_blocks() > 1:
+        seq = scheduler.add_session(sid).add_sequence(list(range(sid * 100 + 1, sid * 100 + 17)))
+        _submit(maker)
+        scheduler.block_trie.allocate(seq)
+        scheduler.end_session(sid)
+        maker.running_seqs = []
+        sid += 1
+
+    _start_decode(maker, count=1)
+    assert scheduler.block_manager.get_num_free_gpu_blocks() == 0
+    assert scheduler.block_trie.has_evictable_blocks()
+
+    # Waiting prefill must still be recognized as prefillable, held on off-target rounds,
+    # and report low active occupancy (excluding cold BlockTrie blocks) for low_watermark.
+    scheduler.add_session(99).add_sequence([999])
+    maker.observe_dp_round(5, target_round=7)
+    assert maker._has_prefillable_work()
+    assert maker._delayer_should_hold() and maker.protect_decode_turn()
+    usage = maker._active_gpu_block_usage()
+    assert usage is not None and 0.0 < usage < 0.5
+
+    held = _submit(maker)
+    assert held['delta'] is not None
+    assert held['dp_has_waiting_prefill'] is True
+    assert held['dp_must_prefill'] is True
+
+    # On the target round, delayer releases and scheduler evicts from BlockTrie to admit.
+    assert maker._delayer_should_release() and not maker.protect_decode_turn()
+    released = _submit(maker)
+    assert released['inputs'] is not None
+
+
+def test_stopped_blocks_and_interleaved_decode_fairness_fallback(make_maker, monkeypatch):
+    maker = make_maker(enable_prefill_delayer=True, interleaved_prefill_tokens=16,
+                       prefill_delayer_token_usage_low_watermark=0.5)
+    _start_decode(maker, count=1)
+    maker.scheduler.add_session(1).add_sequence([1])
+    maker.observe_dp_round(2)
+
+    # Zero free blocks with no trie/STOPPED blocks -> not prefillable, so delayer does not hold,
+    # but interleaved _decode_turn_pending must still protect running decode turns.
+    monkeypatch.setattr(maker.scheduler.block_manager, 'get_num_free_gpu_blocks', lambda: 0)
+    assert not maker._has_prefillable_work()
+    maker._decode_turn_pending = True
+    assert maker.protect_decode_turn()
+    maker._decode_turn_pending = False
+    assert not maker.protect_decode_turn()
+
+    # Reclaimable STOPPED sequence blocks restore prefillability and are excluded from active usage.
+    stopped_seq = SimpleNamespace(seq_id=77, status=MessageStatus.STOPPED, num_blocks=10)
+    monkeypatch.setattr(type(maker.scheduler), 'hanging', property(lambda self: [stopped_seq]))
+    assert maker._has_prefillable_work()
+    assert maker._active_gpu_block_usage() < 0.5
+
+
+def test_idle_observe_prevents_spurious_missed_target_and_period_gates_dp(make_maker, monkeypatch):
+    maker = make_maker(enable_prefill_delayer=True, dp_prefill_period=4)
+    _start_decode(maker)
+    # Target 12 already elapsed while this rank had no waiters (_deferred_prefill_rounds == 0).
+    maker.observe_dp_round(15, target_round=12)
+    assert maker._dp_last_unheld_round == 15
+    maker.scheduler.add_session(1).add_sequence([1])
+    # First held decode must NOT fire a spurious missed_target retry.
+    first = _submit(maker)
+    assert first['dp_has_waiting_prefill'] is True
+    assert first['dp_must_prefill'] is False
+
+    # dp_prefill_period > 1 must be gated on dp > 1 and EngineRole.Hybrid in from_engine / role checks.
+    monkeypatch.setattr('lmdeploy.pytorch.engine.inputs_maker._envs.dp_prefill_period', 4)
+    for dp, role, expected_period in [
+        (1, EngineRole.Hybrid, 0),
+        (8, EngineRole.Prefill, 0),
+        (8, EngineRole.Decode, 0),
+        (8, EngineRole.Hybrid, 4),
+    ]:
+        fake_engine = SimpleNamespace(
+            cache_config=SimpleNamespace(
+                role=role, max_batches=4, max_prefill_token_num=32, block_size=16, kernel_block_size=16,
+                window_size=-1, enable_prefix_caching=False, prefix_cache_decode_state_interval=0,
+                states_shapes=[], enable_decode_checkpoints=False,
+            ),
+            engine_config=SimpleNamespace(
+                prefill_interval=16,
+                prefill_delayer_max_delay_passes=6,
+                prefill_delayer_token_usage_low_watermark=None,
+                prefill_delayer_queue_min_ratio=None,
+            ),
+            model_config=SimpleNamespace(use_mrope=False, enable_replayssm=False),
+            dist_config=SimpleNamespace(dp=dp),
+            misc_config=SimpleNamespace(
+                enable_chunked_prefill=False, enable_prefill_delayer=False,
+                prefill_delayer_min_trigger_ranks=None,
+            ),
+            specdecode_config=None,
+        )
+        cfg = InputsMakerConfig.from_engine(fake_engine)
+        assert cfg.dp_prefill_period == expected_period
+
+    prefill_maker = make_maker(enable_prefill_delayer=False, dp_prefill_period=4, role=EngineRole.Prefill)
+    assert not prefill_maker._dp_alignment_enabled()
