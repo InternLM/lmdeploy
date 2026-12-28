@@ -891,7 +891,8 @@ class MooncakeStoreScheduler:
                 operation.write.success = False
             self._compact_owner.cancel_unsubmitted_save(operation.lease)
             seq = operation.decode_request
-            if seq is not None and seq.input_end_pos == operation.input_end_pos:
+            current_turn = seq is None or seq.input_end_pos == operation.input_end_pos
+            if seq is not None and current_turn:
                 seq.prefix_cache.decode_store_save_pending = False
             if operation.replaced_prefills:
                 # A queued repair may outlive its turn. Never recreate an
@@ -904,8 +905,11 @@ class MooncakeStoreScheduler:
                     old = self._inflight_saves.get(failed.save_id)
                     if old is not None:
                         old.superseded = False
-            if request.block_ids and request.request_id in self._next_save_block:
-                self._next_save_block[request.request_id] = request.start_block
+            # An earlier failed write may already have rewound this turn
+            # further. A queued decode suffix cannot rewind a later turn.
+            if current_turn and request.block_ids and request.request_id in self._next_save_block:
+                self._next_save_block[request.request_id] = min(
+                    self._next_save_block[request.request_id], request.start_block)
         for request in metadata.load_requests:
             self._pending_loads[request.request_id] = self._inflight_loads.pop(request.request_id)
 

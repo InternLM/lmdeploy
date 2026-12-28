@@ -1553,6 +1553,45 @@ def test_partial_prefill_tp_repair_loads_across_ranks(monkeypatch, speculative):
 
 
 @pytest.mark.parametrize('speculative', [False, True])
+@pytest.mark.parametrize('new_prefix', [None, 0, 64, 192])
+def test_unsent_final_save_respects_current_store_prefix(speculative, new_prefix):
+    from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker
+
+    maker = _decode_store_maker(speculative=speculative, prefill_last_only=True)
+    scheduler = maker.scheduler
+    store = scheduler.kv_connector.connector_scheduler
+    seq, (prefill,) = _start_decode(maker, 0, 190, ack=False)
+    _advance_to_checkpoint(scheduler, seq, 192)
+    seq.finish()
+    scheduler.decode_checkpoints.save_last(seq)
+    final, = store._ready_decode_saves
+    assert final.start_block == 2 and len(final.block_ids) == 1
+    assert store._next_save_block[seq.seq_id] == 3
+
+    if new_prefix is None:
+        # An earlier failure has already rewound the cursor past this suffix.
+        ids = {prefill.save_id}
+        scheduler.update_connector_output(KVConnectorOutput(completed_save_ids=ids, failed_save_ids=ids))
+        expected = 0
+    else:
+        # The same sequence has an independent lookup result for a new turn.
+        scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={prefill.save_id}))
+        seq.update_token_ids(list(range(seq.num_valid_ids, 275)), mode=UpdateTokenMode.INPUTS)
+        _resume_stored_prefix(scheduler, seq, new_prefix)
+        expected = new_prefix // 64
+    assert store._next_save_block[seq.seq_id] == expected
+    metadata = scheduler.build_connector_meta([])
+    assert metadata.save_requests == (final,)
+    scheduler.rollback_compact_connector_meta(metadata)
+    assert store.get_store_prefix(seq).covered_blocks() == expected
+    assert store._next_save_block[seq.seq_id] == expected
+    assert not seq.prefix_cache.decode_store_save_pending
+    assert not scheduler.kv_save_coordinator.has_pending()
+    assert not store._inflight_saves
+    _finish_store_maker(maker)
+
+
+@pytest.mark.parametrize('speculative', [False, True])
 @pytest.mark.parametrize('completion', ['before', 'queued', 'late', 'ended'])
 def test_unsent_repair_rolls_back_failed_prefill(monkeypatch, speculative, completion):
     from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker
