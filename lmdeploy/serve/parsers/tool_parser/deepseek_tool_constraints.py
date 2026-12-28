@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Bind mandatory DeepSeek XML framing to the control IDs consumed by deepseek-recipe."""
+"""Bind mandatory DeepSeek XML framing to the control IDs consumed by deepseek-
+recipe."""
 from __future__ import annotations
 
 import json
@@ -15,7 +16,10 @@ _DSML = json.dumps(dsml_token)[1:-1]  # XGrammar escapes non-ASCII terminals in 
 
 @lru_cache(maxsize=128)
 def _xml_grammar(style: str, schema_json: str, token_ids: tuple[tuple[str, int], ...]) -> str:
-    """Lower only object framing. Value productions may contain literal DSML examples."""
+    """Lower only object framing.
+
+    Value productions may contain literal DSML examples.
+    """
     import xgrammar as xgr
     from xgrammar.structural_tag import JSONSchemaFormat, StructuralTag
 
@@ -58,7 +62,8 @@ def _xml_grammar(style: str, schema_json: str, token_ids: tuple[tuple[str, int],
 
 
 def constrain_token_id_boundaries(response_format: dict, backend) -> dict:
-    """Keep the tool selection and schemas from XGrammar, reserving protocol IDs."""
+    """Keep the tool selection and schemas from XGrammar, reserving protocol
+    IDs."""
     tokens = (thinking_start_token, thinking_end_token, dsml_token)
     ids = {tag: tid for tag in tokens if (tid := backend.token_to_id(tag)) is not None}
     if dsml_token not in ids:

@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Tests for C8d fused router, clamped SwiGLU, prefill mHC-5120, and attention/indexer opts."""
+"""Tests for C8d fused router, clamped SwiGLU, prefill mHC-5120, and
+attention/indexer opts."""
 
 from __future__ import annotations
 
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from lmdeploy.pytorch.kernels.cuda.dsv4.hc_split_sinkhorn import hc_split_sinkhorn
 
 from lmdeploy.pytorch import consts
 from lmdeploy.pytorch.backends.cuda.attention import v41 as v41_attn_mod
@@ -20,7 +22,6 @@ from lmdeploy.pytorch.kernels.cuda.dsv4.hc_shifted_5120 import (
     hc_mixes_prefill,
     split_hc_fn_bf16x2,
 )
-from lmdeploy.pytorch.kernels.cuda.dsv4.hc_split_sinkhorn import hc_split_sinkhorn
 from lmdeploy.pytorch.kernels.cuda.v4_compressor import fill_compressed_kv
 from lmdeploy.pytorch.kernels.cuda.v41_indexer import select_candidate_blocks
 from lmdeploy.pytorch.kernels.cuda.v41_router import (

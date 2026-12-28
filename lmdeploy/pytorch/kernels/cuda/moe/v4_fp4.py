@@ -16,7 +16,8 @@ _UE8M0_NAN_FP32_BITS = 0x7FC00000
 
 
 def decode_ue8m0_to_fp32(codes: torch.Tensor) -> torch.Tensor:
-    """Decode UE8M0 scale bytes to IEEE-754 float32 (code 0 -> 2^-127, code 255 -> NaN)."""
+    """Decode UE8M0 scale bytes to IEEE-754 float32 (code 0 -> 2^-127, code 255
+    -> NaN)."""
     e8m0_dtype = getattr(torch, 'float8_e8m0fnu', None)
     if e8m0_dtype is not None and codes.dtype == e8m0_dtype:
         raw = codes.view(torch.uint8).to(torch.int32)

@@ -1061,10 +1061,11 @@ def test_busy_budget_counts_all_short_prefill_rows():
 
 def _make_hybrid_inputs_maker(scheduler, busy_budget):
     from lmdeploy.pytorch.disagg.config import EngineRole
-    from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync, InputsMakerConfig
     from lmdeploy.pytorch.strategies.ar.engine import AREngineStrategy
     from lmdeploy.pytorch.strategies.ar.model_agent import ARModelAgentStrategy
     from lmdeploy.pytorch.strategies.ar.sampling import ARSamplingStrategy
+
+    from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync, InputsMakerConfig
 
     cache = scheduler.cache_config
     scheduler.scheduler_config.prefill_interval = 1
@@ -1103,11 +1104,12 @@ def test_scoring_prefill_skips_generation_and_admits_the_next_scorer():
 
 @pytest.mark.parametrize('busy_budget', [0, 32])
 def test_generation_and_input_scoring_use_separate_prefill_batches(busy_budget):
+    from lmdeploy.pytorch.spec_decode.base import BaseSpecModelAgent
+
     from lmdeploy.pytorch.distributed import get_dist_manager
     from lmdeploy.pytorch.engine.engine_loop import EngineLoop
     from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
     from lmdeploy.pytorch.messages import SamplingParam
-    from lmdeploy.pytorch.spec_decode.base import BaseSpecModelAgent
 
     scheduler, _ = _make_prefix_cache_scheduler(max_batches=8, max_prefill_token_num=128,
                                                 num_gpu_blocks=32, enable_prefix_caching=False)

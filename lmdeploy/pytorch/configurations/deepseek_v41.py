@@ -5,6 +5,7 @@ import os
 from functools import partial
 
 import torch
+from lmdeploy.utils import get_logger
 
 from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.config import ModelConfig, StateCacheSpec
@@ -21,7 +22,6 @@ from lmdeploy.pytorch.consts import (
     V41_WINDOW_KV_CACHE_NAME,
     V41_WINDOW_SIZE,
 )
-from lmdeploy.utils import get_logger
 
 from .builder import AutoModelConfigBuilder
 
@@ -110,6 +110,8 @@ def _check_env_v41(device: str = 'cuda'):
 
 
 def _option(cfg, name, default=None):
+    """Read an optional configuration attribute with fallback to engine
+    defaults."""
     explicit = getattr(cfg, name, None)
     if explicit is not None:
         return explicit
@@ -118,6 +120,8 @@ def _option(cfg, name, default=None):
 
 
 def _policy(cfg, force_exact):
+    """Resolve and validate the SWA recovery policy respecting exact-mode
+    flags."""
     policy = _option(cfg, 'swa_recovery_policy', 'hot_swa_plus_bounded_replay')
     if policy not in ('hot_swa_plus_bounded_replay', 'always_bounded_replay', 'exact'):
         raise ValueError(f'Invalid swa_recovery_policy={policy!r}.')
@@ -130,7 +134,8 @@ def _policy(cfg, force_exact):
 
 def update_cache_config(cache_config, *, state_specs=None, force_exact=False, hot_layers=V41_HOT_SWA_LAYERS,
                         sliding_window=V41_WINDOW_SIZE, replay_layout_ok=True):
-    """Enforce DeepSeek-V4.1 SM90 block size and internal sliding-window mode."""
+    """Enforce DeepSeek-V4.1 SM90 block size and internal sliding-window
+    mode."""
     cfg = cache_config
     force_exact = force_exact or any(getattr(cfg, key, False) for key in (
         'swa_require_exact', 'enable_deterministic', 'enable_return_routed_experts', 'store_routed_experts'))
@@ -247,7 +252,8 @@ def update_cache_config(cache_config, *, state_specs=None, force_exact=False, ho
 
 
 class DeepseekV41ModelConfigBuilder(AutoModelConfigBuilder):
-
+    """ModelConfig builder for DeepSeek-V4.1 hybrid Sparse MLA and SWA
+    models."""
     @classmethod
     def condition(cls, hf_config):
         """Match DeepSeek-V4.1 HuggingFace configs."""

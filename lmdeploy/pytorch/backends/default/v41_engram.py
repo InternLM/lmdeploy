@@ -6,16 +6,18 @@ from ..v41_engram import V41EngramOpsImpl
 
 def _dequant_fp8_e8m0_cpu(w_u8: torch.Tensor, s_u8: torch.Tensor, block_size: int,
                           out_dtype: torch.dtype) -> torch.Tensor:
+    """Dequantize block-scaled FP8 E8M0 Engram weights on CPU."""
     vals = w_u8.view(torch.float8_e4m3fn).float().unflatten(-1, (-1, block_size))
     scales = s_u8.view(torch.float8_e8m0fnu).float().unsqueeze(-1)
     return (vals * scales).flatten(-2).to(out_dtype)
 
 
 class DefaultV41EngramOpsImpl(V41EngramOpsImpl):
-
+    """Default PyTorch reference implementation of V4.1 Engram operators."""
     dequant = staticmethod(_dequant_fp8_e8m0_cpu)
 
     def gather(self, ids, weight, scale, start, end, block_size, out_dtype):
+        """Gather and dequantize local-shard Engram embeddings in PyTorch."""
         valid = (ids >= start) & (ids < end)
         local = (ids - start).masked_fill(~valid, 0).long()
         w = weight.view(torch.uint8).index_select(0, local)
@@ -23,6 +25,7 @@ class DefaultV41EngramOpsImpl(V41EngramOpsImpl):
         return self.dequant(w, s, block_size, out_dtype).masked_fill(~valid.unsqueeze(-1), 0)
 
     def seed_history(self, history_state_cache, state_ids, prefix_ids, prefix_len, prefix_image_mask, token_map):
+        """Seed per-slot Engram token history buffers from prefix tokens."""
         width = prefix_ids.size(1)
         device = prefix_ids.device
         mapped = token_map[prefix_ids.long().clamp(0, token_map.numel() - 1)]
@@ -35,6 +38,7 @@ class DefaultV41EngramOpsImpl(V41EngramOpsImpl):
 
     def hash_ids(self, ids_1d, seq_length, history_lengths, state_ids, history_state_cache, image_mask,
                  token_map, multipliers, primes, offsets, pad_id, deterministic=False):
+        """Compute multi-head N-gram Engram lookup indices in PyTorch."""
         total_tokens = ids_1d.numel()
         dev = ids_1d.device
         hist_width = history_state_cache.size(1)
@@ -103,6 +107,8 @@ class DefaultV41EngramOpsImpl(V41EngramOpsImpl):
         cu_seqlens: torch.Tensor,
         state_ids_l: torch.Tensor,
     ) -> None:
+        """Update per-slot Engram history buffers with newly processed token
+        IDs."""
         hist_w = history_state_cache.size(1)
         total_tokens = compressed.numel()
         safe_slots = state_ids_l.clamp_min(0)
@@ -124,10 +130,13 @@ class DefaultV41EngramOpsImpl(V41EngramOpsImpl):
         self._store_history(history_state_cache, new_hist, state_ids_l, seq_len_l)
 
     def _store_history(self, history_state_cache, new_hist, state_ids_l, seq_len_l):
+        """Commit updated history rows into valid state cache slots."""
         valid = (state_ids_l >= 0) & (seq_len_l > 0)
         history_state_cache[state_ids_l[valid]] = new_hist[valid]
 
     def post_wkv(self, x, kv, q_weight, k_weight, image_mask, norm_eps, clamp_value, chunk_size, deterministic=False):
+        """Apply reference RMSNorm, clamped gating, and residual addition after
+        WKV."""
         hc_mult, hidden_size = x.shape[-2:]
         x_3d = x.reshape(-1, hc_mult, hidden_size)
         total_tokens = x_3d.size(0)

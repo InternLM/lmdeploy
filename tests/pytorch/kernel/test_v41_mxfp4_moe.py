@@ -1991,8 +1991,9 @@ if rank == 0:
 
 
 def test_unmaterialized_sleep2_wakeup_warmup_guards_cpu(monkeypatch):
-    """Untagged wakeup warmup after sleep(2) returns finite zeros without crashing,
-    while dirty/partial/meta/deferred states still enforce update_weights() loudly."""
+    """Untagged wakeup warmup after sleep(2) returns finite zeros without
+    crashing, while dirty/partial/meta/deferred states still enforce
+    update_weights() loudly."""
     from types import SimpleNamespace
 
     from lmdeploy.pytorch.backends.cuda.moe import v41_mega_moe_fp4 as mega
@@ -2259,7 +2260,8 @@ def test_a04_dp_tp_gather_reduce_scatter_and_shared_out_cpu(monkeypatch):
 
 
 def test_a08_a10_cute_mxfp8_gemv_guards_cpu(monkeypatch):
-    """A08 + A10: reject non-E4M3FN weights in packer and validate out/device/stride/aliasing in GEMV."""
+    """A08 + A10: reject non-E4M3FN weights in packer and validate
+    out/device/stride/aliasing in GEMV."""
     from lmdeploy.pytorch.kernels.cuda import v41_mxfp8_gemv as gemv_mod
 
     s = torch.ones((2, 4), dtype=torch.float32)
@@ -2775,7 +2777,8 @@ def test_humming_w13_adaptive_block_m_intervals(monkeypatch):
 
 
 def test_v41_mega_moe_ep_uniform_adaptive_block_m_cpu(monkeypatch):
-    """EP-uniform token hint across DP CUDA graph buckets, eager DP steps, and multi-chunk loops."""
+    """EP-uniform token hint across DP CUDA graph buckets, eager DP steps, and
+    multi-chunk loops."""
     from types import SimpleNamespace
 
     from lmdeploy.pytorch.backends.cuda.moe import v41_mega_moe_fp4 as mega

@@ -61,7 +61,8 @@ VALID_TASKS = set(DS_TASK_SP_TOKENS.keys())
 
 
 class _Prompt(str):
-    """Keep template control-token boundaries without changing the prompt text."""
+    """Keep template control-token boundaries without changing the prompt
+    text."""
 
     special_spans: tuple[tuple[int, int], ...]
     recipe = False
@@ -87,6 +88,8 @@ class _Prompt(str):
 
 
 def _join_prompts(parts: Iterable[str], separator: str = '') -> _Prompt:
+    """Join prompt fragments with a separator while preserving special-token
+    spans."""
     texts: list[str] = []
     spans: list[tuple[int, int]] = []
     offset = 0
@@ -101,10 +104,14 @@ def _join_prompts(parts: Iterable[str], separator: str = '') -> _Prompt:
 
 
 def _special(text: str) -> _Prompt:
+    """Wrap a control token string as a prompt marked entirely as a special
+    span."""
     return _Prompt(text, ((0, len(text)), ) if text else ())
 
 
 def _format_prompt(template: str, **values: object) -> _Prompt:
+    """Format a prompt template while preserving special-token spans on
+    inserted values."""
     parts: list[str] = []
     for literal, field, format_spec, conversion in Formatter().parse(template):
         parts.append(literal)
@@ -130,13 +137,15 @@ _GROUNDING_PATTERN = re.compile('|'.join(re.escape(token) for token in _GROUNDIN
 
 def _assistant_content(text: str) -> _Prompt:
     # These eight grounding markers can be generated and passed back by the assistant.
+    """Annotate assistant text with special spans for embedded DSML markers."""
     spans = list(text.special_spans) if isinstance(text, _Prompt) else []
     spans.extend(match.span() for match in _GROUNDING_PATTERN.finditer(text))
     return _Prompt(text, tuple(sorted(spans)))
 
 
 def _strip_input_spans(value: Any) -> Any:
-    """Discard caller-supplied control annotations in already-copied message data."""
+    """Discard caller-supplied control annotations in already-copied message
+    data."""
     if isinstance(value, _Prompt):
         return str(value)
     if isinstance(value, dict):
@@ -158,6 +167,8 @@ def _literal_tokenizer(backend: Any, _model_vocab_size: int, _added_token_count:
                        tokenizer_cls=None) -> tuple[Any, dict[str, int]]:
     # Both counts are part of the cache key, so vocabulary additions invalidate the snapshot.
     # Keep up to eight backend copies (engine, VL, adapter tokenizers); never mutate caller-owned tokenizers.
+    """Build a cached backend tokenizer wrapper that encodes non-special text
+    literally."""
     data = json.loads(backend.to_str())
     special_ids = {token['content']: token['id'] for token in data['added_tokens']}
     data['added_tokens'] = []
@@ -168,7 +179,8 @@ def _literal_tokenizer(backend: Any, _model_vocab_size: int, _added_token_count:
 
 
 def tokenize_prompt(prompt: str, tokenizer: Any, *, add_bos: bool = True) -> list[int]:
-    """Tokenize an intact encode_messages/encode_case result with a fast tokenizer.
+    """Tokenize an intact encode_messages/encode_case result with a fast
+    tokenizer.
 
     Template markers retain their IDs; same-named text in user input and tool results is encoded as ordinary text.
     Converting or serializing the prompt to a plain ``str`` loses these boundaries and is rejected. The tokenizer is
@@ -299,6 +311,8 @@ def _split_tool_name(name: str, namespace: str | None = None) -> tuple[str | Non
 
 
 def _tool_name_for_encoding(tool: dict[str, Any]) -> str:
+    """Resolve the namespace-qualified tool name used when encoding DSML tool
+    calls."""
     namespace = tool.get('namespace')
     if isinstance(namespace, dict):
         namespace = namespace['name']
@@ -368,7 +382,8 @@ def decode_dsml_to_arguments(tool_name: str, tool_args: dict[str, tuple[str, str
 # ============================================================
 
 def merge_tool_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Merge tool messages into the preceding user message using content_blocks format.
+    """Merge tool messages into the preceding user message using content_blocks
+    format.
 
     DeepSeek-V4.1 does not have a standalone ``"tool"`` role; instead, tool results are encoded as ``<tool_result>``
     blocks within user messages.
@@ -414,7 +429,8 @@ def merge_tool_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def sort_tool_results_by_call_order(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Sort tool_result blocks within user messages by the order of tool_calls in the preceding assistant message."""
+    """Sort tool_result blocks within user messages by the order of tool_calls
+    in the preceding assistant message."""
     last_tool_call_order: dict[str, int] = {}
 
     for msg in messages:
@@ -503,7 +519,8 @@ def _extract_image(block: dict[str, Any]) -> dict[str, Any]:
 def _process_image_blocks(
     blocks: list[Any], image_placeholder: str = IMAGE_PLACEHOLDER
 ) -> tuple[list[Any], list[dict[str, Any]]]:
-    """Replace image blocks and collect their records in one ordered traversal."""
+    """Replace image blocks and collect their records in one ordered
+    traversal."""
     new_blocks: list[Any] = []
     images: list[dict[str, Any]] = []
     for block in blocks:
@@ -646,7 +663,8 @@ def render_reasoning_effort(
     thinking_mode: str,
     effort: str | int | None,
 ) -> str:
-    """Render the V4.1 numeric reasoning effort prefix (thinking mode, index 0 only)."""
+    """Render the V4.1 numeric reasoning effort prefix (thinking mode, index 0
+    only)."""
     if effort is None:
         effort = DEFAULT_REASONING_EFFORT
     if not ((type(effort) is int and 1 <= effort <= 100) or effort in REASONING_EFFORT_MAPPINGS):
@@ -773,7 +791,8 @@ def render_message(
     drop_thinking: bool = True,
     reasoning_effort: str | int | None = None,
 ) -> _Prompt:
-    """Render a single message at the given index into its V4.1 encoded string form."""
+    """Render a single message at the given index into its V4.1 encoded string
+    form."""
     assert 0 <= index < len(messages)
     assert thinking_mode in ['chat', 'thinking'], f'Invalid thinking_mode `{thinking_mode}`'
 
@@ -931,7 +950,8 @@ def render_message(
 # ============================================================
 
 def _drop_thinking_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Drop reasoning_content and non-essential messages before the last user message."""
+    """Drop reasoning_content and non-essential messages before the last user
+    message."""
     last_user_idx = find_last_user_index(messages)
     result = []
     keep_roles = {'user', 'system', 'tool', 'latest_reminder', 'direct_search_results'}
@@ -1128,7 +1148,8 @@ def parse_tool_calls(index: int, text: str) -> tuple[int, str | None, list[dict[
 
 
 def parse_message_from_completion_text(text: str, thinking_mode: str) -> dict[str, Any]:
-    """Parse a model completion text into a structured assistant message (V4.1 format).
+    """Parse a model completion text into a structured assistant message (V4.1
+    format).
 
     Returns:
         Dict with keys ``"role"``, ``"content"``, ``"reasoning_content"``, ``"tool_calls"``. ``tool_calls`` are in

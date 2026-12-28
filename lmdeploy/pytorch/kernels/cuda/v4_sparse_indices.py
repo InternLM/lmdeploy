@@ -471,7 +471,8 @@ def _build_decode_verify_window_sparse_indices_kernel(
     USE_BATCH_AS_SLOT: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Build per-token SWA ring indices for multi-token verify or bidirectional draft."""
+    """Build per-token SWA ring indices for multi-token verify or bidirectional
+    draft."""
     token = tl.program_id(0)
     tile = tl.program_id(1)
     offs = tile * BLOCK + tl.arange(0, BLOCK)
@@ -521,7 +522,8 @@ def build_decode_verify_window_sparse_indices(
     use_batch_as_slot: bool = False,
     block: int = 128,
 ):
-    """Build per-token SWA ring indices for multi-token verify or bidirectional draft.
+    """Build per-token SWA ring indices for multi-token verify or bidirectional
+    draft.
 
     Supports both fixed ``s_q`` (e.g. ``s_q = 6``) and packed variable ``q_seqlens``
     (``T = sum(q_seqlens)``) with zero host synchronization.
@@ -654,7 +656,8 @@ def build_decode_verify_compressed_sparse_indices(
     compress_ratio: int,
     block: int = 128,
 ) -> torch.Tensor:
-    """Convert per-token logical topk ``[T, (1,) topk]`` to physical paged indices."""
+    """Convert per-token logical topk ``[T, (1,) topk]`` to physical paged
+    indices."""
     lt = logical_topk.squeeze(1) if logical_topk.dim() == 3 else logical_topk
     assert lt.dim() == 2
     num_tokens = lt.size(0)
@@ -803,10 +806,11 @@ def build_prefill_swa_sparse_indices(
     *,
     kv_floor: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build causal indices into compact SWA pages and both kernels' row lengths.
+    """Build causal indices into compact SWA pages and both kernels' row
+    lengths.
 
-    CuTe supports zero-length rows. FlashMLA receives a single invalid index
-    for empty windows so that its scheduler always has a tile to process.
+    CuTe supports zero-length rows. FlashMLA receives a single invalid index for empty windows so that its scheduler
+    always has a tile to process.
     """
     if window_size <= 0:
         raise ValueError('window_size must be positive.')

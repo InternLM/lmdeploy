@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""DeepSeek-V4.1 Engram n-gram hashing, external table store, and gated fusion."""
+"""DeepSeek-V4.1 Engram n-gram hashing, external table store, and gated
+fusion."""
 
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ from typing import Any
 import numpy as np
 import torch
 import torch.distributed as torch_dist
+from lmdeploy.utils import get_logger
 from torch import nn
 
 import lmdeploy.pytorch.distributed as dist
@@ -21,7 +23,6 @@ from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.v41_engram import V41EngramOpsBuildSpec, V41EngramOpsImpl
 from lmdeploy.pytorch.distributed import get_dist_manager, get_tp_world_rank
 from lmdeploy.pytorch.nn.linear import build_linear
-from lmdeploy.utils import get_logger
 
 from .engram_loader import (
     PeerTableHandle,
@@ -52,7 +53,8 @@ _EXPECTED_TOKEN_MAP_SHA256 = 'c60a86322ec17b4142bfef3c57a8d81fb428550cdf487f88a4
 
 
 def is_prime(n: int) -> bool:
-    """Deterministic Miller-Rabin primality test (exact for all 64-bit integers)."""
+    """Deterministic Miller-Rabin primality test (exact for all 64-bit
+    integers)."""
     if n < 2:
         return False
     for p in _MILLER_RABIN_BASES:
@@ -79,7 +81,8 @@ def is_prime(n: int) -> bool:
 
 
 def find_next_prime(start: int, seen_primes: set[int]) -> int:
-    """Return the smallest prime strictly greater than ``start`` not in ``seen_primes``."""
+    """Return the smallest prime strictly greater than ``start`` not in
+    ``seen_primes``."""
     candidate = start + 1
     if candidate > 2 and (candidate & 1) == 0:
         candidate += 1
@@ -89,6 +92,8 @@ def find_next_prime(start: int, seen_primes: set[int]) -> int:
 
 
 def _get_cfg_value(cfg: Any, key: str, default: Any = None) -> Any:
+    """Read a key from a dictionary or object config with a default
+    fallback."""
     if isinstance(cfg, dict):
         if key in cfg:
             return cfg[key]
@@ -106,7 +111,8 @@ def _get_cfg_value(cfg: Any, key: str, default: Any = None) -> Any:
 
 @dataclass(frozen=True)
 class EngramLayout:
-    """Disjoint prime-sized bucket layout for DeepSeek-V4.1 Engram hash tables."""
+    """Disjoint prime-sized bucket layout for DeepSeek-V4.1 Engram hash
+    tables."""
 
     max_ngram_size: int
     layer_ids: tuple[int, ...]
@@ -117,11 +123,14 @@ class EngramLayout:
 
     @property
     def n_hash_cols(self) -> int:
+        """Return the total number of N-gram hash columns across all Engram
+        heads."""
         return (self.max_ngram_size - 1) * self.n_heads
 
     @classmethod
     def from_config(cls, text_config: Any) -> EngramLayout | None:
-        """Build layout from a ``text_config`` object or dict (or top-level V4.1 config)."""
+        """Build layout from a ``text_config`` object or dict (or top-level
+        V4.1 config)."""
         raw_layers = _get_cfg_value(text_config, 'engram_layer_ids', ())
         layer_ids = tuple(int(x) for x in (raw_layers or ()))
         if not layer_ids:
@@ -170,6 +179,7 @@ class EngramLayout:
 
 
 def _load_rust_tokenizer(model_path_or_tok: Any):
+    """Load a HuggingFace tokenizers.Tokenizer instance from path or object."""
     from tokenizers import Tokenizer
 
     if isinstance(model_path_or_tok, Tokenizer):
@@ -185,7 +195,8 @@ def _load_rust_tokenizer(model_path_or_tok: Any):
 
 
 def build_compressed_token_map(tokenizer_or_path: Any) -> tuple[list[int], int]:
-    """Collapse normalized-equivalent tokens into a deterministic compressed ID space.
+    """Collapse normalized-equivalent tokens into a deterministic compressed ID
+    space.
 
     Uses the raw Rust ``tokenizers`` backend directly (no ``clean_up_tokenization_spaces``).
     """
@@ -229,7 +240,8 @@ def compute_hash_multipliers(
     max_ngram_size: int,
     compressed_vocab_size: int,
 ) -> torch.Tensor:
-    """Compute odd ``int64`` hash multipliers per ``(layer, lookback)`` without overflow."""
+    """Compute odd ``int64`` hash multipliers per ``(layer, lookback)`` without
+    overflow."""
     max_long = np.iinfo(np.int64).max
     multiplier_bound = max(1, (max_long // compressed_vocab_size) // 2)
     rows = []
@@ -241,7 +253,8 @@ def compute_hash_multipliers(
 
 
 class EngramHasher(nn.Module):
-    """Computes rolling XOR n-gram hash addresses using a ``[S, 3]`` ``int32`` state cache."""
+    """Computes rolling XOR n-gram hash addresses using a ``[S, 3]`` ``int32``
+    state cache."""
 
     DEAD = -1
 
@@ -295,7 +308,8 @@ class EngramHasher(nn.Module):
         prefix_len: torch.Tensor,
         prefix_image_mask: torch.Tensor | None = None,
     ) -> None:
-        """Replace stale history using left-padded raw IDs immediately preceding this chunk."""
+        """Replace stale history using left-padded raw IDs immediately
+        preceding this chunk."""
         width = self.hist_width
         batch = state_ids.numel()
         if not width or not batch:
@@ -327,7 +341,8 @@ class EngramHasher(nn.Module):
         image_mask: torch.Tensor | None = None,
         deterministic: bool | None = None,
     ) -> torch.Tensor:
-        """Compute ``[T, n_layers, n_hash_cols]`` ``int64`` hash IDs and update history cache.
+        """Compute ``[T, n_layers, n_hash_cols]`` ``int64`` hash IDs and update
+        history cache.
 
         ``image_mask`` is ``True`` for image tokens (treated as ``DEAD = -1`` so n-grams
         never cross an image span). Negative entries in ``state_ids`` are treated as pad slots.
@@ -356,6 +371,8 @@ def _resolve_placement(
     world_size: int,
     device: torch.device | str | None = None,
 ) -> str:
+    """Resolve Engram table placement between cpu and gpu from config and
+    env."""
     resolved = placement.strip().lower()
     if resolved == 'auto':
         env_val = _read_env_setting(
@@ -381,11 +398,14 @@ resolve_engram_placement = _resolve_placement
 
 
 def _engram_frozen_enabled() -> bool:
+    """Return whether large Engram tables remain frozen across RL weight
+    updates."""
     return bool(_read_env_setting('v41_engram_frozen', 'LMDEPLOY_V41_ENGRAM_FROZEN', True, _parse_env_bool))
 
 
 def _gather_pinned_rows(weight, scale, idx, out_w, out_s):
-    """Partition independent contiguous destinations across the reusable host worker pool."""
+    """Partition independent contiguous destinations across the reusable host
+    worker pool."""
     @torch.inference_mode()
     def gather(start, end):
         torch.index_select(weight, 0, idx[start:end], out=out_w[start:end])
@@ -456,15 +476,21 @@ class EngramTableStore:
 
     @property
     def is_loaded(self) -> bool:
+        """Return whether Engram weights, scales, and backing buffers are
+        populated."""
         return (self.weight is not None and self.scale is not None and self._weight_populated
                 and self._scale_populated)
 
     @property
     def has_uva(self) -> bool:
+        """Return whether pinned UVA host pointers are mapped for CPU Engram
+        tables."""
         return self.placement == 'cpu' and self.uva_weight_fp8 is not None and self.uva_scale is not None
 
     @property
     def has_peer(self) -> bool:
+        """Return whether NVLink peer GPU handles are ready for sharded GPU
+        tables."""
         return self.placement == 'gpu' and self._peer_handle is not None and self._peer_handle.is_ready
 
     def set_tables(
@@ -478,6 +504,8 @@ class EngramTableStore:
         weight_populated: bool = True,
         scale_populated: bool = True,
     ) -> None:
+        """Bind loaded Engram weight, scale, shard range, and shared
+        handles."""
         is_peer = isinstance(shm_handle, PeerTableHandle)
         new_peer: PeerTableHandle | None = shm_handle if is_peer else None
         new_shm: ShmTableHandle | None = None if is_peer else shm_handle
@@ -513,6 +541,8 @@ class EngramTableStore:
 
     def _ensure_pin_scratch(self, total_rows: int, device: torch.device) -> tuple[
             torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Ensure pinned host and device staging buffers exist for DMA
+        lookups."""
         scale_cols = self.head_dim // self.block_size
         if (self._pin_idx is None or self._pin_idx.numel() < total_rows or self._dev_w is None
                 or self._dev_w.device != device):
@@ -537,10 +567,12 @@ class EngramTableStore:
         )
 
     def clear_scratch(self) -> None:
+        """Synchronize and release Engram DMA staging buffers under lock."""
         with self._dma_lock:
             self._clear_scratch_locked()
 
     def _clear_scratch_locked(self) -> None:
+        """Release Engram DMA scratch buffers while holding the DMA lock."""
         if self._dma_done is not None:
             self._dma_done.synchronize()
             self._dma_done = None
@@ -551,6 +583,8 @@ class EngramTableStore:
         self._dev_s = None
 
     def load_from_source(self, **kwargs) -> None:
+        """Load Engram table weights from local safetensors or S3 RunAI
+        source."""
         self._last_load_kwargs = dict(kwargs)
         weight_u8, scale_u8, v_start, v_end, handle = load_engram_weights(
             num_embeddings=self.num_embeddings,
@@ -562,6 +596,8 @@ class EngramTableStore:
         self.set_tables(weight_u8, scale_u8, v_start, v_end, handle)
 
     def prefill_mode(self, force_uva: bool) -> str:
+        """Select UVA direct gather or deduplicated DMA mode for Engram
+        prefill."""
         mode = os.environ.get('LMDEPLOY_ENGRAM_PREFILL_MODE', 'auto').strip().lower()
         if mode not in ('auto', 'uva_dedup', 'dma_dedup', 'uva_raw'):
             raise ValueError(f'Invalid LMDEPLOY_ENGRAM_PREFILL_MODE={mode}')
@@ -574,11 +610,14 @@ class EngramTableStore:
 
     def _lookup_dma_dedup(self, flat_ids, dtype):
         # Events order device copies. The lock also serializes host buffer writes.
+        """Perform thread-safe deduplicated host-to-device DMA Engram
+        lookup."""
         with self._dma_lock:
             return self._lookup_dma_locked(flat_ids, dtype)
 
     def _lookup_dma_locked(self, flat_ids, dtype):
         # The model dispatches this blocking D2H on its prefetch worker, ahead of L0.
+        """Execute deduplicated pinned-memory DMA Engram lookup under lock."""
         unique, inv = torch.unique(flat_ids, sorted=True, return_inverse=True)
         n = unique.numel()
         dev = flat_ids.device
@@ -604,7 +643,8 @@ class EngramTableStore:
         out_dtype: torch.dtype = torch.bfloat16,
         force_uva: bool = False,
     ) -> torch.Tensor:
-        """Gather and dequantize ``hash_ids`` ``[T, C]`` -> ``[T, C, head_dim]`` without ``all_reduce``."""
+        """Gather and dequantize ``hash_ids`` ``[T, C]`` -> ``[T, C,
+        head_dim]`` without ``all_reduce``."""
         if not self.is_loaded:
             raise RuntimeError('EngramTableStore has not been loaded yet.')
         assert self.weight is not None and self.scale is not None
@@ -665,7 +705,8 @@ class EngramTableStore:
         tp_group=None,
         out_dtype: torch.dtype = torch.bfloat16,
     ) -> torch.Tensor:
-        """Gather & dequantize ``hash_ids`` ``[T, C]`` -> ``[T, C, head_dim]`` (``all_reduce`` if non-peer GPU)."""
+        """Gather & dequantize ``hash_ids`` ``[T, C]`` -> ``[T, C, head_dim]``
+        (``all_reduce`` if non-peer GPU)."""
         out = self.lookup_local(hash_ids, out_dtype=out_dtype)
         if self.placement == 'gpu' and not self.has_peer and out.numel() > 0:
             pg, world_size, _ = unwrap_dist_group(tp_group, prefer_cpu=False)
@@ -674,6 +715,8 @@ class EngramTableStore:
         return out
 
     def on_sleep(self, level: int = 1) -> None:
+        """Release scratch and optionally offload or drop Engram storage on
+        sleep."""
         self.clear_scratch()
         if self.placement == 'cpu':
             if level >= 2:
@@ -734,6 +777,7 @@ class EngramTableStore:
             self.close(barrier=True)
 
     def on_wakeup(self) -> None:
+        """Restore offloaded Engram table storage on engine wakeup."""
         if self.placement == 'gpu' and self._offloaded_weight is not None:
             assert self._offloaded_scale is not None
             if self._offloaded_peer_meta is not None:
@@ -773,6 +817,8 @@ class EngramTableStore:
             self.load_from_source(**self._last_load_kwargs)
 
     def close(self, *, barrier: bool = False) -> None:
+        """Close Engram shared-memory or peer handles and clear stored
+        references."""
         self.weight = None
         self.scale = None
         self._weight_populated = False
@@ -798,7 +844,8 @@ class EngramTableStore:
             release_persistent_cpu_shm_handle(cache_key, handle)
 
     def on_release(self) -> None:
-        """Hard-close all GPU/offloaded/persistent ``/dev/shm`` Engram resources."""
+        """Hard-close all GPU/offloaded/persistent ``/dev/shm`` Engram
+        resources."""
         self.weight = None
         self.scale = None
         self._weight_populated = False
@@ -829,7 +876,8 @@ class EngramTableStore:
 
 
 class V41Engram(nn.Module):
-    """DeepSeek-V4.1 Engram n-gram lookup and gated residual injection module."""
+    """DeepSeek-V4.1 Engram n-gram lookup and gated residual injection
+    module."""
 
     def __init__(
         self,
@@ -908,7 +956,8 @@ class V41Engram(nn.Module):
         shm_dir: str = '/dev/shm',
         s3_client=None,
     ) -> None:
-        """Load the external FP8+E8M0 embedding table via parallel byte-range reads."""
+        """Load the external FP8+E8M0 embedding table via parallel byte-range
+        reads."""
         if tensor_name_prefix is None:
             weight_name, scale_name = self.embed_tensor_names(self.layer_id)
         else:
@@ -938,13 +987,18 @@ class V41Engram(nn.Module):
         )
 
     def on_sleep(self, level: int = 1) -> None:
+        """Delegate engine sleep lifecycle handling to the Engram table
+        store."""
         self.store.on_sleep(level)
 
     def on_wakeup(self) -> None:
+        """Delegate engine wakeup lifecycle handling to the Engram table
+        store."""
         self.store.on_wakeup()
 
     def on_release(self) -> None:
-        """Hard-release all GPU/offloaded/cached ``/dev/shm`` Engram resources."""
+        """Hard-release all GPU/offloaded/cached ``/dev/shm`` Engram
+        resources."""
         self.store.on_release()
 
     def _validate_online_embed_inputs(
@@ -954,7 +1008,8 @@ class V41Engram(nn.Module):
         *,
         need_data: bool = True,
     ) -> tuple[bool, torch.Tensor]:
-        """Validate online Engram update preconditions and return ``(is_weight, raw_uint8_view)``."""
+        """Validate online Engram update preconditions and return ``(is_weight,
+        raw_uint8_view)``."""
         if _engram_frozen_enabled():
             raise RuntimeError(
                 'DeepSeek-V4.1 Engram embedding tables are frozen during online weight updates; '
@@ -999,6 +1054,8 @@ class V41Engram(nn.Module):
         return is_weight, src_u8
 
     def _check_update_identity(self, pg, world, tx_id, name, is_weight, local_err, message):
+        """Verify distributed weight-update transaction identity across
+        ranks."""
         ident = (tx_id, int(self.layer_id), str(name), is_weight)
         status = [None] * world
         torch_dist.all_gather_object(status, (local_err is None, local_err, ident), group=pg)
@@ -1010,7 +1067,8 @@ class V41Engram(nn.Module):
 
     def load_online_embed_tensor(self, name: str, tensor: torch.Tensor, *, tx_id: int | None = None,
                                  prior_error: str | None = None) -> None:
-        """Apply (or reject when frozen) an online Engram embedding update in-place via raw ``uint8``."""
+        """Apply (or reject when frozen) an online Engram embedding update in-
+        place via raw ``uint8``."""
         shm_pg = self.store._shm_pg
         shm_ws = self.store._shm_world_size
         shm_rank = self.store._shm_rank
@@ -1290,7 +1348,8 @@ class V41Engram(nn.Module):
         *,
         include_wkv: bool = False,
     ) -> torch.Tensor | None:
-        """Launch local gather+dequant and optionally the projection on ``stream`` without NCCL ``all_reduce``.
+        """Launch local gather+dequant and optionally the projection on
+        ``stream`` without NCCL ``all_reduce``.
 
         CUDA-graph safe when the caller forks/joins ``stream`` via CUDA events around this
         call. Non-UVA DMA runs on the model's worker only for long eager prefills.
@@ -1324,7 +1383,8 @@ class V41Engram(nn.Module):
         prefetched_kv: torch.Tensor | None = None,
         deterministic: bool | None = None,
     ) -> torch.Tensor:
-        """Inject gated Engram lookup into residual stream ``x`` (``[1, T, hc_mult, D]``)."""
+        """Inject gated Engram lookup into residual stream ``x`` (``[1, T,
+        hc_mult, D]``)."""
         x_3d = x.reshape(-1, self.hc_mult, self.hidden_size)
         total_tokens = x_3d.shape[0]
         if deterministic is None:

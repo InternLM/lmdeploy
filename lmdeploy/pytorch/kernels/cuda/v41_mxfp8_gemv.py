@@ -25,9 +25,9 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+from lmdeploy.utils import get_logger
 
 from lmdeploy.pytorch import envs
-from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
 
@@ -75,6 +75,8 @@ class GemvConfig:
     groups: int
 
     def splits(self, k: int) -> int:
+        """Compute the number of K-dimension reduction splits for this GEMV
+        config."""
         return k // GROUP // (self.warps_k * self.groups)
 
 
@@ -353,7 +355,8 @@ def _ensure_cute_runtime() -> dict[str, Any] | None:
         )
 
     class Mxfp8Gemv:
-        """Grouped or single-group ``y = x @ dequant(W)^T`` for ``x_tiles * 8`` rows."""
+        """Grouped or single-group ``y = x @ dequant(W)^T`` for ``x_tiles * 8``
+        rows."""
 
         def __init__(self, n: int, k: int, x_tiles: int, config: GemvConfig, num_groups: int = 1):
             assert n % TILE_ROWS == 0 and k % GROUP == 0
@@ -637,7 +640,8 @@ def _ensure_cute_runtime() -> dict[str, Any] | None:
 
 
 def is_cute_mxfp8_gemv_available(device: torch.device | str | int | None = None) -> bool:
-    """Return True if CUTLASS CuTe DSL is importable and target device is SM80+."""
+    """Return True if CUTLASS CuTe DSL is importable and target device is
+    SM80+."""
     if not torch.cuda.is_available():
         return False
     if device is not None:
@@ -653,7 +657,8 @@ def is_cute_mxfp8_gemv_available(device: torch.device | str | int | None = None)
 
 
 def _extract_ue8m0_codes(scales: torch.Tensor, expected_rows: int, expected_cols: int) -> torch.Tensor | None:
-    """Validate and extract uint8 UE8M0 scale codes ``<= MAX_SCALE_CODE``, or None.
+    """Validate and extract uint8 UE8M0 scale codes ``<= MAX_SCALE_CODE``, or
+    None.
 
     Accepts:
     - ``float8_e8m0fnu`` / ``uint8`` of shape ``[expected_rows, expected_cols]``
@@ -799,7 +804,8 @@ def pack_wo_a_mxfp8(
 
 
 def alloc_gemv_counters(packed_w: torch.Tensor) -> torch.Tensor:
-    """Allocate zeroed per-layer split-K ticket counters for packed dense or grouped weights."""
+    """Allocate zeroed per-layer split-K ticket counters for packed dense or
+    grouped weights."""
     if packed_w.ndim == 3:
         num = packed_w.shape[0]
     elif packed_w.ndim == 4:
@@ -816,6 +822,7 @@ def alloc_wo_a_counters(packed_w: torch.Tensor) -> torch.Tensor:
 
 @functools.cache
 def _device_limits(device_index: int) -> tuple[int, int]:
+    """Query shared-memory and SM limits for a CUDA device."""
     props = torch.cuda.get_device_properties(device_index)
     smem = getattr(props, 'shared_memory_per_block_optin', props.shared_memory_per_block)
     return int(props.multi_processor_count), int(smem)
@@ -861,6 +868,7 @@ def default_config(n: int, k: int, rows: int, device_index: int, num_groups: int
 
 @functools.cache
 def _compiled_kernel(device_index: int, n: int, k: int, x_tiles: int, config: GemvConfig, num_groups: int = 1):
+    """Compile or fetch a cached CuTe DSL MXFP8 GEMV kernel specialization."""
     rt = _ensure_cute_runtime()
     assert rt is not None, 'CuTe DSL runtime unavailable'
     cute = rt['cute']
@@ -886,6 +894,8 @@ def _shared_counters(
     *,
     device: torch.device | str | None = None,
 ) -> torch.Tensor:
+    """Return per-stream atomic split-K reduction counters on the target
+    device."""
     target_size = max(COUNTERS, int(min_count))
     stream_id = int(torch.cuda.current_stream(device_index).cuda_stream) if torch.cuda.is_available() else 0
     key = (device_index, stream_id)
@@ -902,6 +912,7 @@ def _shared_counters(
 
 
 def _current_cu_stream(device_index: int):
+    """Wrap the current PyTorch CUDA stream as a CuTe driver CUstream."""
     rt = _ensure_cute_runtime()
     assert rt is not None
     return rt['cuda_drv'].CUstream(torch.cuda.current_stream(device_index).cuda_stream)
@@ -953,7 +964,8 @@ def warmup_wo_a_fp8_bmm(
     packed_w: torch.Tensor,
     rows_buckets: tuple[int, ...] | None = None,
 ) -> bool:
-    """Pre-compile grouped ``wo_a`` CuTe GEMV kernels before CUDA graph capture."""
+    """Pre-compile grouped ``wo_a`` CuTe GEMV kernels before CUDA graph
+    capture."""
     if packed_w.ndim != 4 or not packed_w.is_cuda:
         return False
     g, r_tiles, k_groups, _ = packed_w.shape
@@ -968,7 +980,8 @@ def warmup_wo_a_fp8_bmm(
 
 
 def _tensors_overlap_2d(a: torch.Tensor, b: torch.Tensor) -> bool:
-    """Return True if two non-empty 2D tensors on the same device alias or overlap in memory."""
+    """Return True if two non-empty 2D tensors on the same device alias or
+    overlap in memory."""
     if a.device != b.device or a.numel() == 0 or b.numel() == 0:
         return False
     a_start = a.data_ptr()
@@ -988,7 +1001,8 @@ def mxfp8_gemv(
     config: GemvConfig | None = None,
     counters: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute ``x [M, K] @ dequant(W)^T -> [M, N]`` BF16 via CuTe DSL MMA for ``1 <= M <= 48``."""
+    """Compute ``x [M, K] @ dequant(W)^T -> [M, N]`` BF16 via CuTe DSL MMA for
+    ``1 <= M <= 48``."""
     if x.ndim != 2:
         raise ValueError(f'mxfp8_gemv expects 2D x, got shape {tuple(x.shape)}.')
     rows, k = x.shape
@@ -1099,7 +1113,8 @@ def try_cute_mxfp8_gemv(
     out: torch.Tensor | None = None,
     max_m: int | None = None,
 ) -> torch.Tensor | None:
-    """Run CuTe MXFP8 GEMV if enabled and inputs satisfy alignment/M constraints, else None."""
+    """Run CuTe MXFP8 GEMV if enabled and inputs satisfy alignment/M
+    constraints, else None."""
     if not is_cute_mxfp8_gemv_enabled():
         return None
     if x.ndim != 2 or not x.is_cuda or x.dtype != torch.bfloat16:

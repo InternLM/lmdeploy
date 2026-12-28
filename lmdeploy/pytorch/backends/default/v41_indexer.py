@@ -13,6 +13,8 @@ class DefaultV41IndexerImpl(V41IndexerImpl):
         self.deterministic = spec.deterministic
 
     def forward(self, q, weights, index_k_cache, meta, candidate_blocks=None, *, pre_sharded=False):
+        """Run reference PyTorch sparse KV block scoring and top-k
+        selection."""
         spec = self.spec
         queries = q.reshape(-1, spec.num_heads, spec.head_dim).float()
         weights = weights.reshape(-1, spec.num_heads).float()

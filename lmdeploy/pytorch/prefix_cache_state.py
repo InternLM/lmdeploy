@@ -268,7 +268,8 @@ class PrefixCacheState:
         self.swa_prefill_attach_step = 0
 
     def release_interrupted_swa(self, seq) -> bool:
-        """Never drop a write mask while retaining shared pages ahead of the compute cursor."""
+        """Never drop a write mask while retaining shared pages ahead of the
+        compute cursor."""
         if not self.swa_prefill_inflight and self.swa_write_floor <= seq.num_history_ids:
             return False
         seq.state.release_paging_resources()

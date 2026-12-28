@@ -411,7 +411,8 @@ def _v41_c2_internal_save_kernel(
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    """Export exact ratio-2 parity state at ``start_pos + save_off`` into ``dst_slot``."""
+    """Export exact ratio-2 parity state at ``start_pos + save_off`` into
+    ``dst_slot``."""
     d_tile = tl.program_id(0)
     b = tl.program_id(1)
     dst = tl.load(dst_slots_ptr + b).to(tl.int64)
@@ -458,7 +459,8 @@ def _v41_c2_internal_save(
     cu_q_seqlens: torch.Tensor,
     start_pos: torch.Tensor,
 ) -> None:
-    """Write ratio-2 compressor state at internal prefill boundary ``start_pos + save_offsets``."""
+    """Write ratio-2 compressor state at internal prefill boundary ``start_pos
+    + save_offsets``."""
     bsz = dst_slots.numel()
     if bsz == 0 or kv.size(0) == 0:
         return

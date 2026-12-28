@@ -3,9 +3,8 @@
 import torch
 import triton
 import triton.language as tl
-from torch import Tensor
-
 from lmdeploy.utils import get_logger
+from torch import Tensor
 
 from .utils import get_device_props, supports_pdl
 

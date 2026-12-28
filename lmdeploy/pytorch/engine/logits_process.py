@@ -6,10 +6,10 @@ from typing import Any
 
 import numpy as np
 import torch
+from lmdeploy.pytorch.devices import is_ascend
 
 from lmdeploy.messages import LogitsProcessor
 from lmdeploy.pytorch import envs
-from lmdeploy.pytorch.devices import is_ascend
 
 from ..messages import SchedulerSequence
 from .guided_process import GuidedDecodingManager
@@ -533,7 +533,8 @@ class FusedLogitsProcessor:
 
     @torch.inference_mode()
     def filter_logits(self, logits: torch.Tensor):
-        """Apply sampling filters in vocabulary order without modifying logits."""
+        """Apply sampling filters in vocabulary order without modifying
+        logits."""
         inputs = self.sampling_inputs
         if inputs.max_top_k <= 0 and inputs.top_k is None and inputs.top_p is None and inputs.min_p is None:
             return logits

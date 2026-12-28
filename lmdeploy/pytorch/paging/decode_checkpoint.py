@@ -8,8 +8,8 @@ from weakref import ref
 
 import numpy as np
 import torch
-
 from lmdeploy.pytorch.kv_connector.base import KVConnectorStepInput
+
 from lmdeploy.pytorch.long_context import get_decode_save_step
 from lmdeploy.pytorch.messages import SchedulerSequence
 from lmdeploy.pytorch.prefix_cache_state import StorePrefix
@@ -18,6 +18,7 @@ from .compact_state import SSMStateManager, StateReference
 
 if TYPE_CHECKING:
     from lmdeploy.pytorch.kv_connector.base import KVConnectorBase
+
     from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta
 
     from .block_manager.base_block_manager import BaseBlockManager
@@ -318,7 +319,10 @@ class DecodeCheckpointCoordinator:
             checkpoint.store_prefix = self.connector.get_store_prefix(seq)
 
     def save_owner_blocks(self, seq: SchedulerSequence) -> bool:
-        """Lease only complete, accepted pages. A prefetched verify can write only the suffix."""
+        """Lease only complete, accepted pages.
+
+        A prefetched verify can write only the suffix.
+        """
         end = int(seq.num_history_ids)
         count = end // seq.block_size
         if (self.connector is None or end <= seq.input_end_pos or not count

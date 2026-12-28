@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Unit and parity tests for DeepSeek-V4.1 attention, compressor, and indexer."""
+"""Unit and parity tests for DeepSeek-V4.1 attention, compressor, and
+indexer."""
 
 from __future__ import annotations
 
@@ -69,7 +70,8 @@ def _make_step_meta(
 
 
 def _dequant_v4_fp8_584(cache: torch.Tensor) -> torch.Tensor:
-    """Dequantize [..., entries, 584] V4 FlashMLA FP8 layout to float32 [..., entries, 512]."""
+    """Dequantize [..., entries, 584] V4 FlashMLA FP8 layout to float32 [...,
+    entries, 512]."""
     orig_prefix = cache.shape[:-2]
     entries = cache.size(-2)
     flat = cache.reshape(-1, entries * PACKED_DIM)
@@ -85,7 +87,8 @@ def _dequant_v4_fp8_584(cache: torch.Tensor) -> torch.Tensor:
 
 
 def _ref_c2_pool(kv: torch.Tensor, score: torch.Tensor) -> torch.Tensor:
-    """Exact reference matching meta/inference/model.py:Compressor (ratio=2)."""
+    """Exact reference matching meta/inference/model.py:Compressor
+    (ratio=2)."""
     L = kv.size(0)
     n_pairs = L // 2
     if n_pairs == 0:
@@ -193,7 +196,8 @@ def test_v41_constants():
 @pytest.mark.parametrize('ratio', [1, 2])
 @cuda
 def test_fill_compressed_kv_explicit_is_decoding_t_eq_b(ratio: int):
-    """When T == B (e.g. q_seqlens=[2, 0]), explicit is_decoding=False avoids misrouting."""
+    """When T == B (e.g. q_seqlens=[2, 0]), explicit is_decoding=False avoids
+    misrouting."""
     torch.manual_seed(10 + ratio)
     epb = BLOCK_SIZE // ratio
     fp8_cache = torch.zeros((4, epb, PACKED_DIM), dtype=torch.float8_e4m3fn, device='cuda')
@@ -220,7 +224,8 @@ def test_fill_compressed_kv_explicit_is_decoding_t_eq_b(ratio: int):
 @pytest.mark.parametrize('start_pos', [0, 1, 2, 3, 62, 63, 64, 65])
 @cuda
 def test_fill_compressed_kv_single_token_prefill_chunk_r2(start_pos: int):
-    """1-token prefill chunk with is_decoding=False writes only on odd start_pos."""
+    """1-token prefill chunk with is_decoding=False writes only on odd
+    start_pos."""
     torch.manual_seed(100 + start_pos)
     epb = BLOCK_SIZE // 2  # 32
     fp8_cache = torch.zeros((4, epb, PACKED_DIM), dtype=torch.float8_e4m3fn, device='cuda')
@@ -542,7 +547,8 @@ def test_select_candidate_blocks_cpu_and_all_neginf_blocks():
 
 def _populate_index_cache(k_bf16: torch.Tensor, bo: torch.Tensor, ratio: int,
                           num_blocks: int) -> torch.Tensor:
-    """Write logical compressed index keys [N, 128] into a 132 B packed uint8 cache."""
+    """Write logical compressed index keys [N, 128] into a 132 B packed uint8
+    cache."""
     epb = BLOCK_SIZE // ratio
     idx_cache = torch.zeros((num_blocks, epb, 1, INDEX_HEAD_DIM + 4), dtype=torch.uint8, device=k_bf16.device)
     k_vals, k_scales = _get_v4_packed_index_cache_views(idx_cache, INDEX_HEAD_DIM)
@@ -600,7 +606,8 @@ def test_v41_indexer_prefill_and_decode_vs_ref(ratio: int, num_heads: int):
 
 @cuda
 def test_v41_indexer_two_level_partial_newest_block_masking():
-    """L20 source -> L24 consumer must mask future entries inside the partially filled newest block."""
+    """L20 source -> L24 consumer must mask future entries inside the partially
+    filled newest block."""
     torch.manual_seed(900)
     # 130 raw tokens, r=1, 3 blocks of 64. Query is a 1-token prefill chunk at pos 12 (cl = 13).
     # Newest candidate block is block 1 (positions 8..15); positions 13, 14, 15 are FUTURE!
@@ -687,7 +694,8 @@ def test_v41_indexer_chunked_matches_unchunked(ratio: int):
 
 @cuda
 def test_v41_indexer_consumer_sparse_topk_left_packed():
-    """Exercise cand_width > 512 (sparse_index_topk path) with valid_count < 512 and == 0."""
+    """Exercise cand_width > 512 (sparse_index_topk path) with valid_count <
+    512 and == 0."""
     torch.manual_seed(2025)
     raw_len = 1024
     n_blks = raw_len // BLOCK_SIZE
@@ -829,7 +837,8 @@ def test_v41_attention_prefill_chunked_1tok_decode(ratio: int, n_heads: int):
 
 @cuda
 def test_v41_attention_r1_overlap_no_dedup():
-    """For r=1, overlapping positions in window and compressed KV are BOTH kept in softmax."""
+    """For r=1, overlapping positions in window and compressed KV are BOTH kept
+    in softmax."""
     torch.manual_seed(4242)
     L = 16
     bo = torch.tensor([[0]], dtype=torch.int32, device='cuda')
@@ -912,7 +921,8 @@ def test_v41_attention_padded_slot_does_not_corrupt_slot0():
 
 @cuda
 def test_v41_end_to_end_two_level_indexer_into_attention():
-    """Wire V41IndexerRunner (L20 -> L24) directly into V41AttentionRunner on prefill and decode."""
+    """Wire V41IndexerRunner (L20 -> L24) directly into V41AttentionRunner on
+    prefill and decode."""
     torch.manual_seed(777)
     L = 192
     bo = torch.tensor([[2, 0, 1]], dtype=torch.int32, device='cuda')
@@ -961,7 +971,8 @@ def test_v41_end_to_end_two_level_indexer_into_attention():
 @pytest.mark.parametrize('ratio', [1, 2])
 @cuda
 def test_v41_decode_zero_cuda_sync(ratio: int):
-    """After warmup, the full decode path triggers zero implicit CUDA-CPU syncs."""
+    """After warmup, the full decode path triggers zero implicit CUDA-CPU
+    syncs."""
     torch.manual_seed(999 + ratio)
     B = 4
     bo = torch.arange(B * 2, dtype=torch.int32, device='cuda').view(B, 2)
@@ -1034,7 +1045,8 @@ def _poison_fp8_window(win_cache: torch.Tensor, slot_idx: int, positions: list[i
 
 
 def _pack_window_slice(kv: torch.Tensor, win_cache: torch.Tensor, slot_idx: int, start_abs: int) -> None:
-    """Write ``kv [N, 512]`` into ``win_cache[slot_idx]`` at ``(start_abs + i) % W``."""
+    """Write ``kv [N, 512]`` into ``win_cache[slot_idx]`` at ``(start_abs + i)
+    % W``."""
     from lmdeploy.pytorch.kernels.cuda.v4_pack_window import pack_window_tokens_fp8
 
     n = kv.size(0)
@@ -1047,7 +1059,8 @@ def _pack_window_slice(kv: torch.Tensor, win_cache: torch.Tensor, slot_idx: int,
 @pytest.mark.parametrize('floor_dtype', [torch.int32, torch.int64])
 @cuda
 def test_flatten_v4_kv_and_sparse_indices_kv_floor_poisoned_window(ratio: int, floor_dtype: torch.dtype):
-    """Trimmed seq ignores NaN-poisoned window; untrimmed seq reads window; partial floor reads suffix."""
+    """Trimmed seq ignores NaN-poisoned window; untrimmed seq reads window;
+    partial floor reads suffix."""
     from lmdeploy.pytorch.kernels.cuda.v4_flatten_kv import flatten_v4_kv
     from lmdeploy.pytorch.kernels.cuda.v4_sparse_indices import build_prefill_sparse_indices
 
@@ -1204,7 +1217,8 @@ def test_kv_floor_zeros_matches_none():
 @pytest.mark.parametrize('ratio', [0, 1])
 @cuda
 def test_v41_build_replay_and_attention_ragged_poisoned_window(ratio: int):
-    """V41AttentionMetadata.build_replay sizes flat KV via sum_uncomp, ignores poisoned window, and updates ring."""
+    """V41AttentionMetadata.build_replay sizes flat KV via sum_uncomp, ignores
+    poisoned window, and updates ring."""
     torch.manual_seed(1220 + ratio)
     W = WINDOW_SIZE
     orig_q = [256, 32, 16]
@@ -1333,7 +1347,8 @@ def test_v41_build_replay_and_attention_ragged_poisoned_window(ratio: int):
 
 @cuda
 def test_v41_build_replay_multi_chunk_and_validation():
-    """Multi-chunk 256+256+16 replay transitions cleanly to untrimmed tail chunk; invalid args raise ValueError."""
+    """Multi-chunk 256+256+16 replay transitions cleanly to untrimmed tail
+    chunk; invalid args raise ValueError."""
     torch.manual_seed(1250)
     W = WINDOW_SIZE
     slot = torch.tensor([0], dtype=torch.long, device='cuda')
@@ -1400,7 +1415,8 @@ def test_v41_build_replay_multi_chunk_and_validation():
 
 @cuda
 def test_flatten_v4_kv_grid_x_over_65535_and_int64_offsets():
-    """Verify flatten_v4_kv handles max_flat_kv_len > 65535 (grid-X) and >2^31 int64 output offsets."""
+    """Verify flatten_v4_kv handles max_flat_kv_len > 65535 (grid-X) and >2^31
+    int64 output offsets."""
     torch.manual_seed(1400)
     W = WINDOW_SIZE
     bs = BLOCK_SIZE
@@ -1524,7 +1540,8 @@ def test_flatten_v4_kv_grid_x_over_65535_and_int64_offsets():
 
 @cuda
 def test_v41_prefill_tight_sum_uncomp_lazy_flash_mla_and_cache_key(monkeypatch: pytest.MonkeyPatch):
-    """Verify tight sum_uncomp upper bound (C06), lazy flash_mla import (A04), and (id, ratio) cache key."""
+    """Verify tight sum_uncomp upper bound (C06), lazy flash_mla import (A04),
+    and (id, ratio) cache key."""
     bsz = 128
     kv_len = 32769
     q_lens = [1] * bsz
@@ -1626,7 +1643,8 @@ def test_v41_indexer_candidate_bypass_parity_and_deterministic(
     is_decoding: bool,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Verify <= cand_cap bypass skips candidate select/gather with exact parity, and deterministic=True propagates."""
+    """Verify <= cand_cap bypass skips candidate select/gather with exact
+    parity, and deterministic=True propagates."""
     torch.manual_seed(1500 + int(is_decoding))
     raw_len = 1024
     n_blks = raw_len // BLOCK_SIZE
@@ -1747,7 +1765,8 @@ def test_v41_indexer_candidate_bypass_parity_and_deterministic(
 @pytest.mark.parametrize('out_dtype', [torch.bfloat16, torch.float16, torch.float32])
 @cuda
 def test_c2_compress_out_dtype(out_dtype: torch.dtype):
-    """Verify c2_compress_and_update_state honors configurable out_dtype (P3-2)."""
+    """Verify c2_compress_and_update_state honors configurable out_dtype
+    (P3-2)."""
     torch.manual_seed(1600)
     L = 7
     D = HEAD_DIM

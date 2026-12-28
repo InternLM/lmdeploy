@@ -32,7 +32,8 @@ VL_DELIMITER_KEYS: tuple[str, ...] = ('image_start', 'image_end', 'image_newline
 
 
 def _get_field(obj: Any, names: tuple[str, ...], default: Any = None) -> Any:
-    """Read the first present (non-None unless explicit) attribute/key from ``obj``."""
+    """Read the first present (non-None unless explicit) attribute/key from
+    ``obj``."""
     is_map = isinstance(obj, Mapping)
     for name in names:
         if is_map:
@@ -45,7 +46,8 @@ def _get_field(obj: Any, names: tuple[str, ...], default: Any = None) -> Any:
 
 @dataclass(frozen=True)
 class V41VisionArgs:
-    """Resolved DeepSeek-V4.1 vision/aligner/image-processor hyperparameters."""
+    """Resolved DeepSeek-V4.1 vision/aligner/image-processor
+    hyperparameters."""
 
     num_hidden_layers: int = 32
     hidden_size: int = 1024
@@ -83,11 +85,14 @@ class V41VisionArgs:
 
     @property
     def vision_enabled(self) -> bool:
+        """Return whether the vision encoder has one or more transformer
+        layers."""
         return self.num_hidden_layers > 0
 
     @classmethod
     def from_config(cls, config: Any, text_hidden_size: int | None = None) -> V41VisionArgs:
-        """Build from ``V41VisionArgs``, ``DeepseekV41Config``, ``DeepseekV41VisionConfig``, or ref ``ModelArgs``."""
+        """Build from ``V41VisionArgs``, ``DeepseekV41Config``,
+        ``DeepseekV41VisionConfig``, or ref ``ModelArgs``."""
         if isinstance(config, cls):
             return replace(config, text_hidden_size=text_hidden_size) if text_hidden_size is not None else config
 
@@ -152,7 +157,8 @@ def get_vision_cos_sin(
     theta: float,
     device: torch.device | str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return FP32 2D RoPE ``(cos, sin)`` tables of shape ``[n_h * n_w, 1, dim]``."""
+    """Return FP32 2D RoPE ``(cos, sin)`` tables of shape ``[n_h * n_w, 1,
+    dim]``."""
     cos, sin = _get_vision_cos_sin_cpu(n_h, n_w, dim, float(theta))
     if device is not None:
         dev = torch.device(device)
@@ -163,14 +169,16 @@ def get_vision_cos_sin(
 
 
 def apply_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    """Apply half-split (non-interleaved) 2D RoPE in FP32 and cast back to ``x.dtype``."""
+    """Apply half-split (non-interleaved) 2D RoPE in FP32 and cast back to
+    ``x.dtype``."""
     dtype = x.dtype
     x1, x2 = x.float().chunk(2, dim=-1)
     return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1).to(dtype)
 
 
 class V41VisionRMSNorm(nn.Module):
-    """RMSNorm computed in FP32 with ``eps=1e-6`` and BF16-compatible weight parameter."""
+    """RMSNorm computed in FP32 with ``eps=1e-6`` and BF16-compatible weight
+    parameter."""
 
     def __init__(
         self,
@@ -184,6 +192,7 @@ class V41VisionRMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim, dtype=dtype, device=device))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply float32 RMS normalization and cast back to input dtype."""
         dtype = x.dtype
         x_f32 = x.float()
         x_f32 = x_f32 * torch.rsqrt(x_f32.square().mean(-1, keepdim=True) + self.eps)
@@ -191,7 +200,8 @@ class V41VisionRMSNorm(nn.Module):
 
 
 class V41PatchEmbed(nn.Module):
-    """Linear projection of flattened ``[3, patch_size, patch_size]`` patches."""
+    """Linear projection of flattened ``[3, patch_size, patch_size]``
+    patches."""
 
     def __init__(
         self,
@@ -204,6 +214,8 @@ class V41PatchEmbed(nn.Module):
         self.proj = nn.Linear(3 * patch_size**2, hidden_size, bias=True, dtype=dtype, device=device)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Flatten image patches and project them to the vision hidden
+        dimension."""
         return self.proj(x.flatten(1))
 
 
@@ -224,6 +236,7 @@ class V41VisionAttention(nn.Module):
         self.wo = nn.Linear(hidden_size, hidden_size, bias=True, dtype=dtype, device=device)
 
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        """Apply rotary self-attention over flattened image patch tokens."""
         n = x.size(0)
         q, k, v = (t.view(n, self.n_heads, self.head_dim) for t in self.wqkv(x).chunk(3, dim=-1))
         q = apply_rotary(q, cos, sin)
@@ -233,7 +246,8 @@ class V41VisionAttention(nn.Module):
 
 
 class V41VisionMLP(nn.Module):
-    """Bias-free SwiGLU feed-forward block matching ``meta/inference/vision.py``."""
+    """Bias-free SwiGLU feed-forward block matching
+    ``meta/inference/vision.py``."""
 
     def __init__(
         self,
@@ -247,6 +261,7 @@ class V41VisionMLP(nn.Module):
         self.w2 = nn.Linear(intermediate_size, hidden_size, bias=False, dtype=dtype, device=device)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply the SwiGLU vision feed-forward network."""
         gate, up = self.w1(x).chunk(2, dim=-1)
         return self.w2(F.silu(gate) * up)
 
@@ -267,6 +282,7 @@ class V41VisionBlock(nn.Module):
         self.mlp = V41VisionMLP(args.hidden_size, args.intermediate_size, dtype=dtype, device=device)
 
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        """Run one vision transformer block with pre-norm attention and MLP."""
         x = x + self.attn(self.norm1(x), cos, sin)
         return x + self.mlp(self.norm2(x))
 
@@ -276,7 +292,8 @@ def _load_module_weights(
     weights: Iterable[tuple[str, torch.Tensor]],
     prefix: str = '',
 ) -> set[str]:
-    """Strictly load ``(name, tensor)`` pairs into ``module``, returning original loaded keys."""
+    """Strictly load ``(name, tensor)`` pairs into ``module``, returning
+    original loaded keys."""
     params_dict = dict(module.named_parameters())
     loaded: set[str] = set()
     for name, tensor in weights:
@@ -294,7 +311,8 @@ def _load_module_weights(
 
 
 class V41VisionModel(nn.Module):
-    """DeepSeek-V4.1 ViT: full bidirectional attention over one image with 2D RoPE."""
+    """DeepSeek-V4.1 ViT: full bidirectional attention over one image with 2D
+    RoPE."""
 
     _MAX_ROPE_CACHE = 8
 
@@ -323,6 +341,7 @@ class V41VisionModel(nn.Module):
 
     def _apply(self, fn, recurse: bool = True):
         # Drop cached device-resident RoPE tables on .to('cpu'/'meta') / sleep transitions.
+        """Override Module._apply to invalidate cached 2D rotary embeddings."""
         self._rope_cache.clear()
         return super()._apply(fn, recurse=recurse)
 
@@ -331,6 +350,8 @@ class V41VisionModel(nn.Module):
         self._rope_cache.clear()
 
     def _get_cos_sin(self, n_h: int, n_w: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return or build cached 2D rotary cosine and sine tables for a
+        grid."""
         key = (n_h, n_w, device)
         cached = self._rope_cache.get(key)
         if cached is not None:
@@ -342,7 +363,8 @@ class V41VisionModel(nn.Module):
         return cos_sin
 
     def forward(self, patches: torch.Tensor, n_h: int, n_w: int) -> torch.Tensor:
-        """Encode one image's patches ``[n_h * n_w, 3, P, P]`` (or ``[n_h * n_w, 3*P*P]``) -> ``[n_h * n_w, D]``."""
+        """Encode one image's patches ``[n_h * n_w, 3, P, P]`` (or ``[n_h *
+        n_w, 3*P*P]``) -> ``[n_h * n_w, D]``."""
         if n_h <= 0 or n_w <= 0:
             raise ValueError(f'Vision grid must be positive, got ({n_h}, {n_w}).')
         expected_patches = n_h * n_w
@@ -362,7 +384,8 @@ class V41VisionModel(nn.Module):
         pixel_values: torch.Tensor,
         grids: Sequence[tuple[int, int]],
     ) -> list[torch.Tensor]:
-        """Encode a packed batch of images independently (no cross-image attention)."""
+        """Encode a packed batch of images independently (no cross-image
+        attention)."""
         outputs: list[torch.Tensor] = []
         cursor = 0
         for n_h, n_w in grids:
@@ -386,12 +409,14 @@ class V41VisionModel(nn.Module):
         return {f'{prefix}{name}' for name, _ in self.named_parameters()}
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]], prefix: str = '') -> set[str]:
-        """Load checkpoint weights (optionally stripping ``prefix``, e.g. ``'vision.'``)."""
+        """Load checkpoint weights (optionally stripping ``prefix``, e.g.
+        ``'vision.'``)."""
         return _load_module_weights(self, weights, prefix=prefix)
 
 
 class V41Aligner(nn.Module):
-    """3x3 spatial-unfold projector mapping ViT features into the LLM hidden dimension."""
+    """3x3 spatial-unfold projector mapping ViT features into the LLM hidden
+    dimension."""
 
     def __init__(
         self,
@@ -411,7 +436,8 @@ class V41Aligner(nn.Module):
         self.requires_grad_(False)
 
     def forward(self, x: torch.Tensor, n_h: int, n_w: int) -> torch.Tensor:
-        """Project ``[n_h * n_w, vision_dim]`` -> ``[ceil(n_h / r) * ceil(n_w / r), text_dim]``."""
+        """Project ``[n_h * n_w, vision_dim]`` -> ``[ceil(n_h / r) * ceil(n_w /
+        r), text_dim]``."""
         if n_h <= 0 or n_w <= 0:
             raise ValueError(f'Aligner grid must be positive, got ({n_h}, {n_w}).')
         if x.size(0) != n_h * n_w:
@@ -427,12 +453,14 @@ class V41Aligner(nn.Module):
         return {f'{prefix}{name}' for name, _ in self.named_parameters()}
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]], prefix: str = '') -> set[str]:
-        """Load checkpoint weights (optionally stripping ``prefix``, e.g. ``'aligner.'``)."""
+        """Load checkpoint weights (optionally stripping ``prefix``, e.g.
+        ``'aligner.'``)."""
         return _load_module_weights(self, weights, prefix=prefix)
 
 
 def expected_vl_weight_names(config: Any) -> set[str]:
-    """Return all checkpoint keys for ``vision.*``, ``aligner.*``, and ``image_{start,end,newline}``."""
+    """Return all checkpoint keys for ``vision.*``, ``aligner.*``, and
+    ``image_{start,end,newline}``."""
     args = V41VisionArgs.from_config(config)
     names = set(VL_DELIMITER_KEYS)
     names.update((
@@ -467,7 +495,8 @@ def build_image_span_embeddings(
     image_newline: torch.Tensor,
     out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """Assemble ``[types.numel(), dim]`` image-span embeddings with learned delimiter vectors.
+    """Assemble ``[types.numel(), dim]`` image-span embeddings with learned
+    delimiter vectors.
 
     ``types`` uses the token-type codes from ``image_processor`` (``0=IMAGE_START``, ``1=IMAGE``,
     ``2=IMAGE_NEW_LINE``, ``3=IMAGE_END``).

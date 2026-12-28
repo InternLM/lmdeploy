@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Zero-sync, CUDA-graph-safe checkpoint and speculative rollback kernels for DeepSeek-V4.1.
+"""Zero-sync, CUDA-graph-safe checkpoint and speculative rollback kernels for
+DeepSeek-V4.1.
 
 Covers all three stateful per-sequence caches mutated during speculative
 target verification (and prefill checkpoint snapshots):
@@ -37,7 +38,8 @@ _V41_SCALES_I32 = _V41_SCALES_BYTES // 4    # 2
 
 
 def _split_window_views_i32(window_state_fp8: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, int, int, int]:
-    """Return ``(payload_i32 [L, S, R, 144], scales_i32 [L, S, R, 2], L, S, R)``."""
+    """Return ``(payload_i32 [L, S, R, 144], scales_i32 [L, S, R, 2], L, S,
+    R)``."""
     w = window_state_fp8
     if w.dim() == 3:
         w = w.unsqueeze(0)
@@ -112,6 +114,8 @@ def _snapshot_window_slots_fp8_kernel(
     PAYLOAD_I32: tl.constexpr,
     BLOCK_P: tl.constexpr,
 ):
+    """Triton kernel snapshotting FP8 SWA ring entries before speculative
+    verify."""
     b = tl.program_id(0).to(tl.int64)
     k = tl.program_id(1).to(tl.int64)
     layer = tl.program_id(2).to(tl.int64)
@@ -171,6 +175,7 @@ def _restore_window_slots_fp8_kernel(
     PAYLOAD_I32: tl.constexpr,
     BLOCK_P: tl.constexpr,
 ):
+    """Triton kernel restoring rejected FP8 SWA ring entries after verify."""
     b = tl.program_id(0).to(tl.int64)
     k = tl.program_id(1).to(tl.int64)
     layer = tl.program_id(2).to(tl.int64)
@@ -211,7 +216,8 @@ def snapshot_window_slots_fp8(
     out_payload: torch.Tensor | None = None,
     out_scales: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Snapshot both split partitions ``[R*576 | R*8]`` of ``window_state_fp8``.
+    """Snapshot both split partitions ``[R*576 | R*8]`` of
+    ``window_state_fp8``.
 
     Saves rows ``(start_pos[b] + k) % ring_cap`` for ``0 <= k < num_rows``
     (skipping ``slot[b] < 0`` and ``k >= q_seqlens[b]`` when provided).
@@ -372,7 +378,8 @@ def copy_window_ring_to_scratch_fp8(
     *,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Copy pre-verify window rows into a collision-free ``[B, scratch_ring_cap, 584]`` ring.
+    """Copy pre-verify window rows into a collision-free ``[B,
+    scratch_ring_cap, 584]`` ring.
 
     Used when ``window_state_fp8.size(1) < window_size + max_q_seqlen - 1`` so
     multi-token verify writes never overwrite older window rows still needed by
@@ -449,7 +456,8 @@ def restore_window_slots_fp8(
     *,
     q_seqlens: torch.Tensor | None = None,
 ) -> None:
-    """Restore rejected suffix rows ``k >= accepted_lengths[b]`` across both partitions."""
+    """Restore rejected suffix rows ``k >= accepted_lengths[b]`` across both
+    partitions."""
     payload_i32, scales_i32, num_layers, _, ring_cap = _split_window_views_i32(window_state_fp8)
     bsz = slot.numel()
     sp_u8 = snap_payload.unsqueeze(0) if snap_payload.dim() == 3 else snap_payload
@@ -530,6 +538,8 @@ def _snapshot_r2_state_kernel(
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
+    """Triton kernel snapshotting ratio-2 compressor carry state before
+    verify."""
     b = tl.program_id(0).to(tl.int64)
     d_tile = tl.program_id(1)
     layer = tl.program_id(2).to(tl.int64)
@@ -579,6 +589,8 @@ def _commit_r2_state_kernel(
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
+    """Triton kernel committing accepted ratio-2 compressor state after
+    verify."""
     b = tl.program_id(0).to(tl.int64)
     d_tile = tl.program_id(1)
     layer = tl.program_id(2).to(tl.int64)
@@ -641,7 +653,8 @@ def snapshot_r2_compress_state(
     *,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Snapshot ``v41_compress_state_r2`` for ``slot`` (``slot < 0`` safe, zero sync)."""
+    """Snapshot ``v41_compress_state_r2`` for ``slot`` (``slot < 0`` safe, zero
+    sync)."""
     is_4d = r2_state.dim() == 4
     st = r2_state.unsqueeze(0) if is_4d else r2_state
     if st.dim() != 5 or st.size(2) != 2 or st.size(3) != 2:
@@ -696,7 +709,8 @@ def commit_r2_compress_state(
     verify_kv: torch.Tensor,
     verify_score: torch.Tensor,
 ) -> None:
-    """Commit ``v41_compress_state_r2`` to the exact post-accepted state (zero sync)."""
+    """Commit ``v41_compress_state_r2`` to the exact post-accepted state (zero
+    sync)."""
     st = r2_state.unsqueeze(0) if r2_state.dim() == 4 else r2_state
     bf = before_state.unsqueeze(0) if before_state.dim() == 4 else before_state
     vkv = verify_kv.unsqueeze(0) if verify_kv.dim() == 2 else verify_kv
@@ -777,6 +791,7 @@ def _snapshot_engram_history_kernel(
     stride_oh: tl.constexpr,
     HIST_WIDTH: tl.constexpr,
 ):
+    """Triton kernel snapshotting Engram token history slots before verify."""
     b = tl.program_id(0).to(tl.int64)
     sid = tl.load(slot_ptr + b).to(tl.int64)
     if sid < 0:
@@ -803,6 +818,7 @@ def _commit_engram_history_kernel(
     HAS_VERIFY_IDS: tl.constexpr,
     HIST_WIDTH: tl.constexpr,
 ):
+    """Triton kernel committing accepted Engram token history after verify."""
     b = tl.program_id(0).to(tl.int64)
     sid = tl.load(slot_ptr + b).to(tl.int64)
     if sid < 0:
@@ -827,6 +843,7 @@ def _commit_engram_history_kernel(
 
 
 def _normalize_engram_history(history_cache: torch.Tensor) -> torch.Tensor:
+    """Normalize Engram history cache tensor shape to 2D [num_slots, width]."""
     if history_cache.dim() == 3 and history_cache.size(0) == 1:
         return history_cache.squeeze(0)
     if history_cache.dim() != 2:
@@ -842,7 +859,8 @@ def snapshot_engram_history(
     *,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Snapshot ``v41_engram_history`` for ``slot`` (``slot < 0`` safe, zero sync)."""
+    """Snapshot ``v41_engram_history`` for ``slot`` (``slot < 0`` safe, zero
+    sync)."""
     hc = _normalize_engram_history(engram_history)
     bsz = slot.numel()
     hist_w = hc.size(1)
@@ -886,7 +904,8 @@ def commit_engram_history(
     *,
     dead_token_id: int = -1,
 ) -> None:
-    """Commit ``v41_engram_history`` to the exact post-accepted state (zero sync)."""
+    """Commit ``v41_engram_history`` to the exact post-accepted state (zero
+    sync)."""
     hc = _normalize_engram_history(engram_history)
     bsz = slot.numel()
     hist_w = hc.size(1)
@@ -941,7 +960,8 @@ def commit_engram_history(
 
 @dataclass
 class V41SpecTransaction:
-    """Captured pre-verify snapshots and scratch buffers for atomic rollback/commit."""
+    """Captured pre-verify snapshots and scratch buffers for atomic
+    rollback/commit."""
 
     slot: torch.Tensor
     start_pos: torch.Tensor
@@ -956,7 +976,8 @@ class V41SpecTransaction:
     engram_before_history: torch.Tensor | None = None
 
     def r2_layer_capture(self, r2_layer_idx: int) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """Return ``(cap_kv, cap_score)`` slice for one ratio-2 compressor layer."""
+        """Return ``(cap_kv, cap_score)`` slice for one ratio-2 compressor
+        layer."""
         if self.r2_verify_kv is None or self.r2_verify_score is None:
             return None
         return self.r2_verify_kv[r2_layer_idx], self.r2_verify_score[r2_layer_idx]
@@ -980,7 +1001,8 @@ def begin_v41_spec_transaction(
     r2_verify_score_buf: torch.Tensor | None = None,
     engram_before_buf: torch.Tensor | None = None,
 ) -> V41SpecTransaction:
-    """Snapshot all stateful V4.1 caches before a speculative verification step.
+    """Snapshot all stateful V4.1 caches before a speculative verification
+    step.
 
     Zero host sync and CUDA-graph safe when ``cu_q_seqlens`` (or uniform
     ``max_q_seqlen``) and ``total_tokens`` are provided.
@@ -1049,7 +1071,8 @@ def commit_v41_spec_state(
     verify_compressed_ids: torch.Tensor | None = None,
     dead_token_id: int = -1,
 ) -> None:
-    """Atomically commit/rollback all stateful V4.1 caches for ``accepted_lengths``.
+    """Atomically commit/rollback all stateful V4.1 caches for
+    ``accepted_lengths``.
 
     Handles per-request ``accepted_lengths[b] in 0..q_len[b]``, ``slot[b] < 0``
     padded rows, wrap-around across ``ring_cap``, split ``[R*576 | R*8]`` FP8

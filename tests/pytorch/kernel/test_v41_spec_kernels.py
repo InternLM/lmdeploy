@@ -1,8 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Tests for DeepSeek-V4.1 Phase-2 unpadded CuTe sparse MLA, multi-token verify,
-bidirectional draft mode, speculative rollback/checkpoint ordering, and flushed
-mHC boundary fusions.
-"""
+"""Tests for DeepSeek-V4.1 Phase-2 unpadded CuTe sparse MLA, multi-token
+verify, bidirectional draft mode, speculative rollback/checkpoint ordering, and
+flushed mHC boundary fusions."""
 
 from __future__ import annotations
 
@@ -12,13 +11,13 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from lmdeploy.pytorch.kernels.cuda.dsv4.hc_prepost import hc_post_expand, hc_pre_reduce
 
 from lmdeploy.pytorch import consts
 from lmdeploy.pytorch.backends.cuda.attention import v41 as v41_attn_mod
 from lmdeploy.pytorch.backends.cuda.attention.v41 import V41AttentionMetadata, V41AttentionRunner
 from lmdeploy.pytorch.backends.cuda.v4_compressor import _get_v4_packed_index_cache_views
 from lmdeploy.pytorch.kernels.cuda.blocked_gemm_fp8 import quant_fp8
-from lmdeploy.pytorch.kernels.cuda.dsv4.hc_prepost import hc_post_expand, hc_pre_reduce
 from lmdeploy.pytorch.kernels.cuda.dsv4.hc_shifted_5120 import (
     SHIFTED_MHC_5120_DIM,
     SHIFTED_MHC_5120_HC,
@@ -66,7 +65,8 @@ def _no_cuda_sync():
 
 
 def _dequant_v4_cache_row(cache_3d: torch.Tensor, slot_idx: int) -> torch.Tensor:
-    """Dequantize one row from ``[blocks, block_size, 584]`` V4 split FP8 cache to FP32 ``[512]``."""
+    """Dequantize one row from ``[blocks, block_size, 584]`` V4 split FP8 cache
+    to FP32 ``[512]``."""
     u8 = cache_3d.view(torch.uint8)
     blocks, block_size, _ = u8.shape
     blk = slot_idx // block_size
@@ -95,7 +95,8 @@ def _ref_sparse_mla_fp32(
     attn_sink: torch.Tensor,
     scale: float,
 ) -> torch.Tensor:
-    """Exact FP32 reference over V4 584 B split-layout FP8 caches + ``attn_sink``."""
+    """Exact FP32 reference over V4 584 B split-layout FP8 caches +
+    ``attn_sink``."""
     tokens, heads, dim = q.shape
     out = torch.zeros((tokens, heads, dim), dtype=torch.float32, device=q.device)
     swa_3d = swa_cache.squeeze(2) if swa_cache.dim() == 4 else swa_cache
@@ -136,7 +137,8 @@ def _ref_sparse_mla_fp32(
 
 
 def _make_packed_v4_cache(num_blocks: int, block_size: int, seed: int, device: str = 'cuda') -> torch.Tensor:
-    """Create a filled V4 584 B split-layout FP8 cache using ``pack_window_tokens_fp8``."""
+    """Create a filled V4 584 B split-layout FP8 cache using
+    ``pack_window_tokens_fp8``."""
     gen = torch.Generator(device=device).manual_seed(seed)
     cache = torch.zeros((num_blocks, block_size, PACKED_DIM), dtype=torch.float8_e4m3fn, device=device)
     total = num_blocks * block_size
@@ -215,7 +217,8 @@ def _fill_compressed_for_seqs(
     ratio: int,
     device: str = 'cuda',
 ) -> torch.Tensor:
-    """Populate a paged V4 584 B compressed KV cache from per-sequence BF16 tokens."""
+    """Populate a paged V4 584 B compressed KV cache from per-sequence BF16
+    tokens."""
     epb = BLOCK_SIZE // ratio
     num_blocks = int(block_offsets.max().item()) + 2 if block_offsets.numel() > 0 else 2
     cache = torch.zeros((num_blocks, epb, PACKED_DIM), dtype=torch.float8_e4m3fn, device=device)
@@ -330,7 +333,8 @@ def test_v41_sparse_mla_cute_edge_cases_sink_inf_zero_len_all_neg1(splits: int):
 
 @requires_cute
 def test_v41_sparse_mla_cute_bidirectional_draft_region_a_plus_region_b():
-    """Verify Region A (128-row SWA) + Region B (6-row ephemeral draft KV) bidirectional attention."""
+    """Verify Region A (128-row SWA) + Region B (6-row ephemeral draft KV)
+    bidirectional attention."""
     bsz, draft_k, heads = 3, 6, 8
     tokens = bsz * draft_k
     region_a = _make_packed_v4_cache(bsz, 128, seed=501)
@@ -407,7 +411,8 @@ def test_v41_sparse_mla_cute_cuda_graph_zero_sync(num_heads: int, splits: int):
 
 @requires_sm90
 def test_v41_attention_runner_dispatch_policy(monkeypatch: pytest.MonkeyPatch):
-    """h_q in {8, 16, 32} -> CuTe (unless disabled); h_q == 64 -> native FlashMLA."""
+    """h_q in {8, 16, 32} -> CuTe (unless disabled); h_q == 64 -> native
+    FlashMLA."""
     calls = {'cute': 0, 'flash': 0}
     orig_cute = v41_attn_mod.v41_sparse_mla_cute
 
@@ -472,8 +477,8 @@ def test_v41_attention_runner_dispatch_policy(monkeypatch: pytest.MonkeyPatch):
 @pytest.mark.parametrize('ratio', [0, 1, 2])
 @pytest.mark.parametrize('ring_cap', [128, 136, 144])
 def test_v41_decode_verify_matches_sequential_1tok_decode(num_heads: int, ratio: int, ring_cap: int):
-    """Multi-token verify (both fixed s_q=6 and ragged q_lens, crossing 128 wrap boundary,
-    with padded slot=-1) matches sequential 1-token decode."""
+    """Multi-token verify (both fixed s_q=6 and ragged q_lens, crossing 128
+    wrap boundary, with padded slot=-1) matches sequential 1-token decode."""
     gen = torch.Generator(device='cuda').manual_seed(800 + num_heads + 17 * ratio + ring_cap)
     # Seq 0 starts at 125 (crosses 128 ring wrap during 6 verify tokens!),
     # Seq 1 starts at 30, Seq 2 is padded (slot = -1), Seq 3 starts at 195.
@@ -568,7 +573,8 @@ def test_v41_decode_verify_matches_sequential_1tok_decode(num_heads: int, ratio:
 
 @requires_sm90
 def test_v41_attention_runner_bidirectional_draft_preserves_region_a():
-    """Runner bidirectional draft mode with ``write_window=False`` + ``extra_kv_cache``."""
+    """Runner bidirectional draft mode with ``write_window=False`` +
+    ``extra_kv_cache``."""
     bsz, draft_k, heads = 2, 6, 8
     region_a = _make_packed_v4_cache(bsz, 128, seed=901)
     region_a_orig = region_a.view(torch.uint8).clone()
@@ -627,7 +633,8 @@ def test_v41_attention_runner_bidirectional_draft_preserves_region_a():
 
 @requires_cuda
 def test_c2_compress_multi_token_decode_verify_bitwise_parity():
-    """c2_compress_and_update_state with is_decoding=True, max_q > 1 matches sequential 1-tok decode."""
+    """c2_compress_and_update_state with is_decoding=True, max_q > 1 matches
+    sequential 1-tok decode."""
     gen = torch.Generator(device='cuda').manual_seed(1001)
     dim = HEAD_DIM
     start_pos = [0, 1, 7, 128, 3]
@@ -676,7 +683,8 @@ def test_c2_compress_multi_token_decode_verify_bitwise_parity():
 @requires_sm90
 @pytest.mark.parametrize('ratio,num_heads', [(1, 32), (2, 32), (2, 16)])
 def test_v41_indexer_multi_token_decode_verify_parity(ratio: int, num_heads: int):
-    """V41IndexerRunner handles is_decoding=True, max_q > 1 (both deep_gemm/WGMMA and Triton fallback)."""
+    """V41IndexerRunner handles is_decoding=True, max_q > 1 (both
+    deep_gemm/WGMMA and Triton fallback)."""
     epb = BLOCK_SIZE // ratio
     q_lens = [6, 3, 1, 5]
     start_pos = [120, 62, 15, 250]
@@ -721,7 +729,8 @@ def test_v41_indexer_multi_token_decode_verify_parity(ratio: int, num_heads: int
 
 @requires_sm90
 def test_prefill_mandatory_flatten_snapshot_pack_ordering(monkeypatch: pytest.MonkeyPatch):
-    """Enforce flatten_v4_kv -> snapshot_window_slots_fp8 -> pack_window_tokens_fp8 -> attention."""
+    """Enforce flatten_v4_kv -> snapshot_window_slots_fp8 ->
+    pack_window_tokens_fp8 -> attention."""
     events: list[str] = []
     captured_snaps: list[tuple[torch.Tensor, torch.Tensor]] = []
 
@@ -779,8 +788,9 @@ def test_prefill_mandatory_flatten_snapshot_pack_ordering(monkeypatch: pytest.Mo
 @pytest.mark.parametrize('ring_cap', [128, 136, 144])
 @pytest.mark.parametrize('accepted_all', [0, 1, 2, 3, 4, 5, 6])
 def test_v41_spec_rollback_bitwise_exact_all_three_caches(ring_cap: int, accepted_all: int):
-    """Rollback/commit of window_kv_fp8 (split [R*576|R*8] + wrap-around), r2 state,
-    and engram_history is bitwise identical to running only ``accepted_lengths`` steps."""
+    """Rollback/commit of window_kv_fp8 (split [R*576|R*8] + wrap-around), r2
+    state, and engram_history is bitwise identical to running only
+    ``accepted_lengths`` steps."""
     gen = torch.Generator(device='cuda').manual_seed(1300 + ring_cap + 13 * accepted_all)
     num_win_layers = 4
     num_r2_layers = 3
@@ -918,7 +928,8 @@ def test_v41_spec_rollback_bitwise_exact_all_three_caches(ring_cap: int, accepte
 
 @requires_cuda
 def test_v41_spec_rollback_cuda_graph_zero_sync():
-    """Begin + verify mutation + commit capture and replay inside a CUDA graph with zero sync."""
+    """Begin + verify mutation + commit capture and replay inside a CUDA graph
+    with zero sync."""
     bsz, max_q, ring_cap = 4, 6, 136
     num_win_l, num_r2_l, num_slots, hist_w = 2, 2, 6, 3
     win_buf = torch.zeros((num_win_l, num_slots, ring_cap, PACKED_DIM), dtype=torch.float8_e4m3fn, device='cuda')
@@ -1029,7 +1040,8 @@ def test_hc_post_expand_rms_norm_and_aux_mean_parity(num_tokens: int, return_aux
 @requires_sm90
 @pytest.mark.parametrize('num_heads', [8, 64])
 def test_v41_attention_runner_verify_cuda_graph_zero_sync(num_heads: int):
-    """V41AttentionRunner multi-token verify (s_q=6) captures & replays in CUDA Graph with 0 sync."""
+    """V41AttentionRunner multi-token verify (s_q=6) captures & replays in CUDA
+    Graph with 0 sync."""
     if num_heads < 64:
         warmup_v41_sparse_mla_cute('cuda', heads=(num_heads,))
     bsz, s_q, ring_cap = 4, 6, 136
@@ -1069,8 +1081,10 @@ def test_v41_attention_runner_verify_cuda_graph_zero_sync(num_heads: int):
 
 @requires_cuda
 def test_v41_spec_rollback_packed_state_cache_layout():
-    """PackedStateCacheLayout permuted [L, S, R, 584] views work in rollback, scratch copy, and CG."""
+    """PackedStateCacheLayout permuted [L, S, R, 584] views work in rollback,
+    scratch copy, and CG."""
     from lmdeploy.pytorch.engine.cache_engine.layout import PackedStateCacheLayout
+
     from lmdeploy.pytorch.engine.cache_engine.schema import CacheDesc, CacheTensorSpec, LayerRowMap
     from lmdeploy.pytorch.kernels.cuda.v4_flatten_kv import flatten_v4_kv
     from lmdeploy.pytorch.kernels.cuda.v41_spec_rollback import copy_window_ring_to_scratch_fp8
@@ -1221,7 +1235,8 @@ def test_v41_spec_rollback_packed_state_cache_layout():
 
 @requires_cuda
 def test_dual_pack_window_and_tiled_scratch_copy_parity():
-    """Fused dual-dst pack_window_tokens_fp8 and ROWS_PER_CTA=4 scratch copy match reference bitwise."""
+    """Fused dual-dst pack_window_tokens_fp8 and ROWS_PER_CTA=4 scratch copy
+    match reference bitwise."""
     from lmdeploy.pytorch.kernels.cuda.v41_spec_rollback import copy_window_ring_to_scratch_fp8
 
     gen = torch.Generator(device='cuda').manual_seed(3030)

@@ -2,10 +2,10 @@ import asyncio
 import sys
 
 import pytest
+from lmdeploy.vl.constants import Modality
 from PIL import Image
 
 from lmdeploy.serve.processors import MultimodalProcessor
-from lmdeploy.vl.constants import Modality
 
 multimodal_module = sys.modules[MultimodalProcessor.__module__]
 

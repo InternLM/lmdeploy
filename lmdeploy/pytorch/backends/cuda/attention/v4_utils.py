@@ -17,7 +17,8 @@ class V4PrefillTokenMeta:
 def build_prefill_token_meta(q_seqlens: torch.Tensor,
                              cu_q_seqlens: torch.Tensor | None = None,
                              total_tokens: int | None = None):
-    """Use an exact host total for sync-free mapping, or derive it from the packed row ends.
+    """Use an exact host total for sync-free mapping, or derive it from the
+    packed row ends.
 
     Given q_seqlens [bsz], returns token_pos [total_q] where token_pos[i] is the position of token i within its
     sequence, plus seq_id [total_q].

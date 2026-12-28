@@ -1,7 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 # Projection tiling adapted from hc_post_pre.py / vLLM's mhc_fused_tilelang (Apache-2.0).
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Fused 2-kernel TileLang shifted mHC decode kernels for DeepSeek-V4.1 (dim=5120).
+"""Fused 2-kernel TileLang shifted mHC decode kernels for DeepSeek-V4.1
+(dim=5120).
 
 Because DeepSeek-V4.1 hyper-connections are shifted, the next sublayer's
 collapse weights ``prev_pre`` are already known before projecting
@@ -500,6 +501,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
 
 def _is_cuda_mhc_enabled() -> bool:
+    """Return whether the fused CUDA shifted-mHC kernel path is enabled."""
     raw = os.environ.get(_CUDA_MHC_ENV)
     if raw is not None:
         return raw.strip().lower() not in _FALSE_VALUES
@@ -507,12 +509,15 @@ def _is_cuda_mhc_enabled() -> bool:
 
 
 def _get_mhc_cache_root() -> str:
+    """Return the per-user JIT cache directory for the shifted-mHC CUDA
+    extension."""
     uid = os.getuid() if hasattr(os, 'getuid') else 0
     base = os.environ.get('TORCH_EXTENSIONS_DIR') or os.path.join(tempfile.gettempdir(), f'lmdeploy_ext_{uid}')
     return os.path.join(base, 'shifted_mhc_5120')
 
 
 def _load_shifted_mhc_cuda_ext(device: torch.device) -> ModuleType | None:
+    """Load or compile the fused CUDA extension for shifted-mHC 5120 ops."""
     if not _is_cuda_mhc_enabled() or not torch.cuda.is_available() or device.type != 'cuda':
         return None
     cap = torch.cuda.get_device_capability(device)
@@ -614,6 +619,8 @@ def _load_shifted_mhc_cuda_ext(device: torch.device) -> ModuleType | None:
 
 
 def _get_cuda_mhc_scratch(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return per-device reusable scratch tensors for fused CUDA shifted-
+    mHC."""
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     stream_id = int(torch.cuda.current_stream(dev_idx).cuda_stream)
     key = (dev_idx, stream_id)
@@ -665,7 +672,8 @@ def _hc_split_sinkhorn_torch(
     sinkhorn_iters: int = SHIFTED_MHC_5120_SINKHORN,
     eps: float = 1e-6,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pure-PyTorch fallback for ``hc_split_sinkhorn`` on CPU or when TileLang is unavailable."""
+    """Pure-PyTorch fallback for ``hc_split_sinkhorn`` on CPU or when TileLang
+    is unavailable."""
     lead = mixes.shape[:-1]
     mf = mixes.float()
     sc = hc_scale.float()
@@ -855,7 +863,8 @@ def shifted_mhc_post_proj_norm(
     rms_norm_eps: float = 1e-20,
     hc_eps: float = 1e-6,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Fuse shifted mHC post-expand, next projection, collapse, Sinkhorn, and RMSNorm.
+    """Fuse shifted mHC post-expand, next projection, collapse, Sinkhorn, and
+    RMSNorm.
 
     Args:
         out: ``[..., 5120]`` BF16 sublayer output.
@@ -1020,7 +1029,8 @@ def l0_hc_mixes(
     *,
     hc_fn_sum_hilo: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute L0 attention ``(pre, post, comb)`` directly from single-stream embeddings.
+    """Compute L0 attention ``(pre, post, comb)`` directly from single-stream
+    embeddings.
 
     Exploits the fact that all ``hc_mult`` streams equal ``h_emb`` at layer 0:
     ``rms(repeat(h_emb, hc_mult)) == rms(h_emb)`` and
@@ -1085,7 +1095,8 @@ def warmup_shifted_mhc_5120(
 
 
 def split_hc_fn_bf16x2(hc_fn: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Split an FP32 (or BF16) weight tensor into contiguous ``(hi_bf16, lo_bf16)``.
+    """Split an FP32 (or BF16) weight tensor into contiguous ``(hi_bf16,
+    lo_bf16)``.
 
     ``hi + lo`` retains ~16 bits of mantissa so prefill projections can execute
     on BF16 Tensor Cores (with FP32 accumulation and FP32 output) instead of
@@ -1109,7 +1120,8 @@ if _HAS_TRITON:
         eps,
         BLOCK_K: tl.constexpr,
     ):
-        """Compute ``rsqrt(mean(x_fp32^2) + eps)`` per row without an ``x.float()`` copy."""
+        """Compute ``rsqrt(mean(x_fp32^2) + eps)`` per row without an
+        ``x.float()`` copy."""
         row = tl.program_id(0).to(tl.int64)
         if row >= num_rows:
             return
@@ -1124,7 +1136,8 @@ if _HAS_TRITON:
 
 
 def fused_bf16_rms_scale(x_flat_bf16: torch.Tensor, eps: float = 1e-20) -> torch.Tensor:
-    """Compute per-row FP32 ``rsqrt(mean(x^2) + eps)`` directly from BF16 ``[M, D]``."""
+    """Compute per-row FP32 ``rsqrt(mean(x^2) + eps)`` directly from BF16 ``[M,
+    D]``."""
     if x_flat_bf16.dim() != 2:
         raise ValueError(f'fused_bf16_rms_scale expects 2D [M, D], got {tuple(x_flat_bf16.shape)}.')
     num_rows, dim = x_flat_bf16.shape
@@ -1218,7 +1231,8 @@ if _HAS_TRITON:
         SPLIT_K: tl.constexpr,
         BLOCK_C: tl.constexpr,
     ):
-        """Reduce split-K FP32 partials and apply per-row ``inv_rms`` in one pass."""
+        """Reduce split-K FP32 partials and apply per-row ``inv_rms`` in one
+        pass."""
         row = tl.program_id(0).to(tl.int64)
         if row >= num_rows:
             return
@@ -1269,7 +1283,8 @@ if _HAS_TRITON:
 
 @functools.cache
 def _validated_prenorm(device: torch.device, dim: int):
-    """Probe the installed DeepGEMM ABI and accuracy once per device and input width."""
+    """Probe the installed DeepGEMM ABI and accuracy once per device and input
+    width."""
     try:
         import deep_gemm
         op = deep_gemm.tf32_hc_prenorm_gemm
@@ -1297,6 +1312,7 @@ _PREFILL_WARMED: set[torch.device] = set()
 
 
 def _warmup_deepgemm_prenorm(device: torch.device) -> None:
+    """Warm up DeepGEMM pre-norm kernels for shifted-mHC hidden dimensions."""
     for dim in (5120, 20480):
         if (device, dim) not in _PRENORM_OPS:
             _PRENORM_OPS[device, dim] = _validated_prenorm(device, dim)
@@ -1304,7 +1320,8 @@ def _warmup_deepgemm_prenorm(device: torch.device) -> None:
 
 @torch.no_grad()
 def warmup_mhc_prefill(device: torch.device) -> None:
-    """Warm the SM90 projection and both boundary layouts before graph capture."""
+    """Warm the SM90 projection and both boundary layouts before graph
+    capture."""
     if device.type != 'cuda':
         return
     with torch.cuda.device(device):
@@ -1343,6 +1360,8 @@ def warmup_mhc_prefill(device: torch.device) -> None:
 
 
 def _prefill_projection(x, fn, hi, lo, scale, base, norm_eps, eps, iters, hilo=None, inv_rms=None, *, backend=None):
+    """Execute the shifted-mHC prefill projection using the configured
+    backend."""
     if backend is None:
         backend = os.environ.get('LMDEPLOY_V41_MHC_PREFILL_BACKEND', 'auto').strip().lower()
     if backend not in ('auto', 'deepgemm', 'router_gemm', 'triton'):
@@ -1400,9 +1419,8 @@ def hc_mixes_prefill(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute ``(pre, post, comb)`` from a BF16 input and a BF16x2 projection.
 
-    On SM90 use a single BF16x2 cuBLAS projection with FP32 output.
-    DeepGEMM TF32 prenorm is opt-in. Both fuse rescaling into Sinkhorn.
-    The portable path uses a split-K BF16x2 tensor-core Triton projection.
+    On SM90 use a single BF16x2 cuBLAS projection with FP32 output. DeepGEMM TF32 prenorm is opt-in. Both fuse rescaling
+    into Sinkhorn. The portable path uses a split-K BF16x2 tensor-core Triton projection.
     """
     lead = x_bf16.shape[:-2]
     hc, dim = x_bf16.shape[-2:]
@@ -1515,7 +1533,8 @@ if _HAS_TRITON:
         HC: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
-        """Fused ``hc_post_expand`` + stream-mean for flushed ``aux_hidden_states`` boundaries."""
+        """Fused ``hc_post_expand`` + stream-mean for flushed
+        ``aux_hidden_states`` boundaries."""
         row = tl.program_id(0).to(tl.int64)
         tile = tl.program_id(1)
         if row >= num_rows:
@@ -1564,7 +1583,8 @@ if _HAS_TRITON:
         EMIT_AUX: tl.constexpr,
         EMIT_INV: tl.constexpr,
     ):
-        """Fused ``hc_post_expand`` + ``hc_pre_reduce`` + ``RMSNorm`` (+ optional ``aux_mean``)."""
+        """Fused ``hc_post_expand`` + ``hc_pre_reduce`` + ``RMSNorm`` (+
+        optional ``aux_mean``)."""
         row = tl.program_id(0).to(tl.int64)
         if row >= num_rows:
             return
@@ -1655,7 +1675,8 @@ def hc_post_expand_aux_mean(
     comb: torch.Tensor,
     hc_mult: int = SHIFTED_MHC_5120_HC,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fuse ``hc_post_expand`` and stream-mean ``updated.float().mean(dim=-2).to(bf16)``.
+    """Fuse ``hc_post_expand`` and stream-mean
+    ``updated.float().mean(dim=-2).to(bf16)``.
 
     Designed for flushed ``aux_hidden_states`` boundaries (layers 37/38/39) and
     final-layer stream collapse without re-reading ``[T, 4, D]`` from HBM.

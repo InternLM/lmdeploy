@@ -55,7 +55,8 @@ class V4IndexerBuildSpec(BuildSpec[V4IndexerImpl]):
 
 
 class V41IndexerImpl(ABC):
-    """Select logical compressed cache entries, optionally using candidate blocks."""
+    """Select logical compressed cache entries, optionally using candidate
+    blocks."""
 
     _tp_shard_allowed: bool | None = None
 

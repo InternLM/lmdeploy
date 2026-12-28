@@ -12,9 +12,6 @@ from typing import Any
 
 import numpy as np
 import torch
-
-from lmdeploy.messages import PytorchEngineConfig, RequestMetrics, ResponseType, SpeculativeConfig
-from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.disagg.conn.engine_conn import EngineP2PConnection
 from lmdeploy.pytorch.disagg.conn.protocol import (
@@ -23,6 +20,9 @@ from lmdeploy.pytorch.disagg.conn.protocol import (
     DistServeInitRequest,
 )
 from lmdeploy.utils import configure_runai_streamer, get_logger, get_model, is_runai_model
+
+from lmdeploy.messages import PytorchEngineConfig, RequestMetrics, ResponseType, SpeculativeConfig
+from lmdeploy.pytorch import envs as _envs
 
 from ..adapter.adapter import AdapterManager
 from ..config import CacheConfig, ModelConfig
@@ -749,7 +749,8 @@ class Engine(EngineBase):
             lock.release()
 
     def _on_scheduler_thread(self, fn, *args):
-        """Serialize admission with RequestManager.process_request even for management threads."""
+        """Serialize admission with RequestManager.process_request even for
+        management threads."""
         task = getattr(self, '_loop_main', None)
         if task is None or task.done():
             return fn(*args)
@@ -831,7 +832,10 @@ class Engine(EngineBase):
             self._set_update_state('ready')
 
     def update_params(self, request: Any):
-        """Update one local bucket. Admission and cache invalidation run on the scheduler loop."""
+        """Update one local bucket.
+
+        Admission and cache invalidation run on the scheduler loop.
+        """
         with self._sync_weight_operation():
             previous = self._on_scheduler_thread(self._begin_cache_weight_update, ('params', None), request)
             try:
@@ -847,7 +851,8 @@ class Engine(EngineBase):
                 raise RuntimeError(result[1])
 
     async def _run_weights_update(self, func, request, *, source=None, reject_reason=None):
-        """External senders may already be blocked in a collective or IPC exchange."""
+        """External senders may already be blocked in a collective or IPC
+        exchange."""
         async with self._async_weight_operation():
             previous = None
             if source is None:
@@ -1003,7 +1008,8 @@ class Engine(EngineBase):
         logger.info('PyTorch engine entered sleep: level=%s, sleeping_tags=%s.', level, sorted(self._sleeping_tags))
 
     def _refresh_hot_swa_capacity(self):
-        """Ray recomputes the worker RAM budget while rebuilding the KV arena."""
+        """Ray recomputes the worker RAM budget while rebuilding the KV
+        arena."""
         hot = getattr(self.scheduler, 'hot_swa', None)
         if hot is None:
             return

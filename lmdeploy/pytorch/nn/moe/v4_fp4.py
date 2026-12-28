@@ -5,13 +5,13 @@ import os
 from contextlib import contextmanager
 
 import torch
+from lmdeploy.pytorch.models.patch import get_build_model_context
 from torch import nn
 
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.moe import FusedMoEV4FP4BuildSpec
 from lmdeploy.pytorch.config import TPMode
 from lmdeploy.pytorch.distributed import get_dist_manager, get_ep_world_rank, get_tp_world_rank
-from lmdeploy.pytorch.models.patch import get_build_model_context
 
 from .base import moe_gather_inputs, moe_reduce
 from .base import split_size as _split_size
@@ -22,7 +22,8 @@ _BUILD_TARGET_DEVICE: contextvars.ContextVar[torch.device | None] = contextvars.
 
 
 def get_v4_fp4_build_device() -> torch.device | None:
-    """Return the active target device during FusedMoEV4FP4 construction, if any."""
+    """Return the active target device during FusedMoEV4FP4 construction, if
+    any."""
     return _BUILD_TARGET_DEVICE.get()
 
 
@@ -67,7 +68,8 @@ def _shard_bit(weight_type: str, shard_id: str) -> int:
 
 
 def _copy_raw_or_cast(dst: torch.Tensor, src: torch.Tensor, raw_dtypes: tuple[torch.dtype, ...]):
-    """Copy packed 1-byte tensors via uint8 views so raw bit patterns stay exact."""
+    """Copy packed 1-byte tensors via uint8 views so raw bit patterns stay
+    exact."""
     if dst.dtype not in raw_dtypes or src.dtype not in raw_dtypes:
         raise TypeError(
             f'Expected packed MXFP4/E8M0 dtype in {raw_dtypes}, got src={src.dtype}, dst={dst.dtype}.'
@@ -140,7 +142,8 @@ class V4ExpertWeights(nn.Module):
         self._layout_reset = False
 
     def get_dirty_experts(self, *, require_all_if_dirty: bool = False) -> list[int] | None:
-        """Return sorted local expert IDs with complete canonical reload, or None if clean."""
+        """Return sorted local expert IDs with complete canonical reload, or
+        None if clean."""
         full = self._full_shard_mask
         dirty: list[int] = []
         incomplete: list[tuple[int, int, int]] = []
@@ -321,7 +324,8 @@ class V4ExpertTPWeights(nn.Module):
         self._partial_staging = enabled
 
     def staged_pair(self, dirty: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
-        """Gather canonical expert rows in the exact order used for the packed scatter."""
+        """Gather canonical expert rows in the exact order used for the packed
+        scatter."""
         def gather(staged):
             values = [staged[i].view(torch.uint8) for i in dirty]
             return torch.stack(values).view(staged[dirty[0]].dtype)
@@ -355,7 +359,8 @@ class V4ExpertTPWeights(nn.Module):
         self._layout_reset = False
 
     def get_dirty_experts(self, *, require_all_if_dirty: bool = False) -> list[int] | None:
-        """Return sorted expert IDs with complete canonical reload, or None if clean."""
+        """Return sorted expert IDs with complete canonical reload, or None if
+        clean."""
         full = self._full_shard_mask
         dirty: list[int] = []
         incomplete: list[tuple[int, int, int]] = []
@@ -690,7 +695,8 @@ class FusedMoEV4FP4(nn.Module):
             self.impl.set_act_group_size(act_group_size)
 
     def abort_weight_update(self, *, force_poison: bool = False):
-        """Abort an in-progress weight reload and poison forward() until full update_weights() succeeds."""
+        """Abort an in-progress weight reload and poison forward() until full
+        update_weights() succeeds."""
         gu_dirty = force_poison or bool(
             self.gate_up._has_dirty
             or self.gate_up._layout_reset
@@ -792,7 +798,8 @@ class FusedMoEV4FP4(nn.Module):
 
     @property
     def needs_post_all_reduce(self) -> bool:
-        """True when forward() sums partial outputs across TP ranks after MoE."""
+        """True when forward() sums partial outputs across TP ranks after
+        MoE."""
         if self.ep_size > 1:
             return self._requires_ep_all_reduce
         return self.tp > 1 and self.tp_mode == TPMode.DEFAULT
@@ -821,7 +828,8 @@ class FusedMoEV4FP4(nn.Module):
             restore_ws()
 
     def _apply(self, fn, recurse=True):
-        """Release transient GPU buffers on offload and restore/repack on return to CUDA."""
+        """Release transient GPU buffers on offload and restore/repack on
+        return to CUDA."""
         gate_up = self._modules.get('gate_up')
         weight = gate_up._parameters.get('weight') if gate_up is not None else None
         was_cuda = weight is not None and weight.is_cuda

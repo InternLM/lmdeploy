@@ -10,9 +10,10 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, Response
-
 from lmdeploy.serve.core.exceptions import RequestError
 from lmdeploy.serve.openai.errors import create_error_response, create_request_error_response
+from lmdeploy.serve.utils.server_utils import validate_json_request
+
 from lmdeploy.serve.openai.protocol import (
     AbortRequest,
     DestroyWeightsUpdateGroupRequest,
@@ -22,7 +23,6 @@ from lmdeploy.serve.openai.protocol import (
     UpdateWeightsFromIPCRequest,
     UpdateWeightsFromIPCStatus,
 )
-from lmdeploy.serve.utils.server_utils import validate_json_request
 
 
 def register(router: APIRouter, server_context) -> None:

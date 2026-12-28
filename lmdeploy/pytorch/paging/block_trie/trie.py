@@ -76,10 +76,10 @@ SSM checkpoint detail:
 from dataclasses import dataclass
 
 import numpy as np
+from lmdeploy.utils import get_logger
 
 from lmdeploy.pytorch.messages import SchedulerSequence
 from lmdeploy.pytorch.prefix_cache_state import PrefixCacheExtraIdentity, TokenLookahead
-from lmdeploy.utils import get_logger
 
 from ..block_manager.base_block_manager import LogicalAllocator
 from ..compact_state import SSMStateManager
@@ -510,7 +510,8 @@ class BlockTrie:
                      max_step, self._checkpoint_index.num_steps(seq.adapter_name))
 
     def _select_swa_prefix(self, seq, nodes, initial_step, candidate):
-        """Select an aligned KV owner independently of the SWA compute start."""
+        """Select an aligned KV owner independently of the SWA compute
+        start."""
         cfg = self.swa_config
         align = cfg.swa_alignment
         index = self.hot_swa.index

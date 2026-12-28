@@ -11,7 +11,8 @@ _V41_MODEL_TYPES = frozenset({'deepseek_v41', 'deepseek_v41_text'})
 
 
 def _is_deepseek_v41_config(dist_config: Any, model_config: Any = None) -> bool:
-    """Return whether ``dist_config`` or ``model_config`` represents DeepSeek-V4.1."""
+    """Return whether ``dist_config`` or ``model_config`` represents
+    DeepSeek-V4.1."""
     if getattr(dist_config, '_is_deepseek_v41', False) or getattr(dist_config, '_v41_auto_flashinfer_allreduce', False):
         return True
     if model_config is None:
@@ -31,7 +32,8 @@ def _is_deepseek_v41_config(dist_config: Any, model_config: Any = None) -> bool:
 
 
 def _is_sm90_mega_moe_available() -> bool:
-    """Return whether SM90 CUDA and ``deep_gemm_mega`` are available for auto MegaMoE."""
+    """Return whether SM90 CUDA and ``deep_gemm_mega`` are available for auto
+    MegaMoE."""
     if importlib.util.find_spec('deep_gemm_mega') is None:
         return False
     if not torch.cuda.is_available():

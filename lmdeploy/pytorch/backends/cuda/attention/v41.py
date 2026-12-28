@@ -40,8 +40,6 @@ except ImportError:
     tl = None
     _HAS_TRITON = False
 
-from lmdeploy.pytorch.backends.attention import V41AttentionImpl
-from lmdeploy.pytorch.backends.attention import V41AttentionMetadata as BaseV41AttentionMetadata
 from lmdeploy.pytorch.backends.cuda.attention.v4 import (
     _V4DecodeCompressMeta,
     _V4DecodeWindowMeta,
@@ -51,6 +49,9 @@ from lmdeploy.pytorch.backends.cuda.attention.v4 import (
     _V4PrefillWindowMeta,
     _V4RatioMeta,
 )
+
+from lmdeploy.pytorch.backends.attention import V41AttentionImpl
+from lmdeploy.pytorch.backends.attention import V41AttentionMetadata as BaseV41AttentionMetadata
 from lmdeploy.pytorch.backends.cuda.attention.v4_utils import build_prefill_token_meta
 from lmdeploy.pytorch.backends.indexer import V4IndexerOutput
 from lmdeploy.pytorch.consts import (
@@ -95,6 +96,8 @@ from lmdeploy.pytorch.kernels.cuda.v41_spec_rollback import (
 
 
 def _unpadded_mla_env_mode() -> str:
+    """Read the environment setting controlling unpadded Sparse MLA execution
+    mode."""
     raw = os.environ.get('LMDEPLOY_V41_UNPADDED_MLA', '1').strip().lower()
     if raw in ('0', 'false', 'off', 'no'):
         return 'off'
@@ -114,7 +117,8 @@ class V41IndexScoreMeta(_V4IndexScoreMeta):
 
 @dataclass
 class _V41DecodeVerifyMeta:
-    """Precomputed per-token metadata for multi-token verify or bidirectional draft."""
+    """Precomputed per-token metadata for multi-token verify or bidirectional
+    draft."""
 
     token_seq: torch.Tensor
     token_pos: torch.Tensor
@@ -169,14 +173,19 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
 
     @staticmethod
     def paged_prefill_enabled(*args, **kwargs):
+        """Return whether paged V4.1 prefill attention is enabled for the given
+        context."""
         return V41AttentionRunner.paged_prefill_enabled(*args, **kwargs)
 
     @property
     def is_single_decode(self) -> bool:
-        """True only for 1-token/seq decode (not multi-token speculative verify)."""
+        """True only for 1-token/seq decode (not multi-token speculative
+        verify)."""
         return self.is_decoding and (self.max_q_seqlen is None or self.max_q_seqlen == 1) and not self.bidirectional
 
     def get_ratio_meta(self, ratio: int) -> _V4RatioMeta:
+        """Return or lazily allocate per-compression-ratio attention
+        metadata."""
         ratio_meta = self.ratio_meta.get(ratio)
         if ratio_meta is None:
             ratio_meta = _V4RatioMeta()
@@ -470,6 +479,8 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
         topk_seqlens: torch.Tensor,
         page_table: torch.Tensor,
     ) -> V41IndexScoreMeta:
+        """Build int32 page-table and sequence metadata for sparse indexer
+        scoring."""
         if page_table.dtype != torch.int32:
             page_table = page_table.to(torch.int32)
         if not page_table.is_contiguous():
@@ -516,6 +527,8 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
         slot: torch.Tensor,
         ring_cap: int,
     ) -> None:
+        """Precompute decode SWA ring and long-term page metadata for the
+        current step."""
         kv_seqlens = meta.kv_seqlens
         block_offsets = meta.block_offsets
         block_size = meta.block_size
@@ -572,7 +585,8 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
         slot: torch.Tensor,
         ring_cap: int,
     ) -> None:
-        """Precompute zero-sync per-token metadata for multi-token verify or bidirectional draft."""
+        """Precompute zero-sync per-token metadata for multi-token verify or
+        bidirectional draft."""
         kv_seqlens = meta.kv_seqlens
         q_seqlens = meta.q_seqlens
         start_pos = meta.start_pos
@@ -701,6 +715,8 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
         kv_floor: torch.Tensor | None = None,
         sum_uncompressed_kv: int | None = None,
     ) -> None:
+        """Precompute prefill SWA window and compressed-KV metadata for the
+        current step."""
         kv_seqlens = meta.kv_seqlens
         q_seqlens = meta.q_seqlens
         start_pos = meta.start_pos
@@ -826,7 +842,8 @@ if _HAS_TRITON:
         HEAD_DIM: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
-        """Copy query heads and zero-pad ``attn_sink`` in one fused Triton launch."""
+        """Copy query heads and zero-pad ``attn_sink`` in one fused Triton
+        launch."""
         tok = tl.program_id(0).to(tl.int64)
         head = tl.program_id(1)
         if tok >= num_tokens:
@@ -895,7 +912,8 @@ def _pad_query_heads(query: torch.Tensor, attn_sink: torch.Tensor) -> tuple[torc
 
 
 def _pad_extra_indices_for_flashmla(indices: torch.Tensor, block: int = 128) -> torch.Tensor:
-    """Format ``[T, (1,) K]`` int32 indices to ``[T, 1, padded_K]`` for FlashMLA."""
+    """Format ``[T, (1,) K]`` int32 indices to ``[T, 1, padded_K]`` for
+    FlashMLA."""
     idx = indices.unsqueeze(1) if indices.dim() == 2 else indices
     if idx.dtype != torch.int32:
         idx = idx.to(torch.int32)
@@ -940,6 +958,7 @@ class V41AttentionRunner:
 
     @property
     def flash_mla(self):
+        """Access or override the lazily imported FlashMLA module."""
         if self._flash_mla is None:
             import flash_mla
 
@@ -948,10 +967,13 @@ class V41AttentionRunner:
 
     @flash_mla.setter
     def flash_mla(self, value) -> None:
+        """Access or override the lazily imported FlashMLA module."""
         self._flash_mla = value
 
     @property
     def _flatten_v4_kv(self):
+        """Access or override the CUDA kernel that flattens packed V4.1 KV
+        pages."""
         if self._flatten_v4_kv_fn is None:
             from lmdeploy.pytorch.kernels.cuda.v4_flatten_kv import flatten_v4_kv
 
@@ -961,16 +983,22 @@ class V41AttentionRunner:
 
     @_flatten_v4_kv.setter
     def _flatten_v4_kv(self, value) -> None:
+        """Access or override the CUDA kernel that flattens packed V4.1 KV
+        pages."""
         self._flatten_v4_kv_fn = value
 
     @property
     def _pack_window_fp8(self):
+        """Access or override the CUDA kernel that packs SWA window tokens to
+        FP8."""
         if self._pack_window_fp8_fn is None:
             self._pack_window_fp8_fn = pack_window_tokens_fp8
         return self._pack_window_fp8_fn
 
     @_pack_window_fp8.setter
     def _pack_window_fp8(self, value) -> None:
+        """Access or override the CUDA kernel that packs SWA window tokens to
+        FP8."""
         self._pack_window_fp8_fn = value
 
     def _should_use_cute(
@@ -980,7 +1008,8 @@ class V41AttentionRunner:
         device: torch.device,
         max_stride: int = 0,
     ) -> bool:
-        """Select unpadded CuTe sparse MLA vs Hopper WGMMA FlashMLA (Pareto-optimal on H200).
+        """Select unpadded CuTe sparse MLA vs Hopper WGMMA FlashMLA (Pareto-
+        optimal on H200).
 
         H200 CG measurements (W=128 + topk=512, r=1):
           - ``h_q <= 8`` (TP8): CuTe wins 1.26x-1.66x across all ``T`` (2 CTAs/SM, zero pad).
@@ -1016,6 +1045,8 @@ class V41AttentionRunner:
     ):
         # Paged prefill lengths can vary by indexer. Both tensors stay alive in
         # the step metadata, so identity is sufficient without a device read.
+        """Retrieve or build cached FlashMLA tile scheduling metadata for
+        decode."""
         key = (self.compress_ratio, padded_heads, num_rows, page_block_size, extra_page_block_size,
                id(topk_length), id(extra_topk_length))
         sched_meta = meta.flash_mla_sched_cache.get(key)
@@ -1043,6 +1074,7 @@ class V41AttentionRunner:
         extra_kv_indices: torch.Tensor | None = None,
         extra_kv_lens: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Run Sparse MLA plus SWA decode attention on CUDA."""
         bsz = meta.kv_seqlens.numel()
         num_heads = q.size(-2)
         if bsz == 0:
@@ -1220,7 +1252,8 @@ class V41AttentionRunner:
         extra_kv_indices: torch.Tensor | None = None,
         extra_kv_lens: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Multi-token speculative verify (fixed ``s_q`` or packed variable ``q_lens``) and bidirectional draft."""
+        """Multi-token speculative verify (fixed ``s_q`` or packed variable
+        ``q_lens``) and bidirectional draft."""
         q_3d = q.flatten(0, 1) if q.dim() == 4 else q
         total_tokens, num_heads, _ = q_3d.shape
         if total_tokens == 0:
@@ -1414,7 +1447,8 @@ class V41AttentionRunner:
         compress_ratio: int = 1,
         sum_kv_seqlen: int | None = None,
     ) -> bool:
-        """Host-only Pareto dispatch policy shared with the replay-tail graph key.
+        """Host-only Pareto dispatch policy shared with the replay-tail graph
+        key.
 
         H200 measurements show paged FP8 ``flash_mla_with_kvcache`` beats
         ``flatten_v4_kv + flash_mla_sparse_fwd`` by 1.1x-2.41x when compressed
@@ -1438,6 +1472,8 @@ class V41AttentionRunner:
         return comp_entries >= min_ratio * total_tokens
 
     def _should_use_paged_prefill(self, meta, q_3d, index_out) -> bool:
+        """Decide whether prefill should execute via the paged sparse attention
+        path."""
         total_tokens = q_3d.size(0) if hasattr(q_3d, 'size') else getattr(meta, 'sum_q_seqlen', None)
         return (self.compress_ratio > 0 and index_out is not None and not self.deterministic
                 and q_3d.is_cuda and self.head_dim == 512 and self._flatten_v4_kv_fn is None
@@ -1450,6 +1486,7 @@ class V41AttentionRunner:
                 ))
 
     def _get_prefill_swa(self, meta: V41AttentionMetadata, slot: torch.Tensor) -> _V41PrefillSwaMeta:
+        """Return cached or freshly built SWA metadata for a prefill step."""
         if meta.prefill_swa is not None:
             return meta.prefill_swa
         shared = meta.prefill_shared
@@ -1485,7 +1522,8 @@ class V41AttentionRunner:
         *,
         write_window: bool = True,
     ) -> torch.Tensor:
-        """Attend directly to compressed pages and a compact per-layer SWA buffer."""
+        """Attend directly to compressed pages and a compact per-layer SWA
+        buffer."""
         swa = self._get_prefill_swa(meta, slot)
         # Read the old ring before snapshot and mutation. The next layer can
         # overwrite these pages once attention has consumed them on this stream.
@@ -1549,6 +1587,7 @@ class V41AttentionRunner:
         *,
         write_window: bool = True,
     ) -> torch.Tensor:
+        """Run Sparse MLA plus SWA prefill attention on CUDA."""
         q_3d = q.flatten(0, 1) if q.dim() == 4 else q
         total_tokens, num_heads, _ = q_3d.shape
         if total_tokens == 0:
@@ -1713,7 +1752,8 @@ def warmup_v41_attn_kernels(
     candidate_topk_blocks: int = 2048,
     candidate_block_size: int = 8,
 ) -> None:
-    """Pre-compile V4.1 attention, indexer, compressor, and mHC kernels ahead of first request.
+    """Pre-compile V4.1 attention, indexer, compressor, and mHC kernels ahead
+    of first request.
 
     Eliminates cold-start Triton/TileLang/CuTe/CUDA JIT compilation spikes on
     the first prefill (``8K``/``32K``) and candidate-selection requests. Safe
@@ -1766,11 +1806,12 @@ def warmup_v41_attn_kernels(
             pass
 
         try:
-            from lmdeploy.pytorch.backends.cuda.v4_compressor import _get_v4_packed_index_cache_views
             from lmdeploy.pytorch.kernels.cuda.sparse_index_topk import (
                 is_sparse_index_topk_supported,
                 sparse_index_topk,
             )
+
+            from lmdeploy.pytorch.backends.cuda.v4_compressor import _get_v4_packed_index_cache_views
             from lmdeploy.pytorch.kernels.cuda.v4_compressor import fill_compressed_kv
             from lmdeploy.pytorch.kernels.cuda.v4_flatten_kv import flatten_v4_kv
             from lmdeploy.pytorch.kernels.cuda.v41_compressor import c2_compress_and_update_state
@@ -1962,7 +2003,8 @@ def warmup_v41_attn_kernels(
 
 
 class CudaV41AttentionImpl(V41AttentionRunner, V41AttentionImpl):
-    """Use the runner directly, retaining its dispatch and per-layer kernel caches."""
+    """Use the runner directly, retaining its dispatch and per-layer kernel
+    caches."""
 
     pack_window_tokens_fp8 = staticmethod(pack_window_tokens_fp8)
     copy_ring_to_replica_fp8 = staticmethod(copy_ring_to_replica_fp8)
@@ -1970,8 +2012,12 @@ class CudaV41AttentionImpl(V41AttentionRunner, V41AttentionImpl):
     commit_spec_state = staticmethod(commit_v41_spec_state)
 
     def warmup_attention(self, device, head_dim, num_local_heads):
+        """Warm up CUDA attention and SWA kernels for the configured head
+        layout."""
         warmup_v41_attn_kernels(device, heads=(num_local_heads,), window_size=self.window_size,
                                 block_size=V41_BLOCK_SIZE)
 
     def supports_spec_transaction(self, state_offsets):
+        """Return whether speculative KV transaction rollback is supported on
+        this device."""
         return state_offsets.is_cuda

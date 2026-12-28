@@ -31,7 +31,6 @@ import threading
 from types import ModuleType
 
 import torch
-
 from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
@@ -851,6 +850,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
 
 def _source_hash() -> str:
+    """Compute a content hash of the V4.1 CUDA router source and toolchain."""
     h = hashlib.sha256()
     h.update(_CUDA_SRC.encode('utf-8'))
     h.update(f'|torch={torch.__version__}|cuda={torch.version.cuda}|py={sys.version_info[0]}.{sys.version_info[1]}'
@@ -859,6 +859,8 @@ def _source_hash() -> str:
 
 
 def _get_cache_root() -> str:
+    """Return the per-user JIT extension cache root for the V4.1 CUDA
+    router."""
     uid = os.getuid() if hasattr(os, 'getuid') else 0
     ext_dir = os.environ.get('TORCH_EXTENSIONS_DIR', '').strip()
     if ext_dir:
@@ -870,6 +872,7 @@ def _get_cache_root() -> str:
 
 
 def _verify_owned_dir(path: str) -> None:
+    """Verify that a router cache directory is a real user-owned directory."""
     st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise PermissionError(f'Cache directory is not a regular directory: {path}')
@@ -880,6 +883,8 @@ def _verify_owned_dir(path: str) -> None:
 
 
 def _verify_owned_file(path: str) -> None:
+    """Verify that a compiled router shared library is a regular user-owned
+    file."""
     st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise PermissionError(f'Cache file is not a regular file: {path}')
@@ -890,6 +895,8 @@ def _verify_owned_file(path: str) -> None:
 
 
 def _ensure_private_dir(path: str) -> None:
+    """Create a private owner-only cache directory hierarchy for router
+    builds."""
     parent = os.path.dirname(path)
     if parent and not os.path.exists(parent):
         os.makedirs(parent, exist_ok=True)
@@ -915,6 +922,8 @@ def _ensure_private_dir(path: str) -> None:
 
 
 def _harden_new_file(path: str, mode: int) -> None:
+    """Verify ownership and set restrictive permissions on a router build
+    file."""
     st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise PermissionError(f'Cache file is not a regular file: {path}')
@@ -936,6 +945,8 @@ def _harden_new_file(path: str, mode: int) -> None:
 
 
 def _get_build_dir_and_name(arch: tuple[int, int]) -> tuple[str, str]:
+    """Build the SM-tagged build directory and module name for the CUDA
+    router."""
     major, minor = arch
     sha8 = _source_hash()
     tag = f'sm{major}{minor}_{sha8}'
@@ -943,6 +954,7 @@ def _get_build_dir_and_name(arch: tuple[int, int]) -> tuple[str, str]:
 
 
 def _import_so(ext_name: str, so_path: str) -> ModuleType:
+    """Import a verified compiled CUDA router shared library as a module."""
     _verify_owned_file(so_path)
     spec = importlib.util.spec_from_file_location(ext_name, so_path)
     if spec is None or spec.loader is None:
@@ -953,6 +965,7 @@ def _import_so(ext_name: str, so_path: str) -> ModuleType:
 
 
 def _try_load_ready(cache_root: str, build_dir: str, ext_name: str) -> ModuleType | None:
+    """Attempt to load a pre-built CUDA router extension from cache."""
     if not os.path.lexists(cache_root):
         return None
     _verify_owned_dir(cache_root)
@@ -977,6 +990,7 @@ def _try_load_ready(cache_root: str, build_dir: str, ext_name: str) -> ModuleTyp
 
 
 def _resolve_arch(device: torch.device | str | int | None = None) -> tuple[int, int] | None:
+    """Resolve the CUDA SM capability tuple for the requested device."""
     if not torch.cuda.is_available():
         return None
     if device is None:
@@ -990,6 +1004,8 @@ def _resolve_arch(device: torch.device | str | int | None = None) -> tuple[int, 
 
 
 def _load_extension(device: torch.device | str | int | None = None, *, allow_build: bool = True) -> ModuleType | None:
+    """Load or JIT-compile the V4.1 fused routing and weighted-sum
+    extension."""
     arch = _resolve_arch(device)
     if arch is None or arch < _MIN_CAPABILITY:
         return None
@@ -1081,6 +1097,8 @@ def _load_extension(device: torch.device | str | int | None = None, *, allow_bui
 
 
 def _gate_scratch_key(device: torch.device) -> tuple[int, int]:
+    """Return the cache key identifying per-device and per-stream router
+    scratch."""
     dev_idx = (
         device.index
         if device.index is not None
@@ -1091,6 +1109,7 @@ def _gate_scratch_key(device: torch.device) -> tuple[int, int]:
 
 
 def _get_gate_scratch(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Allocate or fetch reusable CUDA scratch buffers for router gating."""
     key = _gate_scratch_key(device)
     cached = _GATE_SCRATCH_CACHE.get(key)
     if cached is not None:
@@ -1110,7 +1129,8 @@ def _get_gate_scratch(device: torch.device) -> tuple[torch.Tensor, torch.Tensor,
 
 
 def warmup_v41_router_cuda(device: torch.device | str | int | None = None) -> bool:
-    """Pre-compile/load the V4.1 router + MoE align CUDA extension and scratch buffers."""
+    """Pre-compile/load the V4.1 router + MoE align CUDA extension and scratch
+    buffers."""
     if not torch.cuda.is_available():
         return False
     dev = torch.device(device) if device is not None else torch.device('cuda', torch.cuda.current_device())
@@ -1125,6 +1145,8 @@ def warmup_v41_router_cuda(device: torch.device | str | int | None = None) -> bo
 
 
 def try_weighted_sum_cuda(x, w, ids, shared, out, num_experts) -> bool:
+    """Run the fused CUDA MoE top-6 weighted-sum kernel when inputs are
+    eligible."""
     t, k, h = x.shape
     sh = out if shared is None else shared
     if (not x.is_cuda or k != 6 or not 128 <= t <= 65535 or not h or h % 1024
@@ -1146,7 +1168,10 @@ def try_moe_align_block_size_cuda(
     block_a: int,
     block_b: int,
 ) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] | None:
-    """Single CTA preserves slot order through 4096 slots. Larger atomic scatters are unordered."""
+    """Single CTA preserves slot order through 4096 slots.
+
+    Larger atomic scatters are unordered.
+    """
     if not topk_flat.is_cuda or topk_flat.dtype != torch.int32 or not topk_flat.is_contiguous():
         return None
     if num_experts <= 0 or num_experts > _MAX_EXPERTS or block_a <= 0 or block_b <= 0:
@@ -1221,7 +1246,8 @@ def try_v41_fused_gate_router_cuda(
     layer_id: int = 0,
     ids_dtype: torch.dtype = torch.int32,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Single-kernel fused BF16->FP32 V4.1 gate GEMV + ``sqrtsoftplus`` + bias + top-k.
+    """Single-kernel fused BF16->FP32 V4.1 gate GEMV + ``sqrtsoftplus`` + bias
+    + top-k.
 
     Returns ``(topk_weights, topk_ids)`` for ``1 <= T <= 8`` BF16 inputs and
     weights, or ``None`` if preconditions/extension are unavailable so callers

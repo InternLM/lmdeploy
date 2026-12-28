@@ -7,7 +7,6 @@ import heapq
 from typing import TYPE_CHECKING
 
 import numpy as np
-
 from lmdeploy.utils import get_logger
 
 from .node import Node

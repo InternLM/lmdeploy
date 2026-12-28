@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Token-ID response parsing with the official deepseek-recipe StreamProcessor."""
+"""Token-ID response parsing with the official deepseek-recipe
+StreamProcessor."""
 from __future__ import annotations
 
 import json
@@ -21,6 +22,7 @@ from .tool_parser.deepseek_tool_constraints import constrain_token_id_boundaries
 
 @ResponseParserManager.register_module('deepseek-recipe')
 class DeepSeekRecipeResponseParser(ResponseParser):
+    """ResponseParser integrating official deepseek-recipe streaming decode."""
     supports_required_tool_choice = True
     requires_output_chunks = True
     requires_finish_reason = True
@@ -30,6 +32,8 @@ class DeepSeekRecipeResponseParser(ResponseParser):
 
     @classmethod
     def set_parsers(cls, reasoning_parser_name=None, tool_parser_name=None, tokenizer=None, model_arch=None):
+        """Bind tokenizer and parser settings onto the recipe response parser
+        class."""
         cls.tokenizer = tokenizer
         cls._backend = tokenizer.backend_tokenizer
         cls._control_ids = frozenset(cls._backend.get_added_tokens_decoder())
@@ -49,6 +53,8 @@ class DeepSeekRecipeResponseParser(ResponseParser):
 
     @classmethod
     def render_tools(cls, request):
+        """Render request tools unless tool_choice explicitly disables tool
+        calling."""
         if request.tool_choice == 'none':
             return None
         tools = super().render_tools(request)
@@ -125,6 +131,8 @@ class DeepSeekRecipeResponseParser(ResponseParser):
         self._processor = recipe.StreamProcessor(generator, parsing, adapter.recipe_tokenizer(self._backend))
 
     def _tool_grammar(self, choice, task, declared):
+        """Build structural tag grammar constraints for required tool
+        choices."""
         if not self.tool_parser or not self._callable_names or task:
             raise ValueError('Mandatory tool_choice requires a tool parser and at least one callable tool')
         selected = [Tool(function=func) for name, func in declared.items() if name in self._callable_names]
@@ -141,16 +149,21 @@ class DeepSeekRecipeResponseParser(ResponseParser):
         return grammar
 
     def bind_generation_config(self, gen_config):
+        """Record generation config flags needed during recipe response
+        parsing."""
         self._skip_special_tokens = gen_config.skip_special_tokens
 
     @property
     def supports_glm_content_stop(self):
         # Non-streaming content stops collect stream deltas instead of parse_complete.
+        """Return whether GLM-style content stop handling is compatible with
+        this parser."""
         return (type(self).stream_chunk is DeepSeekRecipeResponseParser.stream_chunk
                 and (self.request.stream or type(self).parse_complete is DeepSeekRecipeResponseParser.parse_complete))
 
     def _tail_tokens(self, ids, end):
         # At most three bytes of a UTF-8 character can still be incomplete.
+        """Decode the trailing control tokens around a stop boundary."""
         return [self._backend.id_to_token(tid) or '' for tid in ids[max(0, end - 3):end]]
 
     def preview_stop_text(self, ids: list[int]) -> str | None:
@@ -198,6 +211,7 @@ class DeepSeekRecipeResponseParser(ResponseParser):
             yield tail[:len(tail) - incomplete]
 
     def _tool_delta(self, call):
+        """Convert a recipe tool-call delta dictionary into a DeltaToolCall."""
         index = call['index']
         func = call['function']
         name = func.get('name')
@@ -209,6 +223,8 @@ class DeepSeekRecipeResponseParser(ResponseParser):
                              type='function' if name else None, function=func)
 
     def _deltas(self, chunks):
+        """Convert recipe streaming chunk objects into OpenAI chat delta
+        objects."""
         for chunk in chunks:
             data = json.loads(chunk.to_json())
             delta = data['choices'][0]['delta']
@@ -223,6 +239,8 @@ class DeepSeekRecipeResponseParser(ResponseParser):
 
     def stream_chunk(self, delta_text, delta_token_ids, *, final=False, engine_final=False,
                      finish_reason=None, **kwargs):
+        """Parse a streaming token chunk through the official DeepSeek recipe
+        parser."""
         if self._finished:
             return []
         ids = list(delta_token_ids or ())
@@ -265,8 +283,8 @@ class DeepSeekRecipeResponseParser(ResponseParser):
     def parse_complete(self, text, token_ids=None, *, output_chunks=None, **kwargs):
         """Prefer engine chunks and IDs to preserve literal BPE spellings.
 
-        With text alone, the checkpoint tokenizer interprets special-token
-        spellings as controls because the original token boundaries are lost.
+        With text alone, the checkpoint tokenizer interprets special-token spellings as controls because the original
+        token boundaries are lost.
         """
         if output_chunks is None:
             if not token_ids and text:

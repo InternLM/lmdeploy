@@ -42,7 +42,8 @@ class RecomputeEvictionHelper:
         require_runtime_state: bool = True,
         require_all_blocks: bool = False,
     ) -> bool:
-        """Admit KV alone for block-only loads, KV and runtime state for model work."""
+        """Admit KV alone for block-only loads, KV and runtime state for model
+        work."""
         block_manager = self.block_manager
         num_required_blocks = block_manager.num_required_blocks(seq, prealloc_size)
         # Receive retries must not drop sequence ownership or evict checkpoints

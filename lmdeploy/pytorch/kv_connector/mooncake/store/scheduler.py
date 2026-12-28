@@ -9,8 +9,6 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
-from lmdeploy.messages import EngineEvent, EventType
-from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.kv_connector.base import (
     KVConnectorOutput,
     KVConnectorResult,
@@ -18,12 +16,15 @@ from lmdeploy.pytorch.kv_connector.base import (
     KVLoadResult,
     RequestId,
 )
-from lmdeploy.pytorch.long_context import get_last_prefill_save_step, store_grid_points
-from lmdeploy.pytorch.paging.block_trie.hot_swa import bounded_store_step
 from lmdeploy.pytorch.paging.state_manager import StateAllocator
-from lmdeploy.pytorch.prefix_cache_state import StorePrefix, StoreWrite
 from lmdeploy.trace import ENABLED as TRACE_ENABLED
 from lmdeploy.utils import get_logger
+
+from lmdeploy.messages import EngineEvent, EventType
+from lmdeploy.pytorch import envs as _envs
+from lmdeploy.pytorch.long_context import get_last_prefill_save_step, store_grid_points
+from lmdeploy.pytorch.paging.block_trie.hot_swa import bounded_store_step
+from lmdeploy.pytorch.prefix_cache_state import StorePrefix, StoreWrite
 
 from .data import (
     PUBLICATION_ID_BYTES,
@@ -41,9 +42,10 @@ logger = get_logger('lmdeploy')
 _MAX_INFLIGHT_INTERVAL_SAVES = 2
 
 if TYPE_CHECKING:
+    from lmdeploy.pytorch.paging.compact_state import SSMStateManager, StateAccess, StateBank
+
     from lmdeploy.pytorch.config import CacheConfig
     from lmdeploy.pytorch.messages import SchedulerSequence
-    from lmdeploy.pytorch.paging.compact_state import SSMStateManager, StateAccess, StateBank
 
 
 @dataclass
@@ -626,7 +628,8 @@ class MooncakeStoreScheduler:
         self._state_slots.free(slot)
 
     def queue_decode_save(self, step_input: KVConnectorStepInput) -> MooncakeStoreConnectorMetadata | None:
-        """Queue accepted owner blocks and any already frozen state snapshot."""
+        """Queue accepted owner blocks and any already frozen state
+        snapshot."""
         saves = self._build_save_requests(step_input)
         if not saves:
             return None

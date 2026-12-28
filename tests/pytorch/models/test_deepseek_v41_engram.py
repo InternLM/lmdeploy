@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Unit tests for DeepSeek-V4.1 Engram hashing, range loader, and two-pass hook."""
+"""Unit tests for DeepSeek-V4.1 Engram hashing, range loader, and two-pass
+hook."""
 
 from __future__ import annotations
 
@@ -358,7 +359,8 @@ def test_range_loader_cpu_shm_and_gpu_and_e8m0_exact(tmp_path, use_s3, monkeypat
 @pytest.mark.parametrize('use_s3', [False, True])
 @pytest.mark.parametrize('max_workers', [2, 4])
 def test_gpu_range_loader_under_inference_mode_multiworker(tmp_path, use_s3: bool, max_workers: int):
-    """Worker threads must copy cleanly into inference-mode GPU buffers (load_model_weights uses inference_mode)."""
+    """Worker threads must copy cleanly into inference-mode GPU buffers
+    (load_model_weights uses inference_mode)."""
     if not torch.cuda.is_available():
         pytest.skip('CUDA required')
     from lmdeploy.pytorch.models.deepseek_v41.engram import EngramTableStore
@@ -1288,7 +1290,8 @@ def test_shm_free_space_check_and_gpu_mem_check(tmp_path, monkeypatch):
 
 
 def test_parked_uva_rebind_and_unregister_failure_keeps_state(tmp_path, monkeypatch):
-    """CPU-runnable verification of 0s parked-UVA rebind, UVA-off unregister, and unregister rc!=0 state retention."""
+    """CPU-runnable verification of 0s parked-UVA rebind, UVA-off unregister,
+    and unregister rc!=0 state retention."""
     clear_persistent_engram_shm_cache()
     _write_synthetic_ckpt(tmp_path, num_rows=64, head_dim=64, layer_id=1)
     w_name, s_name = V41Engram.embed_tensor_names(1)
@@ -2086,7 +2089,8 @@ def test_two_rank_dp_shared_shm_and_uva_consensus(tmp_path, mode: str):
 
 
 def test_peer_pointer_table_and_nvlink_p2p_probe(monkeypatch):
-    """CPU unit checks for power-of-2 peer pointer table, NVLink P2P consensus, and DP8 auto-placement."""
+    """CPU unit checks for power-of-2 peer pointer table, NVLink P2P consensus,
+    and DP8 auto-placement."""
     int64_max = torch.iinfo(torch.int64).max
     for ws, expected_pad in ((1, 1), (2, 2), (3, 4), (4, 4), (6, 8), (8, 8)):
         raw_ptrs = [0x100000 * (r + 1) for r in range(ws)]
@@ -2475,7 +2479,8 @@ def test_fd_transfer_batches_and_truncated_cleanup():
 
 
 class _TestVmm:
-    """Exercise real ctypes views, alignment and cleanup with host RAM and no CUDA runtime."""
+    """Exercise real ctypes views, alignment and cleanup with host RAM and no
+    CUDA runtime."""
 
     def __init__(self):
         self.created = []

@@ -7,10 +7,10 @@ from dataclasses import replace
 from operator import index as as_index
 
 import torch
+from lmdeploy.utils import get_logger
 
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.consts import V4_PACKED_TOKEN_DIM, V41_HOT_SWA_LAYERS, V41_REPLICA_ROWS, V41_WINDOW_KV_CACHE_NAME
-from lmdeploy.utils import get_logger
 
 from ...config import CacheConfig, ModelConfig, SSMStateCapacity, StateCacheSpec
 from ...kv_connector.base import KVCachePool
@@ -309,7 +309,10 @@ class StateCacheEngine:
 
 
 class _HostSWAPool:
-    """Lazy, page-locked 2D byte slabs. Slot numbers are assigned by the scheduler."""
+    """Lazy, page-locked 2D byte slabs.
+
+    Slot numbers are assigned by the scheduler.
+    """
 
     def __init__(self, capacity: int, row_bytes: int, slab_size: int = 64):
         self.capacity = capacity
@@ -338,7 +341,8 @@ class _HostSWAPool:
 
 
 class V41HotSWAStorage:
-    """One canonical replica per live sequence and a separate immutable checkpoint tier."""
+    """One canonical replica per live sequence and a separate immutable
+    checkpoint tier."""
 
     @staticmethod
     def slot_bytes(num_layers: int = V41_HOT_SWA_LAYERS) -> int:
@@ -366,7 +370,10 @@ class V41HotSWAStorage:
         self.replica_d2h_events = {}
 
     def wait_replica_d2h(self, runtime_slots, stream):
-        """GPU wait before reusing a replica. Decode has only device-side slot IDs."""
+        """GPU wait before reusing a replica.
+
+        Decode has only device-side slot IDs.
+        """
         pending = self.replica_d2h_events
         if not pending:
             return
@@ -376,7 +383,8 @@ class V41HotSWAStorage:
                 stream.wait_event(event)
 
     def commit_replica(self, pairs: Sequence[tuple[int, int]], stream=None):
-        """Queue (runtime, pool) copies after the last producer on the compute stream."""
+        """Queue (runtime, pool) copies after the last producer on the compute
+        stream."""
         if not pairs:
             return
         if any(not 0 <= src < self.replica_buf.size(0) or not 0 <= dst < self.pool_slots for src, dst in pairs):
@@ -407,7 +415,8 @@ class V41HotSWAStorage:
 
     def restore_to_ring(self, pairs: Sequence[tuple[int, int, int]], window_state_fp8, stream=None, *,
                         also_seed_replica: Sequence[tuple[int, int, int]] = ()):
-        """Stage host pages directly into request replicas, then scatter all layers once."""
+        """Stage host pages directly into request replicas, then scatter all
+        layers once."""
         if not pairs:
             return
         from contextlib import nullcontext
@@ -455,14 +464,16 @@ class V41HotSWAStorage:
                     self.host_h2d_events[src] = done
 
     def drain_events(self):
-        """Retire transfers for the old weights before invalidating their slot identities."""
+        """Retire transfers for the old weights before invalidating their slot
+        identities."""
         for events in (self.host_d2h_events, self.host_h2d_events, self.replica_d2h_events):
             for event in events.values():
                 event.synchronize()
             events.clear()
 
     def capture_decode(self, window, slots, history_lengths, accepted_lengths, stream=None):
-        """Capture the last crossed boundary after speculative rollback, with no D2H predicate."""
+        """Capture the last crossed boundary after speculative rollback, with
+        no D2H predicate."""
         from lmdeploy.pytorch.kernels.cuda.v4_pack_window import copy_ring_to_replica_fp8
 
         if self.replica_buf.is_cuda and stream is None:

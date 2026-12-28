@@ -17,6 +17,7 @@ from ..attention import V41AttentionBuildSpec, V41AttentionImpl
 
 
 def _split_page(cache, page):
+    """Split a packed V4.1 FP8 KV page into payload bytes and scale bytes."""
     data = cache[page].view(torch.uint8).flatten()
     rows = cache.size(1)
     split = rows * V41_PAYLOAD_BYTES
@@ -24,6 +25,7 @@ def _split_page(cache, page):
 
 
 def write_cache_row(cache, page, row, x):
+    """Write one KV token row into a packed FP8 or dense V4.1 cache page."""
     if cache.size(-1) != V4_PACKED_TOKEN_DIM:
         cache[page, row].copy_(x)
         return
@@ -37,6 +39,7 @@ def write_cache_row(cache, page, row, x):
 
 
 def _read_cache_row(cache, page, row):
+    """Read and dequantize one KV token row from a V4.1 cache page."""
     if cache.size(-1) != V4_PACKED_TOKEN_DIM:
         return cache[page, row].flatten().float()
     values, scales = _split_page(cache, page)
@@ -47,7 +50,8 @@ def _read_cache_row(cache, page, row):
 
 
 class DefaultV41AttentionImpl(V41AttentionImpl):
-
+    """Reference PyTorch implementation of V4.1 Sparse MLA and SWA
+    attention."""
     def __init__(self, spec: V41AttentionBuildSpec):
         self.scale = spec.scale
         self.window_size = spec.window_size
@@ -55,6 +59,8 @@ class DefaultV41AttentionImpl(V41AttentionImpl):
 
     def pack_window_tokens_fp8(self, kv_tokens, window_state_fp8_cache, slot, positions, *,
                                dst2_cache=None, slot2=None, positions2=None):
+        """Pack sliding-window KV tokens into one or two ring-buffer cache
+        slots."""
         for cache, slots, rows in ((window_state_fp8_cache, slot, positions), (dst2_cache, slot2, positions2)):
             if cache is None:
                 continue
@@ -64,6 +70,7 @@ class DefaultV41AttentionImpl(V41AttentionImpl):
 
     def copy_ring_to_replica_fp8(self, window_state_fp8, replica_buf, src_slot, dst_slot, attach_pos, *,
                                  num_layers=V41_HOT_SWA_LAYERS, window_size=V41_REPLICA_ROWS, end_pos=None):
+        """Copy the aligned 128-token SWA ring window into a replica slot."""
         for b, (src, dst, end) in enumerate(zip(src_slot.tolist(), dst_slot.tolist(), attach_pos.tolist())):
             if not 0 <= src < window_state_fp8.size(1) or not 0 <= dst < len(replica_buf) or end < window_size:
                 continue
@@ -76,6 +83,8 @@ class DefaultV41AttentionImpl(V41AttentionImpl):
 
     def forward(self, q, kv, attn_sink, meta, window_state_fp8, compressed_kv_cache, slot, index_out=None, *,
                 write_window=True, extra_kv_cache=None, extra_kv_indices=None, extra_kv_lens=None):
+        """Execute reference V4.1 sliding-window and sparse compressed
+        attention."""
         query = q.reshape(-1, *q.shape[-2:])
         kv = kv.reshape(-1, q.size(-1))
         result = torch.zeros_like(query)

@@ -40,9 +40,9 @@ from urllib.parse import urlsplit
 
 import torch
 import torch.distributed as dist
+from lmdeploy.utils import get_logger, get_runai_s3_credentials, get_runai_s3_endpoint
 
 from lmdeploy.pytorch import envs
-from lmdeploy.utils import get_logger, get_runai_s3_credentials, get_runai_s3_endpoint
 
 logger = get_logger('lmdeploy')
 
@@ -79,11 +79,13 @@ _PERSISTENT_CPU_SHM_CACHE: dict[tuple[str, str, int, int], tuple[ShmTableHandle,
 
 
 def _parse_env_bool(raw: str) -> bool:
+    """Parse a boolean environment variable string."""
     return raw.strip().lower() not in ('0', 'false', 'no', 'off')
 
 
 def _read_env_setting(attr_name: str, env_var: str, default: Any, parser):
-    """Read an env setting from ``lmdeploy.pytorch.envs`` while honoring runtime ``os.environ`` overrides."""
+    """Read an env setting from ``lmdeploy.pytorch.envs`` while honoring
+    runtime ``os.environ`` overrides."""
     raw = os.getenv(env_var)
     initial_raw = envs.get_all_envs().get(env_var)
     if raw != initial_raw:
@@ -94,15 +96,19 @@ def _read_env_setting(attr_name: str, env_var: str, default: Any, parser):
 
 
 def _cpu_uva_enabled() -> bool:
+    """Return whether direct UVA host-memory mapping is enabled for CPU
+    Engram."""
     return bool(_read_env_setting('engram_cpu_uva', _ENGRAM_CPU_UVA_ENV, True, _parse_env_bool))
 
 
 def _gpu_peer_enabled() -> bool:
+    """Return whether NVLink peer-memory sharing is enabled for GPU Engram."""
     return bool(_read_env_setting('engram_gpu_peer', _ENGRAM_GPU_PEER_ENV, True, _parse_env_bool))
 
 
 def _load_cudart():
-    """Lazily load ``libcudart`` for ``cudaHostRegister`` / ``cudaHostGetDevicePointer``."""
+    """Lazily load ``libcudart`` for ``cudaHostRegister`` /
+    ``cudaHostGetDevicePointer``."""
     global _CUDART_LOADED, _CUDART_LIB
     if _CUDART_LOADED:
         return _CUDART_LIB
@@ -188,11 +194,13 @@ class TensorLocation:
 
     @property
     def nbytes(self) -> int:
+        """Return the byte length of the safetensors payload span."""
         return self.data_end - self.data_start
 
 
 class ShmTableHandle:
-    """Owns the ``mmap`` (and optional CUDA UVA registration) backing a ``/dev/shm`` table."""
+    """Owns the ``mmap`` (and optional CUDA UVA registration) backing a
+    ``/dev/shm`` table."""
 
     backend = 'shm'
 
@@ -220,13 +228,19 @@ class ShmTableHandle:
 
     @property
     def is_alive(self) -> bool:
+        """Return whether the shared-memory mmap backing this handle is still
+        open."""
         return self._mm is not None and not self._mm.closed
 
     def cpu_buffer(self):
+        """Return a zero-copy uint8 CPU tensor view over the shared-memory
+        mapping."""
         return torch.frombuffer(self._mm, dtype=torch.uint8)
 
     @property
     def has_uva(self) -> bool:
+        """Return whether CUDA UVA views are registered for this shared-memory
+        table."""
         return self.uva_weight is not None and self.uva_scale is not None
 
     def register_uva(
@@ -237,7 +251,8 @@ class ShmTableHandle:
         total_bytes: int,
         device: torch.device | str | None = None,
     ) -> tuple[bool, float]:
-        """Register the ``mmap`` with ``cudaHostRegister`` (``mapped|portable|readonly``).
+        """Register the ``mmap`` with ``cudaHostRegister``
+        (``mapped|portable|readonly``).
 
         Returns ``(registered, elapsed_seconds)``. On failure, logs a warning and leaves
         the handle usable for host-only ``cpu_sync`` fallback.
@@ -320,7 +335,8 @@ class ShmTableHandle:
         return True, elapsed
 
     def unregister_uva(self) -> bool:
-        """Unregister CUDA UVA while keeping the underlying ``mmap`` alive (idempotent).
+        """Unregister CUDA UVA while keeping the underlying ``mmap`` alive
+        (idempotent).
 
         Returns ``True`` when unregistered (or already unregistered), and ``False`` if
         ``cudaHostUnregister`` failed (preserving ``_registered_host_ptr`` for safe retry).
@@ -369,7 +385,8 @@ class ShmTableHandle:
         return True
 
     def close(self) -> None:
-        """Unregister UVA (strictly before ``mm.close()``) and close the mapping (idempotent)."""
+        """Unregister UVA (strictly before ``mm.close()``) and close the
+        mapping (idempotent)."""
         if _PERSISTENT_CACHE_LOCK is not None:
             with _PERSISTENT_CACHE_LOCK:
                 self._in_use = False
@@ -427,10 +444,12 @@ _POSIX_FD = 1
 
 
 def _align_up(value: int, alignment: int) -> int:
+    """Round an integer value up to the nearest multiple of alignment."""
     return (value + alignment - 1) // alignment * alignment
 
 
 def _online_numa_nodes() -> list[int]:
+    """Parse the list of online NUMA node IDs from Linux sysfs."""
     try:
         with open('/sys/devices/system/node/online') as f:
             groups = f.read().strip().split(',')
@@ -444,21 +463,27 @@ def _online_numa_nodes() -> list[int]:
 
 
 class _Location(ctypes.Structure):
+    """Ctypes mapping of CUDA CUmemLocation for NUMA-aware host allocations."""
     _fields_ = [('type', ctypes.c_int), ('id', ctypes.c_int)]
 
 
 class _AllocationProp(ctypes.Structure):
     # CUmemAllocationProp_v1, including zeroed win32HandleMetaData and allocFlags.
+    """Ctypes mapping of CUDA CUmemAllocationProp for shareable allocations."""
     _fields_ = [('type', ctypes.c_int), ('requestedHandleTypes', ctypes.c_int), ('location', _Location),
                 ('win32HandleMetaData', ctypes.c_void_p), ('allocFlags', ctypes.c_ubyte * 8)]
 
 
 class _AccessDesc(ctypes.Structure):
+    """Ctypes mapping of CUDA CUmemAccessDesc for device access permissions."""
     _fields_ = [('location', _Location), ('flags', ctypes.c_int)]
 
 
 class _CuMemDriver:
-    """CUDA driver VMM subset. Explicit signatures prevent 32-bit VA/size truncation."""
+    """CUDA driver VMM subset.
+
+    Explicit signatures prevent 32-bit VA/size truncation.
+    """
 
     def __init__(self):
         lib = ctypes.CDLL('libcuda.so.1')
@@ -486,12 +511,15 @@ class _CuMemDriver:
 
     @staticmethod
     def _check(rc, fn, args):
+        """Validate a CUDA driver API return code and raise on nonzero
+        error."""
         if rc:
             raise RuntimeError(f'{fn.__name__} failed with CUresult={rc}')
         return rc
 
 
 def _send_fds(conn: socket.socket, fds: list[int]):
+    """Send batches of POSIX file descriptors over a Unix domain socket."""
     for start in range(0, len(fds), _FD_BATCH):
         batch = fds[start:start + _FD_BATCH]
         if socket.send_fds(conn, [bytes([len(batch)])], batch) != 1:
@@ -499,6 +527,8 @@ def _send_fds(conn: socket.socket, fds: list[int]):
 
 
 def _recv_fds(conn: socket.socket, count: int, resources: ExitStack) -> list[int]:
+    """Receive expected POSIX file descriptors from a Unix socket into
+    ExitStack."""
     received = []
     while len(received) < count:
         expected = min(count - len(received), _FD_BATCH)
@@ -512,7 +542,8 @@ def _recv_fds(conn: socket.socket, count: int, resources: ExitStack) -> list[int
 
 
 class CuMemHostNumaHandle(ShmTableHandle):
-    """A single CPU/GPU VA backed by striped, shareable HOST_NUMA allocations."""
+    """A single CPU/GPU VA backed by striped, shareable HOST_NUMA
+    allocations."""
 
     backend = 'cumem_numa'
 
@@ -539,12 +570,18 @@ class CuMemHostNumaHandle(ShmTableHandle):
 
     @property
     def is_alive(self):
+        """Return whether the CUDA NUMA host virtual mapping is currently
+        active."""
         return self._base_ptr != 0 and self._host_buffer is not None
 
     def cpu_buffer(self):
+        """Return a zero-copy uint8 CPU tensor view over the NUMA host
+        buffer."""
         return torch.frombuffer(self._host_buffer, dtype=torch.uint8)
 
     def create(self, export: bool, resources: ExitStack) -> list[int]:
+        """Allocate NUMA-striped shareable host memory chunks and export POSIX
+        fds."""
         fds = []
         for _, size, node in self._chunks:
             prop = _AllocationProp(1, _POSIX_FD, _Location(_HOST_NUMA, node))
@@ -559,12 +596,15 @@ class CuMemHostNumaHandle(ShmTableHandle):
         return fds
 
     def import_fds(self, fds):
+        """Import shared POSIX file descriptors into CUDA memory handles."""
         for fd in fds:
             h = ctypes.c_uint64()
             self._driver.cuMemImportFromShareableHandle(ctypes.byref(h), ctypes.c_void_p(fd), _POSIX_FD)
             self._handles.append(h.value)
 
     def map_views(self, weight_shape, scale_shape):
+        """Map imported NUMA chunks into contiguous virtual address and tensor
+        views."""
         if len(self._handles) != len(self._chunks):
             raise RuntimeError('Inconsistent number of Engram NUMA chunks')
         base = ctypes.c_uint64()
@@ -592,9 +632,12 @@ class CuMemHostNumaHandle(ShmTableHandle):
 
     def unregister_uva(self):
         # VMM access is revoked by cuMemUnmap, never by cudaHostUnregister.
+        """No-op UVA unregistration hook for NUMA-mapped cuMem allocations."""
         return True
 
     def close(self):
+        """Unmap and release all CUDA NUMA host memory handles and address
+        ranges."""
         if not hasattr(self, '_handles'):
             return
         evict_persistent_cpu_shm_handle(self._cache_key, self)
@@ -622,7 +665,8 @@ class CuMemHostNumaHandle(ShmTableHandle):
 
 
 def _try_cumem_numa(device, weight_shape, scale_shape, pg, rank, world_size, run_id):
-    """Vote at each phase before starting any interdependent socket/driver work."""
+    """Vote at each phase before starting any interdependent socket/driver
+    work."""
     handle = None
     success = False
     # Linux abstract sockets vanish on close, including on exception or process exit.
@@ -685,7 +729,8 @@ def _try_cumem_numa(device, weight_shape, scale_shape, pg, rank, world_size, run
 
 
 def park_persistent_cpu_shm_handle(handle: ShmTableHandle) -> None:
-    """Mark a cached frozen CPU ``ShmTableHandle`` as parked/reusable across ``sleep(2)``."""
+    """Mark a cached frozen CPU ``ShmTableHandle`` as parked/reusable across
+    ``sleep(2)``."""
     with _PERSISTENT_CACHE_LOCK:
         handle._in_use = False
         key = handle._cache_key
@@ -703,7 +748,8 @@ def evict_persistent_cpu_shm_handle(
     cache_key: tuple[str, str, int, int] | None,
     handle: ShmTableHandle | None = None,
 ) -> None:
-    """Detach ``handle`` from ``_PERSISTENT_CPU_SHM_CACHE`` without closing it (e.g. on online mutation)."""
+    """Detach ``handle`` from ``_PERSISTENT_CPU_SHM_CACHE`` without closing it
+    (e.g. on online mutation)."""
     with _PERSISTENT_CACHE_LOCK:
         key = cache_key or (handle._cache_key if handle is not None else None)
         if key is not None:
@@ -741,7 +787,8 @@ def release_persistent_cpu_shm_handle(
 
 
 def clear_persistent_engram_shm_cache(*, include_in_use: bool = False) -> None:
-    """Hard-close cached CPU ``/dev/shm`` Engram table handles (parked-only by default).
+    """Hard-close cached CPU ``/dev/shm`` Engram table handles (parked-only by
+    default).
 
     When ``include_in_use=False`` (default), handles actively claimed by a live model
     (``handle._in_use is True``) are left untouched so releasing one model never closes
@@ -764,12 +811,14 @@ atexit.register(clear_persistent_engram_shm_cache, include_in_use=True)
 
 
 def _validate_shard_name(shard_name: str) -> None:
+    """Validate a safetensors shard filename against path traversal."""
     if (not isinstance(shard_name, str) or not shard_name.endswith('.safetensors') or '\\' in shard_name
             or any(part in ('', '.', '..') for part in shard_name.split('/'))):
         raise ValueError(f'Unsafe safetensors shard name: {shard_name!r}')
 
 
 def _parse_s3_uri(runai_uri: str, shard_name: str) -> tuple[str, str]:
+    """Parse a RunAI S3 base URI and shard name into bucket and object key."""
     parsed = urlsplit(runai_uri)
     if parsed.scheme != 's3' or not parsed.netloc:
         raise ValueError(f'Invalid S3 URI: {runai_uri!r}')
@@ -829,6 +878,7 @@ def build_engram_s3_client(max_workers: int = 8):
 
 
 def _read_s3_bytes(s3_client, bucket: str, key: str, start: int, length: int) -> bytes:
+    """Read a byte range from an S3 object and return raw bytes."""
     if length == 0:
         return b''
     resp = s3_client.get_object(Bucket=bucket, Key=key, Range=f'bytes={start}-{start + length - 1}')
@@ -845,6 +895,7 @@ def _read_s3_bytes(s3_client, bucket: str, key: str, start: int, length: int) ->
 
 
 def _read_s3_into(s3_client, bucket: str, key: str, start: int, dst_mv: memoryview) -> None:
+    """Stream a byte range from an S3 object directly into a memoryview."""
     length = len(dst_mv)
     if length == 0:
         return
@@ -876,6 +927,7 @@ def _read_s3_into(s3_client, bucket: str, key: str, start: int, dst_mv: memoryvi
 
 
 def _read_local_into(file_obj, start: int, dst_mv: memoryview, path: str) -> None:
+    """Read a byte range from a local file object into a memoryview."""
     length = len(dst_mv)
     if length == 0:
         return
@@ -896,7 +948,8 @@ def read_safetensors_header(
     runai_uri: str | None = None,
     s3_client=None,
 ) -> tuple[int, dict[str, Any]]:
-    """Read and parse the 8-byte header length + JSON header of a safetensors shard."""
+    """Read and parse the 8-byte header length + JSON header of a safetensors
+    shard."""
     _validate_shard_name(shard_name)
     if runai_uri is not None:
         bucket, key = _parse_s3_uri(runai_uri, shard_name)
@@ -963,7 +1016,8 @@ def resolve_engram_tensor_locs(
 
 
 def unwrap_dist_group(tp_group, prefer_cpu: bool = False):
-    """Extract ``(ProcessGroup | None, world_size, rank)`` from a group or ``DistGroup``."""
+    """Extract ``(ProcessGroup | None, world_size, rank)`` from a group or
+    ``DistGroup``."""
     if tp_group is None:
         return None, 1, 0
     if hasattr(tp_group, 'gpu_group') and hasattr(tp_group, 'rank'):
@@ -983,7 +1037,8 @@ def unwrap_dist_group(tp_group, prefer_cpu: bool = False):
 
 
 def _read_host_shm_namespace(shm_dir: str) -> tuple[str, int]:
-    """Identify this rank's host + ``shm_dir`` filesystem namespace ``(boot_id, st_dev)``."""
+    """Identify this rank's host + ``shm_dir`` filesystem namespace ``(boot_id,
+    st_dev)``."""
     boot_id = ''
     try:
         with open('/proc/sys/kernel/random/boot_id', encoding='utf-8') as f:
@@ -998,7 +1053,8 @@ def _read_host_shm_namespace(shm_dir: str) -> tuple[str, int]:
 
 
 def _get_world_cpu_group():
-    """Return a full-world Gloo group when available, else ``dist.group.WORLD``."""
+    """Return a full-world Gloo group when available, else
+    ``dist.group.WORLD``."""
     try:
         from lmdeploy.pytorch.distributed import get_dist_manager
         dist_ctx = get_dist_manager().current_context()
@@ -1011,7 +1067,8 @@ def _get_world_cpu_group():
 
 
 def clear_local_host_cpu_group_cache() -> None:
-    """Drop cached intra-node Gloo subgroup references (for tests or dist teardown)."""
+    """Drop cached intra-node Gloo subgroup references (for tests or dist
+    teardown)."""
     global _LOCAL_HOST_CPU_GROUP_WORLD
     with _LOCAL_HOST_CPU_GROUP_LOCK:
         _LOCAL_HOST_CPU_GROUP_WORLD = None
@@ -1019,7 +1076,8 @@ def clear_local_host_cpu_group_cache() -> None:
 
 
 def clear_local_host_gpu_group_cache() -> None:
-    """Drop cached intra-node NCCL subgroup references (for tests or dist teardown)."""
+    """Drop cached intra-node NCCL subgroup references (for tests or dist
+    teardown)."""
     global _LOCAL_HOST_GPU_GROUP_WORLD
     with _LOCAL_HOST_GPU_GROUP_LOCK:
         _LOCAL_HOST_GPU_GROUP_WORLD = None
@@ -1027,7 +1085,8 @@ def clear_local_host_gpu_group_cache() -> None:
 
 
 def get_local_host_gpu_group(shm_dir: str = '/dev/shm', fallback_group=None):
-    """Return a cached intra-node NCCL subgroup for ranks sharing ``(boot_id, shm_dir.st_dev)``.
+    """Return a cached intra-node NCCL subgroup for ranks sharing ``(boot_id,
+    shm_dir.st_dev)``.
 
     Must be called collectively by all global ranks when ``torch.distributed`` is initialized
     with ``world_size > 1``. Reuses ``dist.group.WORLD`` when single-node NCCL.
@@ -1077,7 +1136,8 @@ def check_intra_node_nvlink_p2p(
     device: torch.device | str | None = None,
     shm_dir: str = '/dev/shm',
 ) -> tuple[bool, int]:
-    """Return ``(peer_p2p_ok, local_world_size)`` agreed across the intra-node host group."""
+    """Return ``(peer_p2p_ok, local_world_size)`` agreed across the intra-node
+    host group."""
     if not _gpu_peer_enabled() or not torch.cuda.is_available() or not dist.is_initialized():
         return False, 1
     if dist.get_world_size() <= 1:
@@ -1119,7 +1179,8 @@ def check_intra_node_nvlink_p2p(
 
 @dataclass
 class PeerTableHandle:
-    """Owns a symmetric-memory or CUDA-IPC peer-mapped HBM Engram shard across intra-node GPUs."""
+    """Owns a symmetric-memory or CUDA-IPC peer-mapped HBM Engram shard across
+    intra-node GPUs."""
 
     storage: torch.Tensor | None
     symm_hdl: Any
@@ -1142,10 +1203,14 @@ class PeerTableHandle:
 
     @property
     def is_ready(self) -> bool:
+        """Return whether NVLink peer weight and scale pointer tables are
+        ready."""
         return (not self._closed and self.w_ptrs is not None and self.s_ptrs is not None
                 and self.starts is not None)
 
     def barrier(self) -> None:
+        """Synchronize all ranks participating in the peer Engram table
+        handle."""
         if self._closed:
             return
         if self.symm_hdl is not None:
@@ -1160,6 +1225,7 @@ class PeerTableHandle:
             dist.barrier(group=self.peer_cpu_pg)
 
     def close(self, *, barrier: bool = False) -> None:
+        """Release symmetric peer memory allocations and pointer tables."""
         if self._closed:
             return
         finalizing = getattr(sys, 'is_finalizing', lambda: False)()
@@ -1207,7 +1273,8 @@ class PeerTableHandle:
 
 
 def _peer_vote_ok(local_ok: bool, peer_pg: Any, device: torch.device | None = None) -> bool:
-    """Collectively vote across peers with ``MIN`` all-reduce; True iff every peer succeeded."""
+    """Collectively vote across peers with ``MIN`` all-reduce; True iff every
+    peer succeeded."""
     if peer_pg is None or not dist.is_initialized():
         return bool(local_ok)
     if dist.get_world_size(group=peer_pg) <= 1:
@@ -1229,7 +1296,8 @@ def _build_peer_pointer_tensors(
     scale_offset: int,
     target_device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build power-of-2 padded ``(w_ptrs, s_ptrs, starts)`` int64 device tensors for Triton peer gather."""
+    """Build power-of-2 padded ``(w_ptrs, s_ptrs, starts)`` int64 device
+    tensors for Triton peer gather."""
     world_size = len(raw_ptrs)
     padded = 1 << max(0, (world_size - 1).bit_length())
     int64_max = torch.iinfo(torch.int64).max
@@ -1261,7 +1329,8 @@ def allocate_and_connect_peer_shard(
     rank: int,
     world_size: int,
 ) -> tuple[torch.Tensor, torch.Tensor, PeerTableHandle]:
-    """Allocate one rank's HBM Engram shard and map all intra-node peer shards over NVLink."""
+    """Allocate one rank's HBM Engram shard and map all intra-node peer shards
+    over NVLink."""
     target_device = torch.device(device)
     if target_device.type == 'cuda' and target_device.index is None:
         target_device = torch.device('cuda', torch.cuda.current_device())
@@ -1433,7 +1502,8 @@ def allocate_and_connect_peer_shard(
 
 
 def get_local_host_cpu_group(shm_dir: str = '/dev/shm', fallback_group=None):
-    """Return a cached intra-node Gloo subgroup for ranks sharing ``(boot_id, shm_dir.st_dev)``.
+    """Return a cached intra-node Gloo subgroup for ranks sharing ``(boot_id,
+    shm_dir.st_dev)``.
 
     Must be called collectively by all global ranks when ``torch.distributed`` is initialized
     with ``world_size > 1``. Returns ``fallback_group`` when distributed is uninitialized or
@@ -1478,6 +1548,8 @@ def get_local_host_cpu_group(shm_dir: str = '/dev/shm', fallback_group=None):
 
 
 def _broadcast_run_id(pg, rank: int, world_size: int) -> str:
+    """Generate and broadcast a unique run identifier across distributed
+    ranks."""
     if pg is None or world_size <= 1:
         return uuid.uuid4().hex[:12]
     obj = [uuid.uuid4().hex[:12] if rank == 0 else None]
@@ -1488,6 +1560,7 @@ def _broadcast_run_id(pg, rank: int, world_size: int) -> str:
 
 
 def _resolve_chunk_bytes(chunk_bytes: int | None) -> int:
+    """Resolve the I/O streaming chunk size in bytes from args or env."""
     if chunk_bytes is not None:
         if chunk_bytes <= 0:
             raise ValueError(f'chunk_bytes must be positive, got {chunk_bytes}')
@@ -1501,6 +1574,7 @@ def _resolve_chunk_bytes(chunk_bytes: int | None) -> int:
 
 
 def _resolve_max_workers(max_workers: int | None, runai_config: dict | None, is_s3: bool) -> int:
+    """Resolve the thread-pool worker count for streaming Engram shards."""
     if max_workers is not None:
         return max(1, int(max_workers))
     if runai_config and runai_config.get('concurrency') is not None:
@@ -1515,7 +1589,8 @@ def _make_range_tasks(
     row_bytes: int,
     chunk_bytes: int,
 ) -> list[tuple[int, int, int]]:
-    """Return ``(file_offset, rel_dst_offset, length)`` tuples covering ``[row_start, row_end)``."""
+    """Return ``(file_offset, rel_dst_offset, length)`` tuples covering
+    ``[row_start, row_end)``."""
     if row_end <= row_start or row_bytes == 0:
         return []
     aligned_chunk = max(row_bytes, (chunk_bytes // row_bytes) * row_bytes)
@@ -1540,6 +1615,8 @@ def _stream_ranges_into_cpu(
     s3_client,
     max_workers: int,
 ) -> None:
+    """Stream safetensors byte ranges concurrently into a flat CPU uint8
+    buffer."""
     if not tasks:
         return
     dst_np = dst_flat_u8.numpy()
@@ -1601,6 +1678,8 @@ def _stream_ranges_into_gpu(
     s3_client,
     max_workers: int,
 ) -> None:
+    """Stream safetensors byte ranges concurrently into a flat GPU uint8
+    buffer."""
     if not tasks:
         return
     device = dst_flat_u8.device
@@ -1665,6 +1744,8 @@ def _stream_ranges_into_gpu(
 
 
 def _validate_tensor_loc(loc: TensorLocation, name: str, expected_dtype: str, expected_shape: tuple[int, int]) -> None:
+    """Validate safetensors tensor dtype and shape against expected
+    dimensions."""
     if loc.dtype != expected_dtype:
         raise ValueError(f'Expected dtype {expected_dtype} for {name}, got {loc.dtype}')
     if loc.shape != expected_shape:
@@ -1675,6 +1756,7 @@ def _validate_tensor_loc(loc: TensorLocation, name: str, expected_dtype: str, ex
 
 
 def _check_shm_free_space(shm_dir: str, shm_name: str, total_bytes: int) -> None:
+    """Verify that the shared-memory filesystem has sufficient free space."""
     st = os.statvfs(shm_dir)
     avail_bytes = int(st.f_bavail) * int(st.f_frsize)
     if avail_bytes < total_bytes:
@@ -1697,6 +1779,8 @@ def _open_shared_shm(
     *,
     huge: bool = False,
 ) -> ShmTableHandle:
+    """Create or attach to a rank-shared POSIX shared-memory mapping with
+    HugePages."""
     shm_path = osp.join(shm_dir, shm_name)
     created = False
     unlinked = False
@@ -1795,7 +1879,8 @@ def _open_shared_shm(
 
 
 def _gather_bool_consensus(flag: bool, pg, world_size: int) -> bool:
-    """Return True iff ``flag`` is True on every rank in ``pg`` (and globally if multi-node)."""
+    """Return True iff ``flag`` is True on every rank in ``pg`` (and globally
+    if multi-node)."""
     agreed = bool(flag)
     if pg is not None and world_size > 1:
         gathered: list[bool] = [False] * world_size
@@ -1823,6 +1908,8 @@ def _collective_load_phase(pg, world_size, phase):
 
 
 def _uva_device_matches(handle: ShmTableHandle, device: torch.device | str | None) -> bool:
+    """Return whether a shared-memory handle's UVA mapping matches the
+    device."""
     if not handle.has_uva or handle._uva_device is None:
         return False
     if device is None:
@@ -1843,7 +1930,8 @@ def _check_cuda_free_memory(
     world_size: int,
     rank: int,
 ) -> None:
-    """Raise ``ValueError`` if ``required_bytes`` cannot fit in free HBM on ``target_device``."""
+    """Raise ``ValueError`` if ``required_bytes`` cannot fit in free HBM on
+    ``target_device``."""
     if target_device.type != 'cuda' or not torch.cuda.is_available():
         return
     dev_idx = target_device.index if target_device.index is not None else torch.cuda.current_device()
@@ -1873,7 +1961,8 @@ def _register_uva_with_consensus(
     rank: int,
     world_size: int,
 ) -> tuple[bool, float, float]:
-    """Coordinate UVA env consensus, fast parked-UVA rebind, or rank-serialized registration."""
+    """Coordinate UVA env consensus, fast parked-UVA rebind, or rank-serialized
+    registration."""
     local_want_uva = _cpu_uva_enabled()
     want_uva = _gather_bool_consensus(local_want_uva, pg, world_size)
     if not want_uva:
@@ -1952,7 +2041,8 @@ def load_engram_weights(
     shm_dir: str = '/dev/shm',
     s3_client=None,
 ) -> tuple[torch.Tensor, torch.Tensor, int, int, ShmTableHandle | PeerTableHandle | None]:
-    """Load Engram ``weight`` (``F8_E4M3``) and ``scale`` (``F8_E8M0``) as raw ``uint8``.
+    """Load Engram ``weight`` (``F8_E4M3``) and ``scale`` (``F8_E8M0``) as raw
+    ``uint8``.
 
     Returns:
         ``(weight_u8, scale_u8, vocab_start_idx, vocab_end_idx, handle)``

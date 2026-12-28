@@ -7,6 +7,8 @@ from collections.abc import Mapping
 from typing import Any
 
 import torch
+from lmdeploy.vl.constants import Modality
+from lmdeploy.vl.model.base import VISION_MODELS, MultimodalSpecialTokens, VisionModel
 from PIL import Image
 
 from lmdeploy.deepseek_v41_encoding import (
@@ -20,8 +22,6 @@ from lmdeploy.deepseek_v41_encoding import (
 from lmdeploy.pytorch.models.deepseek_v41.image_processor import V41ImageProcessor, _unwrap_hf_tokenizer
 from lmdeploy.pytorch.multimodal.data_type import make_multimodal_content_hash
 from lmdeploy.tokenizer import Tokenizer
-from lmdeploy.vl.constants import Modality
-from lmdeploy.vl.model.base import VISION_MODELS, MultimodalSpecialTokens, VisionModel
 
 
 @VISION_MODELS.register_module()
@@ -33,6 +33,8 @@ class DeepSeekV41VisionModel(VisionModel):
 
     @classmethod
     def match(cls, config):
+        """Return whether a HuggingFace config matches DeepSeek-V4.1 vision
+        architecture."""
         arch = config.architectures[0] if getattr(config, 'architectures', None) else None
         if arch not in cls._arch:
             return False
@@ -47,6 +49,7 @@ class DeepSeekV41VisionModel(VisionModel):
         return int(n_layers) > 0
 
     def build_preprocessor(self, trust_remote_code: bool = False):
+        """Validate backend and instantiate the V4.1 image preprocessor."""
         if self.backend not in ('', None, 'pytorch'):
             raise ValueError('DeepSeek-V4.1 image preprocessing currently supports only the PyTorch engine.')
 
@@ -71,6 +74,7 @@ class DeepSeekV41VisionModel(VisionModel):
         )
 
     def _encode_prompt(self, input_prompt: str | list[int]) -> list[int]:
+        """Encode a prompt string or token ID list using the V4.1 tokenizer."""
         if isinstance(input_prompt, str):
             hf_tok = _unwrap_hf_tokenizer(self.tokenizer)
             if isinstance(input_prompt, _Prompt):
@@ -82,7 +86,8 @@ class DeepSeekV41VisionModel(VisionModel):
 
     @staticmethod
     def _build_context_shadow(context: list[dict]) -> list[dict[str, Any]]:
-        """Build minimal shadow messages for historical context (tool-call order only, no image payloads)."""
+        """Build minimal shadow messages for historical context (tool-call
+        order only, no image payloads)."""
         shadow_context: list[dict[str, Any]] = []
         for msg in context:
             role = msg.get('role')
@@ -111,7 +116,8 @@ class DeepSeekV41VisionModel(VisionModel):
         context_shadow: list[dict[str, Any]] | None = None,
         preserve_raw_order: bool = False,
     ) -> list[Any]:
-        """Collect pre-loaded image payloads in final prompt placeholder order without deepcopying image data."""
+        """Collect pre-loaded image payloads in final prompt placeholder order
+        without deepcopying image data."""
         raw_images: list[Any] = []
 
         def _walk_blocks(blocks: list[Any]) -> list[Any]:
@@ -220,6 +226,8 @@ class DeepSeekV41VisionModel(VisionModel):
 
     @staticmethod
     def has_input_ids(messages: list[dict]) -> bool:
+        """Return whether user messages carry pre-tokenized input_ids
+        payloads."""
         user_contents = [x.get('content') for x in messages if x.get('role') == 'user']
         if len(user_contents) != 1:
             return False
@@ -237,6 +245,7 @@ class DeepSeekV41VisionModel(VisionModel):
         tools: list[object] | None = None,
         chat_template_kwargs: dict | None = None,
     ) -> str | list[int]:
+        """Format multimodal chat messages into the V4.1 prompt text."""
         if cls.has_input_ids(messages):
             return messages[0]['content'][0]['text']
         prompt = chat_template.messages2prompt(messages, tools=tools, **(chat_template_kwargs or {}))
@@ -253,6 +262,8 @@ class DeepSeekV41VisionModel(VisionModel):
         *,
         image_tokens_expanded: bool = False,
     ) -> dict[str, Any]:
+        """Preprocess images and expand image tokens for DeepSeek-V4.1
+        inference."""
         if image_tokens_expanded and (isinstance(input_prompt, str) or not input_prompt):
             raise ValueError('image_tokens_expanded requires a non-empty raw-ID prompt.')
         prompt_context_shadow = getattr(input_prompt, '_v41_context_shadow', None)

@@ -5,8 +5,6 @@ from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 
 import torch
-
-from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.disagg.backend.backend import MIGRATION_BACKENDS
 from lmdeploy.pytorch.disagg.backend.base import MigrationBackendImpl
 from lmdeploy.pytorch.disagg.conn.protocol import (
@@ -20,6 +18,8 @@ from lmdeploy.pytorch.disagg.messages import (
     MigrationExecutionBatch,
 )
 from lmdeploy.utils import get_logger
+
+from lmdeploy.pytorch.backends import get_backend
 
 from ....messages import QuantPolicy
 from ...config import CacheConfig
@@ -161,8 +161,8 @@ class CacheEngine:
     def connector_kv_caches(self) -> Mapping[str, torch.Tensor]:
         """Return physical cache-pool rows for an external KV connector.
 
-        Legacy values contain one owning-pool row. Block-only SWA values retain the leading consumer axis so
-        each owner allocation can be registered once. Both endpoints must realize the same ordered layout.
+        Legacy values contain one owning-pool row. Block-only SWA values retain the leading consumer axis so each owner
+        allocation can be registered once. Both endpoints must realize the same ordered layout.
 
         Current connector registration requires row-major block pools whose movable kernel-page axis is 1. Empty pools
         are omitted. The returned mapping is structurally read-only, and callers must not retain its temporary row views

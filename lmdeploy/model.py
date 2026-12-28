@@ -5,10 +5,10 @@ import os
 import uuid
 from typing import Literal
 
+from lmdeploy.utils import get_logger
 from mmengine import Registry
 
 from lmdeploy.archs import get_model_arch
-from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
 MODELS = Registry('model', locations=['lmdeploy.model'])
@@ -600,8 +600,9 @@ class DeepseekV4ChatTemplate(BaseChatTemplate):
         return self.messages2prompt(messages, sequence_start, **kwargs)
 
     def messages2prompt(self, messages, sequence_start=True, **kwargs):
-        from lmdeploy.deepseek_recipe_adapter import render_prompt
         from lmdeploy.deepseek_v4_encoding import encode_messages
+
+        from lmdeploy.deepseek_recipe_adapter import render_prompt
 
         if isinstance(messages, str):
             messages = [{'role': 'user', 'content': messages}]
@@ -802,7 +803,8 @@ class DeepseekV41ChatTemplate(BaseChatTemplate):
 
     @staticmethod
     def tokenize_prompt(prompt, tokenizer, add_bos=True):
-        """Tokenize an intact prompt produced by :meth:`messages2prompt` preserving control-token spans."""
+        """Tokenize an intact prompt produced by :meth:`messages2prompt`
+        preserving control-token spans."""
         from lmdeploy.deepseek_v41_encoding import tokenize_prompt
 
         return tokenize_prompt(prompt, tokenizer, add_bos=add_bos)

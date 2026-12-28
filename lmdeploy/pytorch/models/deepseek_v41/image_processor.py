@@ -33,7 +33,8 @@ IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(4)
 
 @dataclass
 class ImageInput:
-    """Single expanded image span within a tokenized prompt (matches ``meta/inference/image_processor.py``)."""
+    """Single expanded image span within a tokenized prompt (matches
+    ``meta/inference/image_processor.py``)."""
 
     start: int
     patches: torch.Tensor
@@ -43,12 +44,15 @@ class ImageInput:
 
     @property
     def num_tokens(self) -> int:
+        """Return the total number of visual tokens in this processed image
+        input."""
         return int(self.types.numel())
 
 
 @dataclass
 class ProcessedV41Image:
-    """Preprocessed image tensors, patch/LLM grid dimensions, and per-token layout."""
+    """Preprocessed image tensors, patch/LLM grid dimensions, and per-token
+    layout."""
 
     pixel_values: torch.Tensor
     n_vit_h: int
@@ -61,7 +65,8 @@ class ProcessedV41Image:
 
 
 def num_image_tokens(n_llm_h: int, n_llm_w: int) -> int:
-    """Return total LLM token count for an ``n_llm_h x n_llm_w`` aligned grid (including delimiters)."""
+    """Return total LLM token count for an ``n_llm_h x n_llm_w`` aligned grid
+    (including delimiters)."""
     return n_llm_h * (n_llm_w + 1) + 2
 
 
@@ -80,7 +85,8 @@ def solve_resize_ratio(
     downsample_ratio: int,
     max_n_token: int,
 ) -> tuple[int, int]:
-    """Largest aspect-preserving pixel size whose token grid still fits in ``max_n_token``."""
+    """Largest aspect-preserving pixel size whose token grid still fits in
+    ``max_n_token``."""
     r = height / width
     max_w_float = math.sqrt((max_n_token - 2) / r + 0.25) - 0.5
     max_h_float = max_w_float * r
@@ -105,7 +111,8 @@ def safe_resize(
     downsample_ratio: int,
     max_n_token: int,
 ) -> tuple[int, int, int, int]:
-    """Shrink the pixel size until the image costs at most ``max_n_token`` LLM tokens."""
+    """Shrink the pixel size until the image costs at most ``max_n_token`` LLM
+    tokens."""
     n_llm_h, n_llm_w = llm_grid(best_height, best_width, patch_size, downsample_ratio)
     if num_image_tokens(n_llm_h, n_llm_w) > max_n_token:
         best_height, best_width = solve_resize_ratio(height, width, patch_size, downsample_ratio, max_n_token)
@@ -115,7 +122,8 @@ def safe_resize(
 
 
 def load_image_bytes(record: Mapping[str, Any]) -> bytes:
-    """Load image bytes from raw/base64 data, an Anthropic source, URL, or path."""
+    """Load image bytes from raw/base64 data, an Anthropic source, URL, or
+    path."""
     data = record.get('data')
     if isinstance(data, (bytes, bytearray)):
         return bytes(data)
@@ -146,7 +154,8 @@ def load_image_bytes(record: Mapping[str, Any]) -> bytes:
 
 
 def open_rgb_image(image_or_record: Image.Image | bytes | bytearray | Mapping[str, Any]) -> Image.Image:
-    """Convert a PIL image, raw bytes, or image record dict into an RGB ``PIL.Image.Image``."""
+    """Convert a PIL image, raw bytes, or image record dict into an RGB
+    ``PIL.Image.Image``."""
     if isinstance(image_or_record, Image.Image):
         return image_or_record.convert('RGB')
     if isinstance(image_or_record, Mapping):
@@ -163,7 +172,8 @@ def open_rgb_image(image_or_record: Image.Image | bytes | bytearray | Mapping[st
 
 
 def plan_image_grid(width: int, height: int, args: Any) -> tuple[int, int, int, int]:
-    """Resize plan ``(n_llm_h, n_llm_w, best_height, best_width)`` for an image of size ``(width, height)``."""
+    """Resize plan ``(n_llm_h, n_llm_w, best_height, best_width)`` for an image
+    of size ``(width, height)``."""
     if width <= 0 or height <= 0:
         raise ValueError(f'Image dimensions must be positive, got ({width}, {height}).')
     cfg = V41VisionArgs.from_config(args)
@@ -194,7 +204,8 @@ def load_image(
     args: Any,
     dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[torch.Tensor, int, int, int, int]:
-    """Load and transform one image (or record) into ViT patches ``[n_vit_h * n_vit_w, 3, P, P]``."""
+    """Load and transform one image (or record) into ViT patches ``[n_vit_h *
+    n_vit_w, 3, P, P]``."""
     cfg = V41VisionArgs.from_config(args)
     p = cfg.patch_size
     image = open_rgb_image(record)
@@ -211,7 +222,8 @@ def load_image(
 
 
 def _unwrap_hf_tokenizer(tokenizer: Any) -> Any:
-    """Unwrap LMDeploy ``Tokenizer`` / ``HuggingFaceTokenizer`` wrappers to the inner HF tokenizer."""
+    """Unwrap LMDeploy ``Tokenizer`` / ``HuggingFaceTokenizer`` wrappers to the
+    inner HF tokenizer."""
     cur = tokenizer
     for _ in range(3):
         if hasattr(cur, 'convert_tokens_to_ids') or hasattr(cur, 'backend_tokenizer'):
@@ -224,7 +236,8 @@ def _unwrap_hf_tokenizer(tokenizer: Any) -> Any:
 
 
 class V41ImageProcessor:
-    """Standalone DeepSeek-V4.1 image preprocessor matching ``meta/inference/image_processor.py``."""
+    """Standalone DeepSeek-V4.1 image preprocessor matching
+    ``meta/inference/image_processor.py``."""
 
     def __init__(
         self,
@@ -257,18 +270,24 @@ class V41ImageProcessor:
 
     @classmethod
     def from_config(cls, config: Any, dtype: torch.dtype = torch.bfloat16) -> V41ImageProcessor:
+        """Construct a V41ImageProcessor instance from a HuggingFace model
+        config."""
         return cls(config=config, dtype=dtype)
 
     @property
     def image_token_id(self) -> int:
+        """Return the special token ID representing image placeholder
+        tokens."""
         return self.args.image_token_id
 
     @property
     def patch_size(self) -> int:
+        """Return the vision encoder patch size in pixels."""
         return self.args.patch_size
 
     @property
     def downsample_ratio(self) -> int:
+        """Return the spatial downsampling ratio of the vision projector."""
         return self.args.downsample_ratio
 
     def plan_grid(self, width: int, height: int) -> tuple[int, int, int, int]:
@@ -280,7 +299,8 @@ class V41ImageProcessor:
         image_or_record: Image.Image | bytes | bytearray | Mapping[str, Any],
         dtype: torch.dtype | None = None,
     ) -> ProcessedV41Image:
-        """Transform a single PIL image, raw bytes, or record dict into ``ProcessedV41Image``."""
+        """Transform a single PIL image, raw bytes, or record dict into
+        ``ProcessedV41Image``."""
         target_dtype = self.dtype if dtype is None else dtype
         patches, n_vit_h, n_vit_w, n_llm_h, n_llm_w = load_image(image_or_record, self.args, dtype=target_dtype)
         types = image_token_types(n_llm_h, n_llm_w)
@@ -340,7 +360,8 @@ class V41ImageProcessor:
         *,
         expanded: bool = False,
     ) -> tuple[list[int], list[int], list[tuple[int, int]], list[ImageInput]]:
-        """Expand single ``image_token_id`` placeholders, or validate pre-expanded spans."""
+        """Expand single ``image_token_id`` placeholders, or validate pre-
+        expanded spans."""
         image_token_id = self.image_token_id
         if expanded:
             if processed_images and not self.vision_enabled:
@@ -416,7 +437,8 @@ class V41ImageProcessor:
         images: Sequence[Any],
         tokenizer: Any = None,
     ) -> tuple[list[int], list[int], list[ImageInput] | None]:
-        """Tokenize ``prompt`` (preserving control spans for ``_Prompt``) and expand image spans."""
+        """Tokenize ``prompt`` (preserving control spans for ``_Prompt``) and
+        expand image spans."""
         from lmdeploy.deepseek_v41_encoding import IMAGE_PLACEHOLDER, _Prompt, tokenize_prompt
 
         image_token_id = self.image_token_id
@@ -457,7 +479,8 @@ def prepare_vl_inputs(
     args: Any,
     dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[list[int], list[int], list[ImageInput] | None]:
-    """Functional wrapper matching ``meta/inference/image_processor.prepare_vl_inputs``."""
+    """Functional wrapper matching
+    ``meta/inference/image_processor.prepare_vl_inputs``."""
     processor = V41ImageProcessor.from_config(args, dtype=dtype)
     return processor.prepare_vl_inputs(prompt, images, tokenizer)
 

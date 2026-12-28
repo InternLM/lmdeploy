@@ -3,9 +3,6 @@ import asyncio
 from typing import Any
 
 import PIL
-
-from lmdeploy.model import MODELS, BaseChatTemplate, HFChatTemplate
-from lmdeploy.tokenizer import Tokenizer
 from lmdeploy.utils import get_logger
 from lmdeploy.vl.constants import Modality
 from lmdeploy.vl.media.audio import AudioMediaIO
@@ -13,6 +10,9 @@ from lmdeploy.vl.media.connection import load_from_url
 from lmdeploy.vl.media.image import ImageMediaIO, apply_exif_orientation
 from lmdeploy.vl.media.time_series import TimeSeriesMediaIO
 from lmdeploy.vl.media.video import VideoMediaIO
+
+from lmdeploy.model import MODELS, BaseChatTemplate, HFChatTemplate
+from lmdeploy.tokenizer import Tokenizer
 
 logger = get_logger('lmdeploy')
 
@@ -413,7 +413,8 @@ class MultimodalProcessor:
                                      reasoning_effort: str | int | None = None,
                                      chat_template_kwargs: dict | None = None,
                                      **kwargs):
-        """Keep small strings inline and move chat rendering and encoding off the event loop."""
+        """Keep small strings inline and move chat rendering and encoding off
+        the event loop."""
         args = (prompt, do_preprocess, adapter_name, tools, reasoning_effort, chat_template_kwargs)
         if isinstance(prompt, list) or len(prompt) >= 2048 or tools or chat_template_kwargs:
             return await asyncio.to_thread(self._encode_text_prompt, *args)

@@ -18,25 +18,11 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.middleware.base import BaseHTTPMiddleware
-
 from lmdeploy._logging import configure_uvicorn_logging
-from lmdeploy.archs import get_model_arch, get_task
-from lmdeploy.messages import (
-    PytorchEngineConfig,
-    SpeculativeConfig,
-    TurbomindEngineConfig,
-)
 from lmdeploy.metrics.metrics_processor import metrics_processor
-from lmdeploy.model import ChatTemplateConfig
 from lmdeploy.serve.anthropic import create_anthropic_router
-from lmdeploy.serve.core import AsyncEngine, EngineHealthMonitor
 from lmdeploy.serve.core.exceptions import ErrorCode, RequestError
-from lmdeploy.serve.core.generation_config import (
-    resolve_default_gen_config,
-)
 from lmdeploy.serve.monitoring import monitoring_server, mount_metrics
-from lmdeploy.serve.openai.endpoints import create_openai_router
 from lmdeploy.serve.openai.responses import create_responses_router
 from lmdeploy.serve.openai.utils import get_model_list
 from lmdeploy.serve.utils.server_utils import (
@@ -46,6 +32,20 @@ from lmdeploy.serve.utils.server_utils import (
     protocol_error_response,
 )
 from lmdeploy.utils import get_logger, get_model
+from starlette.middleware.base import BaseHTTPMiddleware
+
+from lmdeploy.archs import get_model_arch, get_task
+from lmdeploy.messages import (
+    PytorchEngineConfig,
+    SpeculativeConfig,
+    TurbomindEngineConfig,
+)
+from lmdeploy.model import ChatTemplateConfig
+from lmdeploy.serve.core import AsyncEngine, EngineHealthMonitor
+from lmdeploy.serve.core.generation_config import (
+    resolve_default_gen_config,
+)
+from lmdeploy.serve.openai.endpoints import create_openai_router
 
 if TYPE_CHECKING:
     from lmdeploy.serve.managers import Session

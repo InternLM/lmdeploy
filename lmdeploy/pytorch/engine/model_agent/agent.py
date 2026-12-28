@@ -20,34 +20,41 @@ import pybase64
 import torch
 import torch.distributed as dist
 import zmq
+from lmdeploy.pytorch.backends.graph_runner import prefill_preparation_scope
+from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
+from lmdeploy.pytorch.disagg.config import EngineRole
+from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_requests
+from lmdeploy.pytorch.engine.cache_engine.plan import build_block_cache_plan
+from lmdeploy.pytorch.engine.guided_process import GuidedDecodingManager
+from lmdeploy.pytorch.memdecode import build_memdecode_agent
+from lmdeploy.pytorch.models.patch import BuildModelContext, add_adapters, build_patched_model, update_custom_module_map
+from lmdeploy.pytorch.spec_decode import build_spec_agent
+from lmdeploy.pytorch.spec_decode.packed_verification import PackedBatch
+from lmdeploy.pytorch.spec_decode.proposers.base import ProposalMethod
+from lmdeploy.pytorch.strategies.base.model_agent import ExtraInputs, ExtraOutputs, StoppingCriteria
+from lmdeploy.pytorch.utils import get_gpu_memory, monkey_patch_hf_modules_cache, wait_for_async_tasks
+from lmdeploy.utils import (
+    FlattenedTensorBucket,
+    FlattenedTensorMetadata,
+    get_logger,
+    get_runai_model_uri,
+    init_custom_process_group,
+)
 from torch.profiler import record_function
 from tqdm.auto import tqdm
 
 from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.backends import get_backend
-from lmdeploy.pytorch.backends.graph_runner import prefill_preparation_scope
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, MiscConfig, ModelConfig, SpecDecodeConfig
 from lmdeploy.pytorch.consts import GDN_REPLAY_CURSOR_CACHE_NAME
-from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
-from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.distributed import DistContext, get_dist_manager
 from lmdeploy.pytorch.engine.cache_engine import CacheEngine, StateCacheEngine
-from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_requests
-from lmdeploy.pytorch.engine.cache_engine.plan import build_block_cache_plan
 from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
-from lmdeploy.pytorch.engine.guided_process import GuidedDecodingManager
 from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, SamplingInputs, _torch_topk
 from lmdeploy.pytorch.engine.weight_update import WeightUpdateRejected
 from lmdeploy.pytorch.kv_connector import KVConnectorOutput, KVConnectorRole, build_kv_connector
-from lmdeploy.pytorch.memdecode import build_memdecode_agent
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta, step_ctx_manager
-from lmdeploy.pytorch.models.patch import BuildModelContext, add_adapters, build_patched_model, update_custom_module_map
-from lmdeploy.pytorch.spec_decode import build_spec_agent
-from lmdeploy.pytorch.spec_decode.packed_verification import PackedBatch
-from lmdeploy.pytorch.spec_decode.proposers.base import ProposalMethod
 from lmdeploy.pytorch.strategies import build_strategy_factory
-from lmdeploy.pytorch.strategies.base.model_agent import ExtraInputs, ExtraOutputs, StoppingCriteria
-from lmdeploy.pytorch.utils import get_gpu_memory, monkey_patch_hf_modules_cache, wait_for_async_tasks
 from lmdeploy.pytorch.weight_loader.model_weight_loader import (
     ModelWeightLoader,
     load_model_weights,
@@ -61,13 +68,6 @@ from lmdeploy.serve.openai.protocol import (
     UpdateWeightsFromIPCRequest,
 )
 from lmdeploy.tokenizer import Tokenizer
-from lmdeploy.utils import (
-    FlattenedTensorBucket,
-    FlattenedTensorMetadata,
-    get_logger,
-    get_runai_model_uri,
-    init_custom_process_group,
-)
 
 from .dp_utils import DistGatherScalar, DPForwardMeta, GatheredDPForwardMeta
 from .inputs_maker import build_inputs_maker
@@ -110,21 +110,24 @@ class _CheckpointReplyMonitor:
 
 
 def _should_reload_engram_on_wakeup() -> bool:
-    """Return whether level-2 wakeup should reload external weights (e.g. Engram tables)."""
+    """Return whether level-2 wakeup should reload external weights (e.g.
+    Engram tables)."""
     if getenv('LMDEPLOY_ENGRAM_RELOAD_ON_WAKEUP') is not None:
         return _envs.env_to_bool('LMDEPLOY_ENGRAM_RELOAD_ON_WAKEUP', True)
     return bool(_envs.engram_reload_on_wakeup)
 
 
 def _should_load_engram_on_empty_init() -> bool:
-    """Return whether ``empty_init=True`` startup should pre-load external weights (e.g. Engram tables)."""
+    """Return whether ``empty_init=True`` startup should pre-load external
+    weights (e.g. Engram tables)."""
     if getenv('LMDEPLOY_ENGRAM_LOAD_ON_EMPTY_INIT') is not None:
         return _envs.env_to_bool('LMDEPLOY_ENGRAM_LOAD_ON_EMPTY_INIT', True)
     return bool(_envs.engram_load_on_empty_init)
 
 
 def _has_external_weights_source(model_path: str | None, runai_uri: str | None) -> bool:
-    """Return whether ``model_path`` / ``runai_uri`` provides checkpoint shards for external weight loading."""
+    """Return whether ``model_path`` / ``runai_uri`` provides checkpoint shards
+    for external weight loading."""
     if runai_uri:
         return True
     if not model_path or not os.path.isdir(model_path):
@@ -659,7 +662,8 @@ class BaseModelAgent:
             yield
 
     def _propagate_cache_config_to_model(self) -> None:
-        """Forward active cache_config to models that inspect block limits before StepContext exists."""
+        """Forward active cache_config to models that inspect block limits
+        before StepContext exists."""
         patched = getattr(self, 'patched_model', None)
         if patched is None:
             return
@@ -1317,7 +1321,8 @@ class BaseModelAgent:
 
 
     def _commit_swa_decode(self, inputs, extra_inputs, output):
-        """Finalize the accepted target state before reading any boundary replica."""
+        """Finalize the accepted target state before reading any boundary
+        replica."""
         if inputs.is_dummy:
             return
         if not inputs.is_decoding:
@@ -2392,7 +2397,8 @@ class BaseModelAgent:
             hot.drain_events()
 
     def _abort_updated_models(self) -> None:
-        """Reset in-flight online weight-update state on target and draft models after a failure."""
+        """Reset in-flight online weight-update state on target and draft
+        models after a failure."""
         self.__dict__.pop('_deferred_engram_embeds', None)
         if not getattr(self, '_weight_update_mutated', True):
             return
@@ -2406,7 +2412,8 @@ class BaseModelAgent:
                 abort_upd()
 
     def _commit_updated_models(self) -> None:
-        """Mark the most recent finalized online weight update as globally committed."""
+        """Mark the most recent finalized online weight update as globally
+        committed."""
         patched = getattr(self, 'patched_model', None)
         model = patched.get_model() if patched is not None and hasattr(patched, 'get_model') else patched
         spec_agent = getattr(self, 'spec_agent', None)
@@ -2441,7 +2448,8 @@ class BaseModelAgent:
             raise
 
     def _has_distributed_error_vote(self) -> bool:
-        """Return whether cross-rank CPU error voting is available on this worker."""
+        """Return whether cross-rank CPU error voting is available on this
+        worker."""
         dist_cfg = getattr(self, 'dist_config', None)
         dist_ctx = getattr(self, 'dist_ctx', None)
         if (
@@ -2455,7 +2463,8 @@ class BaseModelAgent:
         return self._rl_store_versioning_enabled() or dist.is_initialized()
 
     def _unfrozen_engram_embed_names(self) -> frozenset[str]:
-        """Return the external Engram names that can enter shared table collectives."""
+        """Return the external Engram names that can enter shared table
+        collectives."""
         if os.getenv('LMDEPLOY_V41_ENGRAM_FROZEN', '1').strip().lower() in ('0', 'false', 'off', 'no'):
             patched = getattr(self, 'patched_model', None)
             model = patched.get_model() if hasattr(patched, 'get_model') else patched
@@ -2496,7 +2505,8 @@ class BaseModelAgent:
         *,
         sort_signature: bool = True,
     ) -> str | None:
-        """All ranks must agree before any rank enters the Engram process group."""
+        """All ranks must agree before any rank enters the Engram process
+        group."""
         if local_error is not None:
             signature = None
         else:
@@ -2515,7 +2525,8 @@ class BaseModelAgent:
         return None
 
     def _gather_first_rank_error(self, local_error: str | None) -> str | None:
-        """Gather per-rank errors across cpu_group before collective graph resets."""
+        """Gather per-rank errors across cpu_group before collective graph
+        resets."""
         if not self._has_distributed_error_vote():
             return local_error
         pre_dirty = getattr(self, '_pre_update_rl_store_needs_commit', False)
@@ -2570,7 +2581,8 @@ class BaseModelAgent:
         abort_on_error: bool = True,
         from_ipc: bool = False,
     ):
-        """Vote load readiness, finalize module weights uniformly, refresh graphs, and commit."""
+        """Vote load readiness, finalize module weights uniformly, refresh
+        graphs, and commit."""
         versioned = self._rl_store_versioning_enabled()
         can_vote = self._has_distributed_error_vote()
 

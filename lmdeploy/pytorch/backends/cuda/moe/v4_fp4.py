@@ -2,9 +2,10 @@
 
 
 import torch
+from lmdeploy.pytorch.backends.deepep_state import get_deepep_state
+from lmdeploy.pytorch.models.patch import get_build_model_context
 
 from lmdeploy.pytorch import envs
-from lmdeploy.pytorch.backends.deepep_state import get_deepep_state
 from lmdeploy.pytorch.backends.moe import FusedMoEV4FP4BuildSpec, FusedMoEV4FP4Impl
 from lmdeploy.pytorch.distributed import get_dist_manager
 from lmdeploy.pytorch.kernels.cuda.blocked_gemm_fp8 import quant_fp8
@@ -13,7 +14,6 @@ from lmdeploy.pytorch.kernels.cuda.moe.v4_fp4_grouped_gemm import (
     fused_moe_v4_fp4_ep_low_latency,
     fused_moe_v4_fp4_ep_normal,
 )
-from lmdeploy.pytorch.models.patch import get_build_model_context
 
 
 def _slice_local_topk(topk_ids: torch.LongTensor,
@@ -575,6 +575,7 @@ class TritonFusedMoEV4FP4EPImpl(FusedMoEV4FP4Impl):
                 gate_up_weight, gate_up_scale, down_weight, down_scale,
                 expert_list=None):
         from lmdeploy.pytorch.backends.cuda.moe.ep_utils import gather_outputs_by_attn_tp, split_inputs_by_attn_tp
+
         from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
 
         step_ctx = get_step_ctx_manager().current_context()

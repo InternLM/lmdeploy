@@ -22,7 +22,8 @@ _KERNEL_DEVICES = ['cuda'] if torch.cuda.is_available() else ['cpu']
 
 @pytest.fixture(params=_KERNEL_DEVICES)
 def kernel_device(request):
-    """Exercise the actual Triton programs on CUDA when available, else CPU interpreter."""
+    """Exercise the actual Triton programs on CUDA when available, else CPU
+    interpreter."""
     if request.param == 'cpu':
         request.getfixturevalue('cpu_interpreter')
     return request.param
@@ -47,7 +48,8 @@ def cpu_interpreter(monkeypatch):
 
 
 def _page_bytes(cache):
-    """Read the independent payload and scale partitions, excluding scale padding."""
+    """Read the independent payload and scale partitions, excluding scale
+    padding."""
     entries = cache.size(1)
     flat = cache.view(torch.uint8).reshape(cache.size(0), -1)
     payload = flat[:, :entries * 576].reshape(-1, entries, 576)
@@ -290,7 +292,8 @@ def _packed_pages(pages, entries, device='cuda'):
 @pytest.mark.parametrize('ratio', [1, 2])
 @pytest.mark.parametrize('floors', [None, [0, 67, 0]])
 def test_paged_vs_flatten_selected_keys_cpu(cpu_interpreter, monkeypatch, ratio, floors):
-    """Run both Triton layouts and compare their selected keys using FP32 attention on CPU."""
+    """Run both Triton layouts and compare their selected keys using FP32
+    attention on CPU."""
     from triton.runtime.interpreter import InterpretedFunction
 
     from lmdeploy.pytorch.kernels.cuda import v4_flatten_kv as flat
@@ -358,7 +361,8 @@ def test_paged_vs_flatten_selected_keys_cpu(cpu_interpreter, monkeypatch, ratio,
 @pytest.mark.parametrize('heads', [8, 64])
 @pytest.mark.parametrize('with_floor', [False, True])
 def test_paged_prefill_vs_flatten_cuda(monkeypatch, ratio, heads, with_floor):
-    """Cover initial, wrapped, trimmed and negative slots together on a shuffled page table."""
+    """Cover initial, wrapped, trimmed and negative slots together on a
+    shuffled page table."""
     from lmdeploy.pytorch.utils import forbid_cuda_sync
 
     if heads == 8 and not v41.is_v41_sparse_mla_cute_available(torch.device('cuda')):
@@ -416,7 +420,8 @@ def test_paged_prefill_vs_flatten_cuda(monkeypatch, ratio, heads, with_floor):
 
 @cuda
 def test_paged_prefill_static_replay_cuda(monkeypatch):
-    """A captured r1-only graph must rebuild SWA offsets, lengths and physical indices."""
+    """A captured r1-only graph must rebuild SWA offsets, lengths and physical
+    indices."""
     from lmdeploy.pytorch.models.deepseek_v41.model import _replay_meta_inputs, _static_replay_meta
 
     monkeypatch.setenv('LMDEPLOY_V41_PAGED_PREFILL_MLA', '1')
