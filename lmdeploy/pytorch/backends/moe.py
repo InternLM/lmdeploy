@@ -115,6 +115,8 @@ class FusedMoEW8A8BuildSpec(BuildSpec[FusedMoEW8A8Impl]):
     quant_dtype: torch.dtype | None
     ep_size: int
     ep_group: dist.ProcessGroup | None
+    act_func: Callable | None = None
+    output_scale: float = 1.0
 
 class FusedMoEStaticF8Impl(ABC):
     """Fused MoE static FP8 implementation."""

@@ -90,16 +90,17 @@ def hc_scale_mixes(mixes: torch.Tensor, x_fp32: torch.Tensor, eps: float) -> tor
 
 
 @tilelang.jit(pass_configs=pass_configs)
-def _hc_pre_fused_kernel(dim: int, hc: int, sinkhorn_iters: int, eps: float, norm_eps: float, splits: int = 1):
+def _hc_pre_fused_kernel(dim: int, hc: int, sinkhorn_iters: int, eps: float, norm_eps: float,
+                         splits: int = 1, split_gemm: bool = False):
     n = T.symbolic('n')
     channels = (2 + hc) * hc
 
-    mix_width = channels + int(splits > 1)
+    mix_shape = (splits * n * (channels + 1),) if split_gemm else (n, splits, channels + int(splits > 1))
 
     @T.prim_func
     def hc_pre_fused_kernel(
         x: T.Tensor[(n, hc, dim), T.bfloat16],
-        mixes: T.Tensor[(n, splits, mix_width), T.float32],
+        mixes: T.Tensor[mix_shape, T.float32],
         hc_scale: T.Tensor[(3,), T.float32],
         hc_base: T.Tensor[(channels,), T.float32],
         norm_weight: T.Tensor[(dim,), T.bfloat16],
@@ -112,14 +113,22 @@ def _hc_pre_fused_kernel(dim: int, hc: int, sinkhorn_iters: int, eps: float, nor
             if splits == 1:
                 T.copy(mixes[i, 0, :], mixes_shared)
             else:
-                # The extra column holds the squared norm of each K slice.
                 partial_sum = T.alloc_fragment(channels, 'float32')
                 energy = T.alloc_var('float32', init=0.0)
                 T.clear(partial_sum)
-                for s in T.serial(splits):
-                    energy += mixes[i, s, channels]
-                    for j in T.Parallel(channels):
-                        partial_sum[j] += mixes[i, s, j]
+                if split_gemm:
+                    # DeepGEMM writes [split, row, channel] then [split, row].
+                    # Read these directly without repacking the projection.
+                    for s in T.Unroll(splits):
+                        energy += mixes[splits * n * channels + s * n + i]
+                        for j in T.Parallel(channels):
+                            partial_sum[j] += mixes[(s * n + i) * channels + j]
+                else:
+                    # The extra column holds the squared norm of each K slice.
+                    for s in T.serial(splits):
+                        energy += mixes[i, s, channels]
+                        for j in T.Parallel(channels):
+                            partial_sum[j] += mixes[i, s, j]
                 inv_rms = T.rsqrt(energy / (hc * dim) + norm_eps)
                 for j in T.Parallel(channels):
                     mixes_shared[j] = partial_sum[j] * inv_rms

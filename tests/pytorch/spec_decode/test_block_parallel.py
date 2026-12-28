@@ -283,6 +283,7 @@ def test_host_plan_query_readiness_and_mtp_chunk_counts(
     agent.state = SimpleNamespace(is_sleeping=False)
     agent.enable_microbatch = False
     agent.spec_agent = BaseSpecModelAgent.__new__(BaseSpecModelAgent)
+    agent.spec_agent.packed_verification = None
     agent.spec_agent.method = method
     agent.spec_agent._enabled = True
     agent.spec_agent.proposer = None
@@ -356,6 +357,7 @@ def test_scoring_only_rank_participates_with_aux_hidden(
     agent._prepare_dp_v1 = prepare
     agent._async_model_forward = forward
     agent.spec_agent = BaseSpecModelAgent.__new__(BaseSpecModelAgent)
+    agent.spec_agent.packed_verification = None
     agent.spec_agent.method = 'dflash'
     agent.spec_agent.proposer = None
     agent.spec_agent.async_model_forward = draft
@@ -396,6 +398,7 @@ def test_low_capacity_block_query_warmup(monkeypatch, method, explicit):
                         num_cpu_blocks=0, num_gpu_blocks=public.num_gpu_blocks)
     executor.dist_config = DistConfig(dp=2, tp=2)
     executor.specdecode_config = SimpleNamespace(
+        enable_adaptive_verification=False,
         method=method, num_speculative_tokens=3, dspark=SimpleNamespace(draft_query_len=3),
         cache_config=draft, mask_token_id=9)
     executor._sync_spec_cache_block_size()

@@ -52,6 +52,8 @@ class CacheCheckpointInputs:
     hot_swa_seed_plan: tuple[tuple[int, int, int], ...] = ()
     hot_swa_commit_plan: tuple[tuple[int, int], ...] = ()
     hot_swa_write_slots: tuple[int, ...] = ()
+    # Per-dispatch Decode KV ownership, independent of Store and SSM saves.
+    pd_forward_id: int | None = None
 
     def __post_init__(self):
         if self.ssm_checkpoint_steps is not None:
@@ -107,6 +109,7 @@ class CacheCheckpointInputs:
             hot_swa_seed_plan=self.hot_swa_seed_plan,
             hot_swa_commit_plan=self.hot_swa_commit_plan,
             hot_swa_write_slots=self.hot_swa_write_slots,
+            pd_forward_id=self.pd_forward_id,
         )
 
     def record_stream(self, stream: torch.cuda.Stream) -> None:
