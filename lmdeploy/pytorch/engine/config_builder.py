@@ -109,6 +109,7 @@ class ConfigBuilder:
     def build_cache_config(engine_config: PytorchEngineConfig):
         """Build cache config."""
         cache_config = CacheConfig(
+            max_session_len=engine_config.session_len,
             max_batches=engine_config.max_batch_size,
             block_size=engine_config.block_size,
             kernel_block_size=engine_config.kernel_block_size,
@@ -122,6 +123,7 @@ class ConfigBuilder:
             prefix_cache_state_budget=engine_config.prefix_cache_state_budget,
             prefix_cache_decode_state_interval=engine_config.prefix_cache_decode_state_interval,
             prefix_cache_decode_save_first=engine_config.prefix_cache_decode_save_first,
+            prefix_cache_decode_store_last_only=engine_config.prefix_cache_decode_store_last_only,
             prefill_save_alignment=engine_config.prefill_save_alignment,
             prefill_save_last_only=engine_config.prefill_save_last_only,
             mooncake_state_save_slots=engine_config.mooncake_state_save_slots,

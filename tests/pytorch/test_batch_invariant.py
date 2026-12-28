@@ -454,13 +454,23 @@ def test_kpool_target_rejected_only_for_bi(tmp_path, bi):
 
 @pytest.mark.parametrize('role', ['kv_consumer', 'kv_producer', 'kv_both'])
 @pytest.mark.parametrize('mode', ['off', 'flag'])
-def test_mooncake_store_requires_bi_off_before_io(monkeypatch, mode, role):
-    from lmdeploy.pytorch.backends.cuda import batch_invariant as policy
-    from lmdeploy.pytorch.engine import config_builder as mod
+def test_mooncake_store_preserves_bi_policy(mode, role):
+    """Real CUDA policy initialization is irreversible within the test
+    process."""
+    import subprocess
+    import sys
 
-    monkeypatch.setattr(policy, '_cuda_engine_mode', None)  # independent engine mode per case
-    cfg = PytorchEngineConfig(max_batch_size=4, enable_batch_invariant=mode == 'flag',
-                              kv_transfer_config={'kv_connector': 'MooncakeStoreConnector', 'kv_role': role})
-    updated = mod.ConfigBuilder.update_engine_config(cfg)
-    assert updated.kv_transfer_config.kv_role == role
-    assert updated.enable_batch_invariant == (mode == 'flag')
+    subprocess.run([sys.executable, '-c', """
+import sys
+from lmdeploy.messages import PytorchEngineConfig
+from lmdeploy.pytorch.backends.cuda import batch_invariant as policy
+from lmdeploy.pytorch.engine import config_builder as mod
+
+mode, role = sys.argv[1:]
+cfg = PytorchEngineConfig(max_batch_size=4, enable_batch_invariant=mode == 'flag',
+                          kv_transfer_config={'kv_connector': 'MooncakeStoreConnector', 'kv_role': role})
+updated = mod.ConfigBuilder.update_engine_config(cfg)
+assert updated.kv_transfer_config.kv_role == role
+assert updated.enable_batch_invariant == (mode == 'flag')
+assert policy.is_batch_invariant_policy_enabled() == (mode == 'flag')
+""", mode, role], check=True)

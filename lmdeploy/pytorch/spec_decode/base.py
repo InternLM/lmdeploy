@@ -44,6 +44,7 @@ class BaseSpecModelAgent:
         dist_ctx: DistContext,
         device: str = 'cuda',
     ):
+        self.packed_verification = None
         self._enabled = specdecode_config is not None
         self.specdecode_config = specdecode_config
         self.num_spec_tokens = specdecode_config.num_speculative_tokens if specdecode_config is not None else 0
@@ -85,6 +86,7 @@ class BaseSpecModelAgent:
             return weights, []
 
         method = self.method
+        draft_names = ()
         if method == 'qwen3_5_mtp':
             draft_prefixes = ('mtp.', )
         elif method == 'deepseek_mtp':
@@ -95,6 +97,7 @@ class BaseSpecModelAgent:
             config = getattr(self.model_config, 'llm_config', None)
             if config is None:
                 config = self.model_config.hf_config
+            draft_names = getattr(self.model_config, 'draft_weight_names', ())
             start = config.num_hidden_layers
             count = getattr(config, 'num_nextn_predict_layers', 1)
             # GLM-5.3 checkpoints wrap the language model in a multimodal model.
@@ -106,7 +109,7 @@ class BaseSpecModelAgent:
 
         main, draft = [], []
         for name, weight in weights:
-            destination = draft if name.startswith(draft_prefixes) else main
+            destination = draft if name in draft_names or name.startswith(draft_prefixes) else main
             destination.append((name, weight))
         return main, draft
 

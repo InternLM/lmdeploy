@@ -110,10 +110,9 @@ def linear_w8a8_static(
     quant_bias: Optional[Tensor],
 ) -> Tensor:
     """ModelSlim static per-tensor activation / per-channel weight W8A8."""
-    out_dtype = torch.bfloat16 if out_dtype == torch.float16 else out_dtype
     input_size = hidden_states.shape[-1]
-    reciprocal_scale = input_scale.reciprocal().reshape(-1).expand(input_size)
-    offset = input_offset.to(input_scale.dtype).reshape(-1).expand(input_size)
+    reciprocal_scale = input_scale.reciprocal().to(hidden_states.dtype).reshape(-1).expand(input_size)
+    offset = input_offset.to(hidden_states.dtype).reshape(-1).expand(input_size)
     quantized = torch.ops.npu.npu_quantize(
         hidden_states,
         reciprocal_scale,
@@ -732,6 +731,7 @@ def fused_moe(
     renormalize: bool,
     moe_metadata: MoeMetadata,
     chunked_moe_layout=None,
+    act_func=None,
 ) -> Tensor:
     topk_ids = topk_ids.to(torch.int32)
     (
@@ -766,6 +766,7 @@ def fused_moe(
             moe_metadata.moe_group_name,
             x_active_mask,
             chunked_moe_layout,
+            act_func=act_func,
         )
     elif moe_metadata.moe_comm_type == MoECommType.ALLTOALL:
         moe_output = moe.fused_moe_all2all(
@@ -780,6 +781,7 @@ def fused_moe(
             moe_metadata.ep_group,
             moe_metadata.expert_ids_per_ep_rank,
             chunked_moe_layout,
+            act_func=act_func,
         )
     # TODO: fused_moe_allgather
     else:
@@ -792,6 +794,7 @@ def fused_moe(
             topk,
             renormalize,
             chunked_moe_layout,
+            act_func=act_func,
         )
 
     moe_output = moe.moe_finalize(
@@ -817,6 +820,7 @@ def fused_moe_w8a8(
     topk: int,
     renormalize: bool,
     moe_metadata: MoeMetadata,
+    act_func=None,
 ) -> Tensor:
     """Dynamic W8A8 MoE using only public torch_npu operators."""
     topk_ids = topk_ids.to(torch.int32)
@@ -854,6 +858,7 @@ def fused_moe_w8a8(
             None,
             gate_up_scales,
             down_scales,
+            act_func=act_func,
         )
     elif moe_metadata.moe_comm_type == MoECommType.ALLTOALL:
         moe_output = moe.fused_moe_all2all(
@@ -870,6 +875,7 @@ def fused_moe_w8a8(
             None,
             gate_up_scales,
             down_scales,
+            act_func=act_func,
         )
     else:
         moe_output = moe.fused_moe_naive(
@@ -883,6 +889,7 @@ def fused_moe_w8a8(
             None,
             gate_up_scales,
             down_scales,
+            act_func=act_func,
         )
 
     return moe.moe_finalize(

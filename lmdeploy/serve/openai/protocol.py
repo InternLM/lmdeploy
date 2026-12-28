@@ -176,8 +176,11 @@ class ChatCompletionRequest(BaseModel):
     temperature: float | None = None
     top_p: float | None = None
     tools: list[Tool] | None = Field(default=None, examples=[None])
-    tool_choice: ToolChoice | AllowedToolChoice | Literal[
-        'auto', 'required', 'none'] = Field(default='auto', examples=['none'])
+    tool_choice: ToolChoice | AllowedToolChoice | Literal['auto', 'required', 'none'] = Field(
+        default_factory=lambda data: 'auto' if data.get('tools') else 'none',
+        examples=['none'],
+        description='Defaults to auto when tools are present, otherwise none.',
+    )
     parallel_tool_calls: bool | None = True
     logprobs: bool | None = False
     top_logprobs: int | None = None

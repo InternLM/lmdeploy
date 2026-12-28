@@ -275,6 +275,11 @@ class ModelInputs:
 
     # Host row indices kept for subsequent decoding (None = all).
     prefill_decode_rows: tuple[int, ...] | None = None
+    # Each packed AV query is a one-token causal attention row. Keep the
+    # original request boundaries for recurrent states and raw KPool writes.
+    packed_q_lengths: torch.Tensor | None = None
+    # Shared physical capacities (request state rows, packed target queries).
+    packed_graph_shape: tuple[int, int] | None = None
 
     def __post_init__(self):
         ids = self.ssm_source_state_ids
@@ -429,6 +434,9 @@ class StepContext:
     # Full-graph device scalar: zero for dummy DP steps, otherwise the
     # unpadded token count. Its address stays fixed while replay values change.
     moe_valid_token_count: torch.Tensor | None = None
+    packed_q_lengths: torch.Tensor | None = None
+    # Shared physical capacities (request state rows, packed target queries).
+    packed_graph_shape: tuple[int, int] | None = None
 
     @classmethod
     def new(
@@ -497,6 +505,8 @@ class StepContext:
             ssm_state_meta=inputs.ssm_state_meta,
             ssm_prefill_meta=inputs.ssm_prefill_meta,
             ssm_recompute_lengths=inputs.ssm_recompute_lengths,
+            packed_q_lengths=inputs.packed_q_lengths,
+            packed_graph_shape=inputs.packed_graph_shape,
             target_hidden_states=inputs.target_hidden_states,
             target_inputs_embeds=inputs.target_inputs_embeds,
             mrope_position_ids=inputs.mrope_pos_ids,

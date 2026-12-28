@@ -9,11 +9,15 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import torch
 
+from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig
 from lmdeploy.pytorch.disagg.config import EngineRole
-from lmdeploy.pytorch.engine.engine_loop import EngineLoop
+from lmdeploy.pytorch.engine.engine_loop import EngineLoop, EngineLoopConfig
 from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync
 from lmdeploy.pytorch.engine.model_agent import BatchedOutputs
-from lmdeploy.pytorch.messages import MessageStatus
+from lmdeploy.pytorch.messages import MessageStatus, SequenceMeta
+from lmdeploy.pytorch.paging import Scheduler
+from lmdeploy.pytorch.strategies.ar.engine import AREngineStrategy
+from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
 from lmdeploy.pytorch.trace import PrefillTrace, begin_prefill
 
 
@@ -22,8 +26,19 @@ from lmdeploy.pytorch.trace import PrefillTrace, begin_prefill
 def test_prefill_summary_stays_on_host_and_completes_before_response(monkeypatch, enabled, role):
     monkeypatch.setattr('lmdeploy.pytorch.engine.inputs_maker.TRACE_ENABLED', enabled)
     state = PrefillTrace() if enabled else None
-    seq = NS(input_start_pos=0, input_end_pos=96, cached_tokens=16, prefill_trace=state,
-             pd_prompt_tokens=None, preserve_cache=True, _seq_meta=NS(enable_batch_invariant=True))
+    cache = CacheConfig(max_batches=1, block_size=16, num_cpu_blocks=0, num_gpu_blocks=16,
+                        role=role, enable_batch_invariant=True)
+    config = SchedulerConfig(max_batches=1, max_session_len=256)
+    meta = SequenceMeta(16, strategy=ARSequenceStrategy(), enable_batch_invariant=True)
+    scheduler = Scheduler(config, cache, meta)
+    seq = scheduler.add_session(1).add_sequence([1] * 96, preserve_cache=True)
+    scheduled = scheduler.schedule(is_prefill=True)
+    assert scheduled.running == [seq]
+    seq.state.activate()
+    assert scheduler.num_running() == 1
+    seq.cached_tokens = 16
+    seq.prefill_trace = state
+    assert seq._seq_meta.enable_batch_invariant and seq.preserve_cache
     inputs = NS(seq_length=torch.tensor([80]), history_lengths=torch.tensor([16]),
                 is_decoding=False, is_chunk=False, is_last_chunk=False, is_dummy=False, ssm_prefill_meta=None)
     sent = []
@@ -45,8 +60,8 @@ def test_prefill_summary_stays_on_host_and_completes_before_response(monkeypatch
 
     loop = EngineLoop.__new__(EngineLoop)
     loop.config = NS(role=role)
-    loop.scheduler = NS(num_running=lambda: 1)
-    loop.inputs_maker = NS(update_running_seqs=lambda *args: None)
+    loop.scheduler = scheduler
+    loop.inputs_maker = NS(update_running_seqs=lambda *args: None, engine_strategy=AREngineStrategy(config, cache))
     loop.state_checkpoints = Mock()
     loop._prefetch_next_inputs = AsyncMock(return_value=(None, None))
     loop.executor = NS(get_output_async=AsyncMock(
@@ -80,8 +95,12 @@ def test_failed_dispatch_does_not_claim_completed_prefill(monkeypatch, error):
     maker.executor = NS(forward_async=AsyncMock(side_effect=error('executor unavailable')))
     maker.do_prefill = lambda: True
     maker._make_forward_inputs = lambda *args: dict(running=[seq], inputs=inputs, delta=None, cache_inputs=None)
-    with pytest.raises(error, match='executor unavailable'):
-        asyncio.run(maker.send_next_inputs())
+
+    async def dispatch():
+        with pytest.raises(error, match='executor unavailable'):
+            await maker.send_next_inputs()
+
+    asyncio.run(dispatch())
     assert state.summary is None
     assert state.chunks == 0
     assert state.pending == 0
@@ -101,7 +120,7 @@ def test_prefill_accounting_settles_without_generated_tokens(monkeypatch, mode):
     loop.config = NS(role=EngineRole.Hybrid)
     loop.inputs_maker = NS(update_running_seqs=lambda *args: None)
     loop.state_checkpoints = Mock()
-    loop.scheduler = NS(update_connector_output=lambda output: None)
+    loop.scheduler = NS(update_connector_output=lambda output: None, cache_config=CacheConfig(1, 16, 0, 16))
     loop._prefetch_next_inputs = AsyncMock(return_value=(None, None))
     loop.executor = NS(get_output_async=AsyncMock(return_value=BatchedOutputs(next_token_ids=None, stopped=None)))
     prefetched = None
@@ -144,9 +163,9 @@ def test_prefetched_decode_preemption_keeps_accounting_until_output_accepted(mon
     native = BatchedOutputs(next_token_ids=torch.tensor([1]), stopped=torch.tensor([False]),
                             new_token_timestamp=10)
     loop = EngineLoop.__new__(EngineLoop)
-    loop.config = NS(role=EngineRole.Hybrid, num_speculative_tokens=3, enable_metrics=False)
+    loop.config = EngineLoopConfig(role=EngineRole.Hybrid, num_speculative_tokens=3)
     loop.seq_strategy = NS(update_running=lambda **kwargs: None)
-    loop.scheduler = NS(update_connector_output=lambda output: None,
+    loop.scheduler = NS(update_connector_output=lambda output: None, cache_config=CacheConfig(1, 16, 0, 16),
                         cache_routed_experts=lambda seqs: None,
                         release_completed_prefill_reservations=lambda seqs: None)
     loop.inputs_maker = NS(update_running_seqs=lambda *args: None)
@@ -208,7 +227,7 @@ def test_native_output_retains_summary_until_api_read(monkeypatch, enabled, term
             seq.status = MessageStatus.STOPPED
 
     loop = EngineLoop.__new__(EngineLoop)
-    loop.config = NS(num_speculative_tokens=None)
+    loop.config = EngineLoopConfig(role=EngineRole.Hybrid)
     loop.seq_strategy = NS(update_running=update_running)
     loop.scheduler = NS(cache_routed_experts=lambda seqs: None)
     native_output = BatchedOutputs(next_token_ids=torch.tensor([1]), stopped=torch.tensor([terminal]),

@@ -22,20 +22,37 @@ class AscendGatedDeltaMeta(GatedDeltaMeta):
         conv_kernel_size: int,
         state_ids: torch.Tensor,
         attn_metadata: Any,
+        use_kda: bool = False,
     ) -> None:
         super().__init__(num_tokens, conv_kernel_size, state_ids, attn_metadata)
         self.max_q_seq_len = attn_metadata.max_q_seqlen
+        self.cu_seqlens_q_cpu = getattr(attn_metadata, 'cu_seqlens_q_cpu', None)
         self.is_multi_token_decoding = attn_metadata.is_multi_token_decoding
         self.has_initial_state = attn_metadata.has_initial_state
         self.spec_conv_offsets = getattr(attn_metadata, 'spec_conv_offsets', None)
         self.spec_state_offsets = getattr(attn_metadata, 'spec_state_offsets', None)
         self.cache_seqlens = getattr(attn_metadata, 'cache_seqlens', None)
-        self.state_ids = state_ids.clamp(0)
+        self.state_ids = state_ids if use_kda else state_ids.clamp_min(0)
         self.conv_state_indices = self.state_ids.to(torch.int32)
+        if use_kda and (self.is_decoding or self.is_multi_token_decoding):
+            self._prepare_kda_decode(state_ids, attn_metadata.kv_seqlens)
+
+    def _prepare_kda_decode(self, state_ids, kv_seqlens):
+        """Exclude trailing padding and warmup dummies from the AscendC
+        sequence lengths."""
+        valid = (kv_seqlens > 0) & (state_ids >= 0)
+        self.state_ids = state_ids.masked_fill(~valid, -1)
+        self.conv_state_indices = self.state_ids.int()
+        self.cache_seqlens = (kv_seqlens - self.q_seqlens).clamp_min(0).int()
+        total = self.q_seqlens.masked_fill(~valid, 0).sum(dtype=self.cu_seqlens.dtype)
+        self.cu_seqlens = torch.minimum(self.cu_seqlens, total)
 
 
 class AscendGatedDeltaMetaImpl(GatedDeltaMetaImpl):
     """Build Ascend-specific GDN metadata without backend monkey patching."""
+
+    def __init__(self, *, use_kda: bool = False):
+        self.use_kda = use_kda
 
     def forward(
         self,
@@ -44,7 +61,7 @@ class AscendGatedDeltaMetaImpl(GatedDeltaMetaImpl):
         state_ids: torch.Tensor,
         attn_metadata: Any,
     ) -> GatedDeltaMeta:
-        return AscendGatedDeltaMeta(num_tokens, conv_kernel_size, state_ids, attn_metadata)
+        return AscendGatedDeltaMeta(num_tokens, conv_kernel_size, state_ids, attn_metadata, self.use_kda)
 
 
 class AscendGatedDeltaRuleImpl(GatedDeltaRuleImpl):

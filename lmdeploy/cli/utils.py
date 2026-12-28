@@ -99,9 +99,12 @@ def get_speculative_config(args):
             model=args.speculative_draft_model,
             num_speculative_tokens=args.speculative_num_draft_tokens,
             dflash_block_size=dflash_block_size,
+            enable_adaptive_verification=getattr(args, 'enable_adaptive_verification', False),
         )
     elif dflash_block_size is not None:
         raise ValueError('--speculative-dflash-block-size requires --speculative-algorithm dflash.')
+    elif getattr(args, 'enable_adaptive_verification', False):
+        raise ValueError('--enable-adaptive-verification requires --speculative-algorithm dflash.')
     return speculative_config
 
 
@@ -646,6 +649,15 @@ class ArgumentHelper:
                                    'Disabled by default. Only used by the PyTorch engine.')
 
     @staticmethod
+    def prefix_cache_decode_store_last_only(parser):
+        """Defer decode publication to Mooncake Store until completion."""
+        return parser.add_argument('--prefix-cache-decode-store-last-only',
+                                   action='store_true',
+                                   help='Keep first and periodic decode checkpoints in the local prefix cache. '
+                                   'On normal completion, try to save the latest checkpoint and matching KV '
+                                   'blocks through that boundary to Mooncake Store. Requires the compact state layout.')
+
+    @staticmethod
     def prefill_save_alignment(parser):
         """Add the shared prefill state-checkpoint alignment."""
         return parser.add_argument('--prefill-save-alignment',
@@ -928,6 +940,9 @@ class ArgumentHelper:
                                 type=int,
                                 default=1,
                                 help='The number of speculative tokens to generate per step')
+
+        spec_group.add_argument('--enable-adaptive-verification', action='store_true',
+                                help='Verify a per-request prefix of each fixed DFlash2 proposal on Sage2.1-Flash.')
 
         spec_group.add_argument(
             '--speculative-dflash-block-size',

@@ -3,14 +3,18 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import numpy as np
 
-from lmdeploy.pytorch.prefix_cache_state import PrefixCacheExtraIdentity
+from lmdeploy.pytorch.prefix_cache_state import PrefixCacheExtraIdentity, StorePrefix
 
 if TYPE_CHECKING:
+    from weakref import ReferenceType
+
+    from lmdeploy.pytorch.messages import SchedulerSequence
+
     from ..compact_state import StateReference
     from .checkpoint import StateCheckpointMatchData
 
@@ -36,6 +40,17 @@ class NodeStateCheckpoint:
     last_access_time: float = 0.0
     # Unified mode owns a physical immutable unit, not a reusable snapshot slot.
     state_reference: StateReference | None = None
+    # A final Store save can use the immutable trie path from this block
+    # through the checkpoint. None means ineligible or already submitted.
+    deferred_start_block: int | None = None
+    # A local hit alone says nothing about whether its FA prefix was sent.
+    store_prefix: StorePrefix = StorePrefix()
+    # Only a copied decode snapshot is disposable on advancement. This is
+    # an eviction hint, never an I/O hold or a list of dependent requests.
+    decode_producer: ReferenceType[SchedulerSequence] | None = field(default=None, repr=False, compare=False)
+    # A trie node and a physical slot may both be recycled. This token
+    # identifies one publication without retaining its data after eviction.
+    generation: object = field(default_factory=object, init=False, repr=False, compare=False)
 
 
 class Node:

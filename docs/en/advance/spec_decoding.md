@@ -6,7 +6,12 @@ Speculative decoding is an optimization technique that introcude a lightweight d
 This is an experimental feature in lmdeploy.
 :::
 
-On the PyTorch CUDA backend, `GenerationConfig.random_seed` (or `seed` in the OpenAI API) controls draft acceptance, rejected-token recovery, and bonus-token sampling. Random numbers are tied to each request's seed and token position, independently of other requests. Repeating the same seed reproduces sampling when logits and draft tokens are identical; changes in batching, hardware, or model computation can still change the output. Enabling speculative decoding does not guarantee the same token sequence as ordinary autoregressive decoding with the same seed.
+On the PyTorch CUDA backend, `GenerationConfig.random_seed` (or `seed` in the OpenAI API)
+controls draft acceptance, rejected-token recovery, and bonus-token sampling. With the same
+seed, request stream, token positions, logits, draft tokens and verification lengths, sampling
+is reproducible. Changes in batching, hardware or model computation may affect the output.
+Speculative decoding can produce a different sequence from ordinary autoregressive decoding
+with the same seed.
 
 For input scoring (`logprob_start_len >= 0`), run without speculative decoding.
 
@@ -239,6 +244,60 @@ Choose the matching target/draft pair; the two GLM-5.3 variants are not intercha
 | ----------------------- | ------------------------------ | ------------------------------ | -------------------------------------------- |
 | `zai-org/GLM-5.3`       | `incoai/GLM-5.3-DFlash2`       | TP; no DP/EP                   | Not supported                                |
 | `zai-org/GLM-5.3-Flash` | `incoai/GLM-5.3-Flash-DFlash2` | TP, DP2/EP4/TP2 or DP4/EP4/TP1 | Local and Mooncake Store prefill checkpoints |
+
+#### Sage2.1-Flash with DFlash2
+
+Adaptive verification (AV) is off by default. Each decoding step, DFlash2 proposes K draft
+tokens per request. The target verifies the current token and the first 0 to K draft tokens
+based on estimated acceptance probabilities and execution costs.
+
+This eight-GPU example assumes a running LMDeploy proxy on port 8800. Use the inference
+directory containing the DFlash2 config and weights. A block size of 8 gives K=7.
+Omit `--enable-adaptive-verification` to use fixed K.
+
+For DP8 × TP1 + EP8, replace `--dp 4 --tp 2 --ep 8` with `--dp 8 --tp 1 --ep 8`.
+In a mixed prefill/decode step, AV uses separate draft and target timings for the
+global prefill execution mode. Target timings include the output projection.
+On DP8 × TP1 + EP8, decoding replicas can verify all eligible prefixes when one
+prefill is at least as large as their combined full blocks.
+
+AV assigns fresh random streams to sampling requests throughout the engine's
+lifetime. Ending every session releases request mappings but does not recycle
+stream IDs, because the online estimator retains feedback from earlier draws.
+Repeating a seed therefore does not reset the request's random stream.
+Reproducing a sample also requires the same stream assignment, token offsets
+and verified prefix lengths. The online estimator and timing measurements can
+change those lengths even after previous sessions end. At a prefix boundary,
+the target draws a fresh bonus token where a longer prefix would test a draft
+token. Both follow the target distribution but can produce different tokens.
+
+```shell
+lmdeploy serve api_server /path/to/Sage2.1-Flash \
+  --backend pytorch --dp 4 --tp 2 --ep 8 \
+  --distributed-executor-backend ray --proxy-url http://127.0.0.1:8800 \
+  --speculative-algorithm dflash --speculative-draft-model /path/to/DFlash2 \
+  --speculative-dflash-block-size 8 --enable-adaptive-verification
+```
+
+Use the same speculative decoding settings in Python with the following configuration.
+
+```python
+from lmdeploy.messages import SpeculativeConfig
+
+speculative_config = SpeculativeConfig(
+    method='dflash',
+    model='/path/to/DFlash2',
+    dflash_block_size=8,
+    enable_adaptive_verification=True,
+)
+```
+
+AV requires CUDA, warmup, a `glm5_next` target with Gated Delta and an indexed state cache,
+and a `DFlash2DraftModel`. Use `DCP=1` and equal MLP and attention TP sizes.
+For standalone TP, omit `mlp_tp_size` and `attn_tp_size` or set both to `tp`.
+DP/EP also requires `moe_tp_size == 1`. AV supports CUDA Graph replay and
+local prefix reuse for prefill checkpoints only. KV transfer, including Mooncake Store,
+microbatch overlap, ReplaySSM and routed-expert output are unsupported.
 
 #### GLM-5.3
 

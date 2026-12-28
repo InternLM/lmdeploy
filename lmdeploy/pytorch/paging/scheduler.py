@@ -47,6 +47,8 @@ if TYPE_CHECKING:
 
     from .block_trie.checkpoint_lifecycle import StateCheckpointLifecycle
 
+logger = get_logger('lmdeploy')
+
 MapType = dict[int, int]
 SeqList = list[SchedulerSequence]
 
@@ -162,6 +164,7 @@ class Scheduler:
         self.block_trie = BlockTrie(allocator=self.block_manager.allocator,
                                    block_size=scheduler_block_size,
                                    enabled=self.cache_config.enable_prefix_caching,
+                                   preserve_writable_blocks=bool(cache_config.num_store_state_caches),
                                    checkpoint_state_manager=checkpoint_state_manager)
         self.sequence_lifecycle = SequenceLifecycle(
             seq_manager=self.seq_manager,
@@ -222,7 +225,8 @@ class Scheduler:
         self._num_failed_kv_saves = 0
         self.decode_checkpoints = DecodeCheckpointCoordinator(
             block_manager=self.block_manager, block_trie=self.block_trie, state_manager=self.state_manager,
-            connector=kv_connector, save_coordinator=self.kv_save_coordinator)
+            connector=kv_connector, save_coordinator=self.kv_save_coordinator,
+            store_last_only=cache_config.defer_decode_store_save)
 
         self.pd_coordinator = PDCoordinator(self.block_manager, self.state_manager)
         self.scheduler_tick = 0
@@ -613,11 +617,23 @@ class Scheduler:
                     reversed(self.hanging),
                     reversed(migration_waiting),
                 ))
-            if not self.eviction_helper.try_make_capacity_for(
-                seq,
-                evictable,
-                prealloc_size,
-            ):
+            # A receive can fit the idle KV space yet starve the very
+            # next growth of an active decode. Preempting it would force
+            # the Decode worker to prefill its history again. Check room
+            # for one growth per row, without assigning it to the transfer.
+            active = occupied + len(migration_ready)
+            if handoff is not None and self.cache_config.role == EngineRole.Decode:
+                capacity_tokens = prealloc_size
+                if active:
+                    width = len(handoff.draft_token_ids) + 1
+                    growth = max(2, self.scheduler_config.prefill_interval) * width
+                    block = self.cache_config.block_size * self.cache_config.dcp
+                    capacity_tokens += (active + 1) * ((growth + block - 1) // block) * block
+                admitted = self.eviction_helper.try_make_capacity_for(
+                    seq, evictable, capacity_tokens, require_all_blocks=True)
+            else:
+                admitted = self.eviction_helper.try_make_capacity_for(seq, evictable, prealloc_size)
+            if not admitted:
                 if prefix_match is not None:
                     prefix_match.rollback('migration capacity admission failed')
                 break
@@ -725,6 +741,11 @@ class Scheduler:
                 self.block_trie.allocate(seq)
                 continue
 
+            if self.cache_config.role == EngineRole.Decode:
+                logger.warning('Decode KV growth failed, returning session %s to prefill '
+                               '(allocated_blocks=%d, free_blocks=%d, prealloc_tokens=%d).',
+                               seq.session_id, seq.num_blocks, self.block_manager.get_num_free_gpu_blocks(),
+                               prealloc_size)
             self.preempt_seqs((seq, ))
             valid_mask[idx] = False
         return valid_mask
@@ -886,6 +907,7 @@ class Scheduler:
         # sequence removal closes banks, but their physical I/O holds survive
         # until connector retirement; only then may compact host reset run.
         self.kv_load_coordinator.finish_deferred_loads_after_worker_drain()
+        self.sequence_lifecycle.drain_pd_forwards()
         self.decode_checkpoints.clear()
         if isinstance(self.state_manager, SSMStateManager):
             if self.sessions:

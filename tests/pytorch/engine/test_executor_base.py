@@ -5,9 +5,9 @@ import pytest
 import torch
 
 from lmdeploy.messages import KVTransferConfig, PytorchEngineConfig, QuantPolicy
-from lmdeploy.pytorch.config import CacheConfig, DistConfig, SpecDecodeConfig, StateCacheSpec
+from lmdeploy.pytorch.config import CacheConfig, DistConfig, SpecDecodeConfig, SSMStateCapacity, StateCacheSpec
 from lmdeploy.pytorch.configurations.deepseek_v4 import update_cache_config as update_deepseek_v4_cache_config
-from lmdeploy.pytorch.disagg.config import EngineRole
+from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.engine.cache_engine import StateCacheEngine
 from lmdeploy.pytorch.engine.config_builder import ConfigBuilder
 from lmdeploy.pytorch.engine.executor import _finalize_sparse_mla_cache_policy
@@ -54,6 +54,16 @@ def test_spec_config_selects_exact_mtp_cache_identity(monkeypatch, local_cache, 
     paging.shutdown()
 
 
+@pytest.mark.parametrize('config', [PytorchEngineConfig, CacheConfig])
+def test_decode_store_last_only_preserves_positional_config(config):
+    from inspect import Parameter, signature
+
+    params = signature(config).parameters
+    assert params['prefix_cache_decode_store_last_only'].kind is Parameter.KEYWORD_ONLY
+    positional = [name for name, param in params.items() if param.kind is Parameter.POSITIONAL_OR_KEYWORD]
+    assert positional[positional.index('prefill_save_alignment') - 1] == 'prefix_cache_decode_save_first'
+
+
 @pytest.mark.parametrize('slots', [1, 8, 16])
 def test_mooncake_state_budget_is_deployable_and_excluded_from_runtime(slots):
     from argparse import ArgumentParser
@@ -63,6 +73,7 @@ def test_mooncake_state_budget_is_deployable_and_excluded_from_runtime(slots):
     ArgumentHelper.prefill_save_alignment(parser)
     ArgumentHelper.prefill_save_last_only(parser)
     ArgumentHelper.prefix_cache_decode_save_first(parser)
+    ArgumentHelper.prefix_cache_decode_store_last_only(parser)
     ArgumentHelper.prefix_cache_decode_state_interval(parser)
     ArgumentHelper.mooncake_state_save_slots(parser)
     defaults = parser.parse_args([])
@@ -71,9 +82,10 @@ def test_mooncake_state_budget_is_deployable_and_excluded_from_runtime(slots):
     assert defaults.mooncake_state_save_slots == 8
     assert not defaults.prefill_save_last_only
     assert not defaults.prefix_cache_decode_save_first
+    assert not defaults.prefix_cache_decode_store_last_only
     args = parser.parse_args(['--mooncake-state-save-slots', str(slots), '--prefill-save-alignment', '4096',
                               '--prefill-save-last-only', '--prefix-cache-decode-save-first',
-                              '--prefix-cache-decode-state-interval', '1024'])
+                              '--prefix-cache-decode-state-interval', '1024', '--prefix-cache-decode-store-last-only'])
     config = ConfigBuilder.build_cache_config(PytorchEngineConfig(
         max_batch_size=2, prefix_cache_state_budget=1,
         kv_transfer_config=KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role='kv_producer'),
@@ -85,6 +97,7 @@ def test_mooncake_state_budget_is_deployable_and_excluded_from_runtime(slots):
     assert config.prefill_save_alignment == 4096
     assert config.prefill_save_last_only
     assert config.prefix_cache_decode_save_first
+    assert config.prefix_cache_decode_store_last_only
     assert config.enable_decode_checkpoints
     assert config.state_lookup_alignment == 1024
     assert config.num_state_caches == 5 + slots
@@ -768,3 +781,62 @@ def test_checkpoint_alignment_uses_effective_block_size(option):
     executor = ExecutorBase('', model, cache, None, DistConfig(), SimpleNamespace(memdecode_config=None))
     with pytest.raises(ValueError, match=f'{option} must be a multiple of block_size'):
         executor.update_configs()
+
+
+@pytest.mark.parametrize('device, stateful, save_first', [
+    ('cuda', True, True),
+    ('ascend', True, False),
+    ('cuda', False, True),
+])
+def test_decode_store_last_only_requires_compact_layout_at_startup(device, stateful, save_first):
+    cache = CacheConfig(max_batches=1, block_size=64, num_cpu_blocks=0, num_gpu_blocks=16, device_type=device,
+                        enable_prefix_caching=True, prefix_cache_decode_save_first=save_first,
+                        prefix_cache_decode_store_last_only=True, migration_backend=MigrationBackend.Mooncake,
+                        kv_transfer_config=KVTransferConfig(kv_connector='MooncakeStoreConnector',
+                                                           kv_role='kv_producer'))
+    model = SimpleNamespace(sliding_window=None, states_shapes=[((2,), torch.float32)] if stateful else [])
+    if not stateful:
+        # The executor normalizes a stateless model's zero capacity to no layout.
+        cache.compact_state_capacity = SSMStateCapacity(0, 0)
+    with pytest.raises(ValueError, match='--prefix-cache-decode-store-last-only requires the compact state layout'):
+        ExecutorBase('', model, cache, None, DistConfig(), SimpleNamespace(memdecode_config=None), device_type=device)
+
+
+@pytest.mark.parametrize(('device', 'stateful', 'options', 'unsupported'), [
+    pytest.param('ascend', True, dict(enable_prefix_caching=True, prefix_cache_decode_save_first=True),
+                 True, id='local-save-first'),
+    pytest.param('ascend', True, dict(role=EngineRole.Decode, prefix_cache_decode_state_interval=64,
+                                      kv_transfer_config=KVTransferConfig(kv_connector='MooncakeStoreConnector',
+                                                                          kv_role='kv_producer')),
+                 True, id='store-only-interval'),
+    pytest.param('ascend', True, dict(enable_prefix_caching=True, role=EngineRole.Prefill,
+                                      prefix_cache_decode_save_first=True), True, id='aligned-prefill'),
+    pytest.param('ascend', True, dict(enable_prefix_caching=True, role=EngineRole.Prefill,
+                                      prefix_cache_decode_state_interval=64), False, id='prefill-interval'),
+    pytest.param('ascend', False, dict(enable_prefix_caching=True, prefix_cache_decode_save_first=True),
+                 False, id='stateless'),
+    pytest.param('ascend', True, dict(prefix_cache_decode_state_interval=64), False, id='no-cache'),
+    pytest.param('cuda', True, dict(enable_prefix_caching=True, prefix_cache_decode_save_first=True),
+                 False, id='cuda'),
+])
+def test_decode_snapshot_backend_checked_before_cache_planning(device, stateful, options, unsupported, monkeypatch):
+    cache = CacheConfig(max_batches=1, block_size=64, num_cpu_blocks=0, num_gpu_blocks=16, device_type=device,
+                        migration_backend=MigrationBackend.Mooncake, **options)
+    model = SimpleNamespace(sliding_window=None, states_shapes=[((2,), torch.float32)] if stateful else [],
+                            is_gated_delta=False, update_cache_config_func=None, use_flash_mla=False, k_head_dim=128)
+    executor = ExecutorBase('', model, cache, None, DistConfig(), SimpleNamespace(memdecode_config=None),
+                            device_type=device)
+
+    class CachePlanningReached(Exception):
+        pass
+
+    def stop_before_planning(*args):
+        raise CachePlanningReached
+
+    monkeypatch.setattr(executor, '_prepare_worker_cache_plans', stop_before_planning)
+    if unsupported:
+        with pytest.raises(NotImplementedError, match='AscendCacheBackend.*decode state checkpoints'):
+            executor.update_configs()
+    else:
+        with pytest.raises(CachePlanningReached):
+            executor.update_configs()

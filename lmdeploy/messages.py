@@ -554,6 +554,10 @@ class PytorchEngineConfig:
             prefill_save_alignment boundary at or after each prompt, once the
             accepted decode history satisfies its dependencies. Defaults to
             False. With interval 0, save only this first decode checkpoint.
+        prefix_cache_decode_store_last_only: Keep decode checkpoints local
+            during generation. On normal completion, try to save the latest
+            checkpoint and matching blocks through its boundary to Mooncake Store.
+            Requires the compact state layout.
         prefill_save_alignment: Token alignment for prefill state checkpoints,
             also used for the first decode checkpoint with prefix_cache_decode_save_first.
             Shared by local prefix caching and Mooncake Store. Defaults to
@@ -649,6 +653,7 @@ class PytorchEngineConfig:
     prefix_cache_state_budget: int = 0
     prefix_cache_decode_state_interval: int = 0
     prefix_cache_decode_save_first: bool = False
+    prefix_cache_decode_store_last_only: bool = field(default=False, kw_only=True)
     prefill_save_alignment: int = 1024
     prefill_save_last_only: bool = False
     mooncake_state_save_slots: int = 8
@@ -1023,6 +1028,8 @@ class SpeculativeConfig:
         method: the speculative decoding method.
         model: the path of speculative model.
         num_speculative_tokens: number of generated token of draft model per step
+        enable_adaptive_verification: Select a prefix of each fixed-width DFlash2
+            proposal for verification on the PyTorch backend.
         dflash_block_size: DFlash query/verify window length. When set, this
             DFlash-specific value overrides ``num_speculative_tokens`` using
             ``num_speculative_tokens = dflash_block_size - 1``.
@@ -1031,6 +1038,7 @@ class SpeculativeConfig:
     model: str = ''
     num_speculative_tokens: int = 1
     dflash_block_size: int | None = None
+    enable_adaptive_verification: bool = False
 
     def __post_init__(self):
         """Validate method-specific options and resolve the draft window."""
@@ -1042,3 +1050,8 @@ class SpeculativeConfig:
             # DFlash's complete query contains the current/next target token in
             # slot zero followed by the newly proposed draft tokens.
             self.num_speculative_tokens = self.dflash_block_size - 1
+        if self.enable_adaptive_verification:
+            if self.method != 'dflash':
+                raise ValueError('Adaptive verification requires the dflash method with a DFlash2 draft.')
+            if type(self.num_speculative_tokens) is not int or self.num_speculative_tokens < 1:
+                raise ValueError('Adaptive verification requires a positive integer num_speculative_tokens.')

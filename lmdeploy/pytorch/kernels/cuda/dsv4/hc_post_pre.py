@@ -1,14 +1,31 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 # Projection tiling adapted from vLLM's mhc_fused_tilelang (Apache-2.0).
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import functools
+import logging
+
 import tilelang
 import tilelang.language as T
 import torch
 
 from .hc_pre_fused import _hc_pre_fused_kernel
+from .hc_prepost import hc_post_expand
 from .hc_split_sinkhorn import pass_configs
 
 _SPLITS = 8
+_GEMM_SPLITS = 64
+
+
+@functools.lru_cache
+def _get_prenorm_gemm():
+    try:
+        import deep_gemm
+    except ImportError:
+        return None
+    gemm = getattr(deep_gemm, 'tf32_hc_prenorm_gemm', None)
+    if gemm is not None:
+        logging.getLogger(__name__).info('Using DeepGEMM mHC projection for large GLM decode batches.')
+    return gemm
 
 
 @tilelang.jit(pass_configs=pass_configs)
@@ -91,17 +108,32 @@ def hc_post_pre(x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, com
     hc, hidden = residual.shape[-2:]
     tokens = residual.numel() // (hc * hidden)
     channels = hc * (2 + hc)
-    updated = torch.empty_like(residual)
-    partials = fn.new_empty((tokens, _SPLITS, channels + 1))
-    # Small batches need more output tiles to keep the SMs occupied.
-    tile_n = 2 if tokens < 16 else 6
-    _hc_post_project_kernel(hidden, hc, tile_n)(
-        x.reshape(tokens, hidden).contiguous(), residual.view(tokens, hc, hidden), post.view(tokens, hc),
-        comb.view(tokens, hc, hc), fn.view(channels, hc, hidden), updated.view(tokens, hc, hidden), partials)
+    gemm = None
+    if (32 < tokens <= 96 and (hc, hidden) == (4, 4096) and getattr(fn, 'hc_from_bf16', False)
+            and fn.is_contiguous() and fn.dtype == torch.float32):
+        gemm = _get_prenorm_gemm()
+    if gemm is not None:
+        # At larger MTP batches, compute Post once per value and let the
+        # tensor cores reuse its BF16 output across all 24 projections.
+        updated = hc_post_expand(x, residual, post, comb, hc, block_d=1024)
+        splits = _GEMM_SPLITS
+        partials = fn.new_empty(splits * tokens * (channels + 1))
+        mixes, energy = partials.split([splits * tokens * channels, splits * tokens])
+        gemm(updated.view(tokens, -1), fn, mixes.view(splits, tokens, channels),
+             energy.view(splits, tokens), splits)
+    else:
+        splits = _SPLITS
+        updated = torch.empty_like(residual)
+        partials = fn.new_empty((tokens, splits, channels + 1))
+        # Small batches need more output tiles to keep the SMs occupied.
+        tile_n = 2 if tokens < 16 else 6
+        _hc_post_project_kernel(hidden, hc, tile_n)(
+            x.reshape(tokens, hidden).contiguous(), residual.view(tokens, hc, hidden), post.view(tokens, hc),
+            comb.view(tokens, hc, hc), fn.view(channels, hc, hidden), updated.view(tokens, hc, hidden), partials)
     out = residual.new_empty((*residual.shape[:-2], hidden))
     new_post = torch.empty_like(post)
     new_comb = torch.empty_like(comb)
-    _hc_pre_fused_kernel(hidden, hc, sinkhorn_iters, eps, norm_eps, _SPLITS)(
+    _hc_pre_fused_kernel(hidden, hc, sinkhorn_iters, eps, norm_eps, splits, gemm is not None)(
         updated.view(tokens, hc, hidden), partials, scale, base, norm_weight, out.view(tokens, hidden),
         new_post.view(tokens, hc), new_comb.view(tokens, hc, hc))
     return updated, out, new_post, new_comb
