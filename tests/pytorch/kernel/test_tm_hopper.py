@@ -59,7 +59,7 @@ def test_hopper_rejected_before_import(hopper):
         assert 'Hopper (SM90)' in reason
 
 
-@pytest.mark.parametrize('method', ['awq', 'compressed-tensors'])
+@pytest.mark.parametrize('method', ['awq', 'gptq', 'compressed-tensors'])
 def test_hopper_dense_auto_uses_triton(hopper, method):
     config = QuantizationConfig(quant_method=method, bits=4, group_size=128)
     with build_model_context(BuildModelContext(quant_config=config)):
