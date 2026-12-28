@@ -10,9 +10,8 @@ from typing import TYPE_CHECKING
 from lmdeploy.pytorch import envs
 
 if TYPE_CHECKING:
-    from lmdeploy.pytorch.multimodal.data_type import MultiModalInputs
-
     from lmdeploy.pytorch.messages import SchedulerSequence
+    from lmdeploy.pytorch.multimodal.data_type import MultiModalInputs
 
 
 def mixed_prefill_eligible(seq: 'SchedulerSequence') -> bool:

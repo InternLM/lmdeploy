@@ -4,9 +4,9 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-from lmdeploy.pytorch.disagg.conn.protocol import MigrationRequest
 from torch import Tensor
 
+from lmdeploy.pytorch.disagg.conn.protocol import MigrationRequest
 from lmdeploy.pytorch.engine.model_agent import BatchedOutputs
 from lmdeploy.pytorch.messages import (
     InputEmbeddings,

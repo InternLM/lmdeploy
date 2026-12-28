@@ -4,8 +4,6 @@ import json
 import os
 from pathlib import Path
 
-from lmdeploy.utils import get_logger, get_max_batch_size, get_model
-
 from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig
 from lmdeploy.pytorch.config import (
     BackendConfig,
@@ -17,6 +15,7 @@ from lmdeploy.pytorch.config import (
     SchedulerConfig,
     normalize_cudagraph_capture_batch_sizes,
 )
+from lmdeploy.utils import get_logger, get_max_batch_size, get_model
 
 
 class ConfigBuilder:

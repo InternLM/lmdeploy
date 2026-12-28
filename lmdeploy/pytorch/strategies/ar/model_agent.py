@@ -4,9 +4,9 @@ from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
-from lmdeploy.pytorch.distributed import DistContext
 from torch.profiler import record_function
 
+from lmdeploy.pytorch.distributed import DistContext
 from lmdeploy.pytorch.engine.logits_process import SamplingInputs
 from lmdeploy.pytorch.messages import SchedulerSequence
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta

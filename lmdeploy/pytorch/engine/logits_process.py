@@ -6,10 +6,10 @@ from typing import Any
 
 import numpy as np
 import torch
-from lmdeploy.pytorch.devices import is_ascend
 
 from lmdeploy.messages import LogitsProcessor
 from lmdeploy.pytorch import envs
+from lmdeploy.pytorch.devices import is_ascend
 
 from ..messages import SchedulerSequence
 from .guided_process import GuidedDecodingManager

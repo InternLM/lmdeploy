@@ -15,7 +15,6 @@ from dataclasses import dataclass
 from heapq import nsmallest
 from typing import TYPE_CHECKING, Any
 
-from lmdeploy.utils import get_logger
 from torch.profiler import record_function
 
 from lmdeploy.messages import EventType
@@ -28,6 +27,7 @@ from lmdeploy.pytorch.long_context import (
     plan_long_context_chunk,
     refresh_store_checkpoint_split,
 )
+from lmdeploy.utils import get_logger
 
 from ..config import CacheConfig, SchedulerConfig
 from ..messages import SchedulerSequence

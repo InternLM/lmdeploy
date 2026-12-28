@@ -5,14 +5,14 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
-from lmdeploy.pytorch.distributed import DistContext
-from lmdeploy.pytorch.spec_decode.packed_verification import DraftConfidence, VerificationLayout
-from lmdeploy.pytorch.spec_decode.proposal import CandidateProposal
 from torch.profiler import record_function
 
+from lmdeploy.pytorch.distributed import DistContext
 from lmdeploy.pytorch.engine.logits_process import SamplingInputs
 from lmdeploy.pytorch.messages import SchedulerSequence
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta
+from lmdeploy.pytorch.spec_decode.packed_verification import DraftConfidence, VerificationLayout
+from lmdeploy.pytorch.spec_decode.proposal import CandidateProposal
 
 from ..ar.model_agent import ARStoppingCriteria
 from ..base.model_agent import ExtraInputs, ExtraOutputs, ModelAgentStrategy
