@@ -2,10 +2,13 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 from torch import Tensor
+
+if TYPE_CHECKING:
+    from .moe import MegaMoEWorkspace
 
 
 class MoECommType(Enum):
@@ -43,6 +46,7 @@ class MoeMetadata:
     moe_group_name: str = None
     expert_ids_per_ep_rank: torch.Tensor = None
     router_n_groups: int = -1
+    mega_workspace: 'MegaMoEWorkspace | None' = None
 
 
 linear_w8a8_scale_type = torch.Tensor

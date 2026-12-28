@@ -49,10 +49,15 @@ class LinearWeightsW8A8(LinearWeights):
     def weight_loader_ep(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor, expert_id: int, shard_id: str):
         # Restore the checkpoint layout once, on the first local write. Keep
         # the Parameter object used by the loader for the rest of this bucket.
-        if self._unpack_weight is not None and param is self.weight and expert_id in self.expert_map:
-            param.data = self._unpack_weight(param)
-            self._unpack_weight = None
+        if param is self.weight and expert_id in self.expert_map:
+            self.unpack_weight()
         super().weight_loader_ep(param, loaded_weight, expert_id, shard_id)
+
+    def unpack_weight(self):
+        """Restore the checkpoint layout before reloading or moving weights."""
+        if self._unpack_weight is not None:
+            self.weight.data = self._unpack_weight(self.weight)
+            self._unpack_weight = None
 
     def update_weight(self, weight: torch.Tensor, scale: torch.Tensor, *, unpack_weight=None):
         """Update weight."""
@@ -157,6 +162,24 @@ class FusedMoEW8A8(FusedMoEBase):
         self.dtype = dtype
         self.device = device
         self.all_reduce = all_reduce
+
+    def _apply(self, fn, recurse=True):
+        """Move finalized expert weights in their portable checkpoint
+        layout."""
+        if not recurse or (self.gate_up._unpack_weight is None and self.down._unpack_weight is None):
+            return super()._apply(fn, recurse=recurse)
+
+        # A CPU round trip discards device-specific formats but keeps tensor
+        # dimensions. Restore the logical axes before that information is lost.
+        self.gate_up.unpack_weight()
+        self.down.unpack_weight()
+        result = super()._apply(fn, recurse=recurse)
+        # A device change can replace Parameters and drop their loader hooks.
+        for layer in (self.gate_up, self.down):
+            layer.setup_weight_loader()
+            layer.scale.weight_loader = layer.weight_loader_ep if layer.ep else layer.weight_loader_scale_tp
+        self.update_weights()
+        return result
 
     def update_weights(self):
         """Update weights."""

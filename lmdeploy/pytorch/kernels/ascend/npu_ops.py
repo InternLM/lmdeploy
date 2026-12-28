@@ -878,9 +878,6 @@ def fused_moe_w8a8(
                 max_output_size=max(512, route_slots),
                 swiglu_limit=swiglu_limit,
             )
-            if comm_type == MoECommType.DFC:
-                # DFC only guarantees values for active rows.
-                moe_output.masked_fill_(~x_active_mask[:, None], 0)
         else:
             moe_output = moe.fused_moe_mc2(
                 hidden_states,
@@ -900,6 +897,9 @@ def fused_moe_w8a8(
             )
     elif comm_type == MoECommType.MEGA:
         gate_up_scales, down_scales = fused_scales
+        if moe_metadata.mega_workspace is None:
+            # Direct eager calls outside a graph runner own their step workspace.
+            moe_metadata.mega_workspace = moe.MegaMoEWorkspace()
         moe_output = moe.fused_moe_mega_w8a8(
             hidden_states,
             gate_up_weights,
@@ -912,6 +912,7 @@ def fused_moe_w8a8(
             moe_metadata.ep_group,
             topk_ids.shape[1],
             x_active_mask,
+            workspace=moe_metadata.mega_workspace,
             swiglu_limit=swiglu_limit,
         )
     elif comm_type == MoECommType.ALLTOALL:
@@ -946,7 +947,7 @@ def fused_moe_w8a8(
             act_func=act_func,
         )
 
-    return moe.moe_finalize(
+    moe_output = moe.moe_finalize(
         moe_output,
         num_tokens,
         paded_num_tokens,
@@ -954,6 +955,10 @@ def fused_moe_w8a8(
         moe_metadata.tp_size,
         moe_metadata.tp_group,
     )
+    if comm_type == MoECommType.DFC:
+        # The singleton workaround may have temporarily activated a padding row.
+        moe_output.masked_fill_(~moe_metadata.x_active_mask[:, None], 0)
+    return moe_output
 
 
 def linear(

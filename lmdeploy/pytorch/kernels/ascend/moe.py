@@ -1,6 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import os
-from functools import cache
 
 import torch
 import torch.distributed as dist
@@ -97,7 +96,8 @@ def fused_moe_mc2_w8a8(
     # per weight shard. GLM-5.2 uses one local shard per rank.
     empty_bias = torch.empty((0,), dtype=torch.float32)
     out = torch.empty_like(hidden_states)
-    result, _ = torch.ops._C_ascend.dispatch_ffn_combine(
+    # Both schemas write out in place. Newer versions return nothing.
+    torch.ops._C_ascend.dispatch_ffn_combine(
         x=hidden_states,
         weight1=[gate_up_weights],
         weight2=[down_weights],
@@ -115,22 +115,48 @@ def fused_moe_mc2_w8a8(
         out=out,
         expert_token_nums=expert_token_nums,
     )
-    return result
+    return out
 
 
-@cache
-def _mega_buffer(ep_group, device, num_experts, hidden, intermediate_hidden, topk, need):
-    # The symmetric buffer is tied to its HCCL group, device and shape.
-    from cann_ops_transformer.ops import get_symm_buffer_for_mega_moe
-    ep_world = torch.distributed.get_world_size(ep_group)
-    sym = get_symm_buffer_for_mega_moe(
-        ep_group, num_experts, need, topk,
-        hidden=hidden, intermediate_hidden=intermediate_hidden,
-        max_recv_token_num=min(65536, need * ep_world * min(topk, num_experts // ep_world)),
-        dispatch_quant_mode=2,        # CANN_MEGA_MOE_QUANT_MODE_INT8
-        dispatch_quant_out_dtype=258,  # CANN_ACL_INT8
-    )
-    return sym
+class MegaMoEWorkspace:
+    """One growable symmetric buffer shared by a model's expert layers."""
+
+    def __init__(self):
+        self._buffer = None
+        self._key = None
+        self._capacity = 0
+
+    def get(self, ep_group, device, num_experts, hidden, intermediate_hidden, topk, rows):
+        from cann_ops_transformer.ops import get_symm_buffer_for_mega_moe
+
+        key = (ep_group, device, num_experts, hidden, intermediate_hidden, topk)
+        if self._key == key and rows <= self._capacity:
+            return self._buffer
+
+        self.release()
+        capacity = 1 << (max(1, rows) - 1).bit_length()
+        ep_world = dist.get_world_size(ep_group)
+        self._buffer = get_symm_buffer_for_mega_moe(
+            ep_group, num_experts, capacity, topk,
+            hidden=hidden, intermediate_hidden=intermediate_hidden,
+            max_recv_token_num=min(65536, capacity * ep_world * min(topk, num_experts // ep_world)),
+            dispatch_quant_mode=2,  # CANN_MEGA_MOE_QUANT_MODE_INT8
+            dispatch_quant_out_dtype=258,  # CANN_ACL_INT8
+        )
+        self._key = key
+        self._capacity = capacity
+        return self._buffer
+
+    def release(self):
+        """Wait for outstanding collectives before destroying the HCCL
+        buffer."""
+        if self._buffer is None:
+            return
+        torch.npu.synchronize(self._key[1])
+        self._buffer.destroy()
+        self._buffer = None
+        self._key = None
+        self._capacity = 0
 
 
 def _mega_expert_lists(gate_up_weights, down_weights, gate_up_scales, down_scales):
@@ -152,6 +178,7 @@ def fused_moe_mega_w8a8(
     ep_group: torch.distributed.ProcessGroup,
     topk: int,
     x_active_mask: torch.Tensor,
+    workspace: MegaMoEWorkspace,
     swiglu_limit: float = 0.0,
 ):
     """Combine BF16 token batches using the packed expert scales."""
@@ -164,9 +191,9 @@ def fused_moe_mega_w8a8(
     if hidden_states.dtype != torch.bfloat16:  # mega always outputs bf16
         raise ValueError(f"MEGA MoE requires bf16 hidden states, got {hidden_states.dtype}")
     num_experts = ep_size * gate_up_weights.shape[0]
-    capacity = max(1, 1 << (hidden_states.size(0) - 1).bit_length())
-    sym = _mega_buffer(ep_group, hidden_states.device, num_experts, hidden_states.size(1),
-                       gate_up_weights.size(-1), topk, capacity)
+    # Packed down weights are [experts, post-SwiGLU width, hidden].
+    sym = workspace.get(ep_group, hidden_states.device, num_experts, hidden_states.size(1),
+                        down_weights.size(1), topk, hidden_states.size(0))
     l1, l2, l1s, l2s = _mega_expert_lists(gate_up_weights, down_weights,
                                           gate_up_scales, down_scales)
     out, _ = mega_moe(
@@ -517,17 +544,16 @@ def moe_prepare(
         if need_topk_split:
             topk_ids = torch.tensor_split(topk_ids, tp_size, dim=0)[tp_rank]
             topk_weights = torch.tensor_split(topk_weights, tp_size, dim=0)[tp_rank]
-        if fused and mc2_like and need_topk_pad:
-            chunk = paded_num_tokens // tp_size
-            if chunk >= 2 and x_active_mask is not None:
-                # The live mask changes across replays of the same graph.
-                rows = torch.arange(chunk, device=hidden_states.device)
-                duplicate = (rows == 1) & x_active_mask[0] & ~x_active_mask[1]
-                source = rows.masked_fill(duplicate, 0)
-                hidden_states = hidden_states.index_select(0, source)
-                topk_ids = topk_ids.index_select(0, source)
-                topk_weights = topk_weights.index_select(0, source)
-                x_active_mask = x_active_mask | duplicate
+    # TP1 (including already-sharded inputs) can also have one live row.
+    # Keep the decision on device because the mask changes across replays.
+    if fused and mc2_like and x_active_mask is not None and hidden_states.size(0) >= 2:
+        rows = torch.arange(hidden_states.size(0), device=hidden_states.device)
+        duplicate = (rows == 1) & x_active_mask[0] & ~x_active_mask[1]
+        source = rows.masked_fill(duplicate, 0)
+        hidden_states = hidden_states.index_select(0, source)
+        topk_ids = topk_ids.index_select(0, source)
+        topk_weights = topk_weights.index_select(0, source)
+        x_active_mask = x_active_mask | duplicate
     return (
         hidden_states,
         num_tokens,

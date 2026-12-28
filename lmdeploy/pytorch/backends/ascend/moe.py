@@ -226,6 +226,10 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
             self._fused_scales = pack_w8a8_scales(gate_up_scale, down_scale)
             self._fallback_scales = (gate_up_scale.to(scale_dtype), down_scale.to(scale_dtype))
             return gate_up_weights, down_weights, gate_up_scale, down_scale
+        if gate_up_weights.device.type != 'npu':
+            # Level-one sleep keeps only the checkpoint tensors. Preserve FP32
+            # scales so wakeup can rebuild both packed and fallback scales.
+            return gate_up_weights, down_weights, gate_up_scale, down_scale
         return gate_up_weights, down_weights, gate_up_scale.to(scale_dtype), down_scale.to(scale_dtype)
 
     def forward(
@@ -252,16 +256,6 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
             # Only the redundant TP split and output gather are disabled.
             active_mask = sp_active_mask
             if moe_metadata.moe_comm_type.uses_active_mask and active_mask is None:
-                if self._fused_scales is not None and sp_valid_tokens == 1 and hidden_states.size(0) > 1:
-                    # Match moe_prepare's singleton workaround. The duplicate
-                    # occupies a padding row which the model drops.
-                    hidden_states = hidden_states.clone()
-                    topk_ids = topk_ids.clone()
-                    topk_weights = topk_weights.clone()
-                    hidden_states[1] = hidden_states[0]
-                    topk_ids[1] = topk_ids[0]
-                    topk_weights[1] = topk_weights[0]
-                    sp_valid_tokens = 2
                 active_mask = torch.arange(hidden_states.size(0), device=hidden_states.device) < sp_valid_tokens
             moe_metadata = replace(moe_metadata, tp_size=1, tp_rank=0, pad_size=0, x_active_mask=active_mask)
         moe_metadata.expert_ids_per_ep_rank = self.expert_ids_per_ep_rank

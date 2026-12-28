@@ -39,6 +39,42 @@ def test_singleton_padding_is_local_to_fused_dispatch():
     assert not mask[-1]
 
 
+@pytest.mark.parametrize('returns_tuple', [False, True])
+def test_fused_dispatch_uses_out(monkeypatch, returns_tuple):
+    from lmdeploy.pytorch.kernels.ascend.moe import fused_moe_mc2_w8a8
+
+    def dispatch(*, out, expert_token_nums, **kwargs):
+        out.fill_(7)
+        if returns_tuple:
+            return out, expert_token_nums
+
+    monkeypatch.setattr(torch.ops, '_C_ascend', SimpleNamespace(dispatch_ffn_combine=dispatch))
+    x = torch.ones(2, 8)
+    actual = fused_moe_mc2_w8a8(x, x, x, x, x, x, x.int(), 8, 0, 'ep', torch.ones(2, dtype=torch.bool))
+    assert torch.equal(actual, torch.full_like(x, 7))
+
+
+@pytest.mark.parametrize('mask,pad', [([True], 0), ([True], 3), ([True, False], 0), ([False, False], 0),
+                                      ([True, True], 0)])
+def test_fused_tp1_singleton(mask, pad):
+    from lmdeploy.pytorch.kernels.ascend.moe import moe_finalize
+
+    x = torch.arange(len(mask) * 4).view(len(mask), 4) + 1
+    active = torch.tensor(mask)
+    ids, probs = x.int(), x.float() / 10
+    local, n, padded, live, routed, weights = moe_prepare(
+        x, active, pad, 1, 8, 0, MoECommType.MC2, ids, probs, fused=True)
+    if sum(mask) == 1:
+        assert live.tolist() == [True, True] + [False] * (padded - 2)
+        for tensor in (local, routed, weights):
+            assert torch.equal(tensor[0], tensor[1])
+    else:
+        assert torch.equal(local, x)
+        assert torch.equal(live, active)
+    assert active.tolist() == mask
+    assert moe_finalize(local, n, padded, 8, 1, None).shape == x.shape
+
+
 def test_shared_expert_falls_back_without_custom_op(monkeypatch):
     from lmdeploy.pytorch.kernels.ascend.prefill_shared_expert import shared_expert_w8a8
 
@@ -187,6 +223,21 @@ def test_reload_packed_expert_weights(monkeypatch):
     assert torch.equal(experts.gate_up.weight[0], torch.cat((-gate, -up)).t())
     assert torch.equal(experts.down.weight[0], -down.t())
 
+    # Simulate offload and wakeup, including the square gate-up matrix.
+    monkeypatch.setattr(impl, '_can_pack', lambda w: False)
+    experts.cpu()
+    assert impl._fused_scales is None and impl._fallback_scales is None
+    assert torch.equal(experts.gate_up.weight[0], torch.cat((-gate, -up)))
+    assert torch.equal(experts.down.weight[0], -down)
+    assert experts.gate_up.scale.dtype == torch.float32
+    monkeypatch.setattr(impl, '_can_pack', lambda w: True)
+    experts.to('cpu')
+    assert torch.equal(experts.gate_up.weight[0], torch.cat((-gate, -up)).t())
+    assert torch.equal(experts.down.weight[0], -down.t())
+    assert torch.equal(impl._fused_scales[0].int().view(torch.float32), scales)
+    reload({'up_proj.weight': up})
+    assert torch.equal(experts.gate_up.weight[0], torch.cat((-gate, up)).t())
+
 
 def test_nz_packing_requires_internal_format_and_registered_op(monkeypatch):
     import sys
@@ -206,3 +257,60 @@ def test_nz_packing_requires_internal_format_and_registered_op(monkeypatch):
     assert impl._can_pack(weight)
     options['ALLOW_INTERNAL_FORMAT'] = b'disable'
     assert not impl._can_pack(weight)
+
+
+def test_mega_workspace_lifetime(monkeypatch):
+    import sys
+    from unittest.mock import Mock
+
+    from lmdeploy.pytorch.backends.ascend import graph_runner
+    from lmdeploy.pytorch.kernels.ascend.moe import fused_moe_mega_w8a8
+    from lmdeploy.pytorch.kernels.ascend.types import MoeMetadata
+
+    allocations = []
+
+    def allocate(group, experts, capacity, topk, *, intermediate_hidden, **kwargs):
+        buffer = Mock()
+        allocations.append((group, capacity, intermediate_hidden, buffer))
+        return buffer
+
+    ops = SimpleNamespace(get_symm_buffer_for_mega_moe=allocate, mega_moe=lambda x, *args, **kwargs: (x, None))
+    monkeypatch.setenv('LMDEPLOY_ASCEND_MEGA_MOE', 'cann')
+    monkeypatch.setitem(sys.modules, 'cann_ops_transformer.ops', ops)
+    monkeypatch.setattr(torch.distributed, 'get_world_size', lambda group: 8)
+    npu = SimpleNamespace(graph_pool_handle=Mock(), synchronize=Mock(), empty_cache=Mock())
+    monkeypatch.setattr(torch, 'npu', npu, raising=False)
+    ctx = SimpleNamespace(global_is_decoding=lambda: False)
+    monkeypatch.setattr(graph_runner, 'get_step_ctx_manager', lambda: SimpleNamespace(current_context=lambda: ctx))
+    model = Mock(ctx_mgr=None)
+    cfg = SimpleNamespace(max_batches=8, max_prefill_token_num=8192, num_gpu_blocks=32)
+    runner = graph_runner.AscendGraphRunner(model, None, cfg, SimpleNamespace(eager_mode=True), 'cpu')
+
+    def run(rows, group):
+        ctx.moe_metadata = MoeMetadata(moe_comm_type=MoECommType.MEGA)
+        runner()
+        workspace = ctx.moe_metadata.mega_workspace
+        x = torch.ones(rows, 8, dtype=torch.bfloat16)
+        ids = torch.zeros(rows, 2, dtype=torch.int32)
+        fused_moe_mega_w8a8(x, torch.empty(1, 8, 12), torch.empty(1, 12), torch.empty(1, 6, 8),
+                            torch.empty(1, 8), ids.float(), ids, 8, group, 2, torch.ones(rows, dtype=torch.bool),
+                            workspace=workspace)
+
+    run(5, 'ep')
+    run(8, 'ep')
+    run(2, 'ep')
+    assert len(allocations) == 1 and allocations[0][:3] == ('ep', 8, 6)
+    run(9, 'ep')
+    assert allocations[1][:3] == ('ep', 16, 6)
+    allocations[0][-1].destroy.assert_called_once()
+    run(2, 'other')
+    assert allocations[2][:3] == ('other', 2, 6)
+    allocations[1][-1].destroy.assert_called_once()
+    runner.reset()
+    runner.reset()
+    allocations[2][-1].destroy.assert_called_once()
+    run(2, 'other')
+    assert len(allocations) == 4
+    runner.reset()
+    allocations[3][-1].destroy.assert_called_once()
+    assert npu.synchronize.call_count == 4

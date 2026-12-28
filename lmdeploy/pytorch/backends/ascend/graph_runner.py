@@ -10,6 +10,7 @@ from torch.profiler import record_function
 
 from lmdeploy.pytorch.backends.graph_runner import GraphRunner
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, ModelConfig, normalize_cudagraph_capture_batch_sizes
+from lmdeploy.pytorch.kernels.ascend.moe import MegaMoEWorkspace
 from lmdeploy.pytorch.kernels.ascend.types import MoECommType
 from lmdeploy.pytorch.model_inputs import StepContext, get_step_ctx_manager
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta
@@ -440,6 +441,7 @@ class AscendGraphRunner(GraphRunner):
         self.enable_graph = self.check_enable_graph()
         self.graph_pool_handle = torch.npu.graph_pool_handle()
         self._runner_map: dict[Any, AscendSingleGraphRunner] = dict()
+        self._mega_workspace = MegaMoEWorkspace()
         self.has_try_compile_model: bool = False
         self.is_mla = is_mla
 
@@ -499,6 +501,8 @@ class AscendGraphRunner(GraphRunner):
         # ALLTOALL materializes per-expert split sizes on the host. Above
         # the MC2 capacity every rank must execute this bucket eagerly.
         moe = getattr(context, 'moe_metadata', None)
+        if moe is not None and moe.moe_comm_type == MoECommType.MEGA:
+            moe.mega_workspace = self._mega_workspace
         uses_alltoall = moe is not None and moe.moe_comm_type == MoECommType.ALLTOALL
         enable_graph = context.global_is_decoding() and not uses_alltoall and self.enable_graph(**kwargs)
 
@@ -560,6 +564,9 @@ class AscendGraphRunner(GraphRunner):
             except Exception as e:
                 logger.warning(f"AscendGraphRunner.reset: runner.reset error: {e!r}")
         self._runner_map.clear()
+        # Both sleep and teardown reset the runner, including in eager mode.
+        if hasattr(self, '_mega_workspace'):
+            self._mega_workspace.release()
         self.graph_pool_handle = None
         torch.npu.empty_cache()
 
