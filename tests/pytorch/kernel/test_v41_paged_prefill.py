@@ -461,6 +461,9 @@ def test_paged_prefill_static_replay_cuda(monkeypatch):
 @cuda
 @pytest.mark.parametrize('ratio', [1, 2])
 def test_cross_layer_index_gather_cuda(monkeypatch, ratio):
+    from lmdeploy.pytorch.backends import get_backend
+    from lmdeploy.pytorch.backends.compressor import V41CompressorBuildSpec
+    from lmdeploy.pytorch.backends.indexer import V41IndexerBuildSpec
     from lmdeploy.pytorch.kernels.cuda import v41_indexer as indexer
     from lmdeploy.pytorch.models.deepseek_v41 import model
 
@@ -471,8 +474,18 @@ def test_cross_layer_index_gather_cuda(monkeypatch, ratio):
     q = torch.randn(1, 128, 32, 128, dtype=torch.bfloat16, device='cuda')
     weights = torch.ones(1, 128, 32, device='cuda')
     monkeypatch.setattr(model, '_apply_rotary_single_inplace', lambda *args: None)
-    layer = SimpleNamespace(wk=torch.clone, k_norm=torch.clone, apply_rotary=None,
-                            head_dim=128, rope_head_dim=64, compress_ratio=ratio)
+    backend = get_backend()
+    indexer_spec = V41IndexerBuildSpec(index_topk=16, compress_ratio=ratio, num_heads=32, head_dim=128)
+    layer = SimpleNamespace(
+        wk=torch.clone,
+        k_norm=torch.clone,
+        apply_rotary=None,
+        head_dim=128,
+        rope_head_dim=64,
+        compress_ratio=ratio,
+        _compressor_impl=backend.build_op(V41CompressorBuildSpec(ratio, 128)),
+        runner=backend.build_op(indexer_spec),
+    )
     gather = indexer.gather_paged_index_k
     calls = []
 
@@ -486,7 +499,7 @@ def test_cross_layer_index_gather_cuda(monkeypatch, ratio):
         model.V41Indexer.write_k(layer, keys, cache, meta, (None, None))
         assert not meta.prefill_index_k_cache
         for _ in range(2):
-            runner = indexer.V41IndexerRunner(compress_ratio=ratio, index_topk=16)
+            runner = backend.build_op(indexer_spec)
             runner(q, weights, cache, meta)
         assert len(calls) == i + 1
     assert not torch.equal(calls[0][0].view(torch.uint8), calls[1][0].view(torch.uint8))
