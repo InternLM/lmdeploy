@@ -480,8 +480,7 @@ def moe_prepare(
 ):
     if ep_size <= 1:
         return hidden_states, None, None, None, topk_ids, topk_weights
-    # MEGA (cann mega_moe) shares MC2's pad/mask/TP-split contract
-    mc2_like = moe_comm_type in (MoECommType.MC2, MoECommType.MEGA)
+    mc2_like = moe_comm_type.uses_active_mask
     num_tokens = hidden_states.size(0)
     # When tp_size > 1, topk_ids may need TP-splitting. Models using
     # moe_gating_topk_softmax already split there; detect by comparing

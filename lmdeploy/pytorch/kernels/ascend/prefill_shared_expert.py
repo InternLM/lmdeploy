@@ -1,8 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Ascend W8A8 shared-expert epilogue from vLLM-Ascend's A8 INT path."""
 
-import os
-
 import torch
 
 
@@ -38,10 +36,8 @@ def try_shared_expert_w8a8(x, gate, down, clamp_limit):
             or gate.lora_adapters or down.lora_adapters or gate.tp != 1 or down.tp != 1
             or hasattr(gate, 'input_scale') or hasattr(down, 'input_scale')):
         return None
-    if os.getenv('DLINFER_LINEAR_USE_NN_LAYOUT', '0') == '1':
-        gate_weight, down_weight = gate.weight, down.weight
-    else:
-        gate_weight, down_weight = gate.weight.t(), down.weight.t()
+    # NN layout changes strides only. Both parameters remain [out, in].
+    gate_weight, down_weight = gate.weight.t(), down.weight.t()
     if gate_weight.shape != (x.shape[-1], down_weight.shape[0] * 2):
         return None
     return shared_expert_w8a8(x, gate_weight, gate.scale, down_weight, down.scale, clamp_limit)

@@ -13,9 +13,18 @@ class MoECommType(Enum):
     ALLGATHER = auto()
     ALLTOALL = auto()
     MC2 = auto()
+    DFC = auto()
     MEGA = auto()
     TP = auto()
     UNDEFINED = auto()
+
+    @property
+    def requires_packed_weights(self):
+        return self in (MoECommType.DFC, MoECommType.MEGA)
+
+    @property
+    def uses_active_mask(self):
+        return self == MoECommType.MC2 or self.requires_packed_weights
 
 
 @dataclass

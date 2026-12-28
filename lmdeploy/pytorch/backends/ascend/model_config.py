@@ -9,15 +9,23 @@ import torch
 
 
 def load_modelslim_config(hf_config, model_path):
-    if model_path is None:
+    """Normalize ModelSlim metadata before model construction and loading."""
+    path = Path(model_path) / 'quant_model_description.json' if model_path is not None else None
+    if path is not None and path.is_file():
+        description = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(description, dict):
+            raise TypeError(f"Expected a JSON object in {path}.")
+        hf_config.quantization_config = dict(
+            quant_method='modelslim', quant_dtype='int8', quant_description=description)
         return
-    path = Path(model_path) / 'quant_model_description.json'
-    if not path.is_file():
-        return
-    description = json.loads(path.read_text(encoding='utf-8'))
-    if not isinstance(description, dict):
-        raise TypeError(f"Expected a JSON object in {path}.")
-    hf_config.quantization_config = dict(quant_method='modelslim', quant_dtype='int8', quant_description=description)
+
+    from .modelslim import is_modelslim_config
+
+    config = hf_config
+    if getattr(config, 'quantization_config', None) is None:
+        config = getattr(hf_config, 'text_config', None)
+    if is_modelslim_config(config):
+        hf_config.quantization_config = dict(config.quantization_config, quant_method='modelslim')
 
 
 def configure_qwen3_5_states(cfg, text_config, tp, num_spec_tokens, dtype):

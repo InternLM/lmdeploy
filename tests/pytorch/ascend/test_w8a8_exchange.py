@@ -44,3 +44,165 @@ def test_shared_expert_falls_back_without_custom_op(monkeypatch):
 
     monkeypatch.setattr(torch.ops, '_C_ascend', SimpleNamespace())
     assert shared_expert_w8a8(None, None, None, None, None, 0.0) is None
+
+
+@pytest.mark.parametrize('mc2,dfc,mega,rows,expected', [
+    (0, 0, 0, 8, 'ALLTOALL'),
+    (1, 0, 0, 8, 'MC2'),
+    (0, 1, 0, 8, 'DFC'),
+    (0, 0, 1, 8, 'MEGA'),
+    (0, 1, 1, 512, 'DFC'),
+    (1, 1, 1, 8, 'MC2'),
+    (1, 1, 1, 513, 'MEGA'),
+    (0, 1, 0, 513, 'ALLTOALL'),
+    (0, 0, 1, 1025, 'ALLTOALL'),
+])
+def test_glm_prefill_route(monkeypatch, mc2, dfc, mega, rows, expected):
+    import sys
+
+    from lmdeploy.pytorch.backends.ascend.op_backend import _select_glm_prefill_dispatch
+
+    monkeypatch.setenv('LMDEPLOY_ASCEND_FUSED_MOE', '1')
+    monkeypatch.setenv('LMDEPLOY_ASCEND_PREFILL_MC2', str(mc2))
+    monkeypatch.setenv('LMDEPLOY_ASCEND_PREFILL_DFC', str(dfc))
+    monkeypatch.setenv('LMDEPLOY_ASCEND_MEGA_MOE', 'cann' if mega else '')
+    ops = SimpleNamespace(get_symm_buffer_for_mega_moe=object(), mega_moe=object())
+    monkeypatch.setitem(sys.modules, 'cann_ops_transformer.ops', ops)
+    assert _select_glm_prefill_dispatch(rows, 8).name == expected
+    monkeypatch.setenv('LMDEPLOY_ASCEND_FUSED_MOE', '0')
+    assert _select_glm_prefill_dispatch(rows, 8).name == ('MC2' if mc2 and rows <= 512 else 'ALLTOALL')
+
+
+@pytest.mark.parametrize('route', ['MEGA', 'DFC'])
+def test_mixed_experts_keep_remote_routes(monkeypatch, route):
+    import sys
+    from types import ModuleType
+
+    from lmdeploy.pytorch.kernels.ascend.types import MoeMetadata
+
+    monkeypatch.setitem(sys.modules, 'torch_npu', ModuleType('torch_npu'))
+    from lmdeploy.pytorch.kernels.ascend import npu_ops
+
+    calls = []
+
+    def dispatch(name):
+        def run(x, *args, **kwargs):
+            calls.append(name)
+            return torch.ones_like(x)
+        return run
+
+    for name in ('all2all', 'mega_w8a8', 'mc2_w8a8'):
+        monkeypatch.setattr(npu_ops.moe, 'fused_moe_' + name, dispatch(name))
+    meta = MoeMetadata(moe_comm_type=MoECommType[route], ep_size=8, x_active_mask=torch.tensor([True, False]))
+    x = torch.ones(2, 16, dtype=torch.bfloat16)
+    ids = torch.arange(36, 44).expand(2, -1)
+    args = (torch.ones_like(ids).float(), ids, 8, False, meta)
+    npu_ops.fused_moe(x, x, x, *args)
+    npu_ops.fused_moe_w8a8(x, x, x, x, x, *args)
+    result = npu_ops.fused_moe_w8a8(x, x, x, x, x, *args, fused_scales=(x, x))
+    assert calls == ['all2all', 'all2all', 'mc2_w8a8' if route == 'DFC' else 'mega_w8a8']
+    assert meta.moe_comm_type == MoECommType[route]
+    if route == 'DFC':
+        assert not result[1].any()
+        meta.x_active_mask = torch.ones(512, dtype=torch.bool)
+        ids = torch.zeros(512, 17, dtype=torch.long)
+        npu_ops.fused_moe_w8a8(x[:1].expand(512, -1), x, x, x, x, ids.float(), ids, 17, False, meta,
+                               fused_scales=(x, x))
+        assert calls[-1] == 'all2all'
+
+
+@pytest.mark.parametrize('nn_layout', ['0', '1'])
+def test_shared_expert_uses_logical_linear_layout(monkeypatch, nn_layout):
+    from lmdeploy.pytorch.backends.ascend.qmodules import AscendLinearW8A8Impl
+    from lmdeploy.pytorch.kernels.ascend import prefill_shared_expert as shared
+
+    monkeypatch.setenv('DLINFER_LINEAR_USE_NN_LAYOUT', nn_layout)
+
+    def layer(out_features, in_features):
+        impl = AscendLinearW8A8Impl(in_features, out_features)
+        w = torch.arange(out_features * in_features, dtype=torch.int8).reshape(out_features, in_features)
+        w, scale, _ = impl.update_weights(w, torch.ones(out_features))
+        return SimpleNamespace(weight=w, scale=scale, quant_dtype=torch.int8, bias=None, tp=1, lora_adapters={})
+
+    x = SimpleNamespace(device=SimpleNamespace(type='npu'), dtype=torch.bfloat16, shape=(8, 16))
+    gate, down = layer(12, 16), layer(16, 6)
+    monkeypatch.setattr(shared, 'shared_expert_w8a8', lambda x, w1, s1, w2, s2, limit: (w1, w2))
+    w1, w2 = shared.try_shared_expert_w8a8(x, gate, down, 0.0)
+    assert torch.equal(w1, gate.weight.t())
+    assert torch.equal(w2, down.weight.t())
+
+
+def test_reload_packed_expert_weights(monkeypatch):
+    import sys
+
+    from lmdeploy.pytorch.backends.ascend import moe
+    from lmdeploy.pytorch.models.glm5_next import Glm5NextForConditionalGeneration
+    from lmdeploy.pytorch.nn.moe.w8a8 import FusedMoEW8A8, LinearWeightsW8A8
+
+    # Simulate the physical format only. Exercise the GLM and EP loaders,
+    # backend transposes and post-load scale packing unchanged.
+    nz = set()
+
+    def cast(weight, fmt):
+        if fmt == 29:
+            nz.add(weight.data_ptr())
+        else:
+            assert fmt == 2
+            nz.remove(weight.data_ptr())
+        return weight
+
+    monkeypatch.setitem(sys.modules, 'torch_npu', SimpleNamespace(npu_format_cast=cast))
+    monkeypatch.setattr(moe, 'weights_in_fused_layout', lambda w: w.data_ptr() in nz)
+    impl = moe.AscendFusedMoEW8A8Impl(1, 2)
+    monkeypatch.setattr(impl, '_can_pack', lambda w: True)
+    experts = FusedMoEW8A8.__new__(FusedMoEW8A8)
+    torch.nn.Module.__init__(experts)
+    experts.impl = impl
+    experts.gate_up = LinearWeightsW8A8(1, 8, 8, 'gate_up', 'cpu', expert_list=[1])
+    experts.down = LinearWeightsW8A8(1, 4, 8, 'down', 'cpu', expert_list=[1])
+    model = Glm5NextForConditionalGeneration.__new__(Glm5NextForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(num_hidden_layers=1, n_routed_experts=2, tie_word_embeddings=False)
+    model.mlp = torch.nn.Module()
+    model.mlp.experts = experts
+
+    gate = torch.arange(32, dtype=torch.int8).reshape(4, 8)
+    up, down = gate + 32, gate.t().contiguous()
+    scale = torch.full((4, 1), 0.12345)
+
+    def reload(tensors):
+        model.load_weights([('mlp.experts.1.' + name, tensor) for name, tensor in tensors.items()])
+        experts.update_weights()
+
+    reload({'gate_proj.weight': gate, 'up_proj.weight': up, 'down_proj.weight': down,
+            'gate_proj.scale': scale, 'up_proj.scale': scale, 'down_proj.scale': scale.repeat(2, 1)})
+    assert torch.equal(experts.gate_up.weight[0], torch.cat((gate, up)).t())
+    assert torch.equal(experts.down.weight[0], down.t())
+    reload({'up_proj.weight': -up, 'down_proj.weight': -down, 'up_proj.scale': scale * 2})
+    assert torch.equal(experts.gate_up.weight[0], torch.cat((gate, -up)).t())
+    assert torch.equal(experts.down.weight[0], -down.t())
+    scales = impl._fused_scales[0].int().view(torch.float32)
+    assert torch.equal(scales, torch.cat((scale, scale * 2)).view(1, -1))
+    reload({'gate_proj.weight': -gate})
+    assert torch.equal(experts.gate_up.weight[0], torch.cat((-gate, -up)).t())
+    assert torch.equal(experts.down.weight[0], -down.t())
+
+
+def test_nz_packing_requires_internal_format_and_registered_op(monkeypatch):
+    import sys
+
+    from lmdeploy.pytorch.backends.ascend.moe import AscendFusedMoEW8A8Impl
+
+    impl = AscendFusedMoEW8A8Impl(1, 8)
+    impl.ep_size = 8
+    weight = SimpleNamespace(device=SimpleNamespace(type='npu'))
+    monkeypatch.setenv('LMDEPLOY_ASCEND_FUSED_MOE', '1')
+    ops = SimpleNamespace()
+    options = {'ALLOW_INTERNAL_FORMAT': b'enable'}
+    monkeypatch.setattr(torch.ops, '_C_ascend', ops)
+    monkeypatch.setitem(sys.modules, 'torch_npu', SimpleNamespace(_C=SimpleNamespace(_npu_getOption=options.get)))
+    assert not impl._can_pack(weight)
+    ops.dispatch_ffn_combine = object()
+    assert impl._can_pack(weight)
+    options['ALLOW_INTERNAL_FORMAT'] = b'disable'
+    assert not impl._can_pack(weight)

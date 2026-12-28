@@ -35,6 +35,7 @@ class LinearWeightsW8A8(LinearWeights):
             device=device,
             expert_list=expert_list,
         )
+        self._unpack_weight = None
         self.weight.require_matching_dtype = quant_dtype == torch.int8
         scale = torch.empty((num_experts, out_features, 1), dtype=torch.float32, device=device)
         scale = torch.nn.Parameter(scale, requires_grad=False)
@@ -45,8 +46,17 @@ class LinearWeightsW8A8(LinearWeights):
         else:
             self.scale.weight_loader = self.weight_loader_scale_tp
 
-    def update_weight(self, weight: torch.Tensor, scale: torch.Tensor):
+    def weight_loader_ep(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor, expert_id: int, shard_id: str):
+        # Restore the checkpoint layout once, on the first local write. Keep
+        # the Parameter object used by the loader for the rest of this bucket.
+        if self._unpack_weight is not None and param is self.weight and expert_id in self.expert_map:
+            param.data = self._unpack_weight(param)
+            self._unpack_weight = None
+        super().weight_loader_ep(param, loaded_weight, expert_id, shard_id)
+
+    def update_weight(self, weight: torch.Tensor, scale: torch.Tensor, *, unpack_weight=None):
         """Update weight."""
+        self._unpack_weight = unpack_weight
         super().update_weight(weight=weight)
         self.weight.require_matching_dtype = self.weight.dtype == torch.int8
         weight_loader = self.scale.weight_loader
@@ -153,8 +163,9 @@ class FusedMoEW8A8(FusedMoEBase):
         (gate_up_weights, down_weights, gate_up_scale,
          down_scale) = self.impl.update_weights(self.gate_up.weight, self.down.weight, self.gate_up.scale,
                                                 self.down.scale)
-        self.gate_up.update_weight(gate_up_weights, gate_up_scale)
-        self.down.update_weight(down_weights, down_scale)
+        unpack_weight = getattr(self.impl, 'unpack_weight', None)
+        self.gate_up.update_weight(gate_up_weights, gate_up_scale, unpack_weight=unpack_weight)
+        self.down.update_weight(down_weights, down_scale, unpack_weight=unpack_weight)
 
     def dispatch(self, state: dict):
         """dispatch."""

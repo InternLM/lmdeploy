@@ -173,6 +173,7 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
         self.quant_dtype = quant_dtype
         self.act_func = act_func
         self._fused_scales = None
+        self._fallback_scales = None
         self._limit = getattr(act_func, 'keywords', {}).get('swiglu_limit')
 
     def _can_pack(self, weight):
@@ -183,8 +184,9 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
             return False
         import torch_npu
 
-        return (torch_npu.npu.config.allow_internal_format
-                and hasattr(torch.ops._C_ascend, 'dispatch_ffn_combine'))
+        # torch_npu 2.10 exposes allow_internal_format as a write-only option.
+        return (hasattr(torch.ops._C_ascend, 'dispatch_ffn_combine')
+                and torch_npu._C._npu_getOption('ALLOW_INTERNAL_FORMAT') == b'enable')
 
     @staticmethod
     def _to_nz(weight):
@@ -193,6 +195,17 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
         import torch_npu
 
         return torch_npu.npu_format_cast(weight.detach().transpose(1, 2).contiguous(), 29)
+
+    @staticmethod
+    def unpack_weight(weight):
+        """Restore [expert, out, in] before a partial checkpoint reload."""
+        if not weights_in_fused_layout(weight):
+            return weight
+        import torch_npu
+
+        # Convert NZ to ND before transposing. Even a square gate-up needs
+        # the transpose, and copying directly into an NZ slice is unsafe.
+        return torch_npu.npu_format_cast(weight.detach(), 2).transpose(1, 2).contiguous()
 
     def update_weights(
         self,
@@ -204,13 +217,16 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
         """Keep the ND layout unless the entire fused operator contract is
         available."""
         self._fused_scales = None
+        self._fallback_scales = None
+        scale_dtype = torch.bfloat16 if self.out_dtype == torch.bfloat16 else torch.float32
         if self._can_pack(gate_up_weights):
             gate_up_weights, down_weights = self._to_nz(gate_up_weights), self._to_nz(down_weights)
+            # Preserve FP32 checkpoint scales across partial updates. Only the
+            # grouped-matmul fallback consumes the rounded copies.
             self._fused_scales = pack_w8a8_scales(gate_up_scale, down_scale)
-        scale_dtype = torch.bfloat16 if self.out_dtype == torch.bfloat16 else torch.float32
-        gate_up_scale = gate_up_scale.to(scale_dtype)
-        down_scale = down_scale.to(scale_dtype)
-        return gate_up_weights, down_weights, gate_up_scale, down_scale
+            self._fallback_scales = (gate_up_scale.to(scale_dtype), down_scale.to(scale_dtype))
+            return gate_up_weights, down_weights, gate_up_scale, down_scale
+        return gate_up_weights, down_weights, gate_up_scale.to(scale_dtype), down_scale.to(scale_dtype)
 
     def forward(
         self,
@@ -231,16 +247,11 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
         moe_metadata = getattr(step_context, 'moe_metadata', None)
         if moe_metadata is None:
             raise RuntimeError('Ascend W8A8 MoE requires moe_metadata in the current step context.')
-        if moe_metadata.moe_comm_type == AscendMoECommType.MEGA and self._fused_scales is None:
-            if sp_valid_tokens is not None:
-                raise RuntimeError('Sequence-parallel MegaMoE requires packed weights on every rank')
-            moe_metadata = replace(moe_metadata, moe_comm_type=AscendMoECommType.ALLTOALL, x_active_mask=None)
         if sp_valid_tokens is not None:
             # The EP kernel still exchanges tokens with every expert rank.
             # Only the redundant TP split and output gather are disabled.
-            mc2_like = moe_metadata.moe_comm_type in (AscendMoECommType.MC2, AscendMoECommType.MEGA)
             active_mask = sp_active_mask
-            if mc2_like and active_mask is None:
+            if moe_metadata.moe_comm_type.uses_active_mask and active_mask is None:
                 if self._fused_scales is not None and sp_valid_tokens == 1 and hidden_states.size(0) > 1:
                     # Match moe_prepare's singleton workaround. The duplicate
                     # occupies a padding row which the model drops.
@@ -254,6 +265,8 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
                 active_mask = torch.arange(hidden_states.size(0), device=hidden_states.device) < sp_valid_tokens
             moe_metadata = replace(moe_metadata, tp_size=1, tp_rank=0, pad_size=0, x_active_mask=active_mask)
         moe_metadata.expert_ids_per_ep_rank = self.expert_ids_per_ep_rank
+        if self._fallback_scales is not None:
+            gate_up_scale, down_scale = self._fallback_scales
         output = fused_moe_w8a8(
             hidden_states,
             gate_up_weights,

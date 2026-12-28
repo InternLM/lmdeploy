@@ -1879,7 +1879,6 @@ class Glm5NextModel(nn.Module):
                 or all_routed_experts is not None or inputs.size(0) != 1):
             return None
         from lmdeploy.pytorch.backends.ascend.moe import AscendFusedMoEW8A8Impl
-        from lmdeploy.pytorch.kernels.ascend.types import MoECommType
 
         ctx = get_dist_manager().current_context()
         cfg = ctx.dist_config
@@ -1887,12 +1886,12 @@ class Glm5NextModel(nn.Module):
         moe_metadata = get_step_ctx_manager().current_context().moe_metadata
         if (cfg.dp != 1 or tp <= 1 or tp != cfg.ep or tp != cfg.mlp_tp or tp != cfg.world_size
                 or inputs.size(1) < 2 * tp or moe_metadata is None
-                or moe_metadata.moe_comm_type not in (MoECommType.MC2, MoECommType.MEGA)):
+                or not moe_metadata.moe_comm_type.uses_active_mask):
             return None
         if not all(isinstance(layer.mlp.experts.impl, AscendFusedMoEW8A8Impl)
                    for layer in self.layers if isinstance(layer.mlp, Glm5NextMoE)):
             return None
-        if (moe_metadata.moe_comm_type == MoECommType.MEGA
+        if (moe_metadata.moe_comm_type.requires_packed_weights
                 and any(layer.mlp.experts.impl._fused_scales is None
                         for layer in self.layers if isinstance(layer.mlp, Glm5NextMoE))):
             return None

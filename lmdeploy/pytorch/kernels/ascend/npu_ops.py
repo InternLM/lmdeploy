@@ -1,6 +1,5 @@
 # Copyright (c) 2024, DeepLink. All rights reserved.
 import math
-import os
 
 import torch
 import torch_npu
@@ -734,6 +733,10 @@ def fused_moe(
     chunked_moe_layout=None,
     act_func=None,
 ) -> Tensor:
+    # The step route is shared with quantized layers. BF16 still needs EP exchange.
+    comm_type = moe_metadata.moe_comm_type
+    if comm_type.requires_packed_weights:
+        comm_type = MoECommType.ALLTOALL
     topk_ids = topk_ids.to(torch.int32)
     (
         hidden_states,
@@ -749,12 +752,12 @@ def fused_moe(
         moe_metadata.tp_size,
         moe_metadata.ep_size,
         moe_metadata.tp_rank,
-        moe_metadata.moe_comm_type,
+        comm_type,
         topk_ids,
         topk_weights,
     )
 
-    if moe_metadata.moe_comm_type == MoECommType.MC2:
+    if comm_type == MoECommType.MC2:
         moe_output = moe.fused_moe_mc2(
             hidden_states,
             gate_up_weights,
@@ -769,7 +772,7 @@ def fused_moe(
             chunked_moe_layout,
             act_func=act_func,
         )
-    elif moe_metadata.moe_comm_type == MoECommType.ALLTOALL:
+    elif comm_type == MoECommType.ALLTOALL:
         moe_output = moe.fused_moe_all2all(
             hidden_states,
             gate_up_weights,
@@ -825,7 +828,10 @@ def fused_moe_w8a8(
     fused_scales=None,
     swiglu_limit: float = 0.0,
 ) -> Tensor:
-    """Dynamic W8A8 MoE using only public torch_npu operators."""
+    """Dispatch dynamic W8A8 experts with per-layer fallback."""
+    comm_type = moe_metadata.moe_comm_type
+    if comm_type.requires_packed_weights and (fused_scales is None or moe_metadata.x_active_mask is None):
+        comm_type = MoECommType.ALLTOALL
     topk_ids = topk_ids.to(torch.int32)
     (
         hidden_states,
@@ -841,7 +847,7 @@ def fused_moe_w8a8(
         moe_metadata.tp_size,
         moe_metadata.ep_size,
         moe_metadata.tp_rank,
-        moe_metadata.moe_comm_type,
+        comm_type,
         topk_ids,
         topk_weights,
         fused=fused_scales is not None,
@@ -850,11 +856,11 @@ def fused_moe_w8a8(
     # Prefill already uses the same padding, active-mask, and weight layout as MC2.
     # Select DFC only when its receive buffer can hold every possible route.
     route_slots = max(moe_metadata.ep_size, moe_metadata.tp_size) * hidden_states.shape[0] * topk_ids.shape[1]
-    prefill_dfc = (moe_metadata.moe_comm_type == MoECommType.MEGA
-                   and os.getenv('LMDEPLOY_ASCEND_PREFILL_DFC') == '1')
     eligible = (fused_scales is not None and x_active_mask is not None
                 and hidden_states.shape[0] <= 512 and route_slots <= 65536)
-    if moe_metadata.moe_comm_type == MoECommType.MC2 or (prefill_dfc and eligible):
+    if comm_type == MoECommType.DFC and not eligible:
+        comm_type = MoECommType.ALLTOALL
+    if comm_type in (MoECommType.MC2, MoECommType.DFC):
         if eligible:
             gate_up_scales, down_scales = fused_scales
             moe_output = moe.fused_moe_mc2_w8a8(
@@ -872,7 +878,7 @@ def fused_moe_w8a8(
                 max_output_size=max(512, route_slots),
                 swiglu_limit=swiglu_limit,
             )
-            if prefill_dfc:
+            if comm_type == MoECommType.DFC:
                 # DFC only guarantees values for active rows.
                 moe_output.masked_fill_(~x_active_mask[:, None], 0)
         else:
@@ -892,7 +898,7 @@ def fused_moe_w8a8(
                 down_scales,
                 act_func=act_func,
             )
-    elif moe_metadata.moe_comm_type == MoECommType.MEGA:
+    elif comm_type == MoECommType.MEGA:
         gate_up_scales, down_scales = fused_scales
         moe_output = moe.fused_moe_mega_w8a8(
             hidden_states,
@@ -908,7 +914,7 @@ def fused_moe_w8a8(
             x_active_mask,
             swiglu_limit=swiglu_limit,
         )
-    elif moe_metadata.moe_comm_type == MoECommType.ALLTOALL:
+    elif comm_type == MoECommType.ALLTOALL:
         moe_output = moe.fused_moe_all2all(
             hidden_states,
             gate_up_weights,
