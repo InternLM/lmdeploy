@@ -26,11 +26,13 @@ import pytest
 import torch
 
 from tests.pytorch.engine.golden_gate_support import model_dir
+from tests.pytorch.tm_4bit_utils import skip_on_hopper
 
 HF_AWQ_MODEL = 'Qwen/Qwen2.5-0.5B-Instruct-AWQ'
 GOLDEN_ENV = 'LMDEPLOY_RUN_W4A16_GOLDEN'
 
 pytestmark = [
+    skip_on_hopper,
     pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA'),
     pytest.mark.skipif(os.getenv(GOLDEN_ENV) != '1',
                        reason=f'set {GOLDEN_ENV}=1 to download the golden model'),
