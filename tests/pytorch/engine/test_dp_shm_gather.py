@@ -22,12 +22,9 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from lmdeploy.pytorch.disagg.config import EngineRole
-from lmdeploy.pytorch.strategies.ar.model_inputs import ARModelInputsStrategy
-from lmdeploy.pytorch.strategies.ar_spec.model_inputs import ARSpecModelInputsStrategy
-from lmdeploy.pytorch.strategies.dllm.model_inputs import DLLMModelInputsStrategy
 
 from lmdeploy.pytorch import envs
+from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.engine.model_agent import shm_dist_gather as shm
 from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, SleepWakeupState
 from lmdeploy.pytorch.engine.model_agent.dp_utils import (
@@ -37,6 +34,9 @@ from lmdeploy.pytorch.engine.model_agent.dp_utils import (
     _int64_fields,
 )
 from lmdeploy.pytorch.engine.model_agent.inputs_maker import DPForwardInputsMaker
+from lmdeploy.pytorch.strategies.ar.model_inputs import ARModelInputsStrategy
+from lmdeploy.pytorch.strategies.ar_spec.model_inputs import ARSpecModelInputsStrategy
+from lmdeploy.pytorch.strategies.dllm.model_inputs import DLLMModelInputsStrategy
 
 
 @pytest.fixture

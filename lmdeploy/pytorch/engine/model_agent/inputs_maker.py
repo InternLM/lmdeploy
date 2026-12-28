@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
+
 from lmdeploy.pytorch.disagg.config import EngineRole
 
 from .dp_utils import wait_dist_work

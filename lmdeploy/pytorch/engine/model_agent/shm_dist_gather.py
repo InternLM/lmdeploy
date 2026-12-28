@@ -26,9 +26,9 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from lmdeploy.utils import get_logger
 
 from lmdeploy.pytorch import envs
+from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
 MAX_FIELDS = 32  # Each rank owns four 64-byte cache lines per slot.

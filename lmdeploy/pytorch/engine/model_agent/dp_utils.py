@@ -7,6 +7,7 @@ from typing import ClassVar
 import numpy as np
 import torch
 import torch.distributed as dist
+
 from lmdeploy.utils import get_logger
 
 from .shm_dist_gather import MAX_FIELDS, get_channel
