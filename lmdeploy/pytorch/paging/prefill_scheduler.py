@@ -701,7 +701,7 @@ class _PrefillAdmissionAttempt:
         return self._resource_rollback_rejection
 
     def _has_private_local_tail(self) -> bool:
-        """Whether a private partial block prevents another trie match.
+        """Whether a local match would append shared blocks out of position.
 
         A block beyond ``history // block_size`` occupies the logical range
         that another shared match would append, misaligning table positions.
@@ -709,7 +709,15 @@ class _PrefillAdmissionAttempt:
         destination.
         """
         seq = self.seq
-        return seq.num_blocks > int(seq.num_history_ids) // seq.block_size
+        if seq.num_blocks > int(seq.num_history_ids) // seq.block_size:
+            return True
+        if not self.prefill_scheduler.is_ssm:
+            return False
+        # Decode can fill a private page without advancing the trie cursor.
+        # A sparse hit appends from the cursor, even after preemption.
+        cursor = seq.prefix_cache.trie_cursor
+        cursor_step = cursor.prefix_len if cursor is not None else 0
+        return cursor_step != seq.num_blocks * self.prefill_scheduler.block_trie.block_size
 
     def _token_budget_rejection(self):
         if self.turn_policy.allows_nonfinal_long_prefill:
