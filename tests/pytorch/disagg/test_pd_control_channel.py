@@ -400,15 +400,23 @@ def test_pd_failed_reconnect_does_not_publish_a_dead_peer():
             # one. Otherwise its first ACK can be routed to the closing PULL.
             sender = right.p2p_sender['left'].socket
             await asyncio.wait_for(left.control(peer, request('initial')), 2)
-            with sender.get_monitor_socket(events=zmq.EVENT_DISCONNECTED) as monitor:
+            events = zmq.EVENT_DISCONNECTED | zmq.EVENT_HANDSHAKE_SUCCEEDED
+            with sender.get_monitor_socket(events=events) as monitor:
                 with pytest.raises(RuntimeError, match='worker failed'):
                     connect('inproc://unavailable')
                 await asyncio.wait_for(monitor.recv_multipart(), 2)
-            assert left.connected_peer_epochs() == {}
-            with pytest.raises(ConnectionError, match='not connected'):
-                await asyncio.wait_for(left.control(peer, request('disconnected')), 1)
-            assert len(left.p2p_sender[peer].messages) == 1
-            connect(address)
+                # The transport event can precede removal from PUSH's writable pipes.
+                async def wait_for_detach():
+                    while sender.getsockopt(zmq.EVENTS) & zmq.POLLOUT:
+                        await asyncio.sleep(.001)
+
+                await asyncio.wait_for(wait_for_detach(), 2)
+                assert left.connected_peer_epochs() == {}
+                with pytest.raises(ConnectionError, match='not connected'):
+                    await asyncio.wait_for(left.control(peer, request('disconnected')), 1)
+                assert len(left.p2p_sender[peer].messages) == 1
+                connect(address)
+                await asyncio.wait_for(monitor.recv_multipart(), 2)
             assert left.connected_peer_epochs() == {peer: 'epoch'}
             assert left.engine.executor.p2p_connect.call_count == 2
             await asyncio.wait_for(left.control(peer, request('retry')), 2)
