@@ -62,3 +62,22 @@ def test_mla_contig_value_weight_per_impl_cache_and_refresh(monkeypatch):
         assert impl._value_weight_t(weights).data_ptr() == ptr
         torch.testing.assert_close(impl._value_weight_t(weights).float(),
                                    torch.ones(heads, rank, v_dim))
+
+
+def test_weight_cache_refresh_stability_20_rounds_under_inference_mode():
+    impl = DefaultResidualMLPImpl()
+    a = torch.zeros(4)
+    p = torch.zeros(4)
+    m = torch.zeros(4)
+    with torch.inference_mode():
+        impl.prepare_weights(a, p, m)
+        ptrs = [t.data_ptr() for t in impl._scales_f32_cache]
+        for round_index in range(1, 21):
+            a.data.copy_(torch.full((4, ), float(round_index)))
+            p.data.copy_(torch.full((4, ), float(round_index + 1)))
+            m.data.copy_(torch.full((4, ), float(round_index + 2)))
+            impl.prepare_weights(a, p, m)
+            assert [t.data_ptr() for t in impl._scales_f32_cache] == ptrs
+            assert torch.equal(impl._scale_f32(a, 0), torch.full((4, ), float(round_index)))
+            assert torch.equal(impl._scale_f32(p, 1), torch.full((4, ), float(round_index + 1)))
+            assert torch.equal(impl._scale_f32(m, 2), torch.full((4, ), float(round_index + 2)))

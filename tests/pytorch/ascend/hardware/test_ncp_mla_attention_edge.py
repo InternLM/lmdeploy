@@ -50,7 +50,7 @@ def _mla_reference(q_all, gain, ckw, vwt, idx, pages, scales, tokend, window,
 def _mla_edge_tensors(rows, heads, rank, qk_dim, pos_dim, v_dim, window, slots, seed):
     torch.manual_seed(seed)
     q_all = (torch.randn((rows, heads, qk_dim + pos_dim)) * 0.1).to('npu').bfloat16()
-    gain = torch.ones(qk_dim, dtype=torch.float32, device='npu')
+    gain = torch.ones(qk_dim, dtype=torch.bfloat16, device='npu')
     ckw = (torch.randn((heads, qk_dim, rank)) * 0.1).to('npu').bfloat16()
     vwt = (torch.randn((heads, rank, v_dim)) * 0.1).to('npu').bfloat16()
     pages = (torch.randn((slots, rank + pos_dim)) * 0.3).to('npu').bfloat16()

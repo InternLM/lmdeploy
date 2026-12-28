@@ -389,8 +389,8 @@ def _validate_mla_inputs(q_all, gain, content_key_weight, value_weight_t, idx, p
         raise ValueError('position width must be a positive multiple of 64.')
     if block_d is not None and (block_d <= 0 or rank % block_d != 0):
         raise ValueError('rank must be divisible by block_d.')
-    if gain.dtype != torch.float32 or gain.shape != (qk_dim,):
-        raise ValueError('gain must be float32 [qk_dim].')
+    if gain.dtype not in (torch.bfloat16, torch.float32) or gain.shape != (qk_dim,):
+        raise ValueError('gain must be bfloat16 or float32 [qk_dim].')
     if (content_key_weight.dtype != torch.bfloat16
             or content_key_weight.shape != (heads, qk_dim, rank)):
         raise ValueError('content_key_weight must be bfloat16 [heads, qk_dim, rank].')
