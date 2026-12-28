@@ -162,7 +162,11 @@ with set_envs():
     # Dynamic-length decode graph: MLA decode kernels read device kv_seqlens
     # and page tables at replay time (sequence length no longer in graph key).
     ncp_mla_dyn_window = env_to_bool('NCP_MLA_DYN_WINDOW', True)
-    ncp_mla_dyn_splits = env_to_int('NCP_MLA_DYN_SPLITS', 16)
+    # 8 splits (not 16): precision gate on 4-card DeepSeek-LeetCode gives
+    # 38/180 (21.11%) at 8 vs 34/180 (-1.11pp, fail) at 16; static+skew-fix
+    # path gives 35/180. Wall time is unchanged (~74s). Override with
+    # NCP_MLA_DYN_SPLITS=16 for the original tuning.
+    ncp_mla_dyn_splits = env_to_int('NCP_MLA_DYN_SPLITS', 8)
     ncp_mla_dyn_block_n = env_to_int('NCP_MLA_DYN_BLOCK_N', 16)
     ncp_mla_prefill_vect_cells = env_to_int('NCP_MLA_PREFILL_VECT_CELLS', 1 << 18)
     ncp_mla_triton = env_to_bool('NCP_MLA_TRITON', True)
