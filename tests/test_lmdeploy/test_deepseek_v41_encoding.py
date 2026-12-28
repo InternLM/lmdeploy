@@ -1695,8 +1695,8 @@ def test_update_weights_endpoint_completes_weights_on_finished() -> None:
     from unittest.mock import Mock
 
     from fastapi import APIRouter
-    from lmdeploy.serve.core.async_engine import AsyncEngine
 
+    from lmdeploy.serve.core.async_engine import AsyncEngine
     from lmdeploy.serve.openai.endpoints.management import register
     from lmdeploy.serve.openai.protocol import UpdateParamsRequest
 

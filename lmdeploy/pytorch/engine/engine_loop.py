@@ -12,13 +12,13 @@ from lmdeploy.pytorch.disagg.config import PD_RENEW_INTERVAL, PD_SHUTDOWN_TIMEOU
 from lmdeploy.pytorch.disagg.conn.protocol import PDControlRequest
 from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch, PDTransferResult
 from lmdeploy.pytorch.trace import complete_prefill, discard_prefill
-from lmdeploy.pytorch.utils import cancel_async_tasks, wait_for_async_tasks
 from lmdeploy.trace import ENABLED as TRACE_ENABLED
 from lmdeploy.utils import get_logger
 from torch.profiler import record_function
 
 from lmdeploy.messages import RequestMetrics
 from lmdeploy.pytorch.messages import MessageStatus, UpdateTokenMode
+from lmdeploy.pytorch.utils import cancel_async_tasks, wait_for_async_tasks
 
 from .engine import InferOutput, ResponseType, response_reqs
 

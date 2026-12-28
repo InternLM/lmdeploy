@@ -8,6 +8,8 @@ import triton.language as tl
 @triton.jit(do_not_specialize=['counter', 'step', 'seed'])
 def _gumbel_kernel(Base, Bias, Temp, Greedy, Packed, Z, Max, Sum, seed, counter, step,
                    base_stride, bias_stride, start, valid, shard, steps, BLOCK: tl.constexpr):
+    """Triton kernel fusing sharded Markov logits, Gumbel draw, and softmax
+    stats."""
     row = tl.program_id(0)
     temp = tl.maximum(tl.load(Temp + row).to(tl.float32), 1.e-5)
     index = row * steps + step
@@ -52,6 +54,8 @@ def _gumbel_kernel(Base, Bias, Temp, Greedy, Packed, Z, Max, Sum, seed, counter,
 
 @triton.jit
 def _normalize_kernel(Z, Max, Sum, shard, valid, BLOCK: tl.constexpr):
+    """Triton kernel normalizing sharded draft probabilities with global
+    stats."""
     row = tl.program_id(0)
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     ptr = Z + row * shard + cols

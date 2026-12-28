@@ -130,7 +130,8 @@ def reindex_sampling_delta(
 
 
 def apply_identity_delta(inputs: ModelInputs, delta: ModelInputsDelta):
-    """Advance scalar bounds and swap only changed tensors in the retained batch."""
+    """Advance scalar bounds and swap only changed tensors in the retained
+    batch."""
     if delta.block_offsets is not None:
         inputs.block_offsets = delta.block_offsets
         inputs.block_table_version = delta.block_table_version

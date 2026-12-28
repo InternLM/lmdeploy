@@ -4,7 +4,8 @@ import torch
 
 
 def checkpoint_tensors(model, *, dense=False):
-    """Create every logical field, including unpacked merged projections and packed FP4 experts."""
+    """Create every logical field, including unpacked merged projections and
+    packed FP4 experts."""
     params = dict(model.named_parameters())
     args = model.args
     block = getattr(model.layers[0].attn.wq_a_wkv, 'block_size', 1)
@@ -48,10 +49,11 @@ def checkpoint_tensors(model, *, dense=False):
 
 
 def build_tiny_model(draft, *, quantized=True):
+    from lmdeploy.pytorch.models.patch import build_model_context
+
     from lmdeploy.pytorch.model_inputs import SpecModelBuildContext, StepContextManager
     from lmdeploy.pytorch.models.deepseek_v41.dspark import DeepseekV41DSparkModel, prepare_v41_dspark_hf_config
     from lmdeploy.pytorch.models.deepseek_v41.model import DeepseekV41ForCausalLM
-    from lmdeploy.pytorch.models.patch import build_model_context
     from tests.pytorch.model.test_deepseek_v41_dspark import _make_tiny_v41_bundled_hf_config
     from tests.pytorch.models.test_deepseek_v41_model import _build_ctx_for_config, _make_tiny_v41_config
 

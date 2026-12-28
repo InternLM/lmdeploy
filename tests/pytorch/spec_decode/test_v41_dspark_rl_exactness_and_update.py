@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""CPU contracts for target-only rollout data and bundled draft weight transactions."""
+"""CPU contracts for target-only rollout data and bundled draft weight
+transactions."""
 import asyncio
 import base64
 import os
@@ -13,6 +14,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
+from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
 
 from lmdeploy.pytorch.backends.default.multinomial_sampling import DefaultMultinomialSamplingImpl
 from lmdeploy.pytorch.backends.default.rejection_sampling import DefaultRejectionSamplingImpl
@@ -24,7 +26,6 @@ from lmdeploy.pytorch.messages import SamplingParam, SequenceMeta, UpdateTokenMo
 from lmdeploy.pytorch.model_inputs import ModelInputs
 from lmdeploy.pytorch.models.deepseek_v41.dspark_av import DSparkAdaptiveVerification
 from lmdeploy.pytorch.paging.scheduler import Scheduler
-from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
 from lmdeploy.pytorch.spec_decode.reject_sampler import RejectionSampler
 from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
 from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
@@ -324,7 +325,8 @@ def test_rollout_r3_and_logprobs_vs_ar(mode, stop_kind):
 
 
 class _Head(torch.nn.Module):
-    """A packed output head that rejects activation casts and caches a derived scale."""
+    """A packed output head that rejects activation casts and caches a derived
+    scale."""
 
     def __init__(self, scale, dtype=torch.float8_e4m3fn):
         super().__init__()
@@ -369,9 +371,10 @@ class _Target(torch.nn.Module):
 
 
 def _draft():
+    from lmdeploy.pytorch.models.patch import BuildModelContext, build_model_context
+
     from lmdeploy.pytorch.model_inputs import SpecModelBuildContext, StepContextManager
     from lmdeploy.pytorch.models.deepseek_v41.dspark import DeepseekV41DSparkModel, prepare_v41_dspark_hf_config
-    from lmdeploy.pytorch.models.patch import BuildModelContext, build_model_context
     from tests.pytorch.model.test_deepseek_v41_dspark import _make_tiny_v41_bundled_hf_config
 
     cfg = prepare_v41_dspark_hf_config(_make_tiny_v41_bundled_hf_config(dspark_n_routed_experts=4))
@@ -444,8 +447,9 @@ def worker(monkeypatch):
 
 
 def _params(agent, weights, finished=True):
-    from lmdeploy.serve.openai.protocol import UpdateParamsRequest
     from lmdeploy.utils import FlattenedTensorBucket
+
+    from lmdeploy.serve.openai.protocol import UpdateParamsRequest
 
     # Actor transport sends separate homogeneous weight and scale buckets.
     groups = {}
@@ -700,7 +704,8 @@ def test_frozen_level2_sleep_reuses_loaded_draft(worker, monkeypatch):
 
 
 def test_mixed_ragged_exports_match_accepted_target_rows():
-    """All six AV prefix lengths share one pack, including a random zero-draft row."""
+    """All six AV prefix lengths share one pack, including a random zero-draft
+    row."""
     spec = _spec_agent('processed_logprobs')
     worker = BaseModelAgent.__new__(BaseModelAgent)
     worker.spec_agent = spec
@@ -790,6 +795,7 @@ def test_humming_full_pair_updated_once_and_other_stages_clean(worker):
 @pytest.mark.parametrize('frozen', [True, False])
 def test_bundled_empty_init_loads_only_frozen_draft(frozen, monkeypatch):
     from lmdeploy.pytorch.models.patch import BuildModelContext
+
     from lmdeploy.pytorch.spec_decode.proposers.base import BaseSpecProposer
     from lmdeploy.pytorch.spec_decode.proposers.dspark import DSpark
 

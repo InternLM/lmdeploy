@@ -17,13 +17,13 @@ from typing import Any
 import numpy as np
 import torch
 import torch.distributed as dist
+from lmdeploy.utils import get_logger
 
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.dspark import DSparkOpsBuildSpec, default_dspark_ops
 from lmdeploy.pytorch.backends.rejection_sampling import PLACEHOLDER_TOKEN_ID
 from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, SamplingInputs
 from lmdeploy.pytorch.model_inputs import ModelInputs
-from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
 
@@ -64,7 +64,8 @@ def packed_request_sizes(batches: Iterable[int], width: int) -> tuple[int, ...]:
 
 
 def packed_token_sizes(capacity: int, width: int) -> tuple[int, ...]:
-    """Return monotonically increasing token capacities for one request bucket."""
+    """Return monotonically increasing token capacities for one request
+    bucket."""
     capacity = max(1, int(capacity))
     width = max(1, int(width))
     limit = capacity * width
@@ -99,12 +100,14 @@ def packed_graph_shape(
     tokens: int,
     max_width: int,
 ) -> tuple[int, int]:
-    """Return ``(batch_capacity, token_capacity)`` for packed AV CUDA graphs."""
+    """Return ``(batch_capacity, token_capacity)`` for packed AV CUDA
+    graphs."""
     return _graph_shape_for_buckets(packed_request_sizes(batch_buckets, max_width), batch, tokens, max_width)
 
 
 def _graph_shape_for_buckets(req_sizes, batch, tokens, max_width):
-    """Use resolved capture sizes verbatim, without inserting uncaptured intermediate buckets."""
+    """Use resolved capture sizes verbatim, without inserting uncaptured
+    intermediate buckets."""
     batch_cap = padded_tokens(req_sizes, batch)
     if not batch <= tokens <= batch * max_width:
         raise ValueError(
@@ -115,7 +118,8 @@ def _graph_shape_for_buckets(req_sizes, batch, tokens, max_width):
 
 
 def has_guided_response_formats(sampling_inputs: Any) -> bool:
-    """Return whether any request in ``sampling_inputs`` has an active guided response format."""
+    """Return whether any request in ``sampling_inputs`` has an active guided
+    response format."""
     if sampling_inputs is None:
         return False
     rfs = getattr(sampling_inputs, 'response_formats', None)
@@ -123,11 +127,14 @@ def has_guided_response_formats(sampling_inputs: Any) -> bool:
 
 
 def _pack_layout(caps, width, total, dense=None, packed=None):
+    """Dispatch AV verification layout packing to the active DSpark ops
+    backend."""
     return default_dspark_ops().pack_layout(caps, width, total, dense, packed)
 
 
 def warmup_dspark_av_kernels(device: torch.device | str, num_spec_tokens: int = 5) -> None:
-    """Pre-compile DSpark AV backend kernels so step 1 incurs zero JIT latency."""
+    """Pre-compile DSpark AV backend kernels so step 1 incurs zero JIT
+    latency."""
     default_dspark_ops().warmup_av_kernels(device, num_spec_tokens=num_spec_tokens)
 
 
@@ -143,7 +150,8 @@ def assign_draft_token_budget(
     draft_budget: int,
     survival_scratch: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Admit the globally highest-survival ``draft_budget`` prefix slots in place.
+    """Admit the globally highest-survival ``draft_budget`` prefix slots in
+    place.
 
     ``capacities`` enters holding each request's eligible draft count and exits
     holding its admitted verified draft count (guaranteed prefix per request
@@ -215,7 +223,8 @@ def _default_analytical_cost_tables(
     max_spec_tokens: int,
     attn_tp: int = 8,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """H200 attn_tp-aware smooth analytical cost tables before online profiling."""
+    """H200 attn_tp-aware smooth analytical cost tables before online
+    profiling."""
     max_tokens = max(1, max_num_reqs * (max_spec_tokens + 1))
     reqs = np.arange(max_num_reqs + 1, dtype=np.float64)
     toks = np.arange(max_tokens + 1, dtype=np.float64)
@@ -272,7 +281,8 @@ def _default_analytical_cost_tables(
 
 
 class _StaleConfidenceRing:
-    """Async pinned D2H ring so host budget selection never blocks the hot step."""
+    """Async pinned D2H ring so host budget selection never blocks the hot
+    step."""
 
     def __init__(self, max_slots: int, num_steps: int, device: torch.device, ring_depth: int = 2):
         self.max_slots = max(1, int(max_slots))
@@ -311,6 +321,8 @@ class _StaleConfidenceRing:
         self._free = deque(range(1, self.ring_depth))
 
     def reset_slots(self, slot_ids: Iterable[int]) -> None:
+        """Reset stale Markov confidence history to 1.0 for recycled state
+        slots."""
         ids = [int(s) for s in slot_ids if 0 <= int(s) < self.max_slots]
         if not ids:
             return
@@ -325,6 +337,8 @@ class _StaleConfidenceRing:
     def reset_all(self) -> None:
         # A reset need not drain the copy stream. Ignore old snapshots
         # until their events permit the corresponding slots to be reused.
+        """Reset all slots and pending transfers in the stale confidence
+        ring."""
         self._slot_gen.fill(0)
         self._lagged_host.fill(1.0)
         self._gpu_live.fill_(1.0)
@@ -337,6 +351,8 @@ class _StaleConfidenceRing:
     def _poll(self):
         # A single copy stream completes snapshots in FIFO order. Neither
         # the active reader nor an unfinished copy may be used for writes.
+        """Drain completed async device-to-host confidence copies without
+        blocking."""
         while self._pending:
             idx = self._pending[0]
             if idx not in self._discard and self._snapshot_gen[idx] >= self.proposal_gen:
@@ -361,13 +377,18 @@ class _StaleConfidenceRing:
                       where=self._eligible(idx, slice(None)))
 
     def _eligible(self, idx, slots):
+        """Return whether a lagged confidence entry is valid for the current
+        slots."""
         if self._already_lagged[idx]:
             return True
         return self._slot_gen[:-1][slots, None] > self._snapshot_gen[idx]
 
     def record(self, confidences: torch.Tensor, slot_ids: torch.Tensor,
                slots_cpu: np.ndarray | None = None) -> None:
-        """Publish a snapshot if space is available. Never wait for the host reader."""
+        """Publish a snapshot if space is available.
+
+        Never wait for the host reader.
+        """
         if confidences.numel() == 0 or slot_ids.numel() == 0:
             return
         self.proposal_gen += 1
@@ -403,7 +424,8 @@ class _StaleConfidenceRing:
         self._pending.append(idx)
 
     def read_stale_np(self, slots: np.ndarray) -> np.ndarray:
-        """Return ``[B, num_steps]`` FP32 stale confidences on host without syncing."""
+        """Return ``[B, num_steps]`` FP32 stale confidences on host without
+        syncing."""
         self._poll()
         safe = np.clip(slots.astype(np.int64, copy=False), 0, self.max_slots - 1)
         # A previously completed snapshot may have become eligible since
@@ -417,10 +439,12 @@ class _StaleConfidenceRing:
 
     @property
     def lagged_gpu(self) -> torch.Tensor:
+        """Return the GPU tensor view of lagged per-slot Markov confidences."""
         return self._lagged[:self.max_slots]
 
     @property
     def live_gpu(self) -> torch.Tensor:
+        """Return the GPU tensor view of latest per-slot Markov confidences."""
         return self._gpu_live
 
 
@@ -463,7 +487,8 @@ class DSparkAdaptiveVerification:
         self._dspark_ops = get_backend().build_op(DSparkOpsBuildSpec())
 
     def sync_cache_config(self, cache_config: Any) -> None:
-        """Expand state-slot tracking after executor resolves ``num_state_caches``."""
+        """Expand state-slot tracking after executor resolves
+        ``num_state_caches``."""
         if cache_config is None:
             return
         max_batches = int(getattr(cache_config, 'max_batches', 256) or 256)
@@ -499,6 +524,8 @@ class DSparkAdaptiveVerification:
         cudagraph_limit: int = 0,
         tp_group: Any = None,
     ) -> None:
+        """Install profiled draft/verify cost curves and rebuild lookup
+        tables."""
         cpu_tp_group = getattr(tp_group, 'cpu_group', tp_group)
         if cpu_tp_group is not None and dist.is_initialized() and dist.get_world_size(group=cpu_tp_group) > 1:
             payload = [draft_curve, verify_curve, float(kv_cost_ms_per_token)]
@@ -516,6 +543,7 @@ class DSparkAdaptiveVerification:
         self.kv_cost_ms_per_token = float(kv_cost_ms_per_token)
 
     def close(self) -> None:
+        """Close the shared-memory budget broadcast channel if open."""
         if self._budget_channel is not None:
             self._budget_channel.close(notify_peers=False)
         self._budget_group = self._budget_channel = None
@@ -523,6 +551,7 @@ class DSparkAdaptiveVerification:
         self._survival_scratch = None
 
     def warmup(self, group) -> None:
+        """Warm up budget broadcast channels and Triton AV kernels."""
         self.prepare_budget_broadcast(group)
         if self.device.type == 'cuda':
             slot = torch.zeros(1, device=self.device, dtype=torch.long)
@@ -530,6 +559,7 @@ class DSparkAdaptiveVerification:
                 self.build_layout(slot, None, count, exact_total_tokens=count + 1)
 
     def prepare_budget_broadcast(self, group) -> None:
+        """Initialize the TP CPU broadcast channel for AV draft budgets."""
         if group is self._budget_group:
             return
         self.close()
@@ -541,15 +571,20 @@ class DSparkAdaptiveVerification:
         self._budget_group = group
 
     def reset_runtime_state(self) -> None:
+        """Reset budget channels, confidence ring, and threshold state."""
         self.close()
         self._ring.reset_all()
         self.last_stop_threshold = 0.0
 
     def reset_slots(self, slot_ids: Iterable[int]) -> None:
+        """Clear cached AV confidence entries for freed or reset request
+        slots."""
         self._ring.reset_slots(slot_ids)
 
     def record_confidences(self, confidences: torch.Tensor | None, slot_ids: torch.Tensor | None,
                            slots_cpu: np.ndarray | None = None) -> None:
+        """Record newly proposed Markov confidences asynchronously into the
+        ring."""
         if confidences is None or slot_ids is None:
             return
         self._ring.record(confidences, slot_ids, slots_cpu)
@@ -564,7 +599,8 @@ class DSparkAdaptiveVerification:
         budget_step: int = 1,
         tp_group: Any = None,
     ) -> tuple[int, float]:
-        """Choose throughput-optimal ``draft_budget`` and broadcast from TP rank 0."""
+        """Choose throughput-optimal ``draft_budget`` and broadcast from TP
+        rank 0."""
         cpu_group = getattr(tp_group, 'cpu_group', tp_group)
         multi = cpu_group is not None and dist.is_initialized() and dist.get_world_size(group=cpu_group) > 1
         owner = not multi or dist.get_rank(group=cpu_group) == 0
@@ -588,6 +624,8 @@ class DSparkAdaptiveVerification:
         return draft_budget, stop_threshold
 
     def _select_local_budget(self, scheduled_drafts, slots, num_kv_tokens, total_kv_tokens, budget_step):
+        """Solve the throughput-optimal draft token budget from lagged
+        confidences."""
         num_reqs = int(scheduled_drafts.shape[0])
         if not num_reqs:
             return 0, 0.0
@@ -641,6 +679,8 @@ class DSparkAdaptiveVerification:
         return draft_budget, stop_threshold
 
     def _get_survival_scratch(self, num_reqs: int, device: torch.device) -> torch.Tensor:
+        """Return a reusable GPU scratch tensor for survival probability
+        sorting."""
         needed = max(1, num_reqs * self.num_spec_tokens)
         if (
             self._survival_scratch is None
@@ -662,7 +702,8 @@ class DSparkAdaptiveVerification:
         dense_ids: torch.Tensor | None = None,
         packed_ids: torch.Tensor | None = None,
     ) -> VerificationLayout:
-        """Allocate per-request verified prefixes and assemble ``VerificationLayout``."""
+        """Allocate per-request verified prefixes and assemble
+        ``VerificationLayout``."""
         device = slot_ids.device
         batch_size = int(slot_ids.numel())
         max_spec = self.num_spec_tokens
@@ -777,7 +818,8 @@ class DSparkAdaptiveVerification:
         slots_cpu: np.ndarray | None = None,
         guided_active: bool = False,
     ) -> int:
-        """Select a batch-aligned decode draft budget before DP metadata gathering."""
+        """Select a batch-aligned decode draft budget before DP metadata
+        gathering."""
         batch_size = int(model_inputs.seq_length.numel())
         full_budget = batch_size * self.num_spec_tokens
         if (
@@ -824,7 +866,8 @@ class DSparkAdaptiveVerification:
         forced_draft_budget: int | None = None,
         guided_active: bool = False,
     ) -> tuple[ModelInputs, Any]:
-        """Trim verify ``ModelInputs`` to confidence-selected per-request prefixes."""
+        """Trim verify ``ModelInputs`` to confidence-selected per-request
+        prefixes."""
         if guided_active or not model_inputs.is_decoding or model_inputs.is_dummy:
             return model_inputs, extra_inputs
         batch_size = int(model_inputs.seq_length.numel())
@@ -889,7 +932,8 @@ def _append_draft_prefix_to_ids(
     rows: torch.Tensor,
     cols: torch.Tensor,
 ) -> torch.Tensor:
-    """Right-align ``[pad..., base_ids[r], draft_token_ids[r, :c]]`` for each verified ``(r, c)``."""
+    """Right-align ``[pad..., base_ids[r], draft_token_ids[r, :c]]`` for each
+    verified ``(r, c)``."""
     num_drafts = int(draft_token_ids.size(1))
     rows_l = rows.long()
     if num_drafts == 0 or rows_l.numel() == 0:
@@ -914,7 +958,8 @@ def expand_sampling_inputs_with_draft_prefix(
     *,
     layout: VerificationLayout | None = None,
 ) -> SamplingInputs:
-    """Append each verified position's draft prefix to ``generated_ids`` / ``all_ids`` (no-op when both None)."""
+    """Append each verified position's draft prefix to ``generated_ids`` /
+    ``all_ids`` (no-op when both None)."""
     gen_ids = request_inputs.generated_ids
     all_ids = request_inputs.all_ids
     if (gen_ids is None and all_ids is None) or draft_token_ids is None or draft_token_ids.numel() == 0:
@@ -950,7 +995,8 @@ def expand_sampling_inputs_packed(
     *,
     draft_token_ids: torch.Tensor | None = None,
 ) -> SamplingInputs:
-    """Expand per-request ``SamplingInputs`` to packed AV rows lazily without hot-path D2H syncs."""
+    """Expand per-request ``SamplingInputs`` to packed AV rows lazily without
+    hot-path D2H syncs."""
     if layout.anchors_only:
         return sampling_inputs
 
@@ -1000,7 +1046,8 @@ def expand_spec_sampling_inputs(
     draft_token_ids: torch.Tensor | None,
     rectangular_expand_fn: Any,
 ) -> SamplingInputs:
-    """Unified packed/rectangular ``SamplingInputs`` expansion with ``B05`` draft-prefix history."""
+    """Unified packed/rectangular ``SamplingInputs`` expansion with ``B05``
+    draft-prefix history."""
     if layout is not None:
         return expand_sampling_inputs_packed(sampling_inputs, layout, draft_token_ids=draft_token_ids)
     expanded = rectangular_expand_fn(sampling_inputs, num_expand)
@@ -1016,7 +1063,8 @@ def packed_rejection_sample(
     layout: VerificationLayout,
     request_inputs: SamplingInputs | None,
 ) -> tuple[torch.LongTensor, torch.LongTensor, torch.LongTensor]:
-    """Run exact greedy or probabilistic rejection sampling over packed AV logits.
+    """Run exact greedy or probabilistic rejection sampling over packed AV
+    logits.
 
     Returns ``(output_token_ids [B, K+1], num_rejected_tokens [B], next_token_ids [B])``
     where ``num_rejected_tokens`` is measured against the full ``K = draft_ids.size(1)``
@@ -1125,7 +1173,8 @@ def try_pure_greedy_rejection_sample(
     layout: VerificationLayout | None,
     guided_processors: dict | None,
 ) -> Any | None:
-    """Fast pure-greedy decode verification bypassing SamplingInputs expansion & FusedLogitsProcessor."""
+    """Fast pure-greedy decode verification bypassing SamplingInputs expansion
+    & FusedLogitsProcessor."""
     if (
         not model_inputs.is_decoding
         or sampling_inputs.max_top_k != 1

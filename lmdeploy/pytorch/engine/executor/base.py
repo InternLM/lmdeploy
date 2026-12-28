@@ -6,6 +6,11 @@ import math
 from pathlib import PurePosixPath
 from typing import Any, NamedTuple
 
+from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
+from lmdeploy.pytorch.disagg.conn.protocol import DistServeInitRequest, DistServeKVTransferEndpointInfo
+from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch
+from lmdeploy.utils import get_logger
+
 from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.config import (
@@ -23,11 +28,7 @@ from lmdeploy.pytorch.consts import (
     GDN_REPLAY_RAW_K_CACHE_NAME,
     GDN_REPLAY_RAW_V_CACHE_NAME,
 )
-from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
-from lmdeploy.pytorch.disagg.conn.protocol import DistServeInitRequest, DistServeKVTransferEndpointInfo
-from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch
 from lmdeploy.pytorch.engine.weight_update import WeightUpdateState
-from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
 
@@ -291,7 +292,8 @@ class ExecutorBase:
         raise NotImplementedError('Not Implemented.')
 
     def get_weight_update_state(self) -> WeightUpdateState:
-        """Return dirty state, committed epoch and outstanding transaction owner."""
+        """Return dirty state, committed epoch and outstanding transaction
+        owner."""
         raise NotImplementedError('Not Implemented.')
 
     def has_dirty_weight_update(self) -> bool:

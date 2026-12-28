@@ -8,12 +8,15 @@ from unittest.mock import AsyncMock, Mock
 import numpy as np
 import pytest
 import torch
+from lmdeploy.pytorch.disagg.config import EngineRole
+from lmdeploy.pytorch.strategies.ar.engine import AREngineStrategy
+from lmdeploy.pytorch.strategies.ar_spec.engine import ARSpecEngineStrategy
+from lmdeploy.pytorch.strategies.ar_spec.sampling import ARSpecSamplingStrategy
 
 from lmdeploy.pytorch import model_inputs as mi
 from lmdeploy.pytorch.backends.cuda.graph_runner.runner import CUDAGraphRunner
 from lmdeploy.pytorch.backends.cuda.op_backend import CudaOpsBackend
 from lmdeploy.pytorch.block import LogicalTokenBlocks
-from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync, InputsMakerConfig, _ForwardInputsTask
 from lmdeploy.pytorch.engine.logits_process import SamplingInputs, SamplingInputsDelta
 from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
@@ -24,13 +27,10 @@ from lmdeploy.pytorch.models.deepseek_v41.dspark import DeepseekV41DSparkModel
 from lmdeploy.pytorch.models.deepseek_v41.model import DeepseekV41ForCausalLM
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta
 from lmdeploy.pytorch.paging.block_manager.default_block_manager import DefaultBlockManager
-from lmdeploy.pytorch.strategies.ar.engine import AREngineStrategy
 from lmdeploy.pytorch.strategies.ar.model_agent import ARStoppingCriteria
 from lmdeploy.pytorch.strategies.ar.sampling import ARSamplingStrategy
 from lmdeploy.pytorch.strategies.ar.step_inputs import ARStepInputs
-from lmdeploy.pytorch.strategies.ar_spec.engine import ARSpecEngineStrategy
 from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs, ARSpecStoppingCriteria
-from lmdeploy.pytorch.strategies.ar_spec.sampling import ARSpecSamplingStrategy
 from lmdeploy.pytorch.strategies.ar_spec.step_inputs import ARSpecStepInputs
 from lmdeploy.pytorch.utils import forbid_cuda_sync
 
@@ -793,7 +793,8 @@ def test_confidence_ring_backpressure_reset_and_padding():
 
 
 def _cpu_draft():
-    """Use real sequential Markov sampling with a small CPU head and no CUDA transformer."""
+    """Use real sequential Markov sampling with a small CPU head and no CUDA
+    transformer."""
     from lmdeploy.pytorch.models.deepseek_v41.dspark import DSparkConfidenceHead
 
     model = DeepseekV41DSparkModel.__new__(DeepseekV41DSparkModel)

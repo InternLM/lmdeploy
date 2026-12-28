@@ -8,7 +8,8 @@ from lmdeploy.pytorch.backends.dspark import DSparkOpsBuildSpec
 
 
 def _unshard(out, gathered):
-    """Transpose directly into caller storage without a full contiguous temporary."""
+    """Transpose directly into caller storage without a full contiguous
+    temporary."""
     shard = gathered.size(-1)
     full, tail = divmod(out.size(-1), shard)
     if full:
@@ -18,7 +19,8 @@ def _unshard(out, gathered):
 
 
 class ShardedProposal:
-    """One sequential draw per position, followed by a single batched normalization."""
+    """One sequential draw per position, followed by a single batched
+    normalization."""
 
     def __init__(self, model, head, ids, temperature, greedy, want_probs):
         self.batch, self.steps = ids.shape
@@ -46,6 +48,8 @@ class ShardedProposal:
             self.mass = torch.empty_like(self.maximum)
 
     def draw(self, base, bias, step, start, valid):
+        """Sample a sharded Markov draft token and accumulate global
+        statistics."""
         if not valid:
             self.packed.zero_()
             if self.z is not None:
@@ -59,6 +63,8 @@ class ShardedProposal:
         return self.packed
 
     def probabilities(self, valid, out):
+        """Return normalized dense draft probabilities for rejection
+        sampling."""
         if self.z is None:
             return None
         head = self.head

@@ -17,11 +17,11 @@ from uuid import uuid4
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-
 from lmdeploy.pytorch.backends.selector import init_backend
+from lmdeploy.utils import get_logger, try_import_deeplink
+
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, DistConfig, MiscConfig, ModelConfig, SpecDecodeConfig
 from lmdeploy.pytorch.engine.weight_update import WeightUpdateState, aggregate_weight_update_state
-from lmdeploy.utils import get_logger, try_import_deeplink
 
 from .base import ExecutorBase, _WorkerCachePlanSizes
 from .base_worker import WorkerWrapperBase
@@ -437,7 +437,8 @@ class MPExecutor(ExecutorBase):
         return reduce_worker_status(results, op_name)
 
     def get_weight_update_state(self) -> WeightUpdateState:
-        """Return dirty state, committed epoch and outstanding transaction owner."""
+        """Return dirty state, committed epoch and outstanding transaction
+        owner."""
         states = self._version_checks.submit(self._control_votes, 'get_weight_update_state', ()).result()
         return aggregate_weight_update_state(states)
 
@@ -474,7 +475,8 @@ class MPExecutor(ExecutorBase):
         return bool(votes) and all(votes)
 
     def _control_votes(self, method: str, args: tuple) -> list:
-        """Read tagged worker replies without touching the output prefetch buffers."""
+        """Read tagged worker replies without touching the output prefetch
+        buffers."""
         vote_id = uuid4().hex
         deadline = monotonic() + _VERSION_VOTE_TIMEOUT
         mask = (1 << len(self._version_readers)) - 1

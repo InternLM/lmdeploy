@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Backend interface for DeepSeek-V4.1 DSpark draft, AV, and sampling operators."""
+"""Backend interface for DeepSeek-V4.1 DSpark draft, AV, and sampling
+operators."""
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
@@ -29,10 +30,12 @@ class DSparkOpsImpl(ABC):
         slot2: torch.Tensor | None = None,
         positions2: torch.Tensor | None = None,
     ) -> None:
+        """Pack DSpark sliding-window KV tokens into FP8 ring-buffer slots."""
         raise NotImplementedError
 
     @abstractmethod
     def unpack_window_tokens_fp8_ref(self, window_state_fp8: torch.Tensor) -> torch.Tensor:
+        """Dequantize packed FP8 DSpark sliding-window KV slots to float32."""
         raise NotImplementedError
 
     @abstractmethod
@@ -45,6 +48,8 @@ class DSparkOpsImpl(ABC):
         attn_sink: torch.Tensor,
         softmax_scale: float,
     ) -> torch.Tensor:
+        """Run reference DSpark sliding-window sparse attention over FP8
+        cache."""
         raise NotImplementedError
 
     def draft_sparse_attention(
@@ -58,16 +63,20 @@ class DSparkOpsImpl(ABC):
         *,
         sched_meta: Any = None,
     ) -> torch.Tensor:
+        """Run backend DSpark sliding-window sparse attention over FP8
+        cache."""
         del sched_meta
         return self.draft_sparse_attention_ref(
             q_flat, window_state_fp8, indices, topk_len, attn_sink, softmax_scale
         )
 
     def get_draft_mla_metadata(self, device: torch.device) -> Any:
+        """Build optional backend scheduling metadata for draft sparse MLA."""
         del device
         return None
 
     def warmup_draft_sparse_mla(self, device: torch.device, num_local_heads: int) -> None:
+        """Warm up draft sparse MLA kernels for the given local head count."""
         del device, num_local_heads
 
     @abstractmethod
@@ -82,6 +91,7 @@ class DSparkOpsImpl(ABC):
         flashmla_pad_len: int = 1,
         block: int = 128,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build sparse ring-buffer lookup indices for DSpark draft queries."""
         raise NotImplementedError
 
     @abstractmethod
@@ -100,6 +110,8 @@ class DSparkOpsImpl(ABC):
         out_slot: torch.Tensor,
         out_ring: torch.Tensor,
     ) -> None:
+        """Compute target-position and slot metadata for context
+        materialization."""
         raise NotImplementedError
 
     @abstractmethod
@@ -110,6 +122,8 @@ class DSparkOpsImpl(ABC):
         vocab_start: int,
         valid_local_v: int,
     ) -> torch.Tensor:
+        """Fuse Markov base/bias logits addition and vocab argmax over a TP
+        shard."""
         raise NotImplementedError
 
     @abstractmethod
@@ -131,6 +145,8 @@ class DSparkOpsImpl(ABC):
         shard: int,
         steps: int,
     ) -> torch.Tensor:
+        """Draw a Gumbel-max token and shard statistics from sharded Markov
+        logits."""
         raise NotImplementedError
 
     @abstractmethod
@@ -143,6 +159,8 @@ class DSparkOpsImpl(ABC):
         valid: int,
         total_rows: int,
     ) -> None:
+        """Normalize sharded draft log-probabilities using global max and
+        mass."""
         raise NotImplementedError
 
     @abstractmethod
@@ -154,9 +172,13 @@ class DSparkOpsImpl(ABC):
         draft_budget: int,
         survival_scratch: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Assign per-request verified draft budgets from Markov
+        confidences."""
         raise NotImplementedError
 
     def can_pack_layout(self, slot_ids: torch.Tensor) -> bool:
+        """Return whether fused GPU AV layout packing is supported for
+        slot_ids."""
         del slot_ids
         return False
 
@@ -169,9 +191,13 @@ class DSparkOpsImpl(ABC):
         dense: torch.Tensor | None = None,
         packed: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Build packed verification geometry and gather live decode token
+        IDs."""
         raise NotImplementedError
 
     def warmup_av_kernels(self, device: torch.device | str, num_spec_tokens: int = 5) -> None:
+        """Warm up adaptive-verification budget and packing kernels on
+        device."""
         del device, num_spec_tokens
 
     def warmup_rejection(
@@ -181,6 +207,8 @@ class DSparkOpsImpl(ABC):
         vocab: int,
         probabilistic: bool,
     ) -> None:
+        """Warm up rejection-sampling kernels for the given step and vocab
+        size."""
         del device, steps, vocab, probabilistic
 
 
@@ -193,7 +221,8 @@ _CACHED_DSPARK_OPS: dict[type, DSparkOpsImpl] = {}
 
 
 def default_dspark_ops() -> DSparkOpsImpl:
-    """Return a cached DSparkOpsImpl for standalone helpers and ``__new__`` test stubs."""
+    """Return a cached DSparkOpsImpl for standalone helpers and ``__new__``
+    test stubs."""
     from .selector import get_backend
 
     backend = get_backend()

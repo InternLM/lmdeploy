@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Gate-2 regression cases spanning scheduler, dispatch and worker ownership."""
+"""Gate-2 regression cases spanning scheduler, dispatch and worker
+ownership."""
 import asyncio
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -7,6 +8,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
+from lmdeploy.pytorch.engine.request import RequestManager, RequestType
 
 from lmdeploy.pytorch.consts import V41_WINDOW_KV_CACHE_NAME
 from lmdeploy.pytorch.engine.engine import Engine
@@ -14,7 +16,6 @@ from lmdeploy.pytorch.engine.engine_loop import EngineLoop
 from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync
 from lmdeploy.pytorch.engine.logits_process import SamplingInputsDelta
 from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, BatchedOutputs
-from lmdeploy.pytorch.engine.request import RequestManager, RequestType
 from lmdeploy.pytorch.engine.weight_update import WeightUpdateRejected, reduce_worker_status
 from lmdeploy.pytorch.messages import MessageStatus, SamplingParam, UpdateTokenMode
 from lmdeploy.pytorch.model_inputs import ModelInputs
@@ -865,7 +866,8 @@ def test_ray_wakeup_rejects_mismatched_worker_capacity():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 @torch.inference_mode()
 def test_cancelled_prefill_rebuilds_replica_from_fresh_rows():
-    """The old cursor is 160, but a cancelled device forward wrote through position 299."""
+    """The old cursor is 160, but a cancelled device forward wrote through
+    position 299."""
     from lmdeploy.pytorch.kernels.cuda.v4_pack_window import pack_window_tokens_fp8
     from lmdeploy.pytorch.models.deepseek_v41.model import _build_internal_window_save
 
@@ -956,7 +958,10 @@ def test_p0d_zero_gen_scoring_row_does_not_mix_with_generation_row():
 
 
 def test_p0b_p0c_p1b_dirty_empty_reload_dp_live_guard_and_unsupported_executor():
-    """Reject empty recovery and live DP writes. Unsupported executors leave admission open."""
+    """Reject empty recovery and live DP writes.
+
+    Unsupported executors leave admission open.
+    """
     from lmdeploy.pytorch.engine.executor.base import ExecutorBase
 
     scheduler = _scheduler()
@@ -1133,7 +1138,8 @@ def test_p2a_explicit_total_tokens_mismatch_rejected():
 
 
 def test_p0b_finalize_failure_retains_mutated_flag_and_forces_full_reload():
-    """Preserve write evidence across finalize failure so abort forces a full reload."""
+    """Preserve write evidence across finalize failure so abort forces a full
+    reload."""
     from lmdeploy.pytorch.models.deepseek_v41.model import DeepseekV41ForCausalLM
 
     model = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
@@ -1207,10 +1213,10 @@ def _exercise_unfrozen_engram_updates(rank, rendezvous):
     from unittest.mock import patch
 
     import torch.distributed as dist
+    from lmdeploy.utils import FlattenedTensorBucket
 
     from lmdeploy.pytorch.engine.model_agent import agent as agent_mod
     from lmdeploy.serve.openai.protocol import UpdateParamsRequest, UpdateWeightsFromIPCRequest
-    from lmdeploy.utils import FlattenedTensorBucket
 
     timeout = timedelta(seconds=20)
     dist.init_process_group('gloo', init_method=rendezvous, world_size=2, rank=rank, timeout=timeout)

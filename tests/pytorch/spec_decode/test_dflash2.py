@@ -3,13 +3,13 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from lmdeploy.pytorch.models.qwen3_dflash import _resolve_dflash_layer_attention
+from lmdeploy.pytorch.models.qwen3_dflash2 import CandidateSelector, DFlashGroupedConv
+from lmdeploy.pytorch.spec_decode.proposal import CandidateProposal
 from torch import nn
 
 from lmdeploy.pytorch.config import CacheConfig, ModelConfig, SpecDecodeConfig
-from lmdeploy.pytorch.models.qwen3_dflash import _resolve_dflash_layer_attention
-from lmdeploy.pytorch.models.qwen3_dflash2 import CandidateSelector, DFlashGroupedConv
 from lmdeploy.pytorch.spec_decode.dflash_utils import parse_dflash_config
-from lmdeploy.pytorch.spec_decode.proposal import CandidateProposal
 from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
 
 
@@ -168,9 +168,9 @@ def test_selector_is_conditional_greedy_not_viterbi():
 def test_v2_loader_aliases_missing_and_malformed_weights(tmp_path, sharded):
     import json
 
+    from lmdeploy.pytorch.models.qwen3_dflash2 import DFlash2DraftModel
     from safetensors.torch import save_file
 
-    from lmdeploy.pytorch.models.qwen3_dflash2 import DFlash2DraftModel
     from lmdeploy.pytorch.weight_loader.model_weight_loader import load_model_weights
 
     model = DFlash2DraftModel.__new__(DFlash2DraftModel)

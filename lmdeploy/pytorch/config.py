@@ -8,11 +8,11 @@ from typing import Any, Literal
 
 import torch
 from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
-from lmdeploy.pytorch.utils import maybe_register_config_serialize_by_value
 from lmdeploy.utils import get_logger, is_bf16_supported
 
 from lmdeploy.messages import KVTransferConfig, PytorchEngineConfig, QuantPolicy
 from lmdeploy.pytorch import envs
+from lmdeploy.pytorch.utils import maybe_register_config_serialize_by_value
 
 logger = get_logger('lmdeploy')
 

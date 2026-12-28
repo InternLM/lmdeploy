@@ -69,7 +69,8 @@ def _step(q, kv, caches, shared):
 
 
 def test_primed_static_storage_and_long_replay(monkeypatch):
-    """Run the production capture loop on CPU, replacing only CUDA graph execution and the transformer."""
+    """Run the production capture loop on CPU, replacing only CUDA graph
+    execution and the transformer."""
     model = _model(monkeypatch)
     for name in ('LMDEPLOY_V41_PAGED_PREFILL_MLA', 'LMDEPLOY_V41_PAGED_PREFILL_MIN_KV',
                  'LMDEPLOY_V41_PAGED_PREFILL_MIN_RATIO'):

@@ -481,7 +481,8 @@ class EngramTableStore:
         self.online_write_generation += 1
 
     def invalidate_online_pair(self) -> None:
-        """Require both halves to be restored even if only one was overwritten."""
+        """Require both halves to be restored even if only one was
+        overwritten."""
         self._weight_populated = self._scale_populated = False
 
     @property

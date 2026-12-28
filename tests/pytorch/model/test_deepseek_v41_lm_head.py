@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""CPU checks for the target and draft sharing the same vocabulary partition."""
+"""CPU checks for the target and draft sharing the same vocabulary
+partition."""
 import asyncio
 from datetime import timedelta
 from types import SimpleNamespace
@@ -9,16 +10,16 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from lmdeploy.pytorch.backends.default.norm import DefaultRMSNormImpl
+from lmdeploy.pytorch.models.patch import build_model_context
 from torch.nn import functional as F
 
-from lmdeploy.pytorch.backends.default.norm import DefaultRMSNormImpl
 from lmdeploy.pytorch.config import DistConfig
 from lmdeploy.pytorch.distributed import DistContext, DistGroup, get_dist_manager
 from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 from lmdeploy.pytorch.model_inputs import StepContextManager
 from lmdeploy.pytorch.models.deepseek_v41.dspark import DeepseekV41DSparkModel
 from lmdeploy.pytorch.models.deepseek_v41.model import DeepseekV41ForCausalLM, _plain_head_dtype
-from lmdeploy.pytorch.models.patch import build_model_context
 from lmdeploy.pytorch.nn.embedding import ParallelLMHead
 from lmdeploy.pytorch.spec_decode.base import BaseSpecModelAgent
 from lmdeploy.pytorch.utils import forbid_cuda_sync

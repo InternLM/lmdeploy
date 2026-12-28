@@ -12,7 +12,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from lmdeploy.serve.core.async_engine import AsyncEngine, PreprocessedRequest
 from lmdeploy.serve.core.exceptions import RequestError
 from PIL import Image
 
@@ -21,6 +20,7 @@ from lmdeploy import deepseek_v4_encoding as v4
 from lmdeploy import deepseek_v41_encoding as v41
 from lmdeploy.messages import EngineOutput, GenerationConfig, ResponseType
 from lmdeploy.model import DeepseekV4ChatTemplate, DeepseekV41ChatTemplate
+from lmdeploy.serve.core.async_engine import AsyncEngine, PreprocessedRequest
 from lmdeploy.serve.core.chat_runner import ChatRunner
 from lmdeploy.serve.openai.api_server import ServerContext, set_parsers
 from lmdeploy.serve.openai.protocol import ChatCompletionRequest

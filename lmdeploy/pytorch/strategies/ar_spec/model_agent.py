@@ -202,7 +202,8 @@ if triton is not None:
         out_remaining, out_stopped, out_pos, batch,
         WIDTH: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_B: tl.constexpr,
     ):
-        """Match the earliest stop word or length boundary, retaining negative overshoot."""
+        """Match the earliest stop word or length boundary, retaining negative
+        overshoot."""
         rows = tl.program_id(0) * BLOCK_B + tl.arange(0, BLOCK_B)
         live = rows < batch
         before = tl.load(remaining + rows, mask=live, other=0).to(tl.int64)
@@ -394,7 +395,8 @@ class ARSpecModelAgentStrategy(ModelAgentStrategy):
     @contextmanager
     def broadcast_next_token(self, next_token_ids: torch.Tensor, extra_inputs: ARSpecExtraInputs,
                              dist_ctx: DistContext):
-        """Pack next_token_ids and verification metadata into one flat int64 NCCL broadcast."""
+        """Pack next_token_ids and verification metadata into one flat int64
+        NCCL broadcast."""
         tp_gpu_group = dist_ctx.attn_tp_group.gpu_group
         src_rank = dist.get_global_rank(tp_gpu_group, 0)
         is_src = dist.get_rank(tp_gpu_group) == 0
@@ -433,7 +435,8 @@ class ARSpecModelAgentStrategy(ModelAgentStrategy):
 
     @contextmanager
     def post_broadcast(self, extra_inputs: ARSpecExtraInputs, dist_ctx: DistContext):
-        """Broadcast draft token ids unless this proposal already synchronized them."""
+        """Broadcast draft token ids unless this proposal already synchronized
+        them."""
         if getattr(extra_inputs, 'draft_tokens_tp_synced', False) is True:
             extra_inputs.draft_tokens_tp_synced = False
             yield

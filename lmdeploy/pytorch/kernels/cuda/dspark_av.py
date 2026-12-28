@@ -14,6 +14,8 @@ def _count_survival_at_least(
     threshold,
     BLOCK_SIZE: tl.constexpr,
 ):
+    """Triton helper counting draft positions whose survival meets a
+    threshold."""
     count = 0
     for start in range(0, num_slots, BLOCK_SIZE):
         offsets = start + tl.arange(0, BLOCK_SIZE)
@@ -36,6 +38,7 @@ def _assign_draft_token_budget_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     # Non-negative FP32 probabilities order identically under int32 bitcast.
+    """Triton kernel allocating global draft budget across active requests."""
     for start in range(0, num_reqs, BLOCK_REQS):
         reqs = start + tl.arange(0, BLOCK_REQS)
         mask = reqs < num_reqs
@@ -84,6 +87,8 @@ def _assign_draft_token_budget_kernel(
 def _pack_layout_kernel(Caps, Storage, Dense, Packed, total,
                         batch, WIDTH: tl.constexpr, BLOCK: tl.constexpr, TILE: tl.constexpr):
     # One CTA scans all requests. Only live columns write to the packed outputs.
+    """Triton kernel packing AV verification metadata and live decode
+    tokens."""
     Lengths = Storage
     Verified = Lengths + batch
     Offsets = Verified + batch

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from lmdeploy.pytorch.models.patch import build_model_context
 
 from lmdeploy.hf_configs.configuration_deepseek_v41 import DeepseekV41Config
 from lmdeploy.pytorch.consts import V4_PACKED_TOKEN_DIM
@@ -23,7 +24,6 @@ from lmdeploy.pytorch.models.deepseek_v41.dspark import (
     is_deepseek_v41_bundled_dspark,
     prepare_v41_dspark_hf_config,
 )
-from lmdeploy.pytorch.models.patch import build_model_context
 from lmdeploy.pytorch.spec_decode.dspark_utils import (
     parse_dspark_config,
     prepare_dspark_hf_config,
@@ -218,7 +218,8 @@ def _build_synthetic_dspark_model(device: str = 'cpu', *, num_heads: int = 8, en
 
 
 def _split_window_regions(window_state: torch.Tensor, window_size: int = 128):
-    """Split FlashMLA 584B flat cache ``[L, S, R, 584]`` into Region A (0..W-1) & Region B (W..R-1) bytes."""
+    """Split FlashMLA 584B flat cache ``[L, S, R, 584]`` into Region A (0..W-1)
+    & Region B (W..R-1) bytes."""
     n_layers, n_slots, ring_cap, packed_dim = window_state.shape
     flat = window_state.view(torch.uint8).reshape(n_layers, n_slots, ring_cap * packed_dim)
     nope_rope = flat[:, :, : ring_cap * 576].reshape(n_layers, n_slots, ring_cap, 576)
@@ -681,7 +682,8 @@ def test_cuda_two_region_indices_flashmla_and_cudagraph_parity():
 
 @pytest.mark.skipif(not HAS_CUDA, reason='CUDA backend required for DeepseekV41 RMSNorm/MoE.')
 def test_forward_spec_3layer_reference_parity_against_meta_equations():
-    """Verify full 3-layer DSpark forward + Markov + FP32 confidence matches meta/inference/model.py."""
+    """Verify full 3-layer DSpark forward + Markov + FP32 confidence matches
+    meta/inference/model.py."""
     dev = 'cuda' if HAS_CUDA else 'cpu'
     model, ctx_mgr, _ = _build_synthetic_dspark_model(dev, num_heads=8, enable_conf=True, with_markov=True)
     # Zero out routed experts and rely on shared_experts + attention + mHC + Markov + confidence
@@ -791,7 +793,8 @@ def test_forward_spec_3layer_reference_parity_against_meta_equations():
 
 
 def test_fused_add_argmax_vocab_i64_bit_exact_ties_negatives_and_tp_sharding():
-    """Verify bit-packed IEEE-754 order-preserving MAX-reduce matches full-vocab argmax."""
+    """Verify bit-packed IEEE-754 order-preserving MAX-reduce matches full-
+    vocab argmax."""
     from lmdeploy.pytorch.models.deepseek_v41.dspark import (
         _VOCAB_ID_MASK,
         _pack_local_argmax_i64_ref,
@@ -888,7 +891,8 @@ def test_fused_add_argmax_vocab_cudagraph_capture_and_replay():
 
 
 def test_dspark_wo_a_lifecycle_hooks_forwarding():
-    """Verify DeepseekV41DSparkModel forwards sleep/wakeup/release/update_weights to wo_a."""
+    """Verify DeepseekV41DSparkModel forwards
+    sleep/wakeup/release/update_weights to wo_a."""
     calls: list[tuple[str, object]] = []
 
     class _FakeWoA:
@@ -918,7 +922,8 @@ def test_dspark_wo_a_lifecycle_hooks_forwarding():
 
 
 def test_prepare_v41_dspark_hf_config_preserves_outer_bfloat16_dtype():
-    """Verify nested text_config.dtype=None never clobbers outer dtype='bfloat16'."""
+    """Verify nested text_config.dtype=None never clobbers outer
+    dtype='bfloat16'."""
     cfg = SimpleNamespace(
         model_type='deepseek_v41',
         architectures=['DeepseekV41ForCausalLM'],
@@ -947,8 +952,9 @@ def test_prepare_v41_dspark_hf_config_preserves_outer_bfloat16_dtype():
 
 @pytest.mark.skipif(not HAS_CUDA, reason='CUDA GPU required.')
 def test_materialize_context_direct_parity_and_cudagraph():
-    """Verify materialize_context_direct matches precompute_and_store_context_kv bit-for-bit
-    on both prefill (>window) and AV ragged decode (eager & CUDA-graphed zero-sync replay)."""
+    """Verify materialize_context_direct matches
+    precompute_and_store_context_kv bit-for-bit on both prefill (>window) and
+    AV ragged decode (eager & CUDA-graphed zero-sync replay)."""
     for dev in ('cuda',):
         dtype = torch.bfloat16
         model, ctx_mgr, _ = _build_synthetic_dspark_model(device=dev)
@@ -1080,8 +1086,9 @@ def test_materialize_context_direct_parity_and_cudagraph():
 
 
 def test_agent_bundled_dspark_preserves_decoder_replay():
-    """Verify ModelAgent._async_model_forward sets require_all_logits=False for bundled DSpark
-    prefill (unless return_ce_loss=True), preserving V4.1 Decoder Replay."""
+    """Verify ModelAgent._async_model_forward sets require_all_logits=False for
+    bundled DSpark prefill (unless return_ce_loss=True), preserving V4.1
+    Decoder Replay."""
     import asyncio
 
     from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
@@ -1123,7 +1130,8 @@ def test_agent_bundled_dspark_preserves_decoder_replay():
 
 
 def test_bundled_v41_defaults_to_probabilistic_and_external_to_greedy():
-    """Bundled V4.1 DSpark defaults draft_sample_method to 'probabilistic'; external stays 'greedy'."""
+    """Bundled V4.1 DSpark defaults draft_sample_method to 'probabilistic';
+    external stays 'greedy'."""
     import argparse
 
     from lmdeploy.cli.utils import ArgumentHelper, get_speculative_config
@@ -1173,8 +1181,9 @@ def test_bundled_v41_defaults_to_probabilistic_and_external_to_greedy():
 def test_wave3_single_forward_internal_checkpoint_bit_exact_equivalence(
     history: int, q_len: int, save_off: int
 ):
-    """Prove 1-forward internal checkpoint export (0..q_len saving at save_off) is 100% bit-exact
-    vs 2-forward cut (0..save_off then save_off..q_len) for BOTH dst_slot & live_slot and Turn-2 forward."""
+    """Prove 1-forward internal checkpoint export (0..q_len saving at save_off)
+    is 100% bit-exact vs 2-forward cut (0..save_off then save_off..q_len) for
+    BOTH dst_slot & live_slot and Turn-2 forward."""
     devices = ['cpu', 'cuda'] if HAS_CUDA else ['cpu']
     for dev in devices:
         if dev == 'cpu':
@@ -1389,7 +1398,8 @@ def test_dspark_av_does_not_trigger_dflash2_packed_guards():
 
 
 def test_dspark_prepare_context_materialization_ignores_packed_dflash2_layout_path():
-    """Ensure DSpark decode materialization does not treat DSpark VerificationLayout as DFlash2."""
+    """Ensure DSpark decode materialization does not treat DSpark
+    VerificationLayout as DFlash2."""
     from lmdeploy.pytorch.model_inputs import ModelInputs
     from lmdeploy.pytorch.models.deepseek_v41.dspark_av import VerificationLayout
     from lmdeploy.pytorch.spec_decode.proposers.dspark import DSpark
@@ -1444,5 +1454,3 @@ def test_dspark_prepare_context_materialization_ignores_packed_dflash2_layout_pa
     assert target_hidden.shape == (5, 16)
     assert torch.equal(ctx_lens, torch.tensor([2, 2], dtype=torch.long))
     assert starts is None
-
-

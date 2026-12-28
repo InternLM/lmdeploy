@@ -8,7 +8,6 @@ import numpy as np
 import torch
 import torch.distributed as torch_dist
 from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
-from lmdeploy.pytorch.utils import CtxMgrBase, singleton
 from torch.profiler import record_function
 
 # from torch import distributed as dist
@@ -17,6 +16,7 @@ from lmdeploy.messages import QuantPolicy
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.config import CacheConfig, DLLMConfig, ModelConfig, QuantizationConfig
 from lmdeploy.pytorch.multimodal.data_type import MultiModalData
+from lmdeploy.pytorch.utils import CtxMgrBase, singleton
 
 if TYPE_CHECKING:
     from lmdeploy.pytorch.compact_state import SSMStateCursor

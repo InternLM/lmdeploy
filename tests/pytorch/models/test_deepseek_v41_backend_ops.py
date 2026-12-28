@@ -308,6 +308,8 @@ def test_dspark_ops_backend_cpu_and_cuda_contracts():
 
 
 def test_dspark_model_caches_ops_without_altering_module_hierarchy():
+    from lmdeploy.pytorch.models.patch import build_model_context
+
     from lmdeploy.hf_configs.configuration_deepseek_v41 import DeepseekV41Config
     from lmdeploy.pytorch.backends.dspark import DSparkOpsImpl
     from lmdeploy.pytorch.model_inputs import BuildModelContext, SpecModelBuildContext, StepContextManager
@@ -315,7 +317,6 @@ def test_dspark_model_caches_ops_without_altering_module_hierarchy():
         DeepseekV41DSparkModel,
         prepare_v41_dspark_hf_config,
     )
-    from lmdeploy.pytorch.models.patch import build_model_context
     from lmdeploy.pytorch.spec_decode.dspark_utils import parse_dspark_config
 
     raw_cfg = DeepseekV41Config(

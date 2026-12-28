@@ -6,12 +6,12 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from lmdeploy.pytorch.disagg.config import EngineRole
 
 from lmdeploy.messages import SpeculativeConfig
 from lmdeploy.pytorch.backends.rejection_sampling import PLACEHOLDER_TOKEN_ID
 from lmdeploy.pytorch.config import CacheConfig, DistConfig, DSparkConfig, ModelConfig, SpecDecodeConfig, StateCacheSpec
 from lmdeploy.pytorch.consts import V4_PACKED_TOKEN_DIM
-from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.engine.logits_process import SamplingInputs
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta
 from lmdeploy.pytorch.models.deepseek_v41.dspark import V41_DSPARK_WINDOW_KV_CACHE_NAME
@@ -32,7 +32,8 @@ HAS_CUDA = torch.cuda.is_available()
 
 
 class _RefRejectionImpl:
-    """CPU reference implementation mirroring CudaRejectionSamplingImpl semantics."""
+    """CPU reference implementation mirroring CudaRejectionSamplingImpl
+    semantics."""
 
     def forward_greedy(self, target_token_ids: torch.LongTensor, draft_token_ids: torch.LongTensor):
         bsz, k = draft_token_ids.shape
@@ -556,10 +557,12 @@ def test_cuda_state_cache_engine_prefix_restore_and_real_rejection_impl():
 
 
 def test_av_batch_multiple_budget_cudagraph_step_decode_and_state_budget_sync():
-    """Verify AV CUDA-graph batch-multiple packing, StepContext positions, step_decode, and 1024-budget sync."""
+    """Verify AV CUDA-graph batch-multiple packing, StepContext positions,
+    step_decode, and 1024-budget sync."""
+    from lmdeploy.pytorch.strategies.ar_spec.cudagraph import ARSpecCudagraphStrategy
+
     from lmdeploy.pytorch.engine.executor.base import ExecutorBase
     from lmdeploy.pytorch.model_inputs import StepContext
-    from lmdeploy.pytorch.strategies.ar_spec.cudagraph import ARSpecCudagraphStrategy
     from lmdeploy.pytorch.strategies.ar_spec.step_inputs import ARSpecStepInputs
 
     # 1) sync_cache_config expands ring max_slots from 130 -> 1154 when prefix_cache_state_budget=1024 resolves.
@@ -675,7 +678,8 @@ def test_av_batch_multiple_budget_cudagraph_step_decode_and_state_budget_sync():
 
 @pytest.mark.skipif(not HAS_CUDA, reason='CUDA GPU required.')
 def test_cuda_av_zero_d2h_sync_pack_verify_inputs():
-    """Prove pack_verify_inputs + build_layout execute with ZERO cudaStreamSynchronize on GPU."""
+    """Prove pack_verify_inputs + build_layout execute with ZERO
+    cudaStreamSynchronize on GPU."""
     from lmdeploy.pytorch.models.deepseek_v41.dspark_av import warmup_dspark_av_kernels
 
     dev = 'cuda'
@@ -737,12 +741,14 @@ def test_cuda_av_zero_d2h_sync_pack_verify_inputs():
 
 
 def test_wave3_attn_tp_cost_tables_and_pure_greedy_fast_path(monkeypatch):
-    """Verify Deliverable 4 (TP1 vs TP8 H200 cost curves) and Deliverable 3 (pure-greedy fast path)."""
+    """Verify Deliverable 4 (TP1 vs TP8 H200 cost curves) and Deliverable 3
+    (pure-greedy fast path)."""
     import asyncio
+
+    from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
 
     from lmdeploy.pytorch.config import CacheConfig, DistConfig, SpecDecodeConfig
     from lmdeploy.pytorch.models.deepseek_v41.dspark_av import maybe_build_dspark_av
-    from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
     from lmdeploy.pytorch.spec_decode.reject_sampler import RejectionSampler
     from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent, _expand_sampling_inputs
 
@@ -894,13 +900,15 @@ def test_wave3_attn_tp_cost_tables_and_pure_greedy_fast_path(monkeypatch):
 
 @pytest.mark.skipif(not HAS_CUDA, reason='CUDA backend required for probabilistic rejection sampling kernel.')
 def test_wave3_probabilistic_acceptance_uplift_and_scratch_continuous_batching():
-    """Prove true probabilistic p(x)/q(x) drafting with preallocated _draft_probs_scratch lifts
-    non-greedy acceptance to ~100% when target==draft (including temperature=None -> T=1.0 and merge/update)."""
+    """Prove true probabilistic p(x)/q(x) drafting with preallocated
+    _draft_probs_scratch lifts non-greedy acceptance to ~100% when
+    target==draft (including temperature=None -> T=1.0 and merge/update)."""
     import asyncio
+
+    from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
 
     from lmdeploy.pytorch.config import SpecDecodeConfig
     from lmdeploy.pytorch.models.deepseek_v41.dspark import sample_dspark_from_inputs
-    from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
     from lmdeploy.pytorch.spec_decode.reject_sampler import RejectionSampler
     from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
     from tests.pytorch.model.test_deepseek_v41_dspark import _build_synthetic_dspark_model
@@ -1090,7 +1098,8 @@ def test_wave3_probabilistic_acceptance_uplift_and_scratch_continuous_batching()
 
 
 def _tp2_wave3_worker(rank: int, rendezvous: str):
-    """Spawned TP2 CUDA worker verifying zero-sync AV, single-broadcast token sync, and TP2 probabilistic consensus."""
+    """Spawned TP2 CUDA worker verifying zero-sync AV, single-broadcast token
+    sync, and TP2 probabilistic consensus."""
     import torch.distributed as dist
 
     from lmdeploy.pytorch.config import DistConfig
@@ -1268,7 +1277,8 @@ def _tp2_wave3_worker(rank: int, rendezvous: str):
 
 @pytest.mark.skipif(not HAS_CUDA or torch.cuda.device_count() < 2, reason='Requires >= 2 CUDA GPUs for TP2 NCCL/Gloo.')
 def test_tp2_av_zero_sync_packed_broadcast_and_probabilistic_consensus(tmp_path):
-    """Run multi-GPU TP2 verification of Deliverables 1, 2, and 3 on real NCCL + Gloo process groups."""
+    """Run multi-GPU TP2 verification of Deliverables 1, 2, and 3 on real NCCL
+    + Gloo process groups."""
     import torch.multiprocessing as mp
 
     rendezvous = (tmp_path / 'tp2_wave3_store').as_uri()
@@ -1276,7 +1286,8 @@ def test_tp2_av_zero_sync_packed_broadcast_and_probabilistic_consensus(tmp_path)
 
 
 def test_phase5_stack2_p0_1_b01_consecutive_prefill_scratch_and_merge_fixes(monkeypatch):
-    """P0-1/B01 + Opus P2-5 + Neon P3-4 + Neon P1-1: consecutive prefills, overlap clone, conf pad, single wait."""
+    """P0-1/B01 + Opus P2-5 + Neon P3-4 + Neon P1-1: consecutive prefills,
+    overlap clone, conf pad, single wait."""
     import torch.distributed as dist
 
     from lmdeploy.pytorch.engine.logits_process import SamplingInputsDelta
@@ -1394,10 +1405,12 @@ def test_phase5_stack2_p0_1_b01_consecutive_prefill_scratch_and_merge_fixes(monk
 
 
 def test_phase5_stack2_p0_2_b03_av_logprobs_and_r3_routed_experts_remap():
-    """P0-2/B03a + B03b: packed AV remaps raw_logprobs and all_routed_experts via layout.restore."""
+    """P0-2/B03a + B03b: packed AV remaps raw_logprobs and all_routed_experts
+    via layout.restore."""
     import asyncio
 
     from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
+
     from lmdeploy.pytorch.spec_decode.reject_sampler import RejectionSampler
     from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
 
@@ -1471,7 +1484,8 @@ def test_phase5_stack2_p0_2_b03_av_logprobs_and_r3_routed_experts_remap():
 
 
 def test_phase5_stack2_p0_3_b02_non_zero_global_rank_and_dp_q_avg_alignment(monkeypatch):
-    """P0-3/B02: subgroup global src rank in set_cost_curves/select_budget & DP AV global_q_avg alignment."""
+    """P0-3/B02: subgroup global src rank in set_cost_curves/select_budget & DP
+    AV global_q_avg alignment."""
     import asyncio
 
     import torch.distributed as dist
@@ -1724,7 +1738,10 @@ def test_phase5_stack2_b05_repetition_penalty_draft_prefix_expansion():
 
 
 def test_phase5_stack2_b06_a10_a15_opus_p2_9_draft_lifecycle():
-    """B06 + A10 + A15 + Opus P2-9: empty post-sleep(2) check, E5M2 wo_a, MegaMoE workspaces, scratch sleep/wakeup."""
+    """B06 + A10 + A15 + Opus P2-9: empty post-sleep(2) check, E5M2 wo_a,
+    MegaMoE workspaces, scratch sleep/wakeup."""
+    from lmdeploy.pytorch.models.patch import BuildModelContext, build_model_context
+
     from lmdeploy.hf_configs.configuration_deepseek_v41 import DeepseekV41Config
     from lmdeploy.pytorch.model_inputs import SpecModelBuildContext, StepContextManager
     from lmdeploy.pytorch.models.deepseek_v41.dspark import (
@@ -1732,7 +1749,6 @@ def test_phase5_stack2_b06_a10_a15_opus_p2_9_draft_lifecycle():
         alloc_dspark_draft_probs_scratch,
         prepare_v41_dspark_hf_config,
     )
-    from lmdeploy.pytorch.models.patch import BuildModelContext, build_model_context
 
     raw_cfg = DeepseekV41Config(
         architectures=['DeepseekV41ForCausalLM'],
@@ -1840,11 +1856,13 @@ def test_phase5_stack2_b06_a10_a15_opus_p2_9_draft_lifecycle():
 
 
 def test_phase5_stack2_opus_p1_1_p1_2_neon_p1_2_guided_bonus_nie_and_stop_words_zero():
-    """Opus P1-1 (guided bypass + guard), Opus P1-2 (bonus num_ignore_eos), Neon P1-2 (stop_words=[0, -1])."""
+    """Opus P1-1 (guided bypass + guard), Opus P1-2 (bonus num_ignore_eos),
+    Neon P1-2 (stop_words=[0, -1])."""
     import asyncio
 
-    from lmdeploy.pytorch.models.deepseek_v41.dspark_av import try_pure_greedy_rejection_sample
     from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
+
+    from lmdeploy.pytorch.models.deepseek_v41.dspark_av import try_pure_greedy_rejection_sample
     from lmdeploy.pytorch.spec_decode.reject_sampler import RejectionSampler
     from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
 
@@ -1992,7 +2010,8 @@ def test_phase5_stack2_opus_p1_1_p1_2_neon_p1_2_guided_bonus_nie_and_stop_words_
 
 
 def test_phase5_stack2_neon_p1_3_p3_1_no_tilelang_no_triton_and_spec_config_validation():
-    """Neon P1-3 (zero-CUDA/TileLang/Triton config import) + Neon P3-1 (SpeculativeConfig method != 'dspark')."""
+    """Neon P1-3 (zero-CUDA/TileLang/Triton config import) + Neon P3-1
+    (SpeculativeConfig method != 'dspark')."""
     import os
     import subprocess
     import sys
@@ -2021,12 +2040,12 @@ def test_phase5_stack2_neon_p1_3_p3_1_no_tilelang_no_triton_and_spec_config_vali
     env['PYTHONPATH'] = repo_root
     code = (
         "import sys; sys.modules['tilelang'] = None; sys.modules['triton'] = None; "
-        "from lmdeploy.messages import SpeculativeConfig; "
-        "import lmdeploy.pytorch.config as pc; "
-        "import lmdeploy.pytorch.spec_decode.dspark_utils as du; "
-        "import lmdeploy.pytorch.models.deepseek_v41.dspark_config as dc; "
-        "assert dc.compute_v41_dspark_ring_capacity(128, 5) == 144; "
-        "assert callable(du.parse_dspark_config); "
+        'from lmdeploy.messages import SpeculativeConfig; '
+        'import lmdeploy.pytorch.config as pc; '
+        'import lmdeploy.pytorch.spec_decode.dspark_utils as du; '
+        'import lmdeploy.pytorch.models.deepseek_v41.dspark_config as dc; '
+        'assert dc.compute_v41_dspark_ring_capacity(128, 5) == 144; '
+        'assert callable(du.parse_dspark_config); '
         "assert 'lmdeploy.pytorch.models.deepseek_v41.dspark' not in sys.modules; "
         "print('NO_TILELANG_NO_TRITON_CONFIG_OK')"
     )
@@ -2036,7 +2055,8 @@ def test_phase5_stack2_neon_p1_3_p3_1_no_tilelang_no_triton_and_spec_config_vali
 
 
 def test_phase5_stack2_b10_lazy_host_rows_nonblocking_ring_and_attn_tp_fallback(monkeypatch):
-    """B10 (lazy host_rows + non-blocking event.query ring) + Neon P3-3 / Opus P2-7 (attn_tp fallback)."""
+    """B10 (lazy host_rows + non-blocking event.query ring) + Neon P3-3 / Opus
+    P2-7 (attn_tp fallback)."""
     from lmdeploy.pytorch.models.deepseek_v41.dspark_av import _StaleConfidenceRing, maybe_build_dspark_av
 
     # 1. expand_sampling_inputs_packed must NOT call layout.rows.tolist() when host fields are trivial/empty.

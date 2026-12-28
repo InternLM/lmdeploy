@@ -430,7 +430,8 @@ class CudaOpsBackend(DefaultOpsBackend):
 
     @classmethod
     def finalize_deferred_step_context(cls, step_context):
-        """Materialize eager/capture metadata when full graph replay is not taken."""
+        """Materialize eager/capture metadata when full graph replay is not
+        taken."""
         if not getattr(step_context, '_deferred_meta', False):
             return step_context
         from lmdeploy.pytorch.model_inputs import _get_cached_arange, _get_cached_ones

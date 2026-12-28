@@ -309,9 +309,8 @@ def fill_v41_dspark_decode_graph_inputs(
 ) -> None:
     """Stage packed decode rows in one specialization of the common kernel.
 
-    Real rows use their own starts and lengths. Only graph padding uses
-    pad_query_len (the bucket's average width for adaptive verification).
-    Mode 0 also covers the flat-ring draft, which has no paged KV blocks.
+    Real rows use their own starts and lengths. Only graph padding uses pad_query_len (the bucket's average width for
+    adaptive verification). Mode 0 also covers the flat-ring draft, which has no paged KV blocks.
     """
     batch, width = block_offsets.shape
     capacity, cols = graph_block_offsets.shape

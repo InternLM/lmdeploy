@@ -1,9 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
 import torch
-from torch.profiler import record_function
-
 from lmdeploy.utils import get_logger
+from torch.profiler import record_function
 
 from ...config import CacheConfig, ModelConfig
 from ...distributed import get_tp_world_rank
@@ -121,7 +120,8 @@ class DFlash(BaseSpecProposer):
             return None
         query_inputs = self._build_query_inputs(inputs, context_lengths, extra_inputs.next_token_ids,
                                                 query_start_positions=query_start_positions)
-        if self.specdecode_config.enable_adaptive_verification and self.specdecode_config.method == 'dflash':
+        if (self.specdecode_config.enable_adaptive_verification
+                and getattr(self.specdecode_config, 'method', 'dflash') == 'dflash'):
             # Apply the history to the final query, before DP discards dummy
             # rows. Its width already includes the anchor.
             query_inputs = PackedVerification.profile_kv(query_inputs, cache_engine.cache_config,

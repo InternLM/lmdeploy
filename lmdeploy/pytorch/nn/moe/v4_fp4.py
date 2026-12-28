@@ -748,7 +748,8 @@ class FusedMoEV4FP4(nn.Module):
 
     @property
     def has_pending_weight_update(self) -> bool:
-        """Include incomplete writes, deferred layouts and previously aborted reloads."""
+        """Include incomplete writes, deferred layouts and previously aborted
+        reloads."""
         return (self.gate_up._has_dirty or self.down._has_dirty or self._aborted_dirty
                 or bool(getattr(self.impl, '_needs_repack', False)))
 

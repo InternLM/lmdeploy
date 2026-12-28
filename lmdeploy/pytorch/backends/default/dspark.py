@@ -28,7 +28,8 @@ def _pack_window_tokens_fp8_ref(
     slot2: torch.Tensor | None = None,
     positions2: torch.Tensor | None = None,
 ) -> None:
-    """Exact pure-PyTorch reference matching ``v4_pack_window.py`` split 584-byte layout."""
+    """Exact pure-PyTorch reference matching ``v4_pack_window.py`` split
+    584-byte layout."""
     num_tokens = kv_tokens.size(0)
     if num_tokens == 0:
         return
@@ -67,7 +68,8 @@ def _pack_window_tokens_fp8_ref(
 
 
 def _unpack_window_tokens_fp8_ref(window_state_fp8: torch.Tensor) -> torch.Tensor:
-    """Dequantize split 584-byte FP8 window cache ``[S, R, 584]`` to ``[S, R, 512]`` FP32."""
+    """Dequantize split 584-byte FP8 window cache ``[S, R, 584]`` to ``[S, R,
+    512]`` FP32."""
     num_slots, ring_cap, _ = window_state_fp8.shape
     nope_rope_stride = V4_FLASHMLA_D_NOPE + 2 * V4_FLASHMLA_D_ROPE
     flat = window_state_fp8.view(torch.uint8).view(num_slots, ring_cap * V4_PACKED_TOKEN_DIM)
@@ -82,7 +84,8 @@ def _unpack_window_tokens_fp8_ref(window_state_fp8: torch.Tensor) -> torch.Tenso
 
 
 def _pack_scores_argmax_i64(scores: torch.Tensor, vocab_start: int) -> torch.Tensor:
-    """Pack per-row max FP32 score and left-most global token ID into non-negative int64."""
+    """Pack per-row max FP32 score and left-most global token ID into non-
+    negative int64."""
     s = scores.to(torch.float32)
     s = torch.where(s == 0.0, torch.zeros_like(s), s)
     is_nan = torch.isnan(s)
@@ -113,7 +116,8 @@ class DefaultDSparkOpsImpl(DSparkOpsImpl):
         attn_sink: torch.Tensor,
         softmax_scale: float,
     ) -> torch.Tensor:
-        """Reference FP32 sparse attention with ``attn_sink`` matching ``meta/inference/model.py``."""
+        """Reference FP32 sparse attention with ``attn_sink`` matching
+        ``meta/inference/model.py``."""
         total_q, num_heads, head_dim = q_flat.shape
         kv_flat = _unpack_window_tokens_fp8_ref(window_state_fp8).reshape(-1, head_dim)
         idx_2d = indices[:, 0, :].long()
@@ -143,6 +147,8 @@ class DefaultDSparkOpsImpl(DSparkOpsImpl):
         flashmla_pad_len: int = 1,
         block: int = 128,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build reference PyTorch sparse ring indices for DSpark draft
+        queries."""
         bsz = int(history_lengths.numel())
         total_q = bsz * query_len
         padded_topk = ((window_size + query_len + block - 1) // block) * block
@@ -186,6 +192,8 @@ class DefaultDSparkOpsImpl(DSparkOpsImpl):
         out_slot: torch.Tensor,
         out_ring: torch.Tensor,
     ) -> None:
+        """Build reference PyTorch metadata for DSpark context
+        materialization."""
         del eff_max_q
         bsz = int(q_seqlens.numel())
         device = q_seqlens.device
@@ -224,6 +232,7 @@ class DefaultDSparkOpsImpl(DSparkOpsImpl):
         vocab_start: int,
         valid_local_v: int,
     ) -> torch.Tensor:
+        """Compute reference sharded Markov logit addition and vocab argmax."""
         batch_size = int(local_base.size(0))
         device = local_base.device
         if batch_size == 0 or valid_local_v <= 0:
@@ -248,6 +257,8 @@ class DefaultDSparkOpsImpl(DSparkOpsImpl):
         shard: int,
         steps: int,
     ) -> torch.Tensor:
+        """Run reference PyTorch Gumbel-max sampling on sharded Markov
+        logits."""
         batch = packed.numel()
         if batch == 0 or valid <= 0:
             packed.zero_()
@@ -285,6 +296,8 @@ class DefaultDSparkOpsImpl(DSparkOpsImpl):
         valid: int,
         total_rows: int,
     ) -> None:
+        """Normalize sharded draft probabilities using reference PyTorch
+        ops."""
         z_2d = z.view(total_rows, shard)
         max_col = maximum.reshape(total_rows, 1)
         mass_col = mass.reshape(total_rows, 1)
@@ -301,6 +314,8 @@ class DefaultDSparkOpsImpl(DSparkOpsImpl):
         draft_budget: int,
         survival_scratch: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Assign per-request AV draft capacities using reference PyTorch
+        ops."""
         del survival_scratch
         num_reqs = int(idx_mapping.numel())
         if num_reqs == 0:
@@ -330,6 +345,8 @@ class DefaultDSparkOpsImpl(DSparkOpsImpl):
         dense: torch.Tensor | None = None,
         packed: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Build reference PyTorch AV packed verification tensors and token
+        IDs."""
         batch = int(caps.numel())
         device = caps.device
         verified = caps.long()

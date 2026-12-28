@@ -22,12 +22,17 @@ from typing import Any
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from lmdeploy.pytorch.backends.rotary_embedding import RopeType
+from lmdeploy.pytorch.models.deepseek_v4 import DeepseekV4BMM, V4Caches, _load_vector_shard
+from lmdeploy.pytorch.models.dspark_heads import build_dspark_head
+from lmdeploy.pytorch.models.patch import get_build_model_context
+from lmdeploy.pytorch.nn.rotary_embedding import build_rotary_embedding
+from lmdeploy.utils import get_logger
 from torch import nn
 from torch.profiler import record_function
 
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.dspark import DSparkOpsBuildSpec, default_dspark_ops
-from lmdeploy.pytorch.backends.rotary_embedding import RopeType
 from lmdeploy.pytorch.consts import (
     V4_FLASHMLA_D_NOPE,
     V4_FLASHMLA_D_ROPE,
@@ -37,9 +42,6 @@ from lmdeploy.pytorch.consts import (
 )
 from lmdeploy.pytorch.distributed import get_dist_group, get_tp_world_rank
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
-from lmdeploy.pytorch.models.deepseek_v4 import DeepseekV4BMM, V4Caches, _load_vector_shard
-from lmdeploy.pytorch.models.dspark_heads import build_dspark_head
-from lmdeploy.pytorch.models.patch import get_build_model_context
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta, CudaGraphMixin
 from lmdeploy.pytorch.nn import ApplyRotaryEmb, HcPrePost, RMSNorm
 from lmdeploy.pytorch.nn.embedding import DEFAULT_VOCAB_PADDING_SIZE, ParallelLMHead, pad_vocab_size
@@ -49,8 +51,6 @@ from lmdeploy.pytorch.nn.linear import (
     build_o_proj,
 )
 from lmdeploy.pytorch.nn.moe import FusedMoEV4FP4
-from lmdeploy.pytorch.nn.rotary_embedding import build_rotary_embedding
-from lmdeploy.utils import get_logger
 
 from .dspark_config import (
     V41_DSPARK_DEFAULT_WINDOW_SIZE as V41_DSPARK_DEFAULT_WINDOW_SIZE,
@@ -128,7 +128,8 @@ def _pack_window_tokens_fp8_ref(
     slot2: torch.Tensor | None = None,
     positions2: torch.Tensor | None = None,
 ) -> None:
-    """Exact pure-PyTorch reference matching ``v4_pack_window.py`` split 584-byte layout."""
+    """Exact pure-PyTorch reference matching ``v4_pack_window.py`` split
+    584-byte layout."""
     num_tokens = kv_tokens.size(0)
     if num_tokens == 0:
         return
@@ -167,7 +168,8 @@ def _pack_window_tokens_fp8_ref(
 
 
 def _unpack_window_tokens_fp8_ref(window_state_fp8: torch.Tensor) -> torch.Tensor:
-    """Dequantize split 584-byte FP8 window cache ``[S, R, 584]`` to ``[S, R, 512]`` FP32."""
+    """Dequantize split 584-byte FP8 window cache ``[S, R, 584]`` to ``[S, R,
+    512]`` FP32."""
     return default_dspark_ops().unpack_window_tokens_fp8_ref(window_state_fp8)
 
 
@@ -181,6 +183,8 @@ def _pack_window_tokens_fp8(
     slot2: torch.Tensor | None = None,
     positions2: torch.Tensor | None = None,
 ) -> None:
+    """Pack DSpark sliding-window KV tokens via the active DSpark ops
+    backend."""
     default_dspark_ops().pack_window_tokens_fp8(
         kv_tokens,
         window_state_fp8,
@@ -198,7 +202,8 @@ def _pack_local_argmax_i64_ref(
     vocab_start: int,
     valid_local_v: int,
 ) -> torch.Tensor:
-    """Pure PyTorch reference matching the fused TP vocab argmax kernel bit-for-bit."""
+    """Pure PyTorch reference matching the fused TP vocab argmax kernel bit-
+    for-bit."""
     from lmdeploy.pytorch.backends.default.dspark import DefaultDSparkOpsImpl
 
     return DefaultDSparkOpsImpl().fused_add_argmax_vocab_i64(local_base, local_bias, vocab_start, valid_local_v)
@@ -210,7 +215,8 @@ def fused_add_argmax_vocab_i64(
     vocab_start: int,
     valid_local_v: int,
 ) -> torch.Tensor:
-    """Compute bit-packed ``(max_val, left_argmax_global_id)`` over ``[B, valid_local_v]``."""
+    """Compute bit-packed ``(max_val, left_argmax_global_id)`` over ``[B,
+    valid_local_v]``."""
     return default_dspark_ops().fused_add_argmax_vocab_i64(local_base, local_bias, vocab_start, valid_local_v)
 
 
@@ -224,7 +230,8 @@ def build_dspark_draft_sparse_indices(
     flashmla_pad_len: int = 1,
     block: int = 128,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build bidirectional two-region indices ``[B*Q, 1, padded_topk]`` & ``topk_len [B*Q]``."""
+    """Build bidirectional two-region indices ``[B*Q, 1, padded_topk]`` &
+    ``topk_len [B*Q]``."""
     return default_dspark_ops().build_draft_sparse_indices(
         history_lengths,
         slot,
@@ -260,7 +267,8 @@ class DSparkConfidenceHead(nn.Module):
         self.proj.weight.requires_grad_(False)
 
     def forward(self, hidden: torch.Tensor, markov_embed: torch.Tensor | None = None) -> torch.Tensor:
-        """Return FP32 confidence logits from PRE-NORM collapsed hidden + input Markov embed."""
+        """Return FP32 confidence logits from PRE-NORM collapsed hidden + input
+        Markov embed."""
         feat = hidden.float()
         if self.with_markov:
             if markov_embed is None:
@@ -270,7 +278,8 @@ class DSparkConfidenceHead(nn.Module):
 
 
 class DeepseekV41DSparkAttention(nn.Module):
-    """Bidirectional two-region SWA latent attention for DeepSeek-V4.1 DSpark stages."""
+    """Bidirectional two-region SWA latent attention for DeepSeek-V4.1 DSpark
+    stages."""
 
     def __init__(
         self,
@@ -359,7 +368,8 @@ class DeepseekV41DSparkAttention(nn.Module):
         topk_len: torch.Tensor,
         sched_meta: Any = None,
     ) -> torch.Tensor:
-        """Reference FP32 sparse attention with ``attn_sink`` matching ``meta/inference/model.py``."""
+        """Reference FP32 sparse attention with ``attn_sink`` matching
+        ``meta/inference/model.py``."""
         del sched_meta
         return self._dspark_ops.draft_sparse_attention_ref(
             q, window_state_fp8, indices, topk_len, self.attn_sink, self.softmax_scale
@@ -376,7 +386,8 @@ class DeepseekV41DSparkAttention(nn.Module):
         rotary_pos_emb: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
         sched_meta: Any = None,
     ) -> torch.Tensor:
-        """Run bidirectional draft attention over Region A (history) + Region B (draft)."""
+        """Run bidirectional draft attention over Region A (history) + Region B
+        (draft)."""
         rd = self.rope_head_dim
         cos, sin, neg_sin = rotary_pos_emb
         total_tokens = x.size(0) * x.size(1)
@@ -439,6 +450,7 @@ class DeepseekV41DSparkAttention(nn.Module):
         topk_len: torch.Tensor,
         sched_meta: Any = None,
     ) -> torch.Tensor:
+        """Dispatch draft sparse attention to the DSpark ops backend."""
         return self._dspark_ops.draft_sparse_attention(
             q_flat,
             window_state_fp8,
@@ -451,7 +463,8 @@ class DeepseekV41DSparkAttention(nn.Module):
 
 
 class DeepseekV41DSparkBlock(nn.Module):
-    """Single ``mtp.{i}`` DSpark decoder block (SWA attention + 128-expert top-3 MoE + mHC)."""
+    """Single ``mtp.{i}`` DSpark decoder block (SWA attention + 128-expert
+    top-3 MoE + mHC)."""
 
     def __init__(
         self,
@@ -491,6 +504,7 @@ class DeepseekV41DSparkBlock(nn.Module):
         self.register_buffer('_hc_ffn_fn_lo', None, persistent=False)
 
     def update_weights(self) -> None:
+        """Refresh shifted-mHC split weight views after draft weights load."""
         hc_impl = self.hc_prepost.impl
         if self.enable_deterministic or self.hc_attn_fn.device.type != 'cuda':
             self._hc_attn_fn_hi = self._hc_attn_fn_lo = None
@@ -514,6 +528,8 @@ class DeepseekV41DSparkBlock(nn.Module):
         scale: torch.Tensor,
         base: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute hyper-connection mixes for a DSpark draft transformer
+        block."""
         hc_impl = self.hc_prepost.impl
         num_tokens = x.numel() // (x.size(-2) * x.size(-1))
         if (
@@ -551,7 +567,8 @@ def _sample_gumbel_max(
     work_f32: torch.Tensor | None = None,
     generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Sample next token IDs supporting mixed greedy/probabilistic rows (zero host sync)."""
+    """Sample next token IDs supporting mixed greedy/probabilistic rows (zero
+    host sync)."""
     if temperature is None:
         return logits.argmax(dim=-1), None
     bsz, vocab = logits.shape
@@ -794,7 +811,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         self._dspark_ops = get_backend().build_op(DSparkOpsBuildSpec())
 
     def _iter_unique_moe_workspace_owners(self):
-        """Yield deduplicated MegaMoE runners/impls owning shared symmetric workspaces."""
+        """Yield deduplicated MegaMoE runners/impls owning shared symmetric
+        workspaces."""
         seen: set[int] = set()
         for layer in self.layers:
             ffn = getattr(layer, 'ffn', None)
@@ -810,7 +828,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
                 yield target
 
     def _are_weights_materialized(self) -> bool:
-        """Return whether draft weights are materialized on a non-meta device and repacked."""
+        """Return whether draft weights are materialized on a non-meta device
+        and repacked."""
         if not self._weights_materialized:
             return False
         for layer in self.layers:
@@ -828,13 +847,15 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         return True
 
     def support_cuda_graph(self, *args, **kwargs) -> bool:
-        """Disable draft CUDA graphs before weights are materialized/repacked."""
+        """Disable draft CUDA graphs before weights are
+        materialized/repacked."""
         if not self._are_weights_materialized():
             return False
         return super().support_cuda_graph(*args, **kwargs)
 
     def clear_context_materialize_graphs(self) -> None:
-        """Synchronize and release rank-local context-materialization CUDA graphs."""
+        """Synchronize and release rank-local context-materialization CUDA
+        graphs."""
         graphs = getattr(self, '_ctx_mat_graphs', None)
         if graphs:
             if torch.cuda.is_available():
@@ -844,7 +865,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         self._ctx_mat_bufs = None
 
     def sync_shared_target_weights(self, target_model: nn.Module) -> None:
-        """Rebind the complete modules, including scales and finalized kernel state."""
+        """Rebind the complete modules, including scales and finalized kernel
+        state."""
         embed = target_model.get_input_embeddings()
         head = getattr(target_model, 'head', None)
         if head is None:
@@ -856,13 +878,16 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         self.set_output_head(head)
 
     def detach_shared_target_weights(self) -> None:
-        """The target owns these modules and may replace them on level-2 wakeup."""
+        """The target owns these modules and may replace them on level-2
+        wakeup."""
         object.__setattr__(self, '_shared_embed', None)
         object.__setattr__(self, '_shared_head', None)
 
     def _apply(self, fn, recurse=True):
         # Module.to may replace Parameter objects on device transitions.
         # Preserve shard loaders for a subsequent explicit MTP update.
+        """Preserve custom weight_loader hooks across nn.Module._apply
+        transforms."""
         loaders = {name: param.weight_loader for name, param in self.named_parameters()
                    if hasattr(param, 'weight_loader')}
         result = super()._apply(fn, recurse=recurse)
@@ -872,30 +897,40 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         return result
 
     def set_input_embeddings(self, embed_tokens: nn.Module) -> None:
+        """Bind the shared target model token embedding module onto the
+        draft."""
         object.__setattr__(self, '_shared_embed', embed_tokens)
 
     def get_input_embeddings(self) -> nn.Module | None:
+        """Return the shared target token embedding module bound to the
+        draft."""
         return getattr(self, '_shared_embed', None)
 
     def set_output_head(self, output_head: nn.Module) -> None:
+        """Bind the shared target model LM head module onto the draft."""
         if output_head is None:
             raise RuntimeError('DeepseekV41DSparkModel requires the target output head.')
         object.__setattr__(self, '_shared_head', output_head)
 
     def get_output_head(self) -> nn.Module | None:
+        """Return the shared target LM head module bound to the draft."""
         return getattr(self, '_shared_head', None)
 
     @property
     def has_confidence_head(self) -> bool:
+        """Return whether the draft model includes a Markov confidence head."""
         return self.confidence_head is not None
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Embed input token IDs using the shared target embedding table."""
         embed = self.get_input_embeddings()
         if embed is None:
             raise RuntimeError('DeepseekV41DSparkModel requires target-shared embeddings.')
         return embed(input_ids)
 
     def _compute_rotary_pair(self, position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute cosine, sine, and negated sine rotary embeddings for
+        positions."""
         half = self.args.rope_head_dim // 2
         rope_ref = torch.empty(0, dtype=torch.float32, device=position_ids.device)
         pos_2d = position_ids.reshape(1, -1)
@@ -923,7 +958,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         tok_slot2: torch.Tensor | None = None,
         tok_ring_pos2: torch.Tensor | None = None,
     ) -> None:
-        """Project ``target_hidden`` to 3-stage KV, apply RoPE, and pack into Region A."""
+        """Project ``target_hidden`` to 3-stage KV, apply RoPE, and pack into
+        Region A."""
         main_x = self.project_target_hidden(target_hidden)
         all_kv = self.context_wkv_proj(main_x).split(self.args.head_dim, dim=-1)
         cos, sin = self._compute_rotary_pair(pos_1d)
@@ -964,7 +1000,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         torch.Tensor | None,
         torch.Tensor | None,
     ] | None:
-        """Slice prefill context rows covering both ``live_slot`` and internal-checkpoint ``dst_slot``."""
+        """Slice prefill context rows covering both ``live_slot`` and internal-
+        checkpoint ``dst_slot``."""
         device = target_hidden.device
         win = self.args.window_size
         q_host = [int(v) for v in q_seqlens.tolist()]
@@ -1070,6 +1107,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         return sliced_hidden, pos_1d, tok_slot, tok_ring_pos, tok_slot2, tok_ring_pos2
 
     def _ensure_ctx_mat_bufs(self, device: torch.device, hidden_dtype: torch.dtype) -> dict[str, torch.Tensor]:
+        """Allocate or resize static buffers for context-materialization
+        graphs."""
         bufs = self._ctx_mat_bufs
         if bufs is not None and (bufs['hidden'].device != device or bufs['hidden'].dtype != hidden_dtype):
             self.clear_context_materialize_graphs()
@@ -1088,6 +1127,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
 
     @staticmethod
     def _ctx_mat_bucket(total_tokens: int) -> int:
+        """Select the smallest CUDA graph bucket covering total context
+        tokens."""
         for cap in _CTX_MAT_GRAPH_BUCKETS:
             if cap >= total_tokens:
                 return cap
@@ -1107,6 +1148,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         out_slot: torch.Tensor,
         out_ring: torch.Tensor,
     ) -> None:
+        """Populate static context-materialization metadata tensors on
+        device."""
         ops = getattr(self, '_dspark_ops', None)
         if ops is None:
             ops = default_dspark_ops()
@@ -1128,6 +1171,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
     @record_function('dflash_context_materialize')
     @torch.inference_mode()
     def _context_window_states(self, cache_engine):
+        """Resolve per-stage DSpark FP8 sliding-window state cache tensors."""
         state_engine = getattr(cache_engine, 'state_cache_engine', None)
         named_state_caches = None if state_engine is None else state_engine.named_state_caches
         caches = V4Caches(named_state_caches, getattr(cache_engine, 'block_caches', None))
@@ -1136,6 +1180,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         )
 
     def _replay_context_graph(self, cap, bufs, window_states):
+        """Capture or replay a CUDA graph for DSpark context KV
+        materialization."""
         device = bufs['hidden'].device
         key = (cap, tuple(int(w.data_ptr()) for w in window_states), bufs['hidden'].dtype)
         graph = self._ctx_mat_graphs.get(key)
@@ -1210,7 +1256,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         accepted_lengths: torch.Tensor | None = None,
         eager_mode: bool = False,
     ) -> None:
-        """Fast bundled-DSpark context materialization bypassing ``StepContext`` build.
+        """Fast bundled-DSpark context materialization bypassing
+        ``StepContext`` build.
 
         Eliminates redundant FA3 metadata construction and Python/Triton launch
         overhead via a single-CTA metadata kernel and rank-local (zero-collective)
@@ -1338,7 +1385,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         max_q_seqlen: int | None = None,
         accepted_lengths: torch.Tensor | None = None,
     ) -> None:
-        """Materialize committed target context KV into Region A (``0..window_size-1``).
+        """Materialize committed target context KV into Region A
+        (``0..window_size-1``).
 
         - Prefill optimization: slices only the trailing ``min(accepted_b, window_size)``
           tokens per sequence before ``main_proj`` + ``context_wkv_proj`` (O(128) not O(S)).
@@ -1444,7 +1492,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         pre_norm_hidden: torch.Tensor,
         markov_embeds: torch.Tensor | None,
     ) -> torch.Tensor | None:
-        """Return FP32 acceptance probabilities ``sigmoid(confidence_head(x, markov_embed))``."""
+        """Return FP32 acceptance probabilities ``sigmoid(confidence_head(x,
+        markov_embed))``."""
         if self.confidence_head is None:
             return None
         return torch.sigmoid(self.confidence_head(pre_norm_hidden, markov_embeds))
@@ -1453,7 +1502,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         self,
         sample_hidden: torch.Tensor,
     ) -> tuple[torch.Tensor | None, int, int, Any, bool] | None:
-        """Compute TP-local base logits ``[B, K, valid_local_v]`` for compatible plain heads."""
+        """Compute TP-local base logits ``[B, K, valid_local_v]`` for
+        compatible plain heads."""
         if self.markov_head.head_type != 'vanilla':
             return None
         w2 = self.markov_head.markov_w2
@@ -1511,6 +1561,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         return None
 
     def _sampling_buffer(self, name: str, batch: int, vocab: int, device: torch.device) -> torch.Tensor:
+        """Allocate or fetch a reusable scratch buffer for sharded draft
+        sampling."""
         buf = getattr(self, name, None)
         if buf is None or buf.device != device or buf.size(0) < batch or buf.size(1) != vocab:
             buf = torch.empty((batch, vocab), dtype=torch.float32, device=device)
@@ -1530,7 +1582,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         generator: torch.Generator | None = None,
         sync_output: dict[str, Any] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-        """Run sequential Markov sampling + FP32 confidence head on pre-norm collapsed hidden.
+        """Run sequential Markov sampling + FP32 confidence head on pre-norm
+        collapsed hidden.
 
         All TP participants must agree on ``return_draft_probs``. Only the
         owner receives the full distribution after normalization. When supplied,
@@ -1693,7 +1746,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         state_ids: torch.Tensor | None = None,
         **kwargs,
     ) -> dict[str, Any] | torch.Tensor:
-        """Run 3-stage shifted-mHC DSpark backbone and proposal + confidence epilogue."""
+        """Run 3-stage shifted-mHC DSpark backbone and proposal + confidence
+        epilogue."""
         del past_key_values, kwargs
         if state_ids is None:
             raise RuntimeError('DeepseekV41DSparkModel requires state_ids.')
@@ -1854,7 +1908,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
     def fill_buffers_cudagraph(self, graph_meta: CudaGraphMeta, input_ids: torch.Tensor, position_ids: torch.Tensor,
                                past_key_values: list, attn_metadata: Any, inputs_embeds: torch.Tensor | None = None,
                                **kwargs):
-        """DSpark addresses flat SWA rings by state ID and never reads the target page table."""
+        """DSpark addresses flat SWA rings by state ID and never reads the
+        target page table."""
         ops = getattr(self, '_dspark_ops', None)
         if ops is None:
             ops = default_dspark_ops()
@@ -1887,6 +1942,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         inputs_embeds=None,
         context: StepContext = None,
     ):
+        """Assemble step inputs and state IDs for DSpark draft forward."""
         return dict(
             input_ids=context.input_ids,
             position_ids=context.position_ids,
@@ -1897,20 +1953,25 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         )
 
     def update_model_metas(self, past_key_values, inputs_embeds=None, context: StepContext = None):
+        """Return updated model metadata (no-op for stateless DSpark steps)."""
         del past_key_values, inputs_embeds, context
         return None
 
     # ---- Weight loading & online RL lifecycle ----
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
-        """Stream ONLY ``mtp.*`` shards (00044..00046, 2,401 keys, zero re-streaming)."""
+        """Stream ONLY ``mtp.*`` shards (00044..00046, 2,401 keys, zero re-
+        streaming)."""
         return not name.startswith('mtp.')
 
     def _is_quantized(self) -> bool:
+        """Return whether the draft model configuration uses quantized
+        weights."""
         return self.quantization_config is not None
 
     def expected_checkpoint_weight_names(self) -> set[str]:
-        """Return exact set of 2,401 checkpoint tensor names owned by ``mtp.0..2``."""
+        """Return exact set of 2,401 checkpoint tensor names owned by
+        ``mtp.0..2``."""
         args = self.args
         quantized = self._is_quantized()
         expected: set[str] = {
@@ -1959,12 +2020,15 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
     _checkpoint_label = 'DSpark'
 
     def commit_weight_update(self):
+        """Mark an active online draft weight-update transaction committed."""
         self._wrote_weights_in_update = False
         self._initial_load_completed_this_update = False
 
     local_weight_update_key = _local_update_key
 
     def begin_weight_update(self) -> None:
+        """Begin an online weight-update transaction for bundled DSpark
+        stages."""
         if not self._in_online_weight_update:
             self._in_online_weight_update = True
             self._wrote_weights_in_update = False
@@ -1978,6 +2042,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
                 self._confidence_head_loaded = False
 
     def abort_weight_update(self, *, force: bool = True) -> None:
+        """Abort an incomplete online weight update and flag dirty experts."""
         has_dirty_experts = any(
             getattr(layer.ffn.experts, 'has_pending_weight_update', False)
             for layer in self.layers
@@ -2011,6 +2076,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
                 abort_fn()
 
     def _refresh_derived_weights(self) -> None:
+        """Invalidate context graphs and refresh derived draft weights."""
         self.clear_context_materialize_graphs()
         # Mirror the loader's two passes once, after pairing and completeness
         # validation. Shared target modules are deliberately unregistered.
@@ -2034,6 +2100,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
                 post()
 
     def update_weights(self) -> None:
+        """Finalize updated draft weights and repack quantized kernels."""
         self._refresh_derived_weights()
         pending_initial_check = bool(self._loaded_checkpoint_keys) and not self._has_completed_initial_load
         if (
@@ -2045,6 +2112,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
             self._weights_materialized = True
 
     def on_sleep(self, level: int = 1) -> None:
+        """Clear context graphs and validate clean weight state before
+        sleep."""
         self.clear_context_materialize_graphs()
         if level >= 1 and (self._in_online_weight_update or self._load_buffers):
             # Drop transient pre-write staging (e.g. half wo_a) across sleep boundaries
@@ -2081,6 +2150,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
             self._initial_load_completed_this_update = False
 
     def on_wakeup(self) -> None:
+        """Clear stale context graphs and notify layers after engine wakeup."""
         self.clear_context_materialize_graphs()
         for layer in self.layers:
             fn = getattr(layer.attn.wo_a, 'on_wakeup', None)
@@ -2092,6 +2162,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
                 restore_ws()
 
     def on_release(self) -> None:
+        """Detach shared target weights and release cached context graphs."""
         self.detach_shared_target_weights()
         self.clear_context_materialize_graphs()
         object.__setattr__(self, '_draft_probs_scratch', None)
@@ -2121,7 +2192,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
                 release_ws()
 
     def _warmup_draft_triton_kernels(self, dev: torch.device) -> None:
-        """Pre-compile DSpark draft & AV backend kernels before live serving."""
+        """Pre-compile DSpark draft & AV backend kernels before live
+        serving."""
         ops = getattr(self, '_dspark_ops', None)
         if ops is None:
             ops = default_dspark_ops()
@@ -2153,6 +2225,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         ops.warmup_av_kernels(dev, self.dspark_num_speculative_tokens)
 
     def process_weights_after_loading(self) -> None:
+        """Validate and finalize draft weights after checkpoint loading."""
         try:
             self.validate_weight_update()
             if not self._has_completed_initial_load:
@@ -2203,7 +2276,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
             self._clear_online_fp8_pairs()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
-        """Load ``mtp.0..2.*`` weights with exact 2,401-key accounting and FP32 confidence head."""
+        """Load ``mtp.0..2.*`` weights with exact 2,401-key accounting and FP32
+        confidence head."""
         try:
             self._load_checkpoint_bucket(weights)
         except Exception:
@@ -2211,6 +2285,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
             raise
 
     def _load_checkpoint_bucket(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+        """Load one bucket of bundled mtp.* checkpoint tensors into draft
+        params."""
         params_dict = dict(self.named_parameters())
         last_stage = self.num_stages - 1
 
@@ -2251,7 +2327,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
 
 
 def alloc_dspark_draft_probs_scratch(agent: Any) -> None:
-    """Preallocate owner-rank ``_draft_probs_scratch`` for probabilistic bundled DSpark."""
+    """Preallocate owner-rank ``_draft_probs_scratch`` for probabilistic
+    bundled DSpark."""
     dspark_cfg = getattr(getattr(agent, 'specdecode_config', None), 'dspark', None)
     proposer = getattr(agent, 'proposer', None)
     if proposer is None:
@@ -2294,7 +2371,8 @@ def run_dspark_propose_epilogue(
     outputs: dict[str, Any],
     sampling_inputs: Any,
 ) -> torch.Tensor:
-    """Extract or sample DSpark proposals after draft forward with DP-padding & scratch awareness."""
+    """Extract or sample DSpark proposals after draft forward with DP-padding &
+    scratch awareness."""
     local_batch = int(model_inputs.seq_length.numel())
     query_batch = int(query_inputs.seq_length.numel())
     active = not model_inputs.is_dummy and not (model_inputs.is_chunk and not model_inputs.is_last_chunk)
@@ -2346,7 +2424,8 @@ def sample_dspark_from_inputs(
     *,
     is_decoding_step: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """Run ``draft_model.sample_proposal`` using per-request ``sampling_inputs`` (DP-slice aware)."""
+    """Run ``draft_model.sample_proposal`` using per-request
+    ``sampling_inputs`` (DP-slice aware)."""
     query_len = draft_model.dspark_draft_query_len
     local_tokens = max(0, int(local_batch)) * query_len
     hidden = outputs['hidden_states']

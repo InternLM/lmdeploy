@@ -7,9 +7,10 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import torch
+from lmdeploy.pytorch.backends.deepep_state import get_deepep_state
+from lmdeploy.utils import get_logger
 from torch.profiler import record_function
 
-from lmdeploy.pytorch.backends.deepep_state import get_deepep_state
 from lmdeploy.pytorch.config import (
     BackendConfig,
     CacheConfig,
@@ -19,7 +20,6 @@ from lmdeploy.pytorch.config import (
 )
 from lmdeploy.pytorch.model_inputs import StepContext, get_step_ctx_manager
 from lmdeploy.pytorch.strategies.base import StrategyFactoryBase
-from lmdeploy.utils import get_logger
 
 from ...graph_runner import GraphRunner, is_preparing_prefill
 from .full_graph import CUDASingleGraphRunner, build_decode_model_forward
@@ -116,9 +116,8 @@ def _destroy_deepep_buffer() -> None:
     if not get_deepep_state().enabled():
         return
 
-    from torch import distributed as dist
-
     from lmdeploy.pytorch.backends.cuda.token_dispatcher import DeepEPBuffer
+    from torch import distributed as dist
     DeepEPBuffer.destroy()
     dist.barrier()
 

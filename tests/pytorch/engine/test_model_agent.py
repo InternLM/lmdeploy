@@ -9,12 +9,12 @@ from unittest.mock import Mock
 import pybase64
 import pytest
 import torch
-from lmdeploy.pytorch.spec_decode.base import BaseSpecModelAgent
 from lmdeploy.utils import FlattenedTensorBucket
 
 from lmdeploy.pytorch.engine.logits_process import SamplingInputs
 from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 from lmdeploy.pytorch.model_inputs import ModelInputs
+from lmdeploy.pytorch.spec_decode.base import BaseSpecModelAgent
 from lmdeploy.serve.openai.protocol import UpdateParamsRequest
 
 
@@ -743,10 +743,9 @@ def test_model_agent_builds_and_retains_worker_local_cache_plans(graph_wrapped):
 
 
 def test_spec_model_agent_collects_cache_requests_from_graph_runner():
-    from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
-
     from lmdeploy.pytorch.config import CacheConfig, ModelConfig
     from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheBinding, BlockCacheRequest
+    from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
 
     request = BlockCacheRequest('draft_cache', (64, 3), torch.float16)
 
@@ -800,10 +799,9 @@ def test_spec_model_agent_collects_cache_requests_from_graph_runner():
 
 
 def test_build_spec_agent_allows_guided_spec_followers_without_proposer():
-    from lmdeploy.pytorch.spec_decode import build_spec_agent
-
     from lmdeploy.pytorch.config import BackendConfig, DistConfig, SpecDecodeConfig
     from lmdeploy.pytorch.distributed import DistContext
+    from lmdeploy.pytorch.spec_decode import build_spec_agent
 
     guided_manager = object()
     specdecode_config = SpecDecodeConfig(
@@ -830,10 +828,9 @@ def test_build_spec_agent_allows_guided_spec_followers_without_proposer():
 
 def test_build_spec_agent_shares_guided_helper_with_proposer(monkeypatch):
     import lmdeploy.pytorch.spec_decode.spec_agent as spec_agent_mod
-    from lmdeploy.pytorch.spec_decode import build_spec_agent
-
     from lmdeploy.pytorch.config import BackendConfig, DistConfig, SpecDecodeConfig
     from lmdeploy.pytorch.distributed import DistContext
+    from lmdeploy.pytorch.spec_decode import build_spec_agent
 
     guided_manager = object()
     proposer = SimpleNamespace(guided_helper=None)
@@ -865,10 +862,9 @@ def test_build_spec_agent_shares_guided_helper_with_proposer(monkeypatch):
     assert proposer.guided_helper is spec_agent.guided_helper
 
 def _make_minimal_build_agent(target_layer_ids, mask_token_id=99):
-    from lmdeploy.pytorch.spec_decode.base import BaseSpecModelAgent
-
     from lmdeploy.pytorch.config import BackendConfig
     from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+    from lmdeploy.pytorch.spec_decode.base import BaseSpecModelAgent
 
     spec_agent = SimpleNamespace(
         _enabled=True,
@@ -933,9 +929,8 @@ def test_model_agent_dflash_layers_flow_through_build_context(monkeypatch):
 
 
 def test_spec_agent_build_model_context_is_capability_based():
-    from lmdeploy.pytorch.spec_decode.base import BaseSpecModelAgent
-
     from lmdeploy.pytorch.model_inputs import SpecModelBuildContext
+    from lmdeploy.pytorch.spec_decode.base import BaseSpecModelAgent
 
     agent = BaseSpecModelAgent.__new__(BaseSpecModelAgent)
     agent.method = 'qwen3_5_mtp'
@@ -1513,9 +1508,8 @@ def test_record_forward_input_stream_requires_payload_protocol():
 
 
 def test_strategy_inputs_record_stream_tensor_fields():
-    from lmdeploy.pytorch.strategies.ar.model_agent import ARStoppingCriteria
-
     from lmdeploy.pytorch.engine.model_agent.agent import _record_forward_input_stream
+    from lmdeploy.pytorch.strategies.ar.model_agent import ARStoppingCriteria
     from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
 
     recorded = []
@@ -2332,9 +2326,8 @@ class TestModelAgentWakeup:
     @pytest.mark.parametrize('dp', [1, 2])
     @pytest.mark.parametrize('pageable_offload', [False, True])
     def test_sleep_clears_middle_chunk_carryover_state(self, event_loop, monkeypatch, pageable_offload, dp):
-        from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
-
         from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, SleepWakeupState
+        from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
 
         events = []
 

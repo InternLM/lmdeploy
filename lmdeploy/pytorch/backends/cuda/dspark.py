@@ -6,9 +6,9 @@ import os
 from typing import Any
 
 import torch
+from lmdeploy.pytorch.backends.multinomial_sampling import MultinomialSamplingBuildSpec
 
 from lmdeploy.pytorch.backends.cuda.attention.v41 import _pad_query_heads
-from lmdeploy.pytorch.backends.multinomial_sampling import MultinomialSamplingBuildSpec
 from lmdeploy.pytorch.backends.rejection_sampling import RejectionSamplingBuildSpec
 from lmdeploy.pytorch.kernels.cuda.step_metadata.fill_graph_common_inputs import (
     fill_v41_dspark_decode_graph_inputs,
@@ -23,7 +23,8 @@ except ImportError:  # pragma: no cover - CPU-only fallback environments
 
 
 class CudaDSparkOpsImpl(DefaultDSparkOpsImpl):
-    """CUDA / Triton accelerated DSpark operators with CPU reference fallbacks."""
+    """CUDA / Triton accelerated DSpark operators with CPU reference
+    fallbacks."""
 
     supports_triton_kernels = triton is not None
     decode_graph_staging = staticmethod(fill_v41_dspark_decode_graph_inputs)
@@ -34,6 +35,7 @@ class CudaDSparkOpsImpl(DefaultDSparkOpsImpl):
         self._cute_checked = False
 
     def _get_flash_mla(self):
+        """Lazily import and cache the flash_mla kernel module."""
         if self._flash_mla is None:
             import flash_mla
 
@@ -41,7 +43,8 @@ class CudaDSparkOpsImpl(DefaultDSparkOpsImpl):
         return self._flash_mla
 
     def _maybe_get_cute_mla(self, device: torch.device, num_local_heads: int, total_tokens: int):
-        """Return CuTe unpadded sparse MLA when Stack-1 kernel is present & Pareto-optimal."""
+        """Return CuTe unpadded sparse MLA when Stack-1 kernel is present &
+        Pareto-optimal."""
         mode = os.environ.get('LMDEPLOY_V41_UNPADDED_MLA', '1').strip().lower()
         if mode in ('0', 'false', 'off', 'no'):
             return None
@@ -77,6 +80,7 @@ class CudaDSparkOpsImpl(DefaultDSparkOpsImpl):
         slot2: torch.Tensor | None = None,
         positions2: torch.Tensor | None = None,
     ) -> None:
+        """Pack DSpark window KV tokens to FP8 using Triton on CUDA."""
         if kv_tokens.is_cuda and triton is not None:
             from lmdeploy.pytorch.kernels.cuda.v4_pack_window import pack_window_tokens_fp8
 
@@ -101,12 +105,15 @@ class CudaDSparkOpsImpl(DefaultDSparkOpsImpl):
         )
 
     def get_draft_mla_metadata(self, device: torch.device) -> Any:
+        """Compute FlashMLA tile scheduling metadata for DSpark draft
+        attention."""
         if device.type != 'cuda':
             return None
         sched_meta, _ = self._get_flash_mla().get_mla_metadata()
         return sched_meta
 
     def warmup_draft_sparse_mla(self, device: torch.device, num_local_heads: int) -> None:
+        """Warm up CuTe/FlashMLA draft sparse attention kernels on CUDA."""
         if device.type != 'cuda' or num_local_heads >= 64:
             return
         try:
@@ -127,6 +134,7 @@ class CudaDSparkOpsImpl(DefaultDSparkOpsImpl):
         *,
         sched_meta: Any = None,
     ) -> torch.Tensor:
+        """Execute CUDA sparse MLA attention for DSpark draft queries."""
         if not q_flat.is_cuda:
             return self.draft_sparse_attention_ref(
                 q_flat, window_state_fp8, indices, topk_len, attn_sink, softmax_scale
@@ -175,6 +183,7 @@ class CudaDSparkOpsImpl(DefaultDSparkOpsImpl):
         flashmla_pad_len: int = 1,
         block: int = 128,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build DSpark sparse window indices using Triton on CUDA."""
         if history_lengths.is_cuda and triton is not None:
             from lmdeploy.pytorch.kernels.cuda.dspark import build_dspark_draft_indices_triton
 
@@ -212,6 +221,8 @@ class CudaDSparkOpsImpl(DefaultDSparkOpsImpl):
         out_slot: torch.Tensor,
         out_ring: torch.Tensor,
     ) -> None:
+        """Prepare DSpark context materialization metadata using Triton on
+        CUDA."""
         bsz = int(q_seqlens.numel())
         if q_seqlens.is_cuda and triton is not None and 0 < bsz <= 512:
             from lmdeploy.pytorch.kernels.cuda.dspark import prepare_dspark_ctx_meta_triton
@@ -253,6 +264,7 @@ class CudaDSparkOpsImpl(DefaultDSparkOpsImpl):
         vocab_start: int,
         valid_local_v: int,
     ) -> torch.Tensor:
+        """Run fused CUDA addition and argmax over sharded Markov logits."""
         batch_size = int(local_base.size(0))
         if batch_size == 0 or valid_local_v <= 0:
             return torch.zeros((batch_size,), dtype=torch.int64, device=local_base.device)
@@ -286,6 +298,8 @@ class CudaDSparkOpsImpl(DefaultDSparkOpsImpl):
         shard: int,
         steps: int,
     ) -> torch.Tensor:
+        """Run fused Triton Gumbel-max sampling on sharded Markov draft
+        logits."""
         if triton is not None:
             from lmdeploy.pytorch.kernels.cuda.dspark_sampling import sharded_gumbel_draw
 
@@ -307,6 +321,8 @@ class CudaDSparkOpsImpl(DefaultDSparkOpsImpl):
         valid: int,
         total_rows: int,
     ) -> None:
+        """Normalize sharded draft probabilities in place with Triton on
+        CUDA."""
         if triton is not None:
             from lmdeploy.pytorch.kernels.cuda.dspark_sampling import sharded_normalize
 
@@ -322,6 +338,7 @@ class CudaDSparkOpsImpl(DefaultDSparkOpsImpl):
         draft_budget: int,
         survival_scratch: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Assign per-request AV draft budgets on GPU using Triton."""
         num_reqs = int(idx_mapping.numel())
         if num_reqs == 0:
             return capacities
@@ -339,6 +356,7 @@ class CudaDSparkOpsImpl(DefaultDSparkOpsImpl):
         )
 
     def can_pack_layout(self, slot_ids: torch.Tensor) -> bool:
+        """Return True when slot_ids are on CUDA and Triton is available."""
         return bool(slot_ids.is_cuda and triton is not None)
 
     def pack_layout(
@@ -349,6 +367,8 @@ class CudaDSparkOpsImpl(DefaultDSparkOpsImpl):
         dense: torch.Tensor | None = None,
         packed: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Pack AV verification offsets, mappings, and token IDs with
+        Triton."""
         if triton is not None:
             from lmdeploy.pytorch.kernels.cuda.dspark_av import pack_layout_triton
 
@@ -356,6 +376,7 @@ class CudaDSparkOpsImpl(DefaultDSparkOpsImpl):
         return super().pack_layout(caps, width, total, dense, packed)
 
     def warmup_av_kernels(self, device: torch.device | str, num_spec_tokens: int = 5) -> None:
+        """Warm up Triton AV budget-assignment and layout-packing kernels."""
         dev = torch.device(device)
         if dev.type != 'cuda' or triton is None or not torch.cuda.is_available():
             return
@@ -377,6 +398,7 @@ class CudaDSparkOpsImpl(DefaultDSparkOpsImpl):
         vocab: int,
         probabilistic: bool,
     ) -> None:
+        """Warm up CUDA greedy and probabilistic rejection-sampling kernels."""
         from .op_backend import CudaOpsBackend
 
         impl = CudaOpsBackend.build_op(RejectionSamplingBuildSpec())

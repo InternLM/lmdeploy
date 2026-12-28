@@ -10,9 +10,6 @@ from typing import Any
 
 import numpy as np
 import torch
-
-from lmdeploy.messages import PytorchEngineConfig, RequestMetrics, ResponseType, SpeculativeConfig
-from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.disagg.conn.engine_conn import EngineP2PConnection
 from lmdeploy.pytorch.disagg.conn.protocol import (
@@ -21,6 +18,9 @@ from lmdeploy.pytorch.disagg.conn.protocol import (
     DistServeInitRequest,
 )
 from lmdeploy.utils import configure_runai_streamer, get_logger, get_model, is_runai_model
+
+from lmdeploy.messages import PytorchEngineConfig, RequestMetrics, ResponseType, SpeculativeConfig
+from lmdeploy.pytorch import envs as _envs
 
 from ..adapter.adapter import AdapterManager
 from ..config import CacheConfig, ModelConfig
@@ -731,7 +731,8 @@ class Engine(EngineBase):
             raise NotImplementedError('update_params is not supported by this executor.')
 
     def update_params(self, request: Any):
-        """Bridge the synchronous actor endpoint to the scheduler's owning loop."""
+        """Bridge the synchronous actor endpoint to the scheduler's owning
+        loop."""
         self._check_dflash2_weight_update()
         self._check_update_params_support()
         owner = getattr(self, '_loop_main', None)
@@ -778,7 +779,8 @@ class Engine(EngineBase):
         return self._weights_update_lock
 
     def _block_live_admission(self):
-        """Block startup as well as new requests on an already running engine."""
+        """Block startup as well as new requests on an already running
+        engine."""
         if getattr(self, '_live_update_blocked', None) is not None:
             return False
         self._live_update_blocked = {kind for kind in _INPUT_REQUEST_TYPES
@@ -803,7 +805,8 @@ class Engine(EngineBase):
             raise
 
     async def _pause_live_update(self):
-        """Drain admitted work once and keep admission paused across buckets."""
+        """Drain admitted work once and keep admission paused across
+        buckets."""
         loop = getattr(self, '_engine_loop', None)
         if not self._block_live_admission():
             return
@@ -832,7 +835,8 @@ class Engine(EngineBase):
                 self._engine_loop.resume_from_sleep()
 
     def _invalidate_live_cache(self):
-        """Retire idle sessions and every old-weight prefix and state checkpoint."""
+        """Retire idle sessions and every old-weight prefix and state
+        checkpoint."""
         scheduler = getattr(self, 'scheduler', None)
         if scheduler is not None:
             for session in scheduler.get_sessions():
@@ -843,7 +847,8 @@ class Engine(EngineBase):
             self._engine_loop.reset_runtime_state()
 
     async def _resume_if_clean(self, epoch_before: int):
-        """An RPC failure can precede a write, interrupt it, or follow a commit."""
+        """An RPC failure can precede a write, interrupt it, or follow a
+        commit."""
         try:
             state = await asyncio.to_thread(self.executor.get_weight_update_state)
         except Exception:
@@ -866,7 +871,8 @@ class Engine(EngineBase):
 
     async def _run_weights_update(self, func, *args, finished: bool | None = None, reject_only: bool = False,
                                   distributed: bool = False, resume_if_clean: bool = False):
-        """Serialize updates and publish the new cache epoch only after worker success."""
+        """Serialize updates and publish the new cache epoch only after worker
+        success."""
         self._check_dflash2_weight_update()
         async with self._get_weights_update_lock():
             sleeping = bool(getattr(self, '_sleeping_tags', None))
@@ -1053,7 +1059,8 @@ class Engine(EngineBase):
             logger.info('PyTorch engine entered sleep: level=%s, sleeping_tags=%s.', level, sorted(self._sleeping_tags))
 
     def _refresh_hot_swa_capacity(self):
-        """Ray recomputes the worker RAM budget while rebuilding the KV arena."""
+        """Ray recomputes the worker RAM budget while rebuilding the KV
+        arena."""
         hot = getattr(getattr(self, 'scheduler', None), 'hot_swa', None)
         if hot is None:
             return

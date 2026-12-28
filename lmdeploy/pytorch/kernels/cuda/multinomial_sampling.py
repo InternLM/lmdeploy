@@ -50,7 +50,10 @@ def _multinomial_sampling_kernel(Scores, Seeds, Offsets, Indices, Outputs, strid
 @triton.jit
 def _sample_vocab_kernel(Scores, Seeds, Offsets, Outputs, stride_b, stride_v, stride_seed, stride_offset,
                          vocab, BLOCK: tl.constexpr):
-    """Inverse CDF in vocabulary order. Masked tokens must never win, even at u=0."""
+    """Inverse CDF in vocabulary order.
+
+    Masked tokens must never win, even at u=0.
+    """
     row = tl.program_id(0)
     seed = tl.load(Seeds + row * stride_seed)
     offset = tl.load(Offsets + row * stride_offset).to(tl.int32)

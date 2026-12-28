@@ -71,7 +71,8 @@ class BaseSpecModelAgent:
         return self._enabled
 
     def get_planned_draft_num_tokens(self, inputs: ModelInputs) -> int:
-        """Plan DP draft load before the target forward, using only host metadata.
+        """Plan DP draft load before the target forward, using only host
+        metadata.
 
         A scheduler may supply an explicit host ``num_draft_seqs`` count;
         otherwise the full batch token count is planned.

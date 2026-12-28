@@ -18,9 +18,10 @@ from torch.nn import functional as F
 
 def _worker(rank, world, rendezvous):
     from lmdeploy.pytorch.backends.communicator import DeviceCommunicator
+    from lmdeploy.pytorch.models.qwen3_dflash2 import CandidateSelector
+
     from lmdeploy.pytorch.config import DistConfig
     from lmdeploy.pytorch.distributed import DistContext, DistGroup, get_dist_manager
-    from lmdeploy.pytorch.models.qwen3_dflash2 import CandidateSelector
     from lmdeploy.pytorch.nn.embedding import ParallelLMHead
     from lmdeploy.pytorch.spec_decode.proposers.dflash import DFlash
     from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
@@ -103,14 +104,15 @@ def test_dflash2_tp_head_collective_and_owner_q(tmp_path, world):
 def _dp_worker(rank, rendezvous, tp, width):
     """Production host gather/query/proposer/head, with a tiny CPU backbone."""
     from lmdeploy.pytorch.backends.communicator import DeviceCommunicator
+    from lmdeploy.pytorch.models.qwen3_dflash2 import CandidateSelector
+    from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
+
     from lmdeploy.pytorch.config import DistConfig
     from lmdeploy.pytorch.distributed import DistContext, DistGroup, get_dist_manager
     from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
     from lmdeploy.pytorch.model_inputs import ModelInputs
-    from lmdeploy.pytorch.models.qwen3_dflash2 import CandidateSelector
     from lmdeploy.pytorch.nn.embedding import ParallelLMHead
     from lmdeploy.pytorch.spec_decode.base import BaseSpecModelAgent
-    from lmdeploy.pytorch.spec_decode.guided_spec_helper import GuidedSpecHelper
     from lmdeploy.pytorch.spec_decode.proposers.base import ProposalContext
     from lmdeploy.pytorch.spec_decode.proposers.dflash import DFlash
     from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
@@ -245,17 +247,18 @@ def test_dflash2_dp_mixed_collectives_and_real_owner_q(tmp_path, tp, width):
 
 def _standalone_av_dp_worker(rank, rendezvous, tp):
     """Run packed admission over four DP ranks, including an idle replica."""
-    from lmdeploy.pytorch.config import DistConfig
-    from lmdeploy.pytorch.distributed import DistContext, DistGroup, get_dist_manager
-    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
     from lmdeploy.pytorch.spec_decode.packed_verification import (
         DecodeTiming,
         DraftConfidence,
         PackedVerification,
         capture_sizes,
     )
-    from lmdeploy.pytorch.spec_decode.proposers.base import ProposalMethod
     from lmdeploy.pytorch.strategies.base.model_inputs import make_dummy_inputs
+
+    from lmdeploy.pytorch.config import DistConfig
+    from lmdeploy.pytorch.distributed import DistContext, DistGroup, get_dist_manager
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+    from lmdeploy.pytorch.spec_decode.proposers.base import ProposalMethod
 
     torch.set_num_threads(1)
     world = 4 * tp

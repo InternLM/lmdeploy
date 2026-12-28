@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Pure-Python / zero-CUDA configuration and validation helpers for DeepSeek-V4.1 DSpark.
+"""Pure-Python / zero-CUDA configuration and validation helpers for
+DeepSeek-V4.1 DSpark.
 
 Kept free of Triton, TileLang, and CUDA kernel imports so CPU-only frontends,
 config parsing, and ``SpeculativeConfig`` validation never trigger GPU or
@@ -14,9 +15,9 @@ from collections.abc import Mapping
 from typing import Any
 
 import torch
+from lmdeploy.pytorch.configurations.builder import AutoModelConfigBuilder
 
 from lmdeploy.pytorch.config import ModelConfig, StateCacheSpec
-from lmdeploy.pytorch.configurations.builder import AutoModelConfigBuilder
 from lmdeploy.pytorch.consts import V4_PACKED_TOKEN_DIM, V41_BLOCK_SIZE, V41_SWA_RING_CAPACITY
 
 V41_DSPARK_WINDOW_KV_CACHE_NAME = 'v41_dspark_window_kv_fp8'
@@ -26,12 +27,14 @@ V41_DSPARK_RING_ALIGNMENT = 16
 
 
 def _cfg_get(cfg: Any, name: str, default: Any = None) -> Any:
+    """Read a field from a mapping or config object with a default fallback."""
     if isinstance(cfg, Mapping):
         return cfg.get(name, default)
     return getattr(cfg, name, default)
 
 
 def _cfg_set(cfg: Any, name: str, value: Any) -> None:
+    """Write a field onto a mapping or config object."""
     if isinstance(cfg, dict):
         cfg[name] = value
     else:
@@ -39,6 +42,7 @@ def _cfg_set(cfg: Any, name: str, value: Any) -> None:
 
 
 def _cfg_to_dict(cfg: Any) -> dict[str, Any]:
+    """Convert a config object or mapping into a plain dictionary."""
     if cfg is None:
         return {}
     if isinstance(cfg, dict):
@@ -54,7 +58,8 @@ def has_bundled_v41_dspark_config(
     trust_remote_code: bool = False,
     allow_remote: bool = True,
 ) -> bool:
-    """Return whether ``target_model`` points to a bundled DeepSeek-V4.1 DSpark checkpoint."""
+    """Return whether ``target_model`` points to a bundled DeepSeek-V4.1 DSpark
+    checkpoint."""
     if not target_model:
         return False
     cfg_path = os.path.join(target_model, 'config.json')
@@ -98,7 +103,8 @@ def compute_v41_dspark_ring_capacity(window_size: int = V41_DSPARK_DEFAULT_WINDO
 
 
 def is_deepseek_v41_bundled_dspark(config: Any) -> bool:
-    """Return whether ``config`` is a DeepSeek-V4.1 checkpoint bundling ``mtp.*`` DSpark."""
+    """Return whether ``config`` is a DeepSeek-V4.1 checkpoint bundling
+    ``mtp.*`` DSpark."""
     model_type = _cfg_get(config, 'model_type', None)
     architectures = _cfg_get(config, 'architectures', None) or ()
     is_v41 = model_type in ('deepseek_v41', 'deepseek_v41_text', 'deepseek_v41_dspark') or any(
@@ -117,7 +123,8 @@ def is_deepseek_v41_bundled_dspark(config: Any) -> bool:
 
 
 def prepare_v41_dspark_hf_config(config: Any) -> Any:
-    """Normalize a bundled DeepSeek-V4.1 HF config into a flat DSpark draft config."""
+    """Normalize a bundled DeepSeek-V4.1 HF config into a flat DSpark draft
+    config."""
     tc = _cfg_get(config, 'text_config', None)
     if tc is not None:
         tc_dict = _cfg_to_dict(tc)
@@ -195,7 +202,8 @@ def build_v41_dspark_model_config(
     num_spec_tokens: int = 0,
     **kwargs,
 ) -> ModelConfig:
-    """Build ``ModelConfig`` for bundled DeepSeek-V4.1 DSpark with an aligned two-region ring."""
+    """Build ``ModelConfig`` for bundled DeepSeek-V4.1 DSpark with an aligned
+    two-region ring."""
     del tp, kwargs
     if model_path and not getattr(hf_config, '_model_path', None):
         hf_config._model_path = model_path
@@ -251,10 +259,12 @@ class DeepseekV41DSparkModelConfigBuilder(AutoModelConfigBuilder):
 
     @classmethod
     def condition(cls, hf_config):
+        """Match DeepSeek-V4.1 DSpark draft model configurations."""
         return getattr(hf_config, 'model_type', None) == 'deepseek_v41_dspark'
 
     @classmethod
     def build(cls, hf_config, model_path: str | None = None, tp: int = 1, **kwargs):
+        """Build a LMDeploy ModelConfig for DeepSeek-V4.1 DSpark."""
         return build_v41_dspark_model_config(hf_config, model_path=model_path, tp=tp, **kwargs)
 
 
@@ -266,7 +276,8 @@ def validate_v41_dspark_prefix_config(
     *,
     check_state_budget: bool = True,
 ) -> None:
-    """Validate prefix-caching and Mooncake Store co-enablement for V4.1 DSpark."""
+    """Validate prefix-caching and Mooncake Store co-enablement for V4.1
+    DSpark."""
     del dist_config
     from lmdeploy.pytorch.disagg.config import EngineRole
 

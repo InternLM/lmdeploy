@@ -5,10 +5,10 @@ from typing import Any
 
 import numpy as np
 import torch
-from lmdeploy.pytorch.devices import is_ascend
 
 from lmdeploy.messages import LogitsProcessor
 from lmdeploy.pytorch import envs
+from lmdeploy.pytorch.devices import is_ascend
 
 from ..messages import SchedulerSequence
 from .guided_process import GuidedDecodingManager
@@ -117,7 +117,8 @@ def _filter_minp_sorted_(scores: torch.Tensor, minp: torch.Tensor, filter_value:
 
 
 def _compact_history(history: torch.Tensor, target_width: int) -> torch.Tensor:
-    """Right-align the last valid tokens without synchronizing to size the result."""
+    """Right-align the last valid tokens without synchronizing to size the
+    result."""
     valid = history >= 0
     rank = valid.flip(1).cumsum(1).flip(1)
     keep = valid & (rank <= target_width)
@@ -137,8 +138,8 @@ def ngram(
 ):
     """Match the last n committed tokens exactly, ignoring padding anywhere.
 
-    Keep one column per possible window end for mixed n. For a uniform
-    window, omit the first n-1 columns as in a valid convolution.
+    Keep one column per possible window end for mixed n. For a uniform window, omit the first n-1 columns as in a valid
+    convolution.
     """
     batch, length = token_ids.shape
     width = min(length, max_window_size) if max_window_size > 0 else length
@@ -355,7 +356,8 @@ class SamplingInputs:
                 value.record_stream(stream)
 
     def get_delta(self) -> SamplingInputsDelta:
-        """Drop retained history when the last policy consuming it leaves the batch."""
+        """Drop retained history when the last policy consuming it leaves the
+        batch."""
         uses_history = self.repetition_penalty is not None or self.max_repetition_ngram_size > 0
         return SamplingInputsDelta(
             num_ignore_eos=self.num_ignore_eos,
@@ -544,8 +546,8 @@ class FusedLogitsProcessor:
     def processed_logprobs(self, scores: torch.Tensor) -> torch.Tensor:
         """Normalize the target scores consumed by AR and speculative sampling.
 
-        Greedy rows use the scores passed to argmax. Random rows use the
-        distribution after truncation, including top-k, top-p and min-p.
+        Greedy rows use the scores passed to argmax. Random rows use the distribution after truncation, including top-k,
+        top-p and min-p.
         """
         policy = self.sampling_inputs
         if policy.max_top_k != 1:
@@ -650,7 +652,8 @@ class FusedLogitsProcessor:
 
     @torch.inference_mode()
     def sample_bonus_and_probs(self, logits: torch.Tensor, rows: torch.Tensor):
-        """Normalize once and sample selected rows with the same CDF order as sampling()."""
+        """Normalize once and sample selected rows with the same CDF order as
+        sampling()."""
         inputs = self.sampling_inputs
         indices = None
         if inputs.is_unfiltered():

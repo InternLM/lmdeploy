@@ -4,7 +4,6 @@
 from dataclasses import replace
 
 import torch
-
 from lmdeploy.utils import get_logger
 
 from ...config import CacheConfig, ModelConfig

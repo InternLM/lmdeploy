@@ -6,9 +6,9 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from lmdeploy.pytorch.engine.request import RequestType
 
 from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor
-from lmdeploy.pytorch.engine.request import RequestType
 from lmdeploy.pytorch.nn.moe import v4_fp4
 from lmdeploy.pytorch.utils import forbid_cuda_sync
 from tests.pytorch.spec_decode import test_v41_dspark_gate2 as gate
@@ -487,7 +487,8 @@ def test_target_peer_write_veto_after_local_prevalidation(worker):
 
 
 def test_p1_s2_1_and_2_spec_cudagraph_state_lifecycle_and_fail_closed(monkeypatch):
-    """P1-S2-1 & P1-S2-2: zero-write reject preserves _graph_spec_txs, runner.reset() clears it, commit fails closed."""
+    """P1-S2-1 & P1-S2-2: zero-write reject preserves _graph_spec_txs,
+    runner.reset() clears it, commit fails closed."""
     from lmdeploy.pytorch.backends.cuda.graph_runner.runner import CUDAGraphRunner
 
     target = _loaded(False)

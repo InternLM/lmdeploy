@@ -1,15 +1,16 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Gate-2 v3 regressions for online commits, external tables and worker histories."""
+"""Gate-2 v3 regressions for online commits, external tables and worker
+histories."""
 import asyncio
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
-
-from lmdeploy.pytorch.engine.model_agent import agent as agent_module
 from lmdeploy.pytorch.engine.request import RequestType
 from tests.pytorch.engine.test_engine_sleep import _build_sleeping_test_engine
+
+from lmdeploy.pytorch.engine.model_agent import agent as agent_module
 from tests.pytorch.spec_decode import test_v41_dspark_gate2 as gate
 from tests.pytorch.spec_decode import test_v41_dspark_staging_and_overlap as staging
 from tests.pytorch.spec_decode.test_v41_dspark_rl_exactness_and_update import _distributed, _model_inputs, _params
@@ -181,7 +182,8 @@ def test_noncanonical_stage_cannot_replace_native_weight(fp8_draft):
 
 
 def _pass_one(model, cfg):
-    """Real shapes for the tiny CPU checkpoint, including stacked and packed FFN shards."""
+    """Real shapes for the tiny CPU checkpoint, including stacked and packed
+    FFN shards."""
     params = dict(model.named_parameters())
     for name in sorted(model.expected_checkpoint_weight_names(include_external=False)):
         if name.endswith('.attn.wo_a.weight'):
@@ -208,10 +210,11 @@ def _pass_one(model, cfg):
 
 @pytest.fixture
 def two_tables(tmp_path, monkeypatch):
+    from lmdeploy.pytorch.models.patch import build_model_context
+
     from lmdeploy.pytorch.model_inputs import StepContextManager
     from lmdeploy.pytorch.models.deepseek_v41.engram import V41Engram
     from lmdeploy.pytorch.models.deepseek_v41.model import DeepseekV41ForCausalLM
-    from lmdeploy.pytorch.models.patch import build_model_context
     from tests.pytorch.models.test_deepseek_v41_model import (
         _build_ctx_for_config,
         _make_engram_v41_config,
@@ -301,7 +304,8 @@ def test_autoload_only_reads_missing_untouched_tables(two_tables):
 
 @pytest.mark.parametrize('policy', ['penalty', 'ngram'])
 def test_bounded_continuous_batch_history(maker, monkeypatch, policy):
-    """512 steps, a replacement every four steps, and one-step stale host counters."""
+    """512 steps, a replacement every four steps, and one-step stale host
+    counters."""
     from copy import copy
 
     from lmdeploy.pytorch import envs
@@ -495,7 +499,8 @@ def test_epoch_advanced_with_dirty_peer_keeps_admission_paused(worker):
 
 @pytest.mark.parametrize('bad_dtype', [torch.float8_e5m2, torch.int8])
 def test_fp8_rejects_cross_fp8_dtype_mismatch(fp8_draft, bad_dtype):
-    """P1-v4-1 + P1-v5-2: cross-FP8 dtype is rejected before writing, keeping healthy draft intact."""
+    """P1-v4-1 + P1-v5-2: cross-FP8 dtype is rejected before writing, keeping
+    healthy draft intact."""
     draft = fp8_draft
     orig_weight = draft.main_proj.weight.clone()
     w = torch.ones_like(orig_weight, dtype=bad_dtype)
@@ -692,7 +697,8 @@ def test_sleep_serialized_with_destroy_group_and_resume_respects_sleeping(worker
 
 @pytest.mark.parametrize('has_writes', [False, True])
 def test_destroy_group_resumes_clean_zero_write_but_blocks_dirty_live_update(worker, monkeypatch, has_writes):
-    """P1-v4-2 + P2-v5-2: unrelated group teardown keeps active group paused; owning group resumes if clean."""
+    """P1-v4-2 + P2-v5-2: unrelated group teardown keeps active group paused;
+    owning group resumes if clean."""
     monkeypatch.setattr(torch.distributed, 'destroy_process_group', Mock())
     monkeypatch.setattr(torch.distributed, 'broadcast', lambda *a, **kw: SimpleNamespace(wait=lambda: None))
     worker._model_update_group['other'] = object()

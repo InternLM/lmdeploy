@@ -2,11 +2,11 @@
 from typing import Any
 
 import torch
+from lmdeploy.pytorch.backends.linear import LinearBuildSpec
+from lmdeploy.pytorch.models.patch import get_build_model_context
 
 from lmdeploy.pytorch.backends import get_backend
-from lmdeploy.pytorch.backends.linear import LinearBuildSpec
 from lmdeploy.pytorch.config import TPMode
-from lmdeploy.pytorch.models.patch import get_build_model_context
 from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader
 
 from ..utils import chunk_aligned, get_distribute_size

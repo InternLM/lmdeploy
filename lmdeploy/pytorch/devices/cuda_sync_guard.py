@@ -16,6 +16,7 @@ _patches = None
 
 
 def _cpu_destination(args, kwargs):
+    """Return whether a tensor transfer target resolves to a CPU device."""
     device = kwargs.get('device', args[0] if args else kwargs.get('other'))
     if isinstance(device, torch.Tensor):
         device = device.device
@@ -46,6 +47,7 @@ class _SyncDispatchMode(TorchDispatchMode):
 
 
 def _patch(stack, owner, name):
+    """Monkey-patch a synchronization entrypoint to raise when guarded."""
     original = getattr(owner, name)
 
     @wraps(original)
@@ -74,11 +76,10 @@ def forbid_cuda_sync(strict_tensor_sync: bool = True, *, guard_all_tensors: bool
                      guarded_cpu_sources: tuple[torch.Tensor, ...] = ()):
     """Reject host waits in this context, including optional CPU stand-ins.
 
-    In CPU tests, pass guarded_cpu_sources to mark simulated device storage
-    (including its views) for copy_ checks without banning CPU scratch copies.
-    Python checks are context-local. PyTorch's CUDA debug mode is process-wide,
-    so use this diagnostic around isolated producer tests, outside output waits.
-    Nested and overlapping guards share one set of patches.
+    In CPU tests, pass guarded_cpu_sources to mark simulated device storage (including its views) for copy_ checks
+    without banning CPU scratch copies. Python checks are context-local. PyTorch's CUDA debug mode is process-wide, so
+    use this diagnostic around isolated producer tests, outside output waits. Nested and overlapping guards share one
+    set of patches.
     """
     global _users, _patches
     sources = frozenset(t.untyped_storage().data_ptr() for t in guarded_cpu_sources)

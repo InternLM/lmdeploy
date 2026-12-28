@@ -115,7 +115,8 @@ class BlockedF8Linear(LinearBase):
             return default_weight_loader(param, loaded_weight)
 
     def validate_checkpoint_shape(self, param, weight, shard_id=None):
-        """Validate both the global checkpoint and the local TP slice before quantization."""
+        """Validate both the global checkpoint and the local TP slice before
+        quantization."""
         shape = self.checkpoint_shape
         if param is self.weight_scale_inv:
             shape = tuple(div_up(n, self.block_size) for n in shape)

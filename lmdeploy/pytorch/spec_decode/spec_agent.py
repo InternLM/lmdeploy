@@ -10,9 +10,8 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 import torch.distributed as dist
-from torch.profiler import record_function
-
 from lmdeploy.utils import get_logger
+from torch.profiler import record_function
 
 from ..backends import get_backend
 from ..config import BackendConfig, CacheConfig, MiscConfig, ModelConfig, SpecDecodeConfig
@@ -210,8 +209,9 @@ class SpecModelAgent(BaseSpecModelAgent):
                         self.cache_config.max_batches, self.num_spec_tokens, self.model_config.vocab_size,
                         dtype=torch.float32, device=self.device)
                     if not self.backend_config.eager_mode:
-                        from lmdeploy.pytorch.backends.cuda.graph_runner.runner import _get_capture_batch_size_impl
                         from lmdeploy.pytorch.models.qwen3_dflash2 import DFlash2SelectorGraph
+
+                        from lmdeploy.pytorch.backends.cuda.graph_runner.runner import _get_capture_batch_size_impl
                         buckets = (self.cache_config.cudagraph_capture_batch_sizes
                                    or _get_capture_batch_size_impl(self.cache_config.max_batches))
                         draft = self.proposer.model
@@ -729,7 +729,8 @@ class SpecModelAgent(BaseSpecModelAgent):
         raise RuntimeError(f'Unsupported speculative proposal method: {proposal_method!r}.')
 
     def _same_draft_tp_group(self) -> bool:
-        """Require every target TP participant to own the same draft collective."""
+        """Require every target TP participant to own the same draft
+        collective."""
         target = self.dist_ctx
         draft = self.draft_dist_ctx
         group = target.attn_tp_group.gpu_group
@@ -916,7 +917,8 @@ class SpecModelAgent(BaseSpecModelAgent):
             self.proposer.target_model = None
 
     def on_level2_wakeup_restore(self, target_model: torch.nn.Module) -> None:
-        """Restore the pre-sleep module before rebuilding cache plans and graph runners."""
+        """Restore the pre-sleep module before rebuilding cache plans and graph
+        runners."""
         with self.draft_context():
             draft = self.get_model()
             self.proposer.model = draft

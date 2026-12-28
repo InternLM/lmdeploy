@@ -22,11 +22,11 @@ from lmdeploy.pytorch.spec_decode.packed_verification import (
     packed_graph_shape,
     padded_tokens,
 )
-from lmdeploy.pytorch.spec_decode.reject_sampler import RejectionSampler
-from lmdeploy.pytorch.spec_decode.spec_agent import _expand_sampling_inputs
 from lmdeploy.pytorch.strategies.base.model_inputs import make_dummy_inputs
 
 from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, SamplingInputs
+from lmdeploy.pytorch.spec_decode.reject_sampler import RejectionSampler
+from lmdeploy.pytorch.spec_decode.spec_agent import _expand_sampling_inputs
 from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
 
 

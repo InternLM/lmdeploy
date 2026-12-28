@@ -11,8 +11,8 @@ WeightUpdateState = tuple[bool, int, tuple[str, str | None] | None]
 class WeightUpdateLock:
     """Serialize scheduler RPCs with synchronous wakeup and pre-start updates.
 
-    A synchronous caller may run on the scheduling thread itself. Fail fast
-    there and let coroutines wait without blocking that thread.
+    A synchronous caller may run on the scheduling thread itself. Fail fast there and let coroutines wait without
+    blocking that thread.
     """
 
     def __init__(self):
@@ -39,7 +39,8 @@ class WeightUpdateLock:
 
 
 def aggregate_weight_update_state(states: list[WeightUpdateState]) -> WeightUpdateState:
-    """Any outstanding owner vetoes admission, even without parameter writes."""
+    """Any outstanding owner vetoes admission, even without parameter
+    writes."""
     dirty, epochs, owners = zip(*states)
     return any(dirty), max(epochs), next((owner for owner in owners if owner is not None), None)
 

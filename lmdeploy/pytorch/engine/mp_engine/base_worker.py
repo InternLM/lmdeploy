@@ -4,13 +4,14 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from lmdeploy.messages import EngineOutput, ResponseType
 from lmdeploy.pytorch.disagg.conn.protocol import (
     DistServeConnectionRequest,
     DistServeDropConnectionRequest,
     DistServeInitRequest,
 )
 from lmdeploy.utils import get_logger
+
+from lmdeploy.messages import EngineOutput, ResponseType
 
 logger = get_logger('lmdeploy')
 
@@ -239,7 +240,8 @@ class EngineWorkerBase:
         return self.engine.wakeup(tags)
 
     async def update_params(self, request: Any):
-        """Allow the scheduler to finish admitted forwards before live writes."""
+        """Allow the scheduler to finish admitted forwards before live
+        writes."""
         return await self.engine.async_update_params(request)
 
     async def get_checkpoint_engine_status(self):

@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Triton kernels for DeepSeek-V4.1 DSpark draft indexing, context staging, and argmax."""
+"""Triton kernels for DeepSeek-V4.1 DSpark draft indexing, context staging, and
+argmax."""
 from __future__ import annotations
 
 import torch
@@ -22,6 +23,7 @@ def _build_dspark_draft_indices_kernel(
     BLOCK: tl.constexpr,
     FLASHMLA_PAD_LEN: tl.constexpr,
 ):
+    """Triton kernel building ring-buffer sparse indices for DSpark queries."""
     tok = tl.program_id(0)
     tile = tl.program_id(1)
     offs = tile * BLOCK + tl.arange(0, BLOCK)
@@ -68,7 +70,8 @@ def _prepare_dspark_ctx_meta_kernel(
     BLOCK_B: tl.constexpr,
     BLOCK_PAD: tl.constexpr,
 ):
-    """Fused single-CTA prep of ``(pos_1d, tok_slot, tok_ring_pos)`` + padded tail."""
+    """Fused single-CTA prep of ``(pos_1d, tok_slot, tok_ring_pos)`` + padded
+    tail."""
     b_offs = tl.arange(0, BLOCK_B)
     b_mask = b_offs < bsz
     q_b = tl.load(q_ptr + b_offs, mask=b_mask, other=0).to(tl.int64)
@@ -116,7 +119,8 @@ def _fused_add_argmax_vocab_kernel(
     BLOCK_V: tl.constexpr,
     USE_ATOMIC: tl.constexpr,
 ):
-    """Fused ``argmax(base + bias)`` packed into non-negative int64 for TP MAX-reduce.
+    """Fused ``argmax(base + bias)`` packed into non-negative int64 for TP MAX-
+    reduce.
 
     Maps every non-NaN IEEE-754 FP32 value monotonically to ``[0x007FFFFF, 0xFF800000]``
     (NaN -> 0), then packs ``(ord_f32 << 24) | (0xFFFFFF - global_tok_id)`` into a

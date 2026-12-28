@@ -6,10 +6,9 @@ from enum import Enum
 from typing import Any
 
 import torch
+from lmdeploy.utils import get_logger
 from mmengine import Registry
 from torch.profiler import record_function
-
-from lmdeploy.utils import get_logger
 
 from ...config import CacheConfig, ModelConfig, SpecDecodeConfig
 from ...engine.cache_engine import CacheEngine
