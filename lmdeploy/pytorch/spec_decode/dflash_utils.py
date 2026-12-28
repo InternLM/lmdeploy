@@ -23,8 +23,8 @@ def get_dflash2_piecewise_token_sizes(cap: int, *, dp: int = 4) -> tuple[int, ..
         return ()
     verify_sizes = (96, 112, 120, 128)
     if dp == 8:
-        # At concurrency 64, DP8 averages eight requests per replica.
-        # Cover mixed rounds with six to eight requests at K=7.
+        # Short prefills can use these exact sizes on DP8. Mixed decode
+        # through 96 rows uses different kernels and stays eager.
         verify_sizes = (48, 56, 64, *verify_sizes)
     sizes = [size for size in verify_sizes if size < cap]
     chunk = 512
