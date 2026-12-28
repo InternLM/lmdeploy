@@ -47,12 +47,18 @@ def _quant_mxfp4(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Ten
     e8m0_exp = e8m0_exp.clamp(min=-120)
     scale = torch.pow(2.0, e8m0_exp)
     values = torch.tensor(_E2M1_VALUES)
-    # Nearest E2M1 code per element.
-    dist = (groups.unsqueeze(-1) - values).abs()
-    codes = dist.argmin(-1)
-    blocks = (codes[..., 0::2] | (codes[..., 1::2] << 4)).reshape(out, in_features // 2).to(torch.uint8)
+    # The e2m1 codes are signed-magnitude: quantize the scaled magnitude
+    # against the non-negative table and set the sign bit afterwards.
+    # Matching the signed weights against the table collapsed every negative
+    # onto code 0, so all three seeds produced all-zero bytes and the parity
+    # comparison was vacuous (review of #5177).
+    mag = groups.abs() / scale.unsqueeze(-1)
+    codes = (mag.unsqueeze(-1) - values).abs().argmin(-1)
+    nibbles = codes | ((groups < 0).to(torch.uint8) << 3)
+    blocks = (nibbles[..., 0::2] | (nibbles[..., 1::2] << 4)).reshape(out, in_features // 2).to(torch.uint8)
     scales = (e8m0_exp + 127).to(torch.uint8)
-    dequant = (values[codes] * scale.unsqueeze(-1)).reshape(out, in_features).to(torch.float16)
+    signed = values[codes] * torch.where(groups < 0, -1.0, 1.0)
+    dequant = (signed * scale.unsqueeze(-1)).reshape(out, in_features).to(torch.float16)
     return blocks, scales, dequant
 
 
@@ -71,6 +77,10 @@ class _Mxfp4ExpertSet:
         self.blocks = torch.stack(blocks)
         self.scales = torch.stack(scales)
         self.dequant = dequants
+        # Negative weights must carry sign bits: all-zero code bytes would
+        # mean the quantizer collapsed the negatives onto +0 and the parity
+        # below is vacuous (review of #5177).
+        assert (self.blocks & 0x88).any(), 'seeded mxfp4 experts carry no signed codes'
 
 
 def _silu_mul(inter: torch.Tensor) -> torch.Tensor:
