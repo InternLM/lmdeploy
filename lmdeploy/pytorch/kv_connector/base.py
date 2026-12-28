@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from lmdeploy.pytorch.prefix_cache_state import StorePrefix
+
 if TYPE_CHECKING:
     import numpy as np
 
@@ -110,6 +112,8 @@ class KVConnectorOutput:
     routed_experts: dict[RequestId, 'np.ndarray'] = field(default_factory=dict)
     # Digest of the ordered object publications actually read by this worker.
     publication_digests: dict[RequestId, bytes] = field(default_factory=dict)
+    # Subset of failed_receiving eligible for a shallower, strictly checked load.
+    state_publication_mismatches: set[RequestId] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -217,6 +221,7 @@ class KVConnectorOutputAggregator:
         saving_by_rank: list[set[KVOperationId] | None] = []
         receiving_by_rank: list[set[RequestId] | None] = []
         failed_receiving = set()
+        state_publication_mismatches = set()
         failed_save_ids = set()
         for output in outputs:
             if output is None:
@@ -226,6 +231,7 @@ class KVConnectorOutputAggregator:
             saving_by_rank.append(output.completed_save_ids)
             receiving_by_rank.append(output.finished_receiving)
             failed_receiving.update(output.failed_receiving)
+            state_publication_mismatches.update(output.state_publication_mismatches)
             failed_save_ids.update(output.failed_save_ids)
             self._routed_experts.update(output.routed_experts)
             for req_id in output.finished_receiving or ():
@@ -246,6 +252,7 @@ class KVConnectorOutputAggregator:
             ),
             finished_receiving=finished_receiving,
             failed_receiving=failed_receiving,
+            state_publication_mismatches=state_publication_mismatches,
             failed_save_ids=failed_save_ids,
             routed_experts={request_id: self._routed_experts.pop(request_id)
                             for request_id in finished_receiving or () if request_id in self._routed_experts},
@@ -385,6 +392,10 @@ class KVConnectorBase(ABC):
     def release_decode_snapshot(self, slot: int) -> None:
         """Release an unused decode snapshot after its forward completes."""
         raise NotImplementedError
+
+    def get_store_prefix(self, request: 'SchedulerSequence') -> StorePrefix:
+        """Capture FA coverage and any outstanding writes it depends on."""
+        return StorePrefix()
 
     def queue_decode_save(self, step_input: KVConnectorStepInput) -> KVConnectorMetadata | None:
         """Adopt frozen snapshots and queue their saves on the next normal

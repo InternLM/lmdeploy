@@ -855,6 +855,8 @@ class ReviewedScopeTests(RecordTestCase):
             c._compact_publications = {}
             c._lookup_plans = {}
             c._failed_load_requests = set()
+            c._state_publication_mismatches = set()
+            c._retry_limits = {}
             c._next_save_block = {}
             c._pending_loads = {}
             c._inflight_loads = {}
@@ -912,9 +914,13 @@ class ReviewedScopeTests(RecordTestCase):
             c.cancel_lookup(1)
             self.assertEqual(request.engine_events[-1].type.name, 'cancel')
             self.assertFalse(c._request_hash_trackers[1].trace_lookup_pending)
+            c._retry_limits[request.seq_id] = 8
+            c._state_publication_mismatches.add(request.seq_id)
             c.request_finished(request)
             self.assertEqual(c._request_hash_trackers, {})
             self.assertEqual(c._lookup_plans, {})
+            self.assertNotIn(request.seq_id, c._retry_limits)
+            self.assertNotIn(request.seq_id, c._state_publication_mismatches)
             self.assertEqual(discarded, [1, 1])
 
 

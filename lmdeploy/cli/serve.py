@@ -157,6 +157,7 @@ class SubCliServe:
         ArgumentHelper.prefix_cache_state_budget(pt_group)
         ArgumentHelper.prefix_cache_decode_state_interval(pt_group)
         ArgumentHelper.prefix_cache_decode_save_first(pt_group)
+        ArgumentHelper.prefix_cache_decode_store_last_only(pt_group)
         ArgumentHelper.prefill_save_alignment(pt_group)
         ArgumentHelper.prefill_save_last_only(pt_group)
         ArgumentHelper.mooncake_state_save_slots(pt_group)
@@ -186,7 +187,12 @@ class SubCliServe:
         pt_group.add_argument('--moe-backend',
                               choices=['default', 'deepgemm_mega_moe'],
                               default='default',
-                              help='MoE backend for block-FP8 or packed-FP4 experts on one SM90 node.')
+                              help='Routed MoE backend for block-FP8 or packed-FP4 experts on one SM90 node. '
+                                   'Block-FP8 supports DP4 + EP4 + TP1, DP8 + EP8 + TP1, '
+                                   'or DP4 + EP8 + TP2 with mutual CUDA '
+                                   'peer access. Packed-FP4 requires DP * TP = EP. DP4 was tested on four '
+                                   '141 GB H200 GPUs. Adjust the KV cache '
+                                   'budget for the larger expert shards.')
         ArgumentHelper.role(pt_group)
         ArgumentHelper.migration_backend(pt_group)
         ArgumentHelper.cudagraph_capture_batch_sizes(pt_group)
@@ -282,6 +288,7 @@ class SubCliServe:
                 prefix_cache_state_budget=args.prefix_cache_state_budget,
                 prefix_cache_decode_state_interval=args.prefix_cache_decode_state_interval,
                 prefix_cache_decode_save_first=args.prefix_cache_decode_save_first,
+                prefix_cache_decode_store_last_only=args.prefix_cache_decode_store_last_only,
                 prefill_save_alignment=args.prefill_save_alignment,
                 prefill_save_last_only=args.prefill_save_last_only,
                 mooncake_state_save_slots=args.mooncake_state_save_slots,

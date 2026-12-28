@@ -797,8 +797,8 @@ class AsyncEngine:
         session._remove_on_request_exit = True
         runtime_error = None
         migration = gen_config.migration_request
-        handle_scope = (session.request_handle(pd_receive=True)
-                        if migration is not None and migration.handoff is not None else session.request_handle())
+        pd_receive = migration is not None and migration.handoff is not None
+        handle_scope = session.request_handle(pd_receive=True) if pd_receive else session.request_handle()
         async with handle_scope as handle:
             if request.trace is not None:
                 request.trace.handle_ready = time.monotonic()
@@ -813,9 +813,13 @@ class AsyncEngine:
                              finish_reason='abort',
                              token_ids=[])
                 return
-            token_ids = input_ids.copy()
+            # Only the detokenizer may use a suffix. The model, PD validation,
+            # usage accounting and logprobs still see the original input.
+            token_ids = (self.tokenizer.detokenize_context(input_ids, gen_config.skip_special_tokens)
+                         if pd_receive and isinstance(self.tokenizer, Tokenizer) else input_ids.copy())
+            context_len = len(token_ids)
             gen_len = 0
-            state = DetokenizeState(input_len, emitted_prefix_chars=0 if content_stop is not None else None)
+            state = DetokenizeState(context_len, emitted_prefix_chars=0 if content_stop is not None else None)
             response = ''
             response_chunks = []
             finish_reason = None
@@ -825,7 +829,7 @@ class AsyncEngine:
                 nonlocal state, response, gen_len
                 ids_offset = state.ids_offset
                 token_ids.extend(batch.token_ids if rows is None else batch.token_ids[rows])
-                gen_len = len(token_ids) - input_len
+                gen_len = len(token_ids) - context_len
                 response, state = self.tokenizer.detokenize_incrementally(
                     token_ids, state, skip_special_tokens=gen_config.skip_special_tokens,
                     spaces_between_special_tokens=gen_config.spaces_between_special_tokens)

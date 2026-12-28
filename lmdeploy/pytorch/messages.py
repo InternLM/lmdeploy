@@ -688,6 +688,8 @@ class SchedulerSequence:
     pd_prompt_tokens: np.ndarray | None = None
     pd_decode_pending: bool = False
     pd_metadata_only: bool = False
+    # Last submitted Decode forward that may still access this block table.
+    pd_forward_id: int = 0
 
     # For logging
     engine_events: list[EngineEvent] = field(default_factory=list)

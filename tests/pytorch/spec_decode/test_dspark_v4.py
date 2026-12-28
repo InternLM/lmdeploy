@@ -63,6 +63,7 @@ def test_dspark_context_materialization_layout(cache_kind):
         mask_token_id=99,
         target_layer_ids=(1, 5),
         num_speculative_tokens=5,
+        enable_adaptive_verification=False,
         dspark=SimpleNamespace(draft_query_len=5, sample_from_anchor=True, bundled_draft=cache_kind != 'pageable'),
         model_config=None,
         dist_config=SimpleNamespace(dp=1, ep=1),

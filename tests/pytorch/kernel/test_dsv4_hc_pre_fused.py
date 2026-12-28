@@ -320,3 +320,65 @@ def test_deepseek_v4_shared_mhc_dispatch(monkeypatch):
         return value
 
     torch.testing.assert_close(run(True), run(False), rtol=0.016, atol=2e-5)
+
+
+@pytest.mark.parametrize('rows', [33, 36, 60, 65, 96])
+@torch.inference_mode()
+def test_glm_split_gemm_replays_updated_inputs(rows, monkeypatch):
+    from lmdeploy.pytorch.backends.cuda.hc_prepost import TritonHCPrePostImpl
+    from lmdeploy.pytorch.kernels.cuda.dsv4 import hc_post_pre as kernels
+    from lmdeploy.pytorch.nn.norm import rms_scale
+
+    if torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip('SM90 decode kernel')
+    gemm = kernels._get_prenorm_gemm()
+    if gemm is None:
+        pytest.skip('DeepGEMM HC projection unavailable')
+    impl = TritonHCPrePostImpl(4, 20, 1e-6)
+    x = torch.randn(1, rows, 4096, device='cuda', dtype=torch.bfloat16)
+    residual = torch.randn(1, rows, 4, 4096, device=x.device, dtype=x.dtype)
+    post = torch.rand(1, rows, 4, device=x.device)
+    comb = torch.rand(1, rows, 4, 4, device=x.device)
+    fn = torch.empty(24, 16384, device=x.device)
+    scale = torch.tensor([0.4, 0.3, 0.5], device=x.device)
+    base = torch.randn(24, device=x.device)
+    weight = torch.ones(4096, device=x.device, dtype=x.dtype)
+    assert impl.supports_fused_decode(residual, weight)
+    assert not impl.supports_fused_decode(residual[:, :1].expand(1, 97, 4, 4096).contiguous(), weight)
+    assert not impl.supports_fused_decode(residual[:, :1].expand_as(residual), weight)
+
+    def fused():
+        return kernels.hc_post_pre(x, residual, post, comb, fn, scale, base, weight, 20, 1e-6, 1e-5)
+
+    calls = []
+
+    def project(*args):
+        calls.append(args[0].shape)
+        return gemm(*args)
+
+    monkeypatch.setattr(kernels, '_get_prenorm_gemm', lambda: project)
+    fn.normal_(std=0.02)
+    fused()
+    assert not calls  # Unknown or FP32 checkpoint weights use the FP32 path.
+    fn.hc_from_bf16 = True
+    fn.copy_(fn.bfloat16())
+    fused()
+    assert calls == [(rows, 16384)]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = fused()
+    for _ in range(3):
+        x.normal_()
+        residual.normal_()
+        fn.copy_(torch.randn_like(fn).mul_(0.02).bfloat16())
+        graph.replay()
+        updated = impl.post_expand(x, residual, post, comb)
+        expanded = updated.flatten(2).float()
+        mixes = rms_scale(F.linear(expanded, fn), expanded, eps=1e-5)
+        expected = impl.pre(updated, mixes, scale, base, x.dtype, weight, 1e-5)
+        torch.testing.assert_close(actual[0], updated, atol=0, rtol=0)
+        # The split reduction changes FP32 accumulation order. Check the
+        # BF16 activation separately from the two FP32 gate outputs.
+        for value, reference, tol in zip(actual[1:], expected, (5e-4, 5e-6, 5e-6)):
+            relative = (value.float() - reference.float()).norm() / reference.float().norm()
+            assert relative < tol

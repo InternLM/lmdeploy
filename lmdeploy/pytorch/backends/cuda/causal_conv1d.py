@@ -214,7 +214,8 @@ class CausalConv1dTilelangImpl(CausalConv1dImpl):
             values = x[0].unflatten(0, (batch, width)).transpose(1, 2)
             output = causal_conv1d_update(values, conv_state, weight, bias=bias, activation=activation,
                                          conv_state_indices=ssm_state_meta.input_state_ids,
-                                         output_state_indices=ssm_state_meta.output_state_ids)
+                                         output_state_indices=ssm_state_meta.output_state_ids,
+                                         channel_contiguous=True)
             return output.transpose(1, 2).flatten(0, 1).unsqueeze(0)
         ssm_prefill_meta = metadata.ssm_prefill_meta
         output = indexed_causal_conv1d_fwd(

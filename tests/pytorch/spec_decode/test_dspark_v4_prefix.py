@@ -85,6 +85,7 @@ def test_draft_checkpoint_state_surrounds_materialization_and_query(monkeypatch,
     agent.cache_config.role = EngineRole.Hybrid
     events = []
     agent.spec_agent = SimpleNamespace(
+        packed_verification=None,
         cache_engine=SimpleNamespace(copy_logical_blocks=lambda _: events.append('draft_kv')),
         state_cache_engine=SimpleNamespace(copy_slots=lambda src, dst, **kw: events.append(
             'draft_restore' if src == (5,) else 'draft_save')),

@@ -74,3 +74,48 @@ def test_fp32_weight_is_not_rounded_before_multiply():
     narrowed = (x.float() * weight[0, -1].to(x.dtype).float()).to(x.dtype)
     assert not torch.equal(expected, narrowed)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize('weight_type', [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize('steps', [1, 6])
+def test_indexed_conv_token_major_graph(weight_type, steps):
+    from lmdeploy.pytorch.backends.cuda.causal_conv1d import CausalConv1dTilelangImpl
+    from lmdeploy.pytorch.kernels.cuda.causal_conv1d import causal_conv1d_update
+
+    torch.manual_seed(2432)
+    batch, channels = 3, 6144
+    x = torch.randn(1, batch * steps, channels, device='cuda', dtype=torch.bfloat16)
+    weight = torch.randn(channels, 4, device='cuda', dtype=weight_type)
+    bias = torch.randn(channels, device='cuda', dtype=weight_type)
+    src = torch.tensor([1, 2, -1], device='cuda')
+    dst = torch.arange(3, 3 + batch * steps, device='cuda').view(batch, steps)
+    dst[0, -1] = src[0]  # Exclusive input may be reused for its last candidate.
+    dst[-1] = -1
+    meta = SimpleNamespace(is_decoding=True, ssm_state_meta=SimpleNamespace(input_state_ids=src,
+                                                                           output_state_ids=dst))
+    storage = torch.randn(3 + batch * steps, 3, channels, 3, device='cuda', dtype=x.dtype)
+    pool = storage[:, 1]
+
+    def update():
+        return CausalConv1dTilelangImpl.forward_indexed(x, weight, bias, pool, meta, 'silu')
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        update()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = update()
+        assert actual.is_contiguous()
+        for _ in range(2):
+            x.normal_()
+            storage.normal_()
+            ref = storage.clone()
+            legacy = causal_conv1d_update(x.view(batch, steps, channels).transpose(1, 2), ref[:, 1],
+                                          weight, bias, activation='silu', conv_state_indices=src,
+                                          output_state_indices=dst)
+            assert legacy.is_contiguous()
+            graph.replay()
+            assert torch.equal(actual, legacy.transpose(1, 2).reshape_as(actual))
+            assert torch.equal(storage, ref)
+            assert torch.count_nonzero(actual[:, -steps:]) == 0

@@ -240,6 +240,7 @@ def test_scoring_step_keeps_requested_routed_experts(monkeypatch, return_routed_
     inputs = _input_logprob_model_inputs([0, 1, 2], [0, 1])
     routes = torch.arange(6).reshape(3, 1, 2)
     agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.spec_agent = SimpleNamespace(packed_verification=None)
     agent.rank = 0
     agent.need_output = True
     agent.cache_engine = agent.kv_connector = agent.memdecode_agent = agent.ssm_state_cursor = None
@@ -731,6 +732,26 @@ def test_prepare_inputs_prefill_final_chunk_consumes_chunk_model_metas():
 
     assert final_chunk.model_metas == [{'chunk': 1}]
     assert agent._prev_chunk_output is None
+
+
+def test_prepare_inputs_prefill_skips_delta_without_decode_state():
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.ssm_state_cursor = None
+    agent._prev_chunk_output = None
+    reindexed = []
+    agent.step_inputs = SimpleNamespace(model_inputs=None, reindex=reindexed.append)
+    inputs = SimpleNamespace(is_chunk=False, is_first_chunk=False, is_last_chunk=False,
+                             ssm_state_meta=None, ssm_prefill_meta=None, ssm_source_state_ids=None)
+
+    delta = object()
+    agent._prepare_inputs_prefill(inputs, delta=delta)
+    assert reindexed == []
+
+    agent.step_inputs.model_inputs = object()
+    agent._prepare_inputs_prefill(inputs, delta=delta)
+    assert reindexed == [delta]
 
 
 def test_model_agent_reset_runtime_state_discards_decode_and_chunk_carry():
@@ -1282,6 +1303,7 @@ def test_model_forward_cudagraph_checkpoint_publish_restore_and_continue():
                 local_adapter_ids=None,
                 enable_microbatch=False,
                 ssm_state_meta=None,
+                packed_q_lengths=None,
                 dp_meta=None,
             )
             context.attn_metadata = SimpleNamespace(
@@ -2431,6 +2453,7 @@ class TestResetGraphRunner:
                 events.append('reset')
 
         agent = SpecModelAgent.__new__(SpecModelAgent)
+        agent.packed_verification = None
         agent.proposer = type('Proposer', (), {'model': _Model()})()
 
         @contextmanager
@@ -2533,8 +2556,9 @@ class TestModelAgentWakeup:
         assert 'build_graph_runner' not in events
         assert agent.misc_config.empty_init is False
 
+    @pytest.mark.parametrize('dp', [1, 2])
     @pytest.mark.parametrize('pageable_offload', [False, True])
-    def test_sleep_clears_middle_chunk_carryover_state(self, event_loop, monkeypatch, pageable_offload):
+    def test_sleep_clears_middle_chunk_carryover_state(self, event_loop, monkeypatch, pageable_offload, dp):
         from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, SleepWakeupState
         from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
 
@@ -2546,6 +2570,7 @@ class TestModelAgentWakeup:
                 self.name = name
 
             def to(self, *args, **kwargs):
+                assert torch.is_inference_mode_enabled()
                 events.append((self.name, 'to', args, kwargs))
                 return self
 
@@ -2578,6 +2603,7 @@ class TestModelAgentWakeup:
                 return {'fresh': 'step_inputs'}
 
         spec_agent = SpecModelAgent.__new__(SpecModelAgent)
+        spec_agent.packed_verification = None
         spec_agent.proposer = type('Proposer', (), {'model': _SpecGraphRunner()})()
         spec_agent.proposer.model.model.prefer_pageable_cpu_offload = pageable_offload
         spec_agent.cache_engine = object()
@@ -2592,7 +2618,7 @@ class TestModelAgentWakeup:
 
         model_agent = BaseModelAgent.__new__(BaseModelAgent)
         model_agent.state = SleepWakeupState()
-        model_agent.dist_config = SimpleNamespace(dp=1)
+        model_agent.dist_config = SimpleNamespace(dp=dp)
         model_agent.memdecode_agent = None
         model_agent.kv_connector = None
         model_agent.pd_runtime = None
@@ -2625,7 +2651,14 @@ class TestModelAgentWakeup:
         monkeypatch.setattr(torch.cuda, 'synchronize', lambda: events.append('cuda_synchronize'))
         monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: events.append('cuda_empty_cache'))
 
-        event_loop.run_until_complete(model_agent.sleep(level=1))
+        task = event_loop.create_task(model_agent.sleep(level=1))
+        if dp > 1:
+            event_loop.run_until_complete(asyncio.sleep(0))
+            assert model_agent.state.is_sleeping and not task.done()
+            assert not torch.is_inference_mode_enabled()
+            model_agent.state.to_sleep.set()
+        event_loop.run_until_complete(task)
+        assert not torch.is_inference_mode_enabled()
 
         assert model_agent._prev_chunk_output is None
         assert model_agent._prev_chunk_last_logit is None
@@ -3022,6 +3055,7 @@ class TestMemDecodeModelAgentLifecycle:
         monkeypatch.setattr(agent_module, 'cache_swapping', _cache_swapping)
 
         agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.spec_agent = SimpleNamespace(packed_verification=None)
         agent.rank = 0
         agent.kv_connector = None
         agent.cache_engine = 'base_cache'
@@ -3131,6 +3165,40 @@ def test_update_routes_before_renaming(weight_update_agent, monkeypatch, entry, 
         for (actual_name, actual_tensor), (name, tensor) in zip(loaded[tag], expected_weights):
             assert actual_name == 'renamed.' + name
             torch.testing.assert_close(actual_tensor, tensor)
+
+
+@pytest.mark.parametrize('failure', [None, 'finalize', 'synchronize'])
+def test_update_params_keeps_ipc_handles_until_finalization_ends(weight_update_agent, monkeypatch, failure):
+    agent = weight_update_agent
+    agent.all_context = nullcontext
+    main, draft = object(), object()
+    agent.patched_model = SimpleNamespace(get_model=lambda: main)
+    agent.spec_agent.get_model = lambda: draft
+    agent._update_params_ipc_event = event = object()
+    agent._update_params_ipc_tensor = tensor = object()
+    calls = []
+
+    def record(step, target=None):
+        assert agent._update_params_ipc_event is event
+        assert agent._update_params_ipc_tensor is tensor
+        calls.append((step, target))
+        if step == failure:
+            raise RuntimeError(f'{step} failed')
+
+    monkeypatch.setattr('lmdeploy.pytorch.engine.model_agent.agent.process_weights_after_loading',
+                        lambda target: record('finalize', target))
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: record('synchronize'))
+    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
+    payload = pybase64.b64encode(pickle.dumps([])).decode()
+    request = UpdateParamsRequest(serialized_named_tensors=payload, finished=True)
+    if failure:
+        with pytest.raises(RuntimeError, match=f'{failure} failed'):
+            agent.update_params(request)
+    else:
+        agent.update_params(request)
+        assert calls == [('finalize', main), ('synchronize', None), ('finalize', draft), ('synchronize', None)]
+    assert agent._update_params_ipc_event is None
+    assert agent._update_params_ipc_tensor is None
 
 
 def test_replayssm_validates_bound_worker_device_before_model_build(monkeypatch):

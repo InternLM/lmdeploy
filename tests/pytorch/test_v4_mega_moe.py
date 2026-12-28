@@ -68,7 +68,7 @@ def test_v4_mega_shape():
 def test_mega_moe_selects_by_layout_without_model_type(monkeypatch):
     from lmdeploy.pytorch.backends.cuda.moe import mega_moe, mega_moe_fp4
 
-    dist = SimpleNamespace(dp=4, tp=2, ep=8, moe_tp=1)
+    dist = SimpleNamespace(dp=2, tp=2, ep=4, moe_tp=1)
     group = object()
     ctx = SimpleNamespace(dist_config=dist, ep_gpu_group=group)
     monkeypatch.setattr(mega_moe, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: ctx))
