@@ -283,7 +283,8 @@ def validate_adaptive_verification_config(engine_config, cache_config, dist_conf
 
 def validate_packed_dflash2_target(model_config, specdecode_config):
     """Reject unsupported targets before packed-AV graph warmup."""
-    if specdecode_config is None or not specdecode_config.enable_adaptive_verification:
+    if (specdecode_config is None or not specdecode_config.enable_adaptive_verification
+            or specdecode_config.method != 'dflash'):
         return
     if not (is_glm5_dflash2_pair(model_config, specdecode_config.model_config)
             and model_config.is_gated_delta and model_config.state_cache_is_indexed):

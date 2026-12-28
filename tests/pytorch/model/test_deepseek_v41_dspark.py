@@ -1351,3 +1351,39 @@ def test_wave3_single_forward_internal_checkpoint_bit_exact_equivalence(
             assert torch.equal(out_ref['draft_token_ids'], out_one['draft_token_ids'])
             assert torch.equal(out_ref['draft_confidences'], out_one['draft_confidences'])
             assert torch.equal(out_ref['hidden_states'], out_one['hidden_states'])
+
+
+def test_dspark_av_does_not_trigger_dflash2_packed_guards():
+    """Ensure DSpark AV bypasses DFlash2-only packed verification guards."""
+    from lmdeploy.pytorch.spec_decode.dflash_utils import validate_packed_dflash2_target
+    from lmdeploy.pytorch.strategies.ar_spec import ARSpecStrategyFactory
+
+    target_cfg = SimpleNamespace(
+        hf_config=SimpleNamespace(model_type='deepseek_v4'),
+        is_gated_delta=False,
+        state_cache_is_indexed=False,
+        bos_token_id=0,
+    )
+    dspark_spec = SimpleNamespace(
+        method='dspark',
+        enable_adaptive_verification=True,
+        num_speculative_tokens=5,
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=['DeepseekV41DSparkModel'])),
+        dist_config=SimpleNamespace(dp=1, ep=1, attn_tp=8),
+    )
+    validate_packed_dflash2_target(target_cfg, dspark_spec)
+    sampling_strategy = ARSpecStrategyFactory(target_cfg, dspark_spec).build_sampling_strategy()
+    assert getattr(sampling_strategy, 'av_dist_config', None) is None
+
+    bad_dflash_spec = SimpleNamespace(
+        method='dflash',
+        enable_adaptive_verification=True,
+        num_speculative_tokens=5,
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=['DFlash2DraftModel'])),
+        dist_config=SimpleNamespace(dp=1, ep=1, attn_tp=8),
+    )
+    with pytest.raises(ValueError, match='glm5_next'):
+        validate_packed_dflash2_target(target_cfg, bad_dflash_spec)
+    dflash_sampling = ARSpecStrategyFactory(target_cfg, bad_dflash_spec).build_sampling_strategy()
+    assert getattr(dflash_sampling, 'av_dist_config', None) is bad_dflash_spec.dist_config
+

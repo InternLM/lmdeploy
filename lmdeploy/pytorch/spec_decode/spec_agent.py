@@ -511,7 +511,7 @@ class SpecModelAgent(BaseSpecModelAgent):
                 output_token_ids = num_rejected_tokens.unsqueeze(-1)
                 raw_logprobs = None
             else:
-                if sampling_inputs.random_seeds is not None and self.specdecode_config.enable_adaptive_verification:
+                if sampling_inputs.random_seeds is not None and getattr(self, 'packed_verification', None) is not None:
                     # Keep prefill distinct from the decode bonus and DFlash2
                     # selector (0xDFA52). The proposer still needs the base key.
                     expanded_sampling_inputs = replace(
@@ -766,7 +766,8 @@ class SpecModelAgent(BaseSpecModelAgent):
                 tp_group = getattr(self.dist_ctx, 'attn_tp_group', None)
                 av.warmup(getattr(tp_group, 'cpu_group', None))
             capture_batch_sizes = self.proposer.model.get_capture_batch_sizes()
-            adaptive = self.specdecode_config.enable_adaptive_verification
+            adaptive = (self.specdecode_config.enable_adaptive_verification
+                        and getattr(self, 'packed_verification', None) is not None)
             if adaptive and not capture_batch_sizes:
                 capture_batch_sizes = {1, max_batches}
             capture_batch_sizes = sorted(capture_batch_sizes, reverse=True)
