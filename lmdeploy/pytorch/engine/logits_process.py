@@ -81,9 +81,9 @@ def _filter_topk_sorted_(scores: torch.Tensor, topk: torch.LongTensor, filter_va
 
 def _filter_topp_sorted_(scores: torch.Tensor, topp: torch.Tensor, filter_value: float = -float('inf')):
     """Filter topp on sorted scores."""
-    softmax_scores = scores.softmax(-1)
+    softmax_scores = scores.float().softmax(-1)
     cum_scores = softmax_scores.cumsum(1) - softmax_scores
-    mask = cum_scores > topp[:, None]
+    mask = cum_scores > topp.to(softmax_scores.dtype)[:, None]
     mask[:, 0] = False  # keep at least one
     scores.masked_fill_(mask, filter_value)
     return scores
@@ -91,9 +91,9 @@ def _filter_topp_sorted_(scores: torch.Tensor, topp: torch.Tensor, filter_value:
 
 def _filter_minp_sorted_(scores: torch.Tensor, minp: torch.Tensor, filter_value: float = -float('inf')):
     """Filter minp on sorted scores."""
-    softmax_scores = scores.softmax(-1)
+    softmax_scores = scores.float().softmax(-1)
     top_probs, _ = softmax_scores.max(dim=-1, keepdim=True)
-    scaled_min_p = minp.unsqueeze(dim=1) * top_probs
+    scaled_min_p = minp.to(softmax_scores.dtype).unsqueeze(dim=1) * top_probs
     mask = softmax_scores < scaled_min_p
     scores.masked_fill_(mask, filter_value)
     return scores
@@ -486,7 +486,16 @@ class FusedLogitsProcessor:
 
         temperature = sampling_inputs.temperature
         if temperature is not None:
-            scores = _process_temperature_(scores, temperature)
+            if sampling_inputs.max_top_k == 1 and sampling_inputs.top_k is None:
+                # Greedy rows only depend on argmax; skip BF16/FP16 division to avoid
+                # low-temperature saturation or rounding ties that alter argmax.
+                pass
+            elif sampling_inputs.top_k is not None:
+                greedy_mask = sampling_inputs.top_k.to(device=temperature.device) == 1
+                effective_temperature = torch.where(greedy_mask, torch.ones_like(temperature), temperature)
+                scores = _process_temperature_(scores, effective_temperature)
+            else:
+                scores = _process_temperature_(scores, temperature)
 
         bad_words = sampling_inputs.bad_words
         if bad_words is not None:

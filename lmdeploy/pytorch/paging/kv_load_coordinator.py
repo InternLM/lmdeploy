@@ -242,11 +242,20 @@ class KVLoadCoordinator:
         free_blocks = self.block_manager.get_num_free_gpu_blocks()
         return missing_blocks + soft_reserved <= free_blocks
 
+    def _is_live_swa_session(self, seq: SchedulerSequence) -> bool:
+        """Return whether ``seq`` already owns live bounded-SWA runtime
+        state."""
+        return (self._bounded_swa_config() is not None
+                and seq.num_history_ids > 0
+                and seq.logical_state >= 0)
+
     def is_lookup_pending(self, seq: SchedulerSequence) -> bool:
         """Whether this request already has an asynchronous lookup in
         flight."""
         connector = self.connector
         if not self.lookup_enabled or connector is None:
+            return False
+        if self._is_live_swa_session(seq):
             return False
         return connector.is_lookup_pending(seq.seq_id)
 
@@ -272,6 +281,12 @@ class KVLoadCoordinator:
         """
         connector = self.connector
         if not self.lookup_enabled or connector is None:
+            return KVLoadAdmission.NO_LOAD
+
+        # A live SWA ring cannot be paired with a different remote cursor.
+        if self._is_live_swa_session(seq):
+            # A prefetched query may predate the local match.
+            connector.cancel_lookup(seq.seq_id)
             return KVLoadAdmission.NO_LOAD
 
         num_external_tokens, _ = connector.get_num_new_matched_tokens(
@@ -324,16 +339,22 @@ class KVLoadCoordinator:
         prealloc_size: int,
     ) -> _LoadPlan | None:
         """Plan the safe block-aligned interval before mutating ownership."""
+        swa = self._bounded_swa_config()
+        if self._is_live_swa_session(seq):
+            return None
         block_size = seq.block_size
         local_step = self._local_kv_step(seq)
         # Transfers are block-granular. Reuse a private partial boundary block,
         # publish only full loaded blocks, and leave the final token to compute.
         load_start_step = local_step // block_size * block_size
         remote_step = local_step + num_external_tokens
+        if swa is not None and remote_step < swa.swa_alignment:
+            return None
         max_step = int(seq.get_prefix_cache_max_match_step())
-        swa = self._bounded_swa_config()
         if swa is not None:
             remote_step = bounded_store_step(seq, swa, min(remote_step, max_step))
+            if remote_step < swa.swa_alignment:
+                return None
         elif self.state_manager is not None:
             # GDN can only resume from the exact checkpoint accepted by lookup.
             # Clipping it would pair FA with a state from a different boundary.

@@ -33,7 +33,8 @@ class UniExecutor(ExecutorBase):
                          model_config=model_config,
                          cache_config=cache_config,
                          backend_config=backend_config,
-                         dist_config=DistConfig(),
+                         dist_config=DistConfig(
+                             enable_deterministic=getattr(backend_config, 'enable_deterministic', False)),
                          misc_config=misc_config,
                          adapters=adapters,
                          device_type=device_type,

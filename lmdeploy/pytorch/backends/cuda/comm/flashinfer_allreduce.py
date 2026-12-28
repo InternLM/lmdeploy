@@ -1,5 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 # Modified from: https://github.com/vllm-project/vllm
+import inspect
+
 import torch
 from torch import distributed as dist
 
@@ -60,6 +62,7 @@ class FlashInferAllReduce:
         self._hidden_dim = None
         self._dtype = None
         self._disabled = False
+        self._supports_fp32_acc = False
         self._world_size = dist.get_world_size(group)
         major, minor = torch.cuda.get_device_capability()
         self._device_capability = major * 10 + minor
@@ -93,6 +96,10 @@ class FlashInferAllReduce:
             self._disable(e)
             return False
         self._comm = comm
+        try:
+            self._supports_fp32_acc = 'fp32_acc' in inspect.signature(comm.allreduce_fusion).parameters
+        except (TypeError, ValueError):
+            self._supports_fp32_acc = False
         return True
 
     def is_available(self) -> bool:
@@ -141,6 +148,9 @@ class FlashInferAllReduce:
             if self._hidden_dim != hidden_dim or self._dtype != input.dtype:
                 return None
             return self._workspace
+
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return None
 
         rank = dist.get_rank(self.group)
         max_token_num = min(_MAX_TOKEN_NUM, self._max_size // input[0].nbytes)
@@ -196,6 +206,7 @@ class FlashInferAllReduce:
             return False
         use_oneshot = (input_2d.nbytes <= self._one_shot_max_size
                        or input_2d.size(0) <= self._world_size)
+        extra_kwargs = {'fp32_acc': True} if self._supports_fp32_acc else {}
         output = self._comm.allreduce_fusion(
             input=input_2d,
             output=input_2d,
@@ -204,6 +215,7 @@ class FlashInferAllReduce:
             launch_with_pdl=True,
             trigger_completion_at_end=True,
             use_oneshot=use_oneshot,
+            **extra_kwargs,
         )
         if output is not input_2d:
             input_2d.copy_(output)
@@ -229,6 +241,7 @@ class FlashInferAllReduce:
             return None
         norm_out = torch.empty_like(input_2d)
         residual_out = torch.empty_like(residual_2d)
+        extra_kwargs = {'fp32_acc': True} if self._supports_fp32_acc else {}
         self._comm.allreduce_fusion(
             input=input_2d,
             workspace=workspace,
@@ -244,6 +257,7 @@ class FlashInferAllReduce:
             norm_out=norm_out,
             rms_gamma=weight,
             rms_eps=eps,
+            **extra_kwargs,
         )
         return norm_out.view_as(input), residual_out.view_as(residual)
 

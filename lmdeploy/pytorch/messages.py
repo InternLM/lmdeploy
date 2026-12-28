@@ -579,7 +579,7 @@ class HistoryLogits(_HistoryDataBase):
             return None
 
         logits_np = self.get_real()
-        return torch.frombuffer(logits_np, dtype=self._torch_dtype).view(logits_np.shape)
+        return torch.from_numpy(np.ascontiguousarray(logits_np)).view(self._torch_dtype)
 
     def clone(self):
         """clone."""

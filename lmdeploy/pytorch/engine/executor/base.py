@@ -67,6 +67,8 @@ class ExecutorBase:
         self.cache_config = cache_config
         self.backend_config = backend_config
         self.dist_config = dist_config
+        if getattr(backend_config, 'enable_deterministic', False) and hasattr(dist_config, 'enable_deterministic'):
+            dist_config.enable_deterministic = True
         self.misc_config = misc_config
         self.dp = dist_config.dp
         self.world_size = dist_config.world_size

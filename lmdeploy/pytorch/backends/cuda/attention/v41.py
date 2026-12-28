@@ -54,6 +54,10 @@ from lmdeploy.pytorch.backends.cuda.attention.v4 import (
 from lmdeploy.pytorch.backends.cuda.attention.v4_utils import build_prefill_token_meta
 from lmdeploy.pytorch.backends.indexer import V4IndexerOutput
 from lmdeploy.pytorch.consts import (
+    V4_FLASHMLA_D_NOPE,
+    V4_FLASHMLA_D_ROPE,
+    V4_FLASHMLA_NUM_TILES,
+    V4_FLASHMLA_TILE_SIZE,
     V4_PACKED_TOKEN_DIM,
     V41_BLOCK_SIZE,
     V41_PAD_SLOT_ID,
@@ -62,6 +66,7 @@ from lmdeploy.pytorch.consts import (
     V41_WINDOW_SIZE,
 )
 from lmdeploy.pytorch.kernels.cuda.v4_pack_window import (
+    _quantize_window_nope,
     copy_ring_to_replica_fp8,
     pack_prefill_swa_fp8,
     pack_window_tokens_fp8,
@@ -205,6 +210,7 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
         bidirectional: bool = False,
         window_snapshot_fn: Callable[[torch.Tensor, torch.Tensor, V41AttentionMetadata], None] | None = None,
         total_tokens: int | None = None,
+        force_exact_swa: bool = False,
     ) -> V41AttentionMetadata:
         """Precompute metadata for ``ratio in (0, 1, 2)`` once per step.
 
@@ -385,6 +391,7 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
             write_floor=write_floor,
             bidirectional=bool(bidirectional),
             window_snapshot_fn=window_snapshot_fn,
+            force_exact_swa=bool(force_exact_swa or getattr(step_ctx, 'force_exact_swa', False)),
         )
 
         if window_size > 0 and slot is not None:
@@ -461,6 +468,7 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
             ring_storage_capacity=meta.ring_storage_capacity,
             write_floor=meta.write_floor,
             window_snapshot_fn=meta.window_snapshot_fn,
+            force_exact_swa=meta.force_exact_swa,
         )
         cls._precompute_prefill(
             replay,
@@ -855,6 +863,72 @@ if _HAS_TRITON:
             offs_s = tl.arange(0, PADDED_HEADS)
             s_val = tl.load(sink_ptr + offs_s, mask=offs_s < NUM_HEADS, other=0.0)
             tl.store(out_s_ptr + offs_s, s_val)
+
+    @triton.jit(do_not_specialize=['stride_kv_n', 'stride_kv_d', 'stride_out_n', 'stride_out_d'])
+    def _quant_dequant_swa_kv_fp8_kernel(
+        kv_ptr,
+        out_ptr,
+        stride_kv_n,
+        stride_kv_d,
+        stride_out_n,
+        stride_out_d,
+        D_NOPE: tl.constexpr,
+        D_ROPE: tl.constexpr,
+        TILE_SIZE: tl.constexpr,
+        NUM_TILES: tl.constexpr,
+    ):
+        """Quantize-dequantize SWA KV rows in the ring FP8 layout for chunk
+        invariance."""
+        token_id = tl.program_id(0).to(tl.int64)
+        kv_row = kv_ptr + token_id * stride_kv_n
+        out_row = out_ptr + token_id * stride_out_n
+
+        rope_offs = tl.arange(0, D_ROPE)
+        rope_vals = tl.load(kv_row + (D_NOPE + rope_offs) * stride_kv_d).to(tl.bfloat16)
+        tl.store(out_row + (D_NOPE + rope_offs) * stride_out_d, rope_vals)
+
+        tile_ids = tl.arange(0, 8)
+        tile_mask = tile_ids < NUM_TILES
+        col_offs = tl.arange(0, TILE_SIZE)
+        d_offs = tile_ids[:, None] * TILE_SIZE + col_offs[None, :]
+        nope_vals = tl.load(kv_row + d_offs * stride_kv_d, mask=tile_mask[:, None], other=0.0)
+        quantized, scale_bytes = _quantize_window_nope(nope_vals)
+        scale_bits = scale_bytes.to(tl.int32) << 23
+        scale_f32 = tl.cast(scale_bits, tl.float32, bitcast=True)
+        dequant = (quantized.to(tl.float32) * scale_f32[:, None]).to(tl.bfloat16)
+        tl.store(out_row + d_offs * stride_out_d, dequant, mask=tile_mask[:, None])
+
+
+def _quantize_dequantize_swa_kv_fp8(raw_kv: torch.Tensor) -> torch.Tensor:
+    """Round current-chunk 512-dim SWA KV through ring FP8 (448 NoPE group=64
+    UE8M0 + 64 BF16 RoPE)."""
+    out = torch.empty(raw_kv.shape, dtype=torch.bfloat16, device=raw_kv.device)
+    if raw_kv.size(0) == 0:
+        return out
+    if raw_kv.is_cuda and _HAS_TRITON:
+        _quant_dequant_swa_kv_fp8_kernel[(raw_kv.size(0), )](
+            raw_kv,
+            out,
+            raw_kv.stride(0),
+            raw_kv.stride(1),
+            out.stride(0),
+            out.stride(1),
+            D_NOPE=V4_FLASHMLA_D_NOPE,
+            D_ROPE=V4_FLASHMLA_D_ROPE,
+            TILE_SIZE=V4_FLASHMLA_TILE_SIZE,
+            NUM_TILES=V4_FLASHMLA_NUM_TILES,
+        )
+        return out
+    nope = raw_kv[:, :V4_FLASHMLA_D_NOPE].float().reshape(-1, V4_FLASHMLA_NUM_TILES, V4_FLASHMLA_TILE_SIZE)
+    scale_inv = (nope.abs().amax(dim=-1) / 448.0).clamp_min(1e-4)
+    ceil_log2 = torch.ceil(torch.log2(scale_inv))
+    scale_bytes = (ceil_log2.to(torch.int32) + 127).to(torch.uint8)
+    scale_f32 = (scale_bytes.to(torch.int32) << 23).view(torch.float32)
+    quantized = (nope / scale_f32.unsqueeze(-1)).to(torch.float8_e4m3fn)
+    out[:, :V4_FLASHMLA_D_NOPE] = (quantized.float() * scale_f32.unsqueeze(-1)).to(torch.bfloat16).reshape(
+        -1, V4_FLASHMLA_D_NOPE)
+    out[:, V4_FLASHMLA_D_NOPE:] = raw_kv[:, V4_FLASHMLA_D_NOPE:].to(torch.bfloat16)
+    return out
 
 
 def _pad_query_heads(query: torch.Tensor, attn_sink: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, int]:
@@ -1475,6 +1549,7 @@ class V41AttentionRunner:
         path."""
         total_tokens = q_3d.size(0) if hasattr(q_3d, 'size') else getattr(meta, 'sum_q_seqlen', None)
         return (self.compress_ratio > 0 and index_out is not None and not self.deterministic
+                and not getattr(meta, 'force_exact_swa', False)
                 and q_3d.is_cuda and self.head_dim == 512 and self._flatten_v4_kv_fn is None
                 and meta.block_offsets.size(1) > 0
                 and self.paged_prefill_enabled(
@@ -1573,6 +1648,16 @@ class V41AttentionRunner:
             extra_indices_in_kvcache=swa.swa_indices, extra_topk_length=swa.swa_topk_len_fm)
         return output[:, 0, :orig_heads].unsqueeze(0).contiguous()
 
+    def _deterministic_swa_fp8_enabled(self, meta=None) -> bool:
+        """Return whether flatten prefill should quantize current-chunk SWA KV
+        to match the ring buffer FP8 format."""
+        raw = os.environ.get('LMDEPLOY_V41_DETERMINISTIC_SWA_FP8', '').strip().lower()
+        if raw in ('1', 'true', 'on', 'yes'):
+            return True
+        if raw in ('0', 'false', 'off', 'no'):
+            return False
+        return bool(self.deterministic or getattr(meta, 'force_exact_swa', False))
+
     def _forward_prefill(
         self,
         q: torch.Tensor,
@@ -1618,6 +1703,12 @@ class V41AttentionRunner:
         #   flatten_v4_kv -> snapshot_window_slots_fp8 -> pack_window_tokens_fp8 -> attention
         # Flatten reads the pre-chunk window; snapshot captures pre-mutation
         # window slots before pack_window_tokens_fp8 writes new tokens.
+        flat_raw_kv = (
+            _quantize_dequantize_swa_kv_fp8(raw_kv)
+            if (self._deterministic_swa_fp8_enabled(meta)
+                and raw_kv.size(-1) == V4_FLASHMLA_D_NOPE + V4_FLASHMLA_D_ROPE)
+            else raw_kv
+        )
         flat_kv, cu_seqlens_k = self._flatten_v4_kv(
             window_state_fp8,
             meta.block_offsets,
@@ -1631,7 +1722,7 @@ class V41AttentionRunner:
             cu_q_seqlens=meta.cu_q_seqlens,
             fp8_compressed_kv_cache=fp8_comp,
             slot=slot,
-            raw_kv=raw_kv,
+            raw_kv=flat_raw_kv,
             raw_kv_lens=meta.q_seqlens,
             start_pos=meta.start_pos,
             kv_floor=meta.kv_floor,

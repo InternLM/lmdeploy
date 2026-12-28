@@ -1478,6 +1478,7 @@ class TestDeepseekV41C8cPerfAndCudaGraph:
 
         monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '1')
         monkeypatch.setenv('LMDEPLOY_ENGRAM_PLACEMENT', 'cpu')
+        monkeypatch.setenv('LMDEPLOY_V41_DETERMINISTIC_SWA_FP8', '1')
         device = torch.device('cuda:0')
         ckpt_dir = tmp_path / 'ckpt'
         cfg = _make_engram_v41_config(hidden_size=5120, hc_sinkhorn_iters=20, engram_layer_ids=[1])
@@ -2746,6 +2747,7 @@ class TestDeepseekV41C8dPerf:
         monkeypatch.setattr(envs, 'v41_decoder_replay', False)
         monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '1')
         monkeypatch.setenv('LMDEPLOY_ENGRAM_PLACEMENT', 'cpu')
+        monkeypatch.setenv('LMDEPLOY_V41_DETERMINISTIC_SWA_FP8', '1')
         device = torch.device('cuda:0')
         ckpt_dir = tmp_path / 'ckpt'
         cfg = _make_engram_v41_config(hidden_size=5120, hc_sinkhorn_iters=20, engram_layer_ids=[1])
@@ -3236,7 +3238,7 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         model.load_weights([('layers.0.attn.wo_a.weight', wo_slice)])
         assert 'layers.0.attn.wo_a.weight' in model._load_buffers
         model.on_sleep(1)
-        assert 'layers.0.attn.wo_a.weight' in model._load_buffers
+        assert not model._load_buffers
         model.on_wakeup()
         model.on_sleep(2)
         assert not model._load_buffers
@@ -3753,6 +3755,12 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         )
         try:
             model.load_external_weights(str(ckpt_dir), device=device)
+            # Separate gate biases so 1-ULP Triton MoE M-tiling diffs across prefix/full lengths
+            # (e.g. M=64 vs M=70) cannot flip top-1 routing ties and cascade into L2 candidate blocks.
+            with torch.no_grad():
+                for lid, blk in enumerate(model.layers):
+                    blk.ffn.gate.bias.zero_()
+                    blk.ffn.gate.bias[lid % cfg.n_routed_experts] = 2.0
             tokens = [(i * 17 + 5) % 240 + 3 for i in range(prefix_len + tail_len + 1)]
             n_blocks = (len(tokens) + 63) // 64 + 1
             pfx_blocks = prefix_len // 64
@@ -5918,7 +5926,7 @@ def test_replay_bucket_preserves_live_lengths_and_branch_boundaries():
         assert padded.sum_kv_seqlen == padded.max_kv_seqlen == expected
         assert meta.max_kv_seqlen == length and padded.kv_seqlens is kv
         assert padded.block_offsets.shape == (1, (expected + 63) // 64)
-        assert not padded.block_offsets[:, pages:].any()
+        assert (padded.block_offsets[:, pages:] == -1).all()
         r1 = padded.get_ratio_meta(1)
         assert r1.prefill.flat_kv_lens.item() == length + 128
         assert r1.prefill.total_flat_kv_tokens == r1.prefill.max_flat_kv_len == expected + 128
@@ -6020,7 +6028,7 @@ def test_replay_bucket_graph_reuse_eager_parity(monkeypatch):
         if length == 4100:
             entry = next(e for k, e in graphs.items() if k[2].q == 128 and k[2].kv == 8704)
             for name in ('block_offsets', 'r1_idx_block_offsets'):
-                assert not entry.inputs[name][:, math.ceil(length / 64):].any()
+                assert (entry.inputs[name][:, math.ceil(length / 64):] == -1).all()
         assert all(model._replay_tail_graphs[k] is v for k, v in graphs.items())
     checkpoint = next(e for k, e in graphs.items() if k[2].q == 192 and k[2].kv == 8704)
     ptrs = {k: v.data_ptr() for k, v in checkpoint.inputs.items()}
@@ -6105,7 +6113,7 @@ def test_checkpoint_bucket_dynamic_rows_and_inplace_refresh():
         assert padded.max_q_seqlen == padded.sum_q_seqlen == 192
         assert padded.sum_kv_seqlen == 8704 + 64
         assert padded.block_offsets.shape == (2, 136)
-        assert padded.block_offsets[1, 0] == 1 and not padded.block_offsets[:, pages:].any()
+        assert padded.block_offsets[1, 0] == 1 and (padded.block_offsets[:, pages:] == -1).all()
         assert padded.prefill_shared.uncompressed_kv_lens.tolist() == [q, pad]
         assert padded.prefill_shared.token_seq.tolist() == [0] * q + [1] * pad
         assert padded.prefill_shared.token_pos.tolist() == list(range(q)) + list(range(pad))
@@ -6115,7 +6123,7 @@ def test_checkpoint_bucket_dynamic_rows_and_inplace_refresh():
         assert flat.max_flat_kv_len == 8704 + 192 and flat.total_flat_kv_tokens == 8704 + 256
         idx = padded.get_ratio_meta(1).index_score_meta
         assert idx.block_offsets.shape == (192, 136)
-        assert not idx.block_offsets[:, pages:].any()
+        assert (idx.block_offsets[:, pages:] == -1).all()
         assert idx.topk_seqlens.tolist() == list(range(kv - q + 1, kv + 1)) + [0] * pad
         assert (idx.context_lens[q:] == 1).all()
         assert buffers['safe_state_ids'].tolist() == [3, -1]
@@ -6415,11 +6423,15 @@ def test_decoder_floor_short_ragged_and_slot_reuse(monkeypatch):
     )
     active_r = model._active_decoder_floor(ctx_restore, meta, slots)
     assert active_r.tolist() == [8064, 0, 0]
-    # Multi-sequence batch with fresh row (start_pos==0) clears ONLY fresh slot (2), preserving slot (0).
+    # Multi-sequence continuation batch with fresh row (start_pos==0) clears ONLY fresh slot (2), preserving slot (0).
     model._store_decoder_floors(slots, torch.tensor([8064, 8192, 999]), 3)
     meta_mixed = _gate2_replay_meta([136, 136, 1], [8064, 0, 0])
-    active_m = model._active_decoder_floor(SimpleNamespace(is_chunk=False, is_first_chunk=True), meta_mixed, slots)
+    active_m = model._active_decoder_floor(SimpleNamespace(is_chunk=True, is_first_chunk=False), meta_mixed, slots)
     assert active_m.tolist() == [8064, 0, 0]
+    # Non-chunk / first-chunk multi-sequence prefill resets stale floors on ALL slots (even with prefix start_pos > 0).
+    model._store_decoder_floors(slots, torch.tensor([8064, 8192, 999]), 3)
+    assert model._active_decoder_floor(SimpleNamespace(is_chunk=False, is_first_chunk=True), meta_mixed, slots) is None
+    assert model._decoder_swa_valid_floor[:3].tolist() == [-1, -1, -1]
     # Unrelated 136-row continuation (active_floor==0) must NOT be trimmed when min_dropped=64!
     m_136 = _gate2_replay_meta([136], [8064])
     assert model._build_local_decoder_replay(

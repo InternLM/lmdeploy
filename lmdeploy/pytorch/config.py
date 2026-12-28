@@ -385,6 +385,7 @@ class DistConfig:
 
     # communication
     communication_backend: Literal['nccl', 'auto'] = 'nccl'
+    enable_deterministic: bool = False
 
     def __post_init__(self):
         """Post init."""
@@ -464,6 +465,7 @@ class DistConfig:
             enable_microbatch=engine_config.enable_microbatch,
             enable_eplb=engine_config.enable_eplb,
             communication_backend=engine_config.communication_backend,
+            enable_deterministic=getattr(engine_config, 'enable_deterministic', False),
             tp=engine_config.tp,
             dcp=engine_config.dcp,
             attn_tp=engine_config.attn_tp_size,

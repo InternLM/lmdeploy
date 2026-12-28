@@ -7,14 +7,18 @@ from contextlib import contextmanager
 import torch
 from torch import nn
 
+from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.moe import FusedMoEV4FP4BuildSpec
 from lmdeploy.pytorch.config import TPMode
 from lmdeploy.pytorch.distributed import get_dist_manager, get_ep_world_rank, get_tp_world_rank
 from lmdeploy.pytorch.models.patch import get_build_model_context
+from lmdeploy.utils import get_logger
 
 from .base import moe_gather_inputs, moe_reduce
 from .base import split_size as _split_size
+
+logger = get_logger('lmdeploy')
 
 _BUILD_TARGET_DEVICE: contextvars.ContextVar[torch.device | None] = contextvars.ContextVar(
     '_v4_fp4_build_device', default=None
@@ -569,6 +573,27 @@ class FusedMoEV4FP4(nn.Module):
                                         device=device)
 
             use_mega_moe = False
+            requested_backend = str(
+                os.environ.get('LMDEPLOY_V41_MOE_BACKEND', envs.v41_moe_backend)
+            ).strip().lower()
+            if enable_v41_mxfp4:
+                if requested_backend == 'humming_indexed':
+                    logger.warning(
+                        "LMDEPLOY_V41_MOE_BACKEND='humming_indexed' is incompatible with ep_size=%d "
+                        '(requires ep_size=1); falling back to compatible MoE backend.',
+                        self.ep_size,
+                    )
+                elif requested_backend == 'mega_moe' and build_ctx.enable_deterministic:
+                    logger.warning(
+                        "LMDEPLOY_V41_MOE_BACKEND='mega_moe' is incompatible with enable_deterministic=True; "
+                        'falling back to deterministic Triton MoE backend.'
+                    )
+                elif requested_backend == 'mega_moe' and device.type not in ('cuda', 'meta'):
+                    logger.warning(
+                        "LMDEPLOY_V41_MOE_BACKEND='mega_moe' is incompatible with device=%s; "
+                        'falling back to compatible MoE backend.',
+                        device,
+                    )
             if enable_v41_mxfp4 and device.type in ('cuda', 'meta'):
                 from lmdeploy.pytorch.backends.cuda.moe.v41_mega_moe_fp4 import (
                     build_v41_sm90_mega_moe_impl,
@@ -627,6 +652,26 @@ class FusedMoEV4FP4(nn.Module):
             # TP-only mode: all experts, FFN dim sharded by TP rank.
             self.expert_offset = 0
             use_humming_indexed = False
+            requested_backend = str(
+                os.environ.get('LMDEPLOY_V41_MOE_BACKEND', envs.v41_moe_backend)
+            ).strip().lower()
+            if enable_v41_mxfp4:
+                if requested_backend == 'mega_moe':
+                    logger.warning(
+                        "LMDEPLOY_V41_MOE_BACKEND='mega_moe' is incompatible with ep_size=1 "
+                        '(requires ep_size > 1); falling back to compatible MoE backend.'
+                    )
+                elif requested_backend == 'humming_indexed' and build_ctx.enable_deterministic:
+                    logger.warning(
+                        "LMDEPLOY_V41_MOE_BACKEND='humming_indexed' is incompatible with "
+                        'enable_deterministic=True; falling back to deterministic Triton MoE backend.'
+                    )
+                elif requested_backend == 'humming_indexed' and device.type not in ('cuda', 'meta'):
+                    logger.warning(
+                        "LMDEPLOY_V41_MOE_BACKEND='humming_indexed' is incompatible with device=%s; "
+                        'falling back to compatible MoE backend.',
+                        device,
+                    )
             if enable_v41_mxfp4 and device.type in ('cuda', 'meta'):
                 from lmdeploy.pytorch.backends.cuda.moe.v41_mxfp4 import (
                     HummingIndexedV41MXFP4MoEImpl,

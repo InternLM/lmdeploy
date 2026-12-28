@@ -2020,6 +2020,100 @@ def _register_uva_with_consensus(
     return uva_ok, uva_reg_s, uva_total_s
 
 
+def _cpu_backend(shm_dir, device):
+    """Resolve CPU storage and UVA preferences for both loader paths."""
+    backend = os.environ.get('LMDEPLOY_ENGRAM_CPU_BACKEND', 'auto').strip().lower()
+    if backend not in ('auto', 'cumem_numa', 'hugetlbfs', 'shm'):
+        raise ValueError(f'Invalid LMDEPLOY_ENGRAM_CPU_BACKEND={backend}')
+    # A custom namespace is part of the caller's storage contract. Resolve
+    # before the cache lookup so a parked auto/cuMem mapping cannot win here.
+    if backend == 'auto' and osp.normpath(shm_dir) != '/dev/shm':
+        backend = 'shm'
+    want_cumem = (backend in ('auto', 'cumem_numa') and _cpu_uva_enabled()
+                  and (device is None or torch.device(device).type == 'cuda') and torch.cuda.is_available())
+
+    return backend, want_cumem
+
+
+def _allocate_cpu_backing(num_embeddings, head_dim, scale_cols, layer_id, device, pg, rank, world_size,
+                          shm_dir, backend, want_cumem, ckpt_hash):
+    """Allocate one host mapping per local group, without claiming a checkpoint
+    cache key."""
+    huge_dir = os.environ.get('LMDEPLOY_ENGRAM_HUGETLBFS_DIR', '')
+    page_size = os.sysconf('SC_PAGE_SIZE')
+    weight_bytes = num_embeddings * head_dim
+    scale_bytes = num_embeddings * scale_cols
+    if weight_bytes + scale_bytes >= _HUGE_PAGE:
+        page_size = _HUGE_PAGE
+    scale_offset = _align_up(weight_bytes, page_size)
+    total_bytes = max(page_size, _align_up(scale_offset + scale_bytes, page_size))
+    run_id = _broadcast_run_id(pg, rank, world_size)
+    shm_name = f'lmdeploy_v41_engram_{ckpt_hash}_L{layer_id}_{run_id}.bin'
+    handle = None
+    if _gather_bool_consensus(want_cumem, pg, world_size):
+        handle = _try_cumem_numa(device, (num_embeddings, head_dim), (num_embeddings, scale_cols),
+                                 pg, rank, world_size, run_id)
+    if handle is not None:
+        scale_offset, total_bytes = handle._scale_offset, handle._total_bytes
+    else:
+        use_huge = backend == 'hugetlbfs' or (backend != 'shm' and bool(huge_dir))
+        if _gather_bool_consensus(use_huge, pg, world_size):
+            huge_offset = _align_up(weight_bytes, _HUGE_PAGE)
+            huge_total = _align_up(huge_offset + scale_bytes, _HUGE_PAGE)
+            try:
+                handle = _open_shared_shm(huge_dir or '/dev/hugepages', shm_name, huge_total, pg, rank,
+                                          world_size, huge=True)
+            except (OSError, RuntimeError) as exc:
+                logger.warning('Engram hugetlbfs allocation failed (%s), using shm', exc)
+            if _gather_bool_consensus(handle is not None, pg, world_size):
+                scale_offset, total_bytes = huge_offset, huge_total
+            elif handle is not None:
+                handle.close()
+                handle = None
+        if handle is None:
+            try:
+                with _collective_load_phase(pg, world_size, 'shm allocation'):
+                    handle = _open_shared_shm(shm_dir, shm_name, total_bytes, pg, rank, world_size)
+            except BaseException:
+                if handle is not None:
+                    handle.close()
+                raise
+    handle._requested_backend = backend
+    handle._shm_dir = osp.realpath(shm_dir)
+    handle._scale_cols = scale_cols
+    handle._shm_pg = pg
+    handle._shm_rank = rank
+    handle._shm_world_size = world_size
+
+    handle._weight_bytes = weight_bytes
+    handle._scale_offset = scale_offset
+    handle._total_bytes = total_bytes
+    return handle
+
+
+def allocate_online_cpu_table(num_embeddings, head_dim, scale_cols, layer_id, device, pg, rank, world_size):
+    """Create uncached CPU tables with the same NUMA and UVA consensus as disk
+    loads."""
+    shm_dir = '/dev/shm'
+    backend, want_cumem = _cpu_backend(shm_dir, device)
+    handle = _allocate_cpu_backing(num_embeddings, head_dim, scale_cols, layer_id, device, pg, rank, world_size,
+                                   shm_dir, backend, want_cumem, 'online')
+    weight_shape, scale_shape = (num_embeddings, head_dim), (num_embeddings, scale_cols)
+    offset = handle._scale_offset
+    try:
+        with _collective_load_phase(pg, world_size, 'online table views'):
+            raw = handle.cpu_buffer()
+            weight = raw[:handle._weight_bytes].view(weight_shape)
+            scale = raw[offset:offset + num_embeddings * scale_cols].view(scale_shape)
+        _register_uva_with_consensus(handle, weight_shape, scale_shape, offset, handle._total_bytes,
+                                     device, pg, rank, world_size)
+        return weight, scale, handle
+    except BaseException:
+        raw = weight = scale = None
+        handle.close()
+        raise
+
+
 def load_engram_weights(
     model_path: str,
     weight_name: str,
@@ -2205,24 +2299,9 @@ def load_engram_weights(
     local_group = get_local_host_cpu_group(shm_dir=shm_dir, fallback_group=tp_group)
     pg, world_size, rank = unwrap_dist_group(local_group, prefer_cpu=True)
 
-    backend = os.environ.get('LMDEPLOY_ENGRAM_CPU_BACKEND', 'auto').strip().lower()
-    if backend not in ('auto', 'cumem_numa', 'hugetlbfs', 'shm'):
-        raise ValueError(f'Invalid LMDEPLOY_ENGRAM_CPU_BACKEND={backend}')
-    # A custom namespace is part of the caller's storage contract. Resolve
-    # before the cache lookup so a parked auto/cuMem mapping cannot win here.
-    if backend == 'auto' and osp.normpath(shm_dir) != '/dev/shm':
-        backend = 'shm'
-    huge_dir = os.environ.get('LMDEPLOY_ENGRAM_HUGETLBFS_DIR', '')
-    page_size = os.sysconf('SC_PAGE_SIZE')
+    backend, want_cumem = _cpu_backend(shm_dir, device)
     weight_bytes = num_embeddings * head_dim
     scale_bytes = num_embeddings * scale_cols
-    if weight_bytes + scale_bytes >= _HUGE_PAGE:
-        page_size = _HUGE_PAGE
-    scale_offset = _align_up(weight_bytes, page_size)
-    total_bytes = max(page_size, _align_up(scale_offset + scale_bytes, page_size))
-    want_cumem = (backend in ('auto', 'cumem_numa') and _cpu_uva_enabled()
-                  and (device is None or torch.device(device).type == 'cuda') and torch.cuda.is_available())
-
     source_id = runai_uri.rstrip('/') if runai_uri is not None else osp.realpath(model_path)
     cache_key = (source_id, weight_name, num_embeddings, head_dim)
 
@@ -2304,44 +2383,9 @@ def load_engram_weights(
     row_end = min(row_start + part, num_embeddings)
 
     ckpt_hash = hashlib.sha256(f'{source_id}\0{weight_name}'.encode()).hexdigest()[:12]
-    run_id = _broadcast_run_id(pg, rank, world_size)
-    shm_name = f'lmdeploy_v41_engram_{ckpt_hash}_L{layer_id}_{run_id}.bin'
-    handle = None
-    if _gather_bool_consensus(want_cumem, pg, world_size):
-        handle = _try_cumem_numa(device, (num_embeddings, head_dim), (num_embeddings, scale_cols),
-                                 pg, rank, world_size, run_id)
-    if handle is not None:
-        scale_offset, total_bytes = handle._scale_offset, handle._total_bytes
-    else:
-        use_huge = backend == 'hugetlbfs' or (backend != 'shm' and bool(huge_dir))
-        if _gather_bool_consensus(use_huge, pg, world_size):
-            huge_offset = _align_up(weight_bytes, _HUGE_PAGE)
-            huge_total = _align_up(huge_offset + scale_bytes, _HUGE_PAGE)
-            try:
-                handle = _open_shared_shm(huge_dir or '/dev/hugepages', shm_name, huge_total, pg, rank,
-                                          world_size, huge=True)
-            except (OSError, RuntimeError) as exc:
-                logger.warning('Engram hugetlbfs allocation failed (%s), using shm', exc)
-            if _gather_bool_consensus(handle is not None, pg, world_size):
-                scale_offset, total_bytes = huge_offset, huge_total
-            elif handle is not None:
-                handle.close()
-                handle = None
-        if handle is None:
-            try:
-                with _collective_load_phase(pg, world_size, 'shm allocation'):
-                    handle = _open_shared_shm(shm_dir, shm_name, total_bytes, pg, rank, world_size)
-            except BaseException:
-                if handle is not None:
-                    handle.close()
-                raise
-    handle._requested_backend = backend
-    handle._shm_dir = osp.realpath(shm_dir)
-    handle._scale_cols = scale_cols
-    handle._shm_pg = pg
-    handle._shm_rank = rank
-    handle._shm_world_size = world_size
-
+    handle = _allocate_cpu_backing(num_embeddings, head_dim, scale_cols, layer_id, device, pg, rank, world_size,
+                                   shm_dir, backend, want_cumem, ckpt_hash)
+    scale_offset, total_bytes = handle._scale_offset, handle._total_bytes
     full_u8 = None
     weight_u8 = None
     scale_u8 = None
@@ -2389,9 +2433,6 @@ def load_engram_weights(
         handle.close()
         raise
 
-    handle._weight_bytes = weight_bytes
-    handle._scale_offset = scale_offset
-    handle._total_bytes = total_bytes
     stale_to_close: ShmTableHandle | None = None
     with _PERSISTENT_CACHE_LOCK:
         handle._in_use = True

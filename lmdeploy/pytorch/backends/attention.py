@@ -151,6 +151,7 @@ class V41AttentionMetadata(V4AttentionMetadata):
     ring_storage_capacity: int | None = None
     bidirectional: bool = False
     window_snapshot_fn: object = None
+    force_exact_swa: bool = False
 
     def get_ratio_meta(self, ratio: int):
         return self.ratio_meta.get(ratio)
@@ -166,14 +167,40 @@ class V41AttentionMetadata(V4AttentionMetadata):
     @classmethod
     def from_step_context(cls, attn_metadata, step_ctx, window_size=128, slot=None, *, ring_storage_capacity=None,
                           kv_floor=None, write_floor=None, bidirectional=False, window_snapshot_fn=None,
-                          total_tokens=None):
-        meta = super().from_step_context(attn_metadata, step_ctx)
+                          total_tokens=None, force_exact_swa=False):
+        is_decoding = bool(attn_metadata.is_decoding)
+        kv_seqlens = attn_metadata.kv_seqlens
+        q_seqlens = attn_metadata.q_seqlens
+        if q_seqlens is None:
+            if not is_decoding:
+                raise ValueError('attn_metadata.q_seqlens is required for prefill.')
+            q_seqlens = torch.ones_like(kv_seqlens)
+        cu_q_seqlens = attn_metadata.cu_seqlens_q
+        if cu_q_seqlens is None and is_decoding:
+            cu_q_seqlens = torch.nn.functional.pad(q_seqlens.cumsum(0, dtype=torch.int32), (1, 0))
+        cache_config = step_ctx.cache_config
+        max_kv_seqlen = (cache_config.block_size * cache_config.num_gpu_blocks
+                         if is_decoding else step_ctx.max_kv_seqlen)
+        meta = cls(
+            is_decoding=is_decoding,
+            block_offsets=attn_metadata.block_offsets,
+            cu_q_seqlens=cu_q_seqlens,
+            kv_seqlens=kv_seqlens,
+            q_seqlens=q_seqlens,
+            max_kv_seqlen=max_kv_seqlen,
+            max_q_seqlen=step_ctx.max_q_seqlen,
+            block_size=cache_config.block_size,
+            sum_kv_seqlen=step_ctx.sum_kv_seqlen,
+            cu_seqlens_k=attn_metadata.cu_seqlens_k,
+            start_pos=(kv_seqlens.to(torch.long) - q_seqlens.to(torch.long)).clamp_min(0),
+        )
         meta.ring_storage_capacity = ring_storage_capacity
         meta.kv_floor = kv_floor if kv_floor is not None else getattr(step_ctx, 'swa_kv_floor', None)
         meta.write_floor = write_floor if write_floor is not None else getattr(step_ctx, 'swa_write_floor', None)
         meta.bidirectional = bidirectional
         meta.window_snapshot_fn = window_snapshot_fn
         meta.sum_q_seqlen = total_tokens
+        meta.force_exact_swa = bool(force_exact_swa or getattr(step_ctx, 'force_exact_swa', False))
         return meta
 
     @classmethod

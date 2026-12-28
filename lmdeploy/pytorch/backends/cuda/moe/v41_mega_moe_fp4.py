@@ -561,10 +561,9 @@ class Sm90V41FP4MegaMoE:
         manager = get_step_ctx_manager()
         ctx = manager.current_context() if manager is not None else None
         rows = hidden.shape[0]
-        valid_count = (
-            None if (ctx is None or not apply_valid_count) else getattr(ctx, 'moe_valid_token_count', None)
-        )
-        is_dummy = False if ctx is None else bool(getattr(ctx, 'is_dummy', False))
+        raw_valid_count = None if ctx is None else getattr(ctx, 'moe_valid_token_count', None)
+        valid_count = raw_valid_count if apply_valid_count else None
+        is_dummy = False if (ctx is None or raw_valid_count is not None) else bool(getattr(ctx, 'is_dummy', False))
 
         # Determine EP-uniform maximum row count to guarantee identical chunk loop iterations across ranks.
         runner = self
@@ -574,9 +573,11 @@ class Sm90V41FP4MegaMoE:
             max_rows_ep = rows
             if self.dp_size > 1 and dp_counts:
                 if self.attn_tp > 1:
-                    max_rows_ep = max(c if c < self.attn_tp else triton.cdiv(c, self.attn_tp) for c in dp_counts)
+                    dp_max = max(int(c) if int(c) < self.attn_tp else triton.cdiv(int(c), self.attn_tp)
+                                 for c in dp_counts)
                 else:
-                    max_rows_ep = max(dp_counts)
+                    dp_max = max(int(c) for c in dp_counts)
+                max_rows_ep = max(max_rows_ep, dp_max)
             elif total_rows is not None:
                 max_rows_ep = max(rows, triton.cdiv(total_rows, self.ep_size))
 

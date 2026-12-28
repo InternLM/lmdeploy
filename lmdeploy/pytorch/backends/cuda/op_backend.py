@@ -64,7 +64,16 @@ class CudaOpsBackend(DefaultOpsBackend):
 
         if isinstance(spec, V41AttentionBuildSpec):
             from .attention.v41 import CudaV41AttentionImpl
-            return cast(ImplT, CudaV41AttentionImpl(**vars(spec)))
+            return cast(
+                ImplT,
+                CudaV41AttentionImpl(
+                    head_dim=spec.head_dim,
+                    scale=spec.scale,
+                    window_size=spec.window_size,
+                    compress_ratio=spec.compress_ratio,
+                    deterministic=bool(spec.deterministic or enable_deterministic),
+                ),
+            )
         if isinstance(spec, V41CompressorBuildSpec):
             from .v41_compressor import CudaV41CompressorImpl
             return cast(ImplT, CudaV41CompressorImpl())
