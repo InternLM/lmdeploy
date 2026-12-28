@@ -16,10 +16,9 @@ import torch
 import torch.multiprocessing  # Registers PyTorch's shared-storage reducers.
 import zmq
 import zmq.asyncio
-from zmq.asyncio import Context
-
 from lmdeploy.messages import EngineOutput
 from lmdeploy.utils import get_logger
+from zmq.asyncio import Context
 
 from .base_worker import EngineOutputGather, StreamError, StreamMailbox, StreamPollResult, iter_stream_poll_outputs
 
@@ -34,6 +33,7 @@ class _SharedTensorPickler(ForkingPickler):
         self.shared_fds = shared_fds
 
     def reducer_override(self, obj):
+        """Serialize shared CPU tensors via file descriptors when possible."""
         if isinstance(obj, resource_sharer.DupFd):
             self.shared_fds.append(obj._id[1])
         return NotImplemented
@@ -42,6 +42,8 @@ class _SharedTensorPickler(ForkingPickler):
 def _release_shared_fds(shared_fds):
     # Multiprocessing has no unregister API. Only remove this request's
     # unclaimed entries; the sharer thread owns entries it has already popped.
+    """Close temporary shared-memory file descriptors collected during
+    pickling."""
     for key in shared_fds:
         entry = resource_sharer._resource_sharer._cache.pop(key, None)
         if entry is not None:
@@ -60,6 +62,8 @@ class _RequestPickler(pickle.Pickler):
         self.shared_fds = shared_fds
 
     def reducer_override(self, obj):
+        """Apply shared-tensor reduction overrides while serializing RPC
+        requests."""
         if (isinstance(obj, torch.Tensor) and obj.device.type == 'cpu' and obj.is_shared()
                 and torch.multiprocessing.get_sharing_strategy() == 'file_descriptor'):
             buffer = BytesIO()
@@ -69,6 +73,8 @@ class _RequestPickler(pickle.Pickler):
 
     @classmethod
     def dumps(cls, obj, shared_fds) -> bytes:
+        """Serialize an RPC payload to bytes while tracking attached shared
+        fds."""
         buffer = BytesIO()
         cls(buffer, shared_fds).dump(obj)
         return buffer.getvalue()
@@ -79,18 +85,22 @@ class RPCServerDeadError(RuntimeError):
 
 
 def _serialize_frame(data: dict) -> bytes:
+    """Serialize a ZMQ RPC message dictionary using the highest pickle
+    protocol."""
     return pickle.dumps(data, protocol=pickle.HIGHEST_PROTOCOL)
 
 
 def _serialization_error(request_id: int, exc: BaseException) -> StreamError:
     # Log only the sanitized strings. Even formatting the original traceback
     # can invoke user-defined exception methods.
+    """Wrap a frame serialization exception into a StreamError response."""
     error = StreamError.from_exception(exc)
     logger.error('ZMQ reply serialization failed for request %s: %s: %s', request_id, error.type_name, error.message)
     return error
 
 
 def _method_label(method: Callable, method_name: str | None = None) -> str:
+    """Return a readable display label for an RPC method callable."""
     try:
         return method_name or getattr(method, '__name__', None) or repr(method)
     except BaseException:
@@ -99,7 +109,10 @@ def _method_label(method: Callable, method_name: str | None = None) -> str:
 
 def _log_method_error(method: Callable, method_name: str | None, request_id: int, err: StreamError,
                       stream_id: int | None = None):
-    """Log after committing the failure. Traceback formatting can itself raise."""
+    """Log after committing the failure.
+
+    Traceback formatting can itself raise.
+    """
     label = _method_label(method, method_name)
     try:
         logger.exception('ZMQ MP RPC failed: method=%s, request_id=%s, stream_id=%s.', label, request_id, stream_id)
@@ -114,13 +127,16 @@ _DEFAULT_MAX_COALESCED_TOKENS = 131072
 
 @dataclass
 class _BufferedTokens:
-    """Count token IDs and logprob rows across all undelivered engine outputs."""
+    """Count token IDs and logprob rows across all undelivered engine
+    outputs."""
 
     ids: int = 0
     rows: int = 0
 
     def reserve(self, output: EngineOutput, limit: int) -> bool:
         # Scoring requests can carry logprob rows without any output IDs.
+        """Reserve token buffer budget for a streamed EngineOutput within the
+        limit."""
         ids = self.ids + len(output.token_ids or ())
         rows = self.rows + len(output.logprobs or ())
         # A single prompt-scoring result can exceed the coalescing budget.
@@ -131,12 +147,17 @@ class _BufferedTokens:
         return True
 
     def release(self, output: EngineOutput):
+        """Release previously reserved token buffer budget after consuming an
+        output."""
         self.ids -= len(output.token_ids or ())
         self.rows -= len(output.logprobs or ())
 
 
 class _PushStreamBuffer:
-    """Single-consumer buffer. The shared listener must never wait for space."""
+    """Single-consumer buffer.
+
+    The shared listener must never wait for space.
+    """
 
     def __init__(self, max_size: int, max_coalesced_tokens: int = _DEFAULT_MAX_COALESCED_TOKENS):
         self._items: deque[StreamPollResult] = deque()
@@ -147,9 +168,11 @@ class _PushStreamBuffer:
         self._error: Exception | None = None
 
     def qsize(self) -> int:
+        """Return the number of queued push-stream poll results."""
         return len(self._items)
 
     def put_nowait(self, result: StreamPollResult):
+        """Enqueue a push-stream poll result and wake any waiting consumer."""
         tail = self._items[-1] if self._items else None
         if tail is not None and not result.has_output and result.done:
             # A separate terminal frame consumes no extra slot, even at capacity.
@@ -173,6 +196,7 @@ class _PushStreamBuffer:
         self._ready.set()
 
     def fail(self, error: Exception):
+        """Record a terminal stream error and wake any waiting consumer."""
         if isinstance(error, RPCServerDeadError):
             self._items.clear()
             self._tokens = _BufferedTokens()
@@ -180,6 +204,7 @@ class _PushStreamBuffer:
         self._ready.set()
 
     async def get(self) -> StreamPollResult:
+        """Await and return the next queued push-stream poll result."""
         while not self._items:
             if self._error is not None:
                 raise self._error
@@ -318,6 +343,7 @@ def _task_callback(task: asyncio.Task) -> None:
 
 @dataclass(kw_only=True)
 class _ServerStream(StreamMailbox):
+    """Server-side stream mailbox tracking push mode and client ownership."""
     owner: tuple[bytes, int]
     push: bool
     response_sent: bool = False
@@ -327,7 +353,8 @@ class _ServerStream(StreamMailbox):
 
 
 class AsyncRPCServer:
-
+    """Asynchronous ZMQ ROUTER server handling unary and streaming engine
+    RPCs."""
     _MAX_PENDING_SEND_FRAMES = 1024
     _MAX_PENDING_SEND_BYTES = 64 * 1024 * 1024
     _MAX_STREAM_BUFFERED_ITEMS = 1024
@@ -360,6 +387,7 @@ class AsyncRPCServer:
         self.tasks = set()
 
     def get_port(self):
+        """Return the bound TCP or IPC endpoint port of this RPC server."""
         return self.port
 
     def _get_next_stream_id(self):
@@ -394,7 +422,8 @@ class AsyncRPCServer:
         self._enqueue_send(client_id, frame)
 
     def _send_repaired_batch(self, client_id: bytes, items: list):
-        """Isolate broken reducers without losing sibling streams or earlier valid outputs."""
+        """Isolate broken reducers without losing sibling streams or earlier
+        valid outputs."""
         failed = set()
         safe_items = []
         frames = []
@@ -423,6 +452,8 @@ class AsyncRPCServer:
             self._enqueue_send(client_id, frame)
 
     def _enqueue_send(self, client_id: bytes, frame: bytes):
+        """Queue an outbound response frame for a client within pending send
+        limits."""
         if client_id in self._overflowed_clients:
             return
         pending = self._pending_sends.get(client_id)
@@ -449,6 +480,7 @@ class AsyncRPCServer:
         self._pending_send_bytes[client_id] = size
 
     def _try_send(self, client_id: bytes, frame: bytes) -> bool:
+        """Attempt a non-blocking multipart send to a client socket."""
         try:
             self.socket.send_multipart([client_id, frame], zmq.NOBLOCK)
         except zmq.Again:
@@ -461,6 +493,8 @@ class AsyncRPCServer:
         return True
 
     def _retry_send(self, client_id: bytes):
+        """Flush queued outbound frames for a client when the socket becomes
+        writable."""
         if not self.running:
             self._pending_sends.pop(client_id, None)
             self._pending_send_bytes.pop(client_id, None)
@@ -482,12 +516,16 @@ class AsyncRPCServer:
 
     def _send_method_error(self, client_id: bytes, request_id: int, method: Callable,
                            method_name: str | None, error: Exception):
+        """Send an error reply frame back to the client for a failed RPC
+        method."""
         err = StreamError.from_exception(error)
         self.send_multipart(client_id, dict(success=False, request_id=request_id,
                                             error=f'{err.type_name}: {err.message}'))
         _log_method_error(method, method_name, request_id, err)
 
     def call_method_default(self, client_id, method: Callable, request: dict):
+        """Dispatch a non-streaming RPC request and send its return value or
+        error."""
         request_id = request.get('request_id')
         args = request.get('args', [])
         kwargs = request.get('kwargs', {})
@@ -509,6 +547,8 @@ class AsyncRPCServer:
             self.send_multipart(client_id, dict(success=True, request_id=request_id, result=result))
 
     def _schedule_stream_push(self, stream_id: int):
+        """Schedule a batched push flush for the client owning the given
+        stream."""
         meta = self._stream_push_meta.get(stream_id)
         if meta is None:
             return
@@ -520,6 +560,8 @@ class AsyncRPCServer:
             asyncio.get_running_loop().call_soon(self._flush_push_batch, client_id)
 
     def _flush_push_batch(self, client_id: bytes):
+        """Drain pending stream outputs for a client and send them as a single
+        batch."""
         self._push_batch_scheduled.discard(client_id)
         if client_id in self._pending_sends:
             # Leave the mailboxes live for coalescing until the retry succeeds.
@@ -543,6 +585,8 @@ class AsyncRPCServer:
             self.send_multipart(client_id, {'_push_batch': items})
 
     def _publish_stream_output(self, stream_id: int, stream: _ServerStream, result: Any):
+        """Publish a newly produced output item into a stream mailbox and
+        trigger push."""
         gather = self._engine_output_gather
         engine_output = isinstance(result, EngineOutput)
         if stream.pending and not (engine_output and isinstance(stream.output, EngineOutput)):
@@ -571,6 +615,8 @@ class AsyncRPCServer:
         stream.publish(result)
 
     def _send_stream_start(self, stream_id: int, stream: _ServerStream):
+        """Send the initial stream handshake reply acknowledging stream
+        creation."""
         if stream.response_sent or stream_id not in self.stream_output:
             return
         stream.response_sent = True
@@ -640,6 +686,8 @@ class AsyncRPCServer:
         return poll_result
 
     def _finish_stream_poll(self, client_id: bytes, request_id: int, stream_id: int):
+        """Complete a legacy pull-mode stream poll request and send available
+        output."""
         result = self._drain_stream(stream_id)
         try:
             frame = _serialize_frame(dict(success=True, request_id=request_id, result=result))
@@ -691,6 +739,8 @@ class AsyncRPCServer:
         self._engine_output_gather.discard(stream_id)
 
     def _drop_client(self, client_id: bytes):
+        """Clean up pending sends, streams, and state for a disconnected
+        client."""
         self._overflowed_clients.discard(client_id)
         self._pending_sends.pop(client_id, None)
         self._pending_send_bytes.pop(client_id, None)
@@ -706,6 +756,8 @@ class AsyncRPCServer:
     def _check_disconnected_clients(self):
         # A ROUTER disconnect event has no routing id. Probe only clients
         # with live streams or a fatal notification awaiting disconnect.
+        """Detect stale or disconnected clients and reclaim their active
+        streams."""
         probe = _serialize_frame({'request_id': None})
         clients = {stream.owner[0] for stream in self.stream_output.values()}
         for client_id in clients | self._overflowed_clients:
@@ -791,7 +843,8 @@ class AsyncRPCServer:
                 self.call_method_default(client_id, method, request)
 
     async def _receive_batch(self) -> bool:
-        """Return whether the ROUTER may have more immediately readable requests."""
+        """Return whether the ROUTER may have more immediately readable
+        requests."""
         for _ in range(64):
             try:
                 multipart = self.socket.recv_multipart(zmq.NOBLOCK)
@@ -814,6 +867,8 @@ class AsyncRPCServer:
             saw_disconnect = True
 
     async def run(self):
+        """Run the main asynchronous ZMQ event loop serving incoming RPC
+        requests."""
         logger.info('Starting AsyncRPCServer...')
         self.running = True
         poller = zmq.asyncio.Poller()
@@ -851,6 +906,7 @@ class AsyncRPCServer:
             self.context.term()
 
     def stop(self):
+        """Stop the RPC server loop and close all active stream mailboxes."""
         self.running = False
         for stream_id, stream in list(self.stream_output.items()):
             stream._waiter = None
@@ -865,7 +921,8 @@ class AsyncRPCServer:
 
 
 class AsyncRPCClient:
-
+    """Asynchronous ZMQ DEALER client supporting unary calls and push-stream
+    RPCs."""
     _request_ids = count(1)
     _sockets_closed = True
 
@@ -947,6 +1004,7 @@ class AsyncRPCClient:
             logger.exception(f'ZMQ MP set reply future failed: request_id={request_id}, error={e}.')
 
     def _set_reply(self, reply: dict):
+        """Resolve the pending future associated with an incoming RPC reply."""
         if '_client_fatal' in reply:
             self._mark_server_dead(reply['_client_fatal'])
             return
@@ -986,6 +1044,7 @@ class AsyncRPCClient:
             self._listen_task.add_done_callback(_task_callback)
 
     def call(self, method, *args, **kwargs):
+        """Execute a synchronous blocking RPC call against the server."""
         self._check_server_alive()
         request_id = next(self._request_ids)
         logger.debug(f'call method: {method}, request_id: {request_id}')
@@ -1009,6 +1068,8 @@ class AsyncRPCClient:
 
     async def _async_call_impl(self, method, streaming, *args, _streaming_startup_notify_kwarg: str | None = None,
                                _request_id: int | None = None, _push_stream: bool = False, **kwargs):
+        """Send an asynchronous unary or streaming RPC request and await its
+        result."""
         self._check_server_alive()
         self._try_start_listen()
         request_id = _request_id if _request_id is not None else next(self._request_ids)
@@ -1065,6 +1126,7 @@ class AsyncRPCClient:
         return await self._async_call_impl(method, False, *args, **kwargs)
 
     def _schedule_stream_drop(self, request_id: int, stream_id: int | None = None):
+        """Notify the server to cancel and clean up a dropped client stream."""
         async def drop():
             try:
                 if stream_id is None:
@@ -1085,7 +1147,8 @@ class AsyncRPCClient:
                                 streaming_startup_notify_kwarg: str | None = None,
                                 push_stream: bool | None = None,
                                 **kwargs):
-        """Stream replies by default, or explicitly poll with push_stream=False."""
+        """Stream replies by default, or explicitly poll with
+        push_stream=False."""
         if push_stream is None:
             push_stream = self.push_stream
         request_id = next(self._request_ids)
@@ -1145,6 +1208,8 @@ class AsyncRPCClient:
                 self._schedule_stream_drop(request_id, stream_id)
 
     async def listen(self):
+        """Run the client receive loop draining replies and push-stream
+        batches."""
         self._listen_task = asyncio.current_task()
         self.running = True
         try:

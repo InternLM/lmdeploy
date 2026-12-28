@@ -6,10 +6,9 @@ import json
 from abc import abstractmethod
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from mmengine import Registry
-
 from lmdeploy.serve.openai.protocol import DeltaMessage, ToolChoice
 from lmdeploy.utils import get_logger
+from mmengine import Registry
 
 from .token_id_buffer import ControlSpan, LocatedText, ParseBuffer
 from .token_id_scanner import TokenIDProfile, TokenIDScanner, build_token_profile
@@ -17,10 +16,9 @@ from .token_id_scanner import TokenIDProfile, TokenIDScanner, build_token_profil
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-    from transformers import PreTrainedTokenizerBase
-
     from lmdeploy.messages import GenerationConfig
     from lmdeploy.serve.openai.protocol import ChatCompletionRequest, DeltaToolCall
+    from transformers import PreTrainedTokenizerBase
 
     from .reasoning_parser import ReasoningParser
     from .tool_parser import ToolParser
