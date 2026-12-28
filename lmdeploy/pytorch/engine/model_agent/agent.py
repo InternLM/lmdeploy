@@ -658,13 +658,16 @@ class BaseModelAgent:
                            decode_variants=variants,
                            draft=draft)
 
-    def _get_warmup_plan(self) -> _WarmupPlan | None:
-        """Agree on all EP steps before any rank can skip or start warmup."""
+    def _is_dflash2_ep8(self) -> bool:
         from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2, is_dflash2_ep8_topology
 
+        return (is_dflash2_ep8_topology(self.dist_config) and self.spec_agent.method == 'dflash'
+                and is_dflash2(self.spec_agent.model_config.hf_config))
+
+    def _get_warmup_plan(self) -> _WarmupPlan | None:
+        """Agree on all EP steps before any rank can skip or start warmup."""
         cfg = self.dist_config
-        if not (is_dflash2_ep8_topology(cfg) and self.spec_agent.method == 'dflash'
-                and is_dflash2(self.spec_agent.model_config.hf_config)):
+        if not self._is_dflash2_ep8():
             return None if _envs.skip_warmup else self._build_warmup_plan(include_draft=False)
 
         # Independent DP frontends can disagree. Even a skipped rank or a
@@ -1831,9 +1834,29 @@ class BaseModelAgent:
         self.patched_model = patched_model
         self.build_model_ctx = build_model_ctx
 
+    def _check_dflash2_build(self) -> None:
+        """Agree before MegaMoE allocates symmetric EP workspaces."""
+        # Ray synchronizes the calibrated budget after model construction.
+        # At construction the backend, initial capacities and even the number
+        # of allocations must already agree. Include ranks without PCG.
+        cache = self.cache_config
+        backend = self.backend_config.moe_backend
+        local = dict(dp=self.dist_config.dp,
+                     moe_backend=backend,
+                     max_batches=cache.max_batches,
+                     num_spec_tokens=self.spec_agent.num_spec_tokens,
+                     piecewise=cache.dflash2_piecewise,
+                     prefill_capacity=cache.max_prefill_token_num if backend == 'deepgemm_mega_moe' else None)
+        configs = [None] * self.dist_config.world_size
+        dist.all_gather_object(configs, local, group=self.dist_ctx.cpu_group)
+        if any(peer != local for peer in configs):
+            raise RuntimeError(f'DFlash2 EP ranks require identical model build settings. Settings by rank: {configs}')
+
     def build_model(self):
         """Build model api."""
         with self.all_context():
+            if self._is_dflash2_ep8():
+                self._check_dflash2_build()
             self._build_model()
             self.spec_agent.build_model(self.misc_config.empty_init,
                                         self.patched_model,

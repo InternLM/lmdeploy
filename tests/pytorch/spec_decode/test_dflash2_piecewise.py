@@ -738,3 +738,44 @@ def test_cuda_replay_rebinds_outputs_and_releases_metadata():
         assert torch.equal(output['hidden_states'], ids + 2 * step + 2)
         assert torch.equal(output['aux_hidden_states'], ids + 2 * step + 3)
         assert torch.equal(output['target_inputs_embeds'], ids + step + 3)
+
+
+@pytest.mark.parametrize('peer', [
+    dict(moe_backend='default'),
+    dict(max_batches=8),
+    dict(num_spec_tokens=3),
+    dict(prefill_capacity=4096),
+    dict(piecewise=False),
+    {},
+])
+def test_check_dflash2_before_workspace_allocation(monkeypatch, peer):
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+
+    agent = object.__new__(BaseModelAgent)
+    agent.dist_config = _dist(8)
+    agent.dist_ctx = SimpleNamespace(cpu_group=object())
+    agent.cache_config = _cache()
+    agent.cache_config.max_prefill_token_num = 8192
+    agent.cache_config.dflash2_piecewise = True
+    agent.backend_config = BackendConfig(moe_backend='deepgemm_mega_moe')
+    agent.misc_config = SimpleNamespace(empty_init=False)
+    agent.memdecode_agent = agent.build_model_ctx = agent.patched_model = None
+    agent.all_context = nullcontext
+    events = []
+    agent.spec_agent = SimpleNamespace(
+        method='dflash', num_spec_tokens=7,
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=['DFlash2DraftModel'])),
+        build_model=lambda *a, **kw: events.append('draft'))
+    agent._build_model = lambda: events.append('target')
+
+    def gather(configs, local, group):
+        assert group is agent.dist_ctx.cpu_group and len(configs) == 8
+        assert local['prefill_capacity'] == 8192 and local['max_batches'] == 16
+        events.append('agreement')
+        configs[:] = [local] * 7 + [dict(local, **peer)]
+
+    monkeypatch.setattr(torch.distributed, 'all_gather_object', gather)
+    monkeypatch.setattr(envs, 'skip_warmup', True)
+    with pytest.raises(RuntimeError, match='identical model build settings') if peer else nullcontext():
+        agent.build_model()
+    assert events == (['agreement'] if peer else ['agreement', 'target', 'draft'])
