@@ -2422,28 +2422,38 @@ class BaseModelAgent:
 
         with self.all_context():
             local_error = None
+            local_exc: Exception | None = None
+            multi_rank_finish = request.finished and self.dist_config.world_size > 1
             try:
                 _apply_bucket()
             except Exception as e:
-                if not (request.finished and self._rl_store_versioning_enabled() and self.dist_config.world_size > 1):
+                if not multi_rank_finish:
                     raise
-                # Peers may already be waiting to commit. Vote even if this rank
-                # failed before loading a tensor (e.g. malformed per-rank IPC).
+                # Synchronize finalization status across ranks before any collective
+                # graph reset (e.g. DeepEP barrier) or RL Store version vote.
+                local_exc = e
                 local_error = f'{type(e).__name__}: {e}'
             if request.finished:
-                all_ok = local_error is None
-                if self._rl_store_versioning_enabled() and self.dist_config.world_size > 1:
-                    errors = [local_error] * self.dist_config.world_size
-                    dist.all_gather_object(errors, local_error, group=self.dist_ctx.cpu_group)
-                    all_ok = all(err is None for err in errors)
-                if all_ok:
+                peer_errors: list[tuple[int, str]] = []
+                if multi_rank_finish:
+                    vote = (request.weight_version, local_error)
+                    votes = [vote] * self.dist_config.world_size
+                    dist.all_gather_object(votes, vote, group=self.dist_ctx.cpu_group)
+                    peer_errors = [(rank, err) for rank, (_, err) in enumerate(votes) if err is not None]
+                if local_error is None and not peer_errors:
                     try:
                         self._refresh_updated_graphs()
                     except Exception as e:
-                        if not (self._rl_store_versioning_enabled() and self.dist_config.world_size > 1):
+                        if not (multi_rank_finish and self._rl_store_versioning_enabled()):
                             raise
                         local_error = f'{type(e).__name__}: {e}'
-                self._advance_rl_store_weight_version(version=request.weight_version, local_error=local_error)
+                if self._rl_store_versioning_enabled():
+                    self._advance_rl_store_weight_version(version=request.weight_version, local_error=local_error)
+                elif local_exc is not None:
+                    raise local_exc
+                elif peer_errors:
+                    rank, err = peer_errors[0]
+                    raise RuntimeError(f'Weight update failed on rank {rank}: {err}')
 
     def init_weights_update_group(self, request: InitWeightsUpdateGroupRequest):
         """Create a NCCL process group with an external trainer for the

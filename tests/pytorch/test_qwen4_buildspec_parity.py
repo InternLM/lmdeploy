@@ -991,6 +991,7 @@ def test_update_params_refreshes_graphs_and_non_cuda_rejects_indexed_gdn(monkeyp
 
     agent = object.__new__(BaseModelAgent)
     agent.all_context = lambda: _DummyCtx()
+    agent.dist_config = SimpleNamespace(world_size=1)
     agent.patched_model = SimpleNamespace(get_model=lambda: SimpleNamespace(load_weights=lambda w: list(w)))
     agent.spec_agent = SimpleNamespace(get_model=lambda: None)
     agent._update_params_ipc_event = None
@@ -1009,24 +1010,30 @@ def test_update_params_refreshes_graphs_and_non_cuda_rejects_indexed_gdn(monkeyp
     agent.update_params(req)
     assert len(post_loaded) == 1 and refreshed == [True]
 
-    # Multi-rank asymmetric failure: rank 0 succeeds _apply_bucket() while rank 1 reports an error.
-    # Rank 0 must skip _refresh_updated_graphs() (avoiding DeepEP barrier deadlock) and vote the error.
-    refreshed.clear()
-    voted_errors = []
+    # Multi-rank asymmetric failure (both RL Store enabled and disabled): rank 0 succeeds _apply_bucket()
+    # while rank 1 reports an error. Rank 0 must skip _refresh_updated_graphs() (avoiding DeepEP barrier deadlock).
     agent.dist_config = SimpleNamespace(world_size=2)
     agent.dist_ctx = SimpleNamespace(rank=0, cpu_group=object())
-    agent._rl_store_versioning_enabled = lambda: True
 
     def _fake_all_gather(output, val, group=None):
         output[0] = val
-        output[1] = 'ValueError: malformed peer ipc'
-
-    def _fake_advance(**kw):
-        voted_errors.append(kw['local_error'])
-        raise RuntimeError('RL Store weight update failed on rank 1: ValueError: malformed peer ipc')
+        output[1] = (None, 'ValueError: malformed peer ipc')
 
     monkeypatch.setattr(agent_mod.dist, 'all_gather_object', _fake_all_gather)
-    agent._advance_rl_store_weight_version = _fake_advance
-    with pytest.raises(RuntimeError, match='rank 1'):
-        agent.update_params(req)
-    assert refreshed == [] and voted_errors == [None]
+    for rl_enabled in (True, False):
+        refreshed.clear()
+        voted_errors = []
+        agent._rl_store_versioning_enabled = lambda enabled=rl_enabled: enabled
+
+        def _fake_advance(**kw):
+            voted_errors.append(kw['local_error'])
+            raise RuntimeError('RL Store weight update failed on rank 1: ValueError: malformed peer ipc')
+
+        agent._advance_rl_store_weight_version = _fake_advance
+        with pytest.raises(RuntimeError, match='rank 1'):
+            agent.update_params(req)
+        assert refreshed == []
+        if rl_enabled:
+            assert voted_errors == [None]
+        else:
+            assert voted_errors == []
