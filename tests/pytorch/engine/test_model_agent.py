@@ -3402,7 +3402,7 @@ def _exercise_finalize_failure_skips_collective_graph_reset(rank, rendezvous):
         agent = BaseModelAgent.__new__(BaseModelAgent)
         agent.cache_config = SimpleNamespace(kv_transfer_config=transfer)
         agent.kv_connector = None
-        agent.dist_config = SimpleNamespace(world_size=2)
+        agent.dist_config = SimpleNamespace(world_size=2, dp=1)
         agent.dist_ctx = SimpleNamespace(rank=rank, cpu_group=dist.group.WORLD, tp_group=SimpleNamespace(rank=rank))
         agent.all_context = nullcontext
         agent.state = SimpleNamespace(is_sleeping=True)
@@ -3440,6 +3440,7 @@ def _exercise_finalize_failure_skips_collective_graph_reset(rank, rendezvous):
             assert reset_calls == 0
 
             # 2. update_params(finished=True)
+            agent._weight_update_dirty = False
             payload = base64.b64encode(pickle.dumps([])).decode()
             req = UpdateParamsRequest(serialized_named_tensors=payload, finished=True, weight_version='v2')
             with pytest.raises(RuntimeError, match='rank 1: RuntimeError: missing weights on rank 1'):
@@ -3508,7 +3509,7 @@ def _exercise_non_store_finalize_error_skips_collective_graph_reset(rank, rendez
         agent = BaseModelAgent.__new__(BaseModelAgent)
         agent.cache_config = SimpleNamespace(kv_transfer_config=None)
         agent.kv_connector = None
-        agent.dist_config = SimpleNamespace(world_size=2)
+        agent.dist_config = SimpleNamespace(world_size=2, dp=1)
         agent.dist_ctx = SimpleNamespace(rank=rank, cpu_group=dist.group.WORLD, tp_group=SimpleNamespace(rank=rank))
         agent.all_context = nullcontext
         agent.state = SimpleNamespace(is_sleeping=True)
@@ -3561,6 +3562,7 @@ def _exercise_non_store_finalize_error_skips_collective_graph_reset(rank, rendez
             assert reset_calls == 0 and aborts == 1
 
             # 2. update_params(finished=True) without Mooncake Store versioning.
+            agent._weight_update_dirty = False
             payload = base64.b64encode(pickle.dumps([])).decode()
             req = UpdateParamsRequest(serialized_named_tensors=payload, finished=True)
             with pytest.raises(RuntimeError, match='non-store finalize failure on rank 1'):
@@ -3661,7 +3663,7 @@ def _exercise_two_group_load_failure_before_tp_finalize(rank, rendezvous):
         agent = BaseModelAgent.__new__(BaseModelAgent)
         agent.cache_config = SimpleNamespace(kv_transfer_config=None)
         agent.kv_connector = None
-        agent.dist_config = SimpleNamespace(world_size=2)
+        agent.dist_config = SimpleNamespace(world_size=2, dp=1)
         agent.dist_ctx = SimpleNamespace(
             rank=rank,
             cpu_group=dist.group.WORLD,
@@ -3741,6 +3743,7 @@ def _exercise_two_group_load_failure_before_tp_finalize(rank, rendezvous):
             assert tp_finalizes == 0 and commits == 0 and aborts == 1
 
             # 3. update_weights_from_distributed(finished=True): rank 1 rejects; rank 0 must NOT enter tp_pg.
+            agent._weight_update_dirty = False
             dist_req = UpdateWeightsFromDistributedRequest(
                 names=[], shapes=[], dtypes=[], group_name='g', finished=True,
             )
@@ -3751,6 +3754,7 @@ def _exercise_two_group_load_failure_before_tp_finalize(rank, rendezvous):
             assert tp_finalizes == 0 and commits == 0
 
             # 4. Success paths for all 3 methods: both ranks run tp_pg finalize and call commit_weight_update().
+            agent._weight_update_dirty = False
             req_ok = UpdateParamsRequest(serialized_named_tensors=[good_payload, good_payload], finished=True)
             agent.update_params(req_ok)
             assert tp_finalizes == 1 and commits == 1
@@ -3794,7 +3798,7 @@ def _exercise_non_store_graph_refresh_failure_skips_commit(rank, rendezvous):
         agent = BaseModelAgent.__new__(BaseModelAgent)
         agent.cache_config = SimpleNamespace(kv_transfer_config=None)
         agent.kv_connector = None
-        agent.dist_config = SimpleNamespace(world_size=2)
+        agent.dist_config = SimpleNamespace(world_size=2, dp=1)
         agent.dist_ctx = SimpleNamespace(rank=rank, cpu_group=dist.group.WORLD, tp_group=SimpleNamespace(rank=rank))
         agent.all_context = nullcontext
         agent.state = SimpleNamespace(is_sleeping=True)

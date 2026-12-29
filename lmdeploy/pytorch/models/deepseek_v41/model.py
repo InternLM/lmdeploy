@@ -1195,11 +1195,17 @@ def _static_replay_meta(meta, inputs, bucket: _V41ReplayBucket | None):
     idx = ratio.index_score_meta
     if idx is not None:
         chunks = idx.chunk_schedule_metadata
+        idx_extra = (
+            dict(seq_block_offsets=inputs['block_offsets'], token_seq=inputs['ps_token_seq'])
+            if hasattr(idx, 'seq_block_offsets')
+            else {}
+        )
         idx = replace(idx, context_lens=inputs['r1_idx_context_lens'], topk_seqlens=inputs['r1_idx_topk_seqlens'],
                       block_offsets=inputs['r1_idx_block_offsets'],
                       schedule_metadata=inputs.get('r1_idx_schedule_metadata'),
                       chunk_schedule_metadata=([inputs[f'r1_idx_chunk_{i}'] for i in range(len(chunks))]
-                                               if chunks is not None else None))
+                                               if chunks is not None else None),
+                      **idx_extra)
     max_q, max_kv = meta.max_q_seqlen, meta.max_kv_seqlen
     sum_q, sum_kv = meta.sum_q_seqlen, meta.sum_kv_seqlen
     if bucket is not None:
@@ -3621,7 +3627,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
 
     def _get_target_aux_layers(self) -> tuple[int, ...]:
         """Return target layer indices whose hidden states are exported for
-        DSpark."""
+        draft models."""
         raw = getattr(self, 'target_aux_hidden_state_layers', ())
         return tuple(int(lid) for lid in raw) if raw else ()
 
@@ -4100,7 +4106,11 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         if self._swa_modes(context)[1] != 'compact':
             return None
 
-        configured = getattr(getattr(context, 'cache_config', None), 'decoder_swa_bounded_replay', None)
+        cache_cfg = getattr(context, 'cache_config', None)
+        if hasattr(cache_cfg, '_decoder_swa_replay_explicit'):
+            configured = bool(cache_cfg._decoder_swa_replay_explicit)
+        else:
+            configured = bool(getattr(cache_cfg, 'decoder_swa_bounded_replay', None))
         window_size = self.args.window_size
         max_q = int(v41_meta.max_q_seqlen or 0)
         bsz = int(v41_meta.q_seqlens.numel())
@@ -5773,10 +5783,15 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                 if not isinstance(idx_meta.schedule_metadata, torch.Tensor):
                     return None
                 sched_sig = (tuple(idx_meta.schedule_metadata.shape), str(idx_meta.schedule_metadata.dtype))
+            bo_shape = (
+                (int(idx_meta.topk_seqlens.numel()), int(idx_meta.num_block_cols))
+                if hasattr(idx_meta, 'num_block_cols')
+                else tuple(idx_meta.block_offsets.shape)
+            )
             idx_sig = (
                 tuple(idx_meta.context_lens.shape),
                 tuple(idx_meta.topk_seqlens.shape),
-                tuple(idx_meta.block_offsets.shape),
+                bo_shape,
                 sched_sig,
                 chunk_sig,
                 int(idx_meta.max_k_seqlen or 0),
@@ -5830,7 +5845,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         if cpu_pg is not None:
             vote = torch.tensor([1 if local_ok else 0], dtype=torch.int32, device='cpu')
             torch_dist.all_reduce(vote, op=torch_dist.ReduceOp.MIN, group=cpu_pg)
-            return bool(int(vote.item()) == 1)
+            return vote.item() == 1
         gpu_pg = getattr(attn_grp, 'gpu_group', None)
         if gpu_pg is None:
             return bool(local_ok)
@@ -5842,7 +5857,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                 use_cpu = False
         vote = torch.tensor([1 if local_ok else 0], dtype=torch.int32, device='cpu' if use_cpu else device)
         torch_dist.all_reduce(vote, op=torch_dist.ReduceOp.MIN, group=gpu_pg)
-        return bool(int(vote.item()) == 1)
+        return vote.item() == 1
 
     def _maybe_run_replay_tail_cudagraph(
         self,

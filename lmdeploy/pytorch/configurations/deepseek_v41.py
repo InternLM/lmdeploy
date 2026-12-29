@@ -132,7 +132,7 @@ def exact_swa_on_logprobs(cfg) -> bool:
 def _policy(cfg, force_exact):
     """Resolve and validate the SWA recovery policy respecting exact-mode
     flags."""
-    policy = _option(cfg, 'swa_recovery_policy', 'hot_swa_plus_bounded_replay')
+    policy = _option(cfg, 'swa_recovery_policy', 'exact')
     if policy not in ('hot_swa_plus_bounded_replay', 'always_bounded_replay', 'exact'):
         raise ValueError(f'Invalid swa_recovery_policy={policy!r}.')
     override = envs.env_to_bool('LMDEPLOY_V41_ALLOW_APPROX_REPLAY_IN_EXACT', envs.v41_allow_approx_replay_in_exact)
@@ -164,6 +164,13 @@ def update_cache_config(cache_config, *, state_specs=None, force_exact=False, ho
     cfg.swa_alignment = V41_SWA_ALIGNMENT
     cfg.swa_allow_approx_in_exact = override
     cfg.swa_recovery_policy = policy
+    defaulted_decoder = getattr(cfg, '_decoder_swa_replay_defaulted', None)
+    if defaulted_decoder is not None and getattr(cfg, 'decoder_swa_bounded_replay', None) == defaulted_decoder:
+        cfg._decoder_swa_replay_explicit = (
+            os.getenv('LMDEPLOY_V41_DECODER_SWA_BOUNDED_REPLAY', envs.v41_decoder_swa_bounded_replay) is not None
+        )
+    else:
+        cfg._decoder_swa_replay_explicit = _option(cfg, 'decoder_swa_bounded_replay', None) is not None
     for side in ('encoder', 'decoder'):
         name = side + '_swa_bounded_replay'
         default = 'off' if exact else 'compact'
@@ -172,7 +179,10 @@ def update_cache_config(cache_config, *, state_specs=None, force_exact=False, ho
         mode = _option(cfg, name, default)
         if mode not in ('off', 'mask', 'compact'):
             raise ValueError(f'Invalid {name}={mode!r}.')
-        setattr(cfg, name, 'off' if exact else mode)
+        resolved = 'off' if exact else mode
+        setattr(cfg, name, resolved)
+        if side == 'decoder':
+            cfg._decoder_swa_replay_defaulted = None if cfg._decoder_swa_replay_explicit else resolved
 
     backend = _option(cfg, 'hot_swa_pool_backend', 'host')
     if backend not in ('host', 'hbm'):

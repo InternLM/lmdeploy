@@ -185,6 +185,16 @@ def _is_power_of_two(n: int) -> bool:
     return n > 0 and (n & (n - 1)) == 0
 
 
+def _score_meta_num_block_cols(score_meta) -> int:
+    """Return the page-table column count without expanding lazy prefill
+    tables."""
+    num_cols = getattr(score_meta, 'num_block_cols', None)
+    if num_cols is not None:
+        return int(num_cols)
+    bo = getattr(score_meta, 'block_offsets', None)
+    return 0 if bo is None else int(bo.size(1))
+
+
 @triton.jit(do_not_specialize=['width', 'stride_o_r'])
 def _fill_prefix_topk_kernel(
     topk_seqlens_ptr,
@@ -693,7 +703,7 @@ class V41IndexerRunner:
                 or device.type != 'cuda' or torch.cuda.is_current_stream_capturing()):
             return None
         score = meta.get_ratio_meta(self.compress_ratio).index_score_meta
-        if (score is None or not score.max_k_seqlen or not score.block_offsets.size(1)
+        if (score is None or not score.max_k_seqlen or not _score_meta_num_block_cols(score)
                 or score.max_k_seqlen <= self.index_topk):
             return None
         if candidate_blocks is not None and not candidate_blocks.size(-1):
@@ -799,7 +809,7 @@ class V41IndexerRunner:
         else:
             cand_2d = None
 
-        if (total_tokens == 0 or max_k_seqlen == 0 or score_meta.block_offsets.size(1) == 0
+        if (total_tokens == 0 or max_k_seqlen == 0 or _score_meta_num_block_cols(score_meta) == 0
                 or (cand_2d is not None and cand_2d.size(1) == 0)):
             out_idx = torch.full((total_tokens, self.index_topk), -1, dtype=torch.int32, device=device)
             out_len = torch.zeros((total_tokens, ), dtype=torch.int32, device=device)
@@ -840,7 +850,6 @@ class V41IndexerRunner:
         weights_2d = weights.reshape(q_3d.size(0), num_heads)
         entries_per_block = index_k_cache.size(1)
         context_lens_2d = score_meta.context_lens
-        page_table = score_meta.block_offsets
         wgmma_ok = sm90_wgmma_mqa_supported(device, head_dim, num_heads)
 
         cached_ones = (meta.decode_ones
@@ -883,11 +892,19 @@ class V41IndexerRunner:
         # Candidate-only Hopper FP8 WGMMA fast path (bypasses full deep_gemm + gather).
         # Uses strictly host-side Python ints (zero CUDA syncs in decode).
         if use_cand_mqa:
+            has_lazy_pt = (
+                getattr(score_meta, '_block_offsets', None) is None
+                and getattr(score_meta, 'seq_block_offsets', None) is not None
+                and getattr(score_meta, 'token_seq', None) is not None
+            )
             if tp_world > 1 and tp_group is not None:
                 padded_local = (total_tokens + tp_world - 1) // tp_world
                 q_loc = q_fp8_3d
                 w_loc = q_scale_weighted
-                pt_loc = page_table[tp_rank::tp_world].contiguous()
+                if has_lazy_pt:
+                    pt_loc = score_meta.seq_block_offsets.index_select(0, score_meta.token_seq[tp_rank::tp_world])
+                else:
+                    pt_loc = score_meta.block_offsets[tp_rank::tp_world].contiguous()
                 cb_loc = cand_2d[tp_rank::tp_world].contiguous()
                 sl_loc = topk_seqlens[tp_rank::tp_world].contiguous()
                 n_loc = q_loc.size(0)
@@ -913,6 +930,7 @@ class V41IndexerRunner:
 
             cand_chunk = max(1, min(total_tokens, self.max_score_bytes // (cand_width * 4)))
             if cand_chunk >= total_tokens:
+                page_table = score_meta.block_offsets
                 cand_scores, cand_pos = candidate_fp8_paged_mqa_logits(
                     q_fp8_3d, q_scale_weighted, index_k_cache, page_table, cand_2d, topk_seqlens,
                     candidate_block_size=self.candidate_block_size, is_decoding=meta.is_decoding,
@@ -923,14 +941,20 @@ class V41IndexerRunner:
                     cand_scores, cand_pos, self.index_topk, ones_q, deterministic=self.deterministic)
                 return V4IndexerOutput(indices_in_kvcache=topk_idx, topk_length=topk_len), None
 
+            page_table = None if has_lazy_pt else score_meta.block_offsets
             out_idx = torch.empty((total_tokens, self.index_topk), dtype=torch.int32, device=device)
             out_len = torch.empty((total_tokens, ), dtype=torch.int32, device=device)
             base_ones = torch.ones((cand_chunk, ), dtype=torch.int32, device=device)
             for start in range(0, total_tokens, cand_chunk):
                 end = min(start + cand_chunk, total_tokens)
+                pt_c = (
+                    score_meta.seq_block_offsets.index_select(0, score_meta.token_seq[start:end])
+                    if has_lazy_pt
+                    else page_table[start:end]
+                )
                 cand_scores, cand_pos = candidate_fp8_paged_mqa_logits(
                     q_fp8_3d[start:end], q_scale_weighted[start:end], index_k_cache,
-                    page_table[start:end], cand_2d[start:end], topk_seqlens[start:end],
+                    pt_c, cand_2d[start:end], topk_seqlens[start:end],
                     candidate_block_size=self.candidate_block_size, is_decoding=meta.is_decoding,
                     max_k_seqlen=max_k_seqlen)
                 idx_c, len_c = _topk_from_gathered_candidates(
@@ -1065,6 +1089,7 @@ class V41IndexerRunner:
                 return V4IndexerOutput(indices_in_kvcache=out_idx, topk_length=out_len), out_cand
             return V4IndexerOutput(indices_in_kvcache=loc_idx, topk_length=loc_len), loc_cand
 
+        page_table = score_meta.block_offsets
         use_deep_gemm = deep_gemm_paged_mqa_supported(device, entries_per_block, num_heads)
         use_r2_wgmma = (not use_deep_gemm) and entries_per_block == 32 and wgmma_ok
         if not use_deep_gemm and not use_r2_wgmma:

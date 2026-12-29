@@ -15,20 +15,24 @@ import torch
 import torch.distributed as dist
 
 from lmdeploy.pytorch.backends.cuda.moe.v41_mega_moe_fp4 import Sm90V41FP4MegaMoE
+from lmdeploy.pytorch.engine.engine import Engine
 from lmdeploy.pytorch.engine.executor.ray_executor import RayExecutor
 from lmdeploy.pytorch.engine.logits_process import SamplingInputs, _process_bad_words_
 from lmdeploy.pytorch.engine.model_agent import agent as agent_module
+from lmdeploy.pytorch.engine.request import RequestManager, RequestType
 from lmdeploy.pytorch.engine.weight_update import WeightUpdateRejected
 from lmdeploy.pytorch.model_inputs import ModelInputs, StepContextManager
 from lmdeploy.pytorch.models.deepseek_v41.model import DeepseekV41ForCausalLM, V41GroupedWoA, _plain_head_dtype
 from lmdeploy.pytorch.models.patch import build_model_context
 from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
 from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
+from lmdeploy.pytorch.utils import forbid_cuda_sync
 from lmdeploy.serve.openai.protocol import (
     DestroyWeightsUpdateGroupRequest,
     InitWeightsUpdateGroupRequest,
     UpdateParamsRequest,
     UpdateWeightsFromDistributedRequest,
+    UpdateWeightsFromIPCRequest,
 )
 from lmdeploy.utils import FlattenedTensorBucket
 from tests.pytorch.engine.test_model_agent import TestModelAgentWakeup as _Wakeup
@@ -863,3 +867,242 @@ def test_second_rejected_zero_write_update_preserves_pending_offloaded_restore(
         assert not agent._rl_store_needs_commit
     agent.build_cache_engine.assert_called_once()
     agent.warmup.assert_called_once()
+
+
+def _engine_with_agent(agent):
+    """Build a minimal Engine wired to a local BaseModelAgent for state-machine
+    tests."""
+    scheduler = _scheduler()
+    engine = Engine.__new__(Engine)
+    engine.scheduler = scheduler
+    engine.cache_config = scheduler.cache_config
+    engine._sleeping_tags = set()
+    engine.req_manager = RequestManager()
+    engine._engine_loop = None
+    engine.engine_conn = Mock()
+    engine.dist_config = SimpleNamespace(dp=1)
+    engine.executor = SimpleNamespace(
+        model_agent=agent,
+        update_params=agent.update_params,
+        update_weights_from_distributed=agent.update_weights_from_distributed,
+        update_weights_from_ipc=agent.update_weights_from_ipc,
+        destroy_weights_update_group=agent.destroy_weights_update_group,
+        wakeup=agent.wakeup,
+        cache_config=scheduler.cache_config,
+    )
+    return engine
+
+
+def test_plain_model_dirty_weight_state_rejects_empty_final_markers(monkeypatch):
+    """Gap 1: plain models without begin_weight_update or _weights_materialized
+    must stay dirty after a failed partial update and reject empty final
+    markers until a non-empty reload commits cleanly."""
+
+    class _PlainModel(torch.nn.Module):
+
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(2))
+            self.fail_load = False
+
+        def load_weights(self, weights):
+            for _name, tensor in weights:
+                self.weight.data.copy_(tensor)
+                if self.fail_load:
+                    raise RuntimeError('partial plain-model write failed')
+
+    model = _PlainModel()
+    assert not hasattr(model, 'begin_weight_update')
+    assert not hasattr(model, '_weights_materialized')
+
+    agent = _agent()
+    agent._weight_update_dirty = False
+    agent.patched_model = SimpleNamespace(get_model=lambda: model)
+    agent._model_update_group = {'g1': object()}
+    agent._checkpoint_engine_zmq_ctx = object()
+    engine = _engine_with_agent(agent)
+
+    monkeypatch.setattr(agent_module, 'process_weights_after_loading', Mock())
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 'cpu')
+    monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda _: SimpleNamespace(uuid='0'))
+    monkeypatch.setattr(torch.cuda, 'synchronize', Mock())
+    monkeypatch.setattr(torch.cuda, 'empty_cache', Mock())
+
+    # 1. Partial mutated update fails -> both agent and engine become dirty and inference stays blocked.
+    model.fail_load = True
+    with pytest.raises(RuntimeError, match='partial plain-model write failed'):
+        engine.update_params(_params(agent, [('weight', torch.ones(2))], True))
+    model.fail_load = False
+    assert agent._weight_update_dirty is True
+    assert agent.has_dirty_weight_update() is True
+    assert engine._weight_update_state == 'dirty'
+    assert engine.req_manager.is_request_blocked(RequestType.ADD_MESSAGE)
+
+    # 2. Single-step empty encoded update_params(finished=True) is rejected and keeps engine dirty.
+    with pytest.raises(RuntimeError, match='full reload before a final marker'):
+        engine.update_params(_params(agent, [], True))
+    assert agent._weight_update_dirty is True
+    assert engine._weight_update_state == 'dirty'
+    assert engine.req_manager.is_request_blocked(RequestType.ADD_MESSAGE)
+
+    # 3. Two-step empty finished=False followed by empty finished=True is also rejected and restores dirty.
+    engine.update_params(_params(agent, [], False))
+    with pytest.raises(RuntimeError, match='full reload before a final marker'):
+        engine.update_params(_params(agent, [], True))
+    assert agent._weight_update_dirty is True
+    assert engine._weight_update_state == 'dirty'
+
+    # 4. Direct empty distributed finished=True and empty IPC transfer are also rejected while dirty.
+    monkeypatch.setattr(agent, '_receive_trainer_bucket', lambda _pg, _tensors, _bucket: [])
+    res_dist = agent.update_weights_from_distributed(_dist_request([], group_name='g1', finished=True))
+    assert isinstance(res_dist, WeightUpdateRejected) and res_dist[0] is False
+    assert 'full reload before a final marker' in res_dist[1]
+    assert agent._weight_update_dirty is True
+
+    empty_ipc_worker = SimpleNamespace(
+        update_weights_from_ipc=lambda _ctx, _h, *, device_id, run, post_hook: post_hook() if post_hook else None
+    )
+    with patch.object(agent_module.importlib, 'import_module', return_value=empty_ipc_worker):
+        res_ipc = agent.update_weights_from_ipc(UpdateWeightsFromIPCRequest(zmq_handles={'GPU-0': 'ipc://x'}))
+    assert isinstance(res_ipc, WeightUpdateRejected) and res_ipc[0] is False
+    assert 'full reload before a final marker' in res_ipc[1]
+    assert agent._weight_update_dirty is True
+
+    # 5. A real non-empty reload (including multi-bucket finished=False -> empty finished=True) commits cleanly.
+    engine.update_params(_params(agent, [('weight', torch.full((2,), 3.0))], False))
+    assert agent._weight_update_dirty is True
+    engine.update_params(_params(agent, [], True))
+    assert agent._weight_update_dirty is False
+    assert not agent.has_dirty_weight_update()
+    assert engine._weight_update_state == 'ready'
+    assert not engine.req_manager.is_request_blocked(RequestType.ADD_MESSAGE)
+    assert torch.equal(model.weight, torch.full((2,), 3.0))
+
+    # 6. Offloaded restore failure in wakeup marks plain model dirty again and blocks empty recovery.
+    agent._weights_offloaded = True
+    engine.update_params(_params(agent, [('weight', torch.full((2,), 5.0))], True))
+    assert agent._pending_offloaded_restore is True
+    assert agent._weight_update_dirty is False
+    monkeypatch.setattr(model, 'to', Mock(side_effect=RuntimeError('restore boom')))
+    with pytest.raises(RuntimeError, match='restore boom'):
+        agent.wakeup(['weights'])
+    assert agent._weight_update_dirty is True
+    with pytest.raises(RuntimeError, match='full reload before a final marker'):
+        agent.update_params(_params(agent, [], True))
+
+
+def test_destroy_weights_update_group_releases_interrupted_ownership(monkeypatch):
+    """Gap 2: destroying a group after finished=False must abort mutated weights,
+    release Engine's ('updating', ('distributed', group)) ownership into 'dirty'
+    (or restore 'ready' on zero-write), and allow clean recovery via another
+    source."""
+    model, tensors = _tiny_v41_model(quantized=True)
+    agent = _agent()
+    agent._weight_update_dirty = False
+    agent.patched_model = SimpleNamespace(get_model=lambda: model)
+    agent._model_update_group = {'g1': object(), 'g_other': object(), 'g2': object()}
+    engine = _engine_with_agent(agent)
+
+    destroyed_pgs = []
+    monkeypatch.setattr(dist, 'destroy_process_group', lambda pg: destroyed_pgs.append(pg))
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 'cpu')
+    monkeypatch.setattr(torch.cuda, 'synchronize', Mock())
+    monkeypatch.setattr(torch.cuda, 'empty_cache', Mock())
+
+    def _run_dist(group_name, weights, *, finished):
+        monkeypatch.setattr(
+            agent, '_receive_trainer_bucket', lambda _pg, _tensors, _bucket, w=weights: list(w)
+        )
+        return asyncio.run(
+            engine.update_weights_from_distributed(
+                _dist_request(weights, group_name=group_name, finished=finished)
+            )
+        )
+
+    # 1. Mutated finished=False on g1 puts Engine in ('updating', ('distributed', 'g1')).
+    ok, _ = _run_dist('g1', [('norm.weight', tensors['norm.weight'])], finished=False)
+    assert ok is True
+    assert engine._weight_update_state == 'updating'
+    assert engine._weight_update_owner == ('distributed', 'g1')
+    assert agent._pending_weight_group == 'g1'
+    assert agent._pending_weight_group_mutated is True
+    assert engine.req_manager.is_request_blocked(RequestType.ADD_MESSAGE)
+
+    # Another source is blocked while g1 owns the unfinished update.
+    ok_other, msg_other = _run_dist('g2', [('norm.weight', tensors['norm.weight'])], finished=True)
+    assert ok_other is False and 'Another source owns' in msg_other
+
+    # Destroying an unrelated group leaves g1 ownership intact.
+    ok_unrelated, _ = asyncio.run(
+        engine.destroy_weights_update_group(DestroyWeightsUpdateGroupRequest(group_name='g_other'))
+    )
+    assert ok_unrelated is True
+    assert engine._weight_update_state == 'updating'
+    assert engine._weight_update_owner == ('distributed', 'g1')
+
+    # 2. Destroying g1 aborts model, marks dirty, and releases Engine ownership into ('dirty', None).
+    ok_destroy, _ = asyncio.run(
+        engine.destroy_weights_update_group(DestroyWeightsUpdateGroupRequest(group_name='g1'))
+    )
+    assert ok_destroy is True
+    assert agent._pending_weight_group is None
+    assert agent._weight_update_dirty is True
+    assert model._in_online_weight_update is False
+    assert model._online_update_aborted is True
+    assert engine._weight_update_state == 'dirty'
+    assert engine._weight_update_owner is None
+    assert engine.req_manager.is_request_blocked(RequestType.ADD_MESSAGE)
+
+    # Empty final marker on g2 is still blocked while dirty.
+    ok_empty, msg_empty = _run_dist('g2', [], finished=True)
+    assert ok_empty is False and 'full reload' in msg_empty
+    assert engine._weight_update_state == 'dirty'
+
+    # 3. Full reload via new group g2 is no longer stranded and recovers to 'ready'.
+    ok_recover, msg_recover = _run_dist('g2', list(tensors.items()), finished=True)
+    assert ok_recover is True, msg_recover
+    assert agent._weight_update_dirty is False
+    assert engine._weight_update_state == 'ready'
+    assert engine._weight_update_owner is None
+    assert not engine.req_manager.is_request_blocked(RequestType.ADD_MESSAGE)
+
+    # 4. Zero-write finished=False (unpaired wo_a.weight buffered without mutating parameters)
+    # destroyed on g3 closes model tx cleanly and restores Engine to 'ready' without poisoning.
+    agent._model_update_group['g3'] = object()
+    ok_zw, _ = _run_dist('g3', [('layers.0.attn.wo_a.weight', tensors['layers.0.attn.wo_a.weight'])], finished=False)
+    assert ok_zw is True
+    assert engine._weight_update_state == 'updating'
+    assert engine._weight_update_owner == ('distributed', 'g3')
+    assert agent._pending_weight_group == 'g3'
+    assert agent._pending_weight_group_mutated is False
+
+    res_zw = asyncio.run(
+        engine.destroy_weights_update_group(DestroyWeightsUpdateGroupRequest(group_name='g3'))
+    )
+    assert isinstance(res_zw, WeightUpdateRejected) and res_zw[0] is True
+    assert agent._pending_weight_group is None
+    assert agent._weight_update_dirty is False
+    assert model._in_online_weight_update is False
+    assert model._load_buffers == {}
+    assert model._online_update_aborted is False
+    assert engine._weight_update_state == 'ready'
+    assert not engine.req_manager.is_request_blocked(RequestType.ADD_MESSAGE)
+
+
+def test_forbid_cuda_sync_standalone_cpu_guard():
+    """Verify forbid_cuda_sync ported to PR #5532 guards simulated D2H and
+    scalar conversions on CPU."""
+    src = torch.ones(2, dtype=torch.float32)
+    dst = torch.empty(2, dtype=torch.float32)
+    scratch = torch.zeros(2, dtype=torch.float32)
+    with forbid_cuda_sync(guard_all_tensors=True, guarded_cpu_sources=(src,)):
+        # Ordinary CPU scratch copy is allowed.
+        dst.copy_(scratch)
+        # Simulated D2H copy from guarded_cpu_sources is forbidden.
+        with pytest.raises(RuntimeError, match='Forbidden CUDA host synchronization'):
+            dst.copy_(src)
+        # Implicit scalar sync is forbidden.
+        with pytest.raises(RuntimeError, match='Forbidden CUDA host synchronization'):
+            src[0].item()
+    # Guard cleanly restores after exit.
+    assert src[0].item() == 1.0

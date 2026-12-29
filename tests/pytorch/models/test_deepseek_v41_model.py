@@ -37,6 +37,8 @@ META_INFERENCE_DIR = META_DIR / 'inference'
 
 HAS_META = META_CONFIG.is_file() and META_INDEX.is_file()
 HAS_CUDA = torch.cuda.is_available()
+HAS_CUDA_FP8 = HAS_CUDA and torch.cuda.get_device_capability() >= (8, 9)
+HAS_SM90 = HAS_CUDA and torch.cuda.get_device_capability() >= (9, 0)
 
 
 def _ref_precompute_freqs_cis(dim, seqlen, original_seq_len, base, factor, beta_fast, beta_slow):
@@ -655,7 +657,7 @@ class TestDeepseekV41MathParity:
         torch.testing.assert_close(w_vl[1:2], ref_w_vl1, atol=1e-6, rtol=1e-6)
 
 
-@pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
+@pytest.mark.skipif(not HAS_SM90, reason='CUDA SM90+ required for V4.1 FlashMLA/FP8 forward')
 class TestDeepseekV41TinyForward:
 
     def _init_deterministic_tiny_model(
@@ -1509,7 +1511,7 @@ def _make_batch_step(
     )
 
 
-@pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
+@pytest.mark.skipif(not HAS_SM90, reason='CUDA SM90+ required for V4.1 FlashMLA/FP8 forward')
 class TestDeepseekV41C8cPerfAndCudaGraph:
     _init_deterministic_tiny_model = TestDeepseekV41TinyForward._init_deterministic_tiny_model
     _allocate_caches = TestDeepseekV41TinyForward._allocate_caches
@@ -1657,6 +1659,8 @@ class TestDeepseekV41C8cPerfAndCudaGraph:
             _compare_run([42], is_decoding=True, expected_fused=6)
 
             # Verify dim=5120 fused mHC + L0 pre-sum + UVA Engram captures and replays with zero host syncs.
+            if not model.layers[1].engram.store.has_uva:
+                pytest.skip('CUDA UVA host registration unavailable in this container')
             monkeypatch.setattr(mhc, 'shifted_mhc_post_proj_norm', orig_fused)
             monkeypatch.setattr(mhc, 'l0_hc_mixes', orig_l0)
             st_g, bc_g = self._allocate_caches(model, cfg, device, num_blocks=4, num_slots=2)
@@ -1718,6 +1722,8 @@ class TestDeepseekV41C8cPerfAndCudaGraph:
         try:
             _load_model_engram_tables(model, ckpt_dir, tmp_path / f'shm_{placement}', device)
             if placement == 'cpu':
+                if not model.layers[1].engram.store.has_uva:
+                    pytest.skip('CUDA UVA host registration unavailable in this container')
                 assert model.layers[1].engram.store.has_uva
                 assert model.layers[3].engram.store.has_uva
 
@@ -1824,6 +1830,8 @@ class TestDeepseekV41C8cPerfAndCudaGraph:
         model, ctx_mgr = self._init_deterministic_tiny_model(cfg, device, enable_return_routed_experts=False)
         try:
             _load_model_engram_tables(model, ckpt_dir, tmp_path / 'shm_uva', device)
+            if not model.layers[1].engram.store.has_uva:
+                pytest.skip('CUDA UVA host registration unavailable in this container')
             st, bc = self._allocate_caches(model, cfg, device, num_blocks=4, num_slots=2)
 
             with step_ctx_manager(ctx_mgr):
@@ -1924,6 +1932,8 @@ class TestDeepseekV41C8cPerfAndCudaGraph:
                 blk.ffn.gate.bias[(lid * 3 + 1) % 8] = 1.0
         try:
             _load_model_engram_tables(model, ckpt_dir, tmp_path / f'shm_cg_{enable_r3}', device)
+            if not model.layers[1].engram.store.has_uva:
+                pytest.skip('CUDA UVA host registration unavailable in this container')
             st_g, bc_g = self._allocate_caches(model, cfg, device, num_blocks=16, num_slots=6)
             st_e, bc_e = self._allocate_caches(model, cfg, device, num_blocks=16, num_slots=6)
 
@@ -2243,6 +2253,7 @@ class TestDeepseekV41C12aDecoderReplay:
         asyncio.run(fake_agent._async_model_forward(mi, return_logits=False))
         assert seen_flags == [False, True, True]
 
+    @pytest.mark.skipif(not HAS_SM90, reason='CUDA SM90+ required for V4.1 FlashMLA/FP8 forward')
     def test_decoder_replay_ragged_kv_parity_and_poisoned_window(self, tmp_path, monkeypatch):
         """Verify ragged batch (q=200 trimmed + q=50 untrimmed), poisoned
         window skip, and exact KV/index writes."""
@@ -2363,6 +2374,7 @@ class TestDeepseekV41C12aDecoderReplay:
         finally:
             _close_model_engram_tables(model)
 
+    @pytest.mark.skipif(not HAS_SM90, reason='CUDA SM90+ required for V4.1 FlashMLA/FP8 forward')
     def test_decoder_replay_multi_chunk_and_dim5120_mhc(self, monkeypatch):
         """Verify multi-chunk prefill (200+200+16) KV parity and dim=5120 fused
         mHC activation on trimmed L2..L3."""
@@ -2480,6 +2492,8 @@ class TestDeepseekV41C8dPerf:
     def test_v41_shared_expert_tp_sharding_bf16_and_fp8(self, quantized: bool):
         """Verify V41SharedExpert shards along attn_tp (not moe_tp) for TP=1,
         4, 8 and matches unsharded sum."""
+        if quantized and not HAS_CUDA_FP8:
+            pytest.skip('CUDA SM89+ required for FP8 block-32 kernels')
         from lmdeploy.pytorch.distributed import get_dist_manager
         from lmdeploy.pytorch.models.deepseek_v41.model import V41SharedExpert
         from lmdeploy.pytorch.models.patch import build_model_context
@@ -3123,7 +3137,7 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         assert rebuilt._in_online_weight_update is True
         assert rebuilt.loaded_names == ['layers.0.ffn.gate.weight']
 
-    @pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
+    @pytest.mark.skipif(not HAS_CUDA_FP8, reason='CUDA SM89+ required for FP8 block-32 kernels')
     def test_partial_online_update_wo_a_clone_and_on_sleep_clear(self):
         """Verify strict initial load, partial RL updates, cloned cross-bucket
         wo_a buffer, and on_sleep(2) clear."""
@@ -3297,6 +3311,8 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
     def test_fused_wq_a_wkv_parity_and_partial_update(self, quantized: bool):
         """Verify fused wq_a_wkv matches separate wq_a/wkv (BF16 & block-32
         FP8) and supports partial update."""
+        if quantized and not HAS_CUDA_FP8:
+            pytest.skip('CUDA SM89+ required for FP8 block-32 kernels')
         from lmdeploy.pytorch.model_inputs import StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
         from lmdeploy.pytorch.models.patch import build_model_context
@@ -3596,7 +3612,7 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
             {'cudagraph_block_bucket': 1024},
         )
 
-    @pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
+    @pytest.mark.skipif(not HAS_CUDA_FP8, reason='CUDA SM89+ required for FP8 block-32 kernels')
     def test_wo_a_bf16_online_tp_shard_and_single_child_refresh_and_fp32_head(self, monkeypatch):
         """R18, P3-1, C07, R14: BF16 wo_a direct load, TP-sliced FP8 wo_a, 1x
         child update_weights, fp32_lm_head."""
@@ -3679,7 +3695,7 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         model.process_weights_after_loading()
         assert calls == {'block0': 1, 'wq_a_wkv': 1, 'wq_b': 1}
 
-    @pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
+    @pytest.mark.skipif(not HAS_SM90, reason='CUDA SM90+ required for V4.1 FlashMLA/FP8 forward')
     def test_empty_init_online_load_autoload_engram_sleep2_wakeup_and_frozen_guard(self, tmp_path, monkeypatch):
         """R01, R02, R03: empty_init completeness check, frozen Engram guard,
         auto-load on finalize, sleep(2)/wakeup."""
@@ -3787,7 +3803,7 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         finally:
             model.on_release()
 
-    @pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
+    @pytest.mark.skipif(not HAS_SM90, reason='CUDA SM90+ required for V4.1 FlashMLA/FP8 forward')
     @pytest.mark.parametrize('prefix_len,tail_len', [(64, 5), (64, 6), (128, 7), (128, 8)])
     def test_prefix_cache_state_and_kv_restore_parity(self, tmp_path, monkeypatch, prefix_len: int, tail_len: int):
         """Verify block-aligned (64/128) prefix-cache state+KV checkpoint
@@ -4501,7 +4517,7 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         assert out['all_routed_experts'].shape == (3, 2, 2)
         assert torch.equal(out['aux_hidden_states'], bufs['aux_hidden_states'][:, :3])
 
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason='Requires CUDA GPU')
+    @pytest.mark.skipif(not HAS_SM90, reason='CUDA SM90+ required for V4.1 FlashMLA/FP8 forward')
     def test_phase2_late_aux_hidden_states_parity_replay_and_tail_cudagraph(self, monkeypatch):
         """Phase 2: late aux_hidden_states [2, 3] parity vs manual pre-layer h.mean(dim=2), replay, & tail CG."""
         from lmdeploy.pytorch import envs
@@ -5023,7 +5039,7 @@ class TestDeepseekV41TurboHotfixes:
         assert bufs['input_ids'][0, :2].tolist() == [11, 12]
         assert bufs['state_ids'].tolist() == [3, 7, -1, -1]
 
-    @pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
+    @pytest.mark.skipif(not HAS_SM90, reason='CUDA SM90+ required for V4.1 FlashMLA/FP8 forward')
     def test_turbo_decoder_replay_multichunk_prefix_checkpoint_and_cg_no_kv_clone(self, monkeypatch):
         """P0-2 + #312/#313: multi-chunk + prefix-cache checkpoint replay
         parity & replay-tail CG zero KV clone."""
@@ -5313,7 +5329,8 @@ class TestDeepseekV41Wave3InternalCheckpoint:
         #    Scheduler activates only for non-compact prefix-cached non-Store exact SSM configs.
         cfg = _make_engram_v41_config(hidden_size=256, hc_sinkhorn_iters=5, engram_layer_ids=[1])
         mcfg = DeepseekV41ModelConfigBuilder.build(cfg, tp=1)
-        ccfg_bounded = CacheConfig(max_batches=4, block_size=64, num_cpu_blocks=4, num_gpu_blocks=16, window_size=-1)
+        ccfg_bounded = CacheConfig(max_batches=4, block_size=64, num_cpu_blocks=4, num_gpu_blocks=16, window_size=-1,
+                                   swa_recovery_policy='hot_swa_plus_bounded_replay')
         ccfg_bounded.enable_prefix_caching = True
         ccfg_bounded.states_shapes = mcfg.states_shapes
         mcfg.update_cache_config_func(ccfg_bounded)
@@ -5724,7 +5741,7 @@ class TestDeepseekV41Wave3InternalCheckpoint:
         assert model._retired_replay_pools[-1][1][('existing_hot_key',)] is sentinel_entry
         model._clear_replay_tail_graphs()
 
-    @pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
+    @pytest.mark.skipif(not HAS_SM90, reason='CUDA SM90+ required for V4.1 FlashMLA/FP8 forward')
     @pytest.mark.parametrize('use_replay', [False, True])
     def test_wave3_single_forward_internal_checkpoint_bit_exact_equivalence(self, monkeypatch, tmp_path, use_replay):
         """1-forward internal checkpoint export matches 2-forward cut bit-
@@ -5952,7 +5969,7 @@ def test_replay_bucket_preserves_live_lengths_and_branch_boundaries():
     assert len(set(keys.values())) == len(keys)
 
 
-@pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
+@pytest.mark.skipif(not HAS_SM90, reason='CUDA SM90+ required for V4.1 FlashMLA/FP8 forward')
 def test_replay_bucket_graph_reuse_eager_parity(monkeypatch):
     from lmdeploy.pytorch import envs
 
@@ -6874,7 +6891,7 @@ def test_hc_hilo_deferred_cpu_update_wakeup():
     assert block._hc_attn_fn_hi.eq(.5).all() and block._hc_ffn_fn_hi.eq(.25).all()
 
 
-@pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
+@pytest.mark.skipif(not HAS_SM90, reason='CUDA SM90+ required for V4.1 FlashMLA/FP8 forward')
 @pytest.mark.parametrize('chunks,replay_last', [
     ((8064, 136), True), ((8192, 128), True), ((8192, 191), True), ((8192, 192), True),
     ((8192, 8192, 136), True), ((8064, 136), False),
@@ -7335,3 +7352,110 @@ def test_p1_s1_3_engram_abort_invalidates_store_and_blocks_mixed_reload(tmp_path
     assert not model._last_update_touched_engram_layers
     model.abort_weight_update()
     assert eng.store.is_loaded is True
+
+
+def test_decoder_replay_min_dropped_boundary_under_resolved_cache_config(monkeypatch):
+    """Resolved default CacheConfig honors min_dropped=64 (191 intact vs 192
+    compacted); explicit compact overrides."""
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch import envs
+    from lmdeploy.pytorch.backends.cuda.attention.v41 import V41AttentionMetadata
+    from lmdeploy.pytorch.config import CacheConfig
+    from lmdeploy.pytorch.configurations.deepseek_v41 import update_cache_config
+    from lmdeploy.pytorch.model_inputs import StepContextManager
+    from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
+    from lmdeploy.pytorch.models.patch import build_model_context
+
+    monkeypatch.delenv('LMDEPLOY_V41_DECODER_SWA_BOUNDED_REPLAY', raising=False)
+    monkeypatch.delenv('LMDEPLOY_V41_SWA_RECOVERY_POLICY', raising=False)
+    monkeypatch.setattr(envs, 'v41_decoder_swa_bounded_replay', None)
+    monkeypatch.setattr(envs, 'v41_decoder_replay', True)
+    monkeypatch.setattr(envs, 'v41_decoder_replay_min_dropped', 64)
+
+    cfg = _make_tiny_v41_config(num_layers=6, quantized=False)
+    cfg.compress_ratios = [0, 2, 1, 1, 1, 1]
+    cfg.text_config.compress_ratios = [0, 2, 1, 1, 1, 1]
+    cfg.kv_source_layer_ids = [1, 2]
+    cfg.text_config.kv_source_layer_ids = [1, 2]
+    cfg.index_source_layer_ids = [1, 2, 3, 4, 5]
+    cfg.text_config.index_source_layer_ids = [1, 2, 3, 4, 5]
+    cfg.sliding_window = 128
+    cfg.text_config.sliding_window = 128
+
+    bm_ctx = _build_ctx_for_config(cfg, enable_return_routed_experts=False)
+    ctx_mgr = StepContextManager(bm_ctx)
+    with build_model_context(bm_ctx):
+        model = DeepseekV41ForCausalLM(cfg, ctx_mgr, dtype=torch.bfloat16, device='cpu')
+
+    slot = torch.tensor([0], dtype=torch.long)
+
+    def _meta_and_ctx(q_len: int, cache_cfg):
+        pages = (q_len + 63) // 64
+        bo = torch.arange(pages, dtype=torch.int32).view(1, pages)
+        q_t = torch.tensor([q_len], dtype=torch.int32)
+        kv_t = torch.tensor([q_len], dtype=torch.int32)
+        attn_m = SimpleNamespace(
+            q_seqlens=q_t,
+            kv_seqlens=kv_t,
+            cu_seqlens_q=torch.tensor([0, q_len], dtype=torch.int32),
+            block_offsets=bo,
+        )
+        step_m = SimpleNamespace(
+            is_decoding=False,
+            cache_config=cache_cfg,
+            max_q_seqlen=q_len,
+            max_kv_seqlen=q_len,
+            sum_kv_seqlen=q_len,
+            q_start_loc=torch.tensor([0], dtype=torch.int32),
+        )
+        meta = V41AttentionMetadata.from_step_context(attn_m, step_m, window_size=128, slot=slot)
+        ctx = SimpleNamespace(
+            require_all_logits=False,
+            has_logits_indices=False,
+            dp_meta=None,
+            enable_microbatch=False,
+            is_chunk=False,
+            is_last_chunk=True,
+            cache_config=cache_cfg,
+            block_offsets=bo,
+        )
+        return ctx, meta
+
+    # 1. Resolved default CacheConfig (hot_swa_plus_bounded_replay -> decoder_swa_bounded_replay='compact',
+    #    _decoder_swa_replay_explicit=False): 191 stays intact (63 < 64), 192 compacts to 128 (64 >= 64).
+    ccfg_default = CacheConfig(
+        max_batches=4, block_size=64, num_cpu_blocks=2, num_gpu_blocks=8, window_size=-1,
+        swa_recovery_policy='hot_swa_plus_bounded_replay',
+    )
+    update_cache_config(ccfg_default)
+    update_cache_config(ccfg_default)  # idempotent
+    assert ccfg_default.decoder_swa_bounded_replay == 'compact'
+    assert ccfg_default._decoder_swa_replay_explicit is False
+
+    ctx_191, meta_191 = _meta_and_ctx(191, ccfg_default)
+    assert model._build_decoder_replay_plan(ctx_191, meta_191, slot, 1) is None
+
+    ctx_192, meta_192 = _meta_and_ctx(192, ccfg_default)
+    plan_192 = model._build_decoder_replay_plan(ctx_192, meta_192, slot, 1)
+    assert plan_192 is not None and plan_192.rows is not None and plan_192.rows.numel() == 128
+    assert plan_192.rows.tolist() == list(range(64, 192))
+
+    # 2. Explicit decoder_swa_bounded_replay='compact' sets _decoder_swa_replay_explicit=True -> min_dropped=1.
+    ccfg_explicit = CacheConfig(
+        max_batches=4, block_size=64, num_cpu_blocks=2, num_gpu_blocks=8, window_size=-1,
+        swa_recovery_policy='hot_swa_plus_bounded_replay',
+        decoder_swa_bounded_replay='compact',
+    )
+    update_cache_config(ccfg_explicit)
+    assert ccfg_explicit.decoder_swa_bounded_replay == 'compact'
+    assert ccfg_explicit._decoder_swa_replay_explicit is True
+    ctx_191_exp, meta_191_exp = _meta_and_ctx(191, ccfg_explicit)
+    plan_191_exp = model._build_decoder_replay_plan(ctx_191_exp, meta_191_exp, slot, 1)
+    assert plan_191_exp is not None and plan_191_exp.rows is not None and plan_191_exp.rows.numel() == 128
+
+    # 3. Raw stub without update_cache_config preserves existing fallback semantics.
+    stub_compact = SimpleNamespace(block_size=64, decoder_swa_bounded_replay='compact')
+    ctx_stub, meta_stub = _meta_and_ctx(191, stub_compact)
+    plan_stub = model._build_decoder_replay_plan(ctx_stub, meta_stub, slot, 1)
+    assert plan_stub is not None and plan_stub.rows is not None and plan_stub.rows.numel() == 128

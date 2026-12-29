@@ -863,13 +863,24 @@ class Engine(EngineBase):
             if isinstance(result, tuple) and not result[0]:
                 raise RuntimeError(result[1])
 
-    async def _run_weights_update(self, func, request, *, source=None, reject_reason=None):
+    def _release_destroyed_weight_group(self, group_name, result=None, failed=False):
+        """Release interrupted distributed ownership when its group is torn
+        down."""
+        if (getattr(self, '_weight_update_state', 'ready') == 'updating'
+                and getattr(self, '_weight_update_owner', None) == ('distributed', group_name)):
+            if not failed and isinstance(result, WeightUpdateRejected) and result[0]:
+                restore = getattr(self, '_pre_round_update_state', ('ready', None))
+                self._set_update_state(*restore)
+            else:
+                self._set_update_state('dirty')
+
+    async def _run_weights_update(self, func, request, *, source=None, reject_reason=None, release_group=None):
         """External senders may already be blocked in a collective or IPC
         exchange."""
+        self._check_dflash2_weight_update()
         async with self._async_weight_operation():
             previous = None
             if source is None:
-                self._check_dflash2_weight_update()
                 args = (request,)
             else:
                 if reject_reason is None:
@@ -893,10 +904,15 @@ class Engine(EngineBase):
             except BaseException:
                 if previous is not None:
                     self._on_scheduler_thread(self._set_update_state, 'dirty')
+                elif release_group is not None:
+                    self._on_scheduler_thread(self._release_destroyed_weight_group, release_group, None, True)
                 raise
             if previous is not None:
                 self._on_scheduler_thread(
                     self._finish_weight_rpc, previous, result, getattr(request, 'finished', True), cancelled)
+            elif release_group is not None:
+                self._on_scheduler_thread(
+                    self._release_destroyed_weight_group, release_group, result, cancelled)
             if cancelled:
                 raise asyncio.CancelledError
             if reject_reason is not None:
@@ -932,7 +948,11 @@ class Engine(EngineBase):
 
     async def destroy_weights_update_group(self, request: Any):
         """Tear down a previously initialized weights-update process group."""
-        return await self._run_weights_update(self.executor.destroy_weights_update_group, request)
+        return await self._run_weights_update(
+            self.executor.destroy_weights_update_group,
+            request,
+            release_group=getattr(request, 'group_name', None),
+        )
 
     def _block_new_inputs(self):
         """Block new inference work from engine instances."""

@@ -2648,3 +2648,121 @@ def test_threaded_literal_batch_preserves_tool_boundaries():
         results = list(pool.map(lambda _: tokenize_prompt(template.messages2prompt(messages), tok), range(32)))
     assert results == [expected] * 32
     assert messages == before and backend.to_str() == raw
+
+
+def test_python_fallback_thinking_dict_and_tasks_match_recipe(monkeypatch):
+    from lmdeploy import deepseek_recipe_adapter as adapter
+    from lmdeploy.deepseek_v41_encoding import DS_TASK_SP_TOKENS
+
+    tmpl = DeepseekV41ChatTemplate()
+    messages = [{'role': 'user', 'content': 'Summarize this conversation.'}]
+
+    # 1. thinking={'type': 'disabled'} on the Python fallback (drop_thinking=False)
+    #    must resolve to chat mode (no Reasoning Effort header, no <think> prefix).
+    disabled_fallback = tmpl.messages2prompt(
+        messages,
+        drop_thinking=False,
+        thinking={'type': 'disabled'},
+    )
+    assert disabled_fallback.endswith('<｜Assistant｜></think>')
+    assert '<think>' not in disabled_fallback
+    assert 'Reasoning Effort:' not in disabled_fallback
+
+    enabled_fallback = tmpl.messages2prompt(
+        messages,
+        drop_thinking=False,
+        thinking={'type': 'enabled'},
+    )
+    assert enabled_fallback.endswith('<｜Assistant｜><think>')
+    assert 'Reasoning Effort: 75' in enabled_fallback
+
+    if adapter.recipe_enabled():
+        disabled_recipe = adapter.render_prompt('dsv41', messages, True, {'thinking': {'type': 'disabled'}})
+        enabled_recipe = adapter.render_prompt('dsv41', messages, True, {'thinking': {'type': 'enabled'}})
+        assert disabled_fallback == disabled_recipe
+        assert disabled_fallback.special_spans == disabled_recipe.special_spans
+        assert enabled_fallback == enabled_recipe
+        assert enabled_fallback.special_spans == enabled_recipe.special_spans
+
+    # 2. Quick-instruction tasks via kwargs on the Python fallback (drop_thinking=False)
+    #    must suppress <｜Assistant｜><think> for non-action tasks and match recipe output.
+    for task, token in DS_TASK_SP_TOKENS.items():
+        fallback_prompt = tmpl.messages2prompt(
+            messages,
+            drop_thinking=False,
+            task=task,
+            thinking=True,
+        )
+        if task == 'action':
+            assert fallback_prompt.endswith(f'Summarize this conversation.<｜Assistant｜><think>{token}')
+        else:
+            assert fallback_prompt.endswith(f'Summarize this conversation.{token}')
+            assert '<｜Assistant｜>' not in fallback_prompt
+            assert '<think>' not in fallback_prompt
+        if adapter.recipe_enabled():
+            recipe_prompt = adapter.render_prompt('dsv41', messages, True, {'task': task, 'thinking': True})
+            assert fallback_prompt == recipe_prompt
+            assert fallback_prompt.special_spans == recipe_prompt.special_spans
+
+    # 3. Task with assistant prefill continuation on the Python fallback matches recipe.
+    prefill_messages = [
+        {'role': 'user', 'content': 'Summarize this conversation.'},
+        {'role': 'assistant', 'content': 'Title: </think>'},
+    ]
+    for task, token in (('title', '<｜title｜>'), ('action', '<｜action｜>')):
+        fallback_prefill = tmpl.messages2prompt(
+            prefill_messages,
+            drop_thinking=False,
+            task=task,
+            thinking=True,
+            continue_final_message=True,
+        )
+        expected_header = '<｜Assistant｜><think>' if task == 'action' else ''
+        assert fallback_prefill.endswith(f'Summarize this conversation.{expected_header}{token}Title: </think>')
+        if adapter.recipe_enabled():
+            recipe_prefill = adapter.render_prompt(
+                'dsv41', prefill_messages, True, {'task': task, 'thinking': True, 'continue_final_message': True}
+            )
+            assert fallback_prefill == recipe_prefill
+            assert fallback_prefill.special_spans == recipe_prefill.special_spans
+
+    # 4. Also verify LMDEPLOY_USE_DEEPSEEK_RECIPE=0 path matches with default drop_thinking=True.
+    monkeypatch.setenv('LMDEPLOY_USE_DEEPSEEK_RECIPE', '0')
+    assert tmpl.messages2prompt(messages, thinking={'type': 'disabled'}) == disabled_fallback
+    title_no_recipe = tmpl.messages2prompt(messages, task='title', thinking=True)
+    assert title_no_recipe.endswith('Summarize this conversation.<｜title｜>')
+
+
+def test_encode_messages_explicit_task_and_validation():
+    messages = [{'role': 'user', 'content': 'Classify this'}]
+    prompt = encode_messages(messages, thinking_mode='thinking', task='title')
+    assert prompt.endswith('Classify this<｜title｜>')
+    assert '<｜Assistant｜>' not in prompt
+    assert 'task' not in messages[0]
+
+    action_prompt = encode_messages(messages, thinking_mode='thinking', task='action')
+    assert action_prompt.endswith('Classify this<｜Assistant｜><think><｜action｜>')
+
+    # Tool turn followed by a user turn preserves explicit task on user message.
+    tool_messages = [
+        {'role': 'user', 'content': 'Find info'},
+        {'role': 'assistant', 'content': '', 'tool_calls': [
+            {'id': 'c1', 'type': 'function', 'function': {'name': 'lookup', 'arguments': '{}'}}
+        ]},
+        {'role': 'tool', 'tool_call_id': 'c1', 'content': 'info'},
+        {'role': 'user', 'content': 'Now title it', 'task': 'title'},
+    ]
+    tool_prompt = encode_messages(tool_messages, thinking_mode='chat')
+    assert tool_prompt.endswith('Now title it<｜title｜>')
+
+    # Invalid task name or non-user final turn raises ValueError.
+    with pytest.raises(ValueError, match='DeepSeek quick instruction'):
+        encode_messages(messages, thinking_mode='chat', task='unsupported_task')
+    with pytest.raises(ValueError, match='DeepSeek quick instruction'):
+        encode_messages(
+            [{'role': 'user', 'content': 'hi'}, {'role': 'assistant', 'content': 'done', 'wo_eos': False}],
+            thinking_mode='chat',
+            task='title',
+        )
+    with pytest.raises(ValueError, match='DeepSeek quick instruction'):
+        encode_messages(tool_messages[:-1], thinking_mode='chat', task='title')

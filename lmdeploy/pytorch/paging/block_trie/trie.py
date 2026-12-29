@@ -624,7 +624,8 @@ class BlockTrie:
             self.allocator.add_ref_count(matched_block_ids, 1)
             seq.logical_blocks.append(matched_block_ids)
             seq.set_step(compute_start)
-            self._append_matched_routed_experts(seq, matched_nodes, initial_step)
+            r3_nodes = matched_nodes[:max(0, (compute_start - initial_step) // block_size)]
+            self._append_matched_routed_experts(seq, r3_nodes, initial_step)
 
         self._record_match_stats(seq,
                                  query_tokens=seq.num_all_ids - initial_step,

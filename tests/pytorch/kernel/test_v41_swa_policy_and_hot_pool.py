@@ -18,6 +18,14 @@ from lmdeploy.pytorch.engine.executor.base import ExecutorBase
 from lmdeploy.pytorch.kernels.cuda.v4_pack_window import _split_pack_window_views, pack_window_tokens_fp8
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+fp8_cuda = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9),
+    reason='CUDA SM89+ required for float8_e4m3fn Triton kernels',
+)
+sm90 = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
+    reason='CUDA SM90+ required for DeepSeek-V4.1 FlashMLA/FP8 model forward',
+)
 devices = ['cpu', pytest.param('cuda', marks=cuda)]
 HOT = 'hot_swa_plus_bounded_replay'
 ALWAYS = 'always_bounded_replay'
@@ -39,12 +47,17 @@ def _builder(cache, window=128):
 def test_state_partition(policy):
     cfg = _config(swa_recovery_policy=policy)
     model = _builder(cfg)
-    assert cfg.swa_recovery_policy == (policy or HOT)
-    exact = policy == 'exact'
+    expected_policy = policy or 'exact'
+    assert cfg.swa_recovery_policy == expected_policy
+    exact = expected_policy == 'exact'
     assert cfg.encoder_swa_bounded_replay == cfg.decoder_swa_bounded_replay == ('off' if exact else 'compact')
+    assert not cfg._decoder_swa_replay_explicit
+    # Re-running update_cache_config on a default-resolved config preserves _decoder_swa_replay_explicit=False.
+    model.update_cache_config_func(cfg)
+    assert not cfg._decoder_swa_replay_explicit
     assert cfg.prefill_save_alignment == 128
     assert cfg.prefix_cache_state_budget == (1024 if exact else 0)
-    assert cfg.hot_swa_pool_slots == (1024 if policy in (None, HOT) else 0)
+    assert cfg.hot_swa_pool_slots == (1024 if expected_policy == HOT else 0)
     assert cfg.hot_swa_pool_backend == 'host' and cfg.hot_swa_ttl_sec == 180
     assert [spec.shape for spec in model.state_cache_specs] == [(144, 584), (2, 2, 512), (3,)]
     assert all(spec.store_cacheable == spec.prefix_checkpoint == exact for spec in model.state_cache_specs)
@@ -60,12 +73,14 @@ def test_cli_and_env(monkeypatch):
     update_cache_config(cfg)
     assert (cfg.swa_recovery_policy, cfg.encoder_swa_bounded_replay, cfg.decoder_swa_bounded_replay) == (
         ALWAYS, 'mask', 'off')
+    assert not cfg._decoder_swa_replay_explicit
     monkeypatch.setenv('LMDEPLOY_V41_DECODER_SWA_BOUNDED_REPLAY', 'mask')
     monkeypatch.setenv('LMDEPLOY_V41_HOT_SWA_POOL_BACKEND', 'hbm')
     monkeypatch.setenv('LMDEPLOY_V41_HOT_SWA_TTL_SEC', '32')
     cfg = _config(swa_recovery_policy=HOT)
     update_cache_config(cfg)
     assert (cfg.decoder_swa_bounded_replay, cfg.hot_swa_pool_slots, cfg.hot_swa_ttl_sec) == ('mask', 256, 32)
+    assert cfg._decoder_swa_replay_explicit
     parser = argparse.ArgumentParser()
     ArgumentHelper.swa_recovery(parser)
     args = parser.parse_args(['--swa-recovery-policy', HOT, '--encoder-swa-bounded-replay', 'compact',
@@ -74,6 +89,7 @@ def test_cli_and_env(monkeypatch):
     cfg = ConfigBuilder.build_cache_config(PytorchEngineConfig(max_batch_size=4, **vars(args)))
     update_cache_config(cfg)
     assert all(getattr(cfg, k) == v for k, v in vars(args).items())
+    assert cfg._decoder_swa_replay_explicit
 
 
 @pytest.mark.parametrize('flag', ['enable_return_routed_experts', 'enable_deterministic'])
@@ -89,7 +105,12 @@ def test_exact_guard_and_test_override(flag, monkeypatch):
 
 
 def test_host_budget_cap():
-    cfg = _config()
+    default_cfg = _config()
+    update_cache_config(default_cfg)
+    assert default_cfg.swa_recovery_policy == 'exact'
+    assert default_cfg.hot_swa_pool_slots == 0
+
+    cfg = _config(swa_recovery_policy=HOT)
     update_cache_config(cfg)
     assert V41HotSWAStorage.slot_bytes() == 1_495_040
     executor = SimpleNamespace(cache_config=cfg, _read_host_mem_available_bytes=lambda: 4 * 8 * 3 * 1_495_040)
@@ -150,7 +171,7 @@ def test_decode_overshoot(device, accepted, overshoot):
         assert (dst[0] == 0).all() and (dst[2] == 0).all()
 
 
-@cuda
+@fp8_cuda
 @pytest.mark.parametrize('chunks', [(255,), (192, 8), (63, 80, 57)])
 def test_prefill_dual_capture(chunks):
     from lmdeploy.pytorch.models.deepseek_v41.model import _build_internal_window_save
@@ -181,7 +202,7 @@ def test_prefill_dual_capture(chunks):
     assert (store.replica_buf[:, 6].view(torch.uint8) == 0).all()
 
 
-@cuda
+@sm90
 @torch.inference_mode()
 def test_tiny_model_owner_protection_mask_compact_and_hot_hit(monkeypatch):
     """Exercise real source projections at L1/L20 and a decoder consumer at
@@ -362,7 +383,7 @@ def test_restore_plan_pin_failure(monkeypatch, error, backend):
     assert not storage.host_h2d_events and not storage.host_d2h_events and not storage.replica_d2h_events
 
 
-@cuda
+@sm90
 @torch.inference_mode()
 def test_bounded_prefill_sync_debug_ragged_and_odd_live_continuation(monkeypatch):
     """Exercise actual L1/L20 owner writes, mixed hot/replay rows and live
@@ -468,7 +489,7 @@ def test_bounded_prefill_sync_debug_ragged_and_odd_live_continuation(monkeypatch
         assert torch.equal(pages[name].view(torch.uint8), ref_pages[name].view(torch.uint8)), name
 
 
-@cuda
+@sm90
 @torch.inference_mode()
 def test_spec_stop_continuation_matches_sequential_ar(tmp_path, monkeypatch):
     """Stop after 2/6 inputs, discard a prefetched row, then resume the live

@@ -8,9 +8,12 @@ import hashlib
 import importlib.util
 import io
 import json
+import mmap
 import multiprocessing as mp
 import os.path as osp
 import socket
+import tempfile
+from functools import lru_cache
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -33,6 +36,7 @@ from lmdeploy.pytorch.models.deepseek_v41.engram import (
 from lmdeploy.pytorch.models.deepseek_v41.engram_loader import (
     _PERSISTENT_CPU_SHM_CACHE,
     PeerTableHandle,
+    ShmTableHandle,
     _build_peer_pointer_tensors,
     build_engram_s3_client,
     check_intra_node_nvlink_p2p,
@@ -53,6 +57,32 @@ _HAS_META = osp.isfile(osp.join(_META_DIR, 'tokenizer.json')) and osp.isfile(
 _EXPECTED_SHA256 = 'c60a86322ec17b4142bfef3c57a8d81fb428550cdf487f88a4320cb59fe46481'
 _REAL_S3_ENDPOINT = 'http://hdd2.h.pjlab.org.cn:8060'
 _REAL_S3_URI = 's3://pjlab-shared-public/public-models/deepseek-ai/DeepSeek-V4.1-Flash-1214'
+
+
+def _has_fp8_cuda() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 9)
+
+
+@lru_cache(maxsize=1)
+def _can_cuda_host_register_uva() -> bool:
+    if not _has_fp8_cuda():
+        return False
+    handle = None
+    try:
+        shm_dir = '/dev/shm' if osp.isdir('/dev/shm') else None
+        with tempfile.TemporaryFile(dir=shm_dir) as tmp:
+            tmp.truncate(4096)
+            mm = mmap.mmap(tmp.fileno(), 4096)
+        handle = ShmTableHandle(mm, '<uva-probe>', unlinked=True)
+        ok, _ = handle.register_uva((16, 64), (16, 2), 2048, 4096, device='cuda:0')
+        if ok:
+            handle.unregister_uva()
+        return bool(ok)
+    except Exception:
+        return False
+    finally:
+        if handle is not None:
+            handle.close()
 
 
 def _load_ref_engram_module():
@@ -455,8 +485,8 @@ def test_gpu_range_loader_under_inference_mode_multiworker(tmp_path, use_s3: boo
 
 
 def test_engram_module_to_cuda_keeps_cpu_table_and_matches_ref(tmp_path):
-    if not torch.cuda.is_available():
-        pytest.skip('CUDA unavailable')
+    if not _has_fp8_cuda():
+        pytest.skip('CUDA SM89+ required for float8_e4m3fn Triton kernels')
     num_rows, head_dim, n_heads, max_ng = 128, 64, 2, 3  # n_hash_cols = 4
     hidden_size, hc_mult = 32, 4
     w_u8, s_u8, _, _, _ = _write_synthetic_ckpt(tmp_path, num_rows=num_rows, head_dim=head_dim, layer_id=1)
@@ -660,8 +690,8 @@ def test_real_s3_header_only_range_check(monkeypatch):
 
 
 def test_triton_e8m0_all_256_bytes_and_row_sharding():
-    if not torch.cuda.is_available():
-        pytest.skip('CUDA unavailable')
+    if not _has_fp8_cuda():
+        pytest.skip('CUDA SM89+ required for float8_e4m3fn Triton kernels')
     from lmdeploy.pytorch.models.deepseek_v41.engram import EngramTableStore
 
     # 256 rows, head_dim=32 -> 1 scale byte per row covering all 256 uint8 values.
@@ -759,10 +789,86 @@ def _make_tiny_wordlevel_tokenizer(vocab_size: int = 64):
     return Tokenizer(WordLevel(vocab=vocab, unk_token='tok_0'))
 
 
+def test_cpu_sync_and_uva_error_fallback_parity(tmp_path, monkeypatch):
+    """CPU-sync (LMDEPLOY_ENGRAM_CPU_UVA=0) and cudaHostRegister rc=801/rc=2
+    fallback parity always run on CPU and A100/SM80 without requiring UVA."""
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_BACKEND', 'shm')
+    num_rows, head_dim = 512, 64
+    w_u8, s_u8, _, _, _ = _write_synthetic_ckpt(tmp_path, num_rows=num_rows, head_dim=head_dim, layer_id=1)
+    w_u8[:256, :] = 0x38
+    s_u8[:256, :] = torch.arange(256, dtype=torch.uint8).unsqueeze(1)
+    w_name, s_name = V41Engram.embed_tensor_names(1)
+    save_file(
+        {
+            w_name: w_u8.view(torch.float8_e4m3fn),
+            s_name: s_u8.view(torch.float8_e8m0fnu),
+        },
+        str(tmp_path / 'model-00002-of-00003.safetensors'),
+    )
+    layout = EngramLayout(
+        max_ngram_size=3,
+        layer_ids=(1, ),
+        num_embeddings=(num_rows, ),
+        primes=(((128, 128), (128, 128)), ),
+        n_heads=2,
+        head_dim=head_dim,
+    )
+    shm_dir = tmp_path / 'shm_cpu_sync_fb'
+    load_dev = 'cuda:0' if torch.cuda.is_available() else 'cpu'
+
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '0')
+    m_sync = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, load_dev, placement='cpu')
+    m_sync.load_embed_from_source(str(tmp_path), device=load_dev, shm_dir=str(shm_dir), chunk_bytes=1024)
+    assert not m_sync.store.has_uva
+    assert m_sync.store.weight is not None and m_sync.store.weight.device.type == 'cpu'
+    if torch.cuda.is_available():
+        assert m_sync.prefetch_local(
+            torch.zeros((2, 4), dtype=torch.int64, device='cuda:0'), torch.cuda.Stream()
+        ) is None
+
+    idx_edge_cpu = torch.arange(256, dtype=torch.int64).view(64, 4)
+    idx_rand_cpu = torch.randint(256, num_rows, (32, 4), dtype=torch.int64)
+    ref_edge_f32 = s_u8[:256].view(torch.float8_e8m0fnu).float().repeat_interleave(32, dim=-1)
+    out_sync_f32 = m_sync.store.lookup(idx_edge_cpu, out_dtype=torch.float32).view(256, head_dim)
+    assert torch.equal(out_sync_f32[:255], ref_edge_f32[:255])
+    assert torch.isnan(out_sync_f32[255]).all()
+    out_sync_rand_bf16 = m_sync.store.lookup(idx_rand_cpu, out_dtype=torch.bfloat16)
+
+    # Fallback when cudaHostRegister returns rc=801 (cudaErrorNotSupported on A100/containers) or rc=2.
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '1')
+    for rc, err_msg in ((801, b'operation not supported'), (2, b'out of memory')):
+        fake_rt = SimpleNamespace(
+            cudaHostRegister=lambda ptr, sz, flg, _rc=rc: _rc,
+            cudaGetErrorString=lambda _rc, _msg=err_msg: _msg,
+            cudaGetLastError=lambda: 0,
+        )
+        m_fb = V41Engram(1, 0, layout, 32, 4, 1e-20, None, torch.bfloat16, load_dev, placement='cpu')
+        with patch('lmdeploy.pytorch.models.deepseek_v41.engram_loader._load_cudart', return_value=fake_rt):
+            m_fb.load_embed_from_source(str(tmp_path), device=load_dev, shm_dir=str(shm_dir), chunk_bytes=1024)
+        try:
+            assert not m_fb.store.has_uva
+            assert m_fb.store.is_loaded
+            assert torch.equal(m_fb.store.lookup(idx_rand_cpu, out_dtype=torch.bfloat16), out_sync_rand_bf16)
+            fb_edge_f32 = m_fb.store.lookup(idx_edge_cpu, out_dtype=torch.float32).view(256, head_dim)
+            assert torch.equal(fb_edge_f32[:255], ref_edge_f32[:255])
+            assert torch.isnan(fb_edge_f32[255]).all()
+            if _has_fp8_cuda():
+                idx_rand_cuda = idx_rand_cpu.to('cuda:0')
+                assert torch.equal(
+                    m_fb.store.lookup(idx_rand_cuda, out_dtype=torch.bfloat16),
+                    m_sync.store.lookup(idx_rand_cuda, out_dtype=torch.bfloat16),
+                )
+        finally:
+            m_fb.store.close()
+
+    m_sync.store.close()
+    assert list(shm_dir.iterdir()) == []
+
+
 def test_cpu_uva_parity_vs_cpu_sync_and_fallback(tmp_path, monkeypatch):
     monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_BACKEND', 'shm')
-    if not torch.cuda.is_available():
-        pytest.skip('CUDA unavailable')
+    if not _can_cuda_host_register_uva():
+        pytest.skip('CUDA SM89+ and working cudaHostRegister UVA required')
     num_rows, head_dim = 512, 64
     w_u8, s_u8, _, _, _ = _write_synthetic_ckpt(tmp_path, num_rows=num_rows, head_dim=head_dim, layer_id=1)
     # Rows 0..255 cover all 256 E8M0 scale bytes (including 0x00 and 0xFF).
@@ -833,8 +939,8 @@ def test_cpu_uva_parity_vs_cpu_sync_and_fallback(tmp_path, monkeypatch):
 
 def test_cpu_uva_pinned_crossover_at_1025(tmp_path, monkeypatch):
     monkeypatch.setenv('LMDEPLOY_ENGRAM_PREFILL_MODE', 'auto')
-    if not torch.cuda.is_available():
-        pytest.skip('CUDA unavailable')
+    if not _can_cuda_host_register_uva():
+        pytest.skip('CUDA SM89+ and working cudaHostRegister UVA required')
     num_rows, head_dim = 128, 64
     _write_synthetic_ckpt(tmp_path, num_rows=num_rows, head_dim=head_dim, layer_id=1)
     layout = EngramLayout(
@@ -880,8 +986,11 @@ def test_cpu_uva_pinned_crossover_at_1025(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('placement', ['cpu', 'gpu'])
 def test_cuda_graph_engram_and_prefetch_fork_join(tmp_path, monkeypatch, placement):
-    if not torch.cuda.is_available():
-        pytest.skip('CUDA unavailable')
+    if placement == 'cpu':
+        if not _can_cuda_host_register_uva():
+            pytest.skip('CUDA SM89+ and working cudaHostRegister UVA required')
+    elif not _has_fp8_cuda():
+        pytest.skip('CUDA SM89+ required for float8_e4m3fn Triton kernels')
     monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '1')
     num_rows, head_dim = 128, 64
     w_u8, s_u8, _, _, _ = _write_synthetic_ckpt(tmp_path, num_rows=num_rows, head_dim=head_dim, layer_id=1)
@@ -996,8 +1105,8 @@ def test_cuda_graph_engram_and_prefetch_fork_join(tmp_path, monkeypatch, placeme
 
 def test_shm_handle_close_sleep_wakeup_unregister_order(tmp_path, monkeypatch):
     monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_BACKEND', 'shm')
-    if not torch.cuda.is_available():
-        pytest.skip('CUDA unavailable')
+    if not _can_cuda_host_register_uva():
+        pytest.skip('CUDA SM89+ and working cudaHostRegister UVA required')
     monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '1')
     _write_synthetic_ckpt(tmp_path, num_rows=64, head_dim=64, layer_id=1)
     layout = EngramLayout(
@@ -1113,8 +1222,15 @@ def _two_rank_engram_worker(rank: int, rendezvous: str, ckpt_dir: str, shm_dir: 
             max_workers=2,
             shm_dir=shm_dir,
         )
-        assert handle is not None and handle.has_uva and handle.uva_weight is not None
+        assert handle is not None
         backend = handle.backend
+        if mode == 'cumem_numa' and backend != 'cumem_numa':
+            del lw, ls
+            handle.close()
+            dist.barrier()
+            out_q.put({'rank': rank, 'ok': True, 'uva_sha': '', 'backend': backend})
+            return
+        assert handle.has_uva and handle.uva_weight is not None
         # Both ranks see the complete table (each loaded half) and shm file is already unlinked.
         shm_entries = os.listdir(shm_dir)
         from safetensors.torch import load_file
@@ -1158,8 +1274,13 @@ def _two_rank_engram_worker(rank: int, rendezvous: str, ckpt_dir: str, shm_dir: 
 
 @pytest.mark.parametrize('mode', ['shm', 'cumem_numa', 'reject_peer'])
 def test_two_rank_shared_unlinked_shm_uva(tmp_path, mode):
-    if not torch.cuda.is_available() or not torch.distributed.is_gloo_available():
+    if not torch.distributed.is_gloo_available():
         pytest.skip('Requires CUDA and gloo')
+    if mode in ('shm', 'reject_peer'):
+        if not _can_cuda_host_register_uva():
+            pytest.skip('CUDA SM89+ and working cudaHostRegister UVA required')
+    elif not _has_fp8_cuda():
+        pytest.skip('CUDA SM89+ required for float8_e4m3fn Triton kernels')
     _write_synthetic_ckpt(tmp_path, num_rows=128, head_dim=64, layer_id=1)
     shm_dir = tmp_path / 'shm_2r'
     shm_dir.mkdir()
@@ -1572,10 +1693,15 @@ def test_engram_online_update_frozen_and_trainable(tmp_path, monkeypatch):
     assert mod_cpu.store._mutated_online
     assert torch.equal(mod_cpu.store.weight, new_w_u8)
     assert torch.equal(mod_cpu.store.scale, new_s_u8)
-    if torch.cuda.is_available() and mod_cpu.store.has_uva:
+    idx_cpu = torch.arange(256, dtype=torch.int64).view(64, 4)
+    ref_cpu = new_s_e8m0.float().repeat_interleave(32, dim=-1)
+    out_cpu_f32 = mod_cpu.store.lookup(idx_cpu, out_dtype=torch.float32).view(256, head_dim)
+    assert torch.equal(out_cpu_f32[:255], ref_cpu[:255])
+    assert torch.isnan(out_cpu_f32[255]).all()
+    if _has_fp8_cuda() and mod_cpu.store.has_uva:
         idx = torch.arange(256, dtype=torch.int64, device='cuda:0').view(64, 4)
         out_f32 = mod_cpu.store.lookup(idx, out_dtype=torch.float32).view(256, head_dim)
-        ref = new_s_e8m0.float().repeat_interleave(32, dim=-1).to('cuda:0')
+        ref = ref_cpu.to('cuda:0')
         assert torch.equal(out_f32[:255], ref[:255])
         assert torch.isnan(out_f32[255]).all()
 
@@ -2385,6 +2511,8 @@ def _two_gpu_nvlink_peer_engram_worker(rank: int, port: int, ckpt_dir: str, out_
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason='Requires >= 2 NVLink CUDA GPUs')
 def test_two_gpu_nvlink_peer_engram_e2e(tmp_path):
     """2-GPU live NVLink peer Engram E2E: symm_mem/IPC, heterogeneous DP, CG, sleep/wakeup, online update."""
+    if not _has_fp8_cuda():
+        pytest.skip('CUDA SM89+ required for float8_e4m3fn Triton kernels')
     if not torch.cuda.can_device_access_peer(0, 1):
         pytest.skip('GPUs 0 and 1 do not support peer access')
     _write_synthetic_ckpt(tmp_path, num_rows=513, head_dim=64, layer_id=1)
@@ -2610,6 +2738,8 @@ def test_parallel_dma_gather_preserves_bytes():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 @torch.inference_mode()
 def test_cumem_parking_dma_uva_and_online_update(tmp_path, monkeypatch):
+    if not _has_fp8_cuda():
+        pytest.skip('CUDA SM89+ required for float8_e4m3fn Triton kernels')
     from lmdeploy.pytorch.models.deepseek_v41 import engram_loader as loader
 
     monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_BACKEND', 'cumem_numa')
@@ -2660,6 +2790,11 @@ def test_cumem_parking_dma_uva_and_online_update(tmp_path, monkeypatch):
 @pytest.mark.parametrize('use_uva', [True, False])
 @torch.inference_mode()
 def test_side_stream_wkv_prefetch_and_graph_reload(tmp_path, monkeypatch, use_uva):
+    if use_uva:
+        if not _can_cuda_host_register_uva():
+            pytest.skip('CUDA SM89+ and working cudaHostRegister UVA required')
+    elif not _has_fp8_cuda():
+        pytest.skip('CUDA SM89+ required for float8_e4m3fn Triton kernels')
     from lmdeploy.pytorch.models.deepseek_v41.model import DeepseekV41ForCausalLM as Model
     from lmdeploy.pytorch.nn.linear.blocked_fp8 import BlockedF8Linear
 

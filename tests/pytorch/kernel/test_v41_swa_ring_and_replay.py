@@ -30,6 +30,10 @@ D = consts.V4_PACKED_TOKEN_DIM
 HOT = consts.V41_HOT_SWA_LAYERS
 FP8 = torch.float8_e4m3fn
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+fp8_cuda = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9),
+    reason='CUDA SM89+ required for float8_e4m3fn Triton kernels',
+)
 sm90 = pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
                           reason='SM90+ FlashMLA required')
 devices = ['cpu', pytest.param('cuda', marks=cuda)]
@@ -132,7 +136,7 @@ def test_reject_invalid_layouts():
         flatten_v4_kv(ring[0, :, :W - 1], ids[None], ids, W, 0, W, W)
 
 
-@cuda
+@fp8_cuda
 @pytest.mark.parametrize('start', [128, 144, 256, 300, 512])
 def test_flatten_ring_wrap(start):
     win = torch.zeros((2, 2, R, D), dtype=FP8, device='cuda')[:, 1]
@@ -154,7 +158,7 @@ def test_flatten_ring_wrap(start):
     assert torch.equal(flat[:, 0], torch.cat((expected, raw)))
 
 
-@cuda
+@fp8_cuda
 @pytest.mark.parametrize('ratio', [1, 2])
 @pytest.mark.parametrize('index', [False, True])
 @pytest.mark.parametrize('floor_dtype', [torch.int32, torch.int64])
@@ -442,7 +446,7 @@ def test_replica_and_engram_cuda_graph_replay(monkeypatch):
         assert torch.equal(src_part[:, 1, pos], dst_part[:, 1, pos])
 
 
-@cuda
+@fp8_cuda
 def test_prefix_then_dual_pack_into_strided_replica():
     # Seed [128, 190) before a chunk overwrites the old ring. Capture
     # [190, 256) from this chunk even though only [254, 382) stays live.

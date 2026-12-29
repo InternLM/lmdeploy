@@ -598,6 +598,7 @@ class BaseModelAgent:
         self._update_params_ipc_event: torch.cuda.Event | None = None
         self._update_params_pending = False
         self._weight_round_aborted = False
+        self._weight_update_dirty = False
         self._weights_offloaded = False
         self._pending_offloaded_restore = False
         self._pending_weight_version: str | None = None
@@ -2437,6 +2438,7 @@ class BaseModelAgent:
                         abort_upd(force=False)
             return
         self._weight_round_aborted = True
+        self._weight_update_dirty = True
         self._pending_weight_version = None
         self._pending_offloaded_restore = False
         for target in filter(None, [model, spec_model]):
@@ -2456,6 +2458,7 @@ class BaseModelAgent:
             if commit_upd is not None:
                 commit_upd()
         self._weight_round_aborted = False
+        self._weight_update_dirty = False
         self._pending_weight_version = None
         self._pending_offloaded_restore = False
         self._pending_weight_group = None
@@ -2465,7 +2468,8 @@ class BaseModelAgent:
     def has_dirty_weight_update(self) -> bool:
         """Keep failed or unfinished rounds visible across individual bucket
         RPCs."""
-        return bool(getattr(self, '_weight_round_aborted', False)
+        return bool(getattr(self, '_weight_update_dirty', False)
+                    or getattr(self, '_weight_round_aborted', False)
                     or getattr(self, '_update_params_pending', False)
                     or getattr(self, '_pending_weight_group', None) is not None
                     or getattr(self, '_pending_weight_version', None) is not None
@@ -2779,6 +2783,12 @@ class BaseModelAgent:
         # Store generation. Legacy models still run their finalization hooks.
         empty_round = from_update_params and not self._weight_update_mutated and peer_error is None
         if empty_round:
+            dirty_error = self._gather_first_rank_error(
+                'A failed update requires a full reload before a final marker.'
+                if getattr(self, '_weight_update_dirty', False) else None
+            )
+            if dirty_error is not None:
+                raise RuntimeError(dirty_error)
             if callable(getattr(model, 'begin_weight_update', None)) or hasattr(model, '_weights_materialized'):
                 self._validate_empty_weight_round(model)
                 return
@@ -2823,6 +2833,7 @@ class BaseModelAgent:
                     self._pending_weight_version = self._resolve_rl_store_weight_version(weight_version, local_error)
                     self._pending_offloaded_restore = True
                     self._rl_store_needs_commit = True
+                    self._weight_update_dirty = False
                     return
                 self._advance_rl_store_weight_version(version=weight_version, local_error=local_error)
             except Exception:
@@ -2839,6 +2850,7 @@ class BaseModelAgent:
             # Management API may consume the 'weights' tag before wakeup(['kv_cache']);
             # defer commit until GPU transfer/repack completes on wakeup.
             self._pending_offloaded_restore = True
+            self._weight_update_dirty = False
             return
 
         self._commit_updated_models()
@@ -2888,8 +2900,7 @@ class BaseModelAgent:
     def _live_dp_rejection(self, reject_reason: str | None) -> bool:
         """Live DP workers may be using the CPU group for forward
         synchronization."""
-        sleeping = getattr(getattr(self, 'state', None), 'is_sleeping', False)
-        return reject_reason is not None and not sleeping and getattr(getattr(self, 'dist_config', None), 'dp', 1) > 1
+        return reject_reason is not None and not self.state.is_sleeping and self.dist_config.dp > 1
 
     def _receive_checkpoint_weights(self, request: UpdateWeightsFromIPCRequest, local_error: str | None,
                                     versioned: bool, *, defer_finalize: bool | None = None):
@@ -2965,18 +2976,24 @@ class BaseModelAgent:
                 local_error = f'{type(exc).__name__}: {exc}'
                 raise
 
+        def _post_hook():
+            if not received_tensors and getattr(self, '_weight_update_dirty', False):
+                raise RuntimeError('A failed update requires a full reload before a final marker.')
+            self._finalize_updated_weights(abort_on_error=False)
+
         worker.update_weights_from_ipc(
             ctx,
             zmq_handle,
             device_id=device_id,
             run=_load_weights,
-            post_hook=(None if defer_finalize or local_error is not None
-                       else lambda: self._finalize_updated_weights(abort_on_error=False)),
+            post_hook=(None if defer_finalize or local_error is not None else _post_hook),
         )
         if defer_finalize:
             local_error = local_error or ctx.error
         if local_error is not None:
             raise RuntimeError(local_error)
+        if not received_tensors and getattr(self, '_weight_update_dirty', False):
+            raise RuntimeError('A failed update requires a full reload before a final marker.')
         if defer_finalize and versioned and not received_tensors:
             raise RuntimeError('Checkpoint-engine refresh received no tensors')
 
@@ -3354,6 +3371,10 @@ class BaseModelAgent:
                     if (request.finished and not weights and self._rl_store_versioning_enabled()
                             and getattr(self, '_pending_weight_group', None) != group_name):
                         raise ValueError('Cannot commit a Store refresh without distributed weights')
+                    if (request.finished and not weights
+                            and getattr(self, '_weight_update_dirty', False)
+                            and not self._weight_update_mutated):
+                        raise RuntimeError('A failed update requires a full reload before a final marker.')
                 except Exception as exc:
                     local_error = f'{type(exc).__name__}: {exc}'
                 self._vote_intermediate_bucket(local_error)
@@ -3410,14 +3431,29 @@ class BaseModelAgent:
         pg = self._model_update_group.get(group_name)
         if pg is None:
             return False, f'group {group_name!r} not initialized'
+        was_pending = getattr(self, '_pending_weight_group', None) == group_name
+        was_mutated = was_pending and getattr(self, '_pending_weight_group_mutated', True)
         try:
             dist.destroy_process_group(pg)
             self._model_update_group.pop(group_name)
-            if getattr(self, '_pending_weight_group', None) == group_name:
+            if was_pending:
                 self._pending_weight_group = None
                 self._pending_weight_group_mutated = False
-            return True, f'Succeeded to destroy group {group_name!r}.'
+                self._weight_update_mutated = was_mutated
+                self._abort_updated_models()
+                self._weight_update_mutated = False
+            msg = f'Succeeded to destroy group {group_name!r}.'
+            if was_pending and not was_mutated:
+                return WeightUpdateRejected(True, msg)
+            return True, msg
         except Exception as e:
+            if was_pending:
+                self._pending_weight_group = None
+                self._pending_weight_group_mutated = False
+                if was_mutated:
+                    self._weight_update_mutated = True
+                    self._abort_updated_models()
+                    self._weight_update_mutated = False
             msg = f'Failed to destroy weights update group {group_name!r}: {e}'
             logger.exception(msg)
             return False, msg
@@ -3438,6 +3474,10 @@ class BaseModelAgent:
                 raise ValueError('Committed-weight reuse requires level 1 and a non-empty weight_version')
             if not self.can_reuse_weight_version(weight_version):
                 raise RuntimeError('Committed-weight reuse requires a successful Store weight commit')
+        if (getattr(self, '_update_params_pending', False)
+                or (getattr(self, '_pending_weight_group', None) is not None
+                    and getattr(self, '_pending_weight_group_mutated', True))):
+            self._weight_update_dirty = True
         self._pending_weight_group = None
         self._pending_weight_group_mutated = False
         self._update_params_pending = False

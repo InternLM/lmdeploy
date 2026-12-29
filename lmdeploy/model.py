@@ -751,7 +751,7 @@ class DeepseekV41ChatTemplate(BaseChatTemplate):
         return prepared
 
     def messages2prompt(self, messages, sequence_start=True, **kwargs):
-        from lmdeploy.deepseek_recipe_adapter import render_prompt, resolve_effort
+        from lmdeploy.deepseek_recipe_adapter import generation_tail, render_prompt, resolve_effort, thinking_enabled
         from lmdeploy.deepseek_v41_encoding import REASONING_EFFORT_ALIASES, encode_messages
 
         if isinstance(messages, str):
@@ -769,27 +769,24 @@ class DeepseekV41ChatTemplate(BaseChatTemplate):
         if tools:
             messages = self._with_tools(messages, tools)
 
+        context = kwargs.pop('context', None)
+        tail_messages = list(context) + messages if context else messages
+        task, continued = generation_tail(tail_messages, kwargs)
         # Respect explicit continuation settings on the Python path too.
-        if (messages and messages[-1].get('role') == 'assistant' and 'wo_eos' not in messages[-1]
-                and kwargs.get('continue_final_message') is not False):
+        if (continued is not None and messages and continued is messages[-1]
+                and 'wo_eos' not in messages[-1] and 'prefix' not in messages[-1]):
             messages[-1] = {**messages[-1], 'wo_eos': True}
 
         tier, budget = resolve_effort('dsv41', kwargs.pop('reasoning_effort', None))
         reasoning_effort = budget or REASONING_EFFORT_ALIASES.get(tier, tier)
 
-        thinking_mode = kwargs.pop('thinking_mode', None)
-        thinking = kwargs.pop('thinking', None)
-        enable_thinking = kwargs.pop('enable_thinking', None)
-        if thinking_mode is None:
-            if thinking is not None:
-                thinking_mode = 'thinking' if thinking else 'chat'
-            elif enable_thinking is not None:
-                thinking_mode = 'thinking' if enable_thinking else 'chat'
-            else:
-                thinking_mode = 'chat'
+        thinking_mode = 'thinking' if thinking_enabled(kwargs) else 'chat'
+        kwargs.pop('thinking_mode', None)
+        kwargs.pop('thinking', None)
+        kwargs.pop('enable_thinking', None)
+        kwargs.pop('task', None)
 
         drop_thinking = kwargs.pop('drop_thinking', True)
-        context = kwargs.pop('context', None)
         return encode_messages(
             messages,
             thinking_mode=thinking_mode,
@@ -798,6 +795,7 @@ class DeepseekV41ChatTemplate(BaseChatTemplate):
             add_default_bos_token=sequence_start,
             reasoning_effort=reasoning_effort,
             return_multi_modal_data=return_multi_modal_data,
+            task=task,
         )
 
     @staticmethod
