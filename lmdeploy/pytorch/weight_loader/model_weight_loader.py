@@ -81,13 +81,19 @@ class WeightCoverage:
             key = shard_id if expert_id is None else (expert_id, shard_id)
             entry[1].pop(key, None)
 
-    def check(self, rank: int):
+    def error(self) -> str | None:
+        """Describe the local shards an update left unwritten, or None."""
         missing = []
         for name, shards in self._pending.values():
             if shards:
                 missing.append(name if None in shards else f'{name}{list(shards)[:10]}')
-        if missing:
-            raise RuntimeError(f'rank {rank}: update left {len(missing)} parameters unwritten: {missing[:20]}')
+        if not missing:
+            return None
+        return f'update left {len(missing)} parameters unwritten: {missing[:20]}'
+
+    def check(self, rank: int):
+        if (error := self.error()) is not None:
+            raise RuntimeError(f'rank {rank}: {error}')
 
 
 def load_weight(param: torch.nn.Parameter, loaded_weight: torch.Tensor, **kwargs):

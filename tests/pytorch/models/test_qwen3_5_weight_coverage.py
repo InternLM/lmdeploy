@@ -204,6 +204,8 @@ class TestIPCUpdate:
 
         agent = BaseModelAgent.__new__(BaseModelAgent)
         agent.rank = 0
+        agent.dist_config = SimpleNamespace(world_size=1)
+        agent.dist_ctx = SimpleNamespace(rank=0, tp_group=SimpleNamespace(rank=0), cpu_group=object())
         agent.cache_config = SimpleNamespace(kv_transfer_config=None)
         agent.patched_model = SimpleNamespace(get_model=lambda: model)
         agent.spec_agent = BaseSpecModelAgent.__new__(BaseSpecModelAgent)

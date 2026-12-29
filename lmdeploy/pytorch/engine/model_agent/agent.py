@@ -426,6 +426,7 @@ class BaseModelAgent:
     _pending_weight_group: str | None = None
     _weights_need_full_load = False
     _weight_coverage: WeightCoverage | None = None
+    _weight_update_agreed = False
 
     def __init__(
         self,
@@ -2152,11 +2153,33 @@ class BaseModelAgent:
     def _reset_weight_update(self):
         self._pending_weight_group = None
         self._weight_coverage = None
+        self._weight_update_agreed = False
 
     def _commit_weight_update(self, version: str | None, local_error: str | None):
         self._reset_weight_update()
         self._advance_rl_store_weight_version(version=version, local_error=local_error)
         self._weights_need_full_load = False
+
+    def _agree_weight_update_error(self, local_error: str | None = None) -> str | None:
+        """Return the error every rank raises before any of them finalizes an
+        empty-model refresh.
+
+        Coverage is rank-local: a shard can be missing on one rank only. A rank
+        that raised alone would leave its peers finalizing (and rebuilding
+        DeepEP) without it while it already waits in the version vote, so the
+        errors are exchanged once per refresh, before finalization.
+        """
+        if local_error is None and self._weight_coverage is not None:
+            local_error = self._weight_coverage.error()
+        if self._weight_update_agreed or not self._weights_need_full_load or self.dist_config.world_size <= 1:
+            return local_error
+        self._weight_update_agreed = True
+        errors = [None] * self.dist_config.world_size
+        dist.all_gather_object(errors, local_error, group=self.dist_ctx.cpu_group)
+        if local_error is None:
+            failed = [f'rank {rank}: {error}' for rank, error in enumerate(errors) if error is not None]
+            local_error = 'Weight update failed on ' + '; '.join(failed) if failed else None
+        return local_error
 
     def _load_updated_weight_bucket(self, weights: list[tuple[str, torch.Tensor]], op_name: str,
                                     ipc_event: torch.cuda.Event | None = None):
@@ -2181,8 +2204,6 @@ class BaseModelAgent:
 
     def _finalize_updated_modules(self):
         """Finalize refreshed target and draft weights before graph reuse."""
-        if self._weight_coverage is not None:
-            self._weight_coverage.check(self.rank)
         model = self.patched_model.get_model() if self.patched_model is not None else None
         spec_model = self.spec_agent.get_model()
         for target in filter(None, [model, spec_model]):
@@ -2204,6 +2225,9 @@ class BaseModelAgent:
         """Finalize module-specific weights and invalidate captured graphs."""
         local_error = None
         try:
+            error = self._agree_weight_update_error()
+            if error is not None:
+                raise RuntimeError(error)
             self._finalize_updated_modules()
             self._refresh_updated_graphs()
         except Exception as exc:
@@ -2305,11 +2329,12 @@ class BaseModelAgent:
         )
         if defer_finalize:
             local_error = local_error or ctx.error
+            if local_error is None and not received_tensors:
+                local_error = 'Checkpoint-engine refresh received no tensors'
+            local_error = self._agree_weight_update_error(local_error)
         if local_error is not None:
             raise RuntimeError(local_error)
         if defer_finalize:
-            if not received_tensors:
-                raise RuntimeError('Checkpoint-engine refresh received no tensors')
             self._finalize_updated_modules()
             self._refresh_updated_graphs()
 
@@ -2402,6 +2427,9 @@ class BaseModelAgent:
             self._load_updated_weight_bucket(weights, 'update_params', event)
             if request.finished:
                 try:
+                    error = self._agree_weight_update_error()
+                    if error is not None:
+                        raise RuntimeError(error)
                     self._finalize_updated_modules()
                     if self._weights_need_full_load:
                         self._refresh_updated_graphs()
@@ -2413,15 +2441,19 @@ class BaseModelAgent:
 
         with self.all_context():
             local_error = None
+            self._weight_update_agreed = False
             try:
                 _apply_bucket()
             except Exception as e:
                 self._weight_coverage = None
+                local_error = f'{type(e).__name__}: {e}'
+                if request.finished:
+                    # Peers that loaded must not finalize while this rank stops here.
+                    self._agree_weight_update_error(local_error)
                 if not (request.finished and self._rl_store_versioning_enabled() and self.dist_config.world_size > 1):
                     raise
                 # Peers may already be waiting to commit. Vote even if this rank
                 # failed before loading a tensor (e.g. malformed per-rank IPC).
-                local_error = f'{type(e).__name__}: {e}'
             if request.finished:
                 self._commit_weight_update(request.weight_version, local_error)
 
@@ -2508,10 +2540,13 @@ class BaseModelAgent:
                     if weights:
                         self._pending_weight_group = group_name
                 except Exception as exc:
+                    local_error = f'{type(exc).__name__}: {exc}'
+                    if request.finished:
+                        # Peers that loaded must not finalize while this rank stops here.
+                        self._agree_weight_update_error(local_error)
                     if request.finished and self._rl_store_versioning_enabled() and self.dist_config.world_size > 1:
                         # Peers that loaded successfully will vote after finalization.
-                        self._advance_rl_store_weight_version(version=request.weight_version,
-                                                              local_error=f'{type(exc).__name__}: {exc}')
+                        self._advance_rl_store_weight_version(version=request.weight_version, local_error=local_error)
                     raise
 
                 if request.finished:

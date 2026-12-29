@@ -150,8 +150,24 @@ def _send_ipc(agent, monkeypatch, weights, version=None):
     return agent.update_weights_from_ipc(request)
 
 
-def _fail_vote(votes, vote, group):
-    votes[:] = [vote, (vote[0], 'RuntimeError: injected vote failure')]
+class _Peer:
+    """Fill the other rank's share of the two collectives of a versioned
+    refresh: the error agreement before finalization (error or None) and the
+    version vote ((version, error))."""
+
+    def __init__(self, error=None, vote_error=None, index=0):
+        self.error = error
+        self.vote_error = error if vote_error is None else vote_error
+        self.index = index
+        self.calls = []
+
+    def all_gather_object(self, out, local, group):
+        self.calls.append(local)
+        shares = [None, None]
+        shares[self.index] = local
+        shares[1 - self.index] = (local[0], self.vote_error) if isinstance(local, tuple) else self.error
+        out[:] = shares
+        out[:] = shares
 
 
 def test_level2_rebuild_requires_new_full_load(monkeypatch):
@@ -276,10 +292,12 @@ def test_version_vote_failure_keeps_full_load_mode(monkeypatch, kind):
         target.first = torch.nn.Parameter(target.first.clone())
 
     monkeypatch.setattr(agent_module, 'process_weights_after_loading', replace_parameter)
-    monkeypatch.setattr(agent_module.dist, 'all_gather_object', _fail_vote)
+    peer = _Peer(vote_error='RuntimeError: injected vote failure')
+    monkeypatch.setattr(agent_module.dist, 'all_gather_object', peer.all_gather_object)
     weights = {'first': _tensor(1), 'second': _tensor(2)}
     ok, message = transport.send(weights, finished=True, version='new')
     assert not ok and 'injected vote failure' in message
+    assert peer.calls == [None, ('new', None)]
     assert agent._weights_need_full_load
     assert not agent.can_reuse_weight_version('new')
     monkeypatch.setattr(agent_module.dist, 'all_gather_object', lambda votes, vote, group: None)
@@ -306,10 +324,97 @@ def test_update_weights_from_ipc_requires_full_first_update(monkeypatch):
 
 def test_ipc_version_vote_failure_keeps_full_load_mode(monkeypatch):
     agent, _ = _make_agent(monkeypatch, store=True, world_size=2)
-    monkeypatch.setattr(agent_module.dist, 'all_gather_object', _fail_vote)
+    peer = _Peer(vote_error='RuntimeError: injected vote failure')
+    monkeypatch.setattr(agent_module.dist, 'all_gather_object', peer.all_gather_object)
     ok, message = _send_ipc(agent, monkeypatch, {'first': _tensor(1), 'second': _tensor(2)}, version='new')
     assert not ok and 'injected vote failure' in message
+    assert peer.calls == [None, ('new', None)]
     assert agent._weights_need_full_load
+
+
+def _send_versioned(kind, agent, monkeypatch, weights):
+    if kind == 'ipc':
+        return _send_ipc(agent, monkeypatch, weights, version='new')
+    return _Transport(agent, monkeypatch, kind).send(weights, finished=True, version='new')
+
+
+@pytest.mark.parametrize('kind', ['update_params', 'distributed', 'ipc'])
+@pytest.mark.parametrize('peer_error', [
+    "update left 1 parameters unwritten: ['main.second']",
+    'ValueError: malformed per-rank IPC',
+])
+def test_peer_failure_stops_this_rank_before_finalization(monkeypatch, kind, peer_error):
+    agent, _ = _make_agent(monkeypatch, store=True, world_size=2)
+    peer = _Peer(error=peer_error)
+    monkeypatch.setattr(agent_module.dist, 'all_gather_object', peer.all_gather_object)
+    ok, message = _send_versioned(kind, agent, monkeypatch, {'first': _tensor(1), 'second': _tensor(2)})
+    assert not ok and 'rank 1' in message and peer_error in message
+    assert peer.calls == [None, ('new', 'RuntimeError: Weight update failed on rank 1: ' + peer_error)]
+    agent_module.process_weights_after_loading.assert_not_called()
+    agent.reset_graph_runner.assert_not_called()
+    assert agent._weights_need_full_load
+
+
+@pytest.mark.parametrize('kind', ['update_params', 'distributed', 'ipc'])
+def test_own_coverage_failure_is_agreed_before_the_vote(monkeypatch, kind):
+    agent, _ = _make_agent(monkeypatch, store=True, world_size=2)
+    agent.rank = agent.dist_ctx.rank = 1
+    peer = _Peer(index=1)
+    monkeypatch.setattr(agent_module.dist, 'all_gather_object', peer.all_gather_object)
+    ok, message = _send_versioned(kind, agent, monkeypatch, {'first': _tensor(1)})
+    assert not ok and 'rank 1' in message and 'unwritten' in message
+    assert len(peer.calls) == 2
+    assert peer.calls[0] == "update left 1 parameters unwritten: ['main.second']"
+    assert peer.calls[1] == ('new', 'RuntimeError: ' + peer.calls[0])
+    agent_module.process_weights_after_loading.assert_not_called()
+    agent.reset_graph_runner.assert_not_called()
+    assert agent._weights_need_full_load
+
+
+def test_peer_failure_stops_this_rank_without_store_versioning(monkeypatch):
+    agent, _ = _make_agent(monkeypatch, world_size=2)
+    peer = _Peer(error="update left 1 parameters unwritten: ['main.second']")
+    monkeypatch.setattr(agent_module.dist, 'all_gather_object', peer.all_gather_object)
+    ok, message = _send_ipc(agent, monkeypatch, {'first': _tensor(1), 'second': _tensor(2)})
+    assert not ok and 'rank 1' in message and 'unwritten' in message
+    assert peer.calls == [None]
+    agent_module.process_weights_after_loading.assert_not_called()
+    assert agent._weights_need_full_load
+
+
+def test_two_rank_ipc_refresh_with_one_incomplete_rank_fails_together(tmp_path):
+    import torch.distributed as dist
+    import torch.multiprocessing as mp
+
+    if not dist.is_gloo_available():
+        pytest.skip('requires Gloo')
+    mp.spawn(_exercise_ipc_peer_coverage_failure, args=((tmp_path / 'gloo').as_uri(), ), nprocs=2)
+
+
+def _exercise_ipc_peer_coverage_failure(rank, rendezvous):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    dist.init_process_group('gloo',
+                            init_method=rendezvous,
+                            world_size=2,
+                            rank=rank,
+                            timeout=timedelta(seconds=30))
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            agent, _ = _make_agent(patch, store=True, world_size=2)
+            agent.rank = rank
+            agent.dist_ctx.rank = rank
+            agent.dist_ctx.cpu_group = dist.group.WORLD
+            weights = {'first': _tensor(1)} if rank == 1 else {'first': _tensor(1), 'second': _tensor(2)}
+            ok, message = _send_ipc(agent, patch, weights, version='new')
+            assert not ok and 'rank 1' in message and 'unwritten' in message
+            agent_module.process_weights_after_loading.assert_not_called()
+            agent.reset_graph_runner.assert_not_called()
+            assert agent._weights_need_full_load
+    finally:
+        dist.destroy_process_group()
 
 
 def test_incomplete_ipc_acknowledges_release_before_failing(monkeypatch):
