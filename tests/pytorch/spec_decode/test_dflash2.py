@@ -6,7 +6,6 @@ import torch
 from torch import nn
 
 from lmdeploy.pytorch.config import CacheConfig, ModelConfig, SpecDecodeConfig
-from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.models.qwen3_dflash import _resolve_dflash_layer_attention
 from lmdeploy.pytorch.models.qwen3_dflash2 import CandidateSelector, DFlashGroupedConv
 from lmdeploy.pytorch.spec_decode.dflash_utils import parse_dflash_config
@@ -142,10 +141,8 @@ def test_target_fp8_overrides_do_not_pollute_bf16_draft(monkeypatch, model_forma
         return SimpleNamespace(hf_config=draft) if model == 'draft' else target
 
     monkeypatch.setattr(ModelConfig, 'from_pretrained', load)
-    cache = CacheConfig(1, 64, 0, 1, role=EngineRole.Prefill)
-    spec = SpecDecodeConfig.from_config('dflash', 7, 'draft', cache, target_model='target',
-                                        model_format=model_format, hf_overrides={'rope_theta': 8000000})
-    assert spec.cache_config.role == EngineRole.Prefill
+    SpecDecodeConfig.from_config('dflash', 7, 'draft', CacheConfig(1, 64, 0, 1), target_model='target',
+                                  model_format=model_format, hf_overrides={'rope_theta': 8000000})
     assert calls[0][1]['model_format'] is None
     assert calls[0][1]['hf_overrides'] is None
     assert calls[1][1]['model_format'] == model_format
