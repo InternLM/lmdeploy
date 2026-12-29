@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -226,13 +227,19 @@ class ChatRunner:
         )
         await asyncio.shield(cleanup_task)
 
-    def _bind_disconnect(self, raw_request) -> Any:
-        """Bind the client-disconnect probe for suspend waits, returning the
-        previous slot."""
+    @contextmanager
+    def _bind_disconnect(self, raw_request):
+        """Bind the client-disconnect probe for suspend waits when present."""
+        probe = getattr(raw_request, 'is_disconnected', None) if raw_request is not None else None
+        if probe is None:
+            yield
+            return
         previous = getattr(self.session, '_is_disconnected', None)
-        self.session._is_disconnected = (
-            getattr(raw_request, 'is_disconnected', None) if raw_request is not None else None)
-        return previous
+        self.session._is_disconnected = probe
+        try:
+            yield
+        finally:
+            self.session._is_disconnected = previous
 
     async def _discard_routed_experts(self, raw_routes: Any) -> None:
         keys = _routed_expert_keys(raw_routes)
@@ -255,94 +262,93 @@ class ChatRunner:
             or self.request.logprobs
             or self.request.return_logprob
         )
-        previous_disconnect = self._bind_disconnect(raw_request)
         try:
-            async for res in self.result_generator:
-                delta_text = res.response or ''
-                delta_token_ids = res.token_ids if res.token_ids is not None else []
-                try:
-                    parser_kwargs = {}
-                    if getattr(self.response_parser, 'requires_output_chunks', False):
-                        parser_kwargs['engine_final'] = res.finish_reason is not None
-                    stream_deltas = self.response_parser.stream_chunk(
-                        delta_text,
-                        delta_token_ids,
-                        final=res.finish_reason is not None,
-                        **parser_kwargs,
-                    )
-                    if self.content_stop is not None:
-                        if res.finish_reason == 'stop' and delta_token_ids:
-                            # The engine included its terminal ID. Preserve that stop and flush any pending prefix.
-                            stream_deltas = self.content_stop.filter_deltas([], final=True) + stream_deltas
-                        else:
-                            stream_deltas = self.content_stop.filter_deltas(
-                                stream_deltas, final=res.finish_reason is not None,
-                                can_stop=res.generate_token_len > (self.gen_config.min_new_tokens or 0))
-                    if not stream_deltas:
-                        # With no visible parser output, emit only when this
-                        # engine result still carries transport-level data.
-                        has_token_metadata = return_token_metadata and bool(delta_token_ids)
+            with self._bind_disconnect(raw_request):
+                async for res in self.result_generator:
+                    delta_text = res.response or ''
+                    delta_token_ids = res.token_ids if res.token_ids is not None else []
+                    try:
+                        parser_kwargs = {}
+                        if getattr(self.response_parser, 'requires_output_chunks', False):
+                            parser_kwargs['engine_final'] = res.finish_reason is not None
+                        stream_deltas = self.response_parser.stream_chunk(
+                            delta_text,
+                            delta_token_ids,
+                            final=res.finish_reason is not None,
+                            **parser_kwargs,
+                        )
+                        if self.content_stop is not None:
+                            if res.finish_reason == 'stop' and delta_token_ids:
+                                # The engine included its terminal ID. Preserve that stop and flush any pending prefix.
+                                stream_deltas = self.content_stop.filter_deltas([], final=True) + stream_deltas
+                            else:
+                                stream_deltas = self.content_stop.filter_deltas(
+                                    stream_deltas, final=res.finish_reason is not None,
+                                    can_stop=res.generate_token_len > (self.gen_config.min_new_tokens or 0))
+                        if not stream_deltas:
+                            # With no visible parser output, emit only when this
+                            # engine result still carries transport-level data.
+                            has_token_metadata = return_token_metadata and bool(delta_token_ids)
+                            if (
+                                res.finish_reason is None
+                                and not has_token_metadata
+                                and res.cache_block_ids is None
+                            ):
+                                continue
+                            stream_deltas = [(DeltaMessage(role='assistant', content=''), False)]
+
+                    except Exception as err:
+                        await self._discard_routed_experts(getattr(res, 'routed_experts', None))
+                        raise RequestError(ErrorCode.INVALID_REQUEST, f'Failed to parse output: {err}') from err
+
+                    for delta_index, (delta_message, tool_emitted) in enumerate(stream_deltas):
+                        if tool_emitted:
+                            streaming_tools = True
+
+                        is_last_delta = delta_index == len(stream_deltas) - 1
+                        stop_sequence = getattr(res, 'stop_sequence', None)
+                        finish_reason = res.finish_reason if is_last_delta else None
+                        if (finish_reason in ('length', 'stop') and self.content_stop is not None
+                                and self.content_stop.matched):
+                            finish_reason, stop_sequence = 'stop', self.content_stop.matched
+                        if named_calls is not None:
+                            for call in delta_message.tool_calls or []:
+                                if call.function is not None and call.function.name:
+                                    named_calls[call.index] = call.function.name
+                            try:
+                                self._validate_named_tool_output(
+                                    list(named_calls.values()), finish_reason, stop_sequence)
+                            except BaseException:
+                                await self._discard_routed_experts(getattr(res, 'routed_experts', None))
+                                raise
                         if (
-                            res.finish_reason is None
-                            and not has_token_metadata
-                            and res.cache_block_ids is None
-                        ):
-                            continue
-                        stream_deltas = [(DeltaMessage(role='assistant', content=''), False)]
+                                self.request.tool_choice != 'none'
+                                and self.response_parser.tool_parser is not None
+                                and finish_reason == 'stop'
+                                and stop_sequence is None
+                                and streaming_tools):
+                            finish_reason = 'tool_calls'
 
-                except Exception as err:
-                    await self._discard_routed_experts(getattr(res, 'routed_experts', None))
-                    raise RequestError(ErrorCode.INVALID_REQUEST, f'Failed to parse output: {err}') from err
-
-                for delta_index, (delta_message, tool_emitted) in enumerate(stream_deltas):
-                    if tool_emitted:
-                        streaming_tools = True
-
-                    is_last_delta = delta_index == len(stream_deltas) - 1
-                    stop_sequence = getattr(res, 'stop_sequence', None)
-                    finish_reason = res.finish_reason if is_last_delta else None
-                    if (finish_reason in ('length', 'stop') and self.content_stop is not None
-                            and self.content_stop.matched):
-                        finish_reason, stop_sequence = 'stop', self.content_stop.matched
-                    if named_calls is not None:
-                        for call in delta_message.tool_calls or []:
-                            if call.function is not None and call.function.name:
-                                named_calls[call.index] = call.function.name
-                        try:
-                            self._validate_named_tool_output(
-                                list(named_calls.values()), finish_reason, stop_sequence)
-                        except BaseException:
-                            await self._discard_routed_experts(getattr(res, 'routed_experts', None))
-                            raise
-                    if (
-                            self.request.tool_choice != 'none'
-                            and self.response_parser.tool_parser is not None
-                            and finish_reason == 'stop'
-                            and stop_sequence is None
-                            and streaming_tools):
-                        finish_reason = 'tool_calls'
-
-                    yield ChatStreamChunk(
-                        delta_message=delta_message,
-                        tool_emitted=tool_emitted,
-                        finish_reason=finish_reason,
-                        token_ids=delta_token_ids if is_last_delta else [],
-                        logprobs=res.logprobs if is_last_delta else None,
-                        input_token_len=res.input_token_len,
-                        generate_token_len=res.generate_token_len,
-                        cached_tokens=res.cached_tokens,
-                        routed_experts=res.routed_experts if finish_reason is not None else None,
-                        cache_block_ids=res.cache_block_ids,
-                        pd_handoff=res.pd_handoff,
-                        reasoning_tokens=self.response_parser.reasoning_tokens,
-                        is_last_delta=is_last_delta,
-                        stop_sequence=stop_sequence if is_last_delta else None,
-                        weight_version_spans=(
-                            getattr(res, 'weight_version_spans', None)
-                            if is_last_delta and finish_reason is not None else None),
-                    )
+                        yield ChatStreamChunk(
+                            delta_message=delta_message,
+                            tool_emitted=tool_emitted,
+                            finish_reason=finish_reason,
+                            token_ids=delta_token_ids if is_last_delta else [],
+                            logprobs=res.logprobs if is_last_delta else None,
+                            input_token_len=res.input_token_len,
+                            generate_token_len=res.generate_token_len,
+                            cached_tokens=res.cached_tokens,
+                            routed_experts=res.routed_experts if finish_reason is not None else None,
+                            cache_block_ids=res.cache_block_ids,
+                            pd_handoff=res.pd_handoff,
+                            reasoning_tokens=self.response_parser.reasoning_tokens,
+                            is_last_delta=is_last_delta,
+                            stop_sequence=stop_sequence if is_last_delta else None,
+                            weight_version_spans=(
+                                getattr(res, 'weight_version_spans', None)
+                                if is_last_delta and finish_reason is not None else None),
+                        )
         finally:
-            self.session._is_disconnected = previous_disconnect
             await self.close()
 
     async def collect_prefill(self, raw_request):
@@ -428,27 +434,26 @@ class ChatRunner:
         output_chunks: list[tuple[str, list[int], bool]] | None = (
             [] if getattr(self.response_parser, 'requires_output_chunks', False) else None)
         completed = False
-        previous_disconnect = self._bind_disconnect(raw_request)
         try:
-            async for res in self.result_generator:
-                if raw_request is not None and await raw_request.is_disconnected():
-                    await self.session.async_abort()
-                    raise RequestError(ErrorCode.INVALID_REQUEST, 'Client disconnected')
-                final_res = res
-                text += res.response or ''
-                if output_chunks is not None:
-                    # Keep even empty-text batches: their IDs may complete a
-                    # UTF-8 character in the following native decode result.
-                    output_chunks.append((res.response or '', res.token_ids or [], res.finish_reason is not None))
-                if res.token_ids:
-                    final_token_ids.extend(res.token_ids)
-                if res.logprobs:
-                    final_logprobs.extend(res.logprobs)
-                cache_block_ids.append(res.cache_block_ids)
-                remote_token_ids.append(res.token_ids)
-            completed = final_res is not None
+            with self._bind_disconnect(raw_request):
+                async for res in self.result_generator:
+                    if raw_request is not None and await raw_request.is_disconnected():
+                        await self.session.async_abort()
+                        raise RequestError(ErrorCode.INVALID_REQUEST, 'Client disconnected')
+                    final_res = res
+                    text += res.response or ''
+                    if output_chunks is not None:
+                        # Keep even empty-text batches: their IDs may complete a
+                        # UTF-8 character in the following native decode result.
+                        output_chunks.append((res.response or '', res.token_ids or [], res.finish_reason is not None))
+                    if res.token_ids:
+                        final_token_ids.extend(res.token_ids)
+                    if res.logprobs:
+                        final_logprobs.extend(res.logprobs)
+                    cache_block_ids.append(res.cache_block_ids)
+                    remote_token_ids.append(res.token_ids)
+                completed = final_res is not None
         finally:
-            self.session._is_disconnected = previous_disconnect
             try:
                 await self.close(record_reasoning=not completed)
             except BaseException:

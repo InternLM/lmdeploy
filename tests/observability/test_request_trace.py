@@ -9,6 +9,7 @@ import asyncio
 import dataclasses
 import enum
 import importlib.util
+import inspect
 import json
 import logging
 import sys
@@ -57,7 +58,7 @@ def output(tokens=(), timestamp=0, events=(), status='SUCCESS'):
     return NS(token_ids=list(tokens), req_metrics=NS(token_timestamp=timestamp, engine_events=list(events),
                                                    cached_tokens=2), status=status,
               logprobs=None, logits=None, last_hidden_state=None, routed_experts=None,
-              cache_block_ids=None, pd_handoff=None, input_multimodals_request=None)
+              cache_block_ids=None, pd_handoff=None, input_multimodals_request=None, error_msg=None)
 
 
 def event(name, timestamp):
@@ -427,7 +428,7 @@ class ASGITests(RecordTestCase):
 # Compile original classes/methods with postponed annotations and CPU fakes.
 # This catches integration bugs in the modified generate path and safe_run cleanup.
 def load_engine():
-    namespace = dict(enum=enum, asyncio=asyncio, time=time, dataclasses=dataclasses, Any=object,
+    namespace = dict(enum=enum, asyncio=asyncio, inspect=inspect, time=time, dataclasses=dataclasses, Any=object,
                      asynccontextmanager=asynccontextmanager, logger=logging.getLogger('test'),
                      trace_preprocess=obs.trace_preprocess, trace_generate=obs.trace_generate)
     def exec_nodes(path, names):
@@ -448,8 +449,7 @@ def load_engine():
     path = SOURCE / 'lmdeploy/serve/core/async_engine.py'
     tree = ast.parse(path.read_text())
     engine = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'AsyncEngine')
-    methods = ('generate', 'safe_run', '_stream_with_multimodal_recompute', '_request_error_from_status')
-    engine.body = [n for n in engine.body if getattr(n, 'name', '') in methods]
+    engine.body = [n for n in engine.body if getattr(n, 'name', '') != '__init__']
     nodes = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name in ('GenOut', 'PreprocessedRequest')]
     module = ast.Module(body=[ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0)]
                        + nodes + [engine], type_ignores=[])
@@ -466,10 +466,10 @@ class EngineIntegrationTests(RecordTestCase):
 
     def engine(self, mode='success'):
         ns = self.ns
-        statuses = NS(SUCCESS='SUCCESS', FINISH='FINISH', CANCEL='CANCEL', INTERNAL_ENGINE_ERROR='ERROR',
-                      INPUT_LENGTH_ERROR='LENGTH', NOT_SUPPORTED='UNSUPPORTED', SESSION_REPEAT='REPEAT',
-                      PREFIX_CACHE_CONFLICT='CONFLICT', ENGINE_STOP_ERROR='STOP', SESSION_NOT_EXIST='NO_SESSION',
-                      HANDLER_NOT_EXIST='NO_HANDLER', NO_QUEUE='NO_QUEUE')
+        statuses = NS(SUCCESS='SUCCESS', FINISH='FINISH', CANCEL='CANCEL', SUSPENDED='SUSPENDED',
+                      INTERNAL_ENGINE_ERROR='ERROR', INPUT_LENGTH_ERROR='LENGTH', NOT_SUPPORTED='UNSUPPORTED',
+                      SESSION_REPEAT='REPEAT', PREFIX_CACHE_CONFLICT='CONFLICT', ENGINE_STOP_ERROR='STOP',
+                      SESSION_NOT_EXIST='NO_SESSION', HANDLER_NOT_EXIST='NO_HANDLER', NO_QUEUE='NO_QUEUE')
         ns['ResponseType'] = statuses
         ns['EngineOutput'] = lambda status, tokens: output(tokens, status=status)
         # Keep the fake aligned with the current engine state, which also
@@ -519,7 +519,8 @@ class EngineIntegrationTests(RecordTestCase):
         trace = obs.RequestTrace()
         trace.preprocessed = time.monotonic()
         config = NS(logprob_start_len=-1, ignore_eos=True, stop_token_ids=[], skip_special_tokens=True,
-                    spaces_between_special_tokens=True, include_stop_str_in_output=False, migration_request=None)
+                    spaces_between_special_tokens=True, include_stop_str_in_output=False, migration_request=None,
+                    max_new_tokens=None, min_new_tokens=0, routed_experts_start_len=0, return_routed_experts=False)
         request = ns['PreprocessedRequest'](session=mgr.get(7), inputs={'input_ids': [1]},
                                              input_token_len=1, gen_config=config, adapter_name=None, trace=trace)
         return e, request, h

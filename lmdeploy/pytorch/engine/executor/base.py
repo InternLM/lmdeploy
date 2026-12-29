@@ -48,6 +48,8 @@ class _WorkerCachePlanSizes(NamedTuple):
 class ExecutorBase:
     """Executor base class."""
 
+    supports_suspend_sleep: bool = True
+
     def __init__(self,
                  model_path: str,
                  model_config: ModelConfig,

@@ -256,6 +256,8 @@ class MPExecutor(ExecutorBase):
         port = os.environ['MASTER_PORT']
         setup_master_addr(addr, port)
 
+    supports_suspend_sleep: bool = False
+
     def __init__(self,
                  model_path: str,
                  model_config: ModelConfig,

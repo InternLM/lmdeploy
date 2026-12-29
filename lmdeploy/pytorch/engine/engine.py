@@ -784,10 +784,12 @@ class Engine(EngineBase):
         logger.info('PyTorch engine sleep cleanup %s %s active responses and ended %s sessions.',
                     action, count, len(session_ids))
 
-    async def get_sleep_error(self, level: int = 1) -> str | None:
+    async def get_sleep_error(self, level: int = 1, mode: str = 'cancel') -> str | None:
         """Return an unsupported sleep reason without changing engine state."""
         if level != 1 and self._is_dflash2():
             return 'DFlash2 supports only level-1 sleep; level-2 storage replacement is not supported.'
+        if mode == 'suspend' and not getattr(self.executor, 'supports_suspend_sleep', True):
+            return 'Sleep mode="suspend" is not supported by the deprecated MP executor; use RayExecutor.'
         return None
 
     async def can_reuse_weight_version(self, weight_version: str) -> bool:
@@ -809,7 +811,8 @@ class Engine(EngineBase):
             raise ValueError(f'Unsupported sleep mode: {mode!r}')
         if mode == 'suspend' and weight_version is not None:
             raise ValueError('Sleep mode="suspend" does not accept a committed weight_version')
-        if error := await self.get_sleep_error(level):
+        error_kwargs = {'mode': mode} if mode != 'cancel' else {}
+        if error := await self.get_sleep_error(level, **error_kwargs):
             raise ValueError(error)
         logger.info('PyTorch engine sleep requested: level=%s mode=%s.', level, mode)
         previous_tags = self._sleeping_tags.copy()

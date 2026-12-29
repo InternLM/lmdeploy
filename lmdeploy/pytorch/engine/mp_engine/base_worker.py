@@ -219,9 +219,10 @@ class EngineWorkerBase:
         """
         return self.engine.p2p_drop_connect(drop_conn_request)
 
-    async def get_sleep_error(self, level: int = 1) -> str | None:
+    async def get_sleep_error(self, level: int = 1, mode: str = 'cancel') -> str | None:
         """Forward the side-effect-free sleep capability query."""
-        return await self.engine.get_sleep_error(level)
+        kwargs = {'mode': mode} if mode != 'cancel' else {}
+        return await self.engine.get_sleep_error(level, **kwargs)
 
     async def can_reuse_weight_version(self, weight_version: str) -> bool:
         """Check whether this engine can reuse the requested Store version."""

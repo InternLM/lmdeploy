@@ -8,7 +8,7 @@ from lmdeploy.pytorch.disagg.conn.protocol import (
 
 class EngineBase:
 
-    async def get_sleep_error(self, level: int = 1) -> str | None:
+    async def get_sleep_error(self, level: int = 1, mode: str = 'cancel') -> str | None:
         """Check sleep capability without changing sessions or engine state."""
         raise NotImplementedError('This method is not implemented.')
 

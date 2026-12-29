@@ -1284,3 +1284,409 @@ def test_model_agent_sleep_aligns_dispatched_steps_across_tp_ranks(monkeypatch):
                     return_exceptions=True)
 
     asyncio.run(run())
+
+
+def test_mp_executor_rejects_suspend_sleep_and_mp_engine_forwards_mode():
+    from lmdeploy.pytorch.engine.executor.mp_executor import MPExecutor
+    from lmdeploy.pytorch.engine.executor.ray_executor import RayExecutor
+    from lmdeploy.pytorch.engine.executor.uni_executor import UniExecutor
+    from lmdeploy.pytorch.engine.mp_engine.base_worker import EngineWorkerBase
+
+    async def run():
+        assert MPExecutor.supports_suspend_sleep is False
+        assert RayExecutor.supports_suspend_sleep is True
+        assert UniExecutor.supports_suspend_sleep is True
+
+        req_mgr = RequestManager()
+        engine = Engine.__new__(Engine)
+        engine.req_manager = req_mgr
+        engine.executor = MPExecutor.__new__(MPExecutor)
+        engine.scheduler = SimpleNamespace(reset_cache_after_worker_drain=Mock())
+        engine._sleeping_tags = set()
+        engine._engine_loop = None
+        engine.specdecode_config = None
+        engine.end_session = Mock()
+
+        assert await engine.get_sleep_error(1) is None
+        assert await engine.get_sleep_error(1, mode='cancel') is None
+        err = await engine.get_sleep_error(1, mode='suspend')
+        assert err is not None and 'MP executor' in err
+
+        with pytest.raises(ValueError, match='MP executor'):
+            await engine.sleep(1, mode='suspend')
+        assert engine._sleeping_tags == set()
+        assert req_mgr._blocked_reject_type == ResponseType.CANCEL
+
+        # Verify MPEngine -> EngineWorkerBase -> Engine forwards mode='suspend' cleanly.
+        worker = EngineWorkerBase.__new__(EngineWorkerBase)
+        worker.engine = engine
+        mp_engine = MPEngine.__new__(MPEngine)
+
+        async def rpc_async(method, *args, **kwargs):
+            return await getattr(worker, method)(*args, **kwargs)
+
+        mp_engine._collective_rpc_async = rpc_async
+        assert await mp_engine.get_sleep_error(1) is None
+        mp_err = await mp_engine.get_sleep_error(1, mode='suspend')
+        assert mp_err == err
+
+        # Verify AsyncEngine rejects before mutating any sleep state or active requests.
+        ae = _make_engine(_Handle(), None)
+        ae.engine = mp_engine
+        ae.stop_all_session = AsyncMock()
+        with pytest.raises(RequestError) as exc_info:
+            await ae.sleep(1, mode='suspend')
+        assert exc_info.value.code == ErrorCode.UNSUPPORTED_FEATURE
+        assert ae.is_sleeping is False
+        assert ae.sleeping_tags == set()
+        assert ae._sleep_mode is None
+        assert ae._get_resume_event().is_set()
+        assert ae.policy_version is None
+        ae.stop_all_session.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_supported_executor_drains_delayed_prefetched_step_before_suspend_resume(monkeypatch):
+    """Supported executors (UniExecutor/BaseModelAgent) drain delayed N+1
+    outputs on sleep."""
+    from collections import deque
+    from contextlib import nullcontext
+
+    from lmdeploy.pytorch.engine.executor.uni_executor import UniExecutor
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_module
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, SleepWakeupState
+
+    async def run():
+        step2_started = asyncio.Event()
+        release_step2 = asyncio.Event()
+
+        class _FakeCudaEvent:
+            def record(self):
+                pass
+
+            def query(self):
+                return True
+
+            def wait(self):
+                pass
+
+        monkeypatch.setattr(torch.cuda, 'stream', lambda stream: nullcontext())
+        monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
+        monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
+        monkeypatch.setattr(torch.cuda, 'Event', _FakeCudaEvent)
+        monkeypatch.setattr(agent_module, '_record_forward_input_stream', lambda inputs, stream: None)
+
+        agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.rank = 0
+        agent.state = SleepWakeupState()
+        agent.dist_config = SimpleNamespace(dp=1, attn_tp=1)
+        agent.dist_ctx = SimpleNamespace(rank=0, dist_config=SimpleNamespace(dp=1))
+        agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+        agent.memdecode_agent = agent.kv_connector = agent.pd_runtime = None
+        agent.cache_engine = agent.state_cache_engine = object()
+        agent.spec_agent = SimpleNamespace(
+            get_model=lambda: None, reset_runtime_state=lambda: None, reset_graph_runner=lambda: None)
+        agent.strategy_factory = SimpleNamespace(build_step_inputs=lambda: object())
+        agent.ssm_state_cursor = object()
+        agent._prev_chunk_output = agent._prev_chunk_last_logit = None
+        agent.all_context = lambda: nullcontext()
+        agent._update_params_ipc_tensor = agent._update_params_ipc_event = object()
+        agent.stream = SimpleNamespace(wait_event=lambda event: None)
+        agent.out_stream = object()
+        agent.patched_model = SimpleNamespace(get_model=lambda: SimpleNamespace(to=lambda **kwargs: None))
+        agent._in_que, agent._out_que, agent._pre_in_que = asyncio.Queue(), asyncio.Queue(), asyncio.Queue()
+        agent._pending_h2d_transfers, agent._pending_steps = deque(), 0
+        agent._idle_event = asyncio.Event()
+        agent._idle_event.set()
+
+        async def async_step(step, token):
+            if step == 2:
+                step2_started.set()
+                await release_step2.wait()
+            payload = SimpleNamespace(token=token, to_cpu=lambda tok=token: SimpleNamespace(token=tok))
+            agent._out_que.put_nowait((payload, _FakeCudaEvent()))
+
+        agent._async_step = async_step
+        agent._background_task = asyncio.create_task(agent._async_loop_background())
+        agent._preprocess_task = asyncio.create_task(agent._async_loop_inputs_preprocess())
+
+        executor = UniExecutor.__new__(UniExecutor)
+        executor.model_agent = agent
+        try:
+            # Submit step 1 (v0 token 41) and prefetched step 2 (stale v0 token 42).
+            await executor.forward_async({'step': 1, 'token': 41})
+            await executor.forward_async({'step': 2, 'token': 42})
+            assert (await asyncio.wait_for(executor.get_output_async(), timeout=2)).token == 41
+            await asyncio.wait_for(step2_started.wait(), timeout=2)
+
+            sleep_task = asyncio.create_task(executor.sleep(level=1))
+            await asyncio.sleep(0.02)
+            assert not sleep_task.done()
+            # Release delayed step 2; BaseModelAgent.sleep() waits for it then drains _out_que.
+            release_step2.set()
+            await asyncio.wait_for(sleep_task, timeout=2)
+            assert agent._out_que.empty()
+
+            # Resumed step under v1 returns token 81 (never stale token 42).
+            agent.state.is_sleeping = False
+            await executor.forward_async({'step': 3, 'token': 81})
+            assert (await asyncio.wait_for(executor.get_output_async(), timeout=2)).token == 81
+        finally:
+            release_step2.set()
+            for task in (agent._background_task, agent._preprocess_task):
+                if task is not None and not task.done():
+                    task.cancel()
+            await asyncio.gather(agent._background_task, agent._preprocess_task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_sdk_session_reuse_after_abort_and_suspended_abort_conflict():
+    from lmdeploy.serve.managers.session_manager import SessionManager
+
+    async def run():
+        handle = _Handle()
+        mgr = SessionManager()
+        mgr.build_request_handle_pool(SimpleNamespace(create_instance=lambda: handle), 2)
+        dispatches = []
+        turn_mode = {'step': 'turn1_abort'}
+        turn1_yielded = asyncio.Event()
+        turn1_release = asyncio.Event()
+        prep_entered = asyncio.Event()
+        prep_release = asyncio.Event()
+        suspended_entered = asyncio.Event()
+
+        @asynccontextmanager
+        async def safe_run(*args, **kwargs):
+            dispatches.append(list(kwargs['input_ids']))
+            mode = turn_mode['step']
+
+            async def gen():
+                if mode == 'turn1_abort':
+                    yield EngineOutput(ResponseType.SUCCESS, [1])
+                    turn1_yielded.set()
+                    await turn1_release.wait()
+                    yield EngineOutput(ResponseType.CANCEL, [])
+                elif mode == 'turn2_ok':
+                    yield EngineOutput(ResponseType.FINISH, [2, 3])
+                elif mode == 'suspend_then_abort':
+                    ae._resume_event.clear()
+                    yield EngineOutput(ResponseType.SUSPENDED, [4], routed_experts='k-susp')
+                    suspended_entered.set()
+
+            yield gen()
+
+        ae = _make_engine(handle, safe_run, policy_version=0)
+        ae.session_mgr = mgr
+        ae.session_len = 64
+        ae.stop_words = []
+        ae.hf_gen_cfg = {}
+        ae.backend_config = SimpleNamespace(dp=1, max_batch_size=2, adapters=[], enable_prefix_caching=False)
+        ae.request_logger = SimpleNamespace(log_prompt=lambda *a, **kw: None,
+                                            log_inputs=lambda *a, **kw: None,
+                                            log_response=lambda *a, **kw: None)
+        ae._determine_gen_config = lambda input_ids, gen_config=None: gen_config or GenerationConfig(max_new_tokens=4)
+        ae.prompt_processor = SimpleNamespace(get_prompt_input=AsyncMock(return_value={'input_ids': [10]}))
+
+        session = mgr.get(101)
+
+        # 1) Turn 1 aborts via session.async_abort(); Turn 2 on the SAME Session must succeed.
+        prep1 = await ae.preprocess(messages=None, input_ids=[10], session_id=session,
+                                    gen_config=GenerationConfig(max_new_tokens=4))
+        t1 = asyncio.create_task(_collect(ae, prep1))
+        await asyncio.wait_for(turn1_yielded.wait(), timeout=1)
+        await session.async_abort()
+        turn1_release.set()
+        outs1 = await asyncio.wait_for(t1, timeout=1)
+        assert outs1[-1].finish_reason == 'abort'
+
+        turn_mode['step'] = 'turn2_ok'
+        session.update(prompt='second turn', response=None)
+        prep2 = await ae.preprocess(messages=None, input_ids=[20], session_id=session,
+                                    gen_config=GenerationConfig(max_new_tokens=4))
+        outs2 = await _collect(ae, prep2)
+        assert outs2[-1].finish_reason != 'abort'
+        assert ''.join(o.response for o in outs2) == '23'
+        assert dispatches == [[10], [20]]
+
+        # 2) While suspended, concurrent preprocess() raises REQUEST_CONFLICT without breaking
+        #    abort of the parked request; after abort + wakeup, Turn 3 on the same Session succeeds.
+        turn_mode['step'] = 'suspend_then_abort'
+        prep3 = await ae.preprocess(messages=None, input_ids=[30], session_id=session,
+                                    gen_config=GenerationConfig(max_new_tokens=4))
+        t3 = asyncio.create_task(_collect(ae, prep3))
+        await asyncio.wait_for(suspended_entered.wait(), timeout=1)
+        with pytest.raises(RequestError) as exc_info:
+            await ae.preprocess(messages=None, input_ids=[31], session_id=session,
+                                gen_config=GenerationConfig(max_new_tokens=4))
+        assert exc_info.value.code == ErrorCode.REQUEST_CONFLICT
+        await session.async_abort()
+        outs3 = await asyncio.wait_for(t3, timeout=1)
+        assert outs3[-1].finish_reason == 'abort'
+        assert 'k-susp' in handle.discarded
+
+        ae._resume_event.set()
+        turn_mode['step'] = 'turn2_ok'
+        prep4 = await ae.preprocess(messages=None, input_ids=[40], session_id=session,
+                                    gen_config=GenerationConfig(max_new_tokens=4))
+        outs4 = await _collect(ae, prep4)
+        assert ''.join(o.response for o in outs4) == '23'
+
+        # 3) Abort arriving during async preprocess() is preserved into generate().
+        async def slow_prompt_input(**kw):
+            prep_entered.set()
+            await prep_release.wait()
+            return {'input_ids': [50]}
+
+        ae.prompt_processor = SimpleNamespace(get_prompt_input=slow_prompt_input)
+        prep_task = asyncio.create_task(
+            ae.preprocess(messages='hello', session_id=session, gen_config=GenerationConfig(max_new_tokens=4)))
+        await asyncio.wait_for(prep_entered.wait(), timeout=1)
+        await session.async_abort()
+        prep_release.set()
+        prep5 = await asyncio.wait_for(prep_task, timeout=1)
+        before_dispatches = len(dispatches)
+        outs5 = await _collect(ae, prep5)
+        assert outs5[-1].finish_reason == 'abort'
+        assert len(dispatches) == before_dispatches
+
+    asyncio.run(run())
+
+
+def test_suspended_input_scoring_replays_after_wakeup():
+    from lmdeploy.messages import PytorchEngineConfig
+    from lmdeploy.serve.managers.session_manager import SessionManager
+    from lmdeploy.serve.openai.endpoints.generate import register as register_generate
+
+    async def run():
+        handle = _Handle()
+        mgr = SessionManager()
+        mgr.build_request_handle_pool(SimpleNamespace(create_instance=lambda: handle), 2)
+        calls = []
+        suspended_once = asyncio.Event()
+
+        @asynccontextmanager
+        async def safe_run(*args, **kwargs):
+            calls.append(kwargs)
+            idx = len(calls)
+
+            async def gen():
+                if idx == 1:
+                    ae._resume_event.clear()
+                    yield EngineOutput(ResponseType.SUSPENDED, [], logprobs=None, routed_experts='k-score-0')
+                    suspended_once.set()
+                else:
+                    yield EngineOutput(
+                        ResponseType.FINISH,
+                        [],
+                        logprobs=[{12: -0.25}, {13: -0.5}],
+                        routed_experts='k-score-1',
+                    )
+
+            yield gen()
+
+        ae = _make_engine(handle, safe_run, policy_version=0)
+        ae.session_mgr = mgr
+        ae.session_len = 64
+        ae.stop_words = []
+        ae.hf_gen_cfg = {}
+        ae.backend_config = PytorchEngineConfig(logprobs_mode='raw_logprobs', enable_return_routed_experts=True)
+        ae.request_logger = SimpleNamespace(log_prompt=lambda *a, **kw: None,
+                                            log_inputs=lambda *a, **kw: None,
+                                            log_response=lambda *a, **kw: None)
+        ae._determine_gen_config = lambda input_ids, gen_config=None: gen_config
+        ae.engine = SimpleNamespace(
+            sleep=AsyncMock(),
+            wakeup=Mock(),
+            get_sleep_error=AsyncMock(return_value=None),
+            discard_routed_experts_keys=handle.discard_routed_experts_keys,
+        )
+        ae.stop_all_session = AsyncMock()
+        ae.get_health_status = AsyncMock(return_value={'alive': True})
+        ae.get_schedule_metrics = Mock()
+
+        app = FastAPI()
+        app.add_middleware(
+            EngineSleepingMiddleware,
+            is_sleeping=lambda: ae.is_sleeping and getattr(ae, '_sleep_mode', None) != 'suspend',
+        )
+        ctx = SimpleNamespace(
+            async_engine=ae,
+            engine_config=ae.backend_config,
+            default_gen_config={},
+            session_manager=mgr,
+            create_session=lambda sid=None: mgr.get(sid if sid is not None else 77),
+            model_names=['demo'],
+            tokenizer=ae.tokenizer,
+            api_keys=None,
+            is_speculative_decoding=False,
+        )
+        router = APIRouter()
+        register_generate(router, ctx)
+        register_management(router, ctx)
+        app.include_router(router)
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+            req_task = asyncio.create_task(client.post('/generate', json={
+                'input_ids': [11, 12, 13],
+                'max_tokens': 0,
+                'return_logprob': True,
+                'logprob_start_len': 0,
+                'return_routed_experts': True,
+            }))
+            await asyncio.wait_for(suspended_once.wait(), timeout=1)
+            await asyncio.sleep(0.05)
+            # Must NOT return HTTP 200 with null scores while still sleeping.
+            assert not req_task.done()
+            assert 'k-score-0' in handle.discarded
+
+            # Wakeup replays the unfinished scoring pass and returns both input logprobs.
+            ae.is_sleeping = True
+            ae.sleeping_tags = {'weights', 'kv_cache'}
+            ae._sleep_mode = 'suspend'
+            wake_resp = await client.post('/wakeup', params={'policy_version': 1}, json={})
+            assert wake_resp.status_code == 200
+            resp = await asyncio.wait_for(req_task, timeout=2)
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body['meta_info']['finish_reason'] == {'type': 'length'}
+            assert body['meta_info']['input_token_logprobs'] == [[-0.25, 12], [-0.5, 13]]
+            assert body['meta_info']['routed_experts'] == 'k-score-1'
+            assert len(calls) == 2
+            assert calls[1]['gen_config'].max_new_tokens == 0
+            assert calls[1]['gen_config'].logprob_start_len == 0
+
+    asyncio.run(run())
+
+
+def test_chat_runner_bind_disconnect_noop_on_opaque_session_without_raw_request():
+    async def run():
+        req = ChatCompletionRequest(model='demo', messages=[{'role': 'user', 'content': 'hi'}])
+
+        async def gen_stream():
+            yield SimpleNamespace(
+                response='ok', token_ids=[1], logprobs=None, finish_reason='stop',
+                input_token_len=1, generate_token_len=1, cached_tokens=0,
+                routed_experts=None, cache_block_ids=None, pd_handoff=None,
+                stop_sequence=None, weight_version_spans=None,
+            )
+
+        # Opaque object() session with raw_request=None must succeed in both stream() and collect().
+        runner_stream = ChatRunner(
+            request=req, gen_config=GenerationConfig(), response_parser=_Parser(req),
+            result_generator=gen_stream(), session=object(), session_manager=SimpleNamespace(remove=lambda s: None),
+            prompt_token_ids=[1], prompt_text='hi',
+        )
+        chunks = [c async for c in runner_stream.stream()]
+        assert chunks[-1].finish_reason == 'stop'
+
+        runner_collect = ChatRunner(
+            request=req, gen_config=GenerationConfig(), response_parser=_Parser(req),
+            result_generator=gen_stream(), session=object(), session_manager=SimpleNamespace(remove=lambda s: None),
+            prompt_token_ids=[1], prompt_text='hi',
+        )
+        result = await runner_collect.collect()
+        assert result.text == 'ok' and result.finish_reason == 'stop'
+
+    asyncio.run(run())

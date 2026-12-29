@@ -523,7 +523,8 @@ class AsyncEngine:
                 raise RequestError(ErrorCode.REQUEST_CONFLICT,
                                    'Expected weight version is not committed on every worker.')
         if self.backend == 'pytorch':
-            if error := await self.engine.get_sleep_error(level):
+            error_kwargs = {'mode': mode} if mode != 'cancel' else {}
+            if error := await self.engine.get_sleep_error(level, **error_kwargs):
                 raise RequestError(ErrorCode.UNSUPPORTED_FEATURE, error)
             # DP workers wait for wakeup after a successful sleep. A retry
             # must not wait for a second sleep signal under the lifecycle lock.
@@ -745,11 +746,13 @@ class AsyncEngine:
                 raise RequestError(
                     ErrorCode.INVALID_REQUEST,
                     f'Invalid session_id: {session_id}. It must be a Session or an integer.')
-            if session._handle is not None:
+            if session._handle is not None or getattr(session, '_active_request', False):
                 remove_session_on_error = False
                 raise RequestError(
                     ErrorCode.REQUEST_CONFLICT,
                     f'Session {session.session_id} already has an active request.')
+            if hasattr(session, 'reset_abort'):
+                session.reset_abort()
 
             chat_template_kwargs = chat_template_kwargs or {}
             effort = reasoning_effort if reasoning_effort is not None else chat_template_kwargs.get('reasoning_effort')
@@ -987,6 +990,7 @@ class AsyncEngine:
             else:
                 weight_spans.append([int(version), int(count)])
 
+        session._active_request = True
         try:
             while True:
                 if not resume_event.is_set() and await self._wait_for_resume(resume_event, abort_event, session):
@@ -1140,7 +1144,9 @@ class AsyncEngine:
                     suspended = (seg_status == ResponseType.SUSPENDED
                                  and text_stop is None
                                  and not hit_stop_token
-                                 and (orig_max_new_tokens is None or gen_len < orig_max_new_tokens))
+                                 and (input_logprobs_requested
+                                      or orig_max_new_tokens is None
+                                      or gen_len < orig_max_new_tokens))
                     raw_routes = seg_outputs.routed_experts
                     if suspended:
                         seg_rows = 0 if seg_count == 0 else max(0, input_len + gen_len - 1 - captured_r3_end)
@@ -1245,6 +1251,10 @@ class AsyncEngine:
                          weight_version_spans=emit_spans)
             r3_delivered = True
         finally:
+            session._active_request = False
+            if (abort_event is not None and abort_event.is_set()
+                    and getattr(session, 'abort_event', None) is abort_event):
+                session.abort_event = asyncio.Event()
             multimodal = None
             if r3_keys and not r3_delivered:
                 try:

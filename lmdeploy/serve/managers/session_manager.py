@@ -35,9 +35,15 @@ class Session:
         # a request frame is suspended in generate().
         self._is_disconnected = None
         self._handle = None  # inference instance
+        self._active_request = False
         self._session_mgr: SessionManager = weakref.ref(session_mgr)
         self._remove_on_request_exit = False
         self.update(**kwargs)
+
+    def reset_abort(self) -> asyncio.Event:
+        """Bind a fresh cancellation event for a new logical request."""
+        self.abort_event = asyncio.Event()
+        return self.abort_event
 
     def update(self, **kwargs):
         """Update the session."""
@@ -77,6 +83,7 @@ class Session:
         self.abort_event = asyncio.Event()
         self._is_disconnected = None
         self._handle = None
+        self._active_request = False
         self._session_mgr = None
         self._remove_on_request_exit = False
         logger.debug(f'Session {self.session_id} has been reset.')
