@@ -262,17 +262,21 @@ class NCPGraphMixin(CudaGraphMixin):
     _graph_backends = ('cuda', 'ascend')
 
     def _dynamic_window_eligible(self) -> bool:
-        """Whether the compact MLA decode path can replay arbitrary-length
-        context inside one captured graph (device kv_seqlens/block-table)."""
-        from lmdeploy.pytorch import envs as _envs
-        if not _envs.ncp_mla_dyn_window:
-            return False
+        """Whether the compact MLA decode path will actually dispatch the
+        dynamic-window kernel inside the captured graph (device kv_seqlens /
+        block-table). Mirrors the MLA dispatch predicate so the graph gate can
+        never admit a long-context graph when Triton/the dynamic kernel is
+        unavailable and the static read-window path would truncate KV."""
         config = getattr(self, 'config', None)
         if config is None:
             return False
+        from lmdeploy.pytorch.backends.default.mla_projection import (
+            dynamic_window_decode_available,
+        )
         rank = int(getattr(config, 'kv_lora_rank', 0) or 0)
         pos_dim = int(getattr(config, 'qk_pos_emb_head_dim', 0) or 0)
-        return rank > 0 and rank % 128 == 0 and rank & (rank - 1) == 0 and pos_dim > 0 and pos_dim % 64 == 0
+        return dynamic_window_decode_available(rank, pos_dim, device_type='npu',
+                                               dtype=torch.bfloat16)
 
     def support_cuda_graph(self, **kwargs):
         """Check that all text requests and active concept requests can use

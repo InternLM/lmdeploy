@@ -58,7 +58,9 @@ Dispatch-reduction notes (this worktree):
   NPUGraph lifecycle and invalidation rules are documented on
   ``_RecordIndexState``.
 """
+import contextlib
 import os
+from contextvars import ContextVar
 
 import torch
 from torch.nn import functional as F
@@ -137,6 +139,24 @@ def _triton_mla_enabled() -> bool:
 
 def _dynamic_window_enabled() -> bool:
     return _envs.ncp_mla_dyn_window
+
+
+def dynamic_window_decode_available(rank: int, pos_dim: int, *, device_type: str = 'npu',
+                                    dtype: torch.dtype = torch.bfloat16) -> bool:
+    """Single source of truth for the dynamic-window decode graph path.
+
+    Graph eligibility (``NCPGraphMixin._dynamic_window_eligible``) and the
+    actual MLA dispatch in ``DefaultMLAProjectionImpl.forward_compact`` must
+    agree: if the dynamic kernel cannot run (Triton disabled/missing or the
+    geometry/dtype is unsupported), the graph gate must fall back to the
+    static read-window limit instead of capturing a static-window graph that
+    would silently truncate long contexts.
+    """
+    return bool(_HAS_DYN_MLA and _dynamic_decode_fn is not None
+                and _dynamic_window_enabled() and _triton_mla_enabled()
+                and device_type == 'npu' and dtype == torch.bfloat16
+                and rank > 0 and rank % 128 == 0 and (rank & (rank - 1)) == 0
+                and pos_dim > 0 and pos_dim % 64 == 0)
 
 
 def mla_split_enabled() -> bool:
@@ -248,6 +268,20 @@ def _idx_cache_min_window() -> int:
     return max(0, _envs.ncp_idx_min_window)
 
 
+# Graph scope (captured Ascend decode graph key) attached to captured index
+# buffers so evicting one graph can release exactly that graph's buffers.
+_INDEX_STATE_SCOPE: ContextVar[object] = ContextVar('mla_index_state_scope', default=None)
+
+
+@contextlib.contextmanager
+def index_state_scope(scope):
+    token = _INDEX_STATE_SCOPE.set(scope)
+    try:
+        yield
+    finally:
+        _INDEX_STATE_SCOPE.reset(token)
+
+
 class _RecordIndexState:
     """Cross-step flat record-index cache for the compact decode read window.
 
@@ -290,13 +324,14 @@ class _RecordIndexState:
     rebuild every step (host sync; tests/diagnosis only).
     """
 
-    __slots__ = ('idx', 'last_totals', 'updated_meta', 'captured')
+    __slots__ = ('idx', 'last_totals', 'updated_meta', 'captured', 'scope')
 
-    def __init__(self, idx, last_totals, updated_meta, captured=False):
+    def __init__(self, idx, last_totals, updated_meta, captured=False, scope=None):
         self.idx = idx
         self.last_totals = last_totals
         self.updated_meta = updated_meta
         self.captured = captured
+        self.scope = scope
 
 
 _IDX_STATE_REGISTRY: dict = {}
@@ -464,13 +499,29 @@ def reset_index_state_caches() -> None:
         pass
 
 
-class _StepIdxState:
-    __slots__ = ('idx', 'meta', 'captured')
+def release_index_state_caches_for_scope(scope) -> None:
+    """Drop captured index buffers owned by one evicted graph scope."""
+    if scope is None:
+        return
+    for registry in (_STEP_IDX_STATE_REGISTRY, _IDX_STATE_REGISTRY):
+        for key, slots in list(registry.items()):
+            kept = [state for state in slots
+                    if not (getattr(state, 'captured', False)
+                            and getattr(state, 'scope', None) == scope)]
+            if kept:
+                registry[key] = kept
+            else:
+                registry.pop(key, None)
 
-    def __init__(self, idx, meta, captured=False):
+
+class _StepIdxState:
+    __slots__ = ('idx', 'meta', 'captured', 'scope')
+
+    def __init__(self, idx, meta, captured=False, scope=None):
         self.idx = idx
         self.meta = meta
         self.captured = captured
+        self.scope = scope
 
 
 def _step_window_consts(window, page_size, device):
@@ -516,7 +567,8 @@ def _step_window_record_index(blocks, page_size, rows, width, metadata, capturin
             if not old.captured:
                 slots.pop(pos_i)
                 break
-    state = _StepIdxState(idx, metadata, capturing)
+    state = _StepIdxState(idx, metadata, capturing,
+                          scope=_INDEX_STATE_SCOPE.get() if capturing else None)
     slots.append(state)
     return idx
 
@@ -591,6 +643,8 @@ def _decode_idx_state(blocks, positions, page_size, history_lengths, metadata, c
             state.last_totals = [history + 1 for history in history_lengths]
             state.updated_meta = metadata
             state.captured = state.captured or capturing
+            if capturing and state.scope is None:
+                state.scope = _INDEX_STATE_SCOPE.get()
             if _idx_cache_verify() and not capturing:
                 width = need
                 rebuilt = _cold_record_index(blocks, page_size, rows, width, blocks.device)
@@ -613,7 +667,8 @@ def _decode_idx_state(blocks, positions, page_size, history_lengths, metadata, c
             if not old.captured:
                 slots.pop(pos)
                 break
-    state = _RecordIndexState(idx, [history + 1 for history in history_lengths], metadata, capturing)
+    state = _RecordIndexState(idx, [history + 1 for history in history_lengths], metadata, capturing,
+                              scope=_INDEX_STATE_SCOPE.get() if capturing else None)
     slots.append(state)
     return idx
 
@@ -975,10 +1030,8 @@ class DefaultMLAProjectionImpl(MLAProjectionImpl):
 
         decode_all = decode_like and (sum(query_lengths) == len(q_all) or capturing)
         if decode_all:
-            if (capturing and _HAS_DYN_MLA and _dynamic_window_enabled() and _triton_mla_enabled()
-                    and q_all.device.type == 'npu' and q_all.dtype == torch.bfloat16
-                    and rank > 0 and rank % 128 == 0 and rank & (rank - 1) == 0
-                    and pos_dim > 0 and pos_dim % 64 == 0):
+            if (capturing and dynamic_window_decode_available(
+                    rank, pos_dim, device_type=q_all.device.type, dtype=q_all.dtype)):
                 # Dynamic-window decode graph: once the graph gate admits
                 # arbitrary sequence lengths, capture MUST use the dynamic
                 # kernel; silently falling back to the static read-window path

@@ -26,6 +26,16 @@ def _reset_index_state_caches() -> None:
         pass
 
 
+def _release_index_state_caches_for_scope(scope) -> None:
+    try:
+        from lmdeploy.pytorch.backends.default.mla_projection import (
+            release_index_state_caches_for_scope,
+        )
+        release_index_state_caches_for_scope(scope)
+    except Exception:
+        pass
+
+
 logger = get_logger('lmdeploy')
 
 # Verbose graph-key logging for capture/replay diagnosis (off by default).
@@ -605,6 +615,7 @@ class AscendGraphRunner(GraphRunner):
                 torch.npu.synchronize()
                 del self._runner_map[victim]
                 decode_cache.evicted(victim)
+                _release_index_state_caches_for_scope(victim)
                 if not self._runner_map:
                     self.graph_pool_handle = None
         if self.graph_pool_handle is None:
@@ -620,7 +631,15 @@ class AscendGraphRunner(GraphRunner):
             device=self.device,
             is_mla=self.is_mla,
         )
-        output = runner.capture(**kwargs)
+        try:
+            from lmdeploy.pytorch.backends.default.mla_projection import index_state_scope
+        except Exception:
+            index_state_scope = None
+        if index_state_scope is not None:
+            with index_state_scope(graph_key):
+                output = runner.capture(**kwargs)
+        else:
+            output = runner.capture(**kwargs)
         self._runner_map[graph_key] = runner
         if decode_cache is not None:
             decode_cache.captured(graph_key, is_warmup)

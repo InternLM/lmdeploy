@@ -236,3 +236,46 @@ def test_support_cuda_graph_history_window_is_ascend_only(monkeypatch, backend_n
         assert support(2048, 2048, dynamic=True) is True
         assert support(4096, 2048, dynamic=True) is True
         assert support(16384, 2048, dynamic=True) is True
+
+
+def test_dynamic_window_eligibility_matches_kernel_dispatch(monkeypatch):
+    """Graph gate and MLA dispatch must agree on the dynamic kernel path.
+
+    With NCP_MLA_TRITON=0 (or a missing dynamic kernel) the MLA forward
+    dispatches the static read-window path; the graph gate must then reject
+    long contexts instead of capturing a graph that silently truncates KV.
+    """
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch import envs as _envs
+    from lmdeploy.pytorch.backends.default import mla_projection as _mp
+    from lmdeploy.pytorch.models.ncp import decode_graph as _dg
+
+    monkeypatch.setattr(_envs, 'ncp_mla_dyn_window', True, raising=False)
+    monkeypatch.setattr(_envs, 'ncp_mla_triton', True, raising=False)
+    monkeypatch.setattr(_envs, 'ncp_graph_window', 2048, raising=False)
+    monkeypatch.setattr(_mp, '_HAS_DYN_MLA', True)
+    monkeypatch.setattr(_dg, 'get_backend', lambda: SimpleNamespace(get_name=lambda: 'ascend'))
+
+    mixin = _dg.NCPGraphMixin()
+    mixin.config = SimpleNamespace(kv_lora_rank=512, qk_pos_emb_head_dim=64)
+    assert mixin._dynamic_window_eligible() is True
+    assert _mp.dynamic_window_decode_available(512, 64) is True
+
+    # Triton kill switch: dispatch uses the static path, so eligibility is off.
+    monkeypatch.setattr(_envs, 'ncp_mla_triton', False, raising=False)
+    assert _mp.dynamic_window_decode_available(512, 64) is False
+    assert mixin._dynamic_window_eligible() is False
+    meta = SimpleNamespace(
+        text=SimpleNamespace(query_lengths=(1,), history_lengths=(4096,)),
+        concept=SimpleNamespace(history_lengths=(4,)),
+    )
+    kw = dict(input_ids=torch.tensor([[1]]), ncp_metadata=meta, is_dummy=False, inputs_embeds=None)
+    assert mixin.support_cuda_graph(**kw) is False
+
+    # Missing dynamic kernel has the same effect even with Triton enabled.
+    monkeypatch.setattr(_envs, 'ncp_mla_triton', True, raising=False)
+    monkeypatch.setattr(_mp, '_HAS_DYN_MLA', False)
+    monkeypatch.setattr(_mp, '_dynamic_decode_fn', None)
+    assert mixin._dynamic_window_eligible() is False
+    assert mixin.support_cuda_graph(**kw) is False

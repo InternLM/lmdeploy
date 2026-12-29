@@ -81,3 +81,84 @@ def test_manual_registration_remains_available(tmp_path, monkeypatch):
     patch.update_custom_module_map(str(path))
     config = _model_config(tmp_path, monkeypatch, None)
     assert type(patch.build_patched_model(config, device=torch.device('meta'))) is CustomModel
+
+
+def _agent_for_model_build(model_config):
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.config import BackendConfig
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.model_path = 'unused'
+    agent.adapters = None
+    agent.device = torch.device('meta')
+    agent.rank = 0
+    agent.backend_config = BackendConfig()
+    agent.model_config = model_config
+    agent.misc_config = SimpleNamespace(
+        enable_return_routed_experts=False,
+        language_model_only=False,
+        dllm_config=None,
+        empty_init=True,
+    )
+    agent.need_output = False
+    agent.cache_config = SimpleNamespace(max_batches=4, kv_transfer_config=None, max_prefill_token_num=2048)
+    agent.spec_agent = SimpleNamespace(num_spec_tokens=0, build_model_context=lambda: None)
+    agent.strategy_factory = None
+    return agent
+
+
+@pytest.mark.parametrize('use_path', [False, True])
+def test_agent_build_custom_module_map_scoped_and_single_execution(tmp_path, monkeypatch, use_path):
+    """BaseModelAgent._build_model must apply custom_module_map once per build
+    without leaking into the process or executing the plugin file twice."""
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    counter = tmp_path / 'exec_count.txt'
+    if use_path:
+        folder = tmp_path / 'plugin'
+        folder.mkdir()
+        plugin = folder / 'model.py'
+        plugin.write_text(f"""from pathlib import Path
+p = Path({str(counter)!r})
+p.write_text(str(int(p.read_text()) + 1) if p.exists() else '1')
+from {__name__} import CustomModel
+
+class ExternalModel(CustomModel):
+    pass
+
+MODULE_MAP = {{'LlamaForCausalLM': 'ExternalModel'}}
+""")
+        custom_map = str(plugin)
+        folder_str = str(folder)
+    else:
+        custom_map = {'LlamaForCausalLM': f'{__name__}.CustomModel'}
+        folder_str = None
+
+    config = _model_config(tmp_path, monkeypatch, custom_map)
+    original = patch._get_module_map()['LlamaForCausalLM']
+    agent = _agent_for_model_build(config)
+    agent._build_model()
+    if use_path:
+        assert type(agent.patched_model).__name__ == 'ExternalModel'
+    else:
+        assert type(agent.patched_model) is CustomModel
+    assert patch._get_module_map()['LlamaForCausalLM'] == original
+    if use_path:
+        assert counter.read_text() == '1'
+        assert folder_str not in sys.path
+    else:
+        # dict replaces/updates only the active build; ensure dict input does
+        # not raise TypeError from an abspath() global registration.
+        assert config.custom_module_map
+
+    # A later build without an override must not inherit the previous map or
+    # re-execute the plugin file.
+    config.custom_module_map = None
+    agent2 = _agent_for_model_build(config)
+    agent2._build_model()
+    assert type(agent2.patched_model).__name__ != 'CustomModel'
+    assert patch._get_module_map()['LlamaForCausalLM'] == original
+    if use_path:
+        assert counter.read_text() == '1'
+        assert folder_str not in sys.path

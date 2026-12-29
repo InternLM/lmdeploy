@@ -332,7 +332,17 @@ class NCPMLAttention(nn.Module):
         same eager arange(history) write positions and per-head scale
         multiply after the fp32 dot, so bit-exactness contracts hold); the
         following graph piece does out_proj. At replay ``metadata`` resolves
-        through frame identity, so positions/lengths are the current step's."""
+        through frame identity, so positions/lengths are the current step's.
+
+        The captured projection produces bucket-capacity tensors so one
+        bucket plan can replay any live token count (1 -> 4 etc.); slice
+        them back to the live token extent here before the page write."""
+        execution = _active_piecewise_execution()
+        n = execution.raw_tokens if execution is not None else len(metadata.positions)
+        if q_all.shape[0] != n:
+            q_all = q_all[:n]
+            record_all = record_all[:n]
+            scale_new = scale_new[:n]
         return self.mla_projection.forward_compact_page_attend(
             q_all, record_all, scale_new, metadata.positions, latent, scale, metadata.attention,
             metadata.history_lengths, metadata.query_lengths, weights, self.content_key_weight)
@@ -353,18 +363,32 @@ class NCPMLAttention(nn.Module):
             # whole-layer boundary for this capture (page write stays eager)
             return self._forward_boundary(self, q_input, k_input, metadata, block_caches)
         n = execution.raw_tokens
-        q_input, k_input = q_input[:n], k_input[:n]
+        capacity = execution.token_bucket
         positions = metadata.positions
-        if len(q_input) != len(positions) or q_input.shape != k_input.shape:
+        if len(q_input) < n or len(metadata.positions) < n or q_input.shape != k_input.shape:
             raise ValueError('MLA inputs must match the selected clock positions.')
-        if not len(q_input):
+        if not len(positions):
             return q_input.new_empty((0, self.config.hidden_size))
         if self.content_key_weight is None:
             self.prepare_key_projection()
         latent, scale = self.get_kv_caches(block_caches)
         weights = self._projection_weights()
+        # Project at the bucket capacity (padded input rows + zero-padded
+        # static positions) so the captured graph output shapes are fixed per
+        # bucket regardless of the live token count at capture/replay. The
+        # eager boundary slices back to the live extent before writing pages.
+        if len(q_input) >= capacity:
+            q_proj_in, k_proj_in = q_input[:capacity], k_input[:capacity]
+        else:
+            q_proj_in = q_input.new_zeros((capacity, *q_input.shape[1:]))
+            q_proj_in[:len(q_input)].copy_(q_input)
+            k_proj_in = k_input.new_zeros((capacity, *k_input.shape[1:]))
+            k_proj_in[:len(k_input)].copy_(k_input)
+        positions_buffer = metadata.positions_buffer
+        if len(positions_buffer) < capacity:
+            raise ValueError('Static MLA positions buffer is smaller than the bucket capacity.')
         q_all, record_all, scale_new = self.mla_projection.forward_compact_projection(
-            q_input, k_input, metadata.positions_buffer[:n], metadata.inv_freq,
+            q_proj_in, k_proj_in, positions_buffer[:capacity], metadata.inv_freq,
             metadata.attention_factor, weights, self.content_key_weight)
         output = self._page_attend(self, q_all, record_all, scale_new, metadata, weights,
                                    latent, scale)

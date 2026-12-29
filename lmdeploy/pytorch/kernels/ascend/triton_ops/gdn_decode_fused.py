@@ -57,12 +57,12 @@ def gdn_decode_fused_kernel(
     r = tl.program_id(0)
     h = tl.program_id(1)
     offs_v = tl.arange(0, V)
+    r64 = r.to(tl.int64)
     head_base = (r64 * H + h)
     g = tl.load(g_ptr + head_base).to(tl.float32)
     beta = tl.load(beta_ptr + head_base).to(tl.float32)
     value = tl.load(value_ptr + head_base * V + offs_v).to(tl.float32)
     slot = tl.load(idx_ptr + r)
-    r64 = r.to(tl.int64)
     slot64 = slot.to(tl.int64)
     base = state_ptr + slot64 * row_stride + h * V * K
     if slot == 0:
@@ -113,14 +113,19 @@ def gdn_decode_fused_update(recurrent_state: torch.Tensor, idx: torch.Tensor,
 
     ``recurrent_state``: [slots, H, V, K] contiguous state bank, updated in
     place for rows whose slot id != 0. ``idx``: [R] slot ids. ``g_t``/``beta_t``:
-    [R, H]. ``key``/``query``: [R, H, K]; ``value``: [R, H, V]; all fp32.
+    [R, H]. ``key``/``query``: [R, H, K]; ``value``: [R, H, V]; fp32 or bf16
+    (same dtype; bf16 is upcast on load inside the kernel).
     Returns ``core``: [R, H, V] fp32 (= (recurrent_new * query).sum(-1) * scale).
     """
     rows = idx.shape[0]
     _, H, V, K = recurrent_state.shape
     assert recurrent_state.is_contiguous(), 'recurrent state bank must be contiguous'
     assert key.is_contiguous() and query.is_contiguous() and value.is_contiguous()
-    assert key.dtype == torch.float32 and query.dtype == torch.float32 and value.dtype == torch.float32
+    # The fused front-end emits bf16 query/key/value (values bit-identical to
+    # the fp32 cast the non-small-op chain used); the legacy chain passes
+    # fp32. The kernel upcasts on load, so both dtypes are valid.
+    assert key.dtype in (torch.float32, torch.bfloat16)
+    assert query.dtype == key.dtype and value.dtype == key.dtype
     assert g_t.dtype == torch.float32 and beta_t.dtype == torch.float32
     assert V & (V - 1) == 0, 'V must be a power of two for triton arange'
     core = torch.empty((rows, H, V), dtype=torch.float32,

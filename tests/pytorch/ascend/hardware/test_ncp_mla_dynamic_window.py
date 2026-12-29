@@ -103,3 +103,39 @@ def test_dynamic_mla_decode_graph_replays_across_sequence_lengths():
         torch.npu.current_stream().synchronize()
         assert torch.equal(out_graph[3], torch.zeros_like(out_graph[3]))
         torch.testing.assert_close(out_graph.float(), expected.float(), rtol=1e-2, atol=1e-2)
+
+
+def test_dynamic_mla_decode_graph_replay_reads_modified_tail_beyond_2048():
+    """A captured dynamic-window graph must read modified KV slots past the
+    legacy 2048 static read window; outputs must change and match eager."""
+    rows, heads, rank, qk_dim, pos_dim, v_dim = 4, 2, 128, 64, 64, 64
+    page_size = 64
+    q_all, gain, ckw, vwt, blocks, pages_flat, scales_flat, kv_seqlens = _inputs(
+        rows, heads, rank, qk_dim, pos_dim, v_dim, page_size=page_size, page_cols=64, seed=31)
+    scale_factor = (qk_dim + pos_dim) ** -0.5
+    total_kv = 3072
+    kv_seqlens.copy_(torch.full((rows,), total_kv, dtype=torch.int32, device='npu'))
+    args = lambda: (q_all, gain, ckw, vwt, blocks, pages_flat, scales_flat, kv_seqlens,
+                    scale_factor, rank, qk_dim, v_dim, heads, torch.bfloat16)
+    _ = batched_mla_attention_dynamic_decode(*args(), page_size=page_size)
+    graph = torch.npu.NPUGraph()
+    side = torch.npu.Stream()
+    side.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(side):
+        with torch.npu.graph(graph, auto_dispatch_capture=True, stream=side):
+            out_graph = batched_mla_attention_dynamic_decode(*args(), page_size=page_size)
+    torch.npu.current_stream().wait_stream(side)
+    before = out_graph.float().clone()
+    torch.npu.synchronize()
+    # Modify only KV positions >= 2048 (page columns >= 32): slots covered by
+    # the tail half of the sequence.
+    tail_slots = blocks[:, 32:].to(torch.long) * page_size
+    tail_slots = tail_slots.unsqueeze(-1) * page_size + torch.arange(page_size, device='npu')
+    flat = tail_slots.reshape(-1)
+    pages_flat.index_fill_(0, flat, 0.0)
+    graph.replay()
+    torch.npu.current_stream().synchronize()
+    after = out_graph.float().clone()
+    assert not torch.equal(before, after)
+    expected = batched_mla_attention_dynamic_decode(*args(), page_size=page_size)
+    torch.testing.assert_close(after, expected.float(), rtol=1e-2, atol=1e-2)
