@@ -185,6 +185,11 @@ struct EpilogueParam {
 
     MatrixCombination_v3 combine_mat;
 
+    // Optional per-group scale multiplied into the output (NVFP4 global
+    // scale; one scalar per GEMM group). Null ptr keeps the plain alpha/beta
+    // path.
+    MatrixParam global_scale{};
+
     bool silu_act;
 };
 
@@ -420,6 +425,24 @@ struct Epilogue_ {
 
         // opt-in scaling
         // Scale(scale_SC{}, mode_SC{}, delta_cs, tmp_C, param.scale_S, param.scale_C, tile_offset.w, cs0, pred);
+
+        // Scale the fully reduced product once. The beta * C term is already in output units.
+        if (param.global_scale.ptr) {
+            float global_scale = 0.f;
+            if (threadIdx.x % WARP_SIZE == 0) {
+                const MatrixData g = resolve<float, kMode>(param.global_scale, tile_offset.w);
+                global_scale       = __ldg((const float*)g.ptr.ptr);
+            }
+            global_scale = __shfl_sync(0xffffffffu, global_scale, 0);
+            PRAGMA_UNROLL
+            for (int s = 0; s < S; ++s) {
+                PRAGMA_UNROLL
+                for (int c = 0; c < C; ++c) {
+                    using namespace ops;
+                    tmp_C[s][c] = tmp_C[s][c] * global_scale;
+                }
+            }
+        }
 
         param.combine_mat((Tc*)0, constant<kMode>{}, tmp_C, cs0, tile_offset.w, delta_cs, pred);
 

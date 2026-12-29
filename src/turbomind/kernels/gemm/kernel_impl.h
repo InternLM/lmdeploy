@@ -144,8 +144,6 @@ public:
     {
         (void)W;
         (void)Wdesc;
-        (void)global_scale;
-        (void)global_scale_desc;
         MatrixLayout Adesc = _Adesc;
 
         const int m = Ddesc.rows;
@@ -161,6 +159,24 @@ public:
 
         MatrixLayout Bdesc = transpose(_Bdesc);
         MatrixLayout Vdesc = transpose(_Vdesc);
+
+        // Per-tensor scale (NVFP4); null for every other family.
+        if (global_scale) {
+            TM_CHECK_EQ(global_scale_desc.type, kFloat);
+            TM_CHECK_EQ(global_scale_desc.rows, 1);
+            TM_CHECK_EQ(global_scale_desc.cols, 1);
+            TM_CHECK_EQ(std::max(global_scale_desc.num, 1), std::max(Bdesc.num, 1));
+            TM_CHECK(global_scale_desc.offsets == nullptr);
+            TM_CHECK(global_scale_desc.idxs == nullptr);
+            if constexpr (Gemm::Epilogue::kMode != Striding::kFlat) {
+                // A grouped kernel can also serve a flat GEMM with a direct scalar pointer.
+                const bool flat_single = l == 1 && get_mode(Adesc) == Striding::kFlat
+                                         && get_mode(Bdesc) == Striding::kFlat && get_mode(Ddesc) == Striding::kFlat;
+                if (!flat_single) {
+                    TM_CHECK_EQ(global_scale_desc.ld, 0);
+                }
+            }
+        }
 
         auto max_splits = GetMaxSplits({m, n, k, l}, swizzle, workspace.barriers_size, workspace.partials_size);
 
@@ -209,6 +225,7 @@ public:
                                to_param((void*)workspace.partials, Pdesc),
                                (int*)workspace.barriers,
                                combin_mat,
+                               to_param((void*)global_scale, global_scale_desc),
                                silu_act};
 
         // std::cout << Adesc.offsets << " " << Adesc.idxs << "\n";

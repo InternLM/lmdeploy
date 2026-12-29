@@ -54,6 +54,7 @@ def _build_linear(fmt: WeightFormat, available: dict[str, Tensor]) -> Linear:
         tensors['zeros'] = fmt.synthesize_zeros(tensors['scales'])
     if 'zeros' in tensors:
         tensors['zeros'] = tensors['zeros'].to(tensors['scales'].dtype)
+    tensors = fmt.finalize(tensors)
     return Linear(tensors=tensors, weight_format=fmt)
 
 
@@ -86,14 +87,38 @@ def _dequant_linear(linear: Linear, *, dtype: torch.dtype) -> Linear:
     return Linear(tensors=new_tensors, weight_format=trivial)
 
 
-def dequant_mixed(*linears: Linear | None, dtype: torch.dtype) -> tuple[Linear | None, ...]:
-    """Dequantize linears to a common trivial format when formats differ.
+# A fused linear has only one epilogue scalar per kind, independent of its output width.
+_PER_TENSOR_KINDS = frozenset({'global_scale'})
 
-    Trivial inputs round-trip safely through ``_dequant_linear``.
-    None args pass through unchanged.
+
+def _per_tensor_mismatch(linears: list[Linear]) -> str | None:
+    """Check that all inputs can share one set of per-tensor scalars."""
+    if len(linears) < 2:
+        return None
+    for kind in _PER_TENSOR_KINDS:
+        values = [value for linear in linears if (value := linear.tensors.get(kind)) is not None]
+        if not values:
+            continue
+        if len(values) != len(linears):
+            return f'inconsistent per-tensor {kind!r} presence across Linear inputs'
+        if any(value.numel() != 1 for value in values):
+            return f'expected a single per-tensor {kind!r} value per Linear input'
+        # Match the tolerance used for gate/up fusion in _check_w1w3_global_scales.
+        first = values[0].float().reshape(())
+        if not all(torch.allclose(first, value.to(first).reshape(()), rtol=1e-5, atol=0) for value in values[1:]):
+            return f'mismatched per-tensor {kind!r} values across Linear inputs'
+    return None
+
+
+def dequant_mixed(*linears: Linear | None, dtype: torch.dtype) -> tuple[Linear | None, ...]:
+    """Dequantize linears when formats or per-tensor values differ.
+
+    A fused quantized tensor can retain only one value for each per-tensor kind. Equal formats are therefore
+    insufficient: Q/K/V projections with distinct NVFP4 global scales must first become ordinary dense weights.
     """
-    formats = {linear.weight_format for linear in linears if linear is not None}
-    if len(formats) <= 1:
+    present = [linear for linear in linears if linear is not None]
+    formats = {linear.weight_format for linear in present}
+    if len(formats) <= 1 and _per_tensor_mismatch(present) is None:
         return linears
     return tuple(
         _dequant_linear(linear, dtype=dtype) if linear is not None else linear
@@ -110,9 +135,11 @@ def transform_output_dim(fn):
     """Decorator that lifts a tensor-level transform to Linear-level.
 
     For output-dim operations: 1-D tensors (bias) are unsqueezed to 2-D
-    before calling *fn*, then squeezed back.  Convention: args that are
-    ``Linear`` instances are treated as tensor inputs; all other args pass
-    through unchanged.  Return type is detected at runtime:
+    before calling *fn*, then squeezed back. Per-tensor kinds (a single
+    scalar with no output dimension, e.g. ``global_scale``) bypass the
+    transform and duplicate into every output bucket. Convention: args that
+    are ``Linear`` instances are treated as tensor inputs; all other args
+    pass through unchanged. Return type is detected at runtime:
     ``Tensor`` -> single ``Linear``, ``tuple`` -> tuple of ``Linear`` objects.
     """
     sig = inspect.signature(fn)
@@ -122,12 +149,18 @@ def transform_output_dim(fn):
         bound = sig.bind(*args, **kwargs)
         bound.apply_defaults()
 
-        first = next(
-            v for v in bound.arguments.values() if isinstance(v, Linear)
-        )
+        linears = [v for v in bound.arguments.values() if isinstance(v, Linear)]
+        mismatch = _per_tensor_mismatch(linears)
+        if mismatch:
+            raise ValueError(f'{fn.__name__}: {mismatch}. Call dequant_mixed() before combining.')
+        first = linears[0]
         out_buckets = None
+        deferred_scalar: list[str] = []
 
         for kind in first.tensors:
+            if kind in _PER_TENSOR_KINDS:
+                deferred_scalar.append(kind)
+                continue
             was_1d = False
             fn_kwargs = {}
 
@@ -148,6 +181,12 @@ def transform_output_dim(fn):
                 out_buckets = [{} for _ in result]
             for i, item in enumerate(result):
                 out_buckets[i][kind] = item.squeeze(0) if was_1d else item
+
+        if out_buckets is None:
+            out_buckets = [{}]
+        for kind in deferred_scalar:
+            for bucket in out_buckets:
+                bucket[kind] = first.tensors[kind]
 
         outputs = tuple(
             Linear(ts, weight_format=first.weight_format) for ts in out_buckets
