@@ -3020,3 +3020,45 @@ def test_checkpoint_engine_final_extraction_failure_never_commits(monkeypatch, g
     assert 'module_update_weights' not in events
     assert extra['weight_version'] == 'v1'
     assert not agent.can_reuse_weight_version('v1') and not agent.can_reuse_weight_version('v2')
+
+
+@pytest.mark.parametrize('use_early', [False, True])
+def test_av_budget_copies_exact_eos_and_length_limits_before_draft(use_early):
+    from lmdeploy.pytorch.spec_decode.packed_verification import DraftConfidence, PackedBatch
+    from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecStoppingCriteria
+
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.rank = 0
+    agent.dist_ctx = object()
+    tokens = torch.tensor([[3, 2, 9], [7, 8, -1], [9, -1, -1]])
+    next_ids = torch.tensor([9, 8, 9])
+    inputs = SimpleNamespace(is_decoding=True, is_dummy=False)
+    prior = torch.full((3, 2), .8)
+    caps = torch.tensor([12, 1, 7])
+    extra = SimpleNamespace(num_rejected_tokens=torch.tensor([0, 1, 2]), output_token_ids=tokens,
+                            draft_confidence=DraftConfidence.publish(prior, caps, 1))
+    plan = PackedBatch(SimpleNamespace(step=2), inputs, extra, 0, 0, None, layout=object())
+    agent.async_sampling_logits = lambda *_args: _async_value((next_ids, None, tokens, extra))
+    agent._broadcast_next_token = lambda *_args, **_kwargs: nullcontext()
+    agent._commit_mtp_replayssm = lambda *_args: None
+    agent.agent_strategy = SimpleNamespace(make_extra_outputs=lambda _extra: None)
+
+    async def propose(*_args):
+        assert (plan.staged_budget is not None) == use_early
+        if use_early:
+            packet, _ = plan.staged_budget
+            assert packet[:, 2].tolist() == [0, 0, 2]
+            assert torch.equal(packet[:, :2], prior)
+        return extra
+
+    agent.spec_agent = SimpleNamespace(async_model_forward=propose, post_broadcast=lambda *_args: nullcontext(),
+                                       is_enabled=lambda: True)
+    result = asyncio.run(
+        agent._step_postprocess_with_output(last_logits=None, logits=None, inputs=inputs,
+                                            sampling_inputs=SimpleNamespace(stop_words=torch.tensor([[2], [2], [2]])),
+                                            stopping_criteria=ARSpecStoppingCriteria(num_appendable_ids=caps),
+                                            model_metas=None, need_broadcast_next=False,
+                                            packed_plan=plan if use_early else None))
+    assert result[-1].stopped.tolist() == [True, True, False]
+    assert result[-1].stop_pos.tolist() == [1, 0, -1]
+    assert result[2].num_appendable_ids.tolist() == [0, -1, 6]

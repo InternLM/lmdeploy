@@ -1198,6 +1198,14 @@ class PackedBatch:
     native_mask: int = 0
     graph_shape: tuple[int, int] | None = None
     full_rows: tuple[int, ...] = ()
+    staged_budget: tuple[torch.Tensor, object] | None = None
+
+    def stage_budget(self, stopping):
+        """Copy the previous prediction and exact post-stop caps before
+        proposing again."""
+        if self.layout is not None and self.rank == self.leader and not self.original.is_dummy:
+            self.staged_budget = DraftConfidence.stage(self.extra.draft_confidence.current,
+                                                       stopping.num_appendable_ids, self.policy.step)
 
     def values(self):
         """One owner vote for each possible global execution mode."""
@@ -1407,6 +1415,9 @@ class PackedBatch:
         if predict_next:
             if predicted is None:
                 predicted = estimator.predict(extra.draft_features)
-            extra.draft_confidence = DraftConfidence.publish(predicted, stopping.num_appendable_ids,
-                                                            self.policy.step, previous)
+            if self.staged_budget is None:
+                extra.draft_confidence = DraftConfidence.publish(predicted, stopping.num_appendable_ids,
+                                                                self.policy.step, previous)
+            else:
+                extra.draft_confidence = DraftConfidence(predicted, *self.staged_budget)
         self.policy.step += 1

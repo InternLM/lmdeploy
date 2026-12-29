@@ -516,6 +516,7 @@ def test_bucket_bind_overwrites_only_live_rows_and_clears_tail():
     (False, False, 'eager_mode'),
     (True, False, 'moe_backend'),
     (True, False, 'custom_decode'),
+    (True, False, 'capture_dp_plan'),
     (True, False, 'piecewise'),
     (False, False, 'piecewise'),
     (True, False, 'empty'),
@@ -583,7 +584,7 @@ def test_consistent_dp_warmup_before_expert_traffic(monkeypatch, dp, enabled, sk
             elif conflict == 'eager_mode':
                 assert local.adaptive and not local.eager_mode
                 peer = replace(local, eager_mode=True)
-            elif conflict in ('adaptive', 'custom_decode'):
+            elif conflict in ('adaptive', 'custom_decode', 'capture_dp_plan'):
                 peer = replace(local, **{conflict: True})
             elif conflict == 'moe_backend':
                 peer = replace(local, moe_backend='deepgemm_mega_moe')
@@ -946,3 +947,79 @@ def test_pcg_hc_mixes_match_eager(hc_prefill_context):
             full = _cast_fp32(x)
             ref = rms_scale(torch.nn.functional.linear(full, weight), full, eps=1e-5)
             assert torch.equal(result.view(torch.uint8), ref.view(torch.uint8))
+
+
+@pytest.mark.parametrize('dp,enabled,adaptive,mega,backend,expected', [
+    (8, True, True, True, 'nccl', True),
+    (8, True, True, True, 'gloo', False),
+    (4, True, True, True, 'nccl', False),
+    (8, True, True, False, 'nccl', False),
+    (8, True, False, True, 'nccl', False),
+    (8, False, True, True, 'nccl', False),
+])
+def test_dp_plan_graph_scope(monkeypatch, dp, enabled, adaptive, mega, backend, expected):
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+
+    agent = object.__new__(BaseModelAgent)
+    agent.dist_config = _dist(dp)
+    agent.dist_ctx = SimpleNamespace(ep_gpu_group=object())
+    agent.patched_model, _ = _runner(monkeypatch, dp=dp)
+    agent.patched_model.get_decode_warmup_variants = lambda: ({},)
+    agent.cache_config = agent.patched_model.cache_config
+    agent.cache_config.dflash2_piecewise = enabled
+    agent.backend_config = BackendConfig(moe_backend='deepgemm_mega_moe' if mega else 'default')
+    agent.model_config = SimpleNamespace(vocab_size=128000)
+    agent.spec_agent = SimpleNamespace(packed_verification=SimpleNamespace(width=8) if adaptive else None,
+                                       get_warmup_plan=lambda *args: None)
+    monkeypatch.setattr(torch.distributed, 'get_backend', lambda group: backend)
+    assert agent._build_warmup_plan(include_draft=True).capture_dp_plan == expected
+    assert not agent._build_warmup_plan(include_draft=False).capture_dp_plan
+
+
+@pytest.mark.parametrize('peer_width', [4, 3, 5])
+def test_dp_plan_replay_waits_for_all_ranks_and_owns_result(monkeypatch, peer_width):
+    import asyncio
+
+    from lmdeploy.pytorch.backends.cuda.graph_runner.dp_plan import DPPlanGraph
+
+    called = []
+    graph = object.__new__(DPPlanGraph)
+    graph._input = torch.zeros(1, 5, dtype=torch.int64)
+    graph._values = graph._input.numpy()[0]
+    graph._output = torch.empty(8, 5, dtype=torch.int64)
+    graph._stream = object()
+    monkeypatch.setattr(torch.cuda, 'stream', lambda stream: nullcontext())
+
+    def replay():
+        called.append(True)
+        graph._output.copy_(graph._input.expand(8, -1))
+        graph._output[-1, 0] = peer_width
+
+    graph._graph = SimpleNamespace(replay=replay)
+    graph._event = SimpleNamespace(record=lambda: None, query=lambda: True)
+    packet = [1, -1, 2, (1 << 62) + 1]
+    if peer_width == 4:
+        first = asyncio.run(graph.gather(packet))
+        second = asyncio.run(graph.gather(packet[::-1]))
+        assert first.tolist() == [packet] * 8
+        assert second.tolist() == [packet[::-1]] * 8
+        assert len(called) == 2
+    else:
+        with pytest.raises(RuntimeError, match='DP plan packets'):
+            asyncio.run(graph.gather(packet))
+        assert len(called) == 1
+    with pytest.raises(RuntimeError, match='DP plan packets'):
+        asyncio.run(graph.gather(packet + [0]))
+    assert len(called) == (3 if peer_width == 4 else 2)
+
+
+def test_dp_plan_dependencies_before_local_draft(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda.graph_runner.dp_plan import DPPlanGraph
+
+    graph = object.__new__(DPPlanGraph)
+    waits = []
+    graph._stream = SimpleNamespace(wait_stream=waits.append)
+    for role in ('prefill', 'dummy', 'decode'):
+        monkeypatch.setattr(torch.cuda, 'current_stream', lambda: role)
+        graph.after_target()
+    assert waits == ['prefill', 'dummy', 'decode']

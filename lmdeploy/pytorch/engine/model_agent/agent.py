@@ -426,6 +426,7 @@ class _WarmupPlan:
     decode_sizes: list[int]
     decode_variants: tuple[dict, ...]
     draft: tuple[list[int], ProposalWarmupPlan | None] | None
+    capture_dp_plan: bool = False
 
 
 class BaseModelAgent:
@@ -481,6 +482,7 @@ class BaseModelAgent:
 
         self.dist_ctx = dist_ctx
         self._dp_schedule_round = 0
+        self._dp_plan_graph = None
         self.device_ctx = device_ctx
 
         device = 'cuda'
@@ -643,6 +645,13 @@ class BaseModelAgent:
             decode = sorted({1, cache.max_batches}, reverse=True)
         variants = self._decode_warmup_variants() if decode else ()
         draft = self.spec_agent.get_warmup_plan(cache.max_batches, self.model_config) if include_draft else None
+        # Graph selection is collective. Agree on its transport before any
+        # participant enters NCCL, including independently started frontends.
+        group = getattr(self.dist_ctx, 'ep_gpu_group', None) if include_draft else None
+        capture_dp_plan = (include_draft and adaptive and cache.dflash2_piecewise and self.dist_config.dp == 8
+                           and self.backend_config.moe_backend == 'deepgemm_mega_moe'
+                           and getattr(self.spec_agent.packed_verification, 'width', None) == 8
+                           and group is not None and dist.get_backend(group) == 'nccl')
         # AV profiles a different set of target shapes in eager mode even
         # when the request buckets and KPool variants are identical.
         return _WarmupPlan(dp=self.dist_config.dp,
@@ -656,7 +665,8 @@ class BaseModelAgent:
                            prefill_sizes=prefill,
                            decode_sizes=decode,
                            decode_variants=variants,
-                           draft=draft)
+                           draft=draft,
+                           capture_dp_plan=capture_dp_plan)
 
     def _is_dflash2_ep8(self) -> bool:
         from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2, is_dflash2_ep8_topology
@@ -790,6 +800,12 @@ class BaseModelAgent:
             self.spec_agent.warmup(plan.max_batches, self.model_config, plan.draft)
             if packed is not None:
                 packed.finish_warmup(self)
+                if plan.capture_dp_plan:
+                    from lmdeploy.pytorch.backends.cuda.graph_runner.dp_plan import DPPlanGraph
+                    # K=7 has up to nine forward and five fixed AV fields.
+                    # Per request there is one mixed and up to two graph votes.
+                    self._dp_plan_graph = DPPlanGraph(self.dist_ctx.ep_gpu_group, 14 + 3 * plan.max_batches)
+                    logger.info('Captured DP8 DFlash2 AV graph selection on the EP group.')
                 if self.need_output:
                     logger.info('DFlash2 Adaptive Verification: fixed D=%d, packed graph sizes=%s.',
                                 packed.width - 1, packed.graphs)
@@ -1020,20 +1036,18 @@ class BaseModelAgent:
                     self.enable_microbatch_prefill_batchsize_threshold and \
                     tokens_num >= self.enable_microbatch_prefill_token_threshold
             dp_forward_meta.enable_microbatch = enable_microbatch
-        group = self.dist_ctx.cpu_group
-        device = 'cpu'
         fields = dp_forward_meta.values(
             is_spec_enabled=is_spec_enabled,
             is_microbatch_enabled=is_microbatch_enabled,
             is_block_spec_enabled=is_block_spec_enabled,
         )
-        gathered_meta = DistGatherScalar(
-            fields if verification is None else fields + verification.values(),
-            world_size,
-            device=device,
-            group=group,
-        )
-        gathered = (await gathered_meta.async_wait()).cpu()
+        values = fields if verification is None else fields + verification.values()
+        plan_graph = getattr(self, '_dp_plan_graph', None)
+        if plan_graph is not None:
+            gathered = await plan_graph.gather(values)
+        else:
+            pending = DistGatherScalar(values, world_size, device='cpu', group=self.dist_ctx.cpu_group)
+            gathered = (await pending.async_wait()).cpu()
         gathered_meta = GatheredDPForwardMeta.from_values(
             gathered[:, :len(fields)],
             is_spec_enabled=is_spec_enabled,
@@ -1166,7 +1180,8 @@ class BaseModelAgent:
                                             return_ce_loss: bool = False,
                                             seq_length: torch.Tensor = None,
                                             all_routed_experts: Any = None,
-                                            extra_inputs: ExtraInputs = None):
+                                            extra_inputs: ExtraInputs = None,
+                                            packed_plan: PackedBatch | None = None):
         """Step postprocess with output."""
         rank = self.rank
         logger.debug(f'<ForwardTask> rank[{rank}]: Sampling.')
@@ -1183,6 +1198,15 @@ class BaseModelAgent:
         with self._broadcast_next_token(next_token_ids, extra_inputs, enable=need_broadcast_next):
             logger.debug(f'<ForwardTask> rank[{rank}]: synchronize token ids')
 
+        # The DP plan graph can exchange the next votes while the draft
+        # query runs. Publish only the prior prediction and post-stop caps.
+        # The estimator still consumes the new features only in complete().
+        early_stop = packed_plan is not None and inputs.is_decoding and not inputs.is_dummy
+        if early_stop:
+            stopped, stop_pos, stopping_criteria = stopping_criteria.step(
+                next_token_ids, sampling_inputs.stop_words, inputs=inputs, extra_inputs=extra_inputs)
+            packed_plan.stage_budget(stopping_criteria)
+
         extra_inputs = await self.spec_agent.async_model_forward(inputs, extra_inputs, sampling_inputs)
 
         if inputs.is_dummy:
@@ -1197,9 +1221,9 @@ class BaseModelAgent:
         if self.spec_agent.is_enabled():
             logits = None
 
-        # stopping criteria
-        stopped, stop_pos, stopping_criteria = stopping_criteria.step(
-            next_token_ids, sampling_inputs.stop_words, inputs=inputs, extra_inputs=extra_inputs)
+        if not early_stop:
+            stopped, stop_pos, stopping_criteria = stopping_criteria.step(
+                next_token_ids, sampling_inputs.stop_words, inputs=inputs, extra_inputs=extra_inputs)
 
         # send output
         logger.debug(f'<ForwardTask> rank[{rank}]: Output')
@@ -1420,6 +1444,9 @@ class BaseModelAgent:
             cache_inputs=cache_inputs,
         )
 
+        plan_graph = getattr(self, '_dp_plan_graph', None)
+        if plan_graph is not None:
+            plan_graph.after_target()
         if plan is not None:
             inputs = plan.restore(inputs, output)
 
@@ -1503,6 +1530,7 @@ class BaseModelAgent:
                     seq_length=seq_length,
                     all_routed_experts=all_routed_experts,
                     extra_inputs=extra_inputs,
+                    packed_plan=plan if plan_graph is not None else None,
                 ))
         else:
             batched_output = None
@@ -2169,6 +2197,7 @@ class BaseModelAgent:
     def reset_graph_runner(self):
         """Reset graph runner to prevent tp hanging."""
         with self.all_context():
+            self._dp_plan_graph = None
             self._prev_chunk_output = None
             self._prev_chunk_last_logit = None
             if hasattr(self.patched_model, 'reset'):
