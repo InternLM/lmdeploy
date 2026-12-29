@@ -220,3 +220,71 @@ def test_decode_snapshot_admits_reusable_pages_and_expires_old_aliases():
     owner.complete(a3)
     owner.release_bank(bank)
     assert not pages.refs and len(set(pages.free)) == PAGES
+
+
+def test_prefill_restore_reuses_source_pages_under_page_pressure():
+    """Prefill cache hit accounts for reusable full pages from bound
+    input_ref."""
+    maker, trie, add = _prefix_fixture(8)
+    owner, cache = enable(maker)
+
+    def run_prefill(seqs, steps, tags):
+        packet = _prefix_packet(maker, seqs, steps)
+        maker._bind_compact_state(packet)
+        x = packet['inputs'].to_device('cpu')
+        write(cache, x, tags)
+        tid = packet['cache_inputs'].ssm_state_access_id
+        maker.state_checkpoints.publish_forward(tid)
+        finish(maker, tid)
+        return x
+
+    # Fill 7 of 8 checkpoint slots with disjoint 2048-token prefixes (each consumes 32 pages,
+    # leaving 8*34 - 7*32 = 48 pages free). Pin 32 more pages on an active bank so only
+    # 16 free pages remain while 1 checkpoint slot is still available.
+    prefixes = [[k * 10000 + i for i in range(2048)] for k in range(7)]
+    for idx, p in enumerate(prefixes):
+        seq = add(p)
+        run_prefill([seq], (2048,), [idx + 1])
+        owner.free(seq)
+        maker.scheduler.block_manager.free(seq)
+    pin_bank = owner.allocate_bank(prefill=True)
+    pin_bank.aliases = {i: owner.draft_pages.free.pop() for i in range(32)}
+    owner.draft_pages.retain(pin_bank.aliases.values())
+    assert len(owner.draft_pages.free) == 16
+    assert owner.checkpoint_credits() == 0
+
+    # Extending prefix 0 from 2048 -> 3072 reuses 16 full pages from source.pages and
+    # needs only 16 fresh pages: must succeed with zero evictions of the 7 existing slots.
+    ext = add(prefixes[0] + [99] * 1024, match=True)
+    assert ext.num_history_ids == 2048
+    x = run_prefill([ext], (3072,), [9])
+    row, = x.draft_windows
+    assert len(owner.draft_pages.free) == 0
+    assert (read(cache, row, True)[:1024] == 1).all()
+    assert (read(cache, row, True)[1024:] == 9).all()
+    # All 7 original checkpoints plus the new 3072 checkpoint are intact (no evictions).
+    assert len(list(maker.state_checkpoints._index.unique_nodes())) == 8
+
+    # Unaligned restore source (e.g. 2049) must NOT share its partial last page (page 32).
+    owner.release_bank(pin_bank)
+    owner.free(ext)
+    maker.scheduler.block_manager.free(ext)
+    maker.state_checkpoints.evict(8)
+    assert not owner.draft_pages.refs and len(set(owner.draft_pages.free)) == 8 * PAGES
+
+    unaligned = add(list(range(2049)))
+    run_prefill([unaligned], (2049,), [5])
+    child = add(list(range(2049)) + [7] * 1023, match=True)
+    assert child.num_history_ids == 2049
+    child_bank = owner.bank_for(child)
+    maker.state_checkpoints.bind_restore(child)
+    # Source has pages 0..32, but page 32 is partial (2049 % 64 == 1), so only pages
+    # 16..31 (16 pages) are reusable for boundary 3072 -> 16 fresh pages needed.
+    reusable = owner._reusable_draft_aliases(child_bank)
+    assert 31 in reusable and 32 not in reusable
+    assert owner.draft_pages.pages_needed(3072, reusable) == 16
+    child.prefix_cache.restore.node.state_checkpoint.pin_count -= 1
+    owner.free(child)
+    owner.free(unaligned)
+    maker.state_checkpoints.evict(8)
+    assert not owner.draft_pages.refs and len(set(owner.draft_pages.free)) == 8 * PAGES

@@ -289,13 +289,35 @@ class SSMStateManager:
                 self.release_reference(pending)
         self._retire_bank(bank)
 
-    def checkpoint_credits(self, bank: StateBank | None = None, boundary: int | None = None) -> int:
+    def _reusable_draft_aliases(self, bank: StateBank | None) -> dict[int, int]:
+        """Return immutable full draft pages reusable by ``bank``'s next
+        prefill checkpoint.
+
+        Matches ``plan_cow()``: a bound restore source contributes its full pages ``(p + 1) * page <=
+        source.boundary``; otherwise the bank's own aliases apply.
+        """
+        if bank is None:
+            return {}
+        if bank.input_ref is not None and bank.input_ref.active:
+            source = bank.input_ref._unit
+            if source.pages:
+                boundary = source.boundary or 0
+                page = self.ring.page
+                return {p: phys for p, phys in source.pages.items() if (p + 1) * page <= boundary}
+        return bank.aliases
+
+    def checkpoint_credits(self,
+                           bank: StateBank | None = None,
+                           boundary: int | None = None,
+                           *,
+                           decode: bool = False) -> int:
         """Do not charge runtime admission for exhausted optional draft
         pages."""
         available = self.get_num_free_optional()
         if self.draft_pages is not None:
             if boundary is not None:
-                needed = self.draft_pages.pages_needed(boundary, bank.aliases if bank is not None else None)
+                aliases = (bank.aliases if bank is not None else None) if decode else self._reusable_draft_aliases(bank)
+                needed = self.draft_pages.pages_needed(boundary, aliases)
                 page_credits = available if needed == 0 else len(self.draft_pages.free) // needed
             else:
                 page_credits = len(self.draft_pages.free) // (self.ring.pages - 1)
@@ -333,7 +355,7 @@ class SSMStateManager:
             unit.draft_window = self._free_draft_windows.pop()
         if self.draft_pages is not None:
             try:
-                self.draft_pages.reserve(unit, boundary, aliases=bank.aliases)
+                self.draft_pages.reserve(unit, boundary, aliases=self._reusable_draft_aliases(bank))
             except Exception:
                 self._release_partial_reservation(unit)
                 raise
@@ -369,14 +391,14 @@ class SSMStateManager:
         self._check_bank(bank)
         if access.finished or access.failed or bank not in access._banks or not access.bank_ids:
             raise ValueError('Decode snapshots require this bank\'s live model forward.')
-        if boundary <= 0 or self.checkpoint_credits(bank, boundary) == 0:
+        if boundary <= 0 or self.checkpoint_credits(bank, boundary, decode=True) == 0:
             raise ValueError('Decode snapshots require a positive boundary and optional capacity.')
         unit = self._allocate_unit()
         if self._free_draft_windows is not None:
             unit.draft_window = self._free_draft_windows.pop()
         if self.draft_pages is not None:
             try:
-                self.draft_pages.reserve(unit, boundary, aliases=bank.aliases)
+                self.draft_pages.reserve(unit, boundary, aliases=self._reusable_draft_aliases(bank))
             except Exception:
                 self._release_partial_reservation(unit)
                 raise
