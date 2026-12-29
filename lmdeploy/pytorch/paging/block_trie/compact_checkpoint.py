@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from lmdeploy.pytorch.messages import SchedulerSequence
+from lmdeploy.pytorch.prefix_cache_state import StorePrefix
 
 from ..compact_state import SSMStateManager, StateAccess, StateBank, StateReference
 from .checkpoint import checkpoint_anchor_step
@@ -275,7 +276,7 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
                 return None
         return owner.reserve_decode_snapshot(access_id, bank, step)
 
-    def publish_decode_snapshot(self, seq, step, reference):
+    def publish_decode_snapshot(self, seq, step, reference, *, finishing_ids=()):
         """Publish an accepted exact-boundary unit after its forward
         completes."""
         if not reference.active or reference.phase != 'ready' or reference.boundary != step:
@@ -283,7 +284,7 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
         node = self._attach_decode_checkpoint(seq, step)
         if node is None or self._node_has_slot(node):
             return False
-        if not self._release_replaceable_decode_checkpoint(seq, step):
+        if not self._release_replaceable_decode_checkpoint(seq, step, finishing_ids=finishing_ids):
             return False
         node.state_checkpoint = NodeStateCheckpoint(slot=reference.unit_id, step=step, state_reference=reference)
         try:
@@ -455,7 +456,11 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
         reference = owner.freeze_loaded_input(bank)
         if reference is None:
             return False
-        node.state_checkpoint = NodeStateCheckpoint(slot=reference.unit_id, step=step, state_reference=reference)
+        # Lookup verified a contiguous Store prefix, even when only its
+        # suffix needed loading. A later local hit can rely on that prefix
+        # through the loaded state, independent of the importing request.
+        node.state_checkpoint = NodeStateCheckpoint(slot=reference.unit_id, step=step, state_reference=reference,
+                                                    store_prefix=StorePrefix(step // self._block_size))
         try:
             self._publish_checkpoint(node, seq)
         except Exception:

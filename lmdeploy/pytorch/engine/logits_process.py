@@ -533,14 +533,16 @@ class FusedLogitsProcessor:
 
     @torch.inference_mode()
     def filter_logits(self, logits: torch.Tensor):
-        """Filter 2D logits in vocabulary order (used by packed
-        verification)."""
+        """Apply sampling filters in vocabulary order without modifying logits.
+
+        Speculative verification needs the same target distribution as AR, but its backend consumes logits rather than
+        sampled token IDs.
+        """
         inputs = self.sampling_inputs
         if inputs.max_top_k <= 0 and inputs.top_k is None and inputs.top_p is None and inputs.min_p is None:
             return logits
         scores, indices = self._filter_sorted_logits(logits)
-        filtered = logits.new_full(logits.shape, -float('inf'))
-        return filtered.scatter_(-1, indices, scores)
+        return torch.full_like(logits, -float('inf')).scatter_(1, indices, scores)
 
     @torch.inference_mode()
     def filter_spec_logits(self, logits: torch.Tensor, bonus_inputs: SamplingInputs):
