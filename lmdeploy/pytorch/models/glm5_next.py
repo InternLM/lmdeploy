@@ -1754,7 +1754,7 @@ class Glm5NextModel(nn.Module):
             inputs_embeds = self.embed_tokens(input_ids)
 
         kpool_metadata = None
-        if inputs_embeds.is_cuda and self.kpool_meta_builder is not None:
+        if inputs_embeds.device.type == 'cuda' and self.kpool_meta_builder is not None:
             kpool_metadata = self.kpool_meta_builder.forward(attn_metadata, inputs_embeds.size(1), kpool_all_fit)
         hidden_states = inputs_embeds.unsqueeze(2).repeat(
             1, 1, self.config.hc_mult, 1)

@@ -130,6 +130,30 @@ def _inputs(rows):
                 return_input_embeds=True, kpool_all_fit=False, inputs_embeds=None)
 
 
+def test_ascend_prefill_ignores_cuda_kpool_under_transfer_to_npu(monkeypatch):
+    """The Ascend compatibility shim reports is_cuda on NPU tensors."""
+    import sys
+
+    class NpuTensor(torch.Tensor):
+        is_cuda = True
+        device = SimpleNamespace(type='npu')
+
+    model = glm5_next.Glm5NextModel.__new__(glm5_next.Glm5NextModel)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(hc_mult=4, linear_conv_kernel_dim=4, index_kpool=4, index_topk=64)
+    model.kpool_meta_builder = kpool.CudaKPoolMetadata(4, 64, lambda: None)
+    model.gated_delta_meta_builder = lambda *args: None
+    model.layers = torch.nn.ModuleList()
+    model.norm = torch.nn.Identity()
+    calls = []
+    monkeypatch.setitem(sys.modules, 'lmdeploy.pytorch.backends.ascend.kpool',
+                        SimpleNamespace(build_pool_key_metadata=lambda *args: calls.append(args)))
+    meta = SimpleNamespace(is_decoding=False, max_kv_seq_len=3)
+    embeds = torch.zeros(1, 3, 4).as_subclass(NpuTensor)
+    model(None, None, [], meta, torch.tensor([0]), inputs_embeds=embeds)
+    assert calls == [(meta, 3, 4, 64)]
+
+
 @pytest.mark.parametrize('dp,verify_sizes', [(4, [96, 112, 120, 128]), (8, [48, 56, 64, 96, 112, 120, 128])])
 def test_mixed_round_and_full_graph_ownership(monkeypatch, dp, verify_sizes):
     obj, context = _runner(monkeypatch, dp=dp)
