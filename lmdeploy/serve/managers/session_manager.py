@@ -273,8 +273,11 @@ class SessionManager:
             if user_session_id is not None:
                 self.user_session_id_map.pop(user_session_id, None)
 
-    def has(self, session_id):
-        return session_id in self.sessions
+    def has(self, user_session_id: int | None) -> bool:
+        """Check whether a user_session_id is occupied."""
+        if user_session_id is None or user_session_id == -1:
+            return False
+        return user_session_id in self.user_session_id_map
 
     def remove(self, session: Session | int | None):
         """Remove a session and its user mapping.
