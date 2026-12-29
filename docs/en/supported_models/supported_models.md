@@ -134,17 +134,7 @@ Pass images to the Python pipeline and chat APIs or send an `image_url` content 
 
 Validation covered prompts with one or two still images, including PNG and JPEG, rectangular images up to 1,920 × 1,536 pixels and the portrait transpose, and batches containing both images and text-only requests. Chunked prefill keeps each image span together. Local prefix caching uses the processed image content and layout to identify reusable spans. Video and audio are outside the validated scope.
 
-With FlashInfer 0.7.6, single-token decode can replay CUDA graphs for exact batches of one through four requests. Contexts beyond 2,051 tokens use competitive sparse selection with graph buckets at 4,096, 8,192, 12,288, 16,384 and 20,480 tokens. The engine captures additional buckets on demand and uses eager execution when a capture exceeds its capacity or memory budget. Use `--eager-mode` to disable replay. The cache planner reserves the sparse score workspace (`LMDEPLOY_DSA_INDEXER_MAX_LOGITS_MB`, default 512 MiB). The N-gram embedding table resides on the GPU.
-
-For long Qwen4 prefill, eligible Hopper workloads can use the optional CUB selector included by the Linux CUDA build. The runtime checks the module ABI, selects the lowest group IDs at a cutoff tie and retains the existing stable selection path for rows outside the sampled kernel’s range. A mixed-split NVFP4 reader can reuse the installed FlashInfer header when its source matches the supported revision.
-
-LMDeploy can also use the stable top-k operator from FlashInfer 0.7.6. A supported AOT or locally built selector enables this path. For a CUDA development image with Ninja, a C++ compiler, NVCC and cuRAND headers, you can prepare the SM90a selector before starting the server. Use the same FlashInfer workspace and software versions for preparation and serving. FlashInfer 0.7.6 uses Ninja to check a local JIT build when it loads, so keep the CUDA build tools in that serving environment.
-
-```bash
-FLASHINFER_CUDA_ARCH_LIST=9.0a python -c 'from flashinfer.topk import get_topk_module; get_topk_module()'
-```
-
-On its first eligible request, LMDeploy checks cutoff ties with the loaded operator. If the optional operator is unavailable, long prefill uses the existing deterministic selector.
+With FlashInfer >= 0.7.6, single-token decode can replay CUDA graphs for exact batches of one through four requests. Contexts beyond 2,051 tokens use competitive sparse selection with graph buckets at 4,096, 8,192, 12,288, 16,384 and 20,480 tokens. The engine captures additional buckets on demand and uses eager execution when a capture exceeds its capacity or memory budget. Use `--eager-mode` to disable replay. The cache planner reserves the sparse score workspace (`LMDEPLOY_DSA_INDEXER_MAX_LOGITS_MB`, default 512 MiB). The N-gram embedding table resides on the GPU.
 
 Intern-Decision requires `--task intern-decision` and exposes the OpenAI Decisions subset and Systemone HTTP APIs. Its row describes decision scoring; BF16 is the tested GPU precision, and `-` marks unvalidated quantization modes. See the [checkpoint and validation matrix](../llm/intern_decision.md#supported-checkpoints).
 

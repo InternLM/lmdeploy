@@ -158,6 +158,10 @@ class GatedResidual(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Return a normalized block input and optional per-stream injection logits."""
         inject_weight = self.block_inject_weight.weight if self.block_inject_weight is not None else None
+        has_lora = any(
+            m is not None and bool(getattr(m, 'lora_adapters', None))
+            for m in (self.input_mix_weight_down, self.input_mix_weight_up, self.block_inject_weight)
+        )
         return self.impl.mix(
             hyper_input,
             self.hc_norm.weight,
@@ -166,6 +170,9 @@ class GatedResidual(nn.Module):
             inject_weight,
             normalized=normalized,
             medium_small_m=medium_small_m,
+            down_fn=self.input_mix_weight_down if has_lora else None,
+            up_fn=self.input_mix_weight_up if has_lora else None,
+            inject_fn=self.block_inject_weight if has_lora else None,
         )
 
     def combine(

@@ -96,7 +96,7 @@ def test_qsa_plans_only_operator_rows_and_reuses_metadata(block_size):
     (8193, 2051, 3072), (12289, 2051, 4096), (16416, 2051, 5120)
 ])
 def test_qsa_graph_metadata_reuses_storage_and_masks_dummy_rows(monkeypatch, length, width, score_width):
-    monkeypatch.setattr(qwen4_attention, 'qsa_graph_tile_size', lambda: 64)
+    monkeypatch.setattr(qsa_base, 'qsa_graph_tile_size', lambda: 64)
     builder = Qwen4AttentionMetaBuilder(4, 2048)
     graph_meta = SimpleNamespace(is_decoding=True, decode_query_len=1, max_batchs=2, device='cpu', block_size=64)
     pages = ((score_width * 4 or width) + 63) // 64
@@ -347,9 +347,10 @@ def test_qsa_releases_expanded_indices_before_allocating_next_chunk(monkeypatch)
 @_INTERPRETER
 @torch.inference_mode()
 def test_qsa_forward_passes_packed_pages_and_gate_to_sparse_reader(monkeypatch):
-    monkeypatch.setattr('lmdeploy.pytorch.backends.selector._get_backend', lambda: DefaultOpsBackend)
+    from lmdeploy.pytorch.backends.cuda.attention import qsa as cuda_qsa
+
     manager = StepContextManager()
-    with collect_step_metadata(manager):
+    with get_device_manager().context(DeviceContext('cuda')), collect_step_metadata(manager):
         model = Qwen4Attention(_config(), device='cpu')
     model.q_proj.weight.zero_()
     model.q_proj.weight.view(16, 2, 256, 16)[:, 1, :, 0].fill_(1.)
@@ -377,7 +378,7 @@ def test_qsa_forward_passes_packed_pages_and_gate_to_sparse_reader(monkeypatch):
         assert torch.all(v_sf[2, :2].float() == 1.)
         out.copy_((6. * output_gate.float().sigmoid()).bfloat16())
 
-    monkeypatch.setattr(qwen4_attention, '_get_flashinfer_qsa', lambda device: sparse_reader)
+    monkeypatch.setattr(cuda_qsa, '_get_flashinfer_qsa', lambda device: sparse_reader)
     inputs = torch.ones(1, 3, 16, dtype=torch.bfloat16)
     with step_ctx_manager(manager), manager.context(step):
         out = model(inputs, _rotary(torch.tensor([0, 1, 0])), attn_metadata)

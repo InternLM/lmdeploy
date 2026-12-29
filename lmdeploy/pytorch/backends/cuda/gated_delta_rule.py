@@ -401,14 +401,9 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
         """Release cached buffers owned by this CUDA gated-delta implementation."""
         self.invalidate_packed_cache()
 
-    def _get_packed_qkvzba(
-        self,
-        qkv_w: torch.Tensor,
-        z_w: torch.Tensor,
-        ba_w: torch.Tensor,
-    ) -> torch.Tensor:
-        """Return a non-aliasing packed ``[qkv, z, ba]`` weight buffer rebuilt on device/version change."""
-        key = (
+    @staticmethod
+    def _make_packed_key(qkv_w: torch.Tensor, z_w: torch.Tensor, ba_w: torch.Tensor) -> tuple:
+        return (
             qkv_w.device,
             qkv_w.data_ptr(),
             z_w.data_ptr(),
@@ -420,26 +415,61 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
             None if z_w.is_inference() else z_w._version,
             None if ba_w.is_inference() else ba_w._version,
         )
+
+    @torch.no_grad()
+    def _refresh_packed_qkvzba(
+        self,
+        qkv_w: torch.Tensor,
+        z_w: torch.Tensor,
+        ba_w: torch.Tensor,
+    ) -> torch.Tensor:
+        """Populate or copy in-place into the internal packed ``[qkv, z, ba]`` weight buffer."""
+        qkv_rows = qkv_w.shape[0]
+        z_rows = z_w.shape[0]
+        total_rows = qkv_rows + z_rows + ba_w.shape[0]
+        buf = self._packed_qkvzba
+        if (buf is not None and buf.device == qkv_w.device
+                and buf.dtype == qkv_w.dtype and buf.shape == (total_rows, qkv_w.shape[1])):
+            buf[:qkv_rows].copy_(qkv_w)
+            buf[qkv_rows:qkv_rows + z_rows].copy_(z_w)
+            buf[qkv_rows + z_rows:].copy_(ba_w)
+        else:
+            buf = torch.cat((qkv_w, z_w, ba_w), dim=0).contiguous()
+            self._packed_qkvzba = buf
+        self._packed_qkvzba_key = self._make_packed_key(qkv_w, z_w, ba_w)
+        return buf
+
+    @torch.no_grad()
+    def update_weights(
+        self,
+        in_proj_qkv_w: torch.Tensor | None,
+        in_proj_z_w: torch.Tensor | None,
+        in_proj_ba_w: torch.Tensor | None,
+    ) -> None:
+        """Pre-allocate or refresh the SM90 packed ``[qkv, z, ba]`` buffer after weight load."""
+        weights = (in_proj_qkv_w, in_proj_z_w, in_proj_ba_w)
+        if (any(w is None or not w.is_cuda or w.dtype != torch.bfloat16 or w.ndim != 2 or not w.is_contiguous()
+                for w in weights)
+                or not (in_proj_qkv_w.device == in_proj_z_w.device == in_proj_ba_w.device)
+                or not (in_proj_qkv_w.shape[1] == in_proj_z_w.shape[1] == in_proj_ba_w.shape[1])
+                or not _sm90(in_proj_qkv_w.device)):
+            self.invalidate_packed_cache()
+            return
+        self._refresh_packed_qkvzba(in_proj_qkv_w, in_proj_z_w, in_proj_ba_w)
+
+    def _get_packed_qkvzba(
+        self,
+        qkv_w: torch.Tensor,
+        z_w: torch.Tensor,
+        ba_w: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Return a non-aliasing packed ``[qkv, z, ba]`` weight buffer rebuilt on device/version change."""
+        key = self._make_packed_key(qkv_w, z_w, ba_w)
         if self._packed_qkvzba is not None and self._packed_qkvzba_key == key:
             return self._packed_qkvzba
         if torch.cuda.is_current_stream_capturing():
             return None
-
-        qkv_rows = qkv_w.shape[0]
-        z_rows = z_w.shape[0]
-        total_rows = qkv_rows + z_rows + ba_w.shape[0]
-        with torch.no_grad():
-            buf = self._packed_qkvzba
-            if (buf is not None and buf.device == qkv_w.device
-                    and buf.dtype == qkv_w.dtype and buf.shape == (total_rows, qkv_w.shape[1])):
-                buf[:qkv_rows].copy_(qkv_w)
-                buf[qkv_rows:qkv_rows + z_rows].copy_(z_w)
-                buf[qkv_rows + z_rows:].copy_(ba_w)
-            else:
-                buf = torch.cat((qkv_w, z_w, ba_w), dim=0).contiguous()
-                self._packed_qkvzba = buf
-        self._packed_qkvzba_key = key
-        return buf
+        return self._refresh_packed_qkvzba(qkv_w, z_w, ba_w)
 
     def forward_compact(
         self,

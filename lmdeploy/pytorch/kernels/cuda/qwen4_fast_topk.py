@@ -475,6 +475,7 @@ __global__ void __launch_bounds__(kThreads, 4) qsa_single_cta_topk_kernel(
         block_prefix_sum_u32(hv, smem.warp_sum, hinc, htot);
         uint32_t habove = htot - hinc;
         int32_t rnk = smem.radix_rank;
+        __syncthreads();
         if (tx < kRadixBins && habove < static_cast<uint32_t>(rnk) &&
             habove + hv >= static_cast<uint32_t>(rnk)) {
           smem.radix_prefix = pkey | (tx << shift);
@@ -829,6 +830,7 @@ __global__ void qsa_split_finish_kernel(
       block_prefix_sum_u32(hv, s_warp_sum, hinc, htot);
       uint32_t habove = htot - hinc;
       int32_t rnk = s_rank;
+      __syncthreads();
       if (tx < kRadixBins && habove < static_cast<uint32_t>(rnk) &&
           habove + hv >= static_cast<uint32_t>(rnk)) {
         s_prefix = pkey | (tx << shift);
@@ -1037,7 +1039,7 @@ void run_split(torch::Tensor scores, torch::Tensor visible, torch::Tensor positi
       stream);
 }
 """
-    ext_name = 'lmdeploy_qwen4_fast_topk_v2c'
+    ext_name = 'lmdeploy_qwen4_fast_topk_v2d'
     build_root = os.environ.get('TORCH_EXTENSIONS_DIR')
     if not build_root:
         base = os.environ.get('TILELANG_CACHE_DIR') or os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache/lmdeploy')

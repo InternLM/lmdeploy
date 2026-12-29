@@ -61,6 +61,9 @@ class GatedResidualImpl(ABC):
         *,
         normalized: torch.Tensor | None = None,
         medium_small_m: bool = False,
+        down_fn=None,
+        up_fn=None,
+        inject_fn=None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Return a normalized block input and optional per-stream injection logits."""
         raise NotImplementedError

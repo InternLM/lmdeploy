@@ -359,6 +359,16 @@ class SharedMoECombineImpl(ABC):
         gate = shared_gate_fn(hidden_states)
         return self.combine(routed, shared, gate)
 
+    def update_weights(
+        self,
+        router_w: torch.Tensor | None,
+        shared_gu_w: torch.Tensor | None,
+        shared_g_w: torch.Tensor | None,
+        *,
+        enable_pack: bool = True,
+    ) -> None:
+        """Pre-allocate or refresh optional packed projection buffers after weight loading."""
+
     def warm_streams(self, device: torch.device) -> None:
         """Pre-create any backend execution streams prior to CUDA graph capture."""
 

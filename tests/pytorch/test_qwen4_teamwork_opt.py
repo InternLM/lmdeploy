@@ -839,3 +839,37 @@ def test_fill_qwen4_decode_graph_inputs_fast_vs_slow_parity_and_aux_guard(monkey
     assert aux_meta.runtime_is_auxiliary is True
     out_aux, n_fast_aux, n_super_aux = _run_case(aux_meta)
     assert n_fast_aux == 0 and n_super_aux == 1 and out_aux.get('fallback') is True
+
+
+@_SM90_SKIP
+@torch.inference_mode()
+def test_qwen4_fast_topk_overflow_radix_multi_bin_barrier():
+    """Verify overflow radix fallback chooses exact lowest-ID cutoff without cross-warp rank races."""
+    device = 'cuda'
+    # Place 1200 ties (> kMaxTies=1024) in a single coarse 10-bit histogram bin across 3 distinct values:
+    # 600 x 1.0, 300 x 1.001953125, 300 x 1.00390625 -> exact top-512 selects all 300 of 1.00390625
+    # plus the lowest 212 indices of 1.001953125.
+    vals = torch.cat([
+        torch.full((600,), 1.0, dtype=torch.float32, device=device),
+        torch.full((300,), 1.001953125, dtype=torch.float32, device=device),
+        torch.full((300,), 1.00390625, dtype=torch.float32, device=device),
+    ])
+    # Test both single-CTA (width=2048) and multi-split (width=32768) overflow radix kernels.
+    for width in (2048, 32768):
+        scores = torch.full((4, width), -10.0, dtype=torch.float32, device=device)
+        for r in range(4):
+            perm = torch.roll(vals, shifts=r * 137)
+            scores[r, :1200] = perm
+        visible = torch.full((4,), width, dtype=torch.int32, device=device)
+        positions = visible * 4 - 1
+
+        got = qwen4_fast_topk.qsa_fast_topk(scores, visible)
+        exp = torch.stack([
+            scores[r].argsort(descending=True, stable=True)[:512].sort().values.int()
+            for r in range(4)
+        ])
+        assert torch.equal(got, exp), f'overflow radix mismatch at width={width}'
+
+        expanded = qwen4_fast_topk.qsa_fast_topk_and_expand(scores, visible, positions, 512, 4, 2051)
+        exp_expanded = expand_qsa_selection(positions, exp, 512, 4, 2051)
+        assert torch.equal(expanded, exp_expanded), f'overflow radix expand mismatch at width={width}'

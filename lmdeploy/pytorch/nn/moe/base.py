@@ -96,6 +96,17 @@ class SharedMoECombine(nn.Module):
         """Run routed + shared experts and combine into an FP32 tensor."""
         return self.impl.forward(hidden_states, **kwargs)
 
+    def pack_weights(
+        self,
+        router_w: torch.Tensor | None,
+        shared_gu_w: torch.Tensor | None,
+        shared_g_w: torch.Tensor | None,
+        *,
+        enable_pack: bool = True,
+    ) -> None:
+        """Pre-allocate or refresh optional packed projection buffers in the backend impl."""
+        self.impl.update_weights(router_w, shared_gu_w, shared_g_w, enable_pack=enable_pack)
+
     def warm_streams(self, device: torch.device) -> None:
         """Pre-create any backend execution streams prior to CUDA graph capture."""
         self.impl.warm_streams(device)

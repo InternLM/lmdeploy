@@ -2417,6 +2417,7 @@ class BaseModelAgent:
                 finally:
                     self._update_params_ipc_event = None
                     self._update_params_ipc_tensor = None
+                self._refresh_updated_graphs()
 
             torch.cuda.empty_cache()
 

@@ -1,7 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Dispatch and prefill checkpoint planning for Qwen4."""
 
-from functools import reduce
 from inspect import signature
 from itertools import accumulate
 from math import gcd
@@ -54,7 +53,10 @@ def plan_qwen4_prefill_checkpoints(lengths, histories, steps, *, is_chunk, prefi
         return final_steps, {}
 
     nonzero = sorted({offset for offset in offsets if offset})
-    candidates = {reduce(gcd, nonzero), *(gcd(a, b) for a in nonzero for b in nonzero), *nonzero}
+    candidates: set[int] = set()
+    for offset in nonzero:
+        candidates.update(gcd(offset, prev) for prev in tuple(candidates))
+        candidates.add(offset)
     chosen_interval = None
     chosen_starts = None
     best_score = (-1, -1)
@@ -85,7 +87,12 @@ def plan_qwen4_prefill_dispatch(lengths, histories, steps, *, is_chunk, indexed_
                                 prefill_tokens=LONG_PREFILL_TOKENS):
     """Select native or indexed GDN prefill dispatch and checkpoint plan."""
     tokens = sum(lengths)
-    use_indexed = 0 < tokens <= 48 and bool(indexed_restores) and all(indexed_restores)
+    use_indexed = (
+        0 < tokens <= 48
+        and bool(indexed_restores)
+        and any(indexed_restores)
+        and all(ir or h == 0 for ir, h in zip(indexed_restores, histories, strict=True))
+    )
     native_available = _supports_periodic_checkpoints() or hopper_chunk_gdn() is not None
     native_shape = not is_chunk and tokens in prefill_tokens
     if native_available and native_shape and not use_indexed:

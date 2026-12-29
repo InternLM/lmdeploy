@@ -238,11 +238,45 @@ class CudaQSAAttentionImpl(QSAAttentionImpl):
     ) -> tuple:
         return (
             q_weight.device,
+            q_weight.data_ptr(),
+            k_weight.data_ptr(),
+            v_weight.data_ptr(),
+            idx_qk_weight.data_ptr(),
+            q_weight.untyped_storage()._cdata,
+            k_weight.untyped_storage()._cdata,
+            v_weight.untyped_storage()._cdata,
+            idx_qk_weight.untyped_storage()._cdata,
             cls._tensor_version(q_weight),
             cls._tensor_version(k_weight),
             cls._tensor_version(v_weight),
             cls._tensor_version(idx_qk_weight),
         )
+
+    @torch.no_grad()
+    def _refresh_packed_qkv_idx(
+        self,
+        q_weight: torch.Tensor,
+        k_weight: torch.Tensor,
+        v_weight: torch.Tensor,
+        idx_qk_weight: torch.Tensor,
+    ) -> torch.Tensor:
+        """Populate or copy in-place into the internal packed Q/gate/K/V/index-QK buffer."""
+        q_rows = q_weight.size(0)
+        k_rows = k_weight.size(0)
+        v_rows = v_weight.size(0)
+        total_rows = q_rows + k_rows + v_rows + idx_qk_weight.size(0)
+        buf = self._qkv_idx_weight
+        if (buf is not None and buf.device == q_weight.device
+                and buf.dtype == q_weight.dtype and buf.shape == (total_rows, q_weight.size(1))):
+            buf[:q_rows].copy_(q_weight)
+            buf[q_rows:q_rows + k_rows].copy_(k_weight)
+            buf[q_rows + k_rows:q_rows + k_rows + v_rows].copy_(v_weight)
+            buf[q_rows + k_rows + v_rows:].copy_(idx_qk_weight)
+        else:
+            buf = torch.cat((q_weight, k_weight, v_weight, idx_qk_weight), dim=0).contiguous()
+            self._qkv_idx_weight = buf
+        self._qkv_idx_key = self._packed_key(q_weight, k_weight, v_weight, idx_qk_weight)
+        return buf
 
     @torch.no_grad()
     def update_weights(
@@ -257,11 +291,7 @@ class CudaQSAAttentionImpl(QSAAttentionImpl):
             self._qkv_idx_weight = None
             self._qkv_idx_key = None
             return
-        key = self._packed_key(q_weight, k_weight, v_weight, idx_qk_weight)
-        if self._qkv_idx_weight is not None and self._qkv_idx_key == key and None not in key:
-            return
-        self._qkv_idx_weight = torch.cat((q_weight, k_weight, v_weight, idx_qk_weight), dim=0).contiguous()
-        self._qkv_idx_key = key
+        self._refresh_packed_qkv_idx(q_weight, k_weight, v_weight, idx_qk_weight)
 
     def _get_packed_qkv_idx(self, q_proj, k_proj, v_proj, indexer_qk_proj) -> torch.Tensor | None:
         projs = (q_proj, k_proj, v_proj, indexer_qk_proj)
@@ -275,10 +305,7 @@ class CudaQSAAttentionImpl(QSAAttentionImpl):
             return self._qkv_idx_weight
         if torch.cuda.is_current_stream_capturing():
             return None
-        with torch.no_grad():
-            self._qkv_idx_weight = torch.cat((q_w, k_w, v_w, idx_w), dim=0).contiguous()
-            self._qkv_idx_key = key
-        return self._qkv_idx_weight
+        return self._refresh_packed_qkv_idx(q_w, k_w, v_w, idx_w)
 
     def release_resources(self) -> None:
         """Drop packed weight buffers and shared QSA CUDA scratch buffers."""

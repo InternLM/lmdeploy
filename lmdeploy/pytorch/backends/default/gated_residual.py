@@ -44,17 +44,25 @@ class DefaultGatedResidualImpl(GatedResidualImpl):
         *,
         normalized: torch.Tensor | None = None,
         medium_small_m: bool = False,
+        down_fn=None,
+        up_fn=None,
+        inject_fn=None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Return a normalized block input and optional per-stream injection logits."""
         if normalized is None:
             normalized = self._grouped_gemma_rmsnorm(hyper_input, hc_norm_weight)
-        lowrank = F.linear(normalized, down_weight)
+        lowrank = down_fn(normalized) if down_fn is not None else F.linear(normalized, down_weight)
         lowrank = F.silu(lowrank.float() / self.hc_count).to(normalized.dtype)
-        logits = F.linear(lowrank, up_weight)
+        logits = up_fn(lowrank) if up_fn is not None else F.linear(lowrank, up_weight)
         streams = normalized.float().unflatten(-1, (self.hc_count, self.hidden_size))
         gates = logits.float().sigmoid().reshape_as(streams)
         mixed = (streams * gates).mean(dim=-2).to(hyper_input.dtype)
-        injection = F.linear(normalized, inject_weight) if inject_weight is not None else None
+        if inject_fn is not None:
+            injection = inject_fn(normalized)
+        elif inject_weight is not None:
+            injection = F.linear(normalized, inject_weight)
+        else:
+            injection = None
         return mixed, injection
 
     def combine(

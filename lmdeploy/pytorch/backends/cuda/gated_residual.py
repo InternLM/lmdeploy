@@ -61,7 +61,19 @@ class CudaGatedResidualImpl(DefaultGatedResidualImpl):
             tiled_norm=tiled_norm,
         )
         self._packed_down_inject: torch.Tensor | None = None
-        self._packed_key: tuple[torch.device, int | None, int | None] | None = None
+        self._packed_key: tuple | None = None
+
+    @staticmethod
+    def _make_packed_key(down_weight: torch.Tensor, inject_weight: torch.Tensor) -> tuple:
+        return (
+            down_weight.device,
+            down_weight.data_ptr(),
+            inject_weight.data_ptr(),
+            down_weight.untyped_storage()._cdata,
+            inject_weight.untyped_storage()._cdata,
+            _tensor_version(down_weight),
+            _tensor_version(inject_weight),
+        )
 
     def _can_pack(self, down_weight: torch.Tensor, inject_weight: torch.Tensor | None) -> bool:
         return (self.use_combine
@@ -87,7 +99,7 @@ class CudaGatedResidualImpl(DefaultGatedResidualImpl):
         else:
             packed = torch.cat((down_weight, inject_weight, down_weight.new_zeros((12, down_weight.shape[1]))))
             self._packed_down_inject = packed
-        self._packed_key = (down_weight.device, _tensor_version(down_weight), _tensor_version(inject_weight))
+        self._packed_key = self._make_packed_key(down_weight, inject_weight)
         return packed
 
     @torch.no_grad()
@@ -108,7 +120,7 @@ class CudaGatedResidualImpl(DefaultGatedResidualImpl):
             if self._packed_down_inject is not None and self._packed_down_inject.device != down_weight.device:
                 self.release_resources()
             return None
-        key = (down_weight.device, _tensor_version(down_weight), _tensor_version(inject_weight))
+        key = self._make_packed_key(down_weight, inject_weight)
         if self._packed_down_inject is not None and self._packed_key == key:
             return self._packed_down_inject
         if torch.cuda.is_current_stream_capturing():
@@ -141,10 +153,14 @@ class CudaGatedResidualImpl(DefaultGatedResidualImpl):
         *,
         normalized: torch.Tensor | None = None,
         medium_small_m: bool = False,
+        down_fn=None,
+        up_fn=None,
+        inject_fn=None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Return a normalized block input and optional per-stream injection logits."""
-        if not (_use_triton(hyper_input) and hyper_input.size(-1) == hc_norm_weight.numel()
-                and hc_norm_weight.device == hyper_input.device and hc_norm_weight.is_contiguous()):
+        if (down_fn is not None or up_fn is not None or inject_fn is not None
+                or not (_use_triton(hyper_input) and hyper_input.size(-1) == hc_norm_weight.numel()
+                        and hc_norm_weight.device == hyper_input.device and hc_norm_weight.is_contiguous())):
             return super().mix(
                 hyper_input,
                 hc_norm_weight,
@@ -153,6 +169,9 @@ class CudaGatedResidualImpl(DefaultGatedResidualImpl):
                 inject_weight,
                 normalized=normalized,
                 medium_small_m=medium_small_m,
+                down_fn=down_fn,
+                up_fn=up_fn,
+                inject_fn=inject_fn,
             )
 
         from lmdeploy.pytorch.kernels.cuda.qwen4_hc import (

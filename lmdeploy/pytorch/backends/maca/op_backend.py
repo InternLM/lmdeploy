@@ -61,14 +61,20 @@ class MacaOpsBackend(DefaultOpsBackend):
 
             return cast(ImplT, MacaRMSNormGatedImpl(spec.hidden_size, spec.eps, spec.activation))
         if isinstance(spec, CausalConv1dBuildSpec):
+            if spec.indexed_state:
+                raise NotImplementedError('MacaOpsBackend does not support indexed CausalConv1dBuildSpec.')
             from .causal_conv1d import MacaCausalConv1dImpl
 
             return cast(ImplT, MacaCausalConv1dImpl())
         if isinstance(spec, GatedDeltaMetaBuildSpec):
+            if spec.indexed_state:
+                raise NotImplementedError('MacaOpsBackend does not support indexed GatedDeltaMetaBuildSpec.')
             from .gated_delta_rule import MacaGatedDeltaMetaImpl
 
             return cast(ImplT, MacaGatedDeltaMetaImpl())
         if isinstance(spec, GatedDeltaRuleBuildSpec):
+            if spec.indexed_state:
+                raise NotImplementedError('MacaOpsBackend does not support indexed GatedDeltaRuleBuildSpec.')
             from .gated_delta_rule import MacaGatedDeltaRuleImpl
 
             return cast(ImplT, MacaGatedDeltaRuleImpl())

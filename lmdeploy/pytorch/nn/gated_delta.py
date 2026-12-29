@@ -191,6 +191,15 @@ class GatedDelta:
             fallback_qkvzba_fn=fallback_qkvzba_fn,
         )
 
+    def pack_weights(
+        self,
+        in_proj_qkv_w: torch.Tensor | None,
+        in_proj_z_w: torch.Tensor | None,
+        in_proj_ba_w: torch.Tensor | None,
+    ) -> None:
+        """Build or refresh optional packed projection buffers in the backend impl."""
+        self.impl.update_weights(in_proj_qkv_w, in_proj_z_w, in_proj_ba_w)
+
     def invalidate_packed_cache(self) -> None:
         """Invalidate any cached packed projection buffer in the backend impl."""
         self.impl.invalidate_packed_cache()

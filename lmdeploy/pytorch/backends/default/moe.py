@@ -114,6 +114,21 @@ class DefaultFusedMoEImpl(FusedMoEImpl):
         """Experts list of current rank."""
         return _ep_expert_list(self.num_experts, world_size, rank)
 
+    def load_gate_up(self, param: torch.Tensor, loaded_weight: torch.Tensor):
+        """Load fused gate/up weights, applying 32-row up/gate interleave when configured."""
+        if self.gate_up_layout != 'interleaved_up_gate_32' or param.shape[1] % 64 != 0:
+            from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader
+
+            return default_weight_loader(param, loaded_weight)
+        if param.shape != loaded_weight.shape:
+            raise ValueError(f'Expected gate/up weight {tuple(param.shape)}, got {tuple(loaded_weight.shape)}')
+        experts, width, hidden = param.shape
+        groups = width // 64
+        target = param.data.view(experts, groups, 2, 32, hidden)
+        gate, up = loaded_weight.chunk(2, dim=1)
+        target[:, :, 0].copy_(up.unflatten(1, (groups, 32)))
+        target[:, :, 1].copy_(gate.unflatten(1, (groups, 32)))
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -154,6 +169,11 @@ class DefaultFusedMoEImpl(FusedMoEImpl):
             gu = F.linear(x_e, gate_up_weights[local_id], b1)
             if act_func is not None:
                 act = act_func(gu)
+            elif self.gate_up_layout == 'interleaved_up_gate_32' and gu.size(-1) % 64 == 0:
+                unpacked = gu.unflatten(-1, (-1, 2, 32))
+                up = unpacked[..., 0, :].flatten(-2)
+                gate = unpacked[..., 1, :].flatten(-2)
+                act = F.silu(gate.float()).to(up.dtype) * up
             else:
                 gate, up = gu.chunk(2, dim=-1)
                 act = F.silu(gate.float()).to(up.dtype) * up

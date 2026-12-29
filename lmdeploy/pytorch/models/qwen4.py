@@ -54,7 +54,11 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
     @torch.no_grad()
     def process_weights_after_loading(self):
         super().process_weights_after_loading()
-        self.gated_delta.invalidate_packed_cache()
+        self.gated_delta.pack_weights(
+            self._plain_weight(self.in_proj_qkv),
+            self._plain_weight(self.in_proj_z),
+            self._plain_weight(self.in_proj_ba),
+        )
 
     def release_resources(self):
         self.gated_delta.release_resources()
@@ -180,9 +184,22 @@ class Qwen4SparseMoeBlock(Qwen3_5MoeSparseMoeBlock):
         dist_ctx = get_dist_manager().current_context()
         self._all_reduce = dist_ctx.dist_config.dp == 1 and dist_ctx.dist_config.moe_tp > 1
 
+    @staticmethod
+    def _plain_weight(mod: nn.Module) -> torch.Tensor | None:
+        if (getattr(mod, 'bias', None) is None
+                and not getattr(mod, 'lora_adapters', None)
+                and hasattr(mod, 'weight')):
+            return mod.weight
+        return None
+
     @torch.no_grad()
     def process_weights_after_loading(self):
-        self.shared_combine.invalidate_packed_cache()
+        self.shared_combine.pack_weights(
+            self._plain_weight(self.gate),
+            self._plain_weight(self.shared_expert.gate_up_proj),
+            self._plain_weight(self.shared_expert_gate),
+            enable_pack=hasattr(self.experts.impl, 'supports_qwen4_fp8'),
+        )
 
     def release_resources(self):
         self.shared_combine.release_resources()
@@ -201,10 +218,10 @@ class Qwen4SparseMoeBlock(Qwen3_5MoeSparseMoeBlock):
             gate_up_scale=getattr(experts.gate_up, 'weight_scale_inv', None),
             down_weight=experts.down.weight,
             down_scale=getattr(experts.down, 'weight_scale_inv', None),
-            router_weight=self.gate.weight,
-            shared_gate_up_weight=self.shared_expert.gate_up_proj.weight,
-            shared_down_weight=self.shared_expert.down_proj.weight,
-            shared_gate_weight=self.shared_expert_gate.weight,
+            router_weight=self._plain_weight(self.gate),
+            shared_gate_up_weight=self._plain_weight(self.shared_expert.gate_up_proj),
+            shared_down_weight=self._plain_weight(self.shared_expert.down_proj),
+            shared_gate_weight=self._plain_weight(self.shared_expert_gate),
             shared_down_fn=self.shared_expert.down_proj,
         )
 
@@ -437,6 +454,7 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         self.qsa_ratio = text_config.indexer_compress_ratio
         self.qsa_budget = text_config.indexer_budget
         self.max_position_embeddings = getattr(text_config, 'max_position_embeddings', None)
+        self._enable_deterministic = get_build_model_context().enable_deterministic
         self._logged_decode_graph_config = False
         self._rejected_graph_keys: set[tuple] = set()
         self.model = Qwen4TextModel(text_config, dtype, device, fp8=self.fp8)
@@ -475,8 +493,8 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
                                                                                          self.qsa_budget)))
 
     def _supports_padded_decode_cudagraph(self) -> bool:
-        """Enable 1..64 default buckets and padded decode graphs on CUDA."""
-        return self.lm_head.weight.is_cuda
+        """Enable 1..64 default buckets and padded decode graphs on CUDA unless deterministic."""
+        return self.lm_head.weight.is_cuda and not self._enable_deterministic
 
     def get_cudagraph_exact_batch_sizes(self, cache_config) -> list[int]:
         """Allow larger exact shapes only when the engine config selects them."""

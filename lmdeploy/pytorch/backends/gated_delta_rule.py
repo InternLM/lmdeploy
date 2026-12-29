@@ -398,6 +398,14 @@ class GatedDeltaRuleImpl(ABC):
         """Return whether native prefill supports periodic checkpoint export."""
         return False
 
+    def update_weights(
+        self,
+        in_proj_qkv_w: torch.Tensor | None,
+        in_proj_z_w: torch.Tensor | None,
+        in_proj_ba_w: torch.Tensor | None,
+    ) -> None:
+        """Build or refresh optional packed projection buffers after loading or reload."""
+
     def invalidate_packed_cache(self) -> None:
         """Drop any cached packed projection buffers owned by this implementation."""
 

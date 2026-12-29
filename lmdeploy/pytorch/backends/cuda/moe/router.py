@@ -107,14 +107,9 @@ class CudaSharedMoECombineImpl(DefaultSharedMoECombineImpl):
         self.invalidate_packed_cache()
         self._side_stream = None
 
-    def _get_packed_gate_shared(
-        self,
-        router_w: torch.Tensor,
-        shared_gu_w: torch.Tensor,
-        shared_g_w: torch.Tensor,
-    ) -> torch.Tensor:
-        """Return a non-aliasing padded ``[1296, 2048]`` packed buffer rebuilt on device/version change."""
-        key = (
+    @staticmethod
+    def _make_packed_key(router_w: torch.Tensor, shared_gu_w: torch.Tensor, shared_g_w: torch.Tensor) -> tuple:
+        return (
             router_w.device,
             router_w.data_ptr(),
             shared_gu_w.data_ptr(),
@@ -126,24 +121,64 @@ class CudaSharedMoECombineImpl(DefaultSharedMoECombineImpl):
             None if shared_gu_w.is_inference() else shared_gu_w._version,
             None if shared_g_w.is_inference() else shared_g_w._version,
         )
+
+    @torch.no_grad()
+    def _refresh_packed_gate_shared(
+        self,
+        router_w: torch.Tensor,
+        shared_gu_w: torch.Tensor,
+        shared_g_w: torch.Tensor,
+    ) -> torch.Tensor:
+        """Populate or copy in-place into the padded ``[1296, 2048]`` packed buffer."""
+        buf = self._packed_gate_shared
+        if (buf is not None and buf.device == router_w.device
+                and buf.dtype == router_w.dtype and buf.shape == (1296, 2048)):
+            buf[:256].copy_(router_w)
+            buf[256:1280].copy_(shared_gu_w)
+            buf[1280:1281].copy_(shared_g_w)
+            buf[1281:].zero_()
+        else:
+            buf = torch.cat((router_w, shared_gu_w, shared_g_w, router_w.new_zeros((15, 2048))), dim=0)
+            self._packed_gate_shared = buf
+        self._packed_key = self._make_packed_key(router_w, shared_gu_w, shared_g_w)
+        return buf
+
+    @torch.no_grad()
+    def update_weights(
+        self,
+        router_w: torch.Tensor | None,
+        shared_gu_w: torch.Tensor | None,
+        shared_g_w: torch.Tensor | None,
+        *,
+        enable_pack: bool = True,
+    ) -> None:
+        """Pre-allocate or refresh the SM90 packed gate+shared projection buffer after weight load."""
+        if (not enable_pack
+                or (self.num_experts, self.top_k, self.hidden_dim, self.shared_ffn_dim) != (256, 8, 2048, 512)
+                or router_w is None or shared_gu_w is None or shared_g_w is None
+                or not (router_w.is_cuda and router_w.device == shared_gu_w.device == shared_g_w.device)
+                or not (router_w.dtype == shared_gu_w.dtype == shared_g_w.dtype == torch.bfloat16)
+                or router_w.shape != (256, 2048) or shared_gu_w.shape != (1024, 2048)
+                or shared_g_w.shape != (1, 2048)
+                or not (router_w.is_contiguous() and shared_gu_w.is_contiguous() and shared_g_w.is_contiguous())
+                or _sm90_router(router_w.device) is None):
+            self.invalidate_packed_cache()
+            return
+        self._refresh_packed_gate_shared(router_w, shared_gu_w, shared_g_w)
+
+    def _get_packed_gate_shared(
+        self,
+        router_w: torch.Tensor,
+        shared_gu_w: torch.Tensor,
+        shared_g_w: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """Return a non-aliasing padded ``[1296, 2048]`` packed buffer rebuilt on device/version change."""
+        key = self._make_packed_key(router_w, shared_gu_w, shared_g_w)
         if self._packed_gate_shared is not None and self._packed_key == key:
             return self._packed_gate_shared
         if torch.cuda.is_current_stream_capturing():
             return None
-
-        with torch.no_grad():
-            buf = self._packed_gate_shared
-            if (buf is not None and buf.device == router_w.device
-                    and buf.dtype == router_w.dtype and buf.shape == (1296, 2048)):
-                buf[:256].copy_(router_w)
-                buf[256:1280].copy_(shared_gu_w)
-                buf[1280:1281].copy_(shared_g_w)
-                buf[1281:].zero_()
-            else:
-                buf = torch.cat((router_w, shared_gu_w, shared_g_w, router_w.new_zeros((15, 2048))), dim=0)
-                self._packed_gate_shared = buf
-        self._packed_key = key
-        return buf
+        return self._refresh_packed_gate_shared(router_w, shared_gu_w, shared_g_w)
 
     def combine(self, routed: torch.Tensor, shared: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         """Combine routed and sigmoid-gated shared expert outputs in FP32."""
@@ -241,7 +276,7 @@ class CudaSharedMoECombineImpl(DefaultSharedMoECombineImpl):
                 shared_act.record_stream(side_stream)
                 with torch.cuda.stream(side_stream):
                     shared = (small_m_bf16_linear(shared_act, shared_down_weight)
-                              if shared_act.size(0) <= 32 else None)
+                              if shared_down_weight is not None and shared_act.size(0) <= 32 else None)
                     if shared is None:
                         shared = down_fallback(shared_act)
                 shared.record_stream(main_stream)
@@ -272,7 +307,7 @@ class CudaSharedMoECombineImpl(DefaultSharedMoECombineImpl):
                     prequantized_a1=prequantized_a1,
                 )
                 shared = (small_m_bf16_linear(shared_act, shared_down_weight)
-                          if shared_act.size(0) <= 64 else None)
+                          if shared_down_weight is not None and shared_act.size(0) <= 64 else None)
                 if shared is None:
                     shared = down_fallback(shared_act)
             return down, shared, gate

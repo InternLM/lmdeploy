@@ -193,14 +193,20 @@ class AscendOpsBackend(DefaultOpsBackend):
 
             return AscendRejectionSamplingImpl()
         if isinstance(spec, CausalConv1dBuildSpec):
+            if spec.indexed_state:
+                raise NotImplementedError('AscendOpsBackend does not support indexed CausalConv1dBuildSpec.')
             from .causal_conv1d import AscendCausalConv1dImpl
 
             return AscendCausalConv1dImpl()
         if isinstance(spec, GatedDeltaMetaBuildSpec):
+            if spec.indexed_state:
+                raise NotImplementedError('AscendOpsBackend does not support indexed GatedDeltaMetaBuildSpec.')
             from .gated_delta_rule import AscendGatedDeltaMetaImpl
 
             return AscendGatedDeltaMetaImpl(use_kda=spec.use_kda)
         if isinstance(spec, GatedDeltaRuleBuildSpec):
+            if spec.indexed_state:
+                raise NotImplementedError('AscendOpsBackend does not support indexed GatedDeltaRuleBuildSpec.')
             from .gated_delta_rule import AscendGatedDeltaRuleImpl
 
             return AscendGatedDeltaRuleImpl()
