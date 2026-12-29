@@ -613,6 +613,10 @@ class FusedMoEV4FP4(nn.Module):
                         self.ep_size,
                     )
                 elif requested_backend == 'mega_moe' and build_ctx.enable_deterministic:
+                    if from_cli:
+                        raise ValueError(
+                            "moe_backend='deepgemm_mega_moe' is incompatible with enable_deterministic=True."
+                        )
                     logger.warning(
                         "LMDEPLOY_V41_MOE_BACKEND='mega_moe' is incompatible with enable_deterministic=True; "
                         'falling back to deterministic Triton MoE backend.'

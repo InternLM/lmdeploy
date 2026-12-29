@@ -526,6 +526,13 @@ class KVLoadCoordinator:
                 if record.seq.return_routed_experts:
                     routes = result.routed_experts
                     start = record.load_start_step
+                    cursor = record.seq.prefix_cache.trie_cursor
+                    if (cursor is not None and cursor.prefix_len >= start
+                            and len(record.seq.all_routed_experts) < start):
+                        # Bounded-SWA local hit truncated cached R3 at compute_start;
+                        # refill [compute_start, start) from the trie before appending remote routes.
+                        self.block_trie._append_state_checkpoint_routed_experts(
+                            record.seq, cursor, len(record.seq.all_routed_experts))
                     if (routes is None or routes.ndim != 3 or len(routes) != record.remote_step - start
                             or len(record.seq.all_routed_experts) < start):
                         if self.connector is not None:
@@ -566,11 +573,15 @@ class KVLoadCoordinator:
         if step < config.swa_alignment:
             pc.swa_kv_floor = pc.swa_write_floor = 0
             seq.set_step(0)
+            if seq.return_routed_experts and len(seq.all_routed_experts) > 0:
+                seq.all_routed_experts.resize(0)
             return
         pc.swa_kv_floor = step - config.swa_alignment
         if hot is not None:
             hot.index.encoder_bounded_replays += 1
         seq.set_step(pc.swa_kv_floor)
+        if seq.return_routed_experts and len(seq.all_routed_experts) > pc.swa_kv_floor:
+            seq.all_routed_experts.resize(pc.swa_kv_floor)
 
     def _publish(self, record: _LoadRecord) -> None:
         """Publish fully written blocks and return the sequence to waiting.

@@ -254,6 +254,7 @@ class DefaultDSparkOpsImpl(DSparkOpsImpl):
             out.fill_(-torch.inf)
             return out
         logits = base[:, :valid].float() + bias[:, :valid].float()
+        logits = torch.where(torch.isnan(logits), torch.full_like(logits, -torch.inf), logits)
         out.copy_(logits.max(dim=-1).values)
         return out
 
@@ -286,8 +287,9 @@ class DefaultDSparkOpsImpl(DSparkOpsImpl):
                 mass[:, step].zero_()
             return packed
         logits = base[:, :valid].float() + bias[:, :valid].float()
+        logits = torch.where(torch.isnan(logits), torch.full_like(logits, -torch.inf), logits)
         shift = logits.max(dim=-1).values if row_max is None else row_max.float()
-        shift = torch.where(torch.isinf(shift), torch.zeros_like(shift), shift)
+        shift = torch.where(torch.isfinite(shift), shift, torch.zeros_like(shift))
         logits = logits - shift.unsqueeze(-1)
         t_val = temp.float().clamp_min(1e-5).unsqueeze(-1)
         scaled = logits / t_val

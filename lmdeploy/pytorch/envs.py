@@ -303,7 +303,16 @@ with set_envs():
     v41_moe_backend = env_to_choice(
         'LMDEPLOY_V41_MOE_BACKEND',
         'auto',
-        {'auto', 'flashinfer_humming', 'flashinfer_w4a16', 'humming', 'humming_indexed', 'mega_moe', 'triton'},
+        {
+            'auto',
+            'deepgemm_mega_moe',
+            'flashinfer_humming',
+            'flashinfer_w4a16',
+            'humming',
+            'humming_indexed',
+            'mega_moe',
+            'triton',
+        },
     )
     v41_moe_autotune = env_to_bool('LMDEPLOY_V41_MOE_AUTOTUNE', False)
     v41_moe_autotune_cache = os.getenv('LMDEPLOY_V41_MOE_AUTOTUNE_CACHE', None)

@@ -15,7 +15,8 @@ def _row_max_kernel(Base, Bias, Out, base_stride, bias_stride, valid, BLOCK: tl.
         live = ids < valid
         base = tl.load(Base + row * base_stride + ids, live, 0.).to(tl.float32)
         bias = tl.load(Bias + row * bias_stride + ids, live, 0.).to(tl.float32)
-        logits = tl.where(live, base + bias, -float('inf'))
+        raw = base + bias
+        logits = tl.where(live & (raw == raw), raw, -float('inf'))
         acc = tl.maximum(acc, tl.max(logits, 0))
     tl.store(Out + row, acc)
 
@@ -28,7 +29,7 @@ def _gumbel_kernel(Base, Bias, Temp, Greedy, RowMax, Packed, Z, Max, Sum, seed, 
     row = tl.program_id(0)
     temp = tl.maximum(tl.load(Temp + row).to(tl.float32), 1.e-5)
     shift = tl.load(RowMax + row).to(tl.float32)
-    shift = tl.where(tl.abs(shift) == float('inf'), 0., shift)
+    shift = tl.where((shift == shift) & (tl.abs(shift) != float('inf')), shift, 0.)
     index = row * steps + step
     maximum = -float('inf')
     mass = 0.
@@ -38,8 +39,10 @@ def _gumbel_kernel(Base, Bias, Temp, Greedy, RowMax, Packed, Z, Max, Sum, seed, 
         live = ids < valid
         base = tl.load(Base + row * base_stride + ids, live, 0.).to(tl.float32)
         bias = tl.load(Bias + row * bias_stride + ids, live, 0.).to(tl.float32)
-        logits = (base + bias) - shift
-        z = tl.where(live, logits / temp, -float('inf'))
+        raw = base + bias
+        valid_val = live & (raw == raw)
+        logits = tl.where(valid_val, raw - shift, -float('inf'))
+        z = tl.where(valid_val, logits / temp, -float('inf'))
         if Z is not None:
             tl.store(Z + index * shard + ids, z, live)
             # Online softmax statistics exclude noise, padding and masked tiles.
