@@ -155,24 +155,41 @@ class ARSpecExtraInputs(ExtraInputs):
         return self.select_rows(delta.indices, getattr(delta, 'indice_cpu', None))
 
     def select_rows(self, indices, cpu_indices=None):
-        output_draft_token_ids = self.output_draft_token_ids[indices]
-        num_rejected_tokens = self.num_rejected_tokens[indices]
+        """Select a subset of batch rows by slice or index tensor."""
+        output_draft_token_ids = (self.output_draft_token_ids[indices]
+                                  if self.output_draft_token_ids is not None else None)
+        num_rejected_tokens = (self.num_rejected_tokens[indices]
+                               if self.num_rejected_tokens is not None else None)
         output_token_ids = self.output_token_ids[indices] if self.output_token_ids is not None else None
+        next_token_ids = self.next_token_ids[indices] if self.next_token_ids is not None else None
+        last_token_indices = self.last_token_indices[indices] if self.last_token_indices is not None else None
+        stop_pos = self.stop_pos[indices] if self.stop_pos is not None else None
+        effective_accepted = self.effective_accepted[indices] if self.effective_accepted is not None else None
+        swa_stopped = self.swa_stopped[indices] if self.swa_stopped is not None else None
         new_probs = None
         base = self._draft_probs_base
         if self.draft_probs is not None:
-            idx_dev = indices.to(device=self.draft_probs.device, dtype=torch.long)
-            n_keep = int(idx_dev.numel())
-            if base is not None and n_keep <= base.size(0) and base.device == self.draft_probs.device:
-                if n_keep > 0:
-                    selected = self.draft_probs.index_select(0, idx_dev)
-                    base[:n_keep].copy_(selected)
-                new_probs = base[:n_keep]
+            if isinstance(indices, slice):
+                new_probs = self.draft_probs[indices]
             else:
-                new_probs = self.draft_probs.index_select(0, idx_dev).contiguous()
-        return ARSpecExtraInputs(output_draft_token_ids=output_draft_token_ids,
+                idx_dev = indices.to(device=self.draft_probs.device, dtype=torch.long)
+                n_keep = int(idx_dev.numel())
+                if base is not None and n_keep <= base.size(0) and base.device == self.draft_probs.device:
+                    if n_keep > 0:
+                        selected = self.draft_probs.index_select(0, idx_dev)
+                        base[:n_keep].copy_(selected)
+                    new_probs = base[:n_keep]
+                else:
+                    new_probs = self.draft_probs.index_select(0, idx_dev).contiguous()
+        return ARSpecExtraInputs(next_token_ids=next_token_ids,
+                                 last_token_indices=last_token_indices,
+                                 output_draft_token_ids=output_draft_token_ids,
                                  num_rejected_tokens=num_rejected_tokens,
                                  output_token_ids=output_token_ids,
+                                 stop_pos=stop_pos,
+                                 target_state_committed=self.target_state_committed,
+                                 effective_accepted=effective_accepted,
+                                 swa_stopped=swa_stopped,
                                  proposal=self.proposal.select(indices) if self.proposal is not None else None,
                                  draft_confidences=(self.draft_confidences[indices]
                                                     if self.draft_confidences is not None else None),

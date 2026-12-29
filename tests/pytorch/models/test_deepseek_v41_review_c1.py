@@ -84,7 +84,8 @@ def _make_spec_agent(
 
 
 def _make_layout(layout_kind: str, verified_counts: list[int], num_spec: int, device: str):
-    """Build None, PackedVerificationLayout, or DSpark AV VerificationLayout."""
+    """Build None, PackedVerificationLayout, or DSpark AV
+    VerificationLayout."""
     if layout_kind == 'none':
         return None
     verified = torch.tensor(verified_counts, dtype=torch.long, device=device)
@@ -1195,8 +1196,8 @@ def test_audit_6_fixed_seed_invariance_between_no_logprobs_and_processed_logprob
     mode,
     policy_kind,
 ):
-    """Enabling processed_logprobs (max_num_logprobs=0 vs -1) preserves
-    bit-identical fixed-seed draws by reusing descending sorted CDF order."""
+    """Enabling processed_logprobs (max_num_logprobs=0 vs -1) preserves bit-
+    identical fixed-seed draws by reusing descending sorted CDF order."""
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     _patch_cpu_multinomial(monkeypatch, device)
 
@@ -1249,7 +1250,8 @@ def test_audit_6_fixed_seed_invariance_between_no_logprobs_and_processed_logprob
     offsets = torch.tensor([17, 41, 73], dtype=torch.long, device=device)
 
     def _make_si(max_num_logprobs: int) -> SamplingInputs:
-        """Build identical sampling policy differing only in max_num_logprobs."""
+        """Build identical sampling policy differing only in
+        max_num_logprobs."""
         if policy_kind == 'top_p':
             return SamplingInputs(
                 batch_size=batch_size,
@@ -1339,3 +1341,213 @@ def test_audit_6_fixed_seed_invariance_between_no_logprobs_and_processed_logprob
     assert torch.equal(res_on.next_token_ids, res_off.next_token_ids)
     valid = res_on.output_token_ids.flatten() >= 0
     assert torch.isfinite(res_on.logprobs.vals[valid, 0]).all()
+
+
+# ---------------------------------------------------------------------------
+# S-1(A): BF16 temperature precision decoupled from processed_logprobs
+# ---------------------------------------------------------------------------
+
+
+def test_s1a_bf16_temperature_processed_logprobs_fixed_seed_determinism(monkeypatch):
+    """BF16 temperature scaling uses FP32 consistently across logprobs_mode and
+    max_num_logprobs so fixed-seed draws stay bit-identical."""
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    _patch_cpu_multinomial(monkeypatch, device)
+
+    vocab = 64
+    base_logits = torch.full((1, vocab), -80.0, dtype=torch.bfloat16, device=device)
+    base_logits[0, 0] = 8.0625
+    base_logits[0, 1] = 6.5
+
+    ar_tokens = []
+    ar_scores = []
+    for mode in (None, 'raw_logprobs', 'processed_logprobs'):
+        for max_num_lp in (-1, 0, 2):
+            si = SamplingInputs(
+                batch_size=1,
+                max_top_k=0,
+                has_greedy=False,
+                temperature=torch.tensor([0.7], dtype=torch.float32, device=device),
+                top_p=torch.tensor([0.9], dtype=torch.float32, device=device),
+                min_top_p=0.9,
+                max_num_logprobs=max_num_lp,
+                random_seeds=torch.tensor([1], dtype=torch.long, device=device),
+                random_offsets=torch.tensor([10], dtype=torch.long, device=device),
+                logits_processors=[None],
+            )
+            proc = FusedLogitsProcessor(si, logprobs_mode=mode)
+            want_processed = mode == 'processed_logprobs' and max_num_lp >= 0
+            if device == 'cpu':
+                torch.manual_seed(1010)
+            scores, logprobs = asyncio.run(proc(base_logits.clone(), return_filtered=want_processed))
+            assert scores.dtype == torch.float32
+            if want_processed:
+                assert logprobs is not None
+                token = proc.sampling(
+                    scores,
+                    prefiltered=True,
+                    prefiltered_sorted=getattr(proc, '_prefiltered_sorted', None),
+                )
+            else:
+                token = proc.sampling(scores)
+            ar_tokens.append(int(token.item()))
+            if not want_processed:
+                ar_scores.append(scores.clone())
+
+    assert len(set(ar_tokens)) == 1, f'BF16 temperature drift across logprobs configs: {ar_tokens}'
+    for sc in ar_scores[1:]:
+        assert torch.equal(sc, ar_scores[0])
+
+    # Also verify speculative decode path across all (logprobs_mode, max_num_logprobs).
+    num_spec = 3
+    mi = _make_decode_model_inputs(1, num_spec, None, device)
+    spec_logits = base_logits.expand(num_spec + 1, vocab).contiguous()
+    drafts = torch.zeros((1, num_spec), dtype=torch.long, device=device)
+    spec_results = []
+    for mode in (None, 'raw_logprobs', 'processed_logprobs'):
+        for max_num_lp in (-1, 0, 2):
+            agent = _make_spec_agent(num_spec, logprobs_mode=mode, device=device)
+            si = SamplingInputs(
+                batch_size=1,
+                max_top_k=0,
+                has_greedy=False,
+                temperature=torch.tensor([0.7], dtype=torch.float32, device=device),
+                top_p=torch.tensor([0.9], dtype=torch.float32, device=device),
+                min_top_p=0.9,
+                max_num_logprobs=max_num_lp,
+                random_seeds=torch.tensor([1], dtype=torch.long, device=device),
+                random_offsets=torch.tensor([10], dtype=torch.long, device=device),
+                logits_processors=[None],
+            )
+            if device == 'cpu':
+                torch.manual_seed(2020)
+            res = asyncio.run(
+                agent._rejection_sampling(
+                    mi,
+                    ARSpecExtraInputs(target_logits=spec_logits.clone(), output_draft_token_ids=drafts),
+                    si,
+                )
+            )
+            spec_results.append((
+                res.output_token_ids.tolist(),
+                res.num_rejected_tokens.tolist(),
+                res.next_token_ids.tolist(),
+            ))
+
+    assert len({str(r) for r in spec_results}) == 1, f'Spec decode drift: {spec_results}'
+
+
+# ---------------------------------------------------------------------------
+# S-1(B): Mixed [top_k=1, top_k=0] unrestricted random bonus CDF invariance
+# ---------------------------------------------------------------------------
+
+
+def test_s1b_mixed_topk1_topk0_unrestricted_random_bonus_determinism(monkeypatch):
+    """Mixed [top_k=1, top_k=0] with top_p=None, min_p=None uses unfiltered
+    vocabulary CDF with zero sorts across max_num_logprobs in (-1, 0, 2)."""
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    _patch_cpu_multinomial(monkeypatch, device)
+
+    batch_size, num_spec, vocab = 2, 3, 64
+    width = num_spec + 1
+    mi = _make_decode_model_inputs(batch_size, num_spec, None, device)
+    logits = torch.full((batch_size, width, vocab), -80.0, dtype=torch.float32, device=device)
+    # Row 0: greedy winner at token 5.
+    logits[0, :, 5] = 4.0
+    # Row 1: unrestricted random [0.0, 1.0, -80.0, ...] where vocab order != descending order.
+    logits[1, :, 0] = 0.0
+    logits[1, :, 1] = 1.0
+    flat_logits = logits.view(batch_size * width, vocab)
+    # High-probability drafts so both rows reach bonus sampling at position 3 (bonus offset = 7 + 3 = 10).
+    drafts = torch.tensor([[5, 5, 5], [1, 1, 1]], dtype=torch.long, device=device)
+
+    sort_calls = []
+    orig_sort = FusedLogitsProcessor._sort_logits
+
+    def _spy_sort(self, x):
+        """Record sort invocations."""
+        sort_calls.append(tuple(x.shape))
+        return orig_sort(self, x)
+
+    monkeypatch.setattr(FusedLogitsProcessor, '_sort_logits', _spy_sort)
+
+    agent = _make_spec_agent(num_spec, logprobs_mode='processed_logprobs', device=device)
+    outputs = []
+    for max_num_lp in (-1, 0, 2):
+        si = SamplingInputs(
+            batch_size=batch_size,
+            max_top_k=0,
+            has_greedy=True,
+            has_random_top_k=False,
+            top_k=torch.tensor([1, 0], dtype=torch.long, device=device),
+            top_p=None,
+            min_p=None,
+            max_num_logprobs=max_num_lp,
+            random_seeds=torch.tensor([1, 1], dtype=torch.long, device=device),
+            random_offsets=torch.tensor([7, 7], dtype=torch.long, device=device),
+            logits_processors=[None, None],
+        )
+        assert si.is_unfiltered() is True
+        if device == 'cpu':
+            torch.manual_seed(3030)
+        res = asyncio.run(
+            agent._rejection_sampling(
+                mi,
+                ARSpecExtraInputs(target_logits=flat_logits.clone(), output_draft_token_ids=drafts),
+                si,
+            )
+        )
+        outputs.append((
+            res.output_token_ids.tolist(),
+            res.num_rejected_tokens.tolist(),
+            res.next_token_ids.tolist(),
+        ))
+
+    assert sort_calls == [], f'Expected zero sorts for unfiltered [top_k=1, top_k=0], got {sort_calls}'
+    assert outputs[0] == outputs[1] == outputs[2], f'Bonus/output mismatch across logprobs: {outputs}'
+
+
+# ---------------------------------------------------------------------------
+# S-4a: Non-speculative prompt scoring under processed_logprobs
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
+def test_s4a_non_spec_prompt_scoring_processed_logprobs(dtype):
+    """_get_outputs_with_logprobs returns FP32 log_softmax under
+    processed_logprobs instead of unnormalized positive logits."""
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.misc_config = SimpleNamespace(logprobs_mode='processed_logprobs')
+
+    logits = torch.tensor([[1.0, 3.0]], dtype=dtype)
+    inputs = ModelInputs(
+        input_ids=torch.tensor([[0, 1]], dtype=torch.long),
+        seq_length=torch.tensor([2], dtype=torch.long),
+        history_lengths=torch.tensor([0], dtype=torch.long),
+        block_offsets=torch.zeros((1, 1), dtype=torch.int32),
+        is_decoding=False,
+        num_ignored_history=torch.tensor([0], dtype=torch.long),
+        max_q_seqlen=2,
+        max_kv_seqlen=2,
+        sum_kv_seqlen=2,
+        logits_indices=torch.tensor([0], dtype=torch.long),
+    )
+
+    out = agent._get_outputs_with_logprobs(logits.clone(), inputs, num_logprobs=0, model_metas=None)
+    expected = torch.tensor([1.0, 3.0], dtype=torch.float32).log_softmax(dim=-1)[1]
+    assert out.logprobs is not None
+    assert out.logprobs.vals.dtype == torch.float32
+    assert out.logprobs.indices.tolist() == [[1]]
+    assert out.logprobs.vals[0, 0].item() < 0.0
+    torch.testing.assert_close(out.logprobs.vals[0, 0], expected, rtol=1e-5, atol=1e-5)
+
+    # raw_logprobs also normalizes; raw_logits retains raw logit 3.0.
+    agent.misc_config = SimpleNamespace(logprobs_mode='raw_logprobs')
+    out_raw_lp = agent._get_outputs_with_logprobs(logits.clone(), inputs, num_logprobs=0, model_metas=None)
+    torch.testing.assert_close(out_raw_lp.logprobs.vals[0, 0].float(), expected, rtol=1e-2, atol=1e-2)
+
+    agent.misc_config = SimpleNamespace(logprobs_mode='raw_logits')
+    out_raw = agent._get_outputs_with_logprobs(logits.clone(), inputs, num_logprobs=0, model_metas=None)
+    assert out_raw.logprobs.vals[0, 0].item() == pytest.approx(3.0)

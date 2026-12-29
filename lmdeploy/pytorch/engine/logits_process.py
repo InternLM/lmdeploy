@@ -538,12 +538,14 @@ class FusedLogitsProcessor:
         )
         temperature = sampling_inputs.temperature
         if temperature is not None:
-            if scores.dtype in (torch.float16, torch.bfloat16) and not want_processed_logprobs:
-                if sampling_inputs.max_top_k == 1 and sampling_inputs.top_k is None:
-                    # Greedy rows only depend on argmax; skip BF16/FP16 division to avoid
-                    # low-temperature saturation or rounding ties that alter argmax.
-                    pass
-                elif sampling_inputs.top_k is not None:
+            if not want_processed_logprobs and sampling_inputs.max_top_k == 1 and sampling_inputs.top_k is None:
+                # Pure greedy rows without processed_logprobs only depend on argmax;
+                # skip division to avoid FP32 allocation and extreme low-temperature saturation.
+                pass
+            else:
+                if scores.dtype in (torch.float16, torch.bfloat16):
+                    scores = scores.float()
+                if not want_processed_logprobs and sampling_inputs.top_k is not None:
                     top_k = sampling_inputs.top_k
                     if top_k.device != temperature.device:
                         top_k = top_k.to(device=temperature.device)
@@ -551,10 +553,6 @@ class FusedLogitsProcessor:
                     scores = _process_temperature_(scores, effective_temperature)
                 else:
                     scores = _process_temperature_(scores, temperature)
-            else:
-                if scores.dtype in (torch.float16, torch.bfloat16):
-                    scores = scores.float()
-                scores = _process_temperature_(scores, temperature)
 
         bad_words = sampling_inputs.bad_words
         if bad_words is not None:
@@ -652,16 +650,16 @@ class FusedLogitsProcessor:
         inputs = self.sampling_inputs
         batch, width, _ = logits.shape
         bonus = FusedLogitsProcessor(bonus_inputs)
-        if inputs.max_top_k <= 0 and inputs.top_k is None and inputs.min_p is None:
-            if inputs.top_p is None:
-                return logits[:, :-1], bonus.sampling(logits[:, -1])
-            if logits.is_cuda and torch.version.cuda is not None and logits.dtype == torch.bfloat16:
-                from lmdeploy.pytorch.kernels.cuda.spec_topp import try_spec_topp
+        if inputs.is_unfiltered():
+            return logits[:, :-1], bonus.sampling(logits[:, -1])
+        if (inputs.max_top_k <= 0 and inputs.top_k is None and inputs.min_p is None
+                and logits.is_cuda and torch.version.cuda is not None and logits.dtype == torch.bfloat16):
+            from lmdeploy.pytorch.kernels.cuda.spec_topp import try_spec_topp
 
-                filtered = try_spec_topp(logits, inputs.top_p)
-                if filtered is not None:
-                    drafts, scores, indices = filtered
-                    return drafts, bonus._sample_sorted(logits[:, -1], scores, indices)
+            filtered = try_spec_topp(logits, inputs.top_p)
+            if filtered is not None:
+                drafts, scores, indices = filtered
+                return drafts, bonus._sample_sorted(logits[:, -1], scores, indices)
 
         scores, indices = self._sort_logits(logits.flatten(0, 1))
         # ATen chooses its cumsum tree from both dimensions. Share the sort,

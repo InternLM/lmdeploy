@@ -72,20 +72,26 @@ class BaseSpecModelAgent:
 
     def get_planned_draft_num_tokens(self, inputs: ModelInputs) -> int:
         """Plan DP draft load before the target forward, using only host
-        metadata.
-
-        A scheduler may supply an explicit host ``num_draft_seqs`` count;
-        otherwise the full batch token count is planned.
-        """
-        if self.method != 'dspark':
+        metadata."""
+        from .proposers.base import ProposalMethod
+        if self.method != 'dspark' and self.get_proposal_method() != ProposalMethod.DIFFUSION:
             return inputs.input_ids.numel()
         count = getattr(inputs, 'num_draft_seqs', None)
-        if count is None:
+        if count is not None:
+            if isinstance(count, torch.Tensor) and count.device.type != 'cpu':
+                raise ValueError('Planned draft counts must be computed by the host scheduler.')
+            num_seqs = int(count)
+        elif hasattr(inputs, 'draft_batch_size'):
+            num_seqs = inputs.draft_batch_size()
+        else:
             return inputs.input_ids.numel()
-        if isinstance(count, torch.Tensor) and count.device.type != 'cpu':
-            raise ValueError('Planned draft counts must be computed by the host scheduler.')
+        width = getattr(getattr(self, 'proposer', None), 'draft_query_len', None)
+        if width is None:
+            config = getattr(self, 'specdecode_config', None)
+            policy = getattr(config, self.method, config)
+            width = getattr(policy, 'draft_query_len', None) or getattr(self, 'num_spec_tokens', 0) + 1
         # Even a rank with zero emitting sequences participates in draft EP.
-        return max(1, int(count)) * self.specdecode_config.dspark.draft_query_len
+        return max(1, num_seqs) * width
 
     def get_proposal_method(self):
         """Return the proposal protocol, including on proposer-less followers.

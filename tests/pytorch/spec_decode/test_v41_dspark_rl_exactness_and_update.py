@@ -205,7 +205,12 @@ def test_target_logprobs_match_ar_and_bonus_offsets(monkeypatch, mode, kind, mix
     if mixed:
         assert len(calls) == 1
         assert torch.equal(calls[0][0], offsets + torch.tensor(lengths) - 1)
-        expected_bonus = logits[torch.tensor(lengths).cumsum(0) - 1] / .65
+        expected_bonus = logits[torch.tensor(lengths).cumsum(0) - 1].clone()
+        if mode == 'processed_logprobs':
+            expected_bonus = expected_bonus / .65
+        else:
+            scale = torch.where(top_k == 1, torch.ones_like(policy.temperature), policy.temperature)
+            expected_bonus = expected_bonus / scale[:, None]
         expected_bonus[:, 0] = -float('inf')
         if mode == 'processed_logprobs':
             for b in range(len(lengths)):

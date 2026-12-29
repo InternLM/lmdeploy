@@ -1036,7 +1036,9 @@ class BaseModelAgent:
             if prev_chunk_last_logit is not None:
                 input_logits = torch.cat([prev_chunk_last_logit, input_logits], dim=0)
                 targets = torch.cat([input_ids[:1], targets])
-            if self.misc_config.logprobs_mode == 'raw_logprobs':
+            if self.misc_config.logprobs_mode == 'processed_logprobs':
+                input_logits = input_logits.log_softmax(dim=-1, dtype=torch.float32)
+            elif self.misc_config.logprobs_mode == 'raw_logprobs':
                 input_logits = input_logits.log_softmax(dim=-1)
             target_indices = targets[:, None]
             vals = input_logits.gather(-1, target_indices)
