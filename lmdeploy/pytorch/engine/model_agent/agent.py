@@ -3197,9 +3197,14 @@ class BaseModelAgent:
                         self._pending_weight_version = None
                         self._pending_offloaded_restore = False
                 torch.cuda.empty_cache()
-            except Exception:
+            except Exception as exc:
                 failed = True
                 self._abort_updated_models()
+                if not self._weight_update_mutated:
+                    self._rl_store_needs_commit = getattr(self, '_pre_update_rl_store_needs_commit', pending)
+                self._weight_update_store_untouched = getattr(self, '_rl_store_needs_commit', False) == pending
+                if not self._weight_update_mutated and self._weight_update_store_untouched:
+                    exc._weight_update_zero_write = True
                 raise
             finally:
                 if request.finished or failed:
@@ -3624,10 +3629,11 @@ class BaseModelAgent:
         # receipt of the final bucket. Finish GPU transfer/repack before opening KV.
         if 'weights' in tags or (need_weight_restore and 'kv_cache' in tags):
             device = next(self.patched_model.get_model().parameters()).device
-            assert device.type in ['cpu', 'meta']
+            assert (device.type in ['cpu', 'meta']
+                    or (device.type == 'cuda' and getattr(self, '_weights_offloaded', False)))
             spec_model = self.spec_agent.get_model()
 
-            if device.type == 'cpu':
+            if device.type != 'meta':
                 try:
                     self._restore_offloaded_weights(self.patched_model.get_model(), spec_model)
                 except Exception:

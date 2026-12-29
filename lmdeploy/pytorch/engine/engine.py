@@ -820,12 +820,15 @@ class Engine(EngineBase):
         except BaseException:
             self._set_update_state(*previous)
             raise
+        if previous[0] != 'updating':
+            self._pre_round_update_state = previous
         self._set_update_state('updating', owner)
         return previous
 
     def _finish_weight_rpc(self, previous, result, finished, cancelled=False):
         if isinstance(result, WeightUpdateRejected):
-            self._set_update_state(*previous)
+            restore = getattr(self, '_pre_round_update_state', previous) if previous[0] == 'updating' else previous
+            self._set_update_state(*restore)
         elif cancelled or (isinstance(result, tuple) and result and not result[0]):
             self._set_update_state('dirty')
         elif finished:
@@ -843,8 +846,18 @@ class Engine(EngineBase):
             except NotImplementedError:
                 self._on_scheduler_thread(self._set_update_state, *previous)
                 raise
-            except BaseException:
-                self._on_scheduler_thread(self._set_update_state, 'dirty')
+            except BaseException as exc:
+                agent = getattr(self.executor, 'model_agent', None)
+                zero_write = getattr(exc, '_weight_update_zero_write', False) or (
+                    agent is not None and not getattr(agent, '_weight_update_mutated', True)
+                    and getattr(agent, '_weight_update_store_untouched', True)
+                )
+                if zero_write:
+                    restore = (getattr(self, '_pre_round_update_state', previous)
+                               if previous[0] == 'updating' else previous)
+                    self._on_scheduler_thread(self._set_update_state, *restore)
+                else:
+                    self._on_scheduler_thread(self._set_update_state, 'dirty')
                 raise
             self._on_scheduler_thread(self._finish_weight_rpc, previous, result, getattr(request, 'finished', True))
             if isinstance(result, tuple) and not result[0]:
