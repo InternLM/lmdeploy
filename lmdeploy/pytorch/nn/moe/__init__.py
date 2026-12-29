@@ -32,7 +32,7 @@ def build_fused_moe(
     quant_method = None
     if quant_config is not None:
         quant_config = get_build_model_context().quant_config
-        quant_method = quant_config.get_quant_method(prefix, module_kind='moe')
+        quant_method = quant_config.get_quant_method(prefix, module_kind='moe', num_experts=num_experts)
 
     if quant_method is None:
         from .default import FusedMoE
@@ -53,10 +53,13 @@ def build_fused_moe(
         )
 
     if quant_method == 'smooth_quant':
-        if fp32_acc or output_scale != 1.0:
-            raise NotImplementedError('W8A8 MoE does not support fp32_acc or output_scale.')
+        if fp32_acc:
+            raise NotImplementedError('W8A8 MoE does not support fp32_acc.')
         assert not bias, 'Quant model does not support bias for now.'
-        assert act_func is None, ('Quant model does not support activation function for now.')
+        if act_func is not None or output_scale != 1.0:
+            from lmdeploy.pytorch.backends import get_backend
+            if get_backend().get_name() != 'ascend':
+                raise NotImplementedError('W8A8 custom activation and output scaling require Ascend.')
         from .w8a8 import FusedMoEW8A8
         return FusedMoEW8A8(
             hidden_dim=hidden_dim,
@@ -66,6 +69,8 @@ def build_fused_moe(
             renormalize=renormalize,
             dtype=dtype,
             quant_dtype=quant_config.quant_dtype,
+            act_func=act_func,
+            output_scale=output_scale,
             device=device,
             all_reduce=all_reduce,
         )

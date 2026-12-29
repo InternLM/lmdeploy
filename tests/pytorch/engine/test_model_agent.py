@@ -240,6 +240,7 @@ def test_scoring_step_keeps_requested_routed_experts(monkeypatch, return_routed_
     inputs = _input_logprob_model_inputs([0, 1, 2], [0, 1])
     routes = torch.arange(6).reshape(3, 1, 2)
     agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.spec_agent = SimpleNamespace(packed_verification=None)
     agent.rank = 0
     agent.need_output = True
     agent.cache_engine = agent.kv_connector = agent.memdecode_agent = agent.ssm_state_cursor = None
@@ -1191,6 +1192,7 @@ def test_model_forward_cudagraph_checkpoint_publish_restore_and_continue():
                 local_adapter_ids=None,
                 enable_microbatch=False,
                 ssm_state_meta=None,
+                packed_q_lengths=None,
                 dp_meta=None,
             )
             context.attn_metadata = SimpleNamespace(
@@ -2216,6 +2218,7 @@ class TestResetGraphRunner:
                 events.append('reset')
 
         agent = SpecModelAgent.__new__(SpecModelAgent)
+        agent.packed_verification = None
         agent.proposer = type('Proposer', (), {'model': _Model()})()
 
         @contextmanager
@@ -2365,6 +2368,7 @@ class TestModelAgentWakeup:
                 return {'fresh': 'step_inputs'}
 
         spec_agent = SpecModelAgent.__new__(SpecModelAgent)
+        spec_agent.packed_verification = None
         spec_agent.proposer = type('Proposer', (), {'model': _SpecGraphRunner()})()
         spec_agent.proposer.model.model.prefer_pageable_cpu_offload = pageable_offload
         spec_agent.cache_engine = object()
@@ -2439,14 +2443,16 @@ class TestModelAgentWakeup:
         assert len(moves) == 2
         assert all(event[3] == dict(device='cpu', non_blocking=not pageable_offload) for event in moves)
 
-    def test_dp_kv_cache_wakeup_warms_before_releasing_forward_task(self):
+    @pytest.mark.parametrize('empty_init', [False, True])
+    def test_dp_kv_cache_wakeup_warms_before_releasing_forward_task(self, empty_init):
         from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, SleepWakeupState
 
         events = []
 
         model_agent = BaseModelAgent.__new__(BaseModelAgent)
-        model_agent.state = SleepWakeupState()
-        model_agent.state.is_sleeping = True
+        model_agent.state = SleepWakeupState(is_sleeping=True)
+        if empty_init:
+            model_agent.state.to_sleep.set()
         model_agent.dist_config = SimpleNamespace(dp=2)
         model_agent.memdecode_agent = None
         model_agent.patched_model = SimpleNamespace(get_model=lambda: object())
@@ -2460,6 +2466,7 @@ class TestModelAgentWakeup:
         model_agent.wakeup(['kv_cache'])
 
         assert model_agent.state.is_sleeping is False
+        assert not model_agent.state.to_sleep.is_set()
         assert model_agent.state.to_wakeup.is_set()
         assert events == [
             'build_cache_engine',
@@ -2813,6 +2820,7 @@ class TestMemDecodeModelAgentLifecycle:
         monkeypatch.setattr(agent_module, 'cache_swapping', _cache_swapping)
 
         agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.spec_agent = SimpleNamespace(packed_verification=None)
         agent.rank = 0
         agent.kv_connector = None
         agent.cache_engine = 'base_cache'

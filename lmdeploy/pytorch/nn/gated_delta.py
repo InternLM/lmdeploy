@@ -23,9 +23,9 @@ from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_lo
 class GatedDeltaMetaBuilder:
     """Build shared gated-delta metadata through the selected backend."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, use_kda: bool = False) -> None:
         self.impl = get_backend().build_op(
-            GatedDeltaMetaBuildSpec(indexed_state=get_build_model_context().state_cache_is_indexed),
+            GatedDeltaMetaBuildSpec(indexed_state=get_build_model_context().state_cache_is_indexed, use_kda=use_kda),
             enable_deterministic=get_build_model_context().enable_deterministic,
         )
 

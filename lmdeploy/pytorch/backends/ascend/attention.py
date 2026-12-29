@@ -25,6 +25,7 @@ class AscendAttentionMetadata(AttentionMetadata):
     spec_conv_offsets: Sequence[Tensor] | None = None
     spec_state_offsets: Sequence[Tensor] | None = None
     cache_seqlens: Tensor | None = None
+    cache_write_mask: Tensor | None = None
 
 
 class AscendAttentionImpl(AttentionImpl[AscendAttentionMetadata]):

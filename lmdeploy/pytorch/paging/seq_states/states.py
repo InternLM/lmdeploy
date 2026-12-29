@@ -1,11 +1,11 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from typing import TYPE_CHECKING
 
+import numpy as np
+
 from lmdeploy.pytorch.messages import MessageStatus, SchedulerSequence, SequenceManager
 
 if TYPE_CHECKING:
-    import numpy as np
-
     from lmdeploy.pytorch.kv_connector.base import KVConnectorBase
     from lmdeploy.pytorch.paging.block_manager import BaseBlockManager
     from lmdeploy.pytorch.paging.block_trie.checkpoint_lifecycle import StateCheckpointLifecycle
@@ -42,6 +42,22 @@ class SequenceLifecycle:
         for seq in seqs:
             seq.pd_forward_id = self._pd_submitted
         return self._pd_submitted
+
+    def can_release_blocks(self, seq: SchedulerSequence) -> bool:
+        """Whether dropping this table releases its references immediately."""
+        return seq.pd_forward_id <= self._pd_completed
+
+    def defer_pd_block_release(self, seq: SchedulerSequence, blocks: list[int] | None = None) -> bool:
+        """Keep removed blocks alive until the last Decode forward
+        completes."""
+        if self.can_release_blocks(seq):
+            return False
+        # Transfer the sequence's references without pinning the pages twice.
+        # Only teardown needs a copy of the whole table. Deduplication passes
+        # the IDs it replaced, which are no longer in the live table.
+        removed = seq.logical_blocks.get_real_blocks().copy() if blocks is None else np.asarray(blocks, dtype=np.int64)
+        self._pd_deferred.setdefault(seq.pd_forward_id, []).append(removed)
+        return True
 
     def complete_pd_forward(self, forward_id: int) -> bool:
         """Retire an acknowledged forward and report released table
@@ -118,13 +134,7 @@ class SequenceLifecycle:
             seq.cached_tokens = 0
         seq.kv_token_limit = None
         if seq.num_blocks > 0:
-            if seq.pd_forward_id > self._pd_completed:
-                # A prefetched row may still write the tail after FINISH or
-                # cancellation. Move the sequence's own references to its last
-                # forward so an asynchronous PD receive cannot take these pages.
-                # Copy only at release, never scan long tables on each token.
-                blocks = seq.logical_blocks.get_real_blocks().copy()
-                self._pd_deferred.setdefault(seq.pd_forward_id, []).append(blocks)
+            if self.defer_pd_block_release(seq):
                 seq.logical_blocks.reset()
             else:
                 self._block_manager.free(seq)
@@ -180,6 +190,9 @@ class StateBase:
     def stop(self):
         """Stop the state."""
         self.to_state(StoppedState)
+
+    def can_release_blocks(self) -> bool:
+        return self.lifecycle.can_release_blocks(self.seq)
 
     def release_paging_resources(self):
         """Release blocks and state without changing sequence status."""
