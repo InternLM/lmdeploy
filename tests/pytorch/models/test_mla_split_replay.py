@@ -79,7 +79,7 @@ def test_split_mla_projection_is_bucket_capacity_and_slices_live_tokens(monkeypa
                                                  (4, 4, 4, 4), (1, 1, 1, 1)]
 
 
-def test_mla_index_cache_entries_released_with_graph_scope():
+def test_mla_index_cache_entries_released_with_graph_scope(monkeypatch):
     """Evicting one captured graph releases only its captured index buffers;
     other resident graphs keep theirs and warm entries are retained."""
     mla_projection.reset_index_state_caches()
@@ -105,5 +105,28 @@ def test_mla_index_cache_entries_released_with_graph_scope():
         assert all(state.idx is not idx_e for state in remaining)
         assert any(state.idx is idx_k for state in remaining)
         assert any(not state.captured for state in remaining)
+
+        # Cross-step E3a registry (NCP_IDX_CACHE path) uses the same scope
+        # tag/release contract.
+        monkeypatch.setattr(mla_projection, '_idx_cache_disabled', lambda: False)
+        rec_blocks = torch.arange(rows * 4, dtype=torch.int64).reshape(rows, 4)
+        positions = torch.zeros(rows, dtype=torch.long)
+        rec_meta_e, rec_meta_k = object(), object()
+        with mla_projection.index_state_scope(('graph', 'rec_evict')):
+            idx_rec_e = mla_projection._decode_idx_state(
+                rec_blocks, positions, page_size, [0] * rows, rec_meta_e,
+                capturing=True, min_window=0)
+            assert idx_rec_e is not None
+        with mla_projection.index_state_scope(('graph', 'rec_keep')):
+            idx_rec_k = mla_projection._decode_idx_state(
+                rec_blocks, positions, page_size, [5] * rows, rec_meta_k,
+                capturing=True, min_window=0)
+            assert idx_rec_k is not None
+        assert idx_rec_e is not idx_rec_k
+        mla_projection.release_index_state_caches_for_scope(('graph', 'rec_evict'))
+        remaining_rec = [state for slots in mla_projection._IDX_STATE_REGISTRY.values()
+                         for state in slots]
+        assert all(state.idx is not idx_rec_e for state in remaining_rec)
+        assert any(state.idx is idx_rec_k for state in remaining_rec)
     finally:
         mla_projection.reset_index_state_caches()

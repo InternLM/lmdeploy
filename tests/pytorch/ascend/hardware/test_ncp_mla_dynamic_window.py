@@ -129,9 +129,11 @@ def test_dynamic_mla_decode_graph_replay_reads_modified_tail_beyond_2048():
     torch.npu.synchronize()
     # Modify only KV positions >= 2048 (page columns >= 32): slots covered by
     # the tail half of the sequence.
-    tail_slots = blocks[:, 32:].to(torch.long) * page_size
-    tail_slots = tail_slots.unsqueeze(-1) * page_size + torch.arange(page_size, device='npu')
+    # Flat record slot = page_id * page_size + in_page_offset (ONE page_size).
+    tail_slots = blocks[:, 32:].to(torch.long).unsqueeze(-1) * page_size + torch.arange(
+        page_size, device='npu')
     flat = tail_slots.reshape(-1)
+    assert int(flat.min()) >= 0 and int(flat.max()) < pages_flat.shape[0]
     pages_flat.index_fill_(0, flat, 0.0)
     graph.replay()
     torch.npu.current_stream().synchronize()
