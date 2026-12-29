@@ -109,3 +109,14 @@ def test_fp4_runner_invalid_topology(ep, size, tp, reason):
     dist = SimpleNamespace(ep=ep, dp=1, attn_tp=tp, world_size=ep)
     with pytest.raises(ValueError, match=reason):
         Sm90FP4MegaMoE(None, SimpleNamespace(size=lambda: size), dist)
+
+
+def test_fp4_live_update_rejected_before_loading():
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    model = SimpleNamespace(mega_moe=object.__new__(Sm90FP4MegaMoE), load_weights=Mock())
+    agent.patched_model = SimpleNamespace(get_model=lambda: model)
+    with pytest.raises(RuntimeError, match='packed FP4'):
+        agent._load_updated_weight_bucket([('scale', torch.zeros(1))], 'test')
+    model.load_weights.assert_not_called()

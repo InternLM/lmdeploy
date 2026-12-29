@@ -2217,6 +2217,10 @@ class BaseModelAgent:
     def _begin_rl_store_weight_update(self):
         """Block KV reuse until the next commit, even for engine-private
         namespaces."""
+        runner = getattr(self, 'patched_model', None)
+        model = runner.get_model() if runner is not None else None
+        if getattr(getattr(model, 'mega_moe', None), 'supports_live_weight_updates', True) is False:
+            raise RuntimeError('Live weight updates are not supported for packed FP4 MegaMoE experts.')
         self._check_rl_store_weights_update()
         if self._rl_store_versioning_enabled():
             self._rl_store_needs_commit = True

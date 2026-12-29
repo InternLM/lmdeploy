@@ -27,6 +27,8 @@ def _stage(x, ids, weights, out, sf, route, prob, sf_m: tl.constexpr, sf_k: tl.c
 class Sm90FP4MegaMoE:
     """Share one symmetric workspace across sequential layers of a model."""
 
+    supports_live_weight_updates = False
+
     def __init__(self, ctx, group, dist_config):
         ep = dist_config.ep
         if ep <= 1:

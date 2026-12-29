@@ -168,6 +168,8 @@ class CudaV4AttentionMetadata(V4AttentionMetadata):
             session_cap = getattr(step_ctx.cache_config, 'max_session_len', None)
             if session_cap is None:
                 session_cap = attn_metadata.block_offsets.size(1) * step_ctx.cache_config.block_size
+            else:
+                session_cap += getattr(step_ctx.cache_config, 'decode_lookahead', 0)
             meta.max_kv_seqlen = session_cap
 
         if window_size > 0 and slot is not None:
@@ -290,7 +292,8 @@ class CudaV4AttentionMetadata(V4AttentionMetadata):
                                     device=token_total_lens.device)
                 request_ids = torch.div(rows, query_len,
                                         rounding_mode='floor').long()
-                page_table = block_offsets.index_select(0, request_ids)
+                max_pages = (meta.max_kv_seqlen + block_size - 1) // block_size
+                page_table = block_offsets[:, :max_pages].index_select(0, request_ids)
                 ratio_meta.index_score_meta = \
                     CudaV4AttentionMetadata._build_index_score_meta(
                         meta, ratio, num_compressed, page_table)

@@ -233,7 +233,7 @@ checkpoint changes. The target/draft configurations and cache layouts must also 
 
 ### DeepSeek-V4 bundled draft
 
-The bundled V4 DSpark draft admits MooncakeStoreConnector in Hybrid mode with or without local prefix caching. Target and draft KV-head replication must match; CPU paging and PD are not supported. Use identical checkpoint revisions and Store namespaces across instances. Store is experimental: admission does not prove remote KV and window-state restoration.
+The bundled V4 DSpark draft admits MooncakeStoreConnector in Hybrid mode with or without local prefix caching. Target and draft KV-head replication must match; CPU paging and PD are not supported. Only prefill checkpoints are supported: leave `prefix_cache_decode_save_first=False` and `prefix_cache_decode_state_interval=0`. Use identical checkpoint revisions and Store namespaces across instances. Store is experimental: admission does not prove remote KV and window-state restoration.
 
 DeepSeek-V4-Flash-0731 includes DSpark draft weights under `mtp.*`. Omit the draft model argument to use
 the same checkpoint. Local aligned prefix caching supports both TP4 and DP/EP with attention TP=1.

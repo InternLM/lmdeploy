@@ -129,3 +129,18 @@ def test_v4_mooncake_store_admission(monkeypatch, prefix, matching_replicas):
     ExecutorBase('', model, cache, BackendConfig(), dist, MiscConfig(), specdecode_config=spec)
     assert spec.cache_config.num_state_caches == (
         cache.max_batches + 2 + cache.prefix_cache_state_budget + cache.mooncake_state_save_slots)
+
+
+@pytest.mark.parametrize('local', [False, True])
+@pytest.mark.parametrize('first,interval', [(True, 0), (False, 256)])
+def test_v4_store_rejects_decode_checkpoints(monkeypatch, local, first, interval):
+    from lmdeploy.pytorch.config import KVTransferConfig
+    from lmdeploy.pytorch.spec_decode.dspark_utils import validate_dspark_prefix_config
+
+    model, cache, spec, dist = _v4_prefix_configs(monkeypatch)
+    cache.enable_prefix_caching = local
+    cache.kv_transfer_config = KVTransferConfig(kv_connector='MooncakeStoreConnector', kv_role='kv_both')
+    cache.prefix_cache_decode_save_first = first
+    cache.prefix_cache_decode_state_interval = interval
+    with pytest.raises(ValueError, match='not decode checkpoints'):
+        validate_dspark_prefix_config(model, cache, spec, dist)

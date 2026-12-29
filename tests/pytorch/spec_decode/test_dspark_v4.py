@@ -346,8 +346,29 @@ def test_v4_rectangular_cudagraph_builds_packed_decode_metadata(monkeypatch):
     ratio, lengths, pages = r4.index_score_meta
     assert ratio == 4
     assert lengths.tolist() == [0, 0, 0, 1, 1] * 3 + [1] * 5
-    torch.testing.assert_close(pages, attn.block_offsets.repeat_interleave(5, dim=0))
+    torch.testing.assert_close(pages, attn.block_offsets[:, :8].repeat_interleave(5, dim=0))
     assert meta.get_ratio_meta(128).decode.indices.shape == (20, 1, 128)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+def test_rectangular_lookahead_crosses_r128_boundary(monkeypatch):
+    def tensor(values):
+        return torch.tensor(values, dtype=torch.int32, device='cuda')
+
+    pages = torch.arange(73108, dtype=torch.int32, device='cuda')[None]
+    attn = SimpleNamespace(is_decoding=True, block_offsets=pages, cu_seqlens_q=tensor([0, 4]),
+                           cu_seqlens_k=tensor([0, 16513]), kv_seqlens=tensor([16513]), q_seqlens=tensor([4]))
+    step = SimpleNamespace(cache_config=SimpleNamespace(block_size=256, num_gpu_blocks=73108,
+                                                 max_session_len=16511, decode_lookahead=8),
+                           max_q_seqlen=4, max_kv_seqlen=16513, sum_kv_seqlen=16513)
+    monkeypatch.setattr(CudaV4AttentionMetadata, '_build_index_score_meta',
+                        staticmethod(lambda meta, ratio, lengths, pages: pages))
+    meta = CudaV4AttentionMetadata.from_step_context(attn, step, window_size=128, ring_storage_capacity=131,
+                                                      slot=tensor([0]).long())
+    r128 = meta.get_ratio_meta(128).decode
+    assert r128.topk_length.max().item() == 129
+    assert r128.indices.size(-1) == 256
+    torch.testing.assert_close(meta.get_ratio_meta(4).index_score_meta, pages[:, :65].expand(4, -1))
 
 
 def test_v4_rectangular_workspace_caps_global_graph_pool():

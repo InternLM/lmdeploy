@@ -326,6 +326,8 @@ def validate_dspark_prefix_config(model_config, cache_config, specdecode_config,
     if not (cache_config.enable_prefix_caching or (cache_config.use_mooncake_store and model_config.states_shapes)):
         return
     if family == 'deepseek_v4':
+        if cache_config.prefix_cache_decode_save_first or cache_config.prefix_cache_decode_state_interval:
+            raise ValueError('DeepSeek-V4 DSpark supports prefill checkpoints, not decode checkpoints.')
         draft = specdecode_config.model_config
         from lmdeploy.pytorch.disagg.config import EngineRole
         if (not specdecode_config.dspark.bundled_draft
