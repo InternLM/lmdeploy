@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from lmdeploy.serve.anthropic.adapter import (
     to_lmdeploy_messages,
     to_openai_messages,
@@ -264,6 +266,43 @@ def test_to_openai_messages_maps_user_tool_result_to_tool_role_message():
         'tool_call_id': 'toolu_123',
         'content': 'LMDeploy serves LLMs.',
     }
+
+
+@pytest.mark.parametrize('content', ['not found', [{'type': 'text', 'text': 'not found'}], None])
+def test_tool_result_error_survives_generation_and_token_counting(content):
+    result = dict(type='tool_result', tool_use_id='first', content=content)
+    request = _make_request(messages=[dict(role='user', content=[
+        dict(result, is_error=True),
+        dict(result, tool_use_id='second', is_error=False),
+    ])])
+
+    payload = 'not found' if content else ''
+    error = 'Tool execution failed.' + ('\n' + payload if payload else '')
+    assert to_openai_messages(request) == [
+        dict(role='tool', tool_call_id='first', content=error),
+        dict(role='tool', tool_call_id='second', content=payload),
+    ]
+    counted = to_lmdeploy_messages(request)[0]['content']
+    assert counted.count('Tool execution failed.') == 1
+    assert error in counted
+
+
+@pytest.mark.parametrize('image_first', [True, False])
+def test_tool_result_error_keeps_image_and_text_in_the_same_tool_message(image_first):
+    url = 'https://example.com/error.png'
+    image = dict(type='image', source=dict(type='url', url=url))
+    image_url = dict(type='image_url', image_url=dict(url=url))
+    text = dict(type='text', text='see screenshot')
+    content = [image, text] if image_first else [text, image]
+    result = dict(type='tool_result', tool_use_id='image', is_error=True, content=content)
+    request = _make_request(messages=[dict(role='user', content=[result])])
+    expected = [image_url, text] if image_first else [text, image_url]
+    assert to_openai_messages(request) == [
+        dict(role='tool', tool_call_id='image', content=[
+            dict(type='text', text='Tool execution failed.\n'),
+            *expected,
+        ])
+    ]
 
 
 def test_to_openai_messages_keeps_tool_result_images_with_tool_id():
