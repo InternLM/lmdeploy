@@ -48,16 +48,7 @@ def fill_qsa_decode_coordinates(block_table: torch.Tensor, kv_lengths: torch.Ten
 
 
 @triton.jit
-def _store_nvfp4(cache, slots, rows, stride_row, stride_head, num_pages,
-                 PAGE_SIZE: tl.constexpr, KV_HEADS: tl.constexpr, HEAD_DIM: tl.constexpr):
-    row = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1)
-    slot = tl.load(slots + row).to(tl.int64)
-    if slot < 0 or slot >= num_pages * PAGE_SIZE:
-        return
-
-    dims = tl.arange(0, HEAD_DIM)
-    values = tl.load(rows + row * stride_row + head * stride_head + dims).to(tl.float32)
+def _quantize_nvfp4_store(dst, values, HEAD_DIM: tl.constexpr):
     groups = tl.reshape(values, (HEAD_DIM // 16, 16))
     magnitude = tl.abs(groups)
     amax = tl.max(tl.where(magnitude == magnitude, magnitude, float('inf')), axis=1)
@@ -78,9 +69,23 @@ def _store_nvfp4(cache, slots, rows, stride_row, stride_head, num_pages,
     )
     sign = (groups.to(tl.int32, bitcast=True) >> 31) & 1
     lo, hi = tl.split(tl.reshape(code | (sign << 3), (HEAD_DIM // 2, 2)))
-    dst = cache + (slot * KV_HEADS + head) * (HEAD_DIM // 2 + HEAD_DIM // 16)
     tl.store(dst + tl.arange(0, HEAD_DIM // 2), (lo | (hi << 4)).to(tl.uint8))
     tl.store(dst + HEAD_DIM // 2 + tl.arange(0, HEAD_DIM // 16), scale_bytes)
+
+
+@triton.jit
+def _store_nvfp4(cache, slots, rows, stride_row, stride_head, num_pages,
+                 PAGE_SIZE: tl.constexpr, KV_HEADS: tl.constexpr, HEAD_DIM: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1)
+    slot = tl.load(slots + row).to(tl.int64)
+    if slot < 0 or slot >= num_pages * PAGE_SIZE:
+        return
+
+    dims = tl.arange(0, HEAD_DIM)
+    values = tl.load(rows + row * stride_row + head * stride_head + dims).to(tl.float32)
+    dst = cache + (slot * KV_HEADS + head) * (HEAD_DIM // 2 + HEAD_DIM // 16)
+    _quantize_nvfp4_store(dst, values, HEAD_DIM)
 
 
 def store_qsa_nvfp4(cache: torch.Tensor, slots: torch.Tensor, rows: torch.Tensor) -> None:
@@ -423,37 +428,41 @@ def expand_qsa_selection(positions: torch.Tensor, groups: torch.Tensor | None, t
 
 
 @triton.jit
-def _nvfp4_quant_store_256(dst, values):
-    groups = tl.reshape(values, (16, 16))
-    magnitude = tl.abs(groups)
-    amax = tl.max(tl.where(magnitude == magnitude, magnitude, float('inf')), axis=1)
-    scale = tl.clamp(amax * (1.0 / 6.0), 2.0**-9, 448.0).to(tl.float8e4nv)
-    scale_bytes = tl.where(amax < float('inf'), scale.to(tl.uint8, bitcast=True), 0x7f)
-    s = scale.to(tl.float32)[:, None]
-    code = (
-        (magnitude > 0.25 * s).to(tl.int32)
-        + (magnitude >= 0.75 * s).to(tl.int32)
-        + (magnitude > 1.25 * s).to(tl.int32)
-        + (magnitude >= 1.75 * s).to(tl.int32)
-        + (magnitude > 2.5 * s).to(tl.int32)
-        + (magnitude >= 3.5 * s).to(tl.int32)
-        + (magnitude > 5.0 * s).to(tl.int32)
-    )
-    sign = (groups.to(tl.int32, bitcast=True) >> 31) & 1
-    lo, hi = tl.split(tl.reshape(code | (sign << 3), (128, 2)))
-    tl.store(dst + tl.arange(0, 128), (lo | (hi << 4)).to(tl.uint8))
-    tl.store(dst + 128 + tl.arange(0, 16), scale_bytes)
-
-
-@triton.jit
-def _main_norm_rope_256(x_bf16, weight, cos, sin, dims, EPS: tl.constexpr):
+def _main_rmsnorm_256(x_bf16, weight, EPS: tl.constexpr):
     x = x_bf16.to(tl.float32)
     even, odd = tl.split(x.reshape(32, 4, 2))
     pairs = tl.fma(even, even, odd * odd)
     first, second = tl.split(pairs.reshape(32, 2, 2))
     lo, hi = tl.split(first + second)
     inv_rms = tl.rsqrt(tl.sum(lo + hi) / 256 + EPS)
-    normed = ((x * inv_rms) * weight).to(tl.bfloat16).to(tl.float32)
+    return (x * inv_rms) * weight
+
+
+@triton.jit
+def _qsa_main_rms_norm_kernel(X, W, Y, EPS: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, 256)
+    x = tl.load(X + row * 256 + cols)
+    weight = tl.load(W + cols)
+    tl.store(Y + row * 256 + cols, _main_rmsnorm_256(x, weight, EPS))
+
+
+def try_qsa_main_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor | None:
+    """Apply the SM90 BF16 main Q/K RMSNorm for contiguous 256-dim heads."""
+    if (x.ndim not in (2, 3) or x.shape[-1] != 256 or weight.shape != (256,) or x.numel() == 0
+            or x.dtype != torch.bfloat16 or weight.dtype != torch.float32 or not x.is_cuda
+            or torch.version.cuda is None or torch.is_grad_enabled() or weight.device != x.device
+            or not x.is_contiguous() or not weight.is_contiguous()
+            or torch.cuda.get_device_capability(x.device) != (9, 0)):
+        return None
+    out = torch.empty_like(x)
+    _qsa_main_rms_norm_kernel[(x.numel() // 256,)](x, weight, out, eps, num_warps=1)
+    return out
+
+
+@triton.jit
+def _main_norm_rope_256(x_bf16, weight, cos, sin, dims, EPS: tl.constexpr):
+    normed = _main_rmsnorm_256(x_bf16, weight, EPS).to(tl.bfloat16).to(tl.float32)
     partner = tl.gather(normed, (dims + 32) % 64, axis=0)
     signed = tl.where(dims < 32, -partner, partner)
     rotated = normed * cos + signed * sin
@@ -497,8 +506,8 @@ def _fused_qsa_prepare_kernel(
         sin_k = tl.load(Sin + token * stride_sin + dims256_kv % 64).to(tl.float32)
         k_rot = _main_norm_rope_256(k_raw, k_w, cos_k, sin_k, dims256_kv, main_eps)
         cache_off = (slot * 2 + kv_head) * 144
-        _nvfp4_quant_store_256(KCache + cache_off, k_rot.to(tl.float32))
-        _nvfp4_quant_store_256(VCache + cache_off, v_raw.to(tl.float32))
+        _quantize_nvfp4_store(KCache + cache_off, k_rot.to(tl.float32), 256)
+        _quantize_nvfp4_store(VCache + cache_off, v_raw.to(tl.float32), 256)
     elif pid1 < 22:
         if not NEED_IDX_Q:
             return

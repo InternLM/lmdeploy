@@ -288,13 +288,17 @@ void launch_prefill_qkv_cuda(
 def _compile_prefill_qkv_cuda():
     from torch.utils.cpp_extension import load_inline
 
+    ext_name = 'lmdeploy_qwen4_prefill_qkv_v1'
     build_root = os.environ.get('TORCH_EXTENSIONS_DIR')
     if not build_root:
-        base = os.environ.get('TILELANG_CACHE_DIR') or os.environ.get('XDG_CACHE_HOME') or '/tmp'
+        base = os.environ.get('TILELANG_CACHE_DIR') or os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache/lmdeploy')
         build_root = os.path.join(base, 'torch_extensions')
-    os.makedirs(build_root, exist_ok=True)
+    major, minor = torch.cuda.get_device_capability() if torch.cuda.is_available() else (9, 0)
+    cu_tag = (torch.version.cuda or 'nocuda').replace('.', '_')
+    build_dir = os.path.join(build_root, f'u{os.getuid()}_{ext_name}_sm{major}{minor}_cu{cu_tag}')
+    os.makedirs(build_dir, exist_ok=True)
     return load_inline(
-        name='lmdeploy_qwen4_prefill_qkv_v1',
+        name=ext_name,
         cpp_sources=(
             'void launch_prefill_qkv_cuda('
             'torch::Tensor X, torch::Tensor W, torch::Tensor State,'
@@ -305,7 +309,7 @@ def _compile_prefill_qkv_cuda():
         cuda_sources=_PREFILL_QKV_CUDA_SRC,
         functions=['launch_prefill_qkv_cuda'],
         extra_cuda_cflags=['-O3'],
-        build_directory=build_root,
+        build_directory=build_dir,
         verbose=False,
     )
 

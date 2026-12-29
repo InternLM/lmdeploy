@@ -333,6 +333,18 @@ def hc_shared_moe_combine(routed: torch.Tensor, shared: torch.Tensor, gate: torc
 
 
 @triton.jit
+def _compute_moe_block(Down, Shared, Gate, row, feature, GATE_STRIDE: tl.constexpr, TOP_K: tl.constexpr):
+    d_ptr = Down + row * TOP_K * 2048 + feature
+    total = tl.full((2048, ), 0.0, tl.float32)
+    for slot in tl.static_range(TOP_K):
+        total += tl.load(d_ptr + slot * 2048).to(tl.float32)
+    routed = total.to(Down.dtype.element_ty).to(tl.float32)
+    g_shared = tl.sigmoid(tl.load(Gate + row * GATE_STRIDE).to(tl.float32))
+    s = tl.load(Shared + row * 2048 + feature).to(tl.float32)
+    return tl.fma(g_shared, s, routed)
+
+
+@triton.jit
 def _moe_hc_combine_sm90(
     Residual,
     Down,
@@ -349,15 +361,7 @@ def _moe_hc_combine_sm90(
     feature = tl.arange(0, 2048)
     offset = stream_row * 2048 + feature
 
-    d_ptr = Down + row * TOP_K * 2048 + feature
-    total = tl.full((2048, ), 0.0, tl.float32)
-    for slot in tl.static_range(TOP_K):
-        total += tl.load(d_ptr + slot * 2048).to(tl.float32)
-    routed = total.to(Down.dtype.element_ty).to(tl.float32)
-    g_shared = tl.sigmoid(tl.load(Gate + row * GATE_STRIDE).to(tl.float32))
-    s = tl.load(Shared + row * 2048 + feature).to(tl.float32)
-    block = tl.fma(g_shared, s, routed)
-
+    block = _compute_moe_block(Down, Shared, Gate, row, feature, GATE_STRIDE, TOP_K)
     residual = tl.load(Residual + offset).to(tl.float32)
     injection = tl.load(Injection + row * INJ_STRIDE + stream).to(tl.float32)
     gate = 2.0 * tl.sigmoid(injection / 4)
@@ -384,15 +388,7 @@ def _moe_hc_combine_norm_sm90(
     feature = tl.arange(0, 2048)
     offset = stream_row * 2048 + feature
 
-    d_ptr = Down + row * TOP_K * 2048 + feature
-    total = tl.full((2048, ), 0.0, tl.float32)
-    for slot in tl.static_range(TOP_K):
-        total += tl.load(d_ptr + slot * 2048).to(tl.float32)
-    routed = total.to(Down.dtype.element_ty).to(tl.float32)
-    g_shared = tl.sigmoid(tl.load(Gate + row * GATE_STRIDE).to(tl.float32))
-    s = tl.load(Shared + row * 2048 + feature).to(tl.float32)
-    block = tl.fma(g_shared, s, routed)
-
+    block = _compute_moe_block(Down, Shared, Gate, row, feature, GATE_STRIDE, TOP_K)
     residual = tl.load(Residual + offset).to(tl.float32)
     injection = tl.load(Injection + row * INJ_STRIDE + stream).to(tl.float32)
     weight = tl.load(Weight + stream * 2048 + feature).to(tl.float32)
@@ -470,15 +466,7 @@ def _moe_hc_combine_norm_sm90_1cta(
 ):
     row = tl.program_id(0).to(tl.int64)
     feature = tl.arange(0, 2048)
-
-    d_ptr = Down + row * TOP_K * 2048 + feature
-    total = tl.full((2048, ), 0.0, tl.float32)
-    for slot in tl.static_range(TOP_K):
-        total += tl.load(d_ptr + slot * 2048).to(tl.float32)
-    routed = total.to(Down.dtype.element_ty).to(tl.float32)
-    g_shared = tl.sigmoid(tl.load(Gate + row * GATE_STRIDE).to(tl.float32))
-    s = tl.load(Shared + row * 2048 + feature).to(tl.float32)
-    block = tl.fma(g_shared, s, routed)
+    block = _compute_moe_block(Down, Shared, Gate, row, feature, GATE_STRIDE, TOP_K)
 
     for stream in tl.static_range(4):
         offset = (row * 4 + stream) * 2048 + feature

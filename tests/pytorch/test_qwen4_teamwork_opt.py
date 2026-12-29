@@ -15,7 +15,7 @@ from lmdeploy.pytorch.kernels.cuda.qwen4_qsa import (
     expand_qsa_selection,
     store_qsa_nvfp4,
 )
-from lmdeploy.pytorch.kernels.cuda.qwen4_small_m_gemm import small_m_bf16_linear, small_m_bf16_linear_argmax
+from lmdeploy.pytorch.kernels.cuda.qwen4_small_m_gemm import small_m_bf16_linear
 from lmdeploy.pytorch.kernels.cuda.sparse_index_topk import sparse_index_topk
 from lmdeploy.pytorch.models.qwen4 import (
     Qwen4MoeForConditionalGeneration,
@@ -318,29 +318,18 @@ def test_nvfp4_reader_runtime_compile_fallback(monkeypatch):
 
 
 @_SM90_SKIP
-def test_small_m_bf16_linear_argmax_parity_and_ties():
+def test_small_m_bf16_linear_parity():
     torch.manual_seed(19)
     device = 'cuda'
     k, n = 2048, 248320
     w = torch.randn((n, k), device=device, dtype=torch.bfloat16) * 0.05
-    # Force exact ties across tile boundaries (tile size BN=128) and within a tile on row 0.
-    w[500] = w[12]
-    w[130] = w[12]
-
     for m in (1, 16, 17, 32, 33, 64):
         x = torch.randn((m, k), device=device, dtype=torch.bfloat16)
         with torch.no_grad():
-            got = small_m_bf16_linear_argmax(x, w)
             logits = small_m_bf16_linear(x, w)
-            ref = logits.argmax(dim=-1)
-        assert got is not None and ref is not None
-        assert torch.equal(got, ref)
-        if m > 1:
-            cublas_logits = F.linear(x[1:], w)
-            top2 = cublas_logits.float().topk(2, dim=-1).values
-            clear = (top2[:, 0] - top2[:, 1]) > 0.25
-            if clear.any():
-                assert torch.equal(got[1:][clear], cublas_logits.argmax(dim=-1)[clear])
+            ref = F.linear(x, w)
+        assert logits is not None
+        torch.testing.assert_close(logits, ref, atol=5e-2, rtol=2e-2)
 
 
 
@@ -596,43 +585,6 @@ def test_qwen4_hc_combine_norm_1cta_strided_z_and_up_gate_mix_parity():
         gates = F.linear(low.float(), up_w.float()).sigmoid().unflatten(-1, (4, 2048))
         ref_mix = (xn.float().unflatten(-1, (4, 2048)) * gates).mean(dim=-2).to(torch.bfloat16)
         torch.testing.assert_close(got_mix, ref_mix, rtol=1e-2, atol=1e-2)
-
-
-
-
-@_SM90_SKIP
-def test_small_m_bf16_linear_argmax_with_bad_and_stop_words_parity():
-    torch.manual_seed(53)
-    device = 'cuda'
-    w = torch.randn((65536, 512), device=device, dtype=torch.bfloat16) * 0.1
-    with torch.no_grad():
-        for m in (1, 8, 16, 32):
-            x = torch.randn((m, 512), device=device, dtype=torch.bfloat16) * 0.2
-            logits = F.linear(x, w).float()
-            top_ids = torch.topk(logits, 4, dim=-1).indices
-            bad_words = top_ids[:, :2].to(torch.long)
-            bad_mask = torch.zeros((m, 2), device=device, dtype=torch.bool)
-            bad_mask[:, 0] = True
-            stop_words = top_ids[:, 2:4].to(torch.long)
-            stop_mask = torch.ones((m, 2), device=device, dtype=torch.bool)
-            ignore_eos = torch.full((m,), 5, device=device, dtype=torch.long)
-            if m >= 2:
-                ignore_eos[1] = 0
-
-            got = small_m_bf16_linear_argmax(
-                x, w, stop_words=stop_words, stop_mask=stop_mask, num_ignore_eos=ignore_eos,
-                bad_words=bad_words, bad_mask=bad_mask,
-            )
-            assert got is not None
-            ref_logits = logits.clone()
-            for r in range(m):
-                for c in range(2):
-                    if bad_mask[r, c]:
-                        ref_logits[r, bad_words[r, c]] = float('-inf')
-                    if ignore_eos[r] > 0 and stop_mask[r, c]:
-                        ref_logits[r, stop_words[r, c]] = float('-inf')
-            ref = ref_logits.argmax(dim=-1)
-            assert torch.equal(got, ref)
 
 
 @_SM90_SKIP

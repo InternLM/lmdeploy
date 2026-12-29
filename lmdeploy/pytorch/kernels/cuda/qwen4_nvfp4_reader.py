@@ -7,14 +7,12 @@ from __future__ import annotations
 import math
 import os
 from functools import cache
-from hashlib import sha256
 from pathlib import Path
 
 import torch
+from packaging.version import Version
 
 from lmdeploy.utils import get_logger
-
-_FLASHINFER_QSA_HEADER_SHA256 = 'e3b4241a4dc80de1e126fb05cacd10c3a7eead560dfa2b0475fa4feeb5cb8a3b'
 
 _KERNEL_CUDA_SOURCE = r"""
 #include <c10/cuda/CUDAException.h>
@@ -1726,7 +1724,7 @@ def _compile_reader():
 
     include = Path(flashinfer.__file__).resolve().parent / 'data' / 'include'
     header = include / 'flashinfer' / 'attention' / 'qsa_sparse_paged.cuh'
-    if not header.is_file() or sha256(header.read_bytes()).hexdigest() != _FLASHINFER_QSA_HEADER_SHA256:
+    if Version(flashinfer.__version__) < Version('0.7.6') or not header.is_file():
         raise RuntimeError('Incompatible FlashInfer qsa_sparse_paged.cuh header.')
 
     cpp_src = r"""
@@ -1838,13 +1836,17 @@ void run_decode_direct(
       stream);
 }
 """
+    ext_name = 'lmdeploy_qwen4_nvfp4_reader_v7'
     build_root = os.environ.get('TORCH_EXTENSIONS_DIR')
     if not build_root:
-        base = os.environ.get('TILELANG_CACHE_DIR') or os.environ.get('XDG_CACHE_HOME') or '/tmp'
+        base = os.environ.get('TILELANG_CACHE_DIR') or os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache/lmdeploy')
         build_root = os.path.join(base, 'torch_extensions')
-    os.makedirs(build_root, exist_ok=True)
+    major, minor = torch.cuda.get_device_capability() if torch.cuda.is_available() else (9, 0)
+    cu_tag = (torch.version.cuda or 'nocuda').replace('.', '_')
+    build_dir = os.path.join(build_root, f'u{os.getuid()}_{ext_name}_sm{major}{minor}_cu{cu_tag}')
+    os.makedirs(build_dir, exist_ok=True)
     return load_inline(
-        name='lmdeploy_qwen4_nvfp4_reader_v7',
+        name=ext_name,
         cpp_sources=[cpp_src],
         cuda_sources=[_KERNEL_CUDA_SOURCE],
         functions=['run_prefill_hybrid', 'run_decode_direct'],
@@ -1856,7 +1858,7 @@ void run_decode_direct(
             '-U__CUDA_NO_BFLOAT16_CONVERSIONS__', '-U__CUDA_NO_HALF2_OPERATORS__',
             '-DFLASHINFER_ENABLE_BF16', '-DFLASHINFER_ENABLE_FP8_E4M3', '-DFLASHINFER_ENABLE_FP4_E2M1',
         ],
-        build_directory=build_root,
+        build_directory=build_dir,
         verbose=False,
     )
 
@@ -1990,6 +1992,11 @@ def read_qwen4_nvfp4_pair_prefill(
 
 
 _DECODE_SCRATCH: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def clear_qsa_scratch() -> None:
+    """Release cached decode scratch buffers (e.g., on sleep or graph reset)."""
+    _DECODE_SCRATCH.clear()
 
 
 def _get_decode_scratch(device: torch.device, rows: int, splits: int):

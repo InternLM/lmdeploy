@@ -1037,23 +1037,32 @@ void run_split(torch::Tensor scores, torch::Tensor visible, torch::Tensor positi
       stream);
 }
 """
+    ext_name = 'lmdeploy_qwen4_fast_topk_v2c'
     build_root = os.environ.get('TORCH_EXTENSIONS_DIR')
     if not build_root:
-        base = os.environ.get('TILELANG_CACHE_DIR') or os.environ.get('XDG_CACHE_HOME') or '/tmp'
+        base = os.environ.get('TILELANG_CACHE_DIR') or os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache/lmdeploy')
         build_root = os.path.join(base, 'torch_extensions')
-    os.makedirs(build_root, exist_ok=True)
+    major, minor = torch.cuda.get_device_capability() if torch.cuda.is_available() else (9, 0)
+    cu_tag = (torch.version.cuda or 'nocuda').replace('.', '_')
+    build_dir = os.path.join(build_root, f'u{os.getuid()}_{ext_name}_sm{major}{minor}_cu{cu_tag}')
+    os.makedirs(build_dir, exist_ok=True)
     return load_inline(
-        name='lmdeploy_qwen4_fast_topk_v2c',
+        name=ext_name,
         cpp_sources=[cpp_wrapper],
         cuda_sources=[_CUDA_SOURCE],
         functions=['run_single_cta', 'run_split'],
         extra_cuda_cflags=['-O3', '--expt-relaxed-constexpr'],
-        build_directory=build_root,
+        build_directory=build_dir,
         verbose=False,
     )
 
 
 _SPLIT_SCRATCH: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def clear_qsa_scratch() -> None:
+    """Release cached split-topk scratch buffers (e.g., on sleep or graph reset)."""
+    _SPLIT_SCRATCH.clear()
 
 
 def _get_split_scratch(device: torch.device, rows: int):

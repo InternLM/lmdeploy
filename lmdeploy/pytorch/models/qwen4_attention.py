@@ -35,11 +35,16 @@ _QSA_READER_TILE_BYTES = 32 * 1024**2
 
 @cache
 def qsa_graph_tile_size() -> int | None:
-    """Use the NVFP4 split geometry verified for the SM90 reader."""
-    import flashinfer
+    """Use the NVFP4 split geometry supported by FlashInfer >= 0.7.6."""
+    from packaging.version import Version
 
-    if flashinfer.__version__ != '0.7.6':
-        logger.warning('Qwen4 decode CUDA graphs require FlashInfer 0.7.6 for matching NVFP4 split geometry. '
+    try:
+        import flashinfer
+        from flashinfer.sparse import qsa_sparse_paged_attention  # noqa: F401
+    except ImportError:
+        return None
+    if Version(flashinfer.__version__) < Version('0.7.6'):
+        logger.warning('Qwen4 decode CUDA graphs require FlashInfer >= 0.7.6 for NVFP4 split geometry. '
                        'Using eager attention with FlashInfer %s.', flashinfer.__version__)
         return None
     return 64
@@ -325,7 +330,7 @@ class _QsaMainRMSNorm(RMSNorm):
 
     def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None):
         if residual is None and x.is_cuda and torch.version.cuda is not None:
-            from lmdeploy.pytorch.kernels.cuda.qwen4_qsa_main import try_qsa_main_rms_norm
+            from lmdeploy.pytorch.kernels.cuda.qwen4_qsa import try_qsa_main_rms_norm
 
             out = try_qsa_main_rms_norm(x, self.weight, self.eps)
             if out is not None:
@@ -555,30 +560,16 @@ class Qwen4Attention(nn.Module):
                                          metadata.visible_groups, start, end, metadata.max_query_len, max_groups, topk,
                                          score_buffer, fp16_decode=metadata.is_decoding)
                 visible = metadata.visible_groups[start:end]
-                # This selector reads only visible columns, and skips scores
-                # entirely where every complete group fits in the budget.
-                # FlashInfer reduces tiles in index order. Emit logical order
-                # and resolve score ties consistently across packed batches.
-                use_prefill_vendor = False
-                if (prefill_scores is not None and max_groups >= 16384
-                        and index_query.dtype == torch.float8_e4m3fn
-                        and index_cache.dtype == torch.float8_e4m3fn):
-                    from lmdeploy.pytorch.kernels.cuda.qwen4_index_topk import _prefill_topk_vendor_eligible
-                    if _prefill_topk_vendor_eligible(scores, topk):
-                        from lmdeploy.pytorch.kernels.cuda.qwen4_index_topk import qwen4_finite_prefill_index_topk
-                        groups = qwen4_finite_prefill_index_topk(scores, visible, topk)
-                        use_prefill_vendor = True
-                if not use_prefill_vendor:
-                    if (use_pair_prefill or use_direct_decode) and qsa_fast_topk_supported(scores, topk):
-                        groups = qsa_fast_topk(scores, visible, topk)
-                    elif (not use_pair_prefill and not use_direct_decode
-                          and qsa_fast_topk_supported(scores, topk) and ratio == 4
-                          and ((end - start <= merged_reader_rows)
-                               or (end - start) * (width + 1) * 4 <= 64 * 1024 * 1024)):
-                        fused_indices = qsa_fast_topk_and_expand(
-                            scores, visible, metadata.positions[start:end], topk, ratio, width)
-                    else:
-                        groups = sparse_index_topk(scores, visible, visible, topk, deterministic=True)
+                if (use_pair_prefill or use_direct_decode) and qsa_fast_topk_supported(scores, topk):
+                    groups = qsa_fast_topk(scores, visible, topk)
+                elif (not use_pair_prefill and not use_direct_decode
+                      and qsa_fast_topk_supported(scores, topk) and ratio == 4
+                      and ((end - start <= merged_reader_rows)
+                           or (end - start) * (width + 1) * 4 <= 64 * 1024 * 1024)):
+                    fused_indices = qsa_fast_topk_and_expand(
+                        scores, visible, metadata.positions[start:end], topk, ratio, width)
+                else:
+                    groups = sparse_index_topk(scores, visible, visible, topk, deterministic=True)
                 del scores
             if use_pair_prefill:
                 read_qwen4_nvfp4_pair_prefill(
@@ -595,23 +586,8 @@ class Qwen4Attention(nn.Module):
                     metadata.token_to_request[start:end], gate[start:end], output[start:end],
                     width, topk, ratio)
                 continue
-            # One split uses the original per-query softmax order independent
-            # of batch size. Keep the old grouping for every multi-split row.
             all_indices = fused_indices
-            if (all_indices is None and prefill_scores is not None and max_groups >= 131072
-                    and end - start > merged_reader_rows):
-                # Keep the audited reader splits. The score workspace already
-                # accounts for expanded indices for each row in this window.
-                all_indices = expand_qsa_selection(metadata.positions[start:end], groups, topk, ratio, width)
-            consumed = 0
-            if (all_indices is not None and prefill_scores is not None and max_groups >= 131072
-                    and merged_reader_rows == reader_rows and end - start > merged_reader_rows):
-                from lmdeploy.pytorch.kernels.cuda.qwen4_mixed_nvfp4 import read_qwen4_nvfp4_window
-
-                consumed = read_qwen4_nvfp4_window(
-                    query[start:end], key_cache, value_cache, all_indices, metadata.block_table,
-                    metadata.token_to_request[start:end], gate[start:end], output[start:end], reader_rows)
-            for offset in range(start + consumed, end, merged_reader_rows):
+            for offset in range(start, end, merged_reader_rows):
                 stop = min(offset + merged_reader_rows, end)
                 if all_indices is None:
                     indices = expand_qsa_selection(
