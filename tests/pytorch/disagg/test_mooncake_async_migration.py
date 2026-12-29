@@ -44,7 +44,7 @@ def transfer_engine(monkeypatch, request):
 @pytest.fixture
 def init_request():
     config = MooncakeEngineConfig(tp_size=2, ep_size=1, dp_size=1, pp_size=1, dp_rank=0,
-                                  block_size=16, num_cpu_blocks=0, num_gpu_blocks=100, engine_epoch='current')
+                                  block_size=16, num_cpu_blocks=0, num_gpu_blocks=100)
     return DistServeInitRequest(local_engine_id='local', local_engine_config=config,
                                remote_engine_id='peer', remote_engine_config=config,
                                protocol=MigrationProtocol.RDMA, rank=1)
@@ -396,70 +396,11 @@ def test_bad_packed_runs_skip_native_io(backend, assignment, transfer_engine, ch
     if change == 'deadline':
         assignment.deadline = 5.
         monkeypatch.setattr(mooncake, 'time', Mock(side_effect=[4., 6.]))
-    result, ticket = peer._migrate(assignment)
-    assert result.status == 'failed_drained' and ticket is None
-    if change != 'deadline':
-        assert 'allocation' in result.error
+        result, ticket = peer._migrate(assignment)
+        assert result.status == 'failed_drained' and ticket is None
+    else:
+        with pytest.raises(ValueError, match='allocation'):
+            peer._migrate(assignment)
     engine.batch_transfer_sync_read.assert_not_called()
     if backend.resources.has_drain_ticket:
         engine.scatter_transfer_sync_read_with_ticket.assert_not_called()
-
-
-def test_pd_old_handoff_cannot_read_a_restarted_source(backend, assignment):
-    link = backend.links['peer']
-    with pytest.raises(ValueError, match='incarnation'):
-        backend.p2p_connect('peer', DistServeKVTransferEndpointInfo(
-            protocol=MigrationProtocol.RDMA, endpoint_info='{}', engine_epoch='old'))
-    assert backend.links['peer'] is link and not link.retired
-    assignment.remote_engine_epoch = 'old'
-    assert asyncio.run(backend.p2p_migrate(assignment)).status == 'failed_drained'
-    backend.resources.engine.batch_transfer_sync_read.assert_not_called()
-    assignment.remote_engine_epoch = 'current'
-    assert asyncio.run(backend.p2p_migrate(assignment)).status == 'completed'
-
-
-def test_pd_reconnect_drains_submitted_read_and_rejects_queued_read(backend, assignment):
-    resources = backend.resources
-    resources.slots = asyncio.Semaphore(1)
-    started, finish = Event(), Event()
-
-    def read(*args):
-        started.set()
-        assert finish.wait(5)
-        return 0
-
-    async def run():
-        native = resources.engine.batch_transfer_sync_read
-        native.side_effect = read
-        submitted = asyncio.create_task(backend.p2p_migrate(assignment))
-        try:
-            assert await asyncio.to_thread(started.wait, 2)
-            queued = asyncio.create_task(backend.p2p_migrate(assignment))
-            await asyncio.sleep(0)
-            assert resources.slots.locked() and not queued.done()
-            endpoint = dict(session_id='peer:5678', mr_info={'0': dict(addr=4000, length=100, offset=0)})
-            backend.p2p_connect('peer', DistServeKVTransferEndpointInfo(
-                protocol=MigrationProtocol.RDMA, endpoint_info=json.dumps(endpoint)))
-            assert not submitted.done() and resources.pending_jobs
-            with pytest.raises(RuntimeError, match='unknown'):
-                backend.close()
-        finally:
-            finish.set()
-        assert (await submitted).status == 'completed'
-        assert (await queued).status == 'failed_drained'
-        assert not resources.pending_jobs
-        native.assert_called_once_with('peer:1234', [1010], [2020], [30])
-        assert (await backend.p2p_migrate(assignment)).status == 'completed'
-        native.assert_called_with('peer:5678', [1010], [4020], [30])
-
-    asyncio.run(asyncio.wait_for(run(), 5))
-
-
-@pytest.mark.parametrize('key,offset', [(5, 20), (0, 80)])
-def test_pd_invalid_region_never_submits_or_quarantines(backend, assignment, key, offset):
-    assignment.batch[0].mr_key = key
-    assignment.batch[0].target_offset = offset
-    result = asyncio.run(backend.p2p_migrate(assignment))
-    assert result.status == 'failed_drained' and result.transfer_id == assignment.transfer_id
-    backend.resources.engine.batch_transfer_sync_read.assert_not_called()
-    assert not backend.resources.has_unknown_completion

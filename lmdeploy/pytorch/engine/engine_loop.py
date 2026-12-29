@@ -103,6 +103,7 @@ class EngineLoopConfig:
     enable_transfer_obj_ref: bool = False
     attn_tp: int = 1
     defer_decode_store_save: bool = False
+    dflash2_pd: bool = False
 
     @staticmethod
     def from_engine(engine: 'Engine'):
@@ -119,6 +120,7 @@ class EngineLoopConfig:
             enable_transfer_obj_ref=engine.engine_config.enable_transfer_obj_ref,
             attn_tp=engine.dist_config.attn_tp,
             defer_decode_store_save=engine.cache_config.defer_decode_store_save,
+            dflash2_pd=engine.engine_config.role != EngineRole.Hybrid and engine._is_dflash2(),
         )
 
 
@@ -470,7 +472,7 @@ class EngineLoop:
             spec_info = None
             # A migrated first verification has explicit inputs instead of a decode delta.
             if (self.config.num_speculative_tokens is not None and self.config.enable_metrics
-                    and (model_inputs is None or model_inputs.is_decoding)):
+                    and (model_inputs is None or (self.config.dflash2_pd and model_inputs.is_decoding))):
                 tokens = batched_outputs.next_token_ids[idx]
                 verified_lengths = getattr(batched_outputs, 'verified_lengths', None)
                 # AV trims verification after the full proposal has been drawn.
@@ -752,7 +754,7 @@ class EngineLoop:
                         seq, self.engine_conn.cache_schema, ids,
                         attn_tp=self.config.attn_tp,
                         draft_token_ids=drafts, first_token_logprobs=response.logprobs,
-                        proposal=out.extra_outputs.pd_proposal(index) if drafts else None)
+                        proposal=out.extra_outputs.pd_proposal(index) if self.config.dflash2_pd else None)
                     response.pd_handoff = handoff.model_dump()
         # A producer may have stopped in this forward while a borrower
         # advances. Keep its final save eligible through confirmation.

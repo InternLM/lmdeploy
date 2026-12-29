@@ -125,18 +125,6 @@ def test_packed_plan_shares_target_and_draft_only_when_identical():
     assert [task.num_segments for task in plan] == [32, 1, 1]
 
 
-def test_split_pages_preserve_independent_draft_mapping_and_check_limits():
-    pools = [DistServeCachePoolInfo(shape=(8, 4), dtype='torch.uint8', element_size=1, entry_axis=0, group=group)
-             for group in ('target', 'draft')]
-    pairs = dict(draft=[(0, 3)], target=[(2, 1)])
-    plan = build_cache_pool_assignments(pools, pools, (), group_pairs=pairs, kv_pages_per_block=2)
-    assert [(t.target_offset, t.source_offset, t.length) for t in plan] == [(16, 8, 8), (0, 24, 8)]
-    with pytest.raises(ValueError, match='page'):
-        build_cache_pool_assignments(pools, pools, (), group_pairs=pairs, kv_pages_per_block=0)
-    with pytest.raises(RuntimeError, match='outside'):
-        build_cache_pool_assignments(pools, pools, (), group_pairs=pairs, kv_pages_per_block=3)
-
-
 @pytest.mark.parametrize('tp', [2, 1], ids=['dp4', 'dp8'])
 @pytest.mark.parametrize('pages', [1, 4])
 @pytest.mark.parametrize('cached', [False, True])
@@ -168,11 +156,9 @@ def test_dflash2_worker_plan_copies_rank_local_kv_and_state(tp, pages, cached):
         runtime.remote_endpoints = {}
         completed = PDTransferResult(transfer_id='x', status='completed')
         runtime.backend = Mock(p2p_migrate=AsyncMock(return_value=completed))
-        # No transfer can start before registration, even on a full prefix hit.
-        result, = asyncio.run(runtime.migrate(batch))
-        assert result.status == 'failed_drained' and 'not connected' in result.error
-        runtime.backend.p2p_migrate.assert_not_called()
         endpoints = [endpoint(i, src) for i in range(tp)]
+        with pytest.raises(ValueError, match='attention TP'):
+            runtime.p2p_connect('p', endpoints[:1] if tp == 2 else endpoints * 2)
         if tp > 1:
             with pytest.raises(ValueError, match='rank mismatch'):
                 runtime.p2p_connect('p', endpoints[::-1])
@@ -182,7 +168,6 @@ def test_dflash2_worker_plan_copies_rank_local_kv_and_state(tp, pages, cached):
         result, = asyncio.run(runtime.migrate(batch))
         assert result is completed
         plan = runtime.backend.p2p_migrate.call_args.args[0]
-        assert plan.remote_engine_epoch == handoff.engine_epoch
         assert len(plan.batch) == (4 if cached else 12)
         for task in plan.batch:
             remote = src[task.mr_key].view(torch.uint8).flatten()

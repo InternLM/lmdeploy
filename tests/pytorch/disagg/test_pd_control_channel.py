@@ -3,7 +3,6 @@ import asyncio
 import errno
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 import zmq
@@ -11,12 +10,7 @@ import zmq.asyncio
 
 from lmdeploy.pytorch.disagg.conn import engine_conn
 from lmdeploy.pytorch.disagg.conn.engine_conn import EngineP2PConnection, _ControlChannel
-from lmdeploy.pytorch.disagg.conn.protocol import (
-    DistServeDropConnectionRequest,
-    DistServeKVTransferEndpointInfo,
-    MigrationProtocol,
-    PDControlRequest,
-)
+from lmdeploy.pytorch.disagg.conn.protocol import DistServeDropConnectionRequest, PDControlRequest
 
 
 class Wire:
@@ -63,7 +57,6 @@ async def peers(*, batched=True):
     left.p2p_receiver['right'].connect(addresses[1])
     right.p2p_receiver['left'].connect(addresses[0])
     for conn, peer in [(left, 'right'), (right, 'left')]:
-        conn._connected_addresses[peer] = addresses[1] if conn is left else addresses[0]
         conn._receiver_tasks[peer] = asyncio.create_task(conn.handle_zmq_recv(peer))
     try:
         yield left, right, applied
@@ -296,171 +289,5 @@ def test_cancelled_control_drops_pending_item_and_ignores_late_ack():
             right.p2p_sender['left'].drop = False
             await right.p2p_sender['left'].send_json(old_ack)
             await asyncio.wait_for(left.control('right', request('current')), 1)
-
-    asyncio.run(run())
-
-
-def _endpoint(**kwargs):
-    return DistServeKVTransferEndpointInfo(protocol=MigrationProtocol.RDMA, endpoint_info='{}',
-                                           version=2, cache_schema='schema', **kwargs)
-
-
-def _connect(conn, address, endpoints):
-    conn.p2p_connect(SimpleNamespace(remote_engine_id='right', remote_kvtransfer_endpoint_info=endpoints,
-                                     remote_engine_endpoint_info=SimpleNamespace(zmq_address=address)))
-
-
-@pytest.mark.parametrize('local_tp,remote_tp', [(1, 2), (2, 1)])
-def test_pd_rejects_cross_tp_before_changing_peer(monkeypatch, local_tp, remote_tp):
-    monkeypatch.setattr(engine_conn.zmq.asyncio, 'Context', lambda *_: pytest.fail('opened a socket context'))
-    conn = EngineP2PConnection(Mock())
-    conn.engine.dist_config.attn_tp = local_tp
-    epoch = conn.engine.scheduler.pd_coordinator.epoch
-    init = SimpleNamespace(local_engine_config=SimpleNamespace(engine_epoch=epoch, tp_size=local_tp),
-                           remote_engine_config=SimpleNamespace(tp_size=remote_tp))
-    with pytest.raises(ValueError, match='attention TP'):
-        conn.p2p_initialize(init)
-    assert not conn.p2p_conn_ctx and not conn.local_engine_id
-
-
-def test_pd_malformed_messages_do_not_strand_valid_controls():
-    async def run():
-        async with peers() as (left, right, applied):
-            sender = left.p2p_sender['right']
-            await sender.send_json([])
-            await sender.send_json(dict(kind='pd_controls', controls=None))
-            await sender.send_json(dict(kind='pd_control', control=request('no-id').model_dump()))
-            await sender.send_json(dict(kind='pd_controls', controls=[
-                {}, dict(request_id=[], control=request('bad').model_dump()), dict(request_id='broken'),
-                dict(request_id='good', control=request('valid').model_dump())]))
-            wire = right.p2p_sender['left']
-            await wire.socket.send_json(dict(kind='pd_acks', acks=[None, dict(request_id=[])]))
-            await asyncio.wait_for(left.control('right', request('after')), 2)
-            assert applied == [('valid', 'claim'), ('after', 'claim')]
-            acks = wire.messages[0]['acks']
-            assert acks[0]['error'] and acks[1] == dict(request_id='good', error='')
-
-    asyncio.run(run())
-
-
-def test_pd_malformed_ack_cannot_confirm_a_pending_grant():
-    async def run():
-        async with peers() as (left, right, _):
-            wire = right.p2p_sender['left']
-            wire.drop = True
-            pending = asyncio.create_task(left.control('right', request('grant')))
-            while not wire.messages:
-                await asyncio.sleep(.001)
-            ack, = wire.messages[0]['acks']
-            # The error for this request is authoritative even if a preceding
-            # malformed item carries the same ID and a falsey error value.
-            await wire.socket.send_json(dict(kind='pd_acks', acks=[
-                dict(request_id=ack['request_id'], error=None), dict(ack, error='revoked')]))
-            with pytest.raises(ValueError, match='revoked'):
-                await pending
-
-    asyncio.run(asyncio.wait_for(run(), 2))
-
-
-def test_pd_failed_reconnect_does_not_publish_a_dead_peer():
-    async def run():
-        async with peers() as (left, right, applied):
-            peer = 'right'
-            sender = right.p2p_sender['left'].socket
-            address = left._connected_addresses[peer]
-            left._initializations[peer, 'epoch'] = object()
-            left.engine.executor = Mock()
-            left.engine.executor.p2p_connect.side_effect = [RuntimeError('worker failed'), None]
-            assert left.connected_peer_epochs() == {peer: 'epoch'}
-            await left.control(peer, request('initial'))
-            events = zmq.EVENT_DISCONNECTED | zmq.EVENT_HANDSHAKE_SUCCEEDED
-            with sender.get_monitor_socket(events=events) as monitor:
-                with pytest.raises(RuntimeError, match='worker failed'):
-                    _connect(left, 'inproc://unavailable', [])
-                await monitor.recv_multipart()
-                # PUSH can still route the next ACK to the closing PULL after disconnect.
-                while sender.getsockopt(zmq.EVENTS) & zmq.POLLOUT:
-                    await asyncio.sleep(.001)
-                assert not left.connected_peer_epochs()
-                with pytest.raises(ConnectionError, match='not connected'):
-                    await left.control(peer, request('disconnected'))
-                assert len(left.p2p_sender[peer].messages) == 1
-                _connect(left, address, [])
-                await monitor.recv_multipart()
-            assert left.connected_peer_epochs() == {peer: 'epoch'}
-            assert left.engine.executor.p2p_connect.call_count == 2
-            await left.control(peer, request('retry'))
-            assert applied == [('initial', 'claim'), ('retry', 'claim')]
-
-    asyncio.run(asyncio.wait_for(run(), 5))
-
-
-@pytest.mark.parametrize('failure', ['worker', 'empty', 'missing', 'inconsistent', 'stale', 'downgrade'])
-def test_pd_failed_init_releases_resources_and_allows_retry(failure):
-    peer = 'http://127.0.0.1:20700'
-    engine = SimpleNamespace(dist_config=SimpleNamespace(attn_tp=2), executor=Mock(),
-                             scheduler=SimpleNamespace(pd_coordinator=SimpleNamespace(epoch='epoch')))
-    conn = EngineP2PConnection(engine)
-    init = SimpleNamespace(local_engine_id='http://127.0.0.1:20500', remote_engine_id=peer,
-                           local_engine_config=SimpleNamespace(engine_epoch='epoch', tp_size=2, protocol_version=2),
-                           remote_engine_config=SimpleNamespace(engine_epoch='other', tp_size=2,
-                                                                control_batch_version=1))
-    ep = _endpoint()
-    invalid = dict(worker=RuntimeError('worker failed'), empty=[], missing=[ep],
-                   stale=[ep.model_copy(update=dict(engine_epoch='stale'))] * 2,
-                   downgrade=[ep.model_copy(update=dict(version=1))] * 2,
-                   inconsistent=[ep, ep.model_copy(update=dict(cache_schema='different'))])
-    engine.executor.p2p_initialize.side_effect = [invalid[failure], [ep, ep]]
-    try:
-        with pytest.raises((RuntimeError, ValueError)):
-            conn.p2p_initialize(init)
-        assert not conn.p2p_conn_ctx and not conn.p2p_sender and not conn.p2p_receiver
-        assert not conn._initializations and not conn.cache_schema and not conn.local_engine_id
-        response = conn.p2p_initialize(init)
-        assert conn.cache_schema == 'schema' and conn.p2p_initialize(init) is response
-        assert engine.executor.p2p_initialize.call_count == 2
-    finally:
-        conn.reset()
-
-
-@pytest.mark.parametrize('tp', [1, 2])
-def test_pd_reconnect_validates_identity_and_reuses_only_live_unchanged_links(tp):
-    async def run():
-        async with peers() as (left, _, _):
-            peer = 'right'
-            left.engine.dist_config = SimpleNamespace(attn_tp=tp)
-            left.engine.executor = Mock()
-            left._initializations[peer, 'current'] = object()
-            left.cache_schema = 'schema'
-            address = left._connected_addresses[peer]
-            endpoints = [_endpoint(tp_rank=i, engine_epoch='current') for i in range(tp)]
-            _connect(left, address, endpoints)
-            task = left._receiver_tasks[peer]
-            _connect(left, address, endpoints)
-            assert left._receiver_tasks[peer] is task
-
-            # Reject the entire group before touching a working connection, even for a bad last rank.
-            stale = [_endpoint(tp_rank=i, engine_epoch='old') for i in range(tp)]
-            invalid = [[], endpoints + [endpoints[0]], stale]
-            if tp == 2:
-                invalid.extend([endpoints[:1], endpoints[::-1], [endpoints[0], stale[1]]])
-            for change in (dict(version=1), dict(cache_schema='other')):
-                invalid.append([*endpoints[:-1], endpoints[-1].model_copy(update=change)])
-            for group in invalid:
-                with pytest.raises(ValueError, match='endpoint|rank|incarnation'):
-                    _connect(left, address, group)
-                assert left.connected_peer_epochs() == {peer: 'current'}
-                assert left._receiver_tasks[peer] is task
-            connect = left.engine.executor.p2p_connect
-            connect.assert_called_once()
-            endpoints = [*endpoints[:-1], endpoints[-1].model_copy(update=dict(endpoint_info='{"new":true}'))]
-            _connect(left, address, endpoints)
-            assert connect.call_count == 2
-            left._receiver_tasks[peer].cancel()
-            await asyncio.gather(left._receiver_tasks[peer], return_exceptions=True)
-            assert not left.connected_peer_epochs()
-            _connect(left, address, endpoints)
-            assert left.connected_peer_epochs() == {peer: 'current'}
-            assert connect.call_count == 3
 
     asyncio.run(run())

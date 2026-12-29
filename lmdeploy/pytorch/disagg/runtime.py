@@ -46,7 +46,6 @@ class PDWorkerRuntime:
         """Register local cache pools and return the worker's transfer
         endpoint."""
         request = request.model_copy(update=dict(rank=self.rank))
-        self.remote_endpoints.pop(request.remote_engine_id, None)
         self.backend.p2p_initialize(request)
         for key, pool in enumerate(self.pools):
             if pool.nbytes:
@@ -56,8 +55,7 @@ class PDWorkerRuntime:
         self.local_endpoint = DistServeKVTransferEndpointInfo(
             protocol=request.protocol, endpoint_info=json.dumps(
                 self.backend.endpoint_info(request.remote_engine_id, request.protocol)),
-            version=2, cache_schema=self.schema, cache_pools=self.pool_infos,
-            tp_rank=self.tp_rank, engine_epoch=request.local_engine_config.engine_epoch)
+            version=2, cache_schema=self.schema, cache_pools=self.pool_infos, tp_rank=self.tp_rank)
         return self.local_endpoint
 
     def p2p_connect(self, remote_engine_id, endpoints):
@@ -81,14 +79,16 @@ class PDWorkerRuntime:
             handoff = receive.handoff
             begin = perf_counter()
             try:
-                remote = self.remote_endpoints.get(receive.remote_engine_id)
-                if remote is None:
-                    raise ValueError('PD peer is not connected.')
+                remote = self.remote_endpoints[receive.remote_engine_id]
                 if handoff.cache_schema != self.schema or handoff.block_size != self.cache_config.block_size:
                     raise ValueError('PD handoff does not match the connected cache schema.')
                 compact = any(pool.group == 'state' for pool in self.pool_infos)
                 handoff.validate_state_layout(self.attn_tp, compact=compact)
-                groups = dict(target=receive.block_pairs, draft=receive.block_pairs)
+                pairs = receive.block_pairs
+                if self.pages_per_block != 1:
+                    pairs = [(src * self.pages_per_block + page, dst * self.pages_per_block + page)
+                             for src, dst in pairs for page in range(self.pages_per_block)]
+                groups = dict(target=pairs, draft=pairs)
                 if receive.state_id is not None:
                     groups['state'] = [(handoff.state_ids[self.tp_rank], receive.state_id)]
                 if receive.auxiliary_id is not None:
@@ -98,8 +98,8 @@ class PDWorkerRuntime:
                 for pool in self.pool_infos:
                     if pool.group not in groups:
                         raise ValueError(f'PD handoff is missing {pool.group} destinations.')
-                plan = build_cache_pool_assignments(self.pool_infos, remote.cache_pools, (), group_pairs=groups,
-                                                    kv_pages_per_block=self.pages_per_block, pack_runs=True)
+                plan = build_cache_pool_assignments(self.pool_infos, remote.cache_pools, (),
+                                                    group_pairs=groups, pack_runs=True)
             except (ValueError, RuntimeError) as error:
                 # No native I/O was submitted on this rank, so its destinations are safe to release.
                 results.append(PDTransferResult(transfer_id=handoff.transfer_id, status='failed_drained',
@@ -108,7 +108,7 @@ class PDWorkerRuntime:
             prepared = perf_counter()
             result = await self.backend.p2p_migrate(MigrationAssignment(
                 protocol=batch.protocol, remote_engine_id=receive.remote_engine_id, batch=plan,
-                transfer_id=handoff.transfer_id, remote_engine_epoch=handoff.engine_epoch, deadline=receive.deadline))
+                transfer_id=handoff.transfer_id, deadline=receive.deadline))
             logger.info('PD %s: %d segments, %d bytes, plan %.3f ms, transfer %.3f ms, %s',
                          handoff.transfer_id, sum(t.num_segments for t in plan), sum(t.length for t in plan),
                          (prepared - begin) * 1000, (perf_counter() - prepared) * 1000, result.status)

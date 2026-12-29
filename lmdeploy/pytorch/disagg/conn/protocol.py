@@ -72,10 +72,8 @@ class DistServeKVTransferEndpointInfo(BaseModel):
     cache_pools: tuple[DistServeCachePoolInfo, ...] | None = None
     version: int = 1
     cache_schema: str = ''
-    # Older peers omit these. New v2 peers can detect swapped TP shards
-    # even when their physical layouts and execution schemas are identical.
+    # TP2 shards have identical layouts. Older endpoints omit the rank.
     tp_rank: int | None = Field(default=None, ge=0)
-    engine_epoch: str | None = None
 
 
 class DistServeInitResponse(BaseModel):

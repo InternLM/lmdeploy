@@ -76,14 +76,6 @@ def build_specdecode_config(target_model,
             dist_config=draft_dist_config,
         )
     if specdecode_config is not None and speculative_config.method in ('dflash', 'dspark'):
-        if cache_config.role != EngineRole.Hybrid:
-            from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2
-            if not is_dflash2(specdecode_config.model_config.hf_config):
-                raise ValueError('DFlash v1 does not support PD.')
-            if (cache_config.migration_backend != MigrationBackend.Mooncake
-                    or (dist_config.dp, dist_config.attn_tp, dist_config.ep) not in ((4, 2, 8), (8, 1, 8))
-                    or cache_config.use_mooncake_store):
-                raise ValueError('DFlash PD requires DFlash2, Mooncake TE without Store and DP4/TP2 or DP8/TP1 + EP8.')
         if dist_config.dp > 1 or dist_config.ep > 1:
             if engine_config.enable_microbatch:
                 raise ValueError('DFlash-family DP/EP does not support microbatch overlap.')
@@ -97,6 +89,15 @@ def build_specdecode_config(target_model,
     if specdecode_config is not None and speculative_config.method == 'dflash':
         from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2, is_dflash2_ep8_topology
         draft_hf = specdecode_config.model_config.hf_config
+        if cache_config.role != EngineRole.Hybrid:
+            if not is_dflash2(draft_hf):
+                raise ValueError('DFlash v1 does not support PD.')
+            if (cache_config.migration_backend != MigrationBackend.Mooncake
+                    or (dist_config.dp, dist_config.attn_tp, dist_config.ep) not in ((4, 2, 8), (8, 1, 8))
+                    or cache_config.use_mooncake_store):
+                raise ValueError('DFlash PD requires DFlash2, Mooncake TE without Store and DP4/TP2 or DP8/TP1 + EP8.')
+            # Only Decode needs the DFlash2 verifier and its scratch buffers.
+            specdecode_config.cache_config.role = cache_config.role
         adaptive = speculative_config.enable_adaptive_verification
         if adaptive and not is_dflash2(draft_hf):
             raise ValueError('Adaptive verification requires a DFlash2DraftModel checkpoint.')
