@@ -645,6 +645,8 @@ class GenerateReqInput(BaseModel):
     spaces_between_special_tokens: bool | None = True
     include_stop_str_in_output: bool | None = False
     return_routed_experts: bool | None = False
+    # Include the engine's host-side timing summary (``meta_info.timing``) in the reply.
+    return_timing: bool | None = False
     routed_experts_start_len: int = Field(default=0, ge=0, strict=True)
     repetition_ngram_size: int = Field(default=0, ge=0)
     repetition_ngram_threshold: int = Field(default=0, ge=0)
@@ -669,6 +671,8 @@ class GenerateReqMetaOutput(BaseModel):
     output_top_logprobs: list[list[tuple[float, int]]] | None = None  # per-output-token top (logprob, token_id)
     input_top_logprobs: list[list[tuple[float, int]]] | None = None  # per-input-token top (logprob, token_id)
     routed_experts: list[list[list[int]]] | str | None = None  # (num_token, num_layer, topk_expert)
+    # Host-side timing summary (seconds), see lmdeploy.messages.request_timing; final chunk only.
+    timing: dict[str, Any] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 # /generate output

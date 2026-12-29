@@ -22,6 +22,7 @@ from lmdeploy.messages import (
     ResponseType,
     SpeculativeConfig,
     TurbomindEngineConfig,
+    request_timing,
 )
 from lmdeploy.metrics.metrics_processor import metrics_processor
 from lmdeploy.metrics.stats import IterationStats, RequestStats, SpeculativeDecodingStats
@@ -69,6 +70,7 @@ class GenOut:
     # Token ids aligned 1:1 with input-scoring logprobs rows.
     logprob_token_ids: list[int] | None = None
     stop_sequence: str | None = None
+    timing: dict | None = None  # request_timing() summary, final output only
 
     def to_response(self, index: int = 0) -> Response:
         """Convert GenOut to Response object.
@@ -86,6 +88,7 @@ class GenOut:
                         logits=self.logits,
                         routed_experts=self.routed_experts,
                         cached_tokens=self.cached_tokens,
+                        timing=self.timing,
                         index=index)
 
 
@@ -995,7 +998,8 @@ class AsyncEngine:
                                  cache_block_ids=outputs.cache_block_ids,
                                  pd_handoff=outputs.pd_handoff,
                                  cached_tokens=cached_tokens,
-                                 stop_sequence=stop_sequence)
+                                 stop_sequence=stop_sequence,
+                                 timing=request_timing(outputs.req_metrics, gen_len))
                 else:
                     logger.error('session %s finished with status %s: %s', session_id, outputs.status,
                                  outputs.error_msg or 'engine returned no error detail')
