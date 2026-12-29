@@ -1,0 +1,704 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""DefaultOpsBackend vs CudaOpsBackend BuildSpec parity and sleep/wakeup survival tests for Qwen4."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.nn.functional as F
+from transformers import PretrainedConfig
+
+from lmdeploy.pytorch.backends.cuda.op_backend import CudaOpsBackend
+from lmdeploy.pytorch.backends.default.op_backend import DefaultOpsBackend
+from lmdeploy.pytorch.backends.gated_delta_rule import GatedDeltaMetaBuildSpec, GatedDeltaRuleBuildSpec
+from lmdeploy.pytorch.backends.gated_residual import GatedResidualBuildSpec
+from lmdeploy.pytorch.backends.moe import (
+    FusedMoEBlockedF8BuildSpec,
+    FusedMoEBuildSpec,
+    SharedMoECombineBuildSpec,
+    SoftmaxTopKBuildSpec,
+)
+from lmdeploy.pytorch.backends.norm import RMSNormBuildSpec, RMSNormGatedBuildSpec
+from lmdeploy.pytorch.backends.ple import PLE_CONV_STATE, PLE_TOKEN_STATE, PLEBuildSpec
+from lmdeploy.pytorch.backends.qsa import QSA_CACHE_NAMES, QSAAttentionBuildSpec, Qwen4AttentionMetadata
+from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
+from lmdeploy.pytorch.config import BackendConfig, CacheConfig, ModelConfig, QuantizationConfig
+from lmdeploy.pytorch.configurations import AutoModelConfigBuilder
+from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
+from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_requests
+from lmdeploy.pytorch.engine.cache_engine.layout import ContiguousStateCacheLayout
+from lmdeploy.pytorch.engine.cache_engine.plan import build_block_cache_plan
+from lmdeploy.pytorch.engine.cache_engine.schema import build_state_cache_tensor_specs
+from lmdeploy.pytorch.engine.cache_engine.view import NamedCacheView
+from lmdeploy.pytorch.model_inputs import BuildModelContext, StepContext, StepContextManager, step_ctx_manager
+from lmdeploy.pytorch.models.patch import build_patched_model
+from lmdeploy.pytorch.models.qwen4_attention import Qwen4Attention
+from lmdeploy.pytorch.models.qwen4_ple import Qwen4PLE
+from lmdeploy.pytorch.weight_loader.model_weight_loader import process_weights_after_loading
+
+_IS_SM90 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
+pytestmark = pytest.mark.skipif(not _IS_SM90, reason='Requires SM90 H200 GPU with FlashInfer')
+
+
+@pytest.mark.parametrize('variant, hidden_size, num_groups, unfolded_offset, shape', [
+    ('gemma_tiled', 2048, 4, True, (1, 8, 8192)),
+    ('gemma_untiled', 2048, 4, True, (1, 8, 8192)),
+    ('ple_grouped', 2048, 4, True, (8, 8192)),
+    ('ple_conv', 2048, 4, True, (8, 8192)),
+    ('qsa_main', 256, 1, False, (8, 16, 256)),
+])
+@torch.inference_mode()
+def test_rmsnorm_buildspec_parity(variant, hidden_size, num_groups, unfolded_offset, shape):
+    rng = torch.Generator(device='cuda').manual_seed(101)
+    spec = RMSNormBuildSpec(
+        hidden_size=hidden_size,
+        eps=1e-6,
+        num_groups=num_groups,
+        variant=variant,
+        unfolded_offset=unfolded_offset,
+    )
+    ref_op = DefaultOpsBackend.build_op(spec)
+    cuda_op = CudaOpsBackend.build_op(spec)
+
+    x = torch.randn(shape, device='cuda', dtype=torch.bfloat16, generator=rng)
+    weight = torch.randn((num_groups * hidden_size,), device='cuda', dtype=torch.bfloat16, generator=rng) * 0.25
+    out_ref = ref_op.forward(x, weight)
+    out_cuda = cuda_op.forward(x, weight)
+    torch.testing.assert_close(out_cuda, out_ref, rtol=1.6e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize('strided', [False, True])
+@torch.inference_mode()
+def test_rmsnorm_gated_sigmoid_buildspec_parity(strided):
+    rng = torch.Generator(device='cuda').manual_seed(102)
+    spec = RMSNormGatedBuildSpec(hidden_size=128, eps=1e-6, activation='sigmoid')
+    ref_op = DefaultOpsBackend.build_op(spec)
+    cuda_op = CudaOpsBackend.build_op(spec)
+
+    tokens, heads, head_dim = 17, 32, 128
+    x = torch.randn((tokens * heads, head_dim), device='cuda', dtype=torch.bfloat16, generator=rng)
+    weight = torch.randn((head_dim,), device='cuda', dtype=torch.bfloat16, generator=rng)
+    if strided:
+        # Mimic a strided slice out of a packed projection [tokens, heads, 2 * head_dim].
+        packed = torch.randn((tokens, heads, 2 * head_dim), device='cuda', dtype=torch.bfloat16, generator=rng)
+        z = packed[:, :, head_dim:]
+        assert not z.is_contiguous()
+    else:
+        z = torch.randn((tokens * heads, head_dim), device='cuda', dtype=torch.bfloat16, generator=rng)
+
+    out_ref = ref_op.forward(x, weight, z)
+    out_cuda = cuda_op.forward(x, weight, z)
+    torch.testing.assert_close(out_cuda, out_ref, rtol=1.6e-2, atol=1.6e-2)
+
+
+@torch.inference_mode()
+def test_softmax_topk_buildspec_parity_and_ties():
+    rng = torch.Generator(device='cuda').manual_seed(103)
+    spec = SoftmaxTopKBuildSpec(top_k=8, dim=-1, renormalize=True, deterministic_tie_break=True)
+    ref_op = DefaultOpsBackend.build_op(spec)
+    cuda_op = CudaOpsBackend.build_op(spec)
+
+    logits = torch.randn((16, 256), device='cuda', dtype=torch.bfloat16, generator=rng)
+    # Inject exact ties across experts so lowest expert ID must win.
+    logits[0, :] = 0.0
+    logits[0, [5, 19, 42, 77, 100, 120, 150, 200, 250]] = 3.0
+    logits[1, :] = -2.0
+    logits[1, 10:25] = 1.5
+
+    ref_scores, ref_w, ref_ids = ref_op.forward_logits(logits)
+    cuda_scores, cuda_w, cuda_ids = cuda_op.forward_logits(logits)
+    torch.testing.assert_close(cuda_scores, ref_scores, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(cuda_w, ref_w, rtol=1e-4, atol=1e-4)
+    assert torch.equal(cuda_ids.long(), ref_ids.long())
+    assert cuda_ids[0].tolist() == [5, 19, 42, 77, 100, 120, 150, 200]
+    assert cuda_ids[1].tolist() == list(range(10, 18))
+
+    # Also verify route_scores parity on pre-softmaxed FP32 scores.
+    ref_rw, ref_rids = ref_op.route_scores(ref_scores)
+    cuda_rw, cuda_rids = cuda_op.route_scores(ref_scores)
+    torch.testing.assert_close(cuda_rw, ref_rw, rtol=1e-4, atol=1e-4)
+    assert torch.equal(cuda_rids.long(), ref_rids.long())
+
+
+@torch.inference_mode()
+def test_fused_moe_bf16_interleaved_and_fp8_ue8m0_and_shared_combine_parity():
+    rng = torch.Generator(device='cuda').manual_seed(104)
+    num_experts, top_k, hidden_dim, ffn_dim = 16, 4, 256, 256
+    tokens = 12
+
+    x = torch.randn((tokens, hidden_dim), device='cuda', dtype=torch.bfloat16, generator=rng) * 0.2
+    logits = torch.randn((tokens, num_experts), device='cuda', dtype=torch.float32, generator=rng)
+    probs = torch.softmax(logits, dim=-1)
+    topk_w, topk_ids = torch.topk(probs, top_k, dim=-1)
+    topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True)
+
+    # 1. BF16 FusedMoE with interleaved_up_gate_32 layout.
+    bf16_spec = FusedMoEBuildSpec(
+        top_k=top_k,
+        num_experts=num_experts,
+        renormalize=False,
+        hidden_dim=hidden_dim,
+        ep_size=1,
+        ep_group=None,
+        layer_idx=0,
+        output_dtype=torch.bfloat16,
+        num_max_dispatch_tokens_per_rank=tokens,
+        ffn_dim=ffn_dim,
+        gate_up_layout='interleaved_up_gate_32',
+    )
+    ref_moe = DefaultOpsBackend.build_op(bf16_spec)
+    cuda_moe = CudaOpsBackend.build_op(bf16_spec)
+    w1_raw = torch.randn((num_experts, 2 * ffn_dim, hidden_dim), device='cuda', dtype=torch.bfloat16, generator=rng) * 0.05
+    w2_raw = torch.randn((num_experts, hidden_dim, ffn_dim), device='cuda', dtype=torch.bfloat16, generator=rng) * 0.05
+
+    w1_ref, w2_ref = ref_moe.update_weights(w1_raw.clone(), w2_raw.clone())
+    w1_cuda, w2_cuda = cuda_moe.update_weights(w1_raw.clone(), w2_raw.clone())
+    out_ref = ref_moe.forward(x, topk_w, topk_ids, w1_ref, w2_ref)
+    out_cuda = cuda_moe.forward(x, topk_w, topk_ids, w1_cuda, w2_cuda)
+    torch.testing.assert_close(out_cuda, out_ref, rtol=3e-2, atol=3e-2)
+
+    # 2. Blocked FP8 FusedMoE with act_scale_fmt='ue8m0'.
+    fp8_spec = FusedMoEBlockedF8BuildSpec(
+        top_k=top_k,
+        num_experts=num_experts,
+        hidden_dim=hidden_dim,
+        renormalize=False,
+        block_size=128,
+        ep_size=1,
+        ep_group=None,
+        output_dtype=torch.bfloat16,
+        fp8_dtype=torch.float8_e4m3fn,
+        num_max_dispatch_tokens_per_rank=tokens,
+        layer_idx=0,
+        act_func=None,
+        scale_fmt=None,
+        act_scale_fmt='ue8m0',
+    )
+    ref_fp8 = DefaultOpsBackend.build_op(fp8_spec)
+    cuda_fp8 = CudaOpsBackend.build_op(fp8_spec)
+    fp8_w1 = (torch.randn((num_experts, 2 * ffn_dim, hidden_dim), device='cuda', generator=rng) * 0.5).to(
+        torch.float8_e4m3fn)
+    fp8_w2 = (torch.randn((num_experts, hidden_dim, ffn_dim), device='cuda', generator=rng) * 0.5).to(
+        torch.float8_e4m3fn)
+    s1 = torch.full((num_experts, (2 * ffn_dim) // 128, hidden_dim // 128), 0.05, device='cuda', dtype=torch.float32)
+    s2 = torch.full((num_experts, hidden_dim // 128, ffn_dim // 128), 0.05, device='cuda', dtype=torch.float32)
+    ref_w1, ref_w2, ref_s1, ref_s2 = ref_fp8.update_weights(fp8_w1.clone(), fp8_w2.clone(), s1.clone(), s2.clone())
+    c_w1, c_w2, c_s1, c_s2 = cuda_fp8.update_weights(fp8_w1.clone(), fp8_w2.clone(), s1.clone(), s2.clone())
+    out_fp8_ref = ref_fp8.forward(x, topk_w, topk_ids, ref_w1, ref_s1, ref_w2, ref_s2)
+    out_fp8_cuda = cuda_fp8.forward(x, topk_w, topk_ids, c_w1, c_s1, c_w2, c_s2)
+    torch.testing.assert_close(out_fp8_cuda, out_fp8_ref, rtol=6e-2, atol=6e-2)
+
+    # 3. SharedMoECombineBuildSpec parity.
+    comb_spec = SharedMoECombineBuildSpec(
+        num_experts=num_experts, top_k=top_k, hidden_dim=hidden_dim, shared_ffn_dim=ffn_dim)
+    ref_comb = DefaultOpsBackend.build_op(comb_spec)
+    cuda_comb = CudaOpsBackend.build_op(comb_spec)
+    shared = torch.randn((tokens, hidden_dim), device='cuda', dtype=torch.bfloat16, generator=rng)
+    gate = torch.randn((tokens, 1), device='cuda', dtype=torch.bfloat16, generator=rng)
+    torch.testing.assert_close(
+        cuda_comb.combine(out_cuda, shared, gate),
+        ref_comb.combine(out_cuda, shared, gate),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    cuda_comb.release_resources()
+
+
+@pytest.mark.parametrize('is_decoding', [False, True])
+@torch.inference_mode()
+def test_gated_delta_rule_compact_buildspec_parity(is_decoding):
+    rng = torch.Generator(device='cuda').manual_seed(105 + int(is_decoding))
+    num_k_heads, num_v_heads = 16, 32
+    head_k_dim, head_v_dim = 128, 128
+    hidden_size = 2048
+    conv_kernel_size = 4
+    key_dim = num_k_heads * head_k_dim
+    val_dim = num_v_heads * head_v_dim
+    conv_dim = 2 * key_dim + val_dim
+
+    batch = 2
+    seq_lens = [1, 1] if is_decoding else [6, 10]
+    total_tokens = sum(seq_lens)
+
+    hidden = torch.randn((1, total_tokens, hidden_size), device='cuda', dtype=torch.bfloat16, generator=rng) * 0.2
+    w_qkv = torch.randn((conv_dim, hidden_size), device='cuda', dtype=torch.bfloat16, generator=rng) * 0.02
+    w_z = torch.randn((val_dim, hidden_size), device='cuda', dtype=torch.bfloat16, generator=rng) * 0.02
+    w_ba = torch.randn((2 * num_v_heads, hidden_size), device='cuda', dtype=torch.bfloat16, generator=rng) * 0.02
+    conv_w = torch.randn((conv_dim, 1, conv_kernel_size), device='cuda', dtype=torch.bfloat16, generator=rng) * 0.1
+    A_log = torch.randn((num_v_heads,), device='cuda', dtype=torch.float32, generator=rng) * 0.1 - 1.0
+    A_log_exp = -torch.exp(A_log)
+    dt_bias = torch.randn((num_v_heads,), device='cuda', dtype=torch.float32, generator=rng) * 0.1
+
+    conv_state_init = torch.randn((6, conv_dim, conv_kernel_size - 1), device='cuda', dtype=torch.bfloat16,
+                                  generator=rng) * 0.1
+    rec_state_init = torch.randn((6, num_v_heads, head_v_dim, head_k_dim), device='cuda', dtype=torch.float32,
+                                 generator=rng) * 0.05
+
+    ssm_state_meta = SSMStateMetadata(
+        state_ids=torch.tensor([[1, 2], [3, 4]], device='cuda', dtype=torch.int64),
+        input_state_ids=torch.tensor([1, 3], device='cuda', dtype=torch.int64),
+        output_state_ids=torch.tensor([[2], [4]], device='cuda', dtype=torch.int64),
+    )
+    if is_decoding:
+        ssm_prefill_meta = None
+    else:
+        ssm_prefill_meta = SSMPrefillMetadata.from_lengths(seq_lens, [0, 10]).to_device('cuda')
+
+    mgr = StepContextManager()
+    ctx = SimpleNamespace(
+        ssm_state_meta=ssm_state_meta,
+        ssm_prefill_meta=ssm_prefill_meta,
+        packed_q_lengths=None,
+    )
+    attn_meta = SimpleNamespace(is_decoding=is_decoding)
+    meta_spec = GatedDeltaMetaBuildSpec(indexed_state=True)
+    with step_ctx_manager(mgr), mgr.context(ctx):
+        meta_ref = DefaultOpsBackend.build_op(meta_spec).forward(
+            total_tokens, conv_kernel_size, ssm_state_meta.output_state_ids[:, 0], attn_meta)
+        meta_cuda = CudaOpsBackend.build_op(meta_spec).forward(
+            total_tokens, conv_kernel_size, ssm_state_meta.output_state_ids[:, 0], attn_meta)
+
+    spec = GatedDeltaRuleBuildSpec(indexed_state=True)
+    ref_op = DefaultOpsBackend.build_op(spec)
+    cuda_op = CudaOpsBackend.build_op(spec)
+
+    def _fallback_qkvzba(h):
+        qkv = F.linear(h, w_qkv)
+        z = F.linear(h, w_z).unflatten(-1, (-1, head_v_dim))
+        ba = F.linear(h, w_ba)
+        b, a = ba.split((num_v_heads, num_v_heads), dim=-1)
+        return qkv, z, b, a
+
+    conv_ref, rec_ref = conv_state_init.clone(), rec_state_init.clone()
+    conv_cuda, rec_cuda = conv_state_init.clone(), rec_state_init.clone()
+
+    kw = dict(
+        num_k_heads=num_k_heads,
+        num_v_heads=num_v_heads,
+        head_k_dim=head_k_dim,
+        head_v_dim=head_v_dim,
+        conv_kernel_size=conv_kernel_size,
+        is_chunk=False,
+        fallback_qkvzba_fn=_fallback_qkvzba,
+    )
+    core_ref, z_ref = ref_op.forward_compact(
+        hidden, w_qkv, w_z, w_ba, conv_w, None, 'silu', A_log, A_log_exp, dt_bias, conv_ref, rec_ref, meta_ref, **kw)
+    core_cuda, z_cuda = cuda_op.forward_compact(
+        hidden, w_qkv, w_z, w_ba, conv_w, None, 'silu', A_log, A_log_exp, dt_bias, conv_cuda, rec_cuda, meta_cuda, **kw)
+
+    torch.testing.assert_close(z_cuda, z_ref, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(core_cuda, core_ref, rtol=3e-2, atol=3e-2)
+    torch.testing.assert_close(conv_cuda[[2, 4]], conv_ref[[2, 4]], rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(rec_cuda[[2, 4]], rec_ref[[2, 4]], rtol=3e-2, atol=3e-2)
+    cuda_op.release_resources()
+
+
+@pytest.mark.parametrize('rows', [4, 72])
+@torch.inference_mode()
+def test_gated_residual_buildspec_parity(rows):
+    rng = torch.Generator(device='cuda').manual_seed(106 + rows)
+    spec = GatedResidualBuildSpec(hidden_size=2048, hc_count=4, hc_lowrank=256, eps=1e-6, use_combine=True,
+                                  tiled_norm=True)
+    ref_op = DefaultOpsBackend.build_op(spec)
+    cuda_op = CudaOpsBackend.build_op(spec)
+
+    hc_norm_w = torch.randn((8192,), device='cuda', dtype=torch.bfloat16, generator=rng) * 0.2
+    next_norm_w = torch.randn((8192,), device='cuda', dtype=torch.bfloat16, generator=rng) * 0.2
+    down_w = torch.randn((256, 8192), device='cuda', dtype=torch.bfloat16, generator=rng) * 0.02
+    up_w = torch.randn((8192, 256), device='cuda', dtype=torch.bfloat16, generator=rng) * 0.02
+    inj_w = torch.randn((4, 8192), device='cuda', dtype=torch.bfloat16, generator=rng) * 0.02
+
+    cuda_op.update_weights(down_w, inj_w)
+
+    x = torch.randn((1, rows, 8192), device='cuda', dtype=torch.bfloat16, generator=rng)
+    mixed_ref, inj_ref = ref_op.mix(x, hc_norm_w, down_w, up_w, inj_w)
+    mixed_cuda, inj_cuda = cuda_op.mix(x, hc_norm_w, down_w, up_w, inj_w)
+    torch.testing.assert_close(mixed_cuda, mixed_ref, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(inj_cuda, inj_ref, rtol=2e-2, atol=2e-2)
+
+    block = torch.randn((1, rows, 2048), device='cuda', dtype=torch.bfloat16, generator=rng)
+    comb_ref = ref_op.combine(x, block, inj_ref)
+    comb_cuda = cuda_op.combine(x, block, inj_ref)
+    torch.testing.assert_close(comb_cuda, comb_ref, rtol=1.6e-2, atol=1.6e-2)
+
+    cn_ref, norm_ref = ref_op.combine_and_normalize(x, block, inj_ref, next_norm_w, 1e-6, True)
+    cn_cuda, norm_cuda = cuda_op.combine_and_normalize(x, block, inj_ref, next_norm_w, 1e-6, True)
+    torch.testing.assert_close(cn_cuda, cn_ref, rtol=1.6e-2, atol=1.6e-2)
+    if norm_cuda is not None and norm_ref is not None:
+        torch.testing.assert_close(norm_cuda, norm_ref, rtol=2e-2, atol=2e-2)
+
+    down_moe = torch.randn((rows, 8, 2048), device='cuda', dtype=torch.bfloat16, generator=rng) * 0.1
+    shared = torch.randn((rows, 2048), device='cuda', dtype=torch.bfloat16, generator=rng) * 0.1
+    gate = torch.randn((rows, 1), device='cuda', dtype=torch.bfloat16, generator=rng)
+    cm_ref = ref_op.combine_moe(x, down_moe, shared, gate, inj_ref)
+    cm_cuda = cuda_op.combine_moe(x, down_moe, shared, gate, inj_ref)
+    torch.testing.assert_close(cm_cuda, cm_ref, rtol=2e-2, atol=2e-2)
+
+    cmn_ref, mn_ref = ref_op.combine_moe_and_normalize(x, down_moe, shared, gate, inj_ref, next_norm_w, 1e-6, True)
+    cmn_cuda, mn_cuda = cuda_op.combine_moe_and_normalize(x, down_moe, shared, gate, inj_ref, next_norm_w, 1e-6, True)
+    torch.testing.assert_close(cmn_cuda, cmn_ref, rtol=2e-2, atol=2e-2)
+    if mn_cuda is not None and mn_ref is not None:
+        torch.testing.assert_close(mn_cuda, mn_ref, rtol=2e-2, atol=2e-2)
+    cuda_op.release_resources()
+
+
+@pytest.mark.parametrize('mode', ['short_prefill_4', 'prefill_16', 'decode_1'])
+@torch.inference_mode()
+def test_ple_buildspec_parity(monkeypatch, mode):
+    rng = torch.Generator(device='cuda').manual_seed(107)
+    cfg = SimpleNamespace(
+        hidden_size=2048,
+        hc_count=4,
+        num_hidden_layers=4,
+        ple_layer_ids=[2],
+        ple_embed_dim=128,
+        ngram_size=3,
+        heads_per_ngram=2,
+        ple_conv_kernel_size=4,
+        eos_token_id=2,
+        vocab_size=256,
+        ngram_vocab_size_base=64,
+        make_ngram_vocab_size_divisible_by=4,
+        split_ngram_parts=2,
+        rms_norm_eps=1e-6,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr('lmdeploy.pytorch.backends.selector._get_backend', lambda: DefaultOpsBackend)
+        ple_ref = Qwen4PLE(cfg, layer_idx=1, dtype=torch.bfloat16, device='cuda')
+    with get_device_manager().context(DeviceContext('cuda')):
+        ple_cuda = Qwen4PLE(cfg, layer_idx=1, dtype=torch.bfloat16, device='cuda')
+
+    # Initialize identical finite weights on both modules.
+    for (name, p_ref), (_, p_cuda) in zip(ple_ref.named_parameters(), ple_cuda.named_parameters(), strict=True):
+        val = torch.randn(p_ref.shape, device='cuda', dtype=torch.bfloat16, generator=rng) * 0.05
+        p_ref.copy_(val)
+        p_cuda.copy_(val)
+
+    is_decode = mode == 'decode_1'
+    seq_len = 1 if is_decode else (4 if mode == 'short_prefill_4' else 16)
+    input_ids = torch.randint(3, 200, (1, seq_len), device='cuda', dtype=torch.int64, generator=rng)
+    hidden = torch.randn((1, seq_len, 8192), device='cuda', dtype=torch.bfloat16, generator=rng) * 0.2
+
+    tok_init = torch.randint(3, 200, (4, 2), device='cuda', dtype=torch.int64, generator=rng)
+    conv_init = torch.randn((4, 9, 8192), device='cuda', dtype=torch.bfloat16, generator=rng) * 0.1
+
+    def _make_ctx(tok_buf, conv_buf):
+        caches = SimpleNamespace(layer=lambda name, layer_idx: tok_buf if name == PLE_TOKEN_STATE else conv_buf)
+        return SimpleNamespace(
+            is_decoding=is_decode,
+            q_start_loc=torch.tensor([0], device='cuda', dtype=torch.int32),
+            q_seqlens=torch.tensor([seq_len], device='cuda', dtype=torch.int32),
+            kv_seqlens=torch.tensor([seq_len + (10 if is_decode else 0)], device='cuda', dtype=torch.int32),
+            state_offsets=torch.tensor([1], device='cuda', dtype=torch.int64),
+            ssm_state_meta=SSMStateMetadata(
+                state_ids=torch.tensor([[1, 2]], device='cuda', dtype=torch.int64),
+                input_state_ids=torch.tensor([1], device='cuda', dtype=torch.int64),
+                output_state_ids=torch.tensor([[2]], device='cuda', dtype=torch.int64),
+            ),
+            ssm_prefill_meta=None,
+            named_state_caches=caches,
+        )
+
+    tok_ref, conv_ref = tok_init.clone(), conv_init.clone()
+    tok_cuda, conv_cuda = tok_init.clone(), conv_init.clone()
+
+    out_ref = ple_ref(hidden, input_ids, _make_ctx(tok_ref, conv_ref))
+    out_cuda = ple_cuda(hidden, input_ids, _make_ctx(tok_cuda, conv_cuda))
+
+    torch.testing.assert_close(out_cuda, out_ref, rtol=3e-2, atol=3e-2)
+    assert torch.equal(tok_cuda[2], tok_ref[2])
+    torch.testing.assert_close(conv_cuda[2], conv_ref[2], rtol=2e-2, atol=2e-2)
+    ple_cuda.release_resources()
+
+
+@pytest.mark.parametrize('mode', ['dense_prefill', 'sparse_prefill', 'sparse_decode'])
+@torch.inference_mode()
+def test_qsa_attention_buildspec_parity(monkeypatch, mode):
+    rng = torch.Generator(device='cuda').manual_seed(108)
+    cfg = SimpleNamespace(
+        hidden_size=2048,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        rms_norm_eps=1e-6,
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        indexer_head_dim=128,
+        indexer_compress_ratio=4,
+        indexer_budget=2048,
+        rope_parameters={'partial_rotary_factor': 0.25},
+        max_position_embeddings=4096,
+    )
+    mgr = StepContextManager()
+    with step_ctx_manager(mgr):
+        with monkeypatch.context() as mp:
+            mp.setattr('lmdeploy.pytorch.backends.selector._get_backend', lambda: DefaultOpsBackend)
+            attn_ref = Qwen4Attention(cfg, dtype=torch.bfloat16, device='cuda')
+        with get_device_manager().context(DeviceContext('cuda')):
+            attn_cuda = Qwen4Attention(cfg, dtype=torch.bfloat16, device='cuda')
+
+    for (_, p_ref), (_, p_cuda) in zip(attn_ref.named_parameters(), attn_cuda.named_parameters(), strict=True):
+        val = torch.randn(p_ref.shape, device='cuda', dtype=torch.bfloat16, generator=rng) * 0.02
+        p_ref.copy_(val)
+        p_cuda.copy_(val)
+    attn_cuda.process_weights_after_loading()
+
+    page_size = 64
+    is_sparse = mode != 'dense_prefill'
+    is_decode = mode == 'sparse_decode'
+    history = 2056 if is_sparse else 16
+    q_len = 1 if is_decode else 12
+    total_len = history + q_len
+    num_pages = (total_len + page_size - 1) // page_size + 2
+
+    k_cache_init = torch.randint(0, 256, (num_pages, page_size, 2, 144), device='cuda', dtype=torch.uint8,
+                                 generator=rng)
+    # Use clean finite scales in the scale bytes (last 16 bytes of each 144-byte row).
+    scale_byte = torch.tensor(0.25, dtype=torch.float8_e4m3fn).view(torch.uint8).item()
+    k_cache_init[..., 128:] = scale_byte
+    v_cache_init = torch.randint(0, 256, (num_pages, page_size, 2, 144), device='cuda', dtype=torch.uint8,
+                                 generator=rng)
+    v_cache_init[..., 128:] = scale_byte
+    idx_cache_init = (torch.randn((num_pages, page_size // 4, 128), device='cuda', generator=rng) * 0.25).to(
+        torch.float8_e4m3fn)
+    pending_init = torch.randn((num_pages, 1, 3 * 128 + 64), device='cuda', dtype=torch.bfloat16, generator=rng) * 0.1
+
+    block_table = torch.arange(1, num_pages, device='cuda', dtype=torch.int32).unsqueeze(0)
+    positions = torch.arange(history, total_len, device='cuda', dtype=torch.int32)
+    slots = block_table[0, positions // page_size] * page_size + positions % page_size
+    metadata = Qwen4AttentionMetadata(
+        positions=positions,
+        slots=slots,
+        token_to_request=torch.zeros((q_len,), device='cuda', dtype=torch.int32),
+        query_starts=torch.tensor([0, q_len], device='cuda', dtype=torch.int32),
+        block_table=block_table,
+        max_kv_len=total_len,
+        max_query_len=q_len,
+        is_decoding=is_decode,
+        visible_groups=(positions + 1) // 4,
+    )
+
+    hidden = torch.randn((1, q_len, 2048), device='cuda', dtype=torch.bfloat16, generator=rng) * 0.2
+    angles = torch.randn((q_len, 64), device='cuda', dtype=torch.bfloat16, generator=rng)
+    rotary_pos_emb = (angles.cos(), angles.sin())
+
+    def _run(attn, caches):
+        cache_view = SimpleNamespace(row=lambda name, row_idx: caches[name])
+        for i, name in enumerate(QSA_CACHE_NAMES):
+            attn._cache_rows[name] = i
+        ctx = SimpleNamespace(is_dummy=False, block_caches=cache_view)
+        with step_ctx_manager(mgr), mgr.context(ctx):
+            return attn(hidden, rotary_pos_emb, metadata)
+
+    caches_ref = {
+        QSA_CACHE_NAMES[0]: k_cache_init.clone(),
+        QSA_CACHE_NAMES[1]: v_cache_init.clone(),
+        QSA_CACHE_NAMES[2]: idx_cache_init.clone(),
+        QSA_CACHE_NAMES[3]: pending_init.clone(),
+    }
+    caches_cuda = {
+        QSA_CACHE_NAMES[0]: k_cache_init.clone(),
+        QSA_CACHE_NAMES[1]: v_cache_init.clone(),
+        QSA_CACHE_NAMES[2]: idx_cache_init.clone(),
+        QSA_CACHE_NAMES[3]: pending_init.clone(),
+    }
+
+    out_ref = _run(attn_ref, caches_ref)
+    out_cuda = _run(attn_cuda, caches_cuda)
+
+    # Compare outputs; NVFP4+FP8 sparse attention tolerates small BF16 accumulation drift.
+    torch.testing.assert_close(out_cuda, out_ref, rtol=5e-2, atol=5e-2)
+    attn_cuda.release_resources()
+
+
+def _tiny_qwen4_config(fp8: bool):
+    config = PretrainedConfig(model_type='qwen4_moe', architectures=['Qwen4MoeForConditionalGeneration'],
+                              tie_word_embeddings=False)
+    config.text_config = PretrainedConfig(
+        model_type='qwen4_moe_text',
+        dtype='bfloat16',
+        hidden_size=256,
+        hidden_act='silu',
+        num_hidden_layers=2,
+        layer_types=['linear_attention', 'full_attention'],
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+        mamba_ssm_dtype='float32',
+        output_gate_type='sigmoid',
+        rms_norm_eps=1e-6,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        indexer_budget=2048,
+        indexer_compress_ratio=4,
+        indexer_head_dim=128,
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        partial_rotary_factor=0.25,
+        max_position_embeddings=512,
+        num_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=128,
+        shared_expert_intermediate_size=128,
+        hc_count=4,
+        hc_lowrank=32,
+        vocab_size=256,
+        bos_token_id=2,
+        eos_token_id=2,
+        pad_token_id=None,
+        ple_layer_ids=[1],
+        ngram_size=3,
+        ple_embed_dim=128,
+        ngram_vocab_size_base=64,
+        heads_per_ngram=2,
+        ple_conv_kernel_size=4,
+        split_ngram_parts=2,
+        make_ngram_vocab_size_divisible_by=4,
+    )
+    if fp8:
+        config.quantization_config = dict(quant_method='fp8', activation_scheme='dynamic', weight_block_size=[128, 128])
+    return config
+
+
+@pytest.mark.parametrize('fp8', [False, True])
+@torch.inference_mode()
+def test_qwen4_model_parity_and_sleep_wakeup_reload(monkeypatch, fp8):
+    cfg = _tiny_qwen4_config(fp8)
+    model_config = AutoModelConfigBuilder.build(cfg, device_type='cuda')
+    model_config.dtype = torch.bfloat16
+
+    def _build(use_default: bool):
+        build_ctx = BuildModelContext(
+            language_model_only=True,
+            state_cache_is_indexed=model_config.state_cache_is_indexed,
+            quant_config=QuantizationConfig.from_config(cfg),
+        )
+        if use_default:
+            with monkeypatch.context() as mp:
+                mp.setattr('lmdeploy.pytorch.backends.selector._get_backend', lambda: DefaultOpsBackend)
+                return build_patched_model(model_config, device='cuda', build_model_ctx=build_ctx)
+        with get_device_manager().context(DeviceContext('cuda')):
+            return build_patched_model(model_config, device='cuda', build_model_ctx=build_ctx)
+
+    model_ref = _build(True)
+    model_cuda = _build(False)
+
+    rng = torch.Generator(device='cuda').manual_seed(202 + int(fp8))
+    for (name, p_ref), (_, p_cuda) in zip(model_ref.named_parameters(), model_cuda.named_parameters(), strict=True):
+        if p_ref.dtype == torch.float8_e4m3fn:
+            val = (torch.randn(p_ref.shape, device='cuda', generator=rng) * 0.25).to(torch.float8_e4m3fn)
+        elif p_ref.dtype == torch.float32:
+            val = torch.full(p_ref.shape, 0.05, device='cuda', dtype=torch.float32) if 'scale' in name else (
+                torch.randn(p_ref.shape, device='cuda', dtype=torch.float32, generator=rng) * 0.05)
+        else:
+            val = torch.randn(p_ref.shape, device='cuda', dtype=p_ref.dtype, generator=rng) * 0.02
+        p_ref.copy_(val)
+        p_cuda.copy_(val)
+    for (name, b_ref), (_, b_cuda) in zip(model_ref.named_buffers(), model_cuda.named_buffers(), strict=True):
+        if 'weight_scale' in name:
+            b_ref.fill_(0.05)
+            b_cuda.fill_(0.05)
+
+    # Clear pending weight tracking so process_weights_after_loading runs all backend hooks cleanly.
+    for m in (model_ref, model_cuda):
+        m._pending_weights = {}
+        for mod in m.modules():
+            if isinstance(mod, Qwen4PLE):
+                mod._loaded_weights = (set(dict(mod.named_parameters())) | set(dict(mod.named_buffers()))) - {
+                    'ple_embedding.ngram_embedding.weight'}
+                mod._loaded_shards = set(range(mod.num_shards))
+        process_weights_after_loading(m)
+
+    def _run_model(model, input_ids):
+        seq_len = input_ids.numel()
+        state_specs = build_state_cache_tensor_specs(model_config.states_shapes, model_config.state_cache_specs)
+        state_tensors = ContiguousStateCacheLayout(state_specs).allocate(4, device='cuda').tensor_views
+        state_view = NamedCacheView(state_specs, state_tensors)
+
+        cache_cfg = CacheConfig(max_batches=2, block_size=64, num_cpu_blocks=0, num_gpu_blocks=4)
+        model_config.block_size = cache_cfg.block_size
+        block_plan = build_block_cache_plan(
+            model_config, cache_cfg, 1, request_collector=lambda ctx: collect_block_cache_requests(model, ctx))
+        block_alloc = block_plan.allocate(4, 'cuda')
+        block_view = NamedCacheView(block_plan.tensor_specs, block_alloc.tensor_views)
+        model.model.layers[1].self_attn.bind_step_meta_group(0)
+
+        block_table = torch.tensor([[1]], device='cuda', dtype=torch.int32)
+        positions = torch.arange(seq_len, device='cuda', dtype=torch.int32)
+        slots = block_table[0, positions // 64] * 64 + positions % 64
+        qsa_meta = Qwen4AttentionMetadata(
+            positions=positions,
+            slots=slots,
+            token_to_request=torch.zeros((seq_len,), device='cuda', dtype=torch.int32),
+            query_starts=torch.tensor([0, seq_len], device='cuda', dtype=torch.int32),
+            block_table=block_table,
+            max_kv_len=seq_len,
+            max_query_len=seq_len,
+            is_decoding=False,
+            visible_groups=(positions + 1) // 4,
+        )
+        attn_meta = SimpleNamespace(
+            is_decoding=False,
+            block_offsets=block_table,
+            q_start_loc=torch.tensor([0], device='cuda', dtype=torch.int32),
+            q_seqlens=torch.tensor([seq_len], device='cuda', dtype=torch.int32),
+            kv_seqlens=torch.tensor([seq_len], device='cuda', dtype=torch.int32),
+            kernel_metadata=(qsa_meta,),
+        )
+        ctx = StepContext(
+            input_ids=input_ids,
+            model_config=model_config,
+            cache_config=cache_cfg,
+            block_offsets=block_table,
+            position_ids=positions.long().unsqueeze(0),
+            attention_mask=None,
+            q_seqlens=attn_meta.q_seqlens,
+            kv_seqlens=attn_meta.kv_seqlens,
+            q_start_loc=attn_meta.q_start_loc,
+            is_decoding=False,
+            max_q_seqlen=seq_len,
+            max_kv_seqlen=seq_len,
+            sum_kv_seqlen=seq_len,
+            attn_metadata=attn_meta,
+            kv_caches=None,
+            block_caches=block_view,
+            named_state_caches=state_view,
+            state_offsets=torch.tensor([1], device='cuda', dtype=torch.int64),
+            ssm_state_meta=SSMStateMetadata(
+                state_ids=torch.tensor([[1, 2]], device='cuda', dtype=torch.int64),
+                input_state_ids=torch.tensor([1], device='cuda', dtype=torch.int64),
+                output_state_ids=torch.tensor([[2]], device='cuda', dtype=torch.int64),
+            ),
+            ssm_prefill_meta=SSMPrefillMetadata.from_lengths([seq_len], [0]).to_device('cuda'),
+        )
+        with step_ctx_manager(model.ctx_mgr), model.ctx_mgr.context(ctx):
+            hidden = model(input_ids, ctx.position_ids, attn_meta)
+            return model.get_logits(hidden)
+
+    input_ids = torch.tensor([[5, 11, 23, 42, 7, 19]], device='cuda', dtype=torch.int64)
+    logits_ref = _run_model(model_ref, input_ids)
+    logits_cuda = _run_model(model_cuda, input_ids)
+    assert torch.isfinite(logits_cuda).all()
+    torch.testing.assert_close(logits_cuda, logits_ref, rtol=8e-2, atol=8e-2)
+
+    # Sleep -> release resources -> wakeup survival check.
+    model_cuda.to('cpu')
+    model_cuda.reset_cudagraph()
+    model_cuda.to('cuda')
+    logits_wakeup = _run_model(model_cuda, input_ids)
+    torch.testing.assert_close(logits_wakeup, logits_cuda, rtol=1e-2, atol=1e-2)
+
+    # In-place weight mutation check (non-aliased internal caches must refresh, not serve stale weights).
+    for m in (model_ref, model_cuda):
+        m.model.layers[0].attn_hyper_connection.input_mix_weight_down.weight.mul_(2.0)
+        m.model.layers[0].linear_attn.in_proj_qkv.weight.mul_(1.5)
+        m.model.layers[1].self_attn.q_proj.weight.mul_(1.5)
+        m.model.layers[0].mlp.gate.weight.mul_(1.5)
+
+    logits_ref_mut = _run_model(model_ref, input_ids)
+    logits_cuda_mut = _run_model(model_cuda, input_ids)
+    assert not torch.equal(logits_cuda_mut, logits_cuda)
+    torch.testing.assert_close(logits_cuda_mut, logits_ref_mut, rtol=8e-2, atol=8e-2)
