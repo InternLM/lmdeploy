@@ -580,8 +580,13 @@ class KVLoadCoordinator:
         """
         seq = record.seq
         swa = self._bounded_swa_config()
-        if self.state_manager is not None or swa is not None:
-            # A completed load supersedes any tentative local recompute range.
+        if self.state_manager is not None:
+            # The load replaces the fresh range, but allocation resumes at the
+            # trie cursor. Keep the mappings for private blocks before it so
+            # checkpoint snapshots still refer to the trie-owned prefix.
+            seq.prefix_cache.recompute_overlap.clear_fresh_block_range()
+        elif swa is not None:
+            # A completed bounded-SWA load supersedes any tentative local recompute range.
             seq.prefix_cache.recompute_overlap.clear_tracking()
         # Limit trie publication to the successfully loaded prefix. The request
         # may already own preallocated blocks after remote_step.

@@ -640,8 +640,11 @@ class FusedLogitsProcessor:
 
     @torch.inference_mode()
     def filter_logits(self, logits: torch.Tensor):
-        """Apply sampling filters in vocabulary order without modifying
-        logits."""
+        """Apply sampling filters in vocabulary order without modifying logits.
+
+        Speculative verification needs the same target distribution as AR, but its backend consumes logits rather than
+        sampled token IDs.
+        """
         inputs = self.sampling_inputs
         if inputs.is_unfiltered():
             return logits

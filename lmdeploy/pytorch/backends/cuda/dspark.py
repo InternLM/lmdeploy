@@ -280,6 +280,21 @@ class CudaDSparkOpsImpl(DefaultDSparkOpsImpl):
             return fused_add_argmax_vocab_triton(local_base, local_bias, vocab_start, valid_local_v)
         return super().fused_add_argmax_vocab_i64(local_base, local_bias, vocab_start, valid_local_v)
 
+    def sharded_row_max(
+        self,
+        base: torch.Tensor,
+        bias: torch.Tensor,
+        out: torch.Tensor,
+        valid: int,
+    ) -> torch.Tensor:
+        """Compute per-row FP32 max of sharded Markov logits with Triton on
+        CUDA."""
+        if base.is_cuda and bias.is_cuda and out.is_cuda and triton is not None:
+            from lmdeploy.pytorch.kernels.cuda.dspark_sampling import sharded_row_max
+
+            return sharded_row_max(base, bias, out, valid)
+        return super().sharded_row_max(base, bias, out, valid)
+
     def sharded_gumbel_draw(
         self,
         base: torch.Tensor,
@@ -297,19 +312,20 @@ class CudaDSparkOpsImpl(DefaultDSparkOpsImpl):
         valid: int,
         shard: int,
         steps: int,
+        row_max: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run fused Triton Gumbel-max sampling on sharded Markov draft
         logits."""
-        if triton is not None:
+        if base.is_cuda and triton is not None:
             from lmdeploy.pytorch.kernels.cuda.dspark_sampling import sharded_gumbel_draw
 
             return sharded_gumbel_draw(
                 base, bias, temp, greedy, packed, z, maximum, mass,
-                seed, counter, step, start, valid, shard, steps,
+                seed, counter, step, start, valid, shard, steps, row_max=row_max,
             )
         return super().sharded_gumbel_draw(
             base, bias, temp, greedy, packed, z, maximum, mass,
-            seed, counter, step, start, valid, shard, steps,
+            seed, counter, step, start, valid, shard, steps, row_max=row_max,
         )
 
     def sharded_normalize(
@@ -323,7 +339,7 @@ class CudaDSparkOpsImpl(DefaultDSparkOpsImpl):
     ) -> None:
         """Normalize sharded draft probabilities in place with Triton on
         CUDA."""
-        if triton is not None:
+        if z.is_cuda and triton is not None:
             from lmdeploy.pytorch.kernels.cuda.dspark_sampling import sharded_normalize
 
             sharded_normalize(z, maximum, mass, shard, valid, total_rows)

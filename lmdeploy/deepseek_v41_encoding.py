@@ -418,6 +418,8 @@ def merge_tool_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if (merged and merged[-1].get('role') == 'user' and 'content_blocks' in merged[-1]
                     and merged[-1].get('task') is None):
                 merged[-1]['content_blocks'].extend(content_blocks)
+                if msg.get('task') is not None:
+                    merged[-1]['task'] = msg['task']
             else:
                 new_msg = msg
                 new_msg['content_blocks'] = content_blocks
@@ -791,6 +793,7 @@ def render_message(
     thinking_mode: str,
     drop_thinking: bool = True,
     reasoning_effort: str | int | None = None,
+    task: str | None = None,
 ) -> _Prompt:
     """Render a single message at the given index into its V4.1 encoded string
     form."""
@@ -932,9 +935,10 @@ def render_message(
     if index + 1 < len(messages) and messages[index + 1].get('role') not in ['assistant', 'latest_reminder']:
         return prompt
 
-    task = messages[index].get('task')
+    task = task if task is not None else messages[index].get('task')
     if task is not None:
-        assert task in VALID_TASKS, f"Invalid task: '{task}'. Valid tasks are: {list(VALID_TASKS)}"
+        if task not in VALID_TASKS or role != 'user':
+            raise ValueError('A DeepSeek quick instruction requires a supported task on the final user turn')
         task_sp_token = DS_TASK_SP_TOKENS[task]
 
         if task != 'action':
@@ -980,6 +984,33 @@ def _drop_thinking_messages(messages: list[dict[str, Any]]) -> list[dict[str, An
     return result
 
 
+def _resolve_task_target_index(messages: list[dict[str, Any]], task: str) -> int:
+    """Validate an explicit quick-instruction task and return its target user
+    message index."""
+    if task not in VALID_TASKS or not messages:
+        raise ValueError('A DeepSeek quick instruction requires a supported task on the final user turn')
+    target_idx = len(messages) - 1
+    last = messages[target_idx]
+    if last.get('role') == 'assistant' and not last.get('tool_calls'):
+        wo_eos = last['prefix'] if 'prefix' in last else last.get('wo_eos', False)
+        if wo_eos and target_idx > 0:
+            target_idx -= 1
+    if messages[target_idx].get('role') != 'user':
+        raise ValueError('A DeepSeek quick instruction requires a supported task on the final user turn')
+    return target_idx
+
+
+def _apply_tail_task(messages: list[dict[str, Any]], task: str | None) -> list[dict[str, Any]]:
+    """Return a shallow copy of ``messages`` with ``task`` attached to the
+    final user turn."""
+    if task is None:
+        return messages
+    target_idx = _resolve_task_target_index(messages, task)
+    updated = list(messages)
+    updated[target_idx] = {**updated[target_idx], 'task': task}
+    return updated
+
+
 def _encode_messages_text(
     messages: list[dict[str, Any]],
     thinking_mode: str,
@@ -987,11 +1018,12 @@ def _encode_messages_text(
     drop_thinking: bool = True,
     add_default_bos_token: bool = True,
     reasoning_effort: str | int | None = None,
+    task: str | None = None,
 ) -> _Prompt:
     """Encode preprocessed (text-only) messages into the V4.1 prompt format."""
     context = context if context else []
 
-    full_messages = context + messages
+    full_messages = _apply_tail_task(context + messages, task)
 
     prompt = _special(bos_token if add_default_bos_token and len(context) == 0 else '')
 
@@ -1028,15 +1060,19 @@ def encode_messages(
     add_default_bos_token: bool = True,
     reasoning_effort: str | int | None = None,
     return_multi_modal_data: bool = False,
+    task: str | None = None,
 ) -> Any:
     """Encode text or multimodal messages into the DeepSeek-V4.1 prompt format.
 
     Text-only calls return a ``str`` subclass carrying template control-token spans for :func:`tokenize_prompt`. When
     ``return_multi_modal_data`` is true, the result is ``(prompt, media_data)``.
     """
-    # Validate before merging can discard message-level textual fields.
-    for msg in (context or []) + messages:
+    # Validate before merging can discard message-level textual fields or collapse tool turns into user turns.
+    raw_full = (context or []) + messages
+    for msg in raw_full:
         _validate_no_image_sp_tokens(msg)
+    if task is not None:
+        _resolve_task_target_index(raw_full, task)
 
     # Collect images only after tool results are in their final prompt order.
     context = merge_tool_messages(context or [])
@@ -1051,6 +1087,7 @@ def encode_messages(
         drop_thinking=drop_thinking,
         add_default_bos_token=add_default_bos_token,
         reasoning_effort=reasoning_effort,
+        task=task,
     )
     if return_multi_modal_data:
         return prompt, {'images': images}

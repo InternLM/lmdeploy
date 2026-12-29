@@ -31,6 +31,7 @@ from lmdeploy.serve.openai.protocol import (
 )
 from lmdeploy.utils import FlattenedTensorBucket
 from tests.pytorch.engine.test_model_agent import TestModelAgentWakeup as _Wakeup
+from tests.pytorch.models.test_deepseek_v41_engram import _can_cuda_host_register_uva
 from tests.pytorch.paging.test_v41_hot_swa_trie import _scheduler, _seed
 
 
@@ -241,6 +242,8 @@ def _agent():
     agent, *_ = _Wakeup._make_level2_agent((256, 128))
     agent.all_context = nullcontext
     agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+    agent.backend_config = SimpleNamespace(eager_mode=False)
+    agent.state = SimpleNamespace(is_sleeping=True)
     agent.kv_connector = None
     agent.dist_config = SimpleNamespace(dp=1, world_size=1)
     agent.dist_ctx = SimpleNamespace(rank=0, tp_group=SimpleNamespace(rank=0))
@@ -454,7 +457,7 @@ def _distributed_checks(rank, rendezvous):
         eng.on_release()
         assert not handle.is_alive
 
-        if torch.cuda.device_count() >= 2:
+        if torch.cuda.device_count() >= 2 and _can_cuda_host_register_uva():
             # Exercise real per-device registrations and GPU reads of the same host allocation.
             torch.cuda.set_device(rank)
             eng = _engram()
@@ -613,7 +616,7 @@ def test_single_rank_online_cpu_registration_and_lifetime(monkeypatch):
     monkeypatch.setenv('LMDEPLOY_ENGRAM_CPU_UVA', '1')
     eng = _engram()
     before = set(engram_loader._PERSISTENT_CPU_SHM_CACHE)
-    if torch.cuda.is_available():
+    if _can_cuda_host_register_uva():
         eng.store.device = torch.device('cuda', torch.cuda.current_device())
     else:
         # Emulate registered views while still allocating and releasing a real mapping.

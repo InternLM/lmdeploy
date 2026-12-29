@@ -14,7 +14,10 @@ from lmdeploy.pytorch.backends.indexer import V4IndexerOutput
 from lmdeploy.pytorch.kernels.cuda import v4_pack_window as pack
 from lmdeploy.pytorch.kernels.cuda import v4_sparse_indices as sparse
 
+_HAS_CUDA_FP8 = torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 9)
+_HAS_SM90 = torch.cuda.is_available() and torch.cuda.get_device_capability() >= (9, 0)
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+cuda_sm90 = pytest.mark.skipif(not _HAS_SM90, reason='CUDA SM90+ required for FlashMLA FP8 / Hopper kernels')
 
 
 _KERNEL_DEVICES = ['cuda'] if torch.cuda.is_available() else ['cpu']
@@ -26,6 +29,8 @@ def kernel_device(request):
     interpreter."""
     if request.param == 'cpu':
         request.getfixturevalue('cpu_interpreter')
+    elif not _HAS_CUDA_FP8:
+        pytest.skip('Triton fp8e4nv requires SM89+')
     return request.param
 
 
@@ -60,6 +65,8 @@ def _page_bytes(cache):
 @pytest.mark.parametrize('with_floor', [False, True])
 def test_pack_and_index_ragged_swa(kernel_device, with_floor):
     device = kernel_device
+    if device == 'cuda' and not _HAS_CUDA_FP8:
+        pytest.skip('CUDA SM89+ required for Triton fp8e4nv kernels')
     starts = [0, 151, 259, 17]
     queries = [7, 68, 4, 2]
     slots = [2, 0, 1, -1]
@@ -356,7 +363,7 @@ def test_paged_vs_flatten_selected_keys_cpu(cpu_interpreter, monkeypatch, ratio,
         assert torch.nn.functional.cosine_similarity(got, ref, dim=-1).min() > 0.995
 
 
-@cuda
+@cuda_sm90
 @pytest.mark.parametrize('ratio', [1, 2])
 @pytest.mark.parametrize('heads', [8, 64])
 @pytest.mark.parametrize('with_floor', [False, True])
@@ -418,7 +425,7 @@ def test_paged_prefill_vs_flatten_cuda(monkeypatch, ratio, heads, with_floor):
     assert torch.nn.functional.cosine_similarity(got, ref, dim=-1).min() > 0.995
 
 
-@cuda
+@cuda_sm90
 def test_paged_prefill_static_replay_cuda(monkeypatch):
     """A captured r1-only graph must rebuild SWA offsets, lengths and physical
     indices."""
@@ -463,7 +470,7 @@ def test_paged_prefill_static_replay_cuda(monkeypatch):
         assert static.prefill_swa.swa_cu[1] == 3 + 130 - first_floor
 
 
-@cuda
+@cuda_sm90
 @pytest.mark.parametrize('ratio', [1, 2])
 def test_cross_layer_index_gather_cuda(monkeypatch, ratio):
     from lmdeploy.pytorch.backends import get_backend

@@ -3,13 +3,14 @@
 protocol."""
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
 from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig
 from lmdeploy.pytorch.configurations.deepseek_v41 import update_cache_config
 from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync
-from lmdeploy.pytorch.messages import SequenceMeta
+from lmdeploy.pytorch.messages import SequenceMeta, UpdateTokenMode
 from lmdeploy.pytorch.paging.block_trie.hot_swa import HotSWAIndex, bounded_store_step, max_hit_tokens, requires_exact
 from lmdeploy.pytorch.paging.block_trie.node import Node
 from lmdeploy.pytorch.paging.prefill_scheduler import _TentativePrefixMatch
@@ -63,8 +64,8 @@ def test_ttl_lru_pins():
     assert len(index.free) == 2 and not index.entries
 
 
-def _scheduler(policy=HOT, mode='compact', slots=4):
-    cfg = CacheConfig(max_batches=2, block_size=64, num_cpu_blocks=0, num_gpu_blocks=32,
+def _scheduler(policy=HOT, mode='compact', slots=4, num_gpu_blocks=32):
+    cfg = CacheConfig(max_batches=2, block_size=64, num_cpu_blocks=0, num_gpu_blocks=num_gpu_blocks,
                       states_shapes=[((144, 584), torch.float8_e4m3fn)], num_state_caches=4,
                       enable_prefix_caching=True, swa_recovery_policy=policy,
                       encoder_swa_bounded_replay=mode, hot_swa_pool_slots=slots)
@@ -293,3 +294,129 @@ def test_resume_bounded_swa_below_alignment_clamps_to_zero():
     )
     assert bounded_store_step(seq, sub_aligned_cfg, 64) == 0
     assert bounded_store_step(seq, sub_aligned_cfg, 192) == 128
+
+
+def test_approx_replay_truncates_cached_r3_at_compute_start(monkeypatch):
+    """Under approximate replay, cached R3 rows stop at compute_start so
+    recomputed tokens [compute_start, accepted_step) are never duplicated."""
+    monkeypatch.setenv('LMDEPLOY_V41_ALLOW_APPROX_REPLAY_IN_EXACT', '1')
+    scheduler = _scheduler(policy=HOT, mode='compact', slots=4)
+    assert scheduler.cache_config.swa_allow_approx_in_exact
+
+    def make_r3(start: int, end: int) -> np.ndarray:
+        pos = np.arange(start, end, dtype=np.int32)
+        return np.broadcast_to(pos[:, None, None], (end - start, 2, 2)).copy()
+
+    # 1. Seed a 256-token KV prefix with position-tagged R3 rows, without Hot SWA.
+    seq1 = scheduler.add_session(1).add_sequence(list(range(256)))
+    seq1.sampling_param.return_routed_experts = True
+    scheduler.block_manager.allocate(seq1)
+    seq1.append_routed_experts(make_r3(0, 256))
+    seq1.set_step(256)
+    scheduler.block_trie.allocate(seq1)
+    scheduler.end_session(1)
+
+    # 2. Request 384 tokens: KV hits 256, Hot SWA misses -> compute_start=128.
+    seq2 = scheduler.add_session(2).add_sequence(list(range(384)))
+    seq2.sampling_param.return_routed_experts = True
+    scheduler.block_trie.match(seq2)
+    assert seq2.num_blocks == 4
+    assert seq2.prefix_cache.trie_cursor.prefix_len == 256
+    assert seq2.prefix_cache.swa_write_floor == 256
+    assert seq2.prefix_cache.swa_kv_floor == 128
+    assert seq2.num_history_ids == 128
+    assert seq2.num_token_ids == 256
+    assert np.array_equal(seq2.all_routed_experts.get_real(), make_r3(0, 128))
+
+    # Forward computes [128, 384) and emits the first generated token.
+    scheduler.block_manager.allocate(seq2)
+    seq2.update_token_ids([384], mode=UpdateTokenMode.PREFILL, routed_experts=make_r3(128, 384))
+    assert np.array_equal(seq2.all_routed_experts.get_real(), make_r3(0, 384))
+    assert np.array_equal(seq2.routed_experts, make_r3(0, 384))
+
+    # Commit the newly computed [256, 384) blocks and publish Hot SWA at 384.
+    scheduler.block_trie.allocate(seq2)
+    node_384 = seq2.prefix_cache.trie_cursor
+    assert node_384.prefix_len == 384
+    hot = scheduler.hot_swa
+    hot.index.publish(hot.index.reserve(node_384))
+    scheduler.end_session(2)
+
+    # 3. Subsequent prefix hit on 0..383 (Hot SWA hit) must replay exact positions 0..383.
+    seq3 = scheduler.add_session(3).add_sequence(list(range(512)))
+    seq3.sampling_param.return_routed_experts = True
+    scheduler.block_trie.match(seq3)
+    assert seq3.num_blocks == 6
+    assert seq3.num_history_ids == 384
+    assert np.array_equal(seq3.all_routed_experts.get_real(), make_r3(0, 384))
+    seq3.update_token_ids([512], mode=UpdateTokenMode.PREFILL, routed_experts=make_r3(384, 512))
+    assert np.array_equal(seq3.routed_experts, make_r3(0, 512))
+    scheduler.end_session(3)
+
+    # 4. Subsequent Hot SWA miss (KV hit 384, compute_start=256) also stays position-aligned.
+    hot.index.discard(node_384)
+    seq4 = scheduler.add_session(4).add_sequence(list(range(512)))
+    seq4.sampling_param.return_routed_experts = True
+    scheduler.block_trie.match(seq4)
+    assert seq4.num_blocks == 6
+    assert seq4.num_history_ids == 256
+    assert np.array_equal(seq4.all_routed_experts.get_real(), make_r3(0, 256))
+    seq4.update_token_ids([512], mode=UpdateTokenMode.PREFILL, routed_experts=make_r3(256, 512))
+    assert np.array_equal(seq4.routed_experts, make_r3(0, 512))
+    scheduler.end_session(4)
+
+
+def test_hot_swa_pinned_leaf_preserves_unrelated_prefix_on_unsatisfiable_admission():
+    """Unsatisfiable admission caused by a Hot-SWA-pinned leaf must not evict
+    an unrelated evictable prefix, and must succeed once the pin releases."""
+    scheduler = _scheduler(policy=HOT, mode='compact', slots=4, num_gpu_blocks=10)
+    trie = scheduler.block_trie
+    hot = scheduler.hot_swa
+
+    # Prefix A: 4 blocks (256 tokens), Hot-SWA-pinned at leaf node_a.
+    seq_a = scheduler.add_session(1).add_sequence([1000 + i for i in range(256)])
+    scheduler.block_manager.allocate(seq_a)
+    trie.allocate(seq_a)
+    ids_a = seq_a.logical_blocks.get_real_blocks().copy()
+    node_a = seq_a.prefix_cache.trie_cursor
+    slot_a = hot.index.reserve(node_a)
+    hot.index.publish(slot_a)
+    assert hot.index.lookup(node_a, pin=True) == slot_a
+    assert hot.index.is_pinned(node_a)
+    scheduler.end_session(1)
+
+    # Prefix B: unrelated 4 blocks (256 tokens), completely unpinned and evictable.
+    seq_b = scheduler.add_session(2).add_sequence([2000 + i for i in range(256)])
+    scheduler.block_manager.allocate(seq_b)
+    trie.allocate(seq_b)
+    ids_b = seq_b.logical_blocks.get_real_blocks().copy()
+    node_b = seq_b.prefix_cache.trie_cursor
+    scheduler.end_session(2)
+
+    assert scheduler.block_manager.get_num_free_gpu_blocks() == 2
+    assert trie.can_evict(4, {})
+    assert not trie.can_evict(5, {})
+
+    # Incoming request needs 7 blocks (missing 5 > 4 evictable while node_a is pinned).
+    seq_c = scheduler.add_session(3).add_sequence([3000 + i for i in range(448)])
+    assert scheduler.block_manager.num_required_blocks(seq_c) == 7
+    assert not scheduler.eviction_helper.try_make_capacity_for(
+        seq_c, [], 0, require_runtime_state=False, require_all_blocks=True
+    )
+
+    # Unrelated evictable prefix B must remain completely intact (0 blocks evicted).
+    assert scheduler.block_manager.get_num_free_gpu_blocks() == 2
+    assert node_b.is_attached() and node_b in trie._kv_lifecycle.leaves
+    assert (trie.allocator.get_ref_count(ids_b) == 1).all()
+    assert (trie.allocator.get_ref_count(ids_a) == 1).all()
+    assert trie._kv_evicted_blocks == 0
+
+    # Once the Hot SWA pin releases, feasibility flips True and admission succeeds.
+    hot.index.unpin(slot_a)
+    assert not hot.index.is_pinned(node_a)
+    assert trie.can_evict(5, {})
+    assert scheduler.eviction_helper.try_make_capacity_for(
+        seq_c, [], 0, require_runtime_state=False, require_all_blocks=True
+    )
+    assert scheduler.block_manager.get_num_free_gpu_blocks() >= 7
+    scheduler.end_session(3)

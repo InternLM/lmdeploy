@@ -43,6 +43,10 @@ ALWAYS = 'always_bounded_replay'
 OWNERS = (V41_COMPRESSED_KV_R2_CACHE_NAME, V41_INDEX_KV_R2_CACHE_NAME,
           V41_COMPRESSED_KV_R1_CACHE_NAME, V41_INDEX_KV_R1_CACHE_NAME)
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+sm90 = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
+    reason='CUDA SM90+ required for DeepSeek-V4.1 FlashMLA/FP8 model forward',
+)
 
 
 def _cache(policy=HOT, *, apc=True, role='kv_both', path=None, blocks=32):
@@ -624,7 +628,7 @@ def test_registration_and_multirow_owner_transfer(local_store_config, monkeypatc
         assert fingerprints[0] and fingerprints[0] == fingerprints[1] != fingerprints[2]
 
 
-@cuda
+@sm90
 @torch.inference_mode()
 def test_two_worker_owner_only_replay_with_engram(local_store_config, tmp_path, monkeypatch):
     """Two DP-local TP1 workers.

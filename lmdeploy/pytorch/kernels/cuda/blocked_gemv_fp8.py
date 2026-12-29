@@ -499,7 +499,7 @@ def is_fp8_b32_gemv_enabled() -> bool:
     raw = os.environ.get(_ENV_ENABLE)
     if raw is not None:
         return raw.strip().lower() not in _FALSE_VALUES
-    return bool(getattr(envs, 'v41_fp8_b32_gemv', True))
+    return envs.v41_fp8_b32_gemv
 
 
 def _load_extension(device: torch.device | str | int | None = None, *, allow_build: bool = True) -> ModuleType | None:

@@ -112,11 +112,62 @@ def _unpadded_mla_env_mode() -> str:
 
 @dataclass
 class V41IndexScoreMeta(_V4IndexScoreMeta):
-    """Per-ratio index-score metadata with optional cached chunk schedules."""
+    """Per-ratio index-score metadata with optional cached chunk schedules.
+
+    On prefill, ``_block_offsets`` stays ``None`` and ``seq_block_offsets`` +
+    ``token_seq`` defer expanding the ``[num_tokens, max_blocks]`` page table
+    until a paged-MQA or Triton fallback actually needs it.
+    """
 
     entries_per_block: int = 0
     chunk_schedule_metadata: list | None = None
     chunk_size: int | None = None
+    seq_block_offsets: torch.Tensor | None = None
+    token_seq: torch.Tensor | None = None
+    _block_offsets: torch.Tensor | None = field(default=None, init=False, repr=False)
+
+    @property
+    def num_block_cols(self) -> int:
+        """Return page-table block column count without triggering lazy
+        expansion."""
+        if self._block_offsets is not None:
+            return int(self._block_offsets.size(1))
+        if self.seq_block_offsets is not None:
+            return int(self.seq_block_offsets.size(1))
+        return 0
+
+    def resolve_block_offsets(self) -> torch.Tensor | None:
+        """Materialize and cache the per-row int32 contiguous page table on
+        demand."""
+        if self._block_offsets is None and self.seq_block_offsets is not None and self.token_seq is not None:
+            if self.token_seq.numel() > 0:
+                expanded = self.seq_block_offsets.index_select(0, self.token_seq)
+            else:
+                expanded = self.seq_block_offsets.new_empty((0, self.seq_block_offsets.size(1)))
+            if expanded.dtype != torch.int32:
+                expanded = expanded.to(torch.int32)
+            if not expanded.is_contiguous():
+                expanded = expanded.contiguous()
+            self._block_offsets = expanded
+        return self._block_offsets
+
+    @property
+    def block_offsets(self) -> torch.Tensor | None:
+        return self.resolve_block_offsets()
+
+    @block_offsets.setter
+    def block_offsets(self, value: torch.Tensor | None) -> None:
+        if isinstance(value, property):
+            value = None
+        self._block_offsets = value
+
+    def __repr__(self) -> str:
+        return (
+            f'V41IndexScoreMeta(max_k_seqlen={self.max_k_seqlen!r}, '
+            f'entries_per_block={self.entries_per_block!r}, '
+            f'num_block_cols={self.num_block_cols!r}, '
+            f'materialized={self._block_offsets is not None})'
+        )
 
 
 @dataclass
@@ -474,14 +525,23 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
         meta: V41AttentionMetadata,
         ratio: int,
         topk_seqlens: torch.Tensor,
-        page_table: torch.Tensor,
+        page_table: torch.Tensor | None,
+        *,
+        seq_block_offsets: torch.Tensor | None = None,
+        token_seq: torch.Tensor | None = None,
     ) -> V41IndexScoreMeta:
         """Build int32 page-table and sequence metadata for sparse indexer
         scoring."""
-        if page_table.dtype != torch.int32:
-            page_table = page_table.to(torch.int32)
-        if not page_table.is_contiguous():
-            page_table = page_table.contiguous()
+        if page_table is not None:
+            if page_table.dtype != torch.int32:
+                page_table = page_table.to(torch.int32)
+            if not page_table.is_contiguous():
+                page_table = page_table.contiguous()
+        if seq_block_offsets is not None:
+            if seq_block_offsets.dtype != torch.int32:
+                seq_block_offsets = seq_block_offsets.to(torch.int32)
+            if not seq_block_offsets.is_contiguous():
+                seq_block_offsets = seq_block_offsets.contiguous()
 
         entries_per_block = meta.block_size // ratio
         topk_seqlens = topk_seqlens.to(torch.int32)
@@ -490,7 +550,12 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
         # discards using the true ``topk_seqlens``.
         context_lens = topk_seqlens.clamp_min(1).unsqueeze(-1)
         n_rows = topk_seqlens.numel()
-        max_blocks = page_table.size(1)
+        if page_table is not None:
+            max_blocks = page_table.size(1)
+        elif seq_block_offsets is not None:
+            max_blocks = seq_block_offsets.size(1)
+        else:
+            max_blocks = 0
         if max_blocks == 0 or n_rows == 0:
             max_k_seqlen = 0
         else:
@@ -515,6 +580,8 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
             schedule_metadata=schedule_metadata,
             max_k_seqlen=max_k_seqlen,
             entries_per_block=entries_per_block,
+            seq_block_offsets=seq_block_offsets,
+            token_seq=token_seq,
         )
 
     @staticmethod
@@ -771,9 +838,12 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
 
         is_padded = slot < 0
         token_padded = is_padded.index_select(0, token_seq) if token_seq.numel() > 0 else None
-        page_table = (meta.block_offsets.index_select(0, token_seq) if token_seq.numel() > 0
-                      else meta.block_offsets.new_empty((0, meta.block_offsets.size(1))))
-        max_blocks = meta.block_offsets.size(1)
+        seq_page_table = meta.block_offsets
+        if seq_page_table.dtype != torch.int32:
+            seq_page_table = seq_page_table.to(torch.int32)
+        if not seq_page_table.is_contiguous():
+            seq_page_table = seq_page_table.contiguous()
+        max_blocks = seq_page_table.size(1)
 
         for ratio in (1, 2):
             entries_per_block = meta.block_size // ratio
@@ -802,7 +872,7 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
                 row_cl = torch.empty((0, ), dtype=torch.int32, device=device)
 
             ratio_meta.index_score_meta = V41AttentionMetadata._build_index_score_meta(
-                meta, ratio, row_cl, page_table)
+                meta, ratio, row_cl, None, seq_block_offsets=seq_page_table, token_seq=token_seq)
 
         if token_seq.numel() > 0:
             token_slot = slot.index_select(0, token_seq)

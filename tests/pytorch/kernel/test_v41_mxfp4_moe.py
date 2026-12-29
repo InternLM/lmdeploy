@@ -661,10 +661,10 @@ def test_engram_uses_lmdeploy_dist_and_clears_cuda_last_error(monkeypatch):
             last_err_calls.append(1)
             return 0
 
-    if not torch.cuda.is_available():
-        pytest.skip('Requires CUDA')
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip('Requires CUDA SM89+ for UVA registration test')
 
-    for reg_rc, dp_rc, expect_unreg in ((2, 0, 0), (0, 11, 1)):
+    for reg_rc, dp_rc, expect_unreg in ((2, 0, 0), (801, 0, 0), (0, 11, 1)):
         last_err_calls.clear()
         fake = FakeCudart(reg_rc=reg_rc, dp_rc=dp_rc)
         monkeypatch.setattr(engram_loader, '_load_cudart', lambda _f=fake: _f)
@@ -2931,3 +2931,92 @@ def test_graph_bind_mega_moe_token_hint_cpu(tokens):
     assert runner._select_token_hint(2, ctx=ctx) == runner.capacity
     ctx.global_is_decoding = lambda: False
     assert runner._select_token_hint(2, ctx=ctx) == runner.capacity
+
+
+def test_v41_mega_moe_cli_flag_honored_and_constructor_validation_cpu(monkeypatch):
+    """Explicit --moe-backend deepgemm_mega_moe triggers explicit validation
+    instead of silently downgrading."""
+    from lmdeploy.pytorch.backends.cuda.moe import v41_mega_moe_fp4 as mega
+    from lmdeploy.pytorch.nn.moe import v4_fp4 as nn_v4
+
+    monkeypatch.delenv('LMDEPLOY_V41_MOE_BACKEND', raising=False)
+    monkeypatch.setattr(envs, 'v41_moe_backend', 'auto')
+
+    # Constructor and factory reject dp_size < 1 or attn_tp < 1 instead of silently clamping.
+    fake_group = SimpleNamespace(size=lambda: 8, rank=lambda: 0)
+    cfg = mega.V41MegaMoEConfig(5120, 2304, 384, 6, 10.0)
+    with pytest.raises(ValueError, match='dp_size >= 1'):
+        mega.Sm90V41FP4MegaMoE(128, fake_group, cfg, dp_size=0, attn_tp=1, provider=object())
+    with pytest.raises(ValueError, match='attn_tp >= 1'):
+        mega.Sm90V41FP4MegaMoE(128, fake_group, cfg, dp_size=1, attn_tp=0, provider=object())
+    with pytest.raises(ValueError, match='dp_size >= 1'):
+        mega.build_v41_sm90_mega_moe_impl(
+            ep_size=8, ep_group=fake_group, dist_config=SimpleNamespace(dp=0, attn_tp=1),
+            top_k=6, num_experts=384, hidden_dim=5120, ffn_dim=2304, expert_offset=0,
+        )
+    with pytest.raises(ValueError, match='attn_tp >= 1'):
+        mega.build_v41_sm90_mega_moe_impl(
+            ep_size=8, ep_group=fake_group, dist_config=SimpleNamespace(dp=1, attn_tp=-1),
+            top_k=6, num_experts=384, hidden_dim=5120, ffn_dim=2304, expert_offset=0,
+        )
+
+    # Wire EP8 DP8 topology on meta device with build_ctx.moe_backend='deepgemm_mega_moe'.
+    _patch_dist(monkeypatch, dp=8, ep=8, ep_rank=0, attn_tp=1, moe_tp=1)
+    monkeypatch.setattr(mega, '_is_valid_ep_group', lambda grp, ep: grp is not None and ep == 8)
+
+    def _set_build_ctx(*, moe_backend='deepgemm_mega_moe', enable_deterministic=False):
+        bctx = SimpleNamespace(
+            moe_backend=moe_backend,
+            enable_deterministic=enable_deterministic,
+            deep_ep_max_tokens_per_rank=128,
+            max_prefill_token_num=4096,
+            num_spec_tokens=0,
+        )
+        monkeypatch.setattr(nn_v4, 'get_build_model_context', lambda: bctx)
+
+    # 1. Missing deep_gemm_mega provider MUST raise RuntimeError loudly (not fall back to auto/Triton).
+    _set_build_ctx(moe_backend='deepgemm_mega_moe')
+    monkeypatch.setattr(mega, '_is_sm90_device', lambda dev=None: True)
+    monkeypatch.setattr(mega, 'is_v41_mega_moe_available', lambda: False)
+    with pytest.raises(RuntimeError, match='deep_gemm_mega'):
+        nn_v4.FusedMoEV4FP4(5120, 2304, 384, 6, swiglu_limit=10.0, device='meta', enable_v41_mxfp4=True)
+
+    # 2. Non-SM90 GPU with explicit CLI flag MUST raise RuntimeError loudly.
+    monkeypatch.setattr(mega, 'is_v41_mega_moe_available', lambda: True)
+    monkeypatch.setattr(mega, '_is_sm90_device', lambda dev=None: False)
+    with pytest.raises(RuntimeError, match='SM90'):
+        nn_v4.FusedMoEV4FP4(5120, 2304, 384, 6, swiglu_limit=10.0, device='meta', enable_v41_mxfp4=True)
+
+    # 3. Conflicting CLI deepgemm_mega_moe + explicit non-auto env MUST raise ValueError.
+    monkeypatch.setattr(mega, '_is_sm90_device', lambda dev=None: True)
+    monkeypatch.setenv('LMDEPLOY_V41_MOE_BACKEND', 'triton')
+    with pytest.raises(ValueError, match='Conflicting MoE backend'):
+        nn_v4.FusedMoEV4FP4(5120, 2304, 384, 6, swiglu_limit=10.0, device='meta', enable_v41_mxfp4=True)
+    monkeypatch.delenv('LMDEPLOY_V41_MOE_BACKEND', raising=False)
+
+    # 4. Valid provider + SM90 + topology honors --moe-backend deepgemm_mega_moe and builds MegaMoE.
+    sentinel_impl = SimpleNamespace(requires_ep_all_reduce=False)
+    build_calls: list[dict] = []
+
+    def _fake_build_mega(**kw):
+        build_calls.append(kw)
+        return sentinel_impl
+
+    monkeypatch.setattr(mega, 'build_v41_sm90_mega_moe_impl', _fake_build_mega)
+    layer = nn_v4.FusedMoEV4FP4(5120, 2304, 384, 6, swiglu_limit=10.0, device='meta', enable_v41_mxfp4=True)
+    assert layer.impl is sentinel_impl
+    assert len(build_calls) == 1
+
+    # 5. moe_backend='deepgemm_mega_moe' with ep_size=1 raises ValueError loudly.
+    _patch_dist(monkeypatch, dp=1, ep=1, ep_rank=0, attn_tp=1, moe_tp=1)
+    with pytest.raises(ValueError, match='ep_size=1'):
+        nn_v4.FusedMoEV4FP4(5120, 2304, 384, 6, swiglu_limit=10.0, device='meta', enable_v41_mxfp4=True)
+
+    # 6. moe_backend='default' defers to auto and falls back cleanly when provider is unavailable.
+    _patch_dist(monkeypatch, dp=8, ep=8, ep_rank=0, attn_tp=1, moe_tp=1)
+    _set_build_ctx(moe_backend='default')
+    monkeypatch.setattr(mega, 'is_v41_mega_moe_available', lambda: False)
+    fallback_impl = SimpleNamespace(requires_ep_all_reduce=False)
+    monkeypatch.setattr(nn_v4, 'get_backend', lambda: SimpleNamespace(build_op=lambda spec, **kw: fallback_impl))
+    layer_auto = nn_v4.FusedMoEV4FP4(5120, 2304, 384, 6, swiglu_limit=10.0, device='meta', enable_v41_mxfp4=True)
+    assert layer_auto.impl is fallback_impl

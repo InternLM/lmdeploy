@@ -11,6 +11,7 @@ from typing import Any
 from lmdeploy.messages import GenerationConfig
 from lmdeploy.serve.core.generation_config import build_generation_config
 from lmdeploy.serve.openai.protocol import AllowedToolChoice, ChatCompletionRequest, DeltaMessage, ToolChoice
+from lmdeploy.serve.parsers.response_parser import is_mandatory_tool_choice
 from lmdeploy.serve.parsers.tool_parser.tool_parser import ToolParser
 from lmdeploy.serve.utils.request_cleanup import cleanup_result_generators
 
@@ -106,7 +107,10 @@ class ChatRunner:
                 matches = sum(tool.function.name == name for tool in request.tools or [])
                 if matches != 1:
                     raise ValueError(f'Named tool_choice {name!r} must match exactly one declared tool.')
-            if request.tool_choice == 'required' and not parser_cls.supports_required_tool_choice:
+            if ((request.tool_choice == 'required'
+                 or (isinstance(request.tool_choice, AllowedToolChoice)
+                     and request.tool_choice.allowed_tools.mode == 'required'))
+                    and not parser_cls.supports_required_tool_choice):
                 raise ValueError(
                     f'Response parser {parser_cls.__name__!r} does not support `tool_choice="required"`.')
             response_parser = parser_cls(request)
@@ -225,7 +229,7 @@ class ChatRunner:
         """Yield parser-normalized streaming chunks and clean up the
         session."""
         streaming_tools = False
-        required_calls: dict[int, str] | None = {} if self._requires_tool_call() else None
+        tracked_calls: dict[int, str | None] | None = {} if self._tracks_tool_calls() else None
         return_token_metadata = bool(
             collect_token_metadata
             or self.request.return_token_ids
@@ -282,12 +286,18 @@ class ChatRunner:
                     if (finish_reason in ('length', 'stop') and self.content_stop is not None
                             and self.content_stop.matched):
                         finish_reason, stop_sequence = 'stop', self.content_stop.matched
-                    if required_calls is not None:
-                        for call in delta_message.tool_calls or []:
-                            if call.function is not None and call.function.name:
-                                required_calls[call.index] = call.function.name
-                        if finish_reason in ('stop', 'tool_calls') and stop_sequence is None:
-                            self._validate_tool_output(list(required_calls.values()))
+                    if tracked_calls is not None:
+                        if delta_message.tool_calls:
+                            for call in delta_message.tool_calls:
+                                name = call.function.name if call.function is not None else None
+                                if name:
+                                    tracked_calls[call.index] = name
+                                else:
+                                    tracked_calls.setdefault(call.index, None)
+                                self._validate_emitted_tool_calls(list(tracked_calls.values()))
+                        if (self._requires_tool_call() and finish_reason in ('stop', 'tool_calls')
+                                and stop_sequence is None):
+                            self._validate_tool_output([name or '' for name in tracked_calls.values()])
                     if (
                             self.request.tool_choice != 'none'
                             and self.response_parser.tool_parser is not None
@@ -433,11 +443,14 @@ class ChatRunner:
             except Exception as err:
                 raise RequestError(ErrorCode.INVALID_REQUEST, f'Failed to parse output: {err}') from err
 
-            if (self._requires_tool_call() and final_res.finish_reason in ('stop', 'tool_calls')
-                    and getattr(final_res, 'stop_sequence', None) is None):
+            if self._tracks_tool_calls():
                 names = [call['function']['name'] if isinstance(call, dict) else call.function.name
                          for call in tool_calls or []]
-                self._validate_tool_output(names)
+                if names:
+                    self._validate_emitted_tool_calls(names)
+                if (self._requires_tool_call() and final_res.finish_reason in ('stop', 'tool_calls')
+                        and getattr(final_res, 'stop_sequence', None) is None):
+                    self._validate_tool_output(names)
         finally:
             if self.trace is not None:
                 self.trace.record_reasoning(self.response_parser)
@@ -461,25 +474,41 @@ class ChatRunner:
         )
 
     def _requires_tool_call(self) -> bool:
+        return is_mandatory_tool_choice(self.request.tool_choice)
+
+    def _tracks_tool_calls(self) -> bool:
+        return self._requires_tool_call() or isinstance(self.request.tool_choice, AllowedToolChoice)
+
+    def _validate_emitted_tool_calls(self, names: list[str | None]) -> None:
+        """Validate emitted tool call names and cardinality immediately,
+        regardless of how generation terminates."""
         choice = self.request.tool_choice
-        return (choice == 'required' or isinstance(choice, ToolChoice)
-                or isinstance(choice, AllowedToolChoice) and choice.allowed_tools.mode == 'required')
+        if isinstance(choice, ToolChoice):
+            expected = choice.function.name
+            if len(names) > 1 or any(name is not None and name != expected for name in names):
+                raise RequestError(ErrorCode.INTERNAL_ERROR,
+                                   f'Generated output did not contain exactly one call to the named tool {expected!r}.')
+        elif isinstance(choice, AllowedToolChoice):
+            allowed = {
+                t['function']['name']
+                for t in choice.allowed_tools.tools
+                if isinstance(t, dict) and isinstance(t.get('function'), dict) and 'name' in t['function']
+            }
+            if any(name is not None and name not in allowed for name in names):
+                raise RequestError(ErrorCode.INTERNAL_ERROR, 'Generated output contained a disallowed tool call.')
 
     def _validate_tool_output(self, names: list[str]) -> None:
         """Validate mandatory calls on normal completion, before reporting
         success."""
+        self._validate_emitted_tool_calls(names)
         choice = self.request.tool_choice
         if isinstance(choice, ToolChoice):
             name = choice.function.name
             if names != [name]:
                 raise RequestError(ErrorCode.INTERNAL_ERROR,
                                    f'Generated output did not contain exactly one call to the named tool {name!r}.')
-        elif not names or not all(names):
+        elif self._requires_tool_call() and (not names or not all(names)):
             raise RequestError(ErrorCode.INTERNAL_ERROR, 'Generated output did not contain a required tool call.')
-        elif isinstance(choice, AllowedToolChoice):
-            allowed = {t['function']['name'] for t in choice.allowed_tools.tools}
-            if not allowed.issuperset(names):
-                raise RequestError(ErrorCode.INTERNAL_ERROR, 'Generated output contained a disallowed tool call.')
 
 
 def _build_runner_generation_config(

@@ -53,7 +53,7 @@ _DEFAULT_MIN_CAPACITY = 16
 _DEFAULT_DECODE_CAPACITY = 128
 
 # Shared runner registry keyed by (id(ep_group), num_experts, top_k, hidden_dim, ffn_dim, capacity, ...)
-# so all 40 target layers (or 3 DSpark layers) share one SymmBuffer instead of allocating 40x!
+# so all 40 target layers (or 3 draft layers) share one SymmBuffer instead of allocating 40x!
 _SHARED_RUNNERS: dict[tuple[Any, ...], weakref.ref] = {}
 
 
@@ -163,6 +163,8 @@ def should_use_v41_mega_moe(
         return False
     selected = (backend if backend is not None else os.environ.get('LMDEPLOY_V41_MOE_BACKEND', envs.v41_moe_backend))
     selected = str(selected).strip().lower()
+    if selected == 'deepgemm_mega_moe':
+        selected = 'mega_moe'
     if selected not in ('auto', 'mega_moe'):
         return False
 
@@ -337,30 +339,34 @@ class Sm90V41FP4MegaMoE:
         adaptive_decode_block_m: bool | None = None,
         provider: Any | None = None,
     ):
-        ep_size = int(group.size())
+        ep_size = group.size()
         config.validate(ep_size)
+        if dp_size < 1:
+            raise ValueError(f'V4.1 SM90 FP4 MegaMoE requires dp_size >= 1, got {dp_size}.')
+        if attn_tp < 1:
+            raise ValueError(f'V4.1 SM90 FP4 MegaMoE requires attn_tp >= 1, got {attn_tp}.')
         if provider is None:
             import deep_gemm_mega as provider
 
         self.provider = provider
         self.group = group
         self.ep_size = ep_size
-        self.dp_size = max(1, int(dp_size))
-        self.attn_tp = max(1, int(attn_tp))
+        self.dp_size = dp_size
+        self.attn_tp = attn_tp
         self.config = config
         self.hidden_size = config.hidden_size
         self.intermediate_size = config.intermediate_size
         self.num_experts = config.num_experts
         self.top_k = config.top_k
         self.swiglu_limit = float(config.swiglu_limit)
-        self.output_scale = float(config.output_scale)
+        self.output_scale = config.output_scale
         self.capacity = max(int(capacity), _DEFAULT_MIN_CAPACITY)
         self.adaptive_block_m = bool(adaptive_block_m)
         self.max_decode_width = max(1, int(max_decode_width))
         self.adaptive_decode_block_m = (
             _adaptive_decode_block_m_enabled()
             if adaptive_decode_block_m is None
-            else bool(adaptive_decode_block_m)
+            else adaptive_decode_block_m
         )
         self.prefill_runner: Sm90V41FP4MegaMoE | None = None
         self.workspace: Any = None
@@ -667,6 +673,10 @@ def get_or_create_v41_mega_moe_runner(
 ) -> Sm90V41FP4MegaMoE:
     """Share one ``Sm90V41FP4MegaMoE`` symmetric workspace across sequential
     layers."""
+    if dp_size < 1:
+        raise ValueError(f'V4.1 SM90 FP4 MegaMoE requires dp_size >= 1, got {dp_size}.')
+    if attn_tp < 1:
+        raise ValueError(f'V4.1 SM90 FP4 MegaMoE requires attn_tp >= 1, got {attn_tp}.')
     cap = min(max(int(capacity), _DEFAULT_MIN_CAPACITY), _MAX_WORKSPACE_TOKENS)
     decode_w = max(1, int(max_decode_width))
     adapt_dec = _adaptive_decode_block_m_enabled() if adaptive_decode_block_m is None else bool(adaptive_decode_block_m)
@@ -1014,8 +1024,14 @@ def build_v41_sm90_mega_moe_impl(
         swiglu_limit=swiglu_limit,
         output_scale=1.0,
     )
-    dp_size = int(getattr(dist_config, 'dp', 1) or 1)
-    attn_tp = int(getattr(dist_config, 'attn_tp', 1) or 1)
+    raw_dp = getattr(dist_config, 'dp', 1)
+    dp_size = 1 if raw_dp is None else raw_dp
+    raw_attn_tp = getattr(dist_config, 'attn_tp', 1)
+    attn_tp = 1 if raw_attn_tp is None else raw_attn_tp
+    if dp_size < 1:
+        raise ValueError(f'V4.1 SM90 FP4 MegaMoE requires dp_size >= 1, got {dp_size}.')
+    if attn_tp < 1:
+        raise ValueError(f'V4.1 SM90 FP4 MegaMoE requires attn_tp >= 1, got {attn_tp}.')
     env_pcap = os.environ.get('LMDEPLOY_V41_MEGA_MOE_PREFILL_CAP')
     if env_pcap is not None and env_pcap.strip():
         try:

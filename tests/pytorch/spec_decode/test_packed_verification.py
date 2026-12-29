@@ -796,6 +796,13 @@ def test_packed_random_filter_and_bonus_rng(mixed, monkeypatch):
         observed['bonus'] = (values, config.random_seeds, config.random_offsets)
         return values.argmax(-1)
 
+    def sample_sorted(processor, values, scores, indices):
+        # #5478 routes the dense reference's bonus through _sample_sorted,
+        # bypassing sampling(): record through the same ABI so the RNG
+        # assertions stay meaningful, and keep CPU logits away from the
+        # multinomial kernel.
+        return sample(processor, values)
+
     def verify(values, ids, bonus, **kwargs):
         assert values.is_contiguous()
         observed['draft'] = values
@@ -804,7 +811,7 @@ def test_packed_random_filter_and_bonus_rng(mixed, monkeypatch):
         return torch.cat((ids, bonus[:, None]), 1), torch.zeros_like(bonus), bonus
 
     monkeypatch.setattr(FusedLogitsProcessor, 'sampling', sample)
-    monkeypatch.setattr(FusedLogitsProcessor, '_sample_sorted', sample)
+    monkeypatch.setattr(FusedLogitsProcessor, '_sample_sorted', sample_sorted)
     sampler = RejectionSampler.__new__(RejectionSampler)
     torch.nn.Module.__init__(sampler)
     sampler._impl = SimpleNamespace(forward=verify)

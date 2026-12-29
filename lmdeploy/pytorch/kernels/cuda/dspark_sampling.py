@@ -5,13 +5,30 @@ import triton
 import triton.language as tl
 
 
+@triton.jit
+def _row_max_kernel(Base, Bias, Out, base_stride, bias_stride, valid, BLOCK: tl.constexpr):
+    """Compute per-row FP32 max of ``base + bias`` over ``[0, valid)``."""
+    row = tl.program_id(0)
+    acc = -float('inf')
+    for off in range(0, valid, BLOCK):
+        ids = off + tl.arange(0, BLOCK)
+        live = ids < valid
+        base = tl.load(Base + row * base_stride + ids, live, 0.).to(tl.float32)
+        bias = tl.load(Bias + row * bias_stride + ids, live, 0.).to(tl.float32)
+        logits = tl.where(live, base + bias, -float('inf'))
+        acc = tl.maximum(acc, tl.max(logits, 0))
+    tl.store(Out + row, acc)
+
+
 @triton.jit(do_not_specialize=['counter', 'step', 'seed'])
-def _gumbel_kernel(Base, Bias, Temp, Greedy, Packed, Z, Max, Sum, seed, counter, step,
+def _gumbel_kernel(Base, Bias, Temp, Greedy, RowMax, Packed, Z, Max, Sum, seed, counter, step,
                    base_stride, bias_stride, start, valid, shard, steps, BLOCK: tl.constexpr):
     """Triton kernel fusing sharded Markov logits, Gumbel draw, and softmax
     stats."""
     row = tl.program_id(0)
     temp = tl.maximum(tl.load(Temp + row).to(tl.float32), 1.e-5)
+    shift = tl.load(RowMax + row).to(tl.float32)
+    shift = tl.where(tl.abs(shift) == float('inf'), 0., shift)
     index = row * steps + step
     maximum = -float('inf')
     mass = 0.
@@ -21,7 +38,7 @@ def _gumbel_kernel(Base, Bias, Temp, Greedy, Packed, Z, Max, Sum, seed, counter,
         live = ids < valid
         base = tl.load(Base + row * base_stride + ids, live, 0.).to(tl.float32)
         bias = tl.load(Bias + row * bias_stride + ids, live, 0.).to(tl.float32)
-        logits = base + bias
+        logits = (base + bias) - shift
         z = tl.where(live, logits / temp, -float('inf'))
         if Z is not None:
             tl.store(Z + index * shard + ids, z, live)
@@ -65,6 +82,26 @@ def _normalize_kernel(Z, Max, Sum, shard, valid, BLOCK: tl.constexpr):
     tl.store(ptr, tl.where(cols < valid, p, 0.), cols < shard)
 
 
+def sharded_row_max(
+    base: torch.Tensor,
+    bias: torch.Tensor,
+    out: torch.Tensor,
+    valid: int,
+) -> torch.Tensor:
+    """Launch ``_row_max_kernel`` to compute per-row FP32 max over ``[0,
+    valid)``."""
+    batch = out.numel()
+    if batch == 0:
+        return out
+    if valid <= 0:
+        out.fill_(-torch.inf)
+        return out
+    _row_max_kernel[(batch,)](
+        base, bias, out, base.stride(0), bias.stride(0), valid, BLOCK=4096, num_warps=8,
+    )
+    return out
+
+
 def sharded_gumbel_draw(
     base: torch.Tensor,
     bias: torch.Tensor,
@@ -81,11 +118,17 @@ def sharded_gumbel_draw(
     valid: int,
     shard: int,
     steps: int,
+    row_max: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Launch ``_gumbel_kernel`` for one vocabulary-parallel Markov draw."""
     batch = packed.numel()
+    if batch == 0:
+        return packed
+    if row_max is None:
+        row_max = torch.empty((batch,), dtype=torch.float32, device=packed.device)
+        sharded_row_max(base, bias, row_max, valid)
     _gumbel_kernel[(batch,)](
-        base, bias, temp, greedy, packed, z, maximum, mass,
+        base, bias, temp, greedy, row_max, packed, z, maximum, mass,
         seed, counter, step, base.stride(0), bias.stride(0), start, valid,
         shard, steps, BLOCK=4096, num_warps=8,
     )

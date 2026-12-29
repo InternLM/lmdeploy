@@ -626,8 +626,12 @@ class ArgumentHelper:
     def swa_recovery(parser):
         """Configure the SWA prefix recovery policy and checkpoint memory
         tier."""
-        parser.add_argument('--swa-recovery-policy', choices=['hot_swa_plus_bounded_replay',
-                                                            'always_bounded_replay', 'exact'], default=None)
+        parser.add_argument(
+            '--swa-recovery-policy',
+            choices=['hot_swa_plus_bounded_replay', 'always_bounded_replay', 'exact'],
+            default=None,
+            help='SWA prefix recovery policy for the PyTorch engine. '
+            'When omitted (default: None), update_cache_config resolves it to "exact".')
         for side in ('encoder', 'decoder'):
             parser.add_argument(f'--{side}-swa-bounded-replay', choices=['off', 'mask', 'compact'], default=None)
         parser.add_argument('--hot-swa-pool-backend', choices=['host', 'hbm'], default=None)
@@ -931,6 +935,16 @@ class ArgumentHelper:
                                    action='store_true',
                                    default=False,
                                    help='Whether to output routed expert ids for replay')
+
+    @staticmethod
+    def enable_deterministic(parser):
+        """Add argument enable_deterministic to parser."""
+
+        return parser.add_argument('--enable-deterministic',
+                                   action='store_true',
+                                   default=False,
+                                   help='Enable deterministic execution in the PyTorch engine '
+                                   'for reproducible RL rollouts.')
 
     @staticmethod
     def add_spec_group(parser):

@@ -1287,7 +1287,7 @@ def _peer_vote_ok(local_ok: bool, peer_pg: Any, device: torch.device | None = No
     vote_device = torch.device('cpu') if (use_cpu or device is None) else torch.device(device)
     vote = torch.tensor([1 if local_ok else 0], dtype=torch.int32, device=vote_device)
     dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=peer_pg)
-    return bool(int(vote.item()) == 1)
+    return vote.item() == 1
 
 
 def _build_peer_pointer_tensors(

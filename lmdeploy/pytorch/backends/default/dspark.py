@@ -239,6 +239,24 @@ class DefaultDSparkOpsImpl(DSparkOpsImpl):
             return torch.zeros((batch_size,), dtype=torch.int64, device=device)
         return _pack_scores_argmax_i64(local_base[:, :valid_local_v] + local_bias[:, :valid_local_v], vocab_start)
 
+    def sharded_row_max(
+        self,
+        base: torch.Tensor,
+        bias: torch.Tensor,
+        out: torch.Tensor,
+        valid: int,
+    ) -> torch.Tensor:
+        """Compute reference per-row FP32 max of sharded Markov logits."""
+        batch = out.numel()
+        if batch == 0:
+            return out
+        if valid <= 0:
+            out.fill_(-torch.inf)
+            return out
+        logits = base[:, :valid].float() + bias[:, :valid].float()
+        out.copy_(logits.max(dim=-1).values)
+        return out
+
     def sharded_gumbel_draw(
         self,
         base: torch.Tensor,
@@ -256,6 +274,7 @@ class DefaultDSparkOpsImpl(DSparkOpsImpl):
         valid: int,
         shard: int,
         steps: int,
+        row_max: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run reference PyTorch Gumbel-max sampling on sharded Markov
         logits."""
@@ -267,6 +286,9 @@ class DefaultDSparkOpsImpl(DSparkOpsImpl):
                 mass[:, step].zero_()
             return packed
         logits = base[:, :valid].float() + bias[:, :valid].float()
+        shift = logits.max(dim=-1).values if row_max is None else row_max.float()
+        shift = torch.where(torch.isinf(shift), torch.zeros_like(shift), shift)
+        logits = logits - shift.unsqueeze(-1)
         t_val = temp.float().clamp_min(1e-5).unsqueeze(-1)
         scaled = logits / t_val
         if z is not None:

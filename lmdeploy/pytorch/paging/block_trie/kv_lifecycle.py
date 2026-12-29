@@ -68,6 +68,9 @@ class KVBlockLifecycle:
         return (node.block_id >= 0 and len(node.children) == 0
                 and (node.parent is None or node.is_attached()))
 
+    def _is_pinned(self, node: Node) -> bool:
+        return self.state_checkpoints.is_pinned(node) or bool(self.hot_swa and self.hot_swa.index.is_pinned(node))
+
     def _try_evict_leaf(self,
                         candidate_heap: list[tuple[float, int, Node]],
                         evicted_blocks: list[int]) -> tuple[bool, Node | None]:
@@ -78,7 +81,7 @@ class KVBlockLifecycle:
             if not self._is_leaf_eviction_candidate(leaf):
                 self.leaves.discard(leaf)
                 continue
-            if self.state_checkpoints.is_pinned(leaf) or (self.hot_swa and self.hot_swa.index.is_pinned(leaf)):
+            if self._is_pinned(leaf):
                 continue
             if int(self.allocator.get_ref_count(leaf.block_id)) != 1:
                 continue
@@ -113,8 +116,7 @@ class KVBlockLifecycle:
             if not self._is_leaf_eviction_candidate(leaf):
                 continue
             node = leaf
-            while (not self.state_checkpoints.is_pinned(node)
-                   and not (self.hot_swa and self.hot_swa.index.is_pinned(node))):
+            while not self._is_pinned(node):
                 block = node.block_id
                 refs = projected_refs.get(block)
                 if refs is None:

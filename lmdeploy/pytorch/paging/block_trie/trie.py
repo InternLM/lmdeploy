@@ -443,6 +443,13 @@ class BlockTrie:
         self._append_state_checkpoint_routed_experts(seq, node, initial_step)
 
         prefix_cache = seq.prefix_cache
+        if initial_step and not prefix_cache.trie_cursor.is_attached():
+            # A sparse hit can jump from an evicted cursor to a rebuilt
+            # path. Refresh private pages that allocation will now skip.
+            mapping = prefix_cache.recompute_overlap.trie_block_map
+            for block_idx in mapping:
+                if block_idx < len(matched_block_ids):
+                    mapping[block_idx] = matched_block_ids[block_idx]
         prefix_cache.restore.select(checkpoint.slot, node)
         prefix_cache.trie_cursor = node
         fresh_start_idx = step // self.block_size
@@ -617,7 +624,8 @@ class BlockTrie:
             self.allocator.add_ref_count(matched_block_ids, 1)
             seq.logical_blocks.append(matched_block_ids)
             seq.set_step(compute_start)
-            self._append_matched_routed_experts(seq, matched_nodes, initial_step)
+            r3_nodes = matched_nodes[:max(0, (compute_start - initial_step) // block_size)]
+            self._append_matched_routed_experts(seq, r3_nodes, initial_step)
 
         self._record_match_stats(seq,
                                  query_tokens=seq.num_all_ids - initial_step,

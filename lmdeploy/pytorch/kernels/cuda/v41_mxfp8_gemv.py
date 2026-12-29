@@ -85,7 +85,7 @@ def is_cute_mxfp8_gemv_enabled() -> bool:
     raw = os.environ.get(_ENV_ENABLE)
     if raw is not None:
         return raw.strip().lower() not in _FALSE_VALUES
-    return bool(getattr(envs, 'v41_fp8_b32_gemv', True))
+    return envs.v41_fp8_b32_gemv
 
 
 def get_cute_mxfp8_gemv_max_m(default: int = DEFAULT_MAX_M) -> int:

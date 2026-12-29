@@ -257,6 +257,7 @@ def _graph_agent(device='cpu'):
 
     agent = BaseModelAgent.__new__(BaseModelAgent)
     agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+    agent.backend_config = SimpleNamespace(eager_mode=False)
     agent.dist_config = SimpleNamespace(world_size=1)
     agent.state = SimpleNamespace(is_sleeping=False)
     agent.patched_model = SimpleNamespace(get_model=lambda: target,
@@ -581,6 +582,7 @@ def test_half_wo_a_update_rejected_and_clears_buffer(monkeypatch, role):
     agent = BaseModelAgent.__new__(BaseModelAgent)
     agent.all_context = nullcontext
     agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+    agent.backend_config = SimpleNamespace(eager_mode=False)
     agent.dist_config = SimpleNamespace(dp=1, world_size=1)
     agent.dist_ctx = SimpleNamespace(cpu_group=None, tp_group=SimpleNamespace(rank=0))
     agent.state = SimpleNamespace(is_sleeping=False)
@@ -701,6 +703,7 @@ def test_non_versioned_sleep1_update_restores_weights_on_kv_wakeup(monkeypatch):
     agent.state = SleepWakeupState()
     agent.state.is_sleeping = True
     agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+    agent.backend_config = SimpleNamespace(eager_mode=False)
     agent.dist_config = SimpleNamespace(dp=1, world_size=1)
     agent.dist_ctx = SimpleNamespace(cpu_group=None)
     agent.state_cache_engine = None
@@ -999,6 +1002,7 @@ def test_p1_3_destroy_weights_update_group_after_finished_offloaded_update(monke
             if versioned
             else None
         )
+        agent.backend_config = SimpleNamespace(eager_mode=False)
         agent.dist_config = SimpleNamespace(dp=1, world_size=1)
         agent.dist_ctx = SimpleNamespace(cpu_group=None, rank=0, tp_group=SimpleNamespace(rank=0))
         agent.state_cache_engine = None
@@ -1166,3 +1170,193 @@ def test_p1_4_distributed_on_wakeup_local_oom_blocks_on_wakeup_sync_with_spec_mo
     """P1-4 on #5533 with spec_model: rank-1 OOM in target or spec
     on_wakeup_local() votes before rank 0 enters on_wakeup_sync()."""
     mp.spawn(_distributed_p1_4_spec_wakeup_worker, args=((tmp_path / 'p1_4_spec').as_uri(),), nprocs=2)
+
+
+def test_dspark_sharded_gumbel_shift_invariance_and_tie_fairness():
+    """Centering sharded Gumbel logits by TP-shared per-row max makes draws and
+    probabilities invariant to constant logit shifts and removes FP32 rounding
+    tie bias at small temperatures."""
+    from lmdeploy.pytorch.backends.cuda.dspark import CudaDSparkOpsImpl
+    from lmdeploy.pytorch.backends.default.dspark import DefaultDSparkOpsImpl
+
+    use_cuda = torch.cuda.is_available()
+    device = torch.device('cuda' if use_cuda else 'cpu')
+    ops = CudaDSparkOpsImpl() if use_cuda else DefaultDSparkOpsImpl()
+
+    num_draws = 32000 if use_cuda else 8000
+    num_shards = 8
+    shard = 16
+    low_id = 3                      # rank 0, local col 3
+    high_id = 7 * shard + 3         # rank 7, local col 3
+    temp = torch.full((num_draws,), 1e-5, dtype=torch.float32, device=device)
+
+    def _run_sharded(offset: float, *, greedy: torch.Tensor | None = None):
+        bases = []
+        biases = []
+        row_maxes = []
+        for rank in range(num_shards):
+            base = torch.full((num_draws, shard), -100.0 + offset, dtype=torch.float32, device=device)
+            bias = torch.zeros((num_draws, shard), dtype=torch.float32, device=device)
+            if rank == 0:
+                base[:, 3] = offset * 0.75
+                bias[:, 3] = offset * 0.25
+            elif rank == 7:
+                base[:, 3] = offset * 0.5
+                bias[:, 3] = offset * 0.5
+            rm = torch.empty((num_draws,), dtype=torch.float32, device=device)
+            ops.sharded_row_max(base, bias, rm, shard)
+            bases.append(base)
+            biases.append(bias)
+            row_maxes.append(rm)
+        global_max = row_maxes[0].clone()
+        for rm in row_maxes[1:]:
+            torch.maximum(global_max, rm, out=global_max)
+
+        packed_best = torch.zeros((num_draws,), dtype=torch.int64, device=device)
+        z_shards = []
+        max_shards = []
+        mass_shards = []
+        for rank in range(num_shards):
+            packed = torch.empty((num_draws,), dtype=torch.int64, device=device)
+            z = torch.empty((num_draws, shard), dtype=torch.float32, device=device)
+            mx = torch.empty((num_draws, 1), dtype=torch.float32, device=device)
+            ms = torch.empty((num_draws, 1), dtype=torch.float32, device=device)
+            ops.sharded_gumbel_draw(
+                bases[rank], biases[rank], temp, greedy, packed, z, mx, ms,
+                seed=0xD5A4C0DE, counter=12345, step=0, start=rank * shard,
+                valid=shard, shard=shard, steps=1, row_max=global_max,
+            )
+            torch.maximum(packed_best, packed, out=packed_best)
+            z_shards.append(z)
+            max_shards.append(mx)
+            mass_shards.append(ms)
+
+        # Normalize sharded probabilities using global max and sum.
+        g_zmax = max_shards[0].clone()
+        for mx in max_shards[1:]:
+            torch.maximum(g_zmax, mx, out=g_zmax)
+        g_mass = torch.zeros_like(mass_shards[0])
+        for mx, ms in zip(max_shards, mass_shards):
+            g_mass.add_(ms * torch.exp(mx - g_zmax))
+        for z in z_shards:
+            ops.sharded_normalize(z, g_zmax, g_mass, shard, shard, num_draws)
+        probs = torch.cat(z_shards, dim=-1)
+        tokens = 0xFFFFFF - (packed_best & 0xFFFFFF)
+        return tokens, probs
+
+    tokens_zero, probs_zero = _run_sharded(0.0)
+    tokens_shifted, probs_shifted = _run_sharded(32.0)
+
+    # 1. Exact constant-shift invariance across all draws and probabilities.
+    assert torch.equal(tokens_shifted, tokens_zero)
+    torch.testing.assert_close(probs_shifted, probs_zero, atol=0.0, rtol=0.0)
+    assert ((tokens_shifted == low_id) | (tokens_shifted == high_id)).all()
+
+    # 2. Statistical fairness (no ~53.7% FP32 rounding tie bias toward lower ID).
+    low_rate = float((tokens_shifted == low_id).float().mean().item())
+    assert 0.485 <= low_rate <= 0.515, f'Expected balanced tie win rate in [0.485, 0.515], got {low_rate:.4f}'
+
+    # 3. Greedy path stays exact and picks lower ID on ties for both shifts.
+    greedy = torch.ones((num_draws,), dtype=torch.bool, device=device)
+    g_zero, _ = _run_sharded(0.0, greedy=greedy)
+    g_shifted, _ = _run_sharded(32.0, greedy=greedy)
+    assert (g_zero == low_id).all() and torch.equal(g_shifted, g_zero)
+
+    # 4. Standalone row_max=None path and all-(-inf) shift safety.
+    b_single = torch.full((64, 8), -100.0, dtype=torch.float32, device=device)
+    b_single[:, 1] = 0.0
+    b_single[:, 5] = 0.0
+    z_bias = torch.zeros_like(b_single)
+    p0 = torch.empty((64,), dtype=torch.int64, device=device)
+    p32 = torch.empty((64,), dtype=torch.int64, device=device)
+    ops.sharded_gumbel_draw(b_single, z_bias, temp[:64], None, p0, None, None, None,
+                            7, 9, 0, 0, 8, 8, 1)
+    ops.sharded_gumbel_draw(b_single + 32.0, z_bias, temp[:64], None, p32, None, None, None,
+                            7, 9, 0, 0, 8, 8, 1)
+    assert torch.equal(p0, p32)
+
+    all_neg_inf = torch.full((4, 8), -float('inf'), dtype=torch.float32, device=device)
+    p_inf = torch.empty((4,), dtype=torch.int64, device=device)
+    ops.sharded_gumbel_draw(all_neg_inf, torch.zeros_like(all_neg_inf), temp[:4], None, p_inf,
+                            None, None, None, 7, 9, 0, 0, 8, 8, 1)
+    assert (0xFFFFFF - (p_inf & 0xFFFFFF) == 0).all()
+
+    # 5. Non-sharded _sample_gumbel_max fallback is also shift-invariant & overflow-safe.
+    dense = torch.tensor([[-100.0, 0.0, -100.0, 0.0]] * 64, dtype=torch.float32, device=device)
+    g1 = torch.Generator(device=device).manual_seed(42)
+    g2 = torch.Generator(device=device).manual_seed(42)
+    ids_0, pr_0 = dspark._sample_gumbel_max(dense, 1e-5, None, generator=g1)
+    ids_32, pr_32 = dspark._sample_gumbel_max(dense + 32.0, 1e-5, None, generator=g2)
+    assert torch.equal(ids_0, ids_32)
+    torch.testing.assert_close(pr_0, pr_32, atol=0.0, rtol=0.0)
+    ids_big, pr_big = dspark._sample_gumbel_max(dense + 1000.0, 1e-5, None,
+                                                generator=torch.Generator(device=device).manual_seed(42))
+    assert torch.isfinite(pr_big).all() and ((ids_big == 1) | (ids_big == 3)).all()
+    torch.testing.assert_close(pr_big, pr_0, atol=0.0, rtol=0.0)
+
+
+def _gloo_sharded_proposal_worker(rank, rendezvous):
+    """Two-rank Gloo check for ShardedProposal TP row_max centering and zero-
+    valid tail rank deadlock safety."""
+    from lmdeploy.pytorch.backends.default.dspark import DefaultDSparkOpsImpl
+    from lmdeploy.pytorch.models.deepseek_v41.dspark_sampling import ShardedProposal
+
+    dist.init_process_group('gloo', init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=30))
+    try:
+        def _make_model():
+            m = _empty_module(dspark.DeepseekV41DSparkModel)
+            m._dspark_ops = DefaultDSparkOpsImpl()
+            m._proposal_seed = 0xD5A4C0DE
+            m._proposal_counter = 100
+            return m
+
+        head = SimpleNamespace(all_reduce=True, tp_group=dist.group.WORLD, tp=2, rank=rank,
+                               vocab_size=8, vocab_size_padded=4)
+
+        # 1. Tied maxima across rank 0 (col 1) and rank 1 (col 1) at temp=1e-5: shift by +32.0 is bit-exact.
+        batch = 32
+        results = []
+        for offset in (0.0, 32.0):
+            model = _make_model()
+            ids = torch.empty((batch, 1), dtype=torch.long)
+            prop = ShardedProposal(model, head, ids, 1e-5, None, want_probs=True)
+            base = torch.full((batch, 4), -100.0 + offset, dtype=torch.float32)
+            base[:, 1] = offset
+            bias = torch.zeros_like(base)
+            packed = prop.draw(base, bias, step=0, start=rank * 4, valid=4)
+            dist.all_reduce(packed, op=dist.ReduceOp.MAX, group=dist.group.WORLD)
+            probs = prop.probabilities(valid=4, out=None)
+            results.append((packed.clone(), probs.clone() if probs is not None else None))
+        assert torch.equal(results[0][0], results[1][0])
+        if rank == 0:
+            torch.testing.assert_close(results[0][1], results[1][1], atol=0.0, rtol=0.0)
+            torch.testing.assert_close(results[0][1][:, 0, 1], torch.full((batch,), 0.5))
+            torch.testing.assert_close(results[0][1][:, 0, 5], torch.full((batch,), 0.5))
+
+        # 2. Padded tail rank (rank 1 has valid=0, base=None, bias=None) MUST still join all_reduce without deadlock.
+        head_tail = SimpleNamespace(all_reduce=True, tp_group=dist.group.WORLD, tp=2, rank=rank,
+                                    vocab_size=4, vocab_size_padded=4)
+        model_t = _make_model()
+        ids_t = torch.empty((8, 1), dtype=torch.long)
+        prop_t = ShardedProposal(model_t, head_tail, ids_t, 1e-5, None, want_probs=True)
+        if rank == 0:
+            base_t = torch.full((8, 4), -100.0, dtype=torch.float32)
+            base_t[:, 2] = 32.0
+            bias_t = torch.zeros_like(base_t)
+            packed_t = prop_t.draw(base_t, bias_t, step=0, start=0, valid=4)
+        else:
+            packed_t = prop_t.draw(None, None, step=0, start=4, valid=0)
+        dist.all_reduce(packed_t, op=dist.ReduceOp.MAX, group=dist.group.WORLD)
+        assert (0xFFFFFF - (packed_t & 0xFFFFFF) == 2).all()
+        probs_t = prop_t.probabilities(valid=4 if rank == 0 else 0, out=None)
+        if rank == 0:
+            torch.testing.assert_close(probs_t[:, 0, 2], torch.ones(8))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason='Gloo required')
+def test_dspark_sharded_proposal_tp_row_max_and_zero_valid_rank(tmp_path):
+    """Two-rank Gloo check verifying TP-shared row_max centering and deadlock-
+    free participation of padded tail ranks with valid == 0."""
+    mp.spawn(_gloo_sharded_proposal_worker, args=((tmp_path / 'tp_row_max').as_uri(),), nprocs=2)

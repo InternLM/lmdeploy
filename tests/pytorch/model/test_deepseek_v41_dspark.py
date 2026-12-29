@@ -56,6 +56,8 @@ META_CONFIG = META_DIR / 'config.json'
 META_INDEX = META_DIR / 'model.safetensors.index.json'
 HAS_META = META_CONFIG.is_file() and META_INDEX.is_file()
 HAS_CUDA = torch.cuda.is_available()
+HAS_FP8_CUDA = HAS_CUDA and torch.cuda.get_device_capability() >= (8, 9)
+HAS_SM90 = HAS_CUDA and torch.cuda.get_device_capability()[0] >= 9
 
 
 def _make_tiny_v41_bundled_hf_config(
@@ -431,7 +433,7 @@ def test_confidence_head_fp32_pre_norm_and_input_token_markov_alignment():
     assert model2.confidence_head is None
 
 
-@pytest.mark.skipif(not HAS_CUDA, reason='CUDA backend required for DeepseekV41 RMSNorm/MoE.')
+@pytest.mark.skipif(not HAS_SM90, reason='CUDA SM90+ required for DeepSeek-V4.1 FlashMLA/FP8 draft forward.')
 def test_two_region_ring_context_tail_slice_wraparound_bidirectional_and_no_shared_param_dup():
     dev = 'cuda' if HAS_CUDA else 'cpu'
     model, ctx_mgr, _ = _build_synthetic_dspark_model(dev)
@@ -563,7 +565,7 @@ def test_probabilistic_mixed_greedy_gumbel_sampling():
     torch.testing.assert_close(draft_probs.sum(dim=-1), torch.ones(bsz, q_len, device=dev), atol=1e-4, rtol=1e-4)
 
 
-@pytest.mark.skipif(not HAS_CUDA, reason='CUDA GPU required.')
+@pytest.mark.skipif(not HAS_SM90, reason='CUDA SM90+ required for FlashMLA/FP8 draft attention.')
 def test_cuda_two_region_indices_flashmla_and_cudagraph_parity():
     device = 'cuda'
     # 1) Triton vs CPU bit-exact two-region index builder across wrap-around + padded slots.
@@ -694,7 +696,7 @@ def test_cuda_two_region_indices_flashmla_and_cudagraph_parity():
     assert torch.equal(reg_a_after[1], reg_a_before[1])
 
 
-@pytest.mark.skipif(not HAS_CUDA, reason='CUDA backend required for DeepseekV41 RMSNorm/MoE.')
+@pytest.mark.skipif(not HAS_SM90, reason='CUDA SM90+ required for DeepSeek-V4.1 FlashMLA/FP8 draft forward.')
 def test_forward_spec_3layer_reference_parity_against_meta_equations():
     """Verify full 3-layer DSpark forward + Markov + FP32 confidence matches
     meta/inference/model.py."""
@@ -964,7 +966,7 @@ def test_prepare_v41_dspark_hf_config_preserves_outer_bfloat16_dtype():
     assert out.dtype == 'bfloat16'
 
 
-@pytest.mark.skipif(not HAS_CUDA, reason='CUDA GPU required.')
+@pytest.mark.skipif(not HAS_FP8_CUDA, reason='CUDA SM89+ required for float8_e4m3fn Triton kernels.')
 def test_materialize_context_direct_parity_and_cudagraph():
     """Verify materialize_context_direct matches
     precompute_and_store_context_kv bit-for-bit on both prefill (>window) and
@@ -1198,7 +1200,7 @@ def test_wave3_single_forward_internal_checkpoint_bit_exact_equivalence(
     """Prove 1-forward internal checkpoint export (0..q_len saving at save_off)
     is 100% bit-exact vs 2-forward cut (0..save_off then save_off..q_len) for
     BOTH dst_slot & live_slot and Turn-2 forward."""
-    devices = ['cpu', 'cuda'] if HAS_CUDA else ['cpu']
+    devices = ['cpu', 'cuda'] if HAS_SM90 else ['cpu']
     for dev in devices:
         if dev == 'cpu':
             raw_cfg = _make_tiny_v41_bundled_hf_config(num_heads=8, quantized=False)

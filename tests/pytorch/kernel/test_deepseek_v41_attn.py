@@ -24,7 +24,11 @@ from lmdeploy.pytorch.kernels.cuda.v4_flatten_kv import flatten_v4_kv
 from lmdeploy.pytorch.kernels.cuda.v41_compressor import c2_compress_and_update_state
 from lmdeploy.pytorch.kernels.cuda.v41_indexer import V41IndexerRunner, select_candidate_blocks
 
+_HAS_CUDA_FP8 = torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 9)
+_HAS_SM90 = torch.cuda.is_available() and torch.cuda.get_device_capability() >= (9, 0)
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+cuda_fp8 = pytest.mark.skipif(not _HAS_CUDA_FP8, reason='CUDA SM89+ required for Triton fp8e4nv kernels')
+cuda_sm90 = pytest.mark.skipif(not _HAS_SM90, reason='CUDA SM90+ required for FlashMLA FP8 / Hopper kernels')
 
 WINDOW_SIZE = 128
 BLOCK_SIZE = consts.V41_BLOCK_SIZE
@@ -196,7 +200,7 @@ def test_v41_constants():
 
 
 @pytest.mark.parametrize('ratio', [1, 2])
-@cuda
+@cuda_fp8
 def test_fill_compressed_kv_explicit_is_decoding_t_eq_b(ratio: int):
     """When T == B (e.g. q_seqlens=[2, 0]), explicit is_decoding=False avoids
     misrouting."""
@@ -224,7 +228,7 @@ def test_fill_compressed_kv_explicit_is_decoding_t_eq_b(ratio: int):
 
 
 @pytest.mark.parametrize('start_pos', [0, 1, 2, 3, 62, 63, 64, 65])
-@cuda
+@cuda_fp8
 def test_fill_compressed_kv_single_token_prefill_chunk_r2(start_pos: int):
     """1-token prefill chunk with is_decoding=False writes only on odd
     start_pos."""
@@ -567,7 +571,7 @@ def _populate_index_cache(k_bf16: torch.Tensor, bo: torch.Tensor, ratio: int,
 
 @pytest.mark.parametrize('ratio', [1, 2])
 @pytest.mark.parametrize('num_heads', [32, 16, 8])
-@cuda
+@cuda_fp8
 def test_v41_indexer_prefill_and_decode_vs_ref(ratio: int, num_heads: int):
     torch.manual_seed(500 + ratio * 100 + num_heads)
     raw_len = 200 if ratio == 1 else 202
@@ -606,7 +610,7 @@ def test_v41_indexer_prefill_and_decode_vs_ref(ratio: int, num_heads: int):
     assert set(out_d.indices_in_kvcache[0].tolist()) == expected_top4
 
 
-@cuda
+@cuda_fp8
 def test_v41_indexer_two_level_partial_newest_block_masking():
     """L20 source -> L24 consumer must mask future entries inside the partially
     filled newest block."""
@@ -649,7 +653,7 @@ def test_v41_indexer_two_level_partial_newest_block_masking():
 
 
 @pytest.mark.parametrize('ratio', [1, 2])
-@cuda
+@cuda_fp8
 def test_v41_indexer_chunked_matches_unchunked(ratio: int):
     torch.manual_seed(1234 + ratio)
     raw_len = 256 if ratio == 1 else 512
@@ -694,7 +698,7 @@ def test_v41_indexer_chunked_matches_unchunked(ratio: int):
         assert set(df.indices_in_kvcache[r].tolist()) == set(dc.indices_in_kvcache[r].tolist())
 
 
-@cuda
+@cuda_fp8
 def test_v41_indexer_consumer_sparse_topk_left_packed():
     """Exercise cand_width > 512 (sparse_index_topk path) with valid_count <
     512 and == 0."""
@@ -721,7 +725,7 @@ def test_v41_indexer_consumer_sparse_topk_left_packed():
     assert set(out.indices_in_kvcache[0, :40].tolist()) == expected
 
 
-@cuda
+@cuda_fp8
 def test_v41_indexer_empty_compress_len_and_padded_decode():
     bo = torch.tensor([[0], [0]], dtype=torch.int32, device='cuda')
     idx_cache = torch.zeros((2, 32, 1, INDEX_HEAD_DIM + 4), dtype=torch.uint8, device='cuda')
@@ -779,7 +783,7 @@ def _read_logical_main_kv(cache: torch.Tensor, bo: torch.Tensor, n_comp: int, ra
 
 @pytest.mark.parametrize('ratio', [0, 1, 2])
 @pytest.mark.parametrize('n_heads', [8, 16, 32, 64])
-@cuda
+@cuda_sm90
 def test_v41_attention_prefill_chunked_1tok_decode(ratio: int, n_heads: int):
     torch.manual_seed(3000 + ratio * 100 + n_heads)
     total_len = 140  # > WINDOW_SIZE (128) to exercise ring-buffer wraparound
@@ -837,7 +841,7 @@ def test_v41_attention_prefill_chunked_1tok_decode(ratio: int, n_heads: int):
                 f'ratio={ratio} H={n_heads} pos={pos} is_dec={is_dec} max diff {diff.max().item()}')
 
 
-@cuda
+@cuda_sm90
 def test_v41_attention_r1_overlap_no_dedup():
     """For r=1, overlapping positions in window and compressed KV are BOTH kept
     in softmax."""
@@ -894,7 +898,7 @@ def test_v41_attention_r1_overlap_no_dedup():
     assert err_d_dedup > 3.0 * err_d_nodedup
 
 
-@cuda
+@cuda_sm90
 def test_v41_attention_padded_slot_does_not_corrupt_slot0():
     torch.manual_seed(555)
     win_cache = torch.zeros((2, WINDOW_SIZE, PACKED_DIM), dtype=torch.float8_e4m3fn, device='cuda')
@@ -921,7 +925,7 @@ def test_v41_attention_padded_slot_does_not_corrupt_slot0():
     assert (win_cache[0].view(torch.uint8) == 0x5A).all(), 'decode padded row corrupted slot 0'
 
 
-@cuda
+@cuda_sm90
 def test_v41_end_to_end_two_level_indexer_into_attention():
     """Wire V41IndexerRunner (L20 -> L24) directly into V41AttentionRunner on
     prefill and decode."""
@@ -971,7 +975,7 @@ def test_v41_end_to_end_two_level_indexer_into_attention():
 
 
 @pytest.mark.parametrize('ratio', [1, 2])
-@cuda
+@cuda_sm90
 def test_v41_decode_zero_cuda_sync(ratio: int):
     """After warmup, the full decode path triggers zero implicit CUDA-CPU
     syncs."""
@@ -1059,7 +1063,7 @@ def _pack_window_slice(kv: torch.Tensor, win_cache: torch.Tensor, slot_idx: int,
 
 @pytest.mark.parametrize('ratio', [0, 1])
 @pytest.mark.parametrize('floor_dtype', [torch.int32, torch.int64])
-@cuda
+@cuda_fp8
 def test_flatten_v4_kv_and_sparse_indices_kv_floor_poisoned_window(ratio: int, floor_dtype: torch.dtype):
     """Trimmed seq ignores NaN-poisoned window; untrimmed seq reads window;
     partial floor reads suffix."""
@@ -1179,7 +1183,7 @@ def test_flatten_v4_kv_and_sparse_indices_kv_floor_poisoned_window(ratio: int, f
         assert tlen[0].item() == min(W + 373, idx.size(-1))
 
 
-@cuda
+@cuda_fp8
 def test_kv_floor_zeros_matches_none():
     """kv_floor=zeros matches kv_floor=None bitwise for both kernels."""
     from lmdeploy.pytorch.kernels.cuda.v4_flatten_kv import flatten_v4_kv
@@ -1217,7 +1221,7 @@ def test_kv_floor_zeros_matches_none():
 
 
 @pytest.mark.parametrize('ratio', [0, 1])
-@cuda
+@cuda_sm90
 def test_v41_build_replay_and_attention_ragged_poisoned_window(ratio: int):
     """V41AttentionMetadata.build_replay sizes flat KV via sum_uncomp, ignores
     poisoned window, and updates ring."""
@@ -1347,7 +1351,7 @@ def test_v41_build_replay_and_attention_ragged_poisoned_window(ratio: int):
     assert torch.isfinite(out_dec).all()
 
 
-@cuda
+@cuda_sm90
 def test_v41_build_replay_multi_chunk_and_validation():
     """Multi-chunk 256+256+16 replay transitions cleanly to untrimmed tail
     chunk; invalid args raise ValueError."""
@@ -1415,7 +1419,7 @@ def test_v41_build_replay_multi_chunk_and_validation():
 # ---------------------------------------------------------------------------
 
 
-@cuda
+@cuda_fp8
 def test_flatten_v4_kv_grid_x_over_65535_and_int64_offsets():
     """Verify flatten_v4_kv handles max_flat_kv_len > 65535 (grid-X) and >2^31
     int64 output offsets."""
@@ -1540,7 +1544,7 @@ def test_flatten_v4_kv_grid_x_over_65535_and_int64_offsets():
         torch.cuda.empty_cache()
 
 
-@cuda
+@cuda_sm90
 def test_v41_prefill_tight_sum_uncomp_lazy_flash_mla_and_cache_key(monkeypatch: pytest.MonkeyPatch):
     """Verify tight sum_uncomp upper bound (C06), lazy flash_mla import (A04),
     and (id, ratio) cache key."""
@@ -1640,7 +1644,7 @@ def test_v41_prefill_tight_sum_uncomp_lazy_flash_mla_and_cache_key(monkeypatch: 
 
 
 @pytest.mark.parametrize('is_decoding', [False, True])
-@cuda
+@cuda_fp8
 def test_v41_indexer_candidate_bypass_parity_and_deterministic(
     is_decoding: bool,
     monkeypatch: pytest.MonkeyPatch,
@@ -1851,3 +1855,80 @@ def test_prefill_index_k_cache_cpu(monkeypatch, ratio):
     model.V41Indexer.write_k(layer, q[0], packed, meta, (None, None))
     assert key not in meta.prefill_index_k_cache
     assert run()[0, 0] == 0 and len(gathers) == 3
+
+
+def test_v41_prefill_defers_page_table_expansion_256k_8k_cpu(monkeypatch):
+    """Prefill metadata must defer expanding [T, max_blocks] until paged/Triton
+    fallback accesses .block_offsets."""
+    from dataclasses import replace
+
+    num_blocks = 4096  # 256K tokens at block_size=64
+    kv_len = num_blocks * BLOCK_SIZE
+    q_len = 8192
+    seq_bo = torch.arange(num_blocks, dtype=torch.int32).view(1, num_blocks)
+    slot = torch.tensor([0], dtype=torch.long)
+
+    meta = _make_step_meta([q_len], [kv_len], seq_bo, slot, is_decoding=False, device='cpu')
+
+    for ratio in (1, 2):
+        score_meta = meta.get_ratio_meta(ratio).index_score_meta
+        assert score_meta is not None
+        assert score_meta._block_offsets is None
+        assert score_meta.num_block_cols == num_blocks
+        assert score_meta.seq_block_offsets is not None and score_meta.seq_block_offsets.shape == (1, num_blocks)
+        assert score_meta.token_seq is not None and score_meta.token_seq.shape == (q_len,)
+        # repr() and get_prefill_tp_shard_spec() must NOT trigger lazy materialization.
+        assert 'materialized=False' in repr(score_meta)
+        assert score_meta._block_offsets is None
+        runner = V41IndexerRunner(index_topk=512, compress_ratio=ratio, num_heads=32, head_dim=INDEX_HEAD_DIM)
+        assert runner.get_prefill_tp_shard_spec(q_len, meta, torch.device('cpu')) is None
+        assert score_meta._block_offsets is None
+
+    # Short-context bypass and contiguous prefill MQA path must NOT materialize _block_offsets.
+    short_bo = torch.arange(4, dtype=torch.int32).view(1, 4)
+    short_meta = _make_step_meta([8], [256], short_bo, slot, is_decoding=False, device='cpu')
+    short_score = short_meta.get_ratio_meta(1).index_score_meta
+    assert short_score._block_offsets is None
+    q_short = torch.zeros((1, 8, 1, INDEX_HEAD_DIM), dtype=torch.bfloat16)
+    w_short = torch.ones((1, 8, 1), dtype=torch.float32)
+    idx_cache_short = torch.zeros((4, BLOCK_SIZE, 1, INDEX_HEAD_DIM + 4), dtype=torch.uint8)
+    V41IndexerRunner(index_topk=512, compress_ratio=1, num_heads=1)(q_short, w_short, idx_cache_short, short_meta)
+    assert short_score._block_offsets is None
+
+    # Contiguous prefill MQA (index_topk < max_k_seqlen) also leaves _block_offsets unmaterialized.
+    monkeypatch.setattr(
+        v41_indexer_mod,
+        'gather_paged_index_k',
+        lambda cache, *a, **k: (
+            torch.zeros((256, INDEX_HEAD_DIM), dtype=torch.bfloat16),
+            torch.ones(256),
+            torch.tensor([0, 256], dtype=torch.int32),
+        ),
+    )
+    monkeypatch.setattr(
+        v41_indexer_mod,
+        '_deep_gemm',
+        SimpleNamespace(
+            fp8_mqa_logits=lambda q_in, *a: torch.arange(256, dtype=torch.float32).expand(q_in.size(0), -1)
+        ),
+    )
+    monkeypatch.setattr(v41_indexer_mod, 'quant_fp8', lambda x, **kw: (x, torch.ones(x.size(0), 1)))
+    monkeypatch.setattr(V41IndexerRunner, '_scoring_paths', lambda *a: (False, True))
+    V41IndexerRunner(index_topk=3, compress_ratio=1, num_heads=1)(q_short, w_short, idx_cache_short, short_meta)
+    assert short_score._block_offsets is None
+
+    # Fallback .block_offsets lazily materializes the exact [8192, 4096] int32 contiguous tensor and caches it.
+    r1_score = meta.get_ratio_meta(1).index_score_meta
+    expanded = r1_score.block_offsets
+    assert expanded.shape == (q_len, num_blocks)
+    assert expanded.dtype == torch.int32
+    assert expanded.is_contiguous()
+    assert torch.equal(expanded, seq_bo.expand(q_len, num_blocks))
+    assert r1_score._block_offsets is expanded
+    assert r1_score.block_offsets is expanded
+
+    # dataclasses.replace preserves materialized block_offsets seamlessly.
+    replaced = replace(r1_score, max_k_seqlen=1024)
+    assert replaced.max_k_seqlen == 1024
+    assert replaced._block_offsets is expanded
+    assert replaced.num_block_cols == num_blocks

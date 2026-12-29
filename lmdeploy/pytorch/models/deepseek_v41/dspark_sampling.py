@@ -41,6 +41,7 @@ class ShardedProposal:
         self.counter = model._proposal_counter
         model._proposal_counter += self.steps
         self.packed = ids.new_empty(self.batch)
+        self.row_max = model._sampling_buffer('_proposal_row_max', self.batch, 1, ids.device).view(self.batch)
         self.z = self.maximum = self.mass = None
         if want_probs:
             self.z = model._sampling_buffer('_proposal_z', self.batch * self.steps, self.shard, ids.device)
@@ -51,6 +52,12 @@ class ShardedProposal:
         """Sample a sharded Markov draft token and accumulate global
         statistics."""
         if not valid:
+            self.row_max.fill_(-torch.inf)
+        else:
+            self._dspark_ops.sharded_row_max(base, bias, self.row_max, valid)
+        if self.head.all_reduce:
+            dist.all_reduce(self.row_max, op=dist.ReduceOp.MAX, group=self.head.tp_group)
+        if not valid:
             self.packed.zero_()
             if self.z is not None:
                 self.maximum[:, step].fill_(-torch.inf)
@@ -59,6 +66,7 @@ class ShardedProposal:
             self._dspark_ops.sharded_gumbel_draw(
                 base, bias, self.temp, self.greedy, self.packed, self.z, self.maximum, self.mass,
                 self.seed, self.counter + step, step, start, valid, self.shard, self.steps,
+                row_max=self.row_max,
             )
         return self.packed
 

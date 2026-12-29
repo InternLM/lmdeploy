@@ -12,8 +12,10 @@ def make_agent(extra=None, world_size=1, rank=0):
     transfer = None if extra is None else KVTransferConfig(
         kv_connector='MooncakeStoreConnector', kv_role='kv_both', kv_connector_extra_config=dict(extra))
     agent.cache_config = SimpleNamespace(kv_transfer_config=transfer)
+    agent.backend_config = SimpleNamespace(eager_mode=False)
+    agent.state = SimpleNamespace(is_sleeping=True)
     agent.kv_connector = None
-    agent.dist_config = SimpleNamespace(world_size=world_size)
+    agent.dist_config = SimpleNamespace(dp=1, world_size=world_size)
     agent.dist_ctx = SimpleNamespace(rank=rank, cpu_group=object())
     return agent
 

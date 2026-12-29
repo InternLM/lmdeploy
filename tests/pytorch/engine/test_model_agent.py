@@ -2851,6 +2851,9 @@ class TestMemDecodeModelAgentLifecycle:
 def weight_update_agent(request):
     agent = BaseModelAgent.__new__(BaseModelAgent)
     agent.cache_config = SimpleNamespace(compact_state_capacity=None, kv_transfer_config=None)
+    agent.backend_config = SimpleNamespace(eager_mode=False)
+    agent.dist_config = SimpleNamespace(dp=1, world_size=1)
+    agent.state = SimpleNamespace(is_sleeping=False)
     config = SimpleNamespace(num_hidden_layers=5, num_nextn_predict_layers=2)
     # Follower ranks have the draft config but no local proposer.
     agent.spec_agent = BaseSpecModelAgent.__new__(BaseSpecModelAgent)
@@ -3402,7 +3405,7 @@ def _exercise_finalize_failure_skips_collective_graph_reset(rank, rendezvous):
         agent = BaseModelAgent.__new__(BaseModelAgent)
         agent.cache_config = SimpleNamespace(kv_transfer_config=transfer)
         agent.kv_connector = None
-        agent.dist_config = SimpleNamespace(world_size=2)
+        agent.dist_config = SimpleNamespace(world_size=2, dp=1)
         agent.dist_ctx = SimpleNamespace(rank=rank, cpu_group=dist.group.WORLD, tp_group=SimpleNamespace(rank=rank))
         agent.all_context = nullcontext
         agent.state = SimpleNamespace(is_sleeping=True)
@@ -3509,7 +3512,7 @@ def _exercise_non_store_finalize_error_skips_collective_graph_reset(rank, rendez
         agent = BaseModelAgent.__new__(BaseModelAgent)
         agent.cache_config = SimpleNamespace(kv_transfer_config=None)
         agent.kv_connector = None
-        agent.dist_config = SimpleNamespace(world_size=2)
+        agent.dist_config = SimpleNamespace(world_size=2, dp=1)
         agent.dist_ctx = SimpleNamespace(rank=rank, cpu_group=dist.group.WORLD, tp_group=SimpleNamespace(rank=rank))
         agent.all_context = nullcontext
         agent.state = SimpleNamespace(is_sleeping=True)
@@ -3679,7 +3682,7 @@ def _exercise_two_group_load_failure_before_tp_finalize(rank, rendezvous):
         agent = BaseModelAgent.__new__(BaseModelAgent)
         agent.cache_config = SimpleNamespace(kv_transfer_config=None)
         agent.kv_connector = None
-        agent.dist_config = SimpleNamespace(world_size=2)
+        agent.dist_config = SimpleNamespace(world_size=2, dp=1)
         agent.dist_ctx = SimpleNamespace(
             rank=rank,
             cpu_group=dist.group.WORLD,
@@ -3812,7 +3815,7 @@ def _exercise_non_store_graph_refresh_failure_skips_commit(rank, rendezvous):
         agent = BaseModelAgent.__new__(BaseModelAgent)
         agent.cache_config = SimpleNamespace(kv_transfer_config=None)
         agent.kv_connector = None
-        agent.dist_config = SimpleNamespace(world_size=2)
+        agent.dist_config = SimpleNamespace(world_size=2, dp=1)
         agent.dist_ctx = SimpleNamespace(rank=rank, cpu_group=dist.group.WORLD, tp_group=SimpleNamespace(rank=rank))
         agent.all_context = nullcontext
         agent.state = SimpleNamespace(is_sleeping=True)

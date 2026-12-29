@@ -604,6 +604,9 @@ def _sample_gumbel_max(
     else:
         buf = torch.empty((bsz, vocab), dtype=torch.float32, device=logits.device)
     buf.copy_(logits)
+    row_max = buf.amax(dim=-1, keepdim=True)
+    row_max = torch.where(torch.isinf(row_max), torch.zeros_like(row_max), row_max)
+    buf.sub_(row_max)
     if isinstance(temperature, torch.Tensor):
         temp = temperature.float().clamp_min(1e-5).unsqueeze(-1)
         buf.div_(temp)
@@ -818,6 +821,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         self._sample_probs_f32 = None
         self._proposal_z = None
         self._proposal_gather = None
+        self._proposal_row_max = None
         self._proposal_seed = _init_proposal_seed(self.enable_deterministic)
         # Reserve a Philox namespace above the AR/acceptance/recovery streams.
         self._proposal_counter = 1 << 48
@@ -2184,6 +2188,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
             self._sample_probs_f32 = None
             self._proposal_z = None
             self._proposal_gather = None
+            self._proposal_row_max = None
         for layer in self.layers:
             fn = getattr(layer.attn.wo_a, 'on_sleep', None)
             if fn is not None:
@@ -2242,6 +2247,7 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
         self._sample_probs_f32 = None
         self._proposal_z = None
         self._proposal_gather = None
+        self._proposal_row_max = None
         self._weights_materialized = False
         self._has_completed_initial_load = False
         if hasattr(self, '_loaded_checkpoint_keys'):
@@ -2424,6 +2430,7 @@ def alloc_dspark_draft_probs_scratch(agent: Any) -> None:
             rows = agent.cache_config.max_batches * agent.num_spec_tokens
             device = torch.device(agent.device)
             draft_model._sampling_buffer('_proposal_z', rows, w2.vocab_size_padded, device)
+            draft_model._sampling_buffer('_proposal_row_max', agent.cache_config.max_batches, 1, device)
             if w2.all_reduce and w2.rank == tp_rank == 0:
                 draft_model._sampling_buffer('_proposal_gather', w2.tp * rows,
                                              w2.vocab_size_padded, device)

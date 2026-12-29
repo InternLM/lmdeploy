@@ -1856,8 +1856,13 @@ class BaseModelAgent:
             # Propagate the batch maximum for callers that bypass scheduler metadata.
             cache = getattr(self, 'cache_config', None)
             if getattr(cache, 'bounded_swa', False) and getattr(sampling_inputs, 'max_num_logprobs', -1) >= 0:
-                from lmdeploy.pytorch.configurations.deepseek_v41 import exact_swa_on_logprobs
-                if exact_swa_on_logprobs(cache):
+                transfer = getattr(cache, 'kv_transfer_config', None)
+                extra = getattr(transfer, 'kv_connector_extra_config', None) or {}
+                if (getattr(cache, 'swa_exact_on_logprobs', False)
+                        or getattr(cache, 'rl_weight_versioning', False)
+                        or extra.get('swa_exact_on_logprobs')
+                        or extra.get('rl_weight_versioning')
+                        or _envs.env_to_bool('LMDEPLOY_V41_EXACT_SWA_ON_LOGPROBS')):
                     inputs.swa_force_exact = True
             inputs = self._prepare_inputs_prefill(
                 inputs,
@@ -3448,11 +3453,10 @@ class BaseModelAgent:
     def _refresh_updated_graphs(self):
         """Reuse live graphs only after unanimous agreement on stable local
         storage."""
-        sleeping = getattr(getattr(self, 'state', None), 'is_sleeping', False)
+        sleeping = self.state.is_sleeping
         recapture = False
         coordinate = False
-        if (not sleeping and self._shares_target_weights()
-                and not getattr(getattr(self, 'backend_config', None), 'eager_mode', False)):
+        if not sleeping and self._shares_target_weights() and not self.backend_config.eager_mode:
             draft = getattr(getattr(self.spec_agent, 'proposer', None), 'model', None)
             before = getattr(self, '_weight_graph_signature', None)
             recapture = before is not None or any(
@@ -3467,7 +3471,7 @@ class BaseModelAgent:
             coordinate = self._has_distributed_error_vote() and dist.is_initialized()
             if coordinate:
                 reuse, recapture = self._vote_graph_refresh(reuse, recapture, shape)
-            elif getattr(getattr(self, 'dist_config', None), 'world_size', 1) > 1:
+            elif self.dist_config.world_size > 1:
                 reuse = False
             if reuse:
                 self._refresh_replay_tail(shape)
@@ -3690,8 +3694,7 @@ class BaseModelAgent:
     def _live_dp_rejection(self, reject_reason: str | None) -> bool:
         """Live DP workers may be using the CPU group for forward
         synchronization."""
-        sleeping = getattr(getattr(self, 'state', None), 'is_sleeping', False)
-        return reject_reason is not None and not sleeping and getattr(getattr(self, 'dist_config', None), 'dp', 1) > 1
+        return reject_reason is not None and not self.state.is_sleeping and self.dist_config.dp > 1
 
     def _receive_checkpoint_weights(self, request: UpdateWeightsFromIPCRequest, local_error: str | None,
                                     versioned: bool, *, defer_finalize: bool | None = None):

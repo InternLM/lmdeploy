@@ -127,6 +127,18 @@ class DSparkOpsImpl(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def sharded_row_max(
+        self,
+        base: torch.Tensor,
+        bias: torch.Tensor,
+        out: torch.Tensor,
+        valid: int,
+    ) -> torch.Tensor:
+        """Compute per-row FP32 max of sharded Markov logits over ``[0,
+        valid)``."""
+        raise NotImplementedError
+
+    @abstractmethod
     def sharded_gumbel_draw(
         self,
         base: torch.Tensor,
@@ -144,6 +156,7 @@ class DSparkOpsImpl(ABC):
         valid: int,
         shard: int,
         steps: int,
+        row_max: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Draw a Gumbel-max token and shard statistics from sharded Markov
         logits."""

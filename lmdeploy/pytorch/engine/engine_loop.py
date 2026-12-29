@@ -809,16 +809,22 @@ class EngineLoop:
                         attn_tp=self.config.attn_tp,
                         draft_token_ids=drafts, first_token_logprobs=response.logprobs)
                     response.pd_handoff = handoff.model_dump()
-        if cache_inputs is not None and cache_inputs.decode_save_id is not None:
-            self.scheduler.decode_checkpoints.finish(
-                cache_inputs.decode_save_id, out.decode_checkpoint_mask if out is not None else None)
+        # A producer may have stopped in this forward while a borrower
+        # advances. Keep its final save eligible through confirmation.
+        final_saves = {}
         if step_outputs and self.config.defer_decode_store_save:
-            # Queue before the response can release the session, even when
-            # this forward produced no new checkpoint.
             for seq in running:
                 response = step_outputs.get(seq.session_id)
                 if response is not None and response.finish and seq.status == MessageStatus.STOPPED:
-                    self.scheduler.decode_checkpoints.save_last(seq)
+                    final_saves[seq.seq_id] = seq
+        if cache_inputs is not None and cache_inputs.decode_save_id is not None:
+            self.scheduler.decode_checkpoints.finish(
+                cache_inputs.decode_save_id, out.decode_checkpoint_mask if out is not None else None,
+                finishing_ids=final_saves.keys())
+        # Queue before the response can release the session, even when
+        # this forward produced no new checkpoint.
+        for seq in final_saves.values():
+            self.scheduler.decode_checkpoints.save_last(seq)
         if protect:
             forward_inputs, next_running = await self._prefetch_next_inputs()
         if step_outputs is not None:

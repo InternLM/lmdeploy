@@ -496,6 +496,35 @@ class V4ExpertTPWeights(nn.Module):
             self.clear_dirty()
 
 
+def _resolve_requested_v41_moe_backend(build_ctx) -> tuple[str, bool]:
+    """Resolve the requested V4.1 MoE backend from ``build_ctx.moe_backend``
+    and ``LMDEPLOY_V41_MOE_BACKEND``.
+
+    Returns ``(normalized_backend, from_cli)``, mapping ``'deepgemm_mega_moe'``
+    to ``'mega_moe'`` and deferring ``'default'`` to
+    ``LMDEPLOY_V41_MOE_BACKEND`` / ``envs.v41_moe_backend``.
+    """
+    raw_cli = getattr(build_ctx, 'moe_backend', 'default')
+    cli_backend = 'default' if raw_cli is None else str(raw_cli).strip().lower()
+    raw_env = os.environ.get('LMDEPLOY_V41_MOE_BACKEND', envs.v41_moe_backend)
+    env_backend = str(raw_env).strip().lower()
+    if env_backend == 'deepgemm_mega_moe':
+        env_backend = 'mega_moe'
+    if cli_backend == 'default':
+        return env_backend, False
+    if cli_backend == 'deepgemm_mega_moe':
+        if env_backend not in ('auto', 'mega_moe'):
+            raise ValueError(
+                "Conflicting MoE backend configuration: moe_backend='deepgemm_mega_moe' "
+                f'is incompatible with LMDEPLOY_V41_MOE_BACKEND={env_backend!r}.'
+            )
+        return 'mega_moe', True
+    raise ValueError(
+        f'Unsupported moe_backend={cli_backend!r} for DeepSeek-V4.1 FP4 MoE '
+        "(expected 'default' or 'deepgemm_mega_moe')."
+    )
+
+
 class FusedMoEV4FP4(nn.Module):
     """Fused MoE for DeepSeek-V4 routed experts with TP + EP support.
 
@@ -573,9 +602,9 @@ class FusedMoEV4FP4(nn.Module):
                                         device=device)
 
             use_mega_moe = False
-            requested_backend = str(
-                os.environ.get('LMDEPLOY_V41_MOE_BACKEND', envs.v41_moe_backend)
-            ).strip().lower()
+            requested_backend, from_cli = (
+                _resolve_requested_v41_moe_backend(build_ctx) if enable_v41_mxfp4 else ('auto', False)
+            )
             if enable_v41_mxfp4:
                 if requested_backend == 'humming_indexed':
                     logger.warning(
@@ -589,6 +618,10 @@ class FusedMoEV4FP4(nn.Module):
                         'falling back to deterministic Triton MoE backend.'
                     )
                 elif requested_backend == 'mega_moe' and device.type not in ('cuda', 'meta'):
+                    if from_cli:
+                        raise ValueError(
+                            f"moe_backend='deepgemm_mega_moe' requires CUDA or meta device, got {device}."
+                        )
                     logger.warning(
                         "LMDEPLOY_V41_MOE_BACKEND='mega_moe' is incompatible with device=%s; "
                         'falling back to compatible MoE backend.',
@@ -601,6 +634,7 @@ class FusedMoEV4FP4(nn.Module):
                 )
 
                 use_mega_moe = should_use_v41_mega_moe(
+                    backend=requested_backend,
                     ep_size=self.ep_size,
                     ep_group=dist_ctx.ep_gpu_group,
                     dist_config=dist_config,
@@ -652,11 +686,15 @@ class FusedMoEV4FP4(nn.Module):
             # TP-only mode: all experts, FFN dim sharded by TP rank.
             self.expert_offset = 0
             use_humming_indexed = False
-            requested_backend = str(
-                os.environ.get('LMDEPLOY_V41_MOE_BACKEND', envs.v41_moe_backend)
-            ).strip().lower()
+            requested_backend, from_cli = (
+                _resolve_requested_v41_moe_backend(build_ctx) if enable_v41_mxfp4 else ('auto', False)
+            )
             if enable_v41_mxfp4:
                 if requested_backend == 'mega_moe':
+                    if from_cli:
+                        raise ValueError(
+                            "moe_backend='deepgemm_mega_moe' is incompatible with ep_size=1 (requires ep_size > 1)."
+                        )
                     logger.warning(
                         "LMDEPLOY_V41_MOE_BACKEND='mega_moe' is incompatible with ep_size=1 "
                         '(requires ep_size > 1); falling back to compatible MoE backend.'
@@ -680,6 +718,7 @@ class FusedMoEV4FP4(nn.Module):
                 )
 
                 use_humming_indexed, _, _ = should_use_v41_humming_indexed(
+                    backend=requested_backend,
                     ep_size=1,
                     tp=tp,
                     hidden_dim=hidden_dim,

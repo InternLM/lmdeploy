@@ -22,8 +22,18 @@ from lmdeploy.pytorch.model_inputs import ModelInputs
 from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
 from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs, ARSpecExtraOutputs
 from lmdeploy.pytorch.strategies.ar_spec.step_inputs import ARSpecStepInputs
-from tests.pytorch.kv_connector.test_v41_mooncake_4owner_replay import _cache, _complete, _inputs, _issue, _paging
-from tests.pytorch.paging.test_v41_hot_swa_trie import HOT, _scheduler, _seed
+from tests.pytorch.kv_connector.test_v41_mooncake_4owner_replay import _cache as _base_cache
+from tests.pytorch.kv_connector.test_v41_mooncake_4owner_replay import _complete, _inputs, _issue, _paging
+from tests.pytorch.paging.test_v41_hot_swa_trie import HOT, _seed
+from tests.pytorch.paging.test_v41_hot_swa_trie import _scheduler as _base_scheduler
+
+
+def _scheduler(policy=HOT, mode='compact', slots=4):
+    return _base_scheduler(policy=policy, mode=mode, slots=slots)
+
+
+def _cache(policy=HOT, **kwargs):
+    return _base_cache(policy=policy, **kwargs)
 
 
 def _maker(scheduler):
@@ -193,6 +203,9 @@ def _engine(scheduler):
     worker = BaseModelAgent.__new__(BaseModelAgent)
     worker.all_context = nullcontext
     worker.cache_config = scheduler.cache_config
+    worker.backend_config = SimpleNamespace(eager_mode=False)
+    worker.dist_config = SimpleNamespace(dp=1, world_size=1)
+    worker.state = SimpleNamespace(is_sleeping=False)
     worker.memdecode_agent = None
     worker._clear_weight_round()
     engine.executor.get_weight_update_state.side_effect = worker.get_weight_update_state
@@ -660,7 +673,8 @@ def test_distributed_rejection_drains_trainer_before_refusing_write(monkeypatch,
     agent.cache_config.kv_transfer_config.kv_connector_extra_config['rl_weight_versioning'] = versioned
     agent.kv_connector = object()
     agent._model_update_group = {'g': object()}
-    agent.dist_config = SimpleNamespace(world_size=1)
+    agent.dist_config = SimpleNamespace(dp=1, world_size=1)
+    agent.state = SimpleNamespace(is_sleeping=False)
     agent.all_context = nullcontext
     agent.patched_model = Mock()
     model = agent.patched_model.get_model()
@@ -863,7 +877,10 @@ def test_ray_wakeup_rejects_mismatched_worker_capacity():
     executor.update_configs.assert_called_once()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9),
+    reason='CUDA SM89+ (FP8) required',
+)
 @torch.inference_mode()
 def test_cancelled_prefill_rebuilds_replica_from_fresh_rows():
     """The old cursor is 160, but a cancelled device forward wrote through
@@ -1237,7 +1254,9 @@ def _exercise_unfrozen_engram_updates(rank, rendezvous):
         agent = BaseModelAgent.__new__(BaseModelAgent)
         agent.all_context = nullcontext
         agent.cache_config = SimpleNamespace(kv_transfer_config=None)
-        agent.dist_config = SimpleNamespace(world_size=2)
+        agent.backend_config = SimpleNamespace(eager_mode=False)
+        agent.state = SimpleNamespace(is_sleeping=True)
+        agent.dist_config = SimpleNamespace(dp=1, world_size=2)
         agent.dist_ctx = SimpleNamespace(cpu_group=dist.group.WORLD, tp_group=SimpleNamespace(rank=rank))
         agent.patched_model = SimpleNamespace(get_model=lambda: model)
         agent.spec_agent = SimpleNamespace(get_model=lambda: None, split_updated_weights=lambda ws: (ws, []))
