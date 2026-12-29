@@ -569,7 +569,9 @@ class Engine(EngineBase):
                 continue
             # TODO: support 1 session n sequence
             sampling_param = req.data['sampling_param']
-            if any(seq.status == MessageStatus.WAITING_FOR_REMOTE_KVS for seq in sess.sequences.values()):
+            if any(
+                    getattr(seq, 'status', None) == MessageStatus.WAITING_FOR_REMOTE_KVS
+                    for seq in sess.sequences.values()):
                 self._response(req.resp, ResponseType.NOT_SUPPORTED,
                                err_msg='The previous remote KV load is still draining. Retry after it completes.')
                 continue
