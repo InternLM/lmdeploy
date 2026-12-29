@@ -494,6 +494,12 @@ class ExecutorBase:
         if model_config is None:
             model_config = getattr(self, 'model_config', None)
         state_specs = getattr(model_config, 'state_cache_specs', None)
+        if (getattr(cache_config, 'device_type', None) == 'ascend' and state_specs
+                and model_config is getattr(self, 'model_config', None)):
+            from lmdeploy.pytorch.backends.ascend.kda_state import KDAState, checkpoint_ring
+            cache_config.kda_checkpoint_ring = checkpoint_ring(cache_config, model_config, self.specdecode_config)
+            if cache_config.kda_checkpoint_ring:
+                return KDAState(cache_config, state_specs, 'meta').allocation.nbytes
         mems = StateCacheEngine.get_state_slot_nbytes(states_shapes, state_specs=state_specs)
         if (getattr(model_config, 'enable_replayssm', False)
                 and not getattr(self, '_replayssm_memory_logged', False)):

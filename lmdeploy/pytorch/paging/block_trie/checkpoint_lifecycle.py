@@ -389,7 +389,12 @@ class StateCheckpointLifecycle:
             return False
         if state_manager.get_num_free_runtime() > 0:
             return True
-        self.evict(1)
+        if state_manager.checkpoint_allocator is not None:
+            borrowed = (node for node in self._index.unique_nodes()
+                        if node.state_checkpoint and state_manager.is_runtime_slot(node.state_checkpoint.slot))
+            self._evict_checkpoints(borrowed, 1)
+        else:
+            self.evict(1)
         return state_manager.get_num_free_runtime() > 0
 
     def make_load_state_available(self, seq: SchedulerSequence) -> bool:

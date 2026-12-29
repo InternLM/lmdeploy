@@ -254,6 +254,26 @@ Consumer rows and layer rows are different identities:
 Layer rows are state-cache metadata. They are not used to give standard K/V or
 operator-requested block caches synthetic model-layer identities.
 
+### Native Ascend GLM MTP checkpoints
+
+With prefix caching or Mooncake Store enabled, the hybrid Ascend backend
+uses a single recurrent row per KDA layer at each aligned prefill boundary.
+This applies when the verification width divides the 64-token GLM block
+size, including three draft tokens (width four). Other widths keep the full
+ring. Live requests retain every speculative position for rollback.
+
+For `R` live slots (including slot zero), width `W` and `C` dedicated trie
+and Store slots, each layer owns `R * W + C` recurrent rows. A checkpoint
+uses the entire convolution history and one FP32 recurrent row. The trie
+can borrow position zero of an idle runtime ring. Only borrowed rows can
+be evicted to admit new requests. KPool tails stay private to each request
+because every aligned boundary has an empty tail.
+
+Mooncake maps each logical slot to the same physical row used by local
+copies. Its layout fingerprint isolates these objects from full-ring
+entries. A restore writes only the boundary position. Every subsequent
+position is overwritten by verification before it can be selected.
+
 ### Indexed compact state
 
 CUDA Qwen3.5 and GLM-5.3 Flash use unified compact state as their only

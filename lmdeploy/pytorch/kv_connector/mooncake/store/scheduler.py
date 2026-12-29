@@ -456,6 +456,8 @@ class MooncakeStoreScheduler:
         elif self._is_hybrid:
             state_slot = int(request.logical_state)
             runtime_pool_end = self._cache_config.num_state_caches - self._cache_config.num_store_state_caches
+            if self._cache_config.kda_checkpoint_ring:
+                runtime_pool_end = self._cache_config.runtime_state_slots
             if not 0 < state_slot < runtime_pool_end:
                 raise ValueError('Mooncake hybrid load requires an allocated runtime state slot')
 

@@ -86,10 +86,21 @@ def _scatter_block(
     return addresses, list(row_block_sizes)
 
 
+@dataclass(frozen=True)
+class _StateRow:
+    base: int
+    stride: int
+    size: int
+    indices: tuple[int, ...] | None
+
+    def address(self, slot: int) -> int:
+        return self.base + self.stride * (slot if self.indices is None else self.indices[slot])
+
+
 def _state_row_layout(
     registrations: tuple[MooncakeStoreStateRegistration, ...],
-) -> tuple[tuple[int, int, int], ...]:
-    """Resolve state fragments as (base address, slot stride, payload size).
+) -> tuple[_StateRow, ...]:
+    """Resolve physical state fragments for each logical slot.
 
     Packed pools have one row of slots; layer-major pools have one per layer. Persisted ranges remain inside the
     registered storage, but need not fill the physical slot stride. Save and load use the same fragment order.
@@ -102,20 +113,20 @@ def _state_row_layout(
             ranges = ((0, region.slot_size),)
         for row in range(region.size // row_size):
             base = region.address + row * row_size
-            rows.extend((base + offset, region.slot_size, size) for offset, size in ranges)
+            rows.extend(_StateRow(base + offset, region.slot_size, size, region.slot_indices)
+                        for offset, size in ranges)
     return tuple(rows)
 
 
 def _scatter_state(
-    rows: tuple[tuple[int, int, int], ...],
+    rows: tuple[_StateRow, ...],
     num_slots: int,
     slot: int,
 ) -> tuple[list[int], list[int]]:
     """Resolve the persisted fragments of one physical state slot."""
     if slot < 0 or slot >= num_slots:
         raise ValueError(f'state slot {slot} is outside [0, {num_slots})')
-    addresses = [base + slot * stride for base, stride, _ in rows]
-    return addresses, [size for _, _, size in rows]
+    return [row.address(slot) for row in rows], [row.size for row in rows]
 
 
 def _new_replicate_config() -> Any:
@@ -209,7 +220,7 @@ class KVCacheStoreSendingThread(threading.Thread):
             request.request_id,
             len(request.block_ids),
             request.state.boundary_tokens if request.state is not None else None,
-            sum(size for _, _, size in self.state_rows) if request.state is not None else 0,
+            sum(row.size for row in self.state_rows) if request.state is not None else 0,
         )
 
     def _owned_entries(

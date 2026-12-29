@@ -431,6 +431,10 @@ class MooncakeStoreWorker:
             slot_size = int(tensor.stride(entry_axis)) * int(tensor.element_size())
             if slot_count <= 0 or slot_size <= 0:
                 raise ValueError(f'state cache pool {index} must contain non-empty slots')
+            indices = pool.slot_indices
+            if indices is not None and (not indices or min(indices) < 0 or max(indices) >= slot_count
+                                        or len(set(indices)) != len(indices)):
+                raise ValueError('Invalid logical to physical state slot mapping.')
             registrations.append(
                 MooncakeStoreStateRegistration(
                     name=f'state_pool.{index}',
@@ -439,6 +443,7 @@ class MooncakeStoreWorker:
                     slot_count=slot_count,
                     slot_size=slot_size,
                     transfer_ranges=pool.transfer_ranges,
+                    slot_indices=indices,
                 ))
             backing_storages.add(storage_address)
         return tuple(registrations), len(backing_storages)
@@ -559,6 +564,11 @@ class MooncakeStoreWorker:
         state_registrations, state_backing_storages = self._build_state_registrations(state_cache_pools)
         row_block_sizes = self._prepare_transfer_layout(registrations) if registrations else ()
         # Publish the same immutable identity to lookup and both transfer threads.
+        if self._cache_config.kda_checkpoint_ring:
+            if (len(state_registrations) != 2 or state_registrations[1].slot_indices is None
+                    or len(state_registrations[1].slot_indices) != state_registrations[0].slot_count):
+                raise ValueError('KDA Store requires matching convolution and recurrent slots.')
+            cache_schema = 'ascend-kda-aligned-v1'
         if cache_schema:
             self.key_metadata = replace(self.key_metadata, layout_fingerprint=self._layout_fingerprint(
                 kv_caches, state_registrations, row_block_sizes, cache_schema))
@@ -610,6 +620,10 @@ class MooncakeStoreWorker:
         """Submit each new request to the background receiver once."""
         for request in connector_metadata.load_requests:
             if request.state_destination is not None:
+                if self._cache_config.kda_checkpoint_ring and (
+                        not 0 < request.state_destination < self._cache_config.runtime_state_slots
+                        or request.remote_block_count <= 0):
+                    raise ValueError('Invalid KDA runtime destination or prefix length.')
                 if (request.state_unit_id is not None) != (self.key_metadata.state_schema is not None):
                     raise ValueError('Store load state destination does not match registered schema mode.')
         receiver = self.kv_recv_thread
@@ -640,6 +654,10 @@ class MooncakeStoreWorker:
             return
         for request in requests:
             if request.state is not None:
+                if self._cache_config.kda_checkpoint_ring:
+                    boundary = (request.start_block + len(request.block_ids)) * self.key_metadata.block_size
+                    if boundary <= 0 or request.state.boundary_tokens != boundary:
+                        raise ValueError('KDA state must correspond to the final complete block.')
                 direct = isinstance(request.state, MooncakeStoreCompactStateSave)
                 if direct != (self.key_metadata.state_schema is not None):
                     raise ValueError('Store save state source does not match registered schema mode.')
