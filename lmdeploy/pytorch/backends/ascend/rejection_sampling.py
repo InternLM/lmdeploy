@@ -7,6 +7,8 @@ from ..default.rejection_sampling import DefaultRejectionSamplingImpl
 class AscendRejectionSamplingImpl(DefaultRejectionSamplingImpl):
     """Select the portable sampler or the optional Ascend Triton kernels."""
 
+    supports_target_row_map = False
+
     def forward(self, target_logits, draft_token_ids, bonus_token_ids, *, is_greedy,
                 random_seeds, random_offsets, draft_probs=None, greedy_target_token_ids=None):
         import os

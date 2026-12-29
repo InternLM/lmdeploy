@@ -17,6 +17,8 @@ def _allocate_outputs(draft_token_ids: torch.LongTensor):
 class MacaRejectionSamplingImpl(DefaultRejectionSamplingImpl):
     """Triton rejection sampling on MACA with CPU fallback."""
 
+    supports_target_row_map = False
+
     def forward_greedy(
         self,
         target_token_ids: torch.LongTensor,

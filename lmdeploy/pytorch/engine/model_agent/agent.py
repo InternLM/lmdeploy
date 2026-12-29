@@ -4372,10 +4372,11 @@ class BaseModelAgent:
         # receipt of the final bucket. Finish GPU transfer/repack before opening KV.
         if 'weights' in tags or (need_weight_restore and 'kv_cache' in tags):
             device = next(self.patched_model.get_model().parameters()).device
-            assert device.type in ['cpu', 'meta']
+            assert (device.type in ['cpu', 'meta']
+                    or (device.type == 'cuda' and getattr(self, '_weights_offloaded', False)))
             spec_model = self.spec_agent.get_model()
 
-            if device.type == 'cpu':
+            if device.type != 'meta':
                 try:
                     self._restore_offloaded_weights(self.patched_model.get_model(), spec_model)
                 except Exception:
