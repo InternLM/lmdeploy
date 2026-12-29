@@ -5,7 +5,7 @@ import torch
 
 from lmdeploy.pytorch.models.patch import get_build_model_context
 
-from .base import MoeType, SoftmaxTopK  # noqa: F401
+from .base import MoeType, SoftmaxTopK, ep_routed_reduce_required  # noqa: F401
 from .v4_fp4 import FusedMoEV4FP4  # noqa: F401
 
 
