@@ -35,6 +35,11 @@ def _compact(actual_ids, width=1):
     return BatchedLogProbs(vals=vals, indices=indices)
 
 
+def _scoring_message(k=0, extra_ids=None):
+    param = SamplingParam(num_logprobs=k, logprob_start_len=0, logprob_extra_token_ids=extra_ids)
+    return SimpleNamespace(logprob_start_pos=0, sampling_param=param, resp=SimpleNamespace(_input_logprobs=None))
+
+
 def test_logprob_start_position_is_request_relative():
     seq = object.__new__(SchedulerSequence)
     seq.input_start_pos = 17
@@ -48,12 +53,7 @@ def test_logprob_start_position_is_request_relative():
 
 def test_engine_loop_accumulates_mixed_rows_in_chunk_order():
     loop = EngineLoop.__new__(EngineLoop)
-    messages = [
-        SimpleNamespace(logprob_start_pos=0,
-                        resp=SimpleNamespace(_input_logprobs=None)),
-        SimpleNamespace(logprob_start_pos=0,
-                        resp=SimpleNamespace(_input_logprobs=None)),
-    ]
+    messages = [_scoring_message(), _scoring_message()]
     inputs = SimpleNamespace(
         is_decoding=False,
         logits_indices=torch.tensor([0, 1, 3]),
@@ -110,16 +110,25 @@ def test_engine_loop_rejects_malformed_compact_scoring_segments():
             messages, inputs)
 
 
-def test_engine_loop_keeps_only_own_requested_token_columns():
-    """Rows carry the batch union of logprob_extra_token_ids; each request gets
-    its own."""
+@pytest.mark.parametrize('widths', [(1, 3), (3, 1)])
+def test_engine_loop_keeps_per_request_top_logprobs(widths):
+    # The target is also top-1. Extra candidates would cause /generate to drop it.
+    messages = [_scoring_message(k) for k in widths]
+    indices = torch.tensor([[3, 3, 4, 2], [3, 3, 4, 2]], dtype=torch.int32)
+    vals = torch.tensor([[4., 4., 3., 2.], [4., 4., 3., 2.]])
+    inputs = SimpleNamespace(is_decoding=False, logits_indices=torch.arange(2),
+                             seq_logit_length=torch.tensor([1, 1]))
+    EngineLoop._append_input_logprobs(
+        SimpleNamespace(logprobs=BatchedLogProbs(vals=vals, indices=indices)), messages, inputs)
 
-    def message(ids):
-        return SimpleNamespace(logprob_start_pos=0,
-                               sampling_param=SimpleNamespace(logprob_extra_token_ids=ids),
-                               resp=SimpleNamespace(_input_logprobs=None))
+    assert messages[widths.index(1)].resp._input_logprobs == [([4., 4.], [3, 3])]
+    assert messages[widths.index(3)].resp._input_logprobs == [([4., 4., 3., 2.], [3, 3, 4, 2])]
 
-    plain, scorer = message(None), message((32, 33))
+
+@pytest.mark.parametrize(('k', 'expected'), [(0, [8, 32, 33]), (1, [8, 9, 32, 33])])
+def test_engine_loop_keeps_only_own_requested_token_columns(k, expected):
+    """Extra IDs start after the batch-wide top-k, even for a k=0 scorer."""
+    plain, scorer = _scoring_message(1), _scoring_message(k, (32, 33))
     # columns: [target, top-1, union of requested ids (32, 33)]
     indices = torch.tensor([[7, 7, 32, 33], [8, 9, 32, 33]], dtype=torch.int32)
     vals = -indices.float()
@@ -131,8 +140,7 @@ def test_engine_loop_keeps_only_own_requested_token_columns():
         [plain, scorer], inputs)
 
     assert plain.resp._input_logprobs == [([-7.0, -7.0], [7, 7])]
-    assert scorer.resp._input_logprobs == [([-8.0, -9.0, -32.0, -33.0],
-                                             [8, 9, 32, 33])]
+    assert scorer.resp._input_logprobs == [([-float(i) for i in expected], expected)]
 
     bad = BatchedLogProbs(vals=vals[:, :3], indices=indices[:, :3])
     with pytest.raises(RuntimeError, match='requested-token columns'):
@@ -301,7 +309,7 @@ def test_zero_token_prefill_finishes_without_committing_inert_token(
 
 
 def test_removed_request_does_not_shift_other_logprob_rows():
-    live = SimpleNamespace(resp=SimpleNamespace(_input_logprobs=None))
+    live = _scoring_message()
     inputs = SimpleNamespace(is_decoding=False, logits_indices=torch.tensor([0, 1]),
                              seq_logit_length=torch.tensor([1, 1]))
     EngineLoop._append_input_logprobs(SimpleNamespace(logprobs=_compact([7, 9])),
