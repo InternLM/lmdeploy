@@ -18,13 +18,18 @@ from lmdeploy.pytorch.nn.linear import (
 )
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
+from .patch import add_prefix
 from .utils.cudagraph import CudaGraphMixin
 
 
 class MistralAttention(nn.Module):
     """Rewrite module of MistralAttention."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         num_heads = config.num_attention_heads
@@ -44,6 +49,7 @@ class MistralAttention(nn.Module):
             quant_config=quantization_config,
             dtype=dtype,
             device=device,
+            prefix=add_prefix('qkv_proj', prefix),
         )
 
         # rotary embedding
@@ -65,7 +71,8 @@ class MistralAttention(nn.Module):
                                    quant_config=quantization_config,
                                    dtype=dtype,
                                    device=device,
-                                   is_tp=True)
+                                   is_tp=True,
+                                   prefix=add_prefix('o_proj', prefix))
 
     def forward(
         self,
@@ -113,7 +120,11 @@ class MistralAttention(nn.Module):
 class MistralMLP(nn.Module):
     """mlp."""
 
-    def __init__(self, config: PretrainedConfig, dtype: torch.dtype = None, device: torch.device = None):
+    def __init__(self,
+                 config: PretrainedConfig,
+                 dtype: torch.dtype = None,
+                 device: torch.device = None,
+                 prefix: str = ''):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         # gate up
@@ -125,6 +136,7 @@ class MistralMLP(nn.Module):
             device=device,
             quant_config=quantization_config,
             is_tp=True,
+            prefix=add_prefix('gate_up_proj', prefix),
         )
 
         # silu and mul
@@ -137,7 +149,8 @@ class MistralMLP(nn.Module):
                                            quant_config=quantization_config,
                                            dtype=dtype,
                                            device=device,
-                                           is_tp=True)
+                                           is_tp=True,
+                                           prefix=add_prefix('down_proj', prefix))
 
     def forward(self, x):
         """forward."""
@@ -159,10 +172,13 @@ class MistralDecoderLayer(nn.Module):
         quantization_config = getattr(config, 'quantization_config', None)
 
         # build attention layer
-        self.self_attn = MistralAttention(config, dtype=dtype, device=device)
+        self.self_attn = MistralAttention(config,
+                                          dtype=dtype,
+                                          device=device,
+                                          prefix=f'model.layers.{layer_idx}.self_attn')
 
         # build MLP
-        self.mlp = MistralMLP(config, dtype=dtype, device=device)
+        self.mlp = MistralMLP(config, dtype=dtype, device=device, prefix=f'model.layers.{layer_idx}.mlp')
 
         # build input layer norm
         self.input_layernorm = RMSNorm(config.hidden_size,
@@ -308,7 +324,8 @@ class MistralForCausalLM(nn.Module, CudaGraphMixin):
                                             config.vocab_size,
                                             bias=False,
                                             dtype=dtype,
-                                            device=device)
+                                            device=device,
+                                            prefix=add_prefix('lm_head', ''))
 
     def forward(
         self,

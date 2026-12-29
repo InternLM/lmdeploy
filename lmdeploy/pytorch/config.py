@@ -102,6 +102,14 @@ def _parse_compressed_tensors_config(quant_config: Mapping[str, Any]):
     ignored_layers = quant_config.get('ignore', [])
     if not isinstance(ignored_layers, list) or not all(isinstance(rule, str) for rule in ignored_layers):
         raise ValueError('Compressed-tensors `ignore` must be a list of strings.')
+    # D7-7: unsupported spellings are rejected loudly, not silently
+    # tolerated. `modules_to_not_convert` is AWQ/GPTQ-only spelling; a CT
+    # checkpoint carrying it otherwise loses its exclusions (the key is
+    # invisible here), quantizes the dense modules, and fails later with a
+    # misleading KeyError at weight loading (review of #5215).
+    if 'modules_to_not_convert' in quant_config:
+        raise ValueError('Compressed-tensors checkpoints spell exclusions `ignore`: `modules_to_not_convert` '
+                         'is AWQ/GPTQ-only spelling and is not supported here. Rename the key to `ignore`.')
 
     weights = group.get('weights')
     if not isinstance(weights, Mapping):
@@ -1558,9 +1566,15 @@ class QuantizationConfig:
             if self.ignored_layers and not prefix:
                 raise ValueError('gptq dispatch requires a non-empty canonical module '
                                  'prefix when the checkpoint carries ignore rules')
-            if self.ignored_layers and any(prefix in layer for layer in self.ignored_layers):
-                return None
-            return 'awq'
+            # Exact/ancestor matching. NOTE: this is *stricter* than the
+            # compressed-tensors matcher (exact/`re:`-only, no ancestor
+            # matching) and looser than the generic substring arm — a ct
+            # checkpoint's ancestor rule never matches a descendant module,
+            # which then stays quantized. Substring containment would
+            # densify a whole routed-expert stack from a rule targeting a
+            # single expert projection.
+            is_ignore = any(prefix == rule or prefix.startswith(f'{rule}.') for rule in self.ignored_layers)
+            return None if is_ignore else 'awq'
         if self.quant_method == 'compressed-tensors':
             if module_kind == 'norm':
                 return None

@@ -84,7 +84,8 @@ class GlmMoeDsaIndexer(nn.Module):
                                            dtype=dtype,
                                            device=device,
                                            is_tp=False,
-                                           quant_config=quant_config)
+                                           quant_config=quant_config,
+                                           prefix=add_prefix('wk', prefix))
             self.weights_proj = build_colwise_linear(self.dim,
                                                      self.n_heads,
                                                      bias=False,

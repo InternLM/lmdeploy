@@ -15,7 +15,7 @@ from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 from .patch import build_model_from_hf_config
 from .siglip import SiglipVisionModel
 from .utils.cudagraph import CudaGraphMixin
-from .utils.model import DeployModelMixin
+from .utils.model import DeployModelMixin, add_language_root_rules
 
 
 class Gemma3RMSNorm(nn.Module):
@@ -124,6 +124,14 @@ class Gemma3VLInputProcessor(BaseModelInputProcessor):
 
 class Gemma3ForConditionalGeneration(nn.Module, CudaGraphMixin, DeployModelMixin):
 
+    @classmethod
+    def update_quant_config(cls, quant_config):
+        """Also match text-tower rules against the root-stripped spelling."""
+        quant_config = add_language_root_rules(quant_config, 'language_model.')
+        if quant_config is None or quant_config.quant_method == 'compressed-tensors':
+            return quant_config
+        return super().update_quant_config(quant_config)
+
     def __init__(self,
                  config: PretrainedConfig,
                  ctx_mgr: StepContextManager,
@@ -135,7 +143,11 @@ class Gemma3ForConditionalGeneration(nn.Module, CudaGraphMixin, DeployModelMixin
         text_config = config.text_config
         self.sliding_window = text_config.sliding_window
         self.language_model = build_model_from_hf_config(text_config, dtype=dtype, device=device)
-        self.vision_tower = SiglipVisionModel(config=config.vision_config, ctx_mgr=ctx_mgr, dtype=dtype, device=device)
+        self.vision_tower = SiglipVisionModel(config=config.vision_config,
+                                              ctx_mgr=ctx_mgr,
+                                              dtype=dtype,
+                                              device=device,
+                                              prefix='vision_tower')
         self.multi_modal_projector = Gemma3MultiModalProjector(config, ctx_mgr=ctx_mgr, dtype=dtype, device=device)
         self.input_processor = Gemma3VLInputProcessor(self.config, dtype=dtype)
 
