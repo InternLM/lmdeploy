@@ -765,3 +765,144 @@ def test_local_ipc_pause_outputs_allows_inflight_input_before_pause():
             server.close()
 
     asyncio.run(_run())
+
+
+@pytest.mark.skipif(not is_local_ipc_supported(), reason='Linux AF_UNIX SOCK_SEQPACKET + /dev/shm required')
+@pytest.mark.parametrize('fail_rank', [1, 0])
+@pytest.mark.parametrize('use_shm', [False, True])
+def test_local_ipc_send_all_sync_broken_pipe_raises_and_releases_shm(monkeypatch, fail_rank, use_shm):
+    """Verify synchronous BrokenPipeError raises from send_all() and cleanly
+    closes SHM refs without leak or negative refcount."""
+    import socket
+
+    from lmdeploy.pytorch.engine.executor import ray_local_ipc as mod
+
+    created_refs = []
+    orig_shared_ref = mod._SharedFileRef
+
+    class _TrackedSharedFileRef(orig_shared_ref):
+
+        def __init__(self, file_obj, refs: int):
+            super().__init__(file_obj, refs)
+            self.raw_file = file_obj
+            created_refs.append(self)
+
+    monkeypatch.setattr(mod, '_SharedFileRef', _TrackedSharedFileRef)
+
+    server = LocalIPCServer(2)
+    pairs = [socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET) for _ in range(2)]
+    try:
+        for rank, (drv_sock, wrk_sock) in enumerate(pairs):
+            drv_sock.setblocking(False)
+            wrk_sock.setblocking(False)
+            server._channels[rank] = mod._AsyncSeqPacketChannel(
+                drv_sock,
+                on_frame=lambda kind, ep, payload, r=rank: server._on_worker_frame(r, kind, ep, payload),
+                on_error=lambda exc, r=rank: server._on_channel_error(r, exc),
+            )
+        # Closing the peer triggers synchronous BrokenPipeError on send_nowait.
+        pairs[fail_rank][1].close()
+        payload = b'x' * (server._inline_max + 4096) if use_shm else {'seq': 1}
+        with pytest.raises(RuntimeError, match=f'rank {fail_rank} disconnected'):
+            server.send_all(payload)
+        assert server._error is not None
+        if use_shm:
+            assert len(created_refs) == 1
+            ref = created_refs[0]
+            assert ref._refs == 0
+            assert ref.file is None
+            assert ref.raw_file.closed
+        else:
+            assert created_refs == []
+    finally:
+        server.close()
+        for drv_sock, wrk_sock in pairs:
+            drv_sock.close()
+            wrk_sock.close()
+
+
+def test_ray_executor_init_and_local_ipc_partial_submit_state(monkeypatch):
+    """Verify RayExecutor initializes _prev_out/may_partially_submit and tracks
+    partial submit across local IPC and Ray RPC paths."""
+    pytest.importorskip('ray')
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.engine.executor import ray_executor as mod
+
+    fake_worker = Mock()
+    fake_worker.init_process_group.remote.return_value = 'pg_ref'
+    fake_worker.warmup_dist.remote.return_value = 'warmup_ref'
+
+    monkeypatch.setattr(mod.ExecutorBase, '__init__', lambda self, **kwargs: setattr(self, 'dp', 1)
+                        or setattr(self, 'dist_config', kwargs['dist_config']))
+    monkeypatch.setattr(mod, 'RayContext', lambda *args, **kwargs: SimpleNamespace(get_placement_group=lambda: None))
+    monkeypatch.setattr(mod, '_get_master_addr', lambda: '127.0.0.1')
+    monkeypatch.setattr(mod, '_get_master_port', lambda: 29500)
+    monkeypatch.setattr(mod.RayExecutor, '_init_workers_ray', lambda self, pg, kwargs: [fake_worker])
+    monkeypatch.setattr(mod.RayExecutor, '_init_distributed_environment_by_device', lambda self, device_type: None)
+    monkeypatch.setattr(mod.ray, 'get', lambda refs, timeout=None: refs)
+
+    ex = mod.RayExecutor(
+        model_path='dummy',
+        model_config=SimpleNamespace(),
+        cache_config=SimpleNamespace(),
+        backend_config=SimpleNamespace(moe_backend=None),
+        dist_config=SimpleNamespace(attn_tp=1, dp=1, dp_rank=0, world_size=1),
+        misc_config=SimpleNamespace(),
+        device_type='cpu',
+    )
+    assert ex._prev_inputs is None
+    assert ex._prev_out is None
+    assert ex.may_partially_submit is False
+
+    # 1. Under _local_ipc, forward_async sets may_partially_submit=True BEFORE send_all()
+    #    and keeps _prev_out=None on both success and synchronous failure.
+    observed_flags = []
+
+    class _CheckingIPC:
+
+        def __init__(self, *, fail: bool = False):
+            self.fail = fail
+
+        def send_all(self, payload):
+            observed_flags.append((ex.may_partially_submit, ex._prev_out))
+            if self.fail:
+                raise RuntimeError('Local IPC worker rank 1 disconnected')
+
+    ex._local_ipc = _CheckingIPC(fail=False)
+    asyncio.run(ex.forward_async({'inputs': None}))
+    assert observed_flags == [(True, None)]
+    assert ex.may_partially_submit is True
+    assert ex._prev_out is None
+    assert len(ex._output_steps) == 1
+
+    ex._local_ipc = _CheckingIPC(fail=True)
+    with pytest.raises(RuntimeError, match='rank 1 disconnected'):
+        asyncio.run(ex.forward_async({'inputs': None}))
+    assert observed_flags == [(True, None), (True, None)]
+    assert ex.may_partially_submit is True
+    assert ex._prev_out is None
+    assert len(ex._output_steps) == 1
+
+    # 2. Under Ray RPC fallback, failure before remote dispatch leaves may_partially_submit=False,
+    #    and dispatch flips it to True right before worker.forward_async.remote().
+    ex._local_ipc = None
+    ex.dag = object()
+    monkeypatch.setattr(mod.ray, 'put', Mock(side_effect=RuntimeError('put failed')))
+    with pytest.raises(RuntimeError, match='put failed'):
+        asyncio.run(ex.forward_async({'inputs': None}))
+    assert ex.may_partially_submit is False
+    assert ex._prev_out is None
+
+    remote_flags = []
+
+    def _remote(ref):
+        remote_flags.append(ex.may_partially_submit)
+        return 'out_ref'
+
+    fake_worker.forward_async.remote.side_effect = _remote
+    monkeypatch.setattr(mod.ray, 'put', lambda obj: 'in_ref')
+    asyncio.run(ex.forward_async({'inputs': None}))
+    assert remote_flags == [True]
+    assert ex.may_partially_submit is True
+    assert ex._prev_out == ['out_ref']

@@ -415,6 +415,9 @@ class RayExecutor(ExecutorBase):
             logger.info('Init ray workers.')
             self.workers = self._init_workers_ray(placement_group, worker_kwargs)
             self.dag = None
+            self._prev_inputs = None
+            self._prev_out = None
+            self.may_partially_submit = False
             self._local_ipc: LocalIPCServer | None = None
             self._prefetch_task: asyncio.Task = None
             self.remote_outs: asyncio.Queue = None
@@ -768,8 +771,11 @@ class RayExecutor(ExecutorBase):
 
     async def forward_async(self, inputs):
         """Start forward."""
+        # Failure while joining N-1 proves N was never submitted.
+        self.may_partially_submit = False
         local_ipc = getattr(self, '_local_ipc', None)
         if local_ipc is not None:
+            self.may_partially_submit = True
             local_ipc.send_all(inputs)
         else:
             if self.dag is None:
@@ -795,6 +801,7 @@ class RayExecutor(ExecutorBase):
 
             self._prev_inputs = ray.put(inputs)
             # non-compiled dag would add input object ref, and the ref can not be released in python
+            self.may_partially_submit = True
             self._prev_out = [
                 worker.forward_async.remote(self._prev_inputs) for worker in self.workers
             ]

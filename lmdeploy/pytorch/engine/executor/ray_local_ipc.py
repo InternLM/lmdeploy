@@ -694,6 +694,9 @@ class LocalIPCServer:
                     raise RuntimeError('Local IPC channel missing.')
                 dispatched += 1
                 ch.send_nowait(data, shm_ref)
+            # send_nowait reports synchronous disconnects through the channel callback.
+            if self._error is not None:
+                raise self._error
         except BaseException:
             if shm_ref is not None:
                 for _ in range(self.num_workers - dispatched):
