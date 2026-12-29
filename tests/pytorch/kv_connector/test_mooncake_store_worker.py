@@ -2110,7 +2110,7 @@ def test_rl_failed_commit_then_full_refresh_restores_only_new_routes(tmp_path, m
     peer = 'different'
 
     def gather(out, local, group):
-        if isinstance(local, tuple) and len(local) == 2:
+        if isinstance(local, tuple) and len(local) == 2 and isinstance(local[0], str):
             out[:] = [local, (peer, None)]
         else:
             out[:] = [local, local]

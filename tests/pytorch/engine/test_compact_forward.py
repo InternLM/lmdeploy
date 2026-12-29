@@ -445,6 +445,7 @@ def test_async_step_continues_chunks_from_final_with_current_bank(monkeypatch, w
                                 state_caches=[reference.conv, reference.recurrent], named_state_caches={})
     agent = module.BaseModelAgent.__new__(module.BaseModelAgent)
     agent.dist_config = SimpleNamespace(dp=1)
+    agent._av_decode_slots_cpu = None
     agent.rank = 1 if path == 'non_output_rank' else 0
     agent.need_output = path != 'non_output_rank'
     agent.kv_connector = agent.memdecode_agent = None
@@ -476,9 +477,11 @@ def test_async_step_continues_chunks_from_final_with_current_bank(monkeypatch, w
 
     agent.ssm_state_cursor.advance = record
     agent._push_output = push_after_record
-    agent.step_inputs = SimpleNamespace(merge_prefill=lambda inputs, *_: merged.append(
-        get_model_inputs_next_decoding(inputs, torch.zeros((1, width), device='cuda', dtype=torch.long), width, None,
-                                       ssm_state_cursor=agent.ssm_state_cursor)))
+    agent.step_inputs = SimpleNamespace(
+        model_inputs=None,
+        merge_prefill=lambda inputs, *_: merged.append(
+            get_model_inputs_next_decoding(inputs, torch.zeros((1, width), device='cuda', dtype=torch.long), width,
+                                           None, ssm_state_cursor=agent.ssm_state_cursor)))
     monkeypatch.setattr(module, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: SimpleNamespace(
         dist_config=SimpleNamespace(attn_tp=1, dp=1))))
 
@@ -490,7 +493,8 @@ def test_async_step_continues_chunks_from_final_with_current_bank(monkeypatch, w
                     seq_length=inputs.seq_length)
 
     async def sample(logits, all_logits, inputs, sampling, stopping, metas, broadcast, **kwargs):
-        return inputs, None, None, None, torch.zeros(1, device='cuda', dtype=torch.long), SimpleNamespace()
+        return (inputs, None, None, None, torch.zeros(1, device='cuda', dtype=torch.long),
+                SimpleNamespace(next_token_ids=None))
 
     async def without_output(inputs, *args, **kwargs):
         return inputs, torch.zeros(1, device='cuda', dtype=torch.long), None, None
