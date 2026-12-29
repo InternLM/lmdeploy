@@ -39,6 +39,7 @@ class RejectionSamplingImpl(ABC):
         random_seeds: torch.Tensor,
         random_offsets: torch.Tensor,
         draft_probs: torch.Tensor | None = None,
+        greedy_target_token_ids: torch.LongTensor | None = None,
     ) -> tuple[torch.LongTensor, torch.LongTensor, torch.LongTensor]:
         """Verify processed target logits against draft tokens.
 

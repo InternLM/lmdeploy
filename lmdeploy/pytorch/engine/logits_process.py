@@ -426,6 +426,7 @@ class FusedLogitsProcessor:
         self.logprobs_mode = logprobs_mode
         self.guided_decoding_manager = guided_decoding_manager
         self._prefiltered_sorted: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._pre_temp_scores: torch.Tensor | None = None
         if sampling_inputs.session_to_cleanup:
             self.cleanup_sessions(sampling_inputs.session_to_cleanup)
 
@@ -482,6 +483,7 @@ class FusedLogitsProcessor:
         ``defer_processed_logprobs`` is True, keep FP32 temperature scaling active for ``processed_logprobs`` while
         skipping the final filtering/log-softmax step so callers can apply a grammar bitmask first.
         """
+        self._pre_temp_scores = None
         num_logprobs = self.sampling_inputs.max_num_logprobs
         # get raw logprobs
         if num_logprobs is None or num_logprobs < 0:
@@ -543,6 +545,8 @@ class FusedLogitsProcessor:
                 # skip division to avoid FP32 allocation and extreme low-temperature saturation.
                 pass
             else:
+                if want_processed_logprobs and (sampling_inputs.max_top_k == 1 or sampling_inputs.has_greedy):
+                    self._pre_temp_scores = scores.clone()
                 if scores.dtype in (torch.float16, torch.bfloat16):
                     scores = scores.float()
                 if not want_processed_logprobs and sampling_inputs.top_k is not None:
@@ -676,6 +680,19 @@ class FusedLogitsProcessor:
         drafts.scatter_(-1, indices[:, :-1], scores[:, :-1])
         return drafts, bonus_ids
 
+    def _greedy_argmax(self, logits: torch.Tensor, rows: torch.Tensor | None = None) -> torch.Tensor:
+        """Compute greedy argmax using pre-temperature scores when available so
+        FP32 temperature division cannot flip near-tied maxima under
+        ``processed_logprobs``."""
+        pre = getattr(self, '_pre_temp_scores', None)
+        if pre is not None and pre.shape == logits.shape and pre.device == logits.device:
+            if rows is not None:
+                return pre.index_select(0, rows).masked_fill(
+                    logits.index_select(0, rows).isneginf(), -float('inf')
+                ).argmax(-1)
+            return pre.masked_fill(logits.isneginf(), -float('inf')).argmax(-1)
+        return (logits.index_select(0, rows) if rows is not None else logits).argmax(-1)
+
     @torch.inference_mode()
     def sampling(
         self,
@@ -687,7 +704,7 @@ class FusedLogitsProcessor:
         """Sample token IDs from processed or pre-filtered logits."""
         sampling_inputs = self.sampling_inputs
         if sampling_inputs.max_top_k == 1:
-            return logits.argmax(-1)
+            return self._greedy_argmax(logits)
         if prefiltered:
             order = (prefiltered_sorted if prefiltered_sorted is not None
                      else getattr(self, '_prefiltered_sorted', None))
@@ -707,7 +724,7 @@ class FusedLogitsProcessor:
         if sampling_inputs.has_greedy:
             # Match all-greedy AR and speculative verification on tied maxima;
             # topk/sort need not retain the lowest vocabulary ID first.
-            output = torch.where(sampling_inputs.top_k == 1, logits.argmax(-1), output)
+            output = torch.where(sampling_inputs.top_k == 1, self._greedy_argmax(logits), output)
         return output
 
     @torch.inference_mode()
@@ -747,7 +764,7 @@ class FusedLogitsProcessor:
                                        inputs.random_offsets.index_select(0, rows), indices)
         if inputs.has_greedy:
             greedy = inputs.top_k.index_select(0, rows) == 1
-            bonus = torch.where(greedy, logits.index_select(0, rows).argmax(-1), bonus)
+            bonus = torch.where(greedy, self._greedy_argmax(logits, rows), bonus)
         return bonus, probs
 
     @torch.inference_mode()
@@ -758,6 +775,7 @@ class FusedLogitsProcessor:
 
         indices = token_ids.unsqueeze(-1)
         logprobs = raw_logprobs.gather(-1, indices)
+        self._pre_temp_scores = None
         num_logprobs = self.sampling_inputs.max_num_logprobs
         if num_logprobs > 0:
             topk_logprobs, topk_indices = _torch_topk(raw_logprobs, num_logprobs, dim=-1)

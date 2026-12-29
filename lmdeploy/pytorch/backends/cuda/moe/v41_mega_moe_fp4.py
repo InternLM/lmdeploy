@@ -364,6 +364,7 @@ class Sm90V41FP4MegaMoE:
         )
         self.prefill_runner: Sm90V41FP4MegaMoE | None = None
         self.workspace: Any = None
+        self._defer_workspace_restore = False
         self._chunk_g = 8 if (self.hidden_size // 128) % 8 == 0 else (4 if (self.hidden_size // 128) % 4 == 0 else 1)
 
     def restore_workspaces(self) -> None:
@@ -796,7 +797,7 @@ class Sm90V41FP4MegaMoEImpl(FusedMoEV4FP4Impl):
     def ensure_buffers(self, device: torch.device) -> None:
         """Ensure MegaMoE CUDA workspace buffers are allocated on the target
         device."""
-        if device.type == 'cuda':
+        if device.type == 'cuda' and not getattr(self.runner, '_defer_workspace_restore', False):
             self.runner.restore_workspaces()
 
     def offload_residuals(self, device: torch.device) -> None:
@@ -915,7 +916,8 @@ class Sm90V41FP4MegaMoEImpl(FusedMoEV4FP4Impl):
 
         self._needs_repack = False
         self._warned_unrepacked = False
-        self.runner.restore_workspaces()
+        if not getattr(self.runner, '_defer_workspace_restore', False):
+            self.runner.restore_workspaces()
         return gate_up_weight, gate_up_scale, down_weight, down_scale
 
     def forward(

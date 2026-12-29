@@ -54,6 +54,7 @@ class CudaRejectionSamplingImpl(RejectionSamplingImpl):
         draft_probs: torch.Tensor | None = None,
         target_probs_precomputed: torch.Tensor | None = None,
         target_row_map: torch.Tensor | None = None,
+        greedy_target_token_ids: torch.LongTensor | None = None,
     ):
         if target_row_map is not None:
             assert target_row_map.shape == draft_token_ids.shape and target_row_map.dtype in (torch.int32, torch.int64)
@@ -70,9 +71,12 @@ class CudaRejectionSamplingImpl(RejectionSamplingImpl):
         output_token_ids, num_rejected_tokens, last_token_ids = (
             _allocate_outputs(draft_token_ids))
         if is_greedy is not None:
-            target_token_ids = target_logits.argmax(dim=-1)
-            if target_row_map is not None:
-                target_token_ids = target_token_ids[target_row_map]
+            if greedy_target_token_ids is not None:
+                target_token_ids = greedy_target_token_ids.contiguous()
+            else:
+                target_token_ids = target_logits.argmax(dim=-1)
+                if target_row_map is not None:
+                    target_token_ids = target_token_ids[target_row_map]
             greedy_rejection_sample(
                 output_token_ids,
                 num_rejected_tokens,

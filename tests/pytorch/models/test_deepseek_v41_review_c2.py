@@ -884,7 +884,7 @@ def _distributed_s2_spec_wakeup_worker(rank, rendezvous):
         )
         agent1 = _make_agent(target1, draft1)
         with patch.object(torch.cuda, 'current_device', return_value=0):
-            with pytest.raises(RuntimeError, match='GPU weight repack failed on rank 1.*draft cuda oom'):
+            with pytest.raises(RuntimeError, match='GPU weight restore failed on rank 1.*draft cuda oom'):
                 agent1.wakeup(['weights'])
         target1.on_wakeup.assert_not_called()
         draft1.on_wakeup.assert_not_called()
@@ -933,3 +933,236 @@ def test_s2_distributed_restore_offloaded_weights_with_spec_model(tmp_path):
     """S-2: two-rank Gloo non-versioned _restore_offloaded_weights votes across
     target + bundled spec_model before and after on_wakeup."""
     mp.spawn(_distributed_s2_spec_wakeup_worker, args=((tmp_path / 's2_spec_init').as_uri(),), nprocs=2)
+
+
+@pytest.mark.parametrize('bundled', [False, True])
+@pytest.mark.parametrize('versioned', [False, True])
+def test_p1_3_destroy_weights_update_group_after_finished_offloaded_update(monkeypatch, bundled, versioned):
+    """P1-3: destroy_weights_update_group after a finished offloaded distributed
+    update must NOT abort the pending GPU restore, while mid-transfer teardown
+    (finished=False) STILL aborts and blocks KV wakeup."""
+    from contextlib import nullcontext
+
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_module
+    from lmdeploy.pytorch.engine.model_agent.agent import SleepWakeupState
+    from lmdeploy.serve.openai.protocol import (
+        DestroyWeightsUpdateGroupRequest,
+        UpdateWeightsFromDistributedRequest,
+    )
+
+    events = []
+
+    class _OffloadModel(nn.Module):
+
+        def __init__(self, tag):
+            super().__init__()
+            self.tag = tag
+            self.w = nn.Parameter(torch.ones(1))
+            self.aborted = False
+
+        def to(self, *args, **kwargs):
+            target = args[0] if args else kwargs.get('device')
+            events.append((self.tag, 'to_cpu' if target == 'cpu' else 'to_gpu'))
+            return self
+
+        def load_weights(self, weights):
+            for _ in weights:
+                events.append((self.tag, 'load'))
+
+        def commit_weight_update(self):
+            events.append((self.tag, 'commit'))
+
+        def abort_weight_update(self, **_kwargs):
+            self.aborted = True
+            events.append((self.tag, 'abort'))
+
+        def on_wakeup_local(self):
+            events.append((self.tag, 'wake_local'))
+
+        def on_wakeup_sync(self):
+            events.append((self.tag, 'wake_sync'))
+
+    def _make_offload_agent():
+        target = _OffloadModel('target')
+        draft = _OffloadModel('draft') if bundled else None
+        agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.memdecode_agent = None
+        agent.all_context = nullcontext
+        agent.state = SleepWakeupState()
+        agent.kv_connector = None
+        extra = {'rl_weight_versioning': True, 'weight_version': 'v1'}
+        agent.cache_config = SimpleNamespace(
+            kv_transfer_config=SimpleNamespace(
+                kv_connector='MooncakeStoreConnector',
+                kv_connector_extra_config=extra,
+            )
+            if versioned
+            else None
+        )
+        agent.dist_config = SimpleNamespace(dp=1, world_size=1)
+        agent.dist_ctx = SimpleNamespace(cpu_group=None, rank=0, tp_group=SimpleNamespace(rank=0))
+        agent.state_cache_engine = None
+        agent.patched_model = SimpleNamespace(get_model=lambda: target)
+        agent.spec_agent = SimpleNamespace(
+            shares_target_weights=bundled,
+            get_model=lambda: draft,
+            split_updated_weights=lambda ws: (
+                [(n, t) for n, t in ws if not n.startswith('mtp.')],
+                [(n, t) for n, t in ws if n.startswith('mtp.')],
+            ),
+            sync_shared_target_weights=lambda _m: events.append(('sync_shared',)),
+            on_cache_wakeup=lambda: events.append(('on_cache_wakeup',)),
+            allows_frozen_weight_skip=lambda: False,
+            proposer=SimpleNamespace(model=None),
+        )
+        agent.shutdown_kv_connector = Mock()
+        agent._close_pd_runtime = Mock()
+        agent.reset_runtime_state = Mock()
+        agent.reset_graph_runner = Mock()
+        agent.build_cache_engine = lambda: events.append(('kv',))
+        agent.warmup = lambda: events.append(('warmup',))
+        agent._model_update_group = {'trainer': object()}
+        agent._model_update_group_gen = {'trainer': 1}
+        agent._pending_weight_group = None
+        agent._dirty_weight_roles = set()
+        agent._bundled_update_pending = False
+        agent._committed_weight_epoch = 0
+        agent._rl_store_needs_commit = False
+        agent._clear_weight_round()
+        return agent, target, draft, extra
+
+    monkeypatch.setattr(agent_module, 'process_weights_after_loading', lambda _m: None)
+    monkeypatch.setattr(dist, 'destroy_process_group', Mock())
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
+    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
+
+    # 1. Finished offloaded distributed update -> destroy group -> wakeup(['kv_cache']) succeeds.
+    agent, target, draft, extra = _make_offload_agent()
+    asyncio.run(agent.sleep(level=1))
+    req = UpdateWeightsFromDistributedRequest(
+        names=['w'] + (['mtp.w'] if bundled else []),
+        dtypes=['float32'] * (2 if bundled else 1),
+        shapes=[[1]] * (2 if bundled else 1),
+        group_name='trainer',
+        finished=True,
+        weight_version='v2' if versioned else None,
+    )
+    weights = [('w', torch.ones(1))] + ([('mtp.w', torch.ones(1))] if bundled else [])
+    monkeypatch.setattr(agent, '_prepare_weight_receive', lambda _r: (agent._model_update_group['trainer'], [], None))
+    monkeypatch.setattr(agent, '_receive_trainer_bucket', lambda _pg, _t, _b: list(weights))
+
+    ok, msg = agent.update_weights_from_distributed(req)
+    assert ok is True, msg
+    assert agent._pending_offloaded_restore is True
+    assert agent._active_weight_tx_source is None
+    assert agent._pending_weight_group is None
+
+    ok_d, msg_d = agent.destroy_weights_update_group(DestroyWeightsUpdateGroupRequest(group_name='trainer'))
+    assert ok_d is True, msg_d
+    assert target.aborted is False
+    assert draft is None or draft.aborted is False
+    assert agent._pending_offloaded_restore is True
+    assert not agent.has_dirty_weight_update()
+
+    agent.wakeup(['kv_cache'])
+    assert agent._weights_offloaded is False
+    assert agent._pending_offloaded_restore is False
+    assert events.index(('target', 'to_gpu')) < events.index(('target', 'commit')) < events.index(('kv',))
+    assert events.index(('kv',)) < events.index(('warmup',))
+    if versioned:
+        assert extra['weight_version'] == 'v2'
+        assert not agent._rl_store_needs_commit
+
+    # 2. Mid-transfer teardown (finished=False) STILL aborts and rejects wakeup(['kv_cache']).
+    events.clear()
+    agent2, target2, _draft2, _ = _make_offload_agent()
+    asyncio.run(agent2.sleep(level=1))
+    req_mid = UpdateWeightsFromDistributedRequest(
+        names=['w'],
+        dtypes=['float32'],
+        shapes=[[1]],
+        group_name='trainer',
+        finished=False,
+        weight_version='v2' if versioned else None,
+    )
+    monkeypatch.setattr(agent2, '_prepare_weight_receive', lambda _r: (agent2._model_update_group['trainer'], [], None))
+    monkeypatch.setattr(agent2, '_receive_trainer_bucket', lambda _pg, _t, _b: [('w', torch.ones(1))])
+    ok_mid, _ = agent2.update_weights_from_distributed(req_mid)
+    assert ok_mid is True
+    assert agent2._active_weight_tx_source is not None
+
+    ok_d2, _ = agent2.destroy_weights_update_group(DestroyWeightsUpdateGroupRequest(group_name='trainer'))
+    assert ok_d2 is True
+    assert target2.aborted is True
+    assert agent2.has_dirty_weight_update() is True
+    with pytest.raises(RuntimeError, match='KV wakeup requires|RL Store KV wakeup requires'):
+        agent2.wakeup(['kv_cache'])
+
+
+def _distributed_p1_4_spec_wakeup_worker(rank, rendezvous):
+    """Two-rank Gloo P1-4 check with spec_model present: rank-1 OOM in
+    on_wakeup_local() votes before either target or spec_model enters
+    on_wakeup_sync()."""
+    from lmdeploy.pytorch.engine.model_agent.agent import SleepWakeupState
+
+    dist.init_process_group('gloo', init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=30))
+    try:
+        for failing_role in ('target', 'spec'):
+            agent = BaseModelAgent.__new__(BaseModelAgent)
+            agent.memdecode_agent = None
+            agent.state = SleepWakeupState()
+            agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+            agent.dist_config = SimpleNamespace(dp=1, world_size=2)
+            agent.dist_ctx = SimpleNamespace(cpu_group=dist.group.WORLD, rank=rank, tp_group=SimpleNamespace(rank=rank))
+            agent._weights_offloaded = True
+            agent._pending_offloaded_restore = False
+
+            target_sync = Mock(side_effect=AssertionError('rank 0 must not enter target.on_wakeup_sync'))
+            spec_sync = Mock(side_effect=AssertionError('rank 0 must not enter spec.on_wakeup_sync'))
+            target_err = RuntimeError('rank1 target local oom') if (rank == 1 and failing_role == 'target') else None
+            spec_err = RuntimeError('rank1 spec local oom') if (rank == 1 and failing_role == 'spec') else None
+            target = SimpleNamespace(
+                to=Mock(),
+                parameters=lambda: iter([torch.empty(1)]),
+                on_wakeup_local=Mock(side_effect=target_err),
+                on_wakeup_sync=target_sync,
+            )
+            spec = SimpleNamespace(
+                to=Mock(),
+                on_wakeup_local=Mock(side_effect=spec_err),
+                on_wakeup_sync=spec_sync,
+            )
+            agent.patched_model = SimpleNamespace(get_model=lambda t=target: t)
+            agent.spec_agent = SimpleNamespace(
+                shares_target_weights=True,
+                get_model=lambda s=spec: s,
+                sync_shared_target_weights=Mock(),
+            )
+            expected_msg = f'GPU weight restore failed on rank 1.*rank1 {failing_role} local oom'
+            with patch.object(torch.cuda, 'current_device', return_value=0):
+                with pytest.raises(RuntimeError, match=expected_msg):
+                    agent.wakeup(['weights'])
+            target_sync.assert_not_called()
+            spec_sync.assert_not_called()
+            assert agent._weights_offloaded is True
+
+            # Recovery: once local wakeup succeeds on both ranks, both sync hooks execute cleanly.
+            target.on_wakeup_local = Mock()
+            spec.on_wakeup_local = Mock()
+            target.on_wakeup_sync = Mock()
+            spec.on_wakeup_sync = Mock()
+            with patch.object(torch.cuda, 'current_device', return_value=0):
+                agent.wakeup(['weights'])
+            target.on_wakeup_sync.assert_called_once()
+            spec.on_wakeup_sync.assert_called_once()
+            assert agent._weights_offloaded is False
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason='Gloo required')
+def test_p1_4_distributed_on_wakeup_local_oom_blocks_on_wakeup_sync_with_spec_model(tmp_path):
+    """P1-4 on #5533 with spec_model: rank-1 OOM in target or spec
+    on_wakeup_local() votes before rank 0 enters on_wakeup_sync()."""
+    mp.spawn(_distributed_p1_4_spec_wakeup_worker, args=((tmp_path / 'p1_4_spec').as_uri(),), nprocs=2)

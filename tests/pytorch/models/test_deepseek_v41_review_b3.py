@@ -8,7 +8,7 @@ import pickle
 from contextlib import nullcontext
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 import torch
@@ -18,8 +18,9 @@ from lmdeploy.pytorch.backends.cuda.moe.v41_mega_moe_fp4 import Sm90V41FP4MegaMo
 from lmdeploy.pytorch.engine.executor.ray_executor import RayExecutor
 from lmdeploy.pytorch.engine.logits_process import SamplingInputs, _process_bad_words_
 from lmdeploy.pytorch.engine.model_agent import agent as agent_module
+from lmdeploy.pytorch.engine.weight_update import WeightUpdateRejected
 from lmdeploy.pytorch.model_inputs import ModelInputs, StepContextManager
-from lmdeploy.pytorch.models.deepseek_v41.model import DeepseekV41ForCausalLM, _plain_head_dtype
+from lmdeploy.pytorch.models.deepseek_v41.model import DeepseekV41ForCausalLM, V41GroupedWoA, _plain_head_dtype
 from lmdeploy.pytorch.models.patch import build_model_context
 from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
 from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
@@ -27,6 +28,7 @@ from lmdeploy.serve.openai.protocol import (
     DestroyWeightsUpdateGroupRequest,
     InitWeightsUpdateGroupRequest,
     UpdateParamsRequest,
+    UpdateWeightsFromDistributedRequest,
 )
 from lmdeploy.utils import FlattenedTensorBucket
 from tests.pytorch.engine.test_model_agent import TestModelAgentWakeup as _Wakeup
@@ -62,14 +64,18 @@ def _agent():
     return agent
 
 
-def _params(agent, weights, finished):
+def _params(agent, weights, finished, weight_version=None):
     """Encode named tensors as a flattened UpdateParamsRequest."""
     bucket = FlattenedTensorBucket(named_tensors=weights)
     if weights:
         agent._update_params_ipc_tensor = bucket.get_flattened_tensor()
     payload = base64.b64encode(pickle.dumps({'metadata': bucket.metadata})).decode()
-    return UpdateParamsRequest(serialized_named_tensors=payload, load_format='flattened_bucket',
-                               finished=finished)
+    return UpdateParamsRequest(
+        serialized_named_tensors=payload,
+        load_format='flattened_bucket',
+        finished=finished,
+        weight_version=weight_version,
+    )
 
 
 def _tiny_v41_model(*, quantized: bool = True, tie_word_embeddings: bool = False):
@@ -164,7 +170,7 @@ def _distributed_b3_checks(rank, rendezvous):
         )
         agent.patched_model = SimpleNamespace(get_model=lambda: module)
         with patch.object(torch.cuda, 'current_device', return_value=0):
-            with pytest.raises(RuntimeError, match='GPU weight repack failed on rank 1.*rank1 cuda oom'):
+            with pytest.raises(RuntimeError, match='GPU weight restore failed on rank 1.*rank1 cuda oom'):
                 agent.wakeup(['weights'])
         module.on_wakeup.assert_not_called()
         assert agent._weights_offloaded is True
@@ -241,6 +247,45 @@ def _distributed_b3_checks(rank, rendezvous):
         g_agent._refresh_updated_graphs()
         assert clear_calls == [1]
         g_agent._forward_impl.assert_not_called()
+
+        # 6. P1-4: rank-1 OOM inside V41GroupedWoA.on_wakeup() (on_wakeup_local) votes BEFORE
+        # on_wakeup_sync() so rank 0 never enters _sync_distributed_capabilities() TP collective.
+        w_agent = _agent()
+        w_agent.dist_config.world_size = 2
+        w_agent.dist_ctx = SimpleNamespace(cpu_group=dist.group.WORLD, rank=rank, tp_group=SimpleNamespace(rank=rank))
+        w_agent._weights_offloaded = True
+        w_agent._pending_offloaded_restore = False
+        w_model, _ = _tiny_v41_model(quantized=True)
+        assert isinstance(w_model.layers[0].attn.wo_a, V41GroupedWoA)
+        sync_spy = Mock(side_effect=AssertionError('must not enter _sync_distributed_capabilities after local OOM'))
+        sync_phase_spy = Mock(side_effect=w_model.on_wakeup_sync)
+        w_model._sync_distributed_capabilities = sync_spy
+        w_model.on_wakeup_sync = sync_phase_spy
+        w_model.to = Mock(return_value=w_model)
+        orig_wo_a_wakeup = w_model.layers[0].attn.wo_a.on_wakeup
+        if rank == 1:
+            w_model.layers[0].attn.wo_a.on_wakeup = Mock(
+                side_effect=RuntimeError('CUDA out of memory in V41GroupedWoA.on_wakeup')
+            )
+        w_agent.patched_model = SimpleNamespace(get_model=lambda: w_model)
+        with patch.object(torch.cuda, 'current_device', return_value=0):
+            with pytest.raises(
+                RuntimeError, match='GPU weight restore failed on rank 1.*CUDA out of memory in V41GroupedWoA.on_wakeup'
+            ):
+                w_agent.wakeup(['weights'])
+        sync_spy.assert_not_called()
+        sync_phase_spy.assert_not_called()
+        assert w_agent._weights_offloaded is True
+
+        # Once rank 1's local wakeup succeeds, both ranks proceed through on_wakeup_sync().
+        sync_ok = Mock()
+        w_model._sync_distributed_capabilities = sync_ok
+        w_model.on_wakeup_sync = Mock(side_effect=lambda: DeepseekV41ForCausalLM.on_wakeup_sync(w_model))
+        w_model.layers[0].attn.wo_a.on_wakeup = orig_wo_a_wakeup
+        with patch.object(torch.cuda, 'current_device', return_value=0):
+            w_agent.wakeup(['weights'])
+        sync_ok.assert_called_once()
+        assert w_agent._weights_offloaded is False
     finally:
         dist.destroy_process_group()
 
@@ -654,13 +699,15 @@ def test_ray_executor_forward_async_skips_hot_swa_receipt_when_local_ipc_active(
 
     async def _run():
         # When _local_ipc is set, forward_async must not wrap _prev_out into a Hot-SWA receipt.
-        ex._local_ipc = object()
+        ex._local_ipc = SimpleNamespace(send_all=MagicMock())
         receipt = await ex.forward_async(inputs)
         assert receipt is None
-
-        # Drain pending coroutine cleanly before testing _local_ipc=None.
-        await asyncio.gather(*ex._prev_out)
-        ex._prev_out = None
+        if ex._local_ipc.send_all.called:
+            assert ex._prev_out is None
+        elif ex._prev_out is not None:
+            # Drain pending RPC coroutines when running without a _local_ipc fast path.
+            await asyncio.gather(*ex._prev_out)
+            ex._prev_out = None
 
         # When _local_ipc is None, forward_async returns the Hot-SWA receipt as expected.
         ex._local_ipc = None
@@ -669,3 +716,150 @@ def test_ray_executor_forward_async_skips_hot_swa_receipt_when_local_ipc_active(
         await receipt2
 
     asyncio.run(_run())
+
+
+def _dist_request(weights, *, group_name='trainer', finished=True, weight_version=None):
+    """Build an UpdateWeightsFromDistributedRequest for named tensors."""
+    return UpdateWeightsFromDistributedRequest(
+        names=[name for name, _ in weights],
+        dtypes=[str(tensor.dtype).removeprefix('torch.') for _, tensor in weights],
+        shapes=[list(tensor.shape) for _, tensor in weights],
+        group_name=group_name,
+        finished=finished,
+        weight_version=weight_version,
+    )
+
+
+def test_distributed_zero_write_failure_cleans_transaction_and_allows_retry(monkeypatch):
+    """P1-1: distributed zero-write validation failure aborts cleanly, clears
+    _pending_weight_group, preserves inference readiness, and allows retry."""
+    model, tensors = _tiny_v41_model(quantized=True)
+    agent = _agent()
+    agent.patched_model = SimpleNamespace(get_model=lambda: model)
+    agent._model_update_group = {'trainer': object()}
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 'cpu')
+    monkeypatch.setattr(torch.cuda, 'synchronize', Mock())
+    monkeypatch.setattr(torch.cuda, 'empty_cache', Mock())
+
+    def _run_dist(weights, *, finished=True, weight_version=None):
+        monkeypatch.setattr(
+            agent, '_receive_trainer_bucket', lambda _pg, _tensors, _bucket: list(weights)
+        )
+        return agent.update_weights_from_distributed(
+            _dist_request(weights, finished=finished, weight_version=weight_version)
+        )
+
+    # 1. Single-bucket unpaired wo_a.weight (0 writes) with finished=True must reject cleanly.
+    res = _run_dist([('layers.0.attn.wo_a.weight', tensors['layers.0.attn.wo_a.weight'])], finished=True)
+    assert isinstance(res, WeightUpdateRejected) and res[0] is False
+    assert model._in_online_weight_update is False
+    assert model._load_buffers == {}
+    assert model._online_projection_keys == set()
+    assert agent._pending_weight_group is None
+    assert model._has_completed_initial_load is True
+    assert model._weights_materialized is True
+    assert model._online_update_aborted is False
+    model._assert_weights_ready_for_inference()
+
+    # 2. Multi-bucket unpaired wo_a.weight (0 writes) followed by empty finished=True also cleans up.
+    ok_mid, _ = _run_dist([('layers.0.attn.wo_a.weight', tensors['layers.0.attn.wo_a.weight'])], finished=False)
+    assert ok_mid is True
+    assert agent._pending_weight_group == 'trainer'
+    res_end = _run_dist([], finished=True)
+    assert isinstance(res_end, WeightUpdateRejected) and res_end[0] is False
+    assert model._in_online_weight_update is False
+    assert model._load_buffers == {}
+    assert agent._pending_weight_group is None
+    model._assert_weights_ready_for_inference()
+
+    # 3. Retrying with full wo_a.weight + wo_a.scale succeeds cleanly without duplicate-key error.
+    ok_retry, _ = _run_dist([
+        ('layers.0.attn.wo_a.weight', tensors['layers.0.attn.wo_a.weight']),
+        ('layers.0.attn.wo_a.scale', tensors['layers.0.attn.wo_a.scale']),
+    ], finished=True)
+    assert ok_retry is True
+    assert model._in_online_weight_update is False
+    assert model._load_buffers == {}
+    assert agent._pending_weight_group is None
+    model._assert_weights_ready_for_inference()
+
+
+@pytest.mark.parametrize('versioned', [False, True])
+@pytest.mark.parametrize('second_path', ['update_params', 'distributed'])
+def test_second_rejected_zero_write_update_preserves_pending_offloaded_restore(
+    monkeypatch, versioned, second_path
+):
+    """P1-2: a rejected zero-write update while offloaded must preserve
+    _pending_offloaded_restore and _pending_weight_version from a prior
+    successful offloaded update."""
+    model, tensors = _tiny_v41_model(quantized=True)
+    agent = _agent()
+    agent.patched_model = SimpleNamespace(get_model=lambda: model)
+    agent._model_update_group = {'trainer': object()}
+    extra = {'rl_weight_versioning': True, 'weight_version': 'v1'}
+    if versioned:
+        agent.cache_config.kv_transfer_config = SimpleNamespace(
+            kv_connector='MooncakeStoreConnector',
+            kv_connector_extra_config=extra,
+        )
+
+    moves = []
+
+    def _fake_to(device=None, **kwargs):
+        moves.append('to_cpu' if device == 'cpu' else 'to_cuda')
+        return model
+
+    monkeypatch.setattr(model, 'to', _fake_to)
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
+    monkeypatch.setattr(torch.cuda, 'synchronize', Mock())
+    monkeypatch.setattr(torch.cuda, 'empty_cache', Mock())
+
+    asyncio.run(agent.sleep(level=1))
+    assert agent._weights_offloaded is True
+    assert agent._pending_offloaded_restore is False
+
+    # 1. First successful offloaded update sets _pending_offloaded_restore (and _pending_weight_version).
+    new_head = torch.full_like(tensors['head.weight'], 1.5)
+    target_ver = 'v2' if versioned else None
+    agent.update_params(_params(agent, [('head.weight', new_head)], True, weight_version=target_ver))
+    assert agent._pending_offloaded_restore is True
+    assert agent._pending_weight_version == target_ver
+    assert model._uncommitted_online_update is True
+    assert torch.equal(model.head.weight, new_head)
+
+    # 2. Second rejected zero-write updates (unknown key & unpaired wo_a.weight) must preserve both flags.
+    bad_cases = [
+        ([('bad.weight', torch.ones(2, 2, dtype=torch.bfloat16))], ValueError, 'Unexpected DeepSeek-V4.1'),
+        ([('layers.0.attn.wo_a.weight', tensors['layers.0.attn.wo_a.weight'])], RuntimeError, 'Unpaired wo_a'),
+    ]
+    for bad_weights, exc_cls, match in bad_cases:
+        if second_path == 'update_params':
+            with pytest.raises(exc_cls, match=match):
+                agent.update_params(_params(agent, bad_weights, True, weight_version='v3' if versioned else None))
+        else:
+            monkeypatch.setattr(agent, '_prepare_weight_receive', lambda _req: (object(), [], None))
+            monkeypatch.setattr(agent, '_receive_trainer_bucket', lambda _pg, _tensors, _bucket, w=bad_weights: list(w))
+            res = agent.update_weights_from_distributed(
+                _dist_request(bad_weights, finished=True, weight_version='v3' if versioned else None)
+            )
+            assert isinstance(res, WeightUpdateRejected) and res[0] is False
+
+        assert agent._pending_offloaded_restore is True
+        assert agent._pending_weight_version == target_ver
+        assert model._in_online_weight_update is False
+        assert model._load_buffers == {}
+        assert model._uncommitted_online_update is True
+        assert model._weights_materialized is True
+
+    # 3. wakeup(['kv_cache']) still restores GPU weights and commits the first update.
+    agent.wakeup(['kv_cache'])
+    assert moves == ['to_cpu', 'to_cuda']
+    assert agent._weights_offloaded is False
+    assert agent._pending_offloaded_restore is False
+    assert agent._pending_weight_version is None
+    assert model._uncommitted_online_update is False
+    if versioned:
+        assert extra['weight_version'] == 'v2'
+        assert not agent._rl_store_needs_commit
+    agent.build_cache_engine.assert_called_once()
+    agent.warmup.assert_called_once()

@@ -1551,3 +1551,211 @@ def test_s4a_non_spec_prompt_scoring_processed_logprobs(dtype):
     agent.misc_config = SimpleNamespace(logprobs_mode='raw_logits')
     out_raw = agent._get_outputs_with_logprobs(logits.clone(), inputs, num_logprobs=0, model_metas=None)
     assert out_raw.logprobs.vals[0, 0].item() == pytest.approx(3.0)
+
+
+# ---------------------------------------------------------------------------
+# P2-1: FP32 greedy argmax parity across logprobs=(-1, 0, 2) under processed_logprobs
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('mixed', [False, True])
+def test_p2_1_fp32_greedy_argmax_parity_ar_and_spec(monkeypatch, mixed):
+    """FP32 adjacent floats that tie after / 0.7 must still pick token 1 across
+    logprobs in (-1, 0, 2) on AR, spec prefill, rect spec, and packed AV, while
+    processed_logprobs reflects / 0.7 and bad_words/guided -inf masks select
+    0."""
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+
+    _patch_cpu_multinomial(monkeypatch, 'cpu')
+    pair = torch.tensor([1.4019999504089355, 1.402000069618225], dtype=torch.float32)
+    # Confirm the exact FP32 tie-collapse trigger under / 0.7.
+    assert int(pair.argmax()) == 1
+    assert float((pair / 0.7)[0]) == float((pair / 0.7)[1])
+    assert int((pair / 0.7).argmax()) == 0
+
+    vocab = 8
+    base_row = torch.full((vocab,), -10.0, dtype=torch.float32)
+    base_row[0] = pair[0]
+    base_row[1] = pair[1]
+    expected_lp = (base_row / 0.7).log_softmax(dim=-1)
+
+    # 1. BaseModelAgent.async_sampling_logits (AR)
+    ar_agent = BaseModelAgent.__new__(BaseModelAgent)
+    ar_agent.spec_agent = SimpleNamespace(is_enabled=lambda: False)
+    ar_agent.misc_config = SimpleNamespace(logprobs_mode='processed_logprobs')
+    ar_agent.guided_decoding_manager = None
+    ar_agent.agent_strategy = SimpleNamespace(post_sampling=lambda _i, _l, nxt, ext: (nxt, ext))
+
+    bsz = 2 if mixed else 1
+    ar_logits = base_row.unsqueeze(0).repeat(bsz, 1)
+    ar_mi = ModelInputs(
+        input_ids=torch.zeros((1, bsz), dtype=torch.long),
+        seq_length=torch.ones((bsz,), dtype=torch.long),
+        history_lengths=torch.zeros((bsz,), dtype=torch.long),
+        block_offsets=torch.zeros((bsz, 1), dtype=torch.int32),
+        is_decoding=True,
+        num_ignored_history=torch.zeros((bsz,), dtype=torch.long),
+        max_q_seqlen=1,
+        max_kv_seqlen=1,
+        sum_kv_seqlen=bsz,
+    )
+    for max_lp in (-1, 0, 2):
+        si = SamplingInputs(
+            batch_size=bsz,
+            max_top_k=4 if mixed else 1,
+            has_greedy=True,
+            top_k=torch.tensor([1, 4], dtype=torch.long) if mixed else None,
+            temperature=torch.full((bsz,), 0.7, dtype=torch.float32),
+            max_num_logprobs=max_lp,
+            random_seeds=torch.tensor([7, 11], dtype=torch.long) if mixed else None,
+            random_offsets=torch.zeros((bsz,), dtype=torch.long),
+            logits_processors=[None] * bsz,
+        )
+        nxt, lp, _, _ = asyncio.run(ar_agent.async_sampling_logits(ar_logits.clone(), ar_mi, None, si))
+        assert int(nxt[0]) == 1, f'AR mismatch for mixed={mixed}, max_lp={max_lp}: got {nxt.tolist()}'
+        if max_lp >= 0:
+            assert lp is not None
+            assert int(lp.indices[0, 0]) == 1
+            torch.testing.assert_close(lp.vals[0, 0], expected_lp[1], rtol=1e-6, atol=1e-6)
+
+    # Bad-words -inf mask on token 1 must select token 0 on AR.
+    si_bad = SamplingInputs(
+        batch_size=bsz,
+        max_top_k=4 if mixed else 1,
+        has_greedy=True,
+        top_k=torch.tensor([1, 4], dtype=torch.long) if mixed else None,
+        temperature=torch.full((bsz,), 0.7, dtype=torch.float32),
+        max_num_logprobs=2,
+        bad_words=torch.full((bsz, 1), 1, dtype=torch.long),
+        bad_mask=torch.ones((bsz, 1), dtype=torch.bool),
+        random_seeds=torch.tensor([7, 11], dtype=torch.long) if mixed else None,
+        random_offsets=torch.zeros((bsz,), dtype=torch.long),
+        logits_processors=[None] * bsz,
+    )
+    nxt_bad, _, _, _ = asyncio.run(ar_agent.async_sampling_logits(ar_logits.clone(), ar_mi, None, si_bad))
+    assert int(nxt_bad[0]) == 0
+
+    # 2. SpecModelAgent._rejection_sampling (prefill, rect decode, packed AV, packed verification)
+    num_spec = 2
+    spec_agent = _make_spec_agent(num_spec, logprobs_mode='processed_logprobs', device='cpu')
+    spec_drafts = torch.ones((bsz, num_spec), dtype=torch.long)
+    draft_probs = torch.full((bsz, num_spec, vocab), 1.0 / vocab, dtype=torch.float32) if mixed else None
+    verified_counts = [2, 1] if mixed else [2]
+
+    av_layout = _make_layout('dspark_av', verified_counts, num_spec, 'cpu')
+    av_anchors_layout = _make_layout('dspark_av_anchors', verified_counts, num_spec, 'cpu')
+    packed_layout = _make_layout('packed_dflash', verified_counts, num_spec, 'cpu')
+    packed_anchors_layout = _make_layout('packed_dflash_anchors', verified_counts, num_spec, 'cpu')
+    cases = [
+        ('prefill', False, None, False),
+        ('rect', True, None, False),
+        ('packed_av', True, av_layout, False),
+        ('packed_av_anchors', True, av_anchors_layout, True),
+        ('packed', True, packed_layout, False),
+        ('packed_anchors', True, packed_anchors_layout, True),
+    ]
+    for kind, is_decoding, layout, is_anchors in cases:
+        if not is_decoding:
+            mi = ModelInputs(
+                input_ids=torch.zeros((1, bsz), dtype=torch.long),
+                seq_length=torch.ones((bsz,), dtype=torch.long),
+                history_lengths=torch.zeros((bsz,), dtype=torch.long),
+                block_offsets=torch.zeros((bsz, 1), dtype=torch.int32),
+                is_decoding=False,
+                num_ignored_history=torch.zeros((bsz,), dtype=torch.long),
+                max_q_seqlen=1,
+                max_kv_seqlen=1,
+                sum_kv_seqlen=bsz,
+            )
+            num_rows = bsz
+        else:
+            mi = _make_decode_model_inputs(bsz, num_spec, layout, 'cpu')
+            num_rows = int(mi.seq_length.sum().item())
+        flat_logits = base_row.unsqueeze(0).repeat(num_rows, 1)
+        for max_lp in (-1, 0, 2):
+            si = SamplingInputs(
+                batch_size=bsz,
+                max_top_k=4 if mixed else 1,
+                has_greedy=True,
+                top_k=torch.tensor([1, 4], dtype=torch.long) if mixed else None,
+                temperature=torch.full((bsz,), 0.7, dtype=torch.float32),
+                max_num_logprobs=max_lp,
+                random_seeds=torch.tensor([7, 11], dtype=torch.long) if mixed else None,
+                random_offsets=torch.zeros((bsz,), dtype=torch.long),
+                logits_processors=[None] * bsz,
+            )
+            extra = ARSpecExtraInputs(
+                target_logits=flat_logits.clone(),
+                output_draft_token_ids=spec_drafts.clone(),
+                draft_probs=draft_probs.clone() if draft_probs is not None else None,
+                verification_layout=layout,
+            )
+            out = asyncio.run(spec_agent._rejection_sampling(mi, extra, si))
+            assert int(out.next_token_ids[0]) == 1, f'{kind} mixed={mixed} max_lp={max_lp}: {out.output_token_ids}'
+            if is_decoding and not is_anchors:
+                assert out.output_token_ids[0].tolist() == [1, 1, 1]
+                assert int(out.num_rejected_tokens[0]) == 0
+            elif is_decoding and is_anchors:
+                assert out.output_token_ids[0].tolist() == [1, -1, -1]
+                assert int(out.num_rejected_tokens[0]) == num_spec
+            if max_lp >= 0:
+                assert out.logprobs is not None
+                assert int(out.logprobs.indices[0, 0]) == 1
+                torch.testing.assert_close(out.logprobs.vals[0, 0], expected_lp[1], rtol=1e-6, atol=1e-6)
+
+    # Guided -inf mask on token 1 must select token 0 on rect spec decode + prefill.
+    async def _mask_token1_serial(scores_3d, processors, drafts, k):
+        scores_3d[0, :, 1] = -float('inf')
+
+    async def _prepare_bm(logits, processors):
+        return processors
+
+    def _apply_bm(logits, bitmask):
+        logits[0, 1] = -float('inf')
+
+    spec_agent.guided_helper = SimpleNamespace(
+        cleanup_sessions=lambda _: None,
+        get_processors=lambda ctx, rf: {0: object()},
+        apply_serial_bitmask=_mask_token1_serial,
+        prepare_bitmask=_prepare_bm,
+        apply_bitmask=_apply_bm,
+        accept_rejection_sampled_tokens=AsyncMock(),
+    )
+    for is_decoding in (False, True):
+        mi = (
+            _make_decode_model_inputs(bsz, num_spec, None, 'cpu')
+            if is_decoding
+            else ModelInputs(
+                input_ids=torch.zeros((1, bsz), dtype=torch.long),
+                seq_length=torch.ones((bsz,), dtype=torch.long),
+                history_lengths=torch.zeros((bsz,), dtype=torch.long),
+                block_offsets=torch.zeros((bsz, 1), dtype=torch.int32),
+                is_decoding=False,
+                num_ignored_history=torch.zeros((bsz,), dtype=torch.long),
+                max_q_seqlen=1,
+                max_kv_seqlen=1,
+                sum_kv_seqlen=bsz,
+            )
+        )
+        num_rows = int(mi.seq_length.sum().item())
+        si_guided = SamplingInputs(
+            batch_size=bsz,
+            max_top_k=4 if mixed else 1,
+            has_greedy=True,
+            top_k=torch.tensor([1, 4], dtype=torch.long) if mixed else None,
+            temperature=torch.full((bsz,), 0.7, dtype=torch.float32),
+            max_num_logprobs=2,
+            random_seeds=torch.tensor([7, 11], dtype=torch.long) if mixed else None,
+            random_offsets=torch.zeros((bsz,), dtype=torch.long),
+            logits_processors=[None] * bsz,
+            response_formats=({'type': 'json_schema'}, None) if mixed else ({'type': 'json_schema'},),
+        )
+        extra_g = ARSpecExtraInputs(
+            target_logits=base_row.unsqueeze(0).repeat(num_rows, 1),
+            output_draft_token_ids=torch.zeros((bsz, num_spec), dtype=torch.long),
+            draft_probs=draft_probs.clone() if draft_probs is not None else None,
+        )
+        out_g = asyncio.run(spec_agent._rejection_sampling(mi, extra_g, si_guided))
+        assert int(out_g.next_token_ids[0]) == 0
+        if is_decoding:
+            assert out_g.output_token_ids[0].tolist() == [0, 0, 0]

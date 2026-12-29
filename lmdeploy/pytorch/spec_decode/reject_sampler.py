@@ -38,6 +38,7 @@ class RejectionSampler(nn.Module):
         request_inputs: SamplingInputs | None = None,
         prefiltered: bool = False,
         prefiltered_sorted: tuple[Tensor, Tensor] | None = None,
+        greedy_token_ids: Tensor | None = None,
     ):
         """Route processed draft-plus-bonus logits through verification.
 
@@ -59,6 +60,7 @@ class RejectionSampler(nn.Module):
                     request_inputs,
                     prefiltered=prefiltered,
                     prefiltered_sorted=prefiltered_sorted,
+                    greedy_token_ids=greedy_token_ids,
                 )
             from lmdeploy.pytorch.models.deepseek_v41.dspark_av import packed_rejection_sample
             return packed_rejection_sample(
@@ -71,6 +73,7 @@ class RejectionSampler(nn.Module):
                 request_inputs,
                 prefiltered=prefiltered,
                 prefiltered_sorted=prefiltered_sorted,
+                greedy_token_ids=greedy_token_ids,
             )
         assert target_logits.ndim == 3
         assert draft_token_ids.ndim == 2
@@ -86,7 +89,8 @@ class RejectionSampler(nn.Module):
                     'draft probabilities must match the draft-position logits')
 
         if expanded_sampling_inputs.max_top_k == 1:
-            target_token_ids = target_logits.argmax(dim=-1)
+            target_token_ids = (greedy_token_ids if greedy_token_ids is not None
+                                else target_logits.argmax(dim=-1))
             return self._impl.forward_greedy(target_token_ids, draft_token_ids)
 
         bonus_sampling_inputs = expanded_sampling_inputs.select_sampling_rows(
@@ -110,9 +114,13 @@ class RejectionSampler(nn.Module):
             assert bonus_sampling_inputs.top_k is not None
             is_greedy = bonus_sampling_inputs.top_k == 1
 
+        extra_kwargs = {}
         if is_greedy is not None:
             assert is_greedy.shape == (batch_size, ), (
                 'rejection sampling requires one greedy-policy value per request')
+            if greedy_token_ids is not None:
+                bonus_token_ids = torch.where(is_greedy, greedy_token_ids[:, -1], bonus_token_ids)
+                extra_kwargs['greedy_target_token_ids'] = greedy_token_ids[:, :-1]
             if not prefiltered:
                 # topk/sort can order tied maxima differently from argmax. Preserve
                 # the original verification logits for greedy rows in mixed batches,
@@ -128,6 +136,7 @@ class RejectionSampler(nn.Module):
             random_seeds=expanded_sampling_inputs.random_seeds[::num_tokens],
             random_offsets=expanded_sampling_inputs.random_offsets[::num_tokens],
             draft_probs=draft_probs,
+            **extra_kwargs,
         )
 
     def _forward_packed(
@@ -141,6 +150,7 @@ class RejectionSampler(nn.Module):
         *,
         prefiltered: bool = False,
         prefiltered_sorted: tuple[Tensor, Tensor] | None = None,
+        greedy_token_ids: Tensor | None = None,
     ):
         """Process only live logits until the rejection backend needs a dense
         buffer."""
@@ -148,7 +158,7 @@ class RejectionSampler(nn.Module):
         assert layout.restore.shape == (batch, num_drafts + 1)
         assert logits.ndim == 2 and logits.size(0) == layout.rows.numel()
         if sampling_inputs.max_top_k == 1:
-            target = logits.argmax(dim=-1)
+            target = greedy_token_ids if greedy_token_ids is not None else logits.argmax(dim=-1)
             if layout.anchors_only:
                 return self._anchors(draft_ids, target)
             # Force a mismatch at the first unverified column so its
@@ -167,6 +177,8 @@ class RejectionSampler(nn.Module):
             sampler = FusedLogitsProcessor(request_inputs)
             bonus = (sampler.sampling(logits, prefiltered=True, prefiltered_sorted=prefiltered_sorted)
                      if prefiltered else sampler.sampling(logits))
+            if request_inputs.has_greedy and greedy_token_ids is not None:
+                bonus = torch.where(request_inputs.top_k == 1, greedy_token_ids, bonus)
             return self._anchors(draft_ids, bonus)
 
         # The final real query supplies the independent bonus at offset V.
@@ -188,14 +200,20 @@ class RejectionSampler(nn.Module):
         filtered = logits if prefiltered else FusedLogitsProcessor(sampling_inputs).filter_logits(logits)
 
         is_greedy = None
+        extra_kwargs = {}
+        indices = layout.restore[:, :-1].flatten()
         if request_inputs.has_greedy:
             assert request_inputs.top_k is not None
             is_greedy = request_inputs.top_k == 1
+            if greedy_token_ids is not None:
+                bonus = torch.where(is_greedy, greedy_token_ids.index_select(0, bonus_rows), bonus)
+                extra_kwargs['greedy_target_token_ids'] = greedy_token_ids.index_select(0, indices).view(
+                    batch, num_drafts
+                )
             if not prefiltered:
                 # Keep argmax tie-breaking for greedy rows in a mixed batch.
                 filtered = logits.where(sampling_inputs.top_k[:, None] == 1, filtered)
 
-        indices = layout.restore[:, :-1].flatten()
         draft_logits = filtered.index_select(0, indices).view(batch, num_drafts, -1)
         result = self._impl.forward(
             draft_logits,
@@ -205,6 +223,7 @@ class RejectionSampler(nn.Module):
             random_seeds=request_inputs.random_seeds,
             random_offsets=offsets,
             draft_probs=draft_probs,
+            **extra_kwargs,
         )
         return self._truncate(result, layout.verified, bonus)
 

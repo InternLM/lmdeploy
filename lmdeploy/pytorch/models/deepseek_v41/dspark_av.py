@@ -1065,6 +1065,7 @@ def packed_rejection_sample(
     *,
     prefiltered: bool = False,
     prefiltered_sorted: tuple[torch.Tensor, torch.Tensor] | None = None,
+    greedy_token_ids: torch.Tensor | None = None,
 ) -> tuple[torch.LongTensor, torch.LongTensor, torch.LongTensor]:
     """Run exact greedy or probabilistic rejection sampling over packed AV
     logits.
@@ -1090,7 +1091,7 @@ def packed_rejection_sample(
         return out, rejected, bonus_tokens.to(draft_ids.dtype)
 
     if expanded_sampling_inputs.max_top_k == 1:
-        target = logits.argmax(dim=-1)
+        target = greedy_token_ids if greedy_token_ids is not None else logits.argmax(dim=-1)
         if layout.anchors_only:
             return _anchors(target)
         steps = torch.arange(num_drafts, device=target.device)
@@ -1106,10 +1107,12 @@ def packed_rejection_sample(
         sampler = FusedLogitsProcessor(request_inputs)
         bonus = (sampler.sampling(logits, prefiltered=True, prefiltered_sorted=prefiltered_sorted)
                  if prefiltered else sampler.sampling(logits))
+        if request_inputs.has_greedy and greedy_token_ids is not None:
+            bonus = torch.where(request_inputs.top_k == 1, greedy_token_ids, bonus)
         return _anchors(bonus)
 
     is_greedy = request_inputs.top_k == 1 if request_inputs.has_greedy else None
-    kwargs = {}
+    kwargs: dict[str, Any] = {}
     if getattr(impl, 'supports_target_row_map', False):
         # Prefix histories, EOS suppression and temperature were applied to the
         # expanded rows before verification. Their last offsets are base + verified.
@@ -1120,6 +1123,9 @@ def packed_rejection_sample(
                 logits, bonus_rows, prefiltered=True, prefiltered_sorted=prefiltered_sorted)
         else:
             bonus, probs = sampler.sample_bonus_and_probs(logits, bonus_rows)
+        if is_greedy is not None and greedy_token_ids is not None:
+            bonus = torch.where(is_greedy, greedy_token_ids.index_select(0, bonus_rows), bonus)
+            kwargs['greedy_target_token_ids'] = greedy_token_ids[layout.restore[:, :-1]]
         kwargs.update(target_probs_precomputed=probs, target_row_map=layout.restore[:, :-1])
         target = logits  # preserve original argmax ties for mixed greedy rows
     else:
@@ -1156,6 +1162,9 @@ def packed_rejection_sample(
             bonus = bonus_sampler.sampling(bonus_logits, prefiltered=True, prefiltered_sorted=bonus_sorted)
         else:
             bonus = bonus_sampler.sampling(bonus_logits)
+        if is_greedy is not None and greedy_token_ids is not None:
+            bonus = torch.where(is_greedy, greedy_token_ids.index_select(0, bonus_row_indices), bonus)
+            kwargs['greedy_target_token_ids'] = greedy_token_ids[layout.restore[:, :-1]]
 
         if prefiltered:
             filtered = logits

@@ -2193,6 +2193,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
                 release_ws = getattr(owner, 'release_workspaces', None)
                 if callable(release_ws):
                     release_ws()
+                if hasattr(owner, 'restore_workspaces'):
+                    owner._defer_workspace_restore = True
         if level >= 2:
             self.detach_shared_target_weights()
             self._weights_materialized = False
@@ -2208,17 +2210,28 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
             self._clear_online_fp8_pairs()
             self._initial_load_completed_this_update = False
 
-    def on_wakeup(self) -> None:
-        """Clear stale context graphs and notify layers after engine wakeup."""
+    def on_wakeup_local(self) -> None:
+        """Restore pure-local offloaded draft state without collectives."""
         self.clear_context_materialize_graphs()
         for layer in self.layers:
             fn = getattr(layer.attn.wo_a, 'on_wakeup', None)
             if fn is not None:
                 fn()
+
+    def on_wakeup_sync(self) -> None:
+        """Restore collective-dependent draft MoE workspaces after Phase-1
+        wakeup vote."""
         for owner in self._iter_unique_moe_workspace_owners():
+            if hasattr(owner, '_defer_workspace_restore'):
+                owner._defer_workspace_restore = False
             restore_ws = getattr(owner, 'restore_workspaces', None)
             if callable(restore_ws):
                 restore_ws()
+
+    def on_wakeup(self) -> None:
+        """Clear stale context graphs and notify layers after engine wakeup."""
+        self.on_wakeup_local()
+        self.on_wakeup_sync()
 
     def on_release(self) -> None:
         """Detach shared target weights and release cached context graphs."""
@@ -2249,6 +2262,8 @@ class DeepseekV41DSparkModel(V41CheckpointMixin, nn.Module, CudaGraphMixin):
             release_ws = getattr(owner, 'release_workspaces', None)
             if callable(release_ws):
                 release_ws()
+            if hasattr(owner, '_defer_workspace_restore'):
+                owner._defer_workspace_restore = False
 
     def _warmup_draft_triton_kernels(self, dev: torch.device) -> None:
         """Pre-compile DSpark draft & AV backend kernels before live

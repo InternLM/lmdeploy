@@ -458,16 +458,19 @@ class SpecModelAgent(BaseSpecModelAgent):
                 and expanded_sampling_inputs.max_top_k != 1
             )
             prefiltered_sorted = None
+            greedy_token_ids = None
             if guided_processors:
                 if layout is not None and not isinstance(layout, PackedVerificationLayout):
                     raise NotImplementedError('Adaptive verification does not support packed guided decoding.')
                 # Position-serial grammar mask via forked matchers;
                 # original matchers are NOT modified.
-                processed_logits, raw_logprobs, prefiltered_sorted = await self._guided_spec_logits_process(
-                    target_logits, expanded_sampling_inputs, guided_helper,
-                    guided_processors, batch_size, num_expand_sampling,
-                    draft_token_ids=extra_inputs.output_draft_token_ids, layout=layout,
-                    return_filtered=want_processed_prefilter)
+                processed_logits, raw_logprobs, prefiltered_sorted, greedy_token_ids = (
+                    await self._guided_spec_logits_process(
+                        target_logits, expanded_sampling_inputs, guided_helper,
+                        guided_processors, batch_size, num_expand_sampling,
+                        draft_token_ids=extra_inputs.output_draft_token_ids, layout=layout,
+                        return_filtered=want_processed_prefilter)
+                )
             else:
                 logits_processor = FusedLogitsProcessor(
                     expanded_sampling_inputs,
@@ -478,6 +481,8 @@ class SpecModelAgent(BaseSpecModelAgent):
                     prefiltered_sorted = getattr(logits_processor, '_prefiltered_sorted', None)
                 else:
                     processed_logits, raw_logprobs = await logits_processor(target_logits)
+                if getattr(logits_processor, '_pre_temp_scores', None) is not None:
+                    greedy_token_ids = logits_processor._greedy_argmax(processed_logits)
 
             sampler_kwargs = {}
             if want_processed_prefilter:
@@ -486,8 +491,12 @@ class SpecModelAgent(BaseSpecModelAgent):
                     sampler_kwargs['prefiltered_sorted'] = prefiltered_sorted
             if not packed:
                 processed_logits = processed_logits.view(batch_size, num_expand_sampling, -1)
+                if greedy_token_ids is not None:
+                    sampler_kwargs['greedy_token_ids'] = greedy_token_ids.view(batch_size, num_expand_sampling)
             else:
                 sampler_kwargs.update(layout=layout, request_inputs=sampling_inputs)
+                if greedy_token_ids is not None:
+                    sampler_kwargs['greedy_token_ids'] = greedy_token_ids
             if extra_inputs.proposal is not None:
                 extra_inputs.proposal.validate(extra_inputs.output_draft_token_ids,
                                               model_inputs.input_ids.reshape(batch_size, -1),
@@ -615,7 +624,7 @@ class SpecModelAgent(BaseSpecModelAgent):
         draft_token_ids: torch.LongTensor,
         layout=None,
         return_filtered: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, tuple[torch.Tensor, torch.Tensor] | None]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None, tuple[torch.Tensor, torch.Tensor] | None, torch.Tensor | None]:
         """Apply position-serial grammar mask to target logits for spec decode.
 
         Uses forked GrammarMatchers so that the original matchers are NOT
@@ -638,7 +647,12 @@ class SpecModelAgent(BaseSpecModelAgent):
             scores, raw_logprobs = await logits_processor(target_logits)
 
         if not guided_processors:
-            return scores, raw_logprobs, getattr(logits_processor, '_prefiltered_sorted', None)
+            greedy_token_ids = (
+                logits_processor._greedy_argmax(scores)
+                if getattr(logits_processor, '_pre_temp_scores', None) is not None
+                else None
+            )
+            return scores, raw_logprobs, getattr(logits_processor, '_prefiltered_sorted', None), greedy_token_ids
 
         scores_3d = scores.view(batch_size, num_expand, -1) if layout is None else scores[layout.restore]
         await guided_helper.apply_serial_bitmask(
@@ -653,7 +667,12 @@ class SpecModelAgent(BaseSpecModelAgent):
                 scores, raw_logprobs = logits_processor.filter_and_processed_logprobs(scores)
             else:
                 raw_logprobs = logits_processor.processed_logprobs(scores)
-        return scores, raw_logprobs, getattr(logits_processor, '_prefiltered_sorted', None)
+        greedy_token_ids = (
+            logits_processor._greedy_argmax(scores)
+            if getattr(logits_processor, '_pre_temp_scores', None) is not None
+            else None
+        )
+        return scores, raw_logprobs, getattr(logits_processor, '_prefiltered_sorted', None), greedy_token_ids
 
     def _forward_impl(self, inputs: ModelInputs):
         """Forward impl."""

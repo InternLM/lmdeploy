@@ -83,13 +83,17 @@ class DefaultRejectionSamplingImpl(RejectionSamplingImpl):
         draft_probs: torch.Tensor | None = None,
         target_probs_precomputed: torch.Tensor | None = None,
         target_row_map: torch.Tensor | None = None,
+        greedy_target_token_ids: torch.LongTensor | None = None,
     ):
         target_token_ids = None
         greedy_accepted = None
         if is_greedy is not None:
-            target_token_ids = target_logits.argmax(dim=-1)
-            if target_row_map is not None:
-                target_token_ids = target_token_ids[target_row_map]
+            if greedy_target_token_ids is not None:
+                target_token_ids = greedy_target_token_ids
+            else:
+                target_token_ids = target_logits.argmax(dim=-1)
+                if target_row_map is not None:
+                    target_token_ids = target_token_ids[target_row_map]
             greedy_accepted = draft_token_ids == target_token_ids
 
         batch_size, num_spec_tokens = draft_token_ids.shape
