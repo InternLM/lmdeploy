@@ -644,7 +644,8 @@ class Sm90V41FP4MegaMoE:
                 l1_weights,
                 l2_weights,
                 token_hint=chunk_hint,
-                valid_count=None,
+                valid_count=(None if valid_count is None or chunk_dummy
+                             else (valid_count - start).clamp(min=0, max=end - start)),
                 is_dummy=chunk_dummy,
             )
             if start < rows:

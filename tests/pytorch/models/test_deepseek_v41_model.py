@@ -74,6 +74,44 @@ def _ref_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-20) -> 
     return (weight.float() * (xf * torch.rsqrt(var + eps))).to(x.dtype)
 
 
+def _make_v41_checkpoint_tensors(model, *, dense: bool = False):
+    """Yield every logical V4.1 checkpoint tensor with exact global shapes."""
+    params = dict(model.named_parameters())
+    params['head.weight'] = model.head.weight
+    args = model.args
+    block = getattr(model.layers[0].attn.wq_a_wkv, 'block_size', 1)
+    for name in sorted(model.expected_checkpoint_weight_names()):
+        if '.ffn.experts.' in name:
+            rows, cols = ((args.dim, args.moe_inter_dim) if '.w2.' in name else (args.moe_inter_dim, args.dim))
+            if name.endswith('.weight'):
+                yield name, torch.full((rows, cols // 2), 17, dtype=torch.int8)
+            else:
+                yield name, torch.full((rows, cols // 32), 127, dtype=torch.uint8)
+            continue
+        scale = name.endswith('.scale')
+        if scale and dense:
+            continue
+        field = name.rsplit('.', 1)[0]
+        if field.endswith('.attn.wo_a'):
+            shape = (args.o_groups * args.o_lora_rank, args.n_heads * args.head_dim // args.o_groups)
+        elif field.endswith('.attn.wq_a'):
+            shape = (args.q_lora_rank, args.dim)
+        elif field.endswith('.attn.wkv'):
+            shape = (args.head_dim, args.dim)
+        elif '.shared_experts.' in field:
+            shape = (args.dim, args.moe_inter_dim) if field.endswith('.w2') else (args.moe_inter_dim, args.dim)
+        else:
+            param = params[field + '.weight_scale_inv' if scale else name]
+            dtype = torch.bfloat16 if dense and param.dtype == torch.float8_e4m3fn else param.dtype
+            yield name, torch.ones_like(param, dtype=dtype)
+            continue
+        if scale:
+            yield name, torch.ones(tuple(n // block for n in shape))
+        else:
+            dtype = torch.bfloat16 if dense or not model._is_quantized() else torch.float8_e4m3fn
+            yield name, torch.ones(shape, dtype=dtype)
+
+
 def _make_tiny_v41_config(num_layers: int = 6, quantized: bool = False):
     """Build a tiny 6-layer DeepSeek-V4.1 config exercising cr=0, cr=2, cr=1,
     KV/index sharing, and candidates."""
@@ -424,6 +462,7 @@ class TestDeepseekV41CacheCollectionAndManifest:
         dummy = torch.empty((1,), device='meta')
         # Reverse order on one layer's wo_a to exercise scale-before-weight buffering.
         ordered_keys = sorted(all_keys, reverse=True)
+
         def meta_tensor(key):
             if '.ffn.experts.' not in key:
                 return dummy

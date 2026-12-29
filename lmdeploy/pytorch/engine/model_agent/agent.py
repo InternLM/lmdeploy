@@ -636,6 +636,7 @@ class BaseModelAgent:
         self._update_params_pending = False
         self._weight_round_aborted = False
         self._weights_offloaded = False
+        self._pending_offloaded_restore = False
         self._pending_weight_version: str | None = None
         self._engram_mutated_online = False
         self._rl_store_needs_commit = misc_config.empty_init and self._rl_store_versioning_enabled()
@@ -2942,7 +2943,8 @@ class BaseModelAgent:
         """Dirty state survives failed retries until a successful commit."""
         return bool(getattr(self, '_dirty_weight_roles', None) or any(self._touched_models())
                     or any(getattr(self, '_voted_touched', ()))
-                    or getattr(self, '_pending_weight_version', None) is not None)
+                    or getattr(self, '_pending_weight_version', None) is not None
+                    or getattr(self, '_pending_offloaded_restore', False))
 
     def _begin_rl_store_weight_update(self):
         """Block KV reuse until the next commit."""
@@ -2981,6 +2983,7 @@ class BaseModelAgent:
         self.__dict__.pop('_deferred_engram_embeds', None)
         self._weight_round_aborted = True
         self._pending_weight_version = None
+        self._pending_offloaded_restore = False
         self._active_weight_tx_source = None
         self._pending_weight_group = None
         self._update_params_ipc_event = self._update_params_ipc_tensor = None
@@ -3038,6 +3041,8 @@ class BaseModelAgent:
                 commit()
         self._clear_weight_round()
         self._pending_weight_version = None
+        self._pending_offloaded_restore = False
+        self._pending_weight_group = None
         self._dirty_weight_roles = set()
         self._bundled_update_pending = False
         self._committed_weight_epoch = getattr(self, '_committed_weight_epoch', 0) + 1
@@ -3097,6 +3102,7 @@ class BaseModelAgent:
                     continue
                 self._drain_weight_streams()
                 self._pending_weight_version = None
+                self._pending_offloaded_restore = False
                 begin_upd = getattr(target, 'begin_weight_update', None)
                 if begin_upd is not None:
                     begin_upd()
@@ -3139,7 +3145,7 @@ class BaseModelAgent:
         dist_ctx = getattr(self, 'dist_ctx', None)
         if (
             dist_cfg is None
-            or dist_cfg.world_size <= 1
+            or getattr(dist_cfg, 'world_size', 1) <= 1
             or dist_ctx is None
             or getattr(dist_ctx, 'cpu_group', None) is None
         ):
@@ -3442,7 +3448,8 @@ class BaseModelAgent:
             self.reset_graph_runner()
             # Fallback reset must clear private replay-tail pools on every rank so
             # TP peers never diverge on replay-tail recapture collectives.
-            model = self.patched_model.get_model() if hasattr(self.patched_model, 'get_model') else self.patched_model
+            patched = getattr(self, 'patched_model', None)
+            model = patched.get_model() if patched is not None and hasattr(patched, 'get_model') else patched
             clear_tail = getattr(model, '_clear_replay_tail_graphs', None)
             if callable(clear_tail) and hasattr(model, '_replay_tail_graphs'):
                 clear_tail()
@@ -3575,8 +3582,9 @@ class BaseModelAgent:
                 raise RuntimeError(f'Weight update failed on {peer_error}')
             elif getattr(self, '_weights_offloaded', False):
                 # Management API may consume the 'weights' tag before wakeup(['kv_cache']);
-                # remember to move updated CPU weights back to GPU before opening KV.
+                # defer commit until GPU transfer/repack completes on wakeup.
                 self._pending_offloaded_restore = True
+                return
         except Exception:
             if not locals().get('empty_round', False):
                 self._abort_updated_models()
@@ -4225,6 +4233,8 @@ class BaseModelAgent:
         collectives."""
         targets = (model, spec_model)
         pending = getattr(self, '_pending_weight_version', None)
+        can_vote = self._has_distributed_error_vote() and dist.is_initialized()
+        check_repack = pending is not None or getattr(self, '_pending_offloaded_restore', False)
         error = None
         try:
             for target in targets:
@@ -4232,18 +4242,18 @@ class BaseModelAgent:
                     target.to(torch.cuda.current_device())
             if spec_model is not None and self._shares_target_weights():
                 self.spec_agent.sync_shared_target_weights(model)
-            if pending is not None:
+            if check_repack:
                 torch.cuda.synchronize()
                 for target in targets:
                     check = getattr(target, 'has_deferred_weight_repack', None)
                     if callable(check) and check():
                         raise RuntimeError('GPU weight repack is incomplete')
         except Exception as exc:
-            if pending is None:
+            if pending is None and not can_vote:
                 raise
             error = f'{type(exc).__name__}: {exc}'
 
-        if pending is not None:
+        if pending is not None or can_vote:
             peer_error = self._gather_first_rank_error(error)
             if peer_error is not None:
                 raise RuntimeError(f'GPU weight repack failed on {peer_error}')
@@ -4253,16 +4263,24 @@ class BaseModelAgent:
                 on_wakeup = getattr(target, 'on_wakeup', None)
                 if on_wakeup is not None:
                     on_wakeup()
-            if pending is not None:
+            if check_repack:
                 torch.cuda.synchronize()
         except Exception as exc:
-            if pending is None:
+            if pending is None and not can_vote:
                 raise
             error = f'{type(exc).__name__}: {exc}'
 
         if pending is not None:
             # The final version vote includes failures in the wakeup hooks.
             self._advance_rl_store_weight_version(version=pending, local_error=error)
+            self._commit_updated_models()
+        elif can_vote:
+            peer_error = self._gather_first_rank_error(error)
+            if peer_error is not None:
+                raise RuntimeError(f'Model wakeup failed on {peer_error}')
+            if check_repack:
+                self._commit_updated_models()
+        elif check_repack:
             self._commit_updated_models()
         self._weights_offloaded = False
         self._pending_offloaded_restore = False
@@ -4280,7 +4298,8 @@ class BaseModelAgent:
         if 'kv_cache' in tags and not pending_repack:
             if getattr(self, '_rl_store_needs_commit', False):
                 raise RuntimeError('RL Store KV wakeup requires a successful full weight commit')
-            if (getattr(self, '_bundled_update_pending', False)
+            if not need_weight_restore and (
+                    getattr(self, '_bundled_update_pending', False)
                     or self.has_dirty_weight_update()
                     or getattr(self, '_active_weight_tx_source', None) is not None):
                 raise RuntimeError('KV wakeup requires a committed target/draft weight update.')
@@ -4296,8 +4315,9 @@ class BaseModelAgent:
                 try:
                     self._restore_offloaded_weights(self.patched_model.get_model(), spec_model)
                 except Exception:
-                    if pending_repack:
-                        self._rl_store_needs_commit = True
+                    if need_weight_restore:
+                        if pending_repack:
+                            self._rl_store_needs_commit = True
                         self._abort_updated_models()
                     raise
             else:

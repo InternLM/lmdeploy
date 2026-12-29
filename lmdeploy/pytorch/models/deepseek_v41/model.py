@@ -2405,30 +2405,42 @@ class V41CheckpointMixin:
         return aliases, tuple(tensors)
 
     def _clear_online_fp8_pairs(self):
+        """Reset per-transaction duplicate and FP8 weight/scale pairing
+        trackers."""
         self._online_projection_keys = set()
         self._online_fp8_weight_keys: set[str] = set()
         self._online_fp8_scale_keys: set[str] = set()
 
     def _mark_online_write(self):
+        """Record that at least one live parameter or table write has
+        occurred."""
         if self._in_online_weight_update:
             self._wrote_weights_in_update = True
             self._weights_materialized = False
-            self._online_write_generation += 1
+            self._online_write_generation = getattr(self, '_online_write_generation', 0) + 1
 
     def _claim_field(self, key, kind='projection'):
+        """Reject duplicate logical fields within a single online weight
+        update."""
         if not self._in_online_weight_update:
             return
-        if key in self._online_projection_keys:
+        keys = getattr(self, '_online_projection_keys', None)
+        if keys is None:
+            keys = set()
+            self._online_projection_keys = keys
+        if key in keys:
             raise ValueError(f'Duplicate {self._checkpoint_label} {kind} field in weight update: {key}')
-        self._online_projection_keys.add(key)
+        keys.add(key)
 
     def validate_weight_update(self):
         """Check logical checkpoint pairs before updating derived buffers."""
         if self._load_buffers:
             raise RuntimeError(f'Unpaired wo_a weight/scale buffers remaining: {sorted(self._load_buffers)}.')
-        if self._in_online_weight_update and self._online_fp8_weight_keys != self._online_fp8_scale_keys:
-            missing_scales = sorted(self._online_fp8_weight_keys - self._online_fp8_scale_keys)
-            missing_weights = sorted(self._online_fp8_scale_keys - self._online_fp8_weight_keys)
+        fp8_weights = getattr(self, '_online_fp8_weight_keys', set())
+        fp8_scales = getattr(self, '_online_fp8_scale_keys', set())
+        if self._in_online_weight_update and fp8_weights != fp8_scales:
+            missing_scales = sorted(fp8_weights - fp8_scales)
+            missing_weights = sorted(fp8_scales - fp8_weights)
             raise RuntimeError(f'Unpaired {self._checkpoint_label} FP8 projections: missing scales {missing_scales}, '
                                f'missing weights {missing_weights}.')
 
@@ -2568,6 +2580,7 @@ class V41CheckpointMixin:
 
     def _load_wo_a(self, name: str, weight: torch.Tensor, params_dict: dict[str, nn.Parameter],
                    *, raw_name=None) -> None:
+        """Load and shard grouped wo_a attention output projection weights."""
         raw_name = raw_name or name
         o_groups = self.args.o_groups
         self._claim_field(raw_name, 'wo_a')
@@ -3135,6 +3148,8 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
 
     @property
     def _online_weights_mutated(self):
+        """Alias for whether any tensor was written in the active online
+        update."""
         return self._wrote_weights_in_update
 
     @_online_weights_mutated.setter
@@ -3148,8 +3163,8 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             self._in_online_weight_update = True
             self._pre_update_materialized = self._weights_materialized
             self._clear_online_fp8_pairs()
-            self._online_engram_keys.clear()
-            self._online_engram_touched_layers.clear()
+            getattr(self, '_online_engram_keys', set()).clear()
+            getattr(self, '_online_engram_touched_layers', set()).clear()
             self._wrote_weights_in_update = False
             self._uncommitted_online_update = True
             self._online_update_tx_id = getattr(self, '_committed_online_tx_id', 0) + 1
@@ -3176,9 +3191,11 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         self._last_update_touched_moe_layers.clear()
         getattr(self, '_last_update_touched_engram_layers', set()).clear()
         self._uncommitted_online_update = False
-        self._online_engram_invalidated_layers.difference_update(self._online_engram_touched_layers)
-        self._online_engram_keys.clear()
-        self._online_engram_touched_layers.clear()
+        touched_engram = getattr(self, '_online_engram_touched_layers', None)
+        if touched_engram is not None:
+            getattr(self, '_online_engram_invalidated_layers', set()).difference_update(touched_engram)
+            touched_engram.clear()
+        getattr(self, '_online_engram_keys', set()).clear()
         self._wrote_weights_in_update = False
         self._initial_load_completed_this_update = False
 
@@ -3197,7 +3214,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         self._uncommitted_online_update = False
         if force is False and not self._wrote_weights_in_update and not self._initial_load_completed_this_update:
             self._in_online_weight_update = False
-            self._weights_materialized = self._pre_update_materialized
+            self._weights_materialized = getattr(self, '_pre_update_materialized', self._weights_materialized)
             return
         self._clear_replay_tail_graphs()
         self.clear_spec_cudagraph_state()
@@ -3232,12 +3249,22 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             last_engram.clear()
 
     def _invalidate_online_engram(self):
-        self._online_engram_invalidated_layers.update(self._online_engram_touched_layers)
-        for lid in self._online_engram_touched_layers:
+        """Record online-mutated Engram layers that require a fresh full pair
+        before serving."""
+        touched = getattr(self, '_online_engram_touched_layers', None)
+        if not touched:
+            getattr(self, '_online_engram_keys', set()).clear()
+            return
+        invalidated = getattr(self, '_online_engram_invalidated_layers', None)
+        if invalidated is None:
+            invalidated = set()
+            self._online_engram_invalidated_layers = invalidated
+        invalidated.update(touched)
+        for lid in touched:
             self.layers[lid].engram.store.invalidate_online_pair()
             self._loaded_external_keys.difference_update(V41Engram.embed_tensor_names(lid))
-        self._online_engram_touched_layers.clear()
-        self._online_engram_keys.clear()
+        touched.clear()
+        getattr(self, '_online_engram_keys', set()).clear()
 
     def _record_dirty_experts(self):
         """Track MoE layers modified during an active online weight update."""
@@ -4471,7 +4498,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         if (
             not self._in_online_weight_update
             and not self._online_update_aborted
-            and not self._requires_full_reload
+            and not getattr(self, '_requires_full_reload', False)
             and not self._load_buffers
             and not pending_initial_check
             and (len(self.layers) == 0 or self.layers[0].hc_attn_fn.device.type != 'meta')
@@ -6590,7 +6617,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                 raise RuntimeError(f'Failed to load external Engram weights for layer {layer.layer_id}.')
             self._loaded_external_keys.add(weight_name)
             self._loaded_external_keys.add(scale_name)
-            self._online_engram_invalidated_layers.discard(layer.layer_id)
+            getattr(self, '_online_engram_invalidated_layers', set()).discard(layer.layer_id)
 
         expected = self._engram_embed_names
         if only_layers is not None:
@@ -6705,12 +6732,13 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         """
         if self.engram_layout is None or len(self.layers) == 0:
             return
+        invalidated = getattr(self, '_online_engram_invalidated_layers', ())
         # A missing online table must come from the retrying actor or an
         # explicit Pass-2 reload. Never mix in the original disk checkpoint.
         missing = {layer.layer_id for layer in self.layers
                    if layer.engram is not None and not layer.engram.store.is_loaded
                    and not layer.engram.store._mutated_online
-                   and layer.layer_id not in self._online_engram_invalidated_layers}
+                   and layer.layer_id not in invalidated}
         if not missing:
             return
         if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
@@ -6743,13 +6771,14 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             return
         if self.layers[0].hc_attn_fn.device.type == 'meta':
             return
+        invalidated = getattr(self, '_online_engram_invalidated_layers', ())
+        touched = getattr(self, '_online_engram_touched_layers', ())
         missing_layers = [
             layer.layer_id
             for layer in self.layers
             if layer.engram is not None and (
                 not layer.engram.store.is_loaded
-                or (layer.layer_id in self._online_engram_invalidated_layers
-                    and layer.layer_id not in self._online_engram_touched_layers))
+                or (layer.layer_id in invalidated and layer.layer_id not in touched))
         ]
         if missing_layers:
             raise RuntimeError(
@@ -6765,6 +6794,16 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                     'DeepSeek-V4.1 Engram hasher is not initialized; '
                     'tokenizer.json is required via config._model_path or load_external_weights().'
                 )
+
+    def validate_weight_update(self):
+        """Validate FP8, wo_a, and online Engram pairs before finalizing
+        buffers."""
+        super().validate_weight_update()
+        engram_keys = getattr(self, '_online_engram_keys', set())
+        for lid in getattr(self, '_online_engram_touched_layers', ()):
+            missing = set(V41Engram.embed_tensor_names(lid)) - engram_keys
+            if missing:
+                raise RuntimeError(f'Unpaired online Engram table, missing {sorted(missing)}')
 
     def process_weights_after_loading(self) -> None:
         """Only publish an update after the last child and all dependent hooks
@@ -6803,12 +6842,9 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
     def _finalize_weights(self):
         """Finalize deferred weight buffers such as paired wo_a FP8 scales."""
         self.validate_weight_update()
-        for lid in self._online_engram_touched_layers:
-            missing = set(V41Engram.embed_tensor_names(lid)) - self._online_engram_keys
-            if missing:
-                raise RuntimeError(f'Unpaired online Engram table, missing {sorted(missing)}')
         validating_initial = not self._has_completed_initial_load and (
-            bool(self._loaded_checkpoint_keys) or self._in_online_weight_update or self._requires_full_reload
+            bool(self._loaded_checkpoint_keys) or self._in_online_weight_update
+            or getattr(self, '_requires_full_reload', False)
         )
         if validating_initial:
             missing = self.get_missing_checkpoint_weights(include_external=False)
@@ -6871,11 +6907,14 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             raise
 
     def _load_checkpoint_bucket(self, weights):
+        """Partition and load one checkpoint bucket into regular and Engram
+        targets."""
         for layer in self.layers:
             layer._updated_since_load = False
         if not self._in_online_weight_update:
             self._load_regular_weights(weights)
             return
+
         regular, embeds = [], []
         for item in weights:
             (embeds if item[0] in self._engram_embed_names else regular).append(item)
@@ -6962,7 +7001,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         for name, loaded_weight in weights:
             if name == 'lm_head.weight':
                 name = self.rename_weight(name)
-            if name == 'head.weight' and isinstance(self.head, ParallelLMHead) and not self._in_online_weight_update:
+            if name == 'head.weight' and hasattr(self.head, 'vocab_size_padded') and not self._in_online_weight_update:
                 # Online updates validate in _load_checkpoint_tensor. Validate
                 # initial streams too, before slicing could hide a short shard.
                 self._validate_destination(name, self.head.weight, loaded_weight, None)

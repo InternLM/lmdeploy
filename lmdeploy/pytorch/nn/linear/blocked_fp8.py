@@ -320,6 +320,8 @@ class MergedBlockedF8Linear(BlockedF8Linear):
         return new_all_out_features
 
     def _checkpoint_slices(self, param, loaded_weight, shard_id):
+        """Validate and slice a merged projection shard against local TP
+        storage."""
         world_size, rank = self.get_tp_world_rank()
         if shard_id not in self.out_names_map:
             raise ValueError(f'Unknown merged projection shard {shard_id!r}')
@@ -341,6 +343,7 @@ class MergedBlockedF8Linear(BlockedF8Linear):
         return param_w, loaded_weight
 
     def validate_checkpoint_shape(self, param, weight, shard_id=None):
+        """Validate a merged projection shard before quantization or copy."""
         self._checkpoint_slices(param, weight, shard_id)
 
     def weight_loader(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor, shard_id: Any):

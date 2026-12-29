@@ -45,6 +45,9 @@ def _process_bad_words_(scores: torch.Tensor,
             invalid/masked and are not applied to ``scores``.
         filter_value (float, optional): The value to assign to the scores of
             bad-word tokens. Defaults to ``-float('inf')``.
+        all_valid (bool, optional): Whether every entry in ``bad_words`` is
+            guaranteed valid and requires no padding mask. Defaults to
+            ``False``.
     Returns:
         torch.Tensor: The ``scores`` tensor after bad-word filtering has
         been applied.

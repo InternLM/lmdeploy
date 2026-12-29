@@ -741,9 +741,11 @@ class FusedMoEV4FP4(nn.Module):
 
     @property
     def num_local_experts(self) -> int:
+        """Number of routed experts owned by this EP rank."""
         return self.num_experts // self.ep_size
 
     def owns_expert(self, expert_id: int) -> bool:
+        """Return whether ``expert_id`` belongs to this EP rank."""
         return 0 <= expert_id - self.expert_offset < self.num_local_experts
 
     def validate_checkpoint_shard(self, loaded_weight: torch.Tensor, expert_id: int, shard_id: str,

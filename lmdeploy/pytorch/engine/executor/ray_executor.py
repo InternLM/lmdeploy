@@ -701,8 +701,10 @@ class RayExecutor(ExecutorBase):
                          or (cache_inputs is not None and (cache_inputs.pd_export
                                                            or cache_inputs.pd_forward_id is not None)))
         self._output_steps.append((collect_ranks, access_id))
-        if cache_inputs is not None and (cache_inputs.hot_swa_commit_plan or cache_inputs.hot_swa_flush_plan
-                                         or cache_inputs.hot_swa_restore_plan):
+        if (getattr(self, '_local_ipc', None) is None and self._prev_out is not None
+                and cache_inputs is not None
+                and (cache_inputs.hot_swa_commit_plan or cache_inputs.hot_swa_flush_plan
+                     or cache_inputs.hot_swa_restore_plan)):
             # Keep the normal one-batch overlap. The driver also joins this
             # receipt when consuming the last output with no next dispatch.
             receipt = asyncio.gather(*self._prev_out)

@@ -113,7 +113,8 @@ class KVBlockLifecycle:
             if not self._is_leaf_eviction_candidate(leaf):
                 continue
             node = leaf
-            while not self.state_checkpoints.is_pinned(node):
+            while (not self.state_checkpoints.is_pinned(node)
+                   and not (self.hot_swa and self.hot_swa.index.is_pinned(node))):
                 block = node.block_id
                 refs = projected_refs.get(block)
                 if refs is None:
