@@ -607,6 +607,7 @@ class BaseModelAgent:
 
         # disaggregated weight-update process groups, keyed by group_name
         self._pending_weight_group: str | None = None
+        self._pending_weight_group_mutated = False
         self._model_update_group: dict[str, dist.ProcessGroup] = {}
 
         # microbatch
@@ -2458,6 +2459,7 @@ class BaseModelAgent:
         self._pending_weight_version = None
         self._pending_offloaded_restore = False
         self._pending_weight_group = None
+        self._pending_weight_group_mutated = False
         self._weight_update_mutated = False
 
     def has_dirty_weight_update(self) -> bool:
@@ -2498,13 +2500,13 @@ class BaseModelAgent:
                                                 (spec_model, draft_weights, 'draft')]:
                 if target is None or not target_weights:
                     continue
-                # Model-specific begin/load hooks can mutate before raising.
-                self._pending_weight_version = None
-                self._pending_offloaded_restore = False
+                # Only clear prior offloaded-restore state once this round actually mutates weights.
                 tracks_gen = isinstance(getattr(target, '_online_write_generation', None), int)
                 before_gen = target._online_write_generation if tracks_gen else None
                 if not tracks_gen:
                     self._weight_update_mutated = True
+                    self._pending_weight_version = None
+                    self._pending_offloaded_restore = False
                 begin_upd = getattr(target, 'begin_weight_update', None)
                 if begin_upd is not None:
                     begin_upd()
@@ -2515,6 +2517,8 @@ class BaseModelAgent:
                 finally:
                     if tracks_gen and target._online_write_generation != before_gen:
                         self._weight_update_mutated = True
+                        self._pending_weight_version = None
+                        self._pending_offloaded_restore = False
         except Exception:
             self._abort_updated_models()
             raise
@@ -2928,6 +2932,7 @@ class BaseModelAgent:
             try:
                 self._begin_rl_store_weight_update()
                 self._pending_weight_group = None
+                self._pending_weight_group_mutated = False
             except RuntimeError as exc:
                 local_error = str(exc)  # Reject the write, but finish the handshake.
 
@@ -3117,18 +3122,19 @@ class BaseModelAgent:
             if prepared:
                 self._begin_rl_store_weight_update()
                 self._pending_weight_group = None
+                self._pending_weight_group_mutated = False
             return prepared
 
         def _apply_bucket(prepared):
             loaded_targets: list[Any] = []
             for m, w, tag in prepared:
                 loaded_targets.append(m)
-                self._pending_weight_version = None
-                self._pending_offloaded_restore = False
                 tracks_gen = isinstance(getattr(m, '_online_write_generation', None), int)
                 before_gen = m._online_write_generation if tracks_gen else None
                 if not tracks_gen:
                     self._weight_update_mutated = True
+                    self._pending_weight_version = None
+                    self._pending_offloaded_restore = False
                 begin_upd = getattr(m, 'begin_weight_update', None)
                 if begin_upd is not None:
                     begin_upd()
@@ -3138,6 +3144,8 @@ class BaseModelAgent:
                 finally:
                     if tracks_gen and m._online_write_generation != before_gen:
                         self._weight_update_mutated = True
+                        self._pending_weight_version = None
+                        self._pending_offloaded_restore = False
 
                 if self._update_params_ipc_event is not None:
                     self._update_params_ipc_event.record()
@@ -3187,6 +3195,7 @@ class BaseModelAgent:
                     self._update_params_pending = self._weight_update_mutated
                     if self._update_params_pending:
                         self._pending_weight_version = None
+                        self._pending_offloaded_restore = False
                 torch.cuda.empty_cache()
             except Exception:
                 failed = True
@@ -3303,9 +3312,13 @@ class BaseModelAgent:
                 return WeightUpdateRejected(False, reject_reason)
 
         group_name = request.group_name
-        self._weight_update_mutated = getattr(self, '_pending_weight_group', None) == group_name
+        prev_pending_group = getattr(self, '_pending_weight_group', None)
+        self._weight_update_mutated = (
+            prev_pending_group == group_name and getattr(self, '_pending_weight_group_mutated', True)
+        )
         pending = getattr(self, '_rl_store_needs_commit', False)
         self._pre_update_rl_store_needs_commit = pending
+        entered_model_update = False
         with self.all_context():
             try:
                 local_error = None
@@ -3341,6 +3354,7 @@ class BaseModelAgent:
                 self._vote_intermediate_bucket(local_error)
 
                 local_exc = None
+                entered_model_update = True
                 try:
                     self._load_updated_weight_bucket(weights, 'update_weights_from_distributed')
                     if weights:
@@ -3357,22 +3371,33 @@ class BaseModelAgent:
                     )
                 else:
                     self._vote_intermediate_bucket(local_error)
+                    if self._weight_update_mutated:
+                        self._pending_weight_version = None
+                        self._pending_offloaded_restore = False
+                    if getattr(self, '_pending_weight_group', None) == group_name:
+                        self._pending_weight_group_mutated = self._weight_update_mutated
 
                 torch.cuda.empty_cache()
                 return True, 'Succeeded to update parameter online.'
             except Exception as e:
+                if self._weight_update_mutated or entered_model_update or prev_pending_group == group_name:
+                    self._abort_updated_models()
+                if getattr(self, '_pending_weight_group', None) == group_name:
+                    self._pending_weight_group = None
+                    self._pending_weight_group_mutated = False
                 if not self._weight_update_mutated:
                     self._rl_store_needs_commit = getattr(self, '_pre_update_rl_store_needs_commit', pending)
                     return WeightUpdateRejected(False, f'Failed to update parameter online: {e}')
-                self._abort_updated_models()
                 msg = (f'Failed to update parameter online: {e}. The model weights are partially updated; '
                        'please discard them and reload.')
                 logger.exception(msg)
                 self._pending_weight_group = None
+                self._pending_weight_group_mutated = False
                 return False, msg
             finally:
-                if request.finished and self._weight_update_mutated:
+                if request.finished and getattr(self, '_pending_weight_group', None) == group_name:
                     self._pending_weight_group = None
+                    self._pending_weight_group_mutated = False
 
     def destroy_weights_update_group(self, request: DestroyWeightsUpdateGroupRequest):
         """Destroy a previously initialized weights-update process group."""
@@ -3383,8 +3408,9 @@ class BaseModelAgent:
         try:
             dist.destroy_process_group(pg)
             self._model_update_group.pop(group_name)
-            if self._pending_weight_group == group_name:
+            if getattr(self, '_pending_weight_group', None) == group_name:
                 self._pending_weight_group = None
+                self._pending_weight_group_mutated = False
             return True, f'Succeeded to destroy group {group_name!r}.'
         except Exception as e:
             msg = f'Failed to destroy weights update group {group_name!r}: {e}'
@@ -3408,6 +3434,7 @@ class BaseModelAgent:
             if not self.can_reuse_weight_version(weight_version):
                 raise RuntimeError('Committed-weight reuse requires a successful Store weight commit')
         self._pending_weight_group = None
+        self._pending_weight_group_mutated = False
         self._update_params_pending = False
         self.state.is_sleeping = True
         if self.dist_config.dp > 1:
@@ -3519,8 +3546,8 @@ class BaseModelAgent:
             self._in_level2_wakeup_rebuild = old_in_level2
 
     def _restore_offloaded_weights(self, *targets):
-        """Fence deferred repacking before wakeup hooks that may use TP
-        collectives."""
+        """Fence local GPU transfer/repack/recovery before wakeup hooks that
+        may use distributed collectives."""
         pending = getattr(self, '_pending_weight_version', None)
         can_vote = self._has_distributed_error_vote() and dist.is_initialized()
         check_repack = pending is not None or getattr(self, '_pending_offloaded_restore', False)
@@ -3535,6 +3562,10 @@ class BaseModelAgent:
                     check = getattr(target, 'has_deferred_weight_repack', None)
                     if callable(check) and check():
                         raise RuntimeError('GPU weight repack is incomplete')
+            for target in targets:
+                on_wakeup_local = getattr(target, 'on_wakeup_local', None)
+                if callable(on_wakeup_local):
+                    on_wakeup_local()
         except Exception as exc:
             if pending is None and not can_vote:
                 raise
@@ -3543,13 +3574,17 @@ class BaseModelAgent:
         if pending is not None or can_vote:
             peer_error = self._gather_first_rank_error(error)
             if peer_error is not None:
-                raise RuntimeError(f'GPU weight repack failed on {peer_error}')
+                raise RuntimeError(f'GPU weight restore failed on {peer_error}')
 
         try:
             for target in targets:
-                on_wakeup = getattr(target, 'on_wakeup', None)
-                if on_wakeup is not None:
-                    on_wakeup()
+                on_wakeup_sync = getattr(target, 'on_wakeup_sync', None)
+                if callable(on_wakeup_sync):
+                    on_wakeup_sync()
+                elif not callable(getattr(target, 'on_wakeup_local', None)):
+                    on_wakeup = getattr(target, 'on_wakeup', None)
+                    if callable(on_wakeup):
+                        on_wakeup()
             if check_repack:
                 torch.cuda.synchronize()
         except Exception as exc:

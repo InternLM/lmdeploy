@@ -974,8 +974,10 @@ class V41GroupedWoA(DeepseekV4BMM):
         if self._offloaded_fp8_weight is not None and self._offloaded_fp8_scale is not None:
             target_dev = self.weight.device
             if target_dev.type != 'meta':
-                self._fp8_weight = self._offloaded_fp8_weight.to(target_dev)
-                self._fp8_scale = self._offloaded_fp8_scale.to(target_dev)
+                fp8_w = self._offloaded_fp8_weight.to(target_dev)
+                fp8_s = self._offloaded_fp8_scale.to(target_dev)
+                self._fp8_weight = fp8_w
+                self._fp8_scale = fp8_s
             self._offloaded_fp8_weight = None
             self._offloaded_fp8_scale = None
         self.update_weights()
@@ -3092,6 +3094,14 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         if not self._in_online_weight_update:
             self._in_online_weight_update = True
             self._pre_update_materialized = self._weights_materialized
+            self._pre_update_uncommitted = self._uncommitted_online_update
+            self._pre_update_last_touched_moe_layers = self._last_update_touched_moe_layers.copy()
+            self._pre_update_last_touched_engram_layers = getattr(
+                self, '_last_update_touched_engram_layers', set()
+            ).copy()
+            self._pre_update_online_engram_touched_layers = getattr(
+                self, '_online_engram_touched_layers', set()
+            ).copy()
             self._clear_online_fp8_pairs()
             getattr(self, '_online_engram_keys', set()).clear()
             getattr(self, '_online_engram_touched_layers', set()).clear()
@@ -3145,6 +3155,16 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         if force is False and not self._wrote_weights_in_update and not self._initial_load_completed_this_update:
             self._in_online_weight_update = False
             self._weights_materialized = getattr(self, '_pre_update_materialized', self._weights_materialized)
+            self._uncommitted_online_update = getattr(self, '_pre_update_uncommitted', False)
+            pre_moe = getattr(self, '_pre_update_last_touched_moe_layers', None)
+            if pre_moe is not None:
+                self._last_update_touched_moe_layers = pre_moe.copy()
+            pre_engram = getattr(self, '_pre_update_last_touched_engram_layers', None)
+            if pre_engram is not None and hasattr(self, '_last_update_touched_engram_layers'):
+                self._last_update_touched_engram_layers = pre_engram.copy()
+            pre_online_engram = getattr(self, '_pre_update_online_engram_touched_layers', None)
+            if pre_online_engram is not None and hasattr(self, '_online_engram_touched_layers'):
+                self._online_engram_touched_layers = pre_online_engram.copy()
             return
         self._clear_replay_tail_graphs()
         self._in_online_weight_update = False
@@ -4415,10 +4435,12 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                 release_ws = getattr(owner, 'release_workspaces', None)
                 if callable(release_ws):
                     release_ws()
+                if hasattr(owner, 'restore_workspaces'):
+                    owner._defer_workspace_restore = True
 
-    def on_wakeup(self) -> None:
-        """Restore offloaded model state and reset transient floors on engine
-        wakeup."""
+    def on_wakeup_local(self) -> None:
+        """Restore pure-local offloaded model state with zero distributed
+        collectives."""
         self._reset_decoder_floors()
         self._clear_replay_tail_graphs()
         if self._l0_hc_attn_fn_sum is None:
@@ -4429,12 +4451,33 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             if isinstance(layer.attn.wo_a, V41GroupedWoA):
                 layer.attn.wo_a.on_wakeup()
             if layer.engram is not None:
-                layer.engram.on_wakeup()
+                local_wake = getattr(layer.engram, 'on_wakeup_local', None)
+                if callable(local_wake):
+                    local_wake()
+
+    def on_wakeup_sync(self) -> None:
+        """Restore collective-dependent wakeup state and synchronize
+        distributed capabilities."""
+        for layer in self.layers:
+            if layer.engram is not None:
+                sync_wake = getattr(layer.engram, 'on_wakeup_sync', None)
+                if callable(sync_wake):
+                    sync_wake()
+                elif not callable(getattr(layer.engram, 'on_wakeup_local', None)):
+                    layer.engram.on_wakeup()
         for owner in self._iter_unique_moe_workspace_owners():
+            if hasattr(owner, '_defer_workspace_restore'):
+                owner._defer_workspace_restore = False
             restore_ws = getattr(owner, 'restore_workspaces', None)
             if callable(restore_ws):
                 restore_ws()
         self._sync_distributed_capabilities()
+
+    def on_wakeup(self) -> None:
+        """Restore offloaded model state and reset transient floors on engine
+        wakeup."""
+        self.on_wakeup_local()
+        self.on_wakeup_sync()
 
     def on_release(self) -> None:
         """Hard-release model resources including persistent CPU /dev/shm
@@ -4462,6 +4505,8 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             release_ws = getattr(owner, 'release_workspaces', None)
             if callable(release_ws):
                 release_ws()
+            if hasattr(owner, '_defer_workspace_restore'):
+                owner._defer_workspace_restore = False
         clear_persistent_engram_shm_cache()
 
     @staticmethod

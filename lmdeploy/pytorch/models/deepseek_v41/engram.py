@@ -794,45 +794,59 @@ class EngramTableStore:
             self._offloaded_peer_meta = None
             self.close(barrier=True)
 
-    def on_wakeup(self) -> None:
-        """Restore offloaded Engram table storage on engine wakeup."""
-        if self.placement == 'gpu' and self._offloaded_weight is not None:
+    def on_wakeup_local(self) -> None:
+        """Restore pure-local single-rank offloaded GPU Engram tables without
+        collectives."""
+        if self.placement == 'gpu' and self._offloaded_weight is not None and self._offloaded_peer_meta is None:
             assert self._offloaded_scale is not None
-            if self._offloaded_peer_meta is not None:
-                peer_gpu_pg, peer_cpu_pg, peer_rank, peer_ws, part_rows = self._offloaded_peer_meta
-                scale_cols = self.head_dim // self.block_size
-                w_buf, s_buf, peer_handle = allocate_and_connect_peer_shard(
-                    part_rows,
-                    self.head_dim,
-                    scale_cols,
-                    self.device,
-                    peer_gpu_pg,
-                    peer_cpu_pg,
-                    peer_rank,
-                    peer_ws,
-                )
-                try:
-                    w_buf.copy_(self._offloaded_weight, non_blocking=False)
-                    s_buf.copy_(self._offloaded_scale, non_blocking=False)
-                    torch.cuda.synchronize(self.device)
-                    peer_handle.barrier()
-                except BaseException:
-                    w_buf = None  # type: ignore[assignment]
-                    s_buf = None  # type: ignore[assignment]
-                    peer_handle.close(barrier=False)
-                    raise
-                self.set_tables(w_buf, s_buf, self.vocab_start_idx, self.vocab_end_idx, peer_handle)
-                self._offloaded_peer_meta = None
-            else:
-                self.weight = self._offloaded_weight.to(self.device)
-                self.scale = self._offloaded_scale.to(self.device)
-                self._weight_populated = True
-                self._scale_populated = True
+            weight = self._offloaded_weight.to(self.device)
+            scale = self._offloaded_scale.to(self.device)
+            self.weight = weight
+            self.scale = scale
+            self._weight_populated = True
+            self._scale_populated = True
+            self._offloaded_weight = None
+            self._offloaded_scale = None
+
+    def on_wakeup_sync(self) -> None:
+        """Restore collective-dependent offloaded or lazily reloaded Engram
+        table storage."""
+        if self.placement == 'gpu' and self._offloaded_weight is not None and self._offloaded_peer_meta is not None:
+            assert self._offloaded_scale is not None
+            peer_gpu_pg, peer_cpu_pg, peer_rank, peer_ws, part_rows = self._offloaded_peer_meta
+            scale_cols = self.head_dim // self.block_size
+            w_buf, s_buf, peer_handle = allocate_and_connect_peer_shard(
+                part_rows,
+                self.head_dim,
+                scale_cols,
+                self.device,
+                peer_gpu_pg,
+                peer_cpu_pg,
+                peer_rank,
+                peer_ws,
+            )
+            try:
+                w_buf.copy_(self._offloaded_weight, non_blocking=False)
+                s_buf.copy_(self._offloaded_scale, non_blocking=False)
+                torch.cuda.synchronize(self.device)
+                peer_handle.barrier()
+            except BaseException:
+                w_buf = None  # type: ignore[assignment]
+                s_buf = None  # type: ignore[assignment]
+                peer_handle.close(barrier=False)
+                raise
+            self.set_tables(w_buf, s_buf, self.vocab_start_idx, self.vocab_end_idx, peer_handle)
+            self._offloaded_peer_meta = None
             self._offloaded_weight = None
             self._offloaded_scale = None
             return
         if not self.is_loaded and not self._mutated_online and self._last_load_kwargs is not None:
             self.load_from_source(**self._last_load_kwargs)
+
+    def on_wakeup(self) -> None:
+        """Restore offloaded Engram table storage on engine wakeup."""
+        self.on_wakeup_local()
+        self.on_wakeup_sync()
 
     def _detach_cpu_handle(self):
         """Transfer ownership after all table views have been dropped."""
@@ -1012,6 +1026,14 @@ class V41Engram(nn.Module):
         """Delegate engine sleep lifecycle handling to the Engram table
         store."""
         self.store.on_sleep(level)
+
+    def on_wakeup_local(self) -> None:
+        """Delegate pure-local wakeup recovery to the Engram table store."""
+        self.store.on_wakeup_local()
+
+    def on_wakeup_sync(self) -> None:
+        """Delegate collective wakeup recovery to the Engram table store."""
+        self.store.on_wakeup_sync()
 
     def on_wakeup(self) -> None:
         """Delegate engine wakeup lifecycle handling to the Engram table
