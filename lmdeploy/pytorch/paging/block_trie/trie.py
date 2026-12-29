@@ -669,6 +669,13 @@ class BlockTrie:
                 break
 
             if child is not None and (preserve_blocks or (keep_private and end > seq.num_history_ids)):
+                # A preempted PD decode can replay a long prefix with private
+                # writable pages. Attaching its suffix below the old path pins
+                # both copies and can starve the next chunk. Revisit the
+                # collision once this chunk is history and safe to deduplicate.
+                if (not preserve_blocks and seq.kv_token_limit is not None
+                        and seq.remote_prefill_cached_tokens is not None):
+                    break
                 # An async Store save can still read the trie page. Keep
                 # prefill writes private and leave prefetched decode tables
                 # intact, but index the canonical path for future matches.

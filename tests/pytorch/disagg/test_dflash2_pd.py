@@ -192,6 +192,38 @@ def test_dflash2_pd_reserves_anchor_pages(factory, prompt_len, p_pages, d_pages,
             assert len(receive.request.block_pairs) == 1
 
 
+def test_dflash2_pd_chunked_replay_under_kv_pressure(factory):
+    cache = CacheConfig(max_batches=2, block_size=64, num_gpu_blocks=10, num_cpu_blocks=0,
+                        role=EngineRole.Decode, enable_prefix_caching=True, prefix_cache_block_aligned=True,
+                        states_shapes=[((1,), torch.float32)], num_state_caches=4, max_prefill_token_num=128)
+    decode = Scheduler(SchedulerConfig(max_batches=2, max_session_len=640), cache,
+                       SequenceMeta(64, strategy=factory.build_sequence_strategy()))
+    # Three old KV pages without a matching state checkpoint. A nine-page
+    # replay fits only if the old pages can be reclaimed or shared as history.
+    tokens = np.arange(9 * 64)
+    old = decode.add_session(1).add_sequence(tokens[:3 * 64])
+    decode.block_manager.allocate(old)
+    decode.block_trie.allocate(old)
+    cached = set(old.logical_blocks.get_real_blocks())
+    decode.end_session(1)
+
+    seq = decode.add_session(2).add_sequence(tokens[:64])
+    seq.update_token_ids(tokens[64:], draft_token_ids=np.array([]), mode=UpdateTokenMode.PREFILL)
+    seq.remote_prefill_cached_tokens = 0
+    seq.state.release_paging_resources()
+    assert decode.schedule(is_prefill=True).running == [seq]
+    decode.activate_seqs([seq])
+    assert cached.isdisjoint(seq.logical_blocks.get_real_blocks())
+    for step in range(128, len(tokens), 128):
+        seq.set_step(step)
+        size = min(128, len(tokens) - step)
+        assert decode.reserve_long_context_chunk(seq, size, is_last_chunk=step + size == len(tokens))
+    assert seq.num_blocks == 9
+    decode.end_session(2)
+    decode.block_trie.clear()
+    assert decode.block_manager.get_num_free_gpu_blocks() == cache.num_gpu_blocks
+
+
 def test_dflash2_pd_budget_never_reads_back_device_tensors(factory):
     """A readback from a meta tensor would fail."""
     proposal = PDProposal(candidate_ids=[[1]] * 7, candidate_probs=[[1.]] * 7, features=[0.] * 7)
