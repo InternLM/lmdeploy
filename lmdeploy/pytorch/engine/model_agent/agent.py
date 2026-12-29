@@ -2204,22 +2204,27 @@ class BaseModelAgent:
 
     def _finalize_updated_modules(self):
         """Finalize refreshed target and draft weights before graph reuse."""
+        started = time.perf_counter()
         model = self.patched_model.get_model() if self.patched_model is not None else None
         spec_model = self.spec_agent.get_model()
         for target in filter(None, [model, spec_model]):
             process_weights_after_loading(target)
             torch.cuda.synchronize()
+        logger.info('Updated weights processed: %.1fs', time.perf_counter() - started)
 
     def _refresh_updated_graphs(self):
         """Reset stale graphs and warm active prefill plans when needed."""
+        started = time.perf_counter()
         # FusedMoE finalization may replace Parameter objects, so captured
         # graphs must not retain pointers to the previous weights.
         self.reset_graph_runner()
+        reset = time.perf_counter()
         # PCG serving never captures missing plans. An active PCG runner must
         # be refreshed here; a sleeping runner has no cache arena and is
         # warmed by KV-cache wakeup instead.
         if not self.state.is_sleeping and self.patched_model.get_prefill_warmup_token_sizes():
             self.warmup()
+        logger.info('Updated weights: graph reset %.1fs, warmup %.1fs', reset - started, time.perf_counter() - reset)
 
     def _finalize_updated_weights(self, weight_version: str | None = None):
         """Finalize module-specific weights and invalidate captured graphs."""
