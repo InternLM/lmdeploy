@@ -54,6 +54,10 @@ class PLEImpl(ABC):
     def warm_streams(self, device: torch.device) -> None:
         """Optionally warm backend-owned streams ahead of graph capture."""
 
+    def release_graph_resources(self) -> None:
+        """Release transient execution streams (PLE has no packed weights)."""
+        self.release_resources()
+
     def release_resources(self) -> None:
         """Release backend-owned ephemeral resources (streams, scratch buffers)."""
 

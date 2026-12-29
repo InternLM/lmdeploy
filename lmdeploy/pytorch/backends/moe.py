@@ -375,6 +375,9 @@ class SharedMoECombineImpl(ABC):
     def invalidate_packed_cache(self) -> None:
         """Drop any cached packed projection buffers owned by this implementation."""
 
+    def release_graph_resources(self) -> None:
+        """Release transient execution streams while preserving packed weights."""
+
     def release_resources(self) -> None:
         """Release any cached buffers and execution streams owned by this implementation."""
         self.invalidate_packed_cache()

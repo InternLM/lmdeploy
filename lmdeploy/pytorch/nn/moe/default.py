@@ -206,7 +206,7 @@ class FusedMoE(FusedMoEBase):
             expert_list=expert_list,
             expert_id_mapper=expert_id_mapper,
         )
-        if hasattr(self.impl, 'load_gate_up'):
+        if gate_up_layout == 'interleaved_up_gate_32' and hasattr(self.impl, 'load_gate_up'):
             self.gate_up.weight.weight_loader = self.impl.load_gate_up
             self.down.weight.weight_loader = default_weight_loader
         elif gate_up_layout == 'interleaved_up_gate_32' and self.tp == 1 and self.ep_size == 1:

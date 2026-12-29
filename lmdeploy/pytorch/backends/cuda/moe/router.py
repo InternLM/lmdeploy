@@ -102,10 +102,14 @@ class CudaSharedMoECombineImpl(DefaultSharedMoECombineImpl):
         self._packed_gate_shared = None
         self._packed_key = None
 
+    def release_graph_resources(self) -> None:
+        """Drop the instance-scoped CUDA side stream while preserving packed weights."""
+        self._side_stream = None
+
     def release_resources(self) -> None:
         """Release cached packed buffers and the instance-scoped CUDA side stream."""
         self.invalidate_packed_cache()
-        self._side_stream = None
+        self.release_graph_resources()
 
     @staticmethod
     def _make_packed_key(router_w: torch.Tensor, shared_gu_w: torch.Tensor, shared_g_w: torch.Tensor) -> tuple:

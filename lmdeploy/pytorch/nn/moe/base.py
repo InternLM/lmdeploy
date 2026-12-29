@@ -115,6 +115,10 @@ class SharedMoECombine(nn.Module):
         """Drop any cached packed projection buffers owned by the backend impl."""
         self.impl.invalidate_packed_cache()
 
+    def release_graph_resources(self) -> None:
+        """Release transient execution streams while preserving packed weights."""
+        self.impl.release_graph_resources()
+
     def release_resources(self) -> None:
         """Release any cached buffers and execution streams owned by the backend impl."""
         self.impl.release_resources()

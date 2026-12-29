@@ -313,6 +313,10 @@ class QSAAttentionImpl(ABC):
         """Refresh optional backend-side packed weight buffers after loading."""
         pass
 
+    def release_graph_resources(self) -> None:
+        """Release transient graph/scratch buffers while keeping packed weights."""
+        pass
+
     def release_resources(self) -> None:
         """Release optional backend-owned scratch and packed buffers."""
         pass

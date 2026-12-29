@@ -162,6 +162,10 @@ class QSAAttention(nn.Module):
             self.indexer.index_qk_proj.weight,
         )
 
+    def release_graph_resources(self) -> None:
+        """Release transient QSA scratch storage while preserving packed weights."""
+        self.impl.release_graph_resources()
+
     def release_resources(self) -> None:
         """Release backend-owned packed weight buffers and scratch storage."""
         self.impl.release_resources()

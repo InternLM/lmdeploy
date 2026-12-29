@@ -2417,7 +2417,6 @@ class BaseModelAgent:
                 finally:
                     self._update_params_ipc_event = None
                     self._update_params_ipc_tensor = None
-                self._refresh_updated_graphs()
 
             torch.cuda.empty_cache()
 
@@ -2432,6 +2431,18 @@ class BaseModelAgent:
                 # failed before loading a tensor (e.g. malformed per-rank IPC).
                 local_error = f'{type(e).__name__}: {e}'
             if request.finished:
+                all_ok = local_error is None
+                if self._rl_store_versioning_enabled() and self.dist_config.world_size > 1:
+                    errors = [local_error] * self.dist_config.world_size
+                    dist.all_gather_object(errors, local_error, group=self.dist_ctx.cpu_group)
+                    all_ok = all(err is None for err in errors)
+                if all_ok:
+                    try:
+                        self._refresh_updated_graphs()
+                    except Exception as e:
+                        if not (self._rl_store_versioning_enabled() and self.dist_config.world_size > 1):
+                            raise
+                        local_error = f'{type(e).__name__}: {e}'
                 self._advance_rl_store_weight_version(version=request.weight_version, local_error=local_error)
 
     def init_weights_update_group(self, request: InitWeightsUpdateGroupRequest):

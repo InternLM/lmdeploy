@@ -124,7 +124,7 @@ def test_softmax_topk_buildspec_parity_and_ties():
 
 
 @torch.inference_mode()
-def test_fused_moe_bf16_interleaved_and_fp8_ue8m0_and_shared_combine_parity():
+def test_fused_moe_bf16_interleaved_and_fp8_ue8m0_and_shared_combine_parity(monkeypatch):
     rng = torch.Generator(device='cuda').manual_seed(104)
     # Use real Qwen4-35B-A3B geometry so Qwen4Bf16MoEImpl and UE8M0 FP8 paths are actually exercised.
     num_experts, top_k, hidden_dim, ffn_dim = 256, 8, 2048, 512
@@ -213,6 +213,21 @@ def test_fused_moe_bf16_interleaved_and_fp8_ue8m0_and_shared_combine_parity():
         rtol=1e-5,
         atol=1e-5,
     )
+    # 4. DefaultOpsBackend standard gate_up layout preserves per-expert (expert_id, shard_id) shard loading.
+    from lmdeploy.pytorch.nn.moe.default import FusedMoE
+
+    with monkeypatch.context() as mp:
+        mp.setattr('lmdeploy.pytorch.backends.selector._get_backend', lambda: DefaultOpsBackend)
+        std_moe = FusedMoE(32, 16, 4, top_k=2, dtype=torch.bfloat16, device='cuda', gate_up_layout='gate_up')
+    g_w = torch.randn((16, 32), device='cuda', dtype=torch.bfloat16, generator=rng)
+    u_w = torch.randn((16, 32), device='cuda', dtype=torch.bfloat16, generator=rng)
+    d_w = torch.randn((32, 16), device='cuda', dtype=torch.bfloat16, generator=rng)
+    std_moe.gate_up.weight.weight_loader(std_moe.gate_up.weight, g_w, expert_id=1, shard_id='gate')
+    std_moe.gate_up.weight.weight_loader(std_moe.gate_up.weight, u_w, expert_id=1, shard_id='up')
+    std_moe.down.weight.weight_loader(std_moe.down.weight, d_w, expert_id=1, shard_id='down')
+    torch.testing.assert_close(std_moe.gate_up.weight[1, :16], g_w)
+    torch.testing.assert_close(std_moe.gate_up.weight[1, 16:], u_w)
+    torch.testing.assert_close(std_moe.down.weight[1], d_w)
     cuda_comb.release_resources()
 
 
@@ -400,6 +415,7 @@ def test_ple_buildspec_parity(monkeypatch, mode):
         caches = SimpleNamespace(layer=lambda name, layer_idx: tok_buf if name == PLE_TOKEN_STATE else conv_buf)
         return SimpleNamespace(
             is_decoding=is_decode,
+            max_q_seqlen=seq_len,
             q_start_loc=torch.tensor([0], device='cuda', dtype=torch.int32),
             q_seqlens=torch.tensor([seq_len], device='cuda', dtype=torch.int32),
             kv_seqlens=torch.tensor([seq_len + (10 if is_decode else 0)], device='cuda', dtype=torch.int32),
@@ -416,8 +432,21 @@ def test_ple_buildspec_parity(monkeypatch, mode):
     tok_ref, conv_ref = tok_init.clone(), conv_init.clone()
     tok_cuda, conv_cuda = tok_init.clone(), conv_init.clone()
 
+    import lmdeploy.pytorch.kernels.cuda.qwen4_ple as qwen4_ple_mod
+
+    fused_prefill_outputs = []
+    orig_try_prefill = qwen4_ple_mod.try_ple_prefill_conv_residual
+
+    def _spy_try_prefill(*args, **kwargs):
+        res = orig_try_prefill(*args, **kwargs)
+        fused_prefill_outputs.append(res is not None)
+        return res
+
+    monkeypatch.setattr(qwen4_ple_mod, 'try_ple_prefill_conv_residual', _spy_try_prefill)
+
     out_ref = ple_ref(hidden, input_ids, _make_ctx(tok_ref, conv_ref))
     out_cuda = ple_cuda(hidden, input_ids, _make_ctx(tok_cuda, conv_cuda))
+    assert fused_prefill_outputs == ([True] if mode == 'prefill_16' else [])
 
     torch.testing.assert_close(out_cuda, out_ref, rtol=3e-2, atol=3e-2)
     assert torch.equal(tok_cuda[2], tok_ref[2])
@@ -869,6 +898,66 @@ def test_packed_weight_caches_prepack_reload_replace_and_lora():
         assert moe._combine_kwargs()['shared_gate_weight'] is None
         moe.release_resources()
 
+        # 5. Full 2-layer SM90-geometry model: empty_init pre-packs immediately, reset_cudagraph preserves buffers,
+        #    .to('cpu') releases all 4 packed caches, and .to('cuda') re-packs them.
+        sm90_cfg = _tiny_qwen4_config(fp8=True)
+        for k, v in dict(
+            hidden_size=2048,
+            linear_num_key_heads=16,
+            linear_num_value_heads=32,
+            max_position_embeddings=4096,
+            num_experts=256,
+            num_experts_per_tok=8,
+            moe_intermediate_size=512,
+            shared_expert_intermediate_size=512,
+            hc_lowrank=256,
+            ple_layer_ids=[],
+        ).items():
+            setattr(sm90_cfg.text_config, k, v)
+        from lmdeploy.pytorch.models.qwen4 import Qwen4MoeForConditionalGeneration
+
+        sm90_mc = AutoModelConfigBuilder.build(sm90_cfg, device_type='cuda')
+        sm90_mc.dtype = torch.bfloat16
+        sm90_bctx = BuildModelContext(
+            language_model_only=True,
+            state_cache_is_indexed=sm90_mc.state_cache_is_indexed,
+            quant_config=Qwen4MoeForConditionalGeneration.update_quant_config(QuantizationConfig.from_config(sm90_cfg)),
+        )
+        m_empty = build_patched_model(sm90_mc, device='cuda', build_model_ctx=sm90_bctx)
+        hc_m = m_empty.model.layers[0].attn_hyper_connection
+        gdn_m = m_empty.model.layers[0].linear_attn
+        qsa_m = m_empty.model.layers[1].self_attn
+        moe_m = m_empty.model.layers[0].mlp
+        ptrs = (
+            hc_m.impl._packed_down_inject.data_ptr(),
+            gdn_m.gated_delta.impl._packed_qkvzba.data_ptr(),
+            qsa_m.impl._qkv_idx_weight.data_ptr(),
+            moe_m.shared_combine.impl._packed_gate_shared.data_ptr(),
+        )
+        m_empty.reset_cudagraph()
+        assert (
+            hc_m.impl._packed_down_inject.data_ptr(),
+            gdn_m.gated_delta.impl._packed_qkvzba.data_ptr(),
+            qsa_m.impl._qkv_idx_weight.data_ptr(),
+            moe_m.shared_combine.impl._packed_gate_shared.data_ptr(),
+        ) == ptrs
+        m_empty.to('cpu')
+        assert (
+            hc_m.impl._packed_down_inject is None
+            and gdn_m.gated_delta.impl._packed_qkvzba is None
+            and qsa_m.impl._qkv_idx_weight is None
+            and moe_m.shared_combine.impl._packed_gate_shared is None
+        )
+        m_empty.to('cuda')
+        assert (
+            hc_m.impl._packed_down_inject is not None
+            and gdn_m.gated_delta.impl._packed_qkvzba is not None
+            and qsa_m.impl._qkv_idx_weight is not None
+            and moe_m.shared_combine.impl._packed_gate_shared is not None
+        )
+        m_empty._release_backend_resources()
+        del m_empty
+
 
 def test_update_params_refreshes_graphs_and_non_cuda_rejects_indexed_gdn(monkeypatch):
     """Verify legacy update_params refreshes captured graphs and Ascend/MACA reject indexed GDN specs."""
@@ -919,3 +1008,25 @@ def test_update_params_refreshes_graphs_and_non_cuda_rejects_indexed_gdn(monkeyp
     req = SimpleNamespace(serialized_named_tensors=payload, load_format=None, finished=True, weight_version=None)
     agent.update_params(req)
     assert len(post_loaded) == 1 and refreshed == [True]
+
+    # Multi-rank asymmetric failure: rank 0 succeeds _apply_bucket() while rank 1 reports an error.
+    # Rank 0 must skip _refresh_updated_graphs() (avoiding DeepEP barrier deadlock) and vote the error.
+    refreshed.clear()
+    voted_errors = []
+    agent.dist_config = SimpleNamespace(world_size=2)
+    agent.dist_ctx = SimpleNamespace(rank=0, cpu_group=object())
+    agent._rl_store_versioning_enabled = lambda: True
+
+    def _fake_all_gather(output, val, group=None):
+        output[0] = val
+        output[1] = 'ValueError: malformed peer ipc'
+
+    def _fake_advance(**kw):
+        voted_errors.append(kw['local_error'])
+        raise RuntimeError('RL Store weight update failed on rank 1: ValueError: malformed peer ipc')
+
+    monkeypatch.setattr(agent_mod.dist, 'all_gather_object', _fake_all_gather)
+    agent._advance_rl_store_weight_version = _fake_advance
+    with pytest.raises(RuntimeError, match='rank 1'):
+        agent.update_params(req)
+    assert refreshed == [] and voted_errors == [None]

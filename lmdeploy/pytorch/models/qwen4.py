@@ -198,8 +198,12 @@ class Qwen4SparseMoeBlock(Qwen3_5MoeSparseMoeBlock):
             self._plain_weight(self.gate),
             self._plain_weight(self.shared_expert.gate_up_proj),
             self._plain_weight(self.shared_expert_gate),
-            enable_pack=hasattr(self.experts.impl, 'supports_qwen4_fp8'),
+            enable_pack=(hasattr(self.experts.impl, 'supports_qwen4_fp8')
+                         and getattr(self.experts.impl, 'act_scale_fmt', None) == 'ue8m0'),
         )
+
+    def release_graph_resources(self):
+        self.shared_combine.release_graph_resources()
 
     def release_resources(self):
         self.shared_combine.release_resources()
@@ -469,6 +473,30 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
             self.visual = Qwen3VLVisionModel(vision_config, dtype=dtype, device=device, prefix='model.visual')
             self.input_processor = Qwen4ImageInputProcessor(config, dtype)
         self._pending_weights: dict[str, _WeightTarget] | None = None
+        if self.lm_head.weight.is_cuda:
+            self._prepack_backend_weights()
+
+    def _prepack_backend_weights(self):
+        """Pre-allocate or refresh SM90 packed buffers (including empty_init=True before KV sizing)."""
+        for mod in self.model.modules():
+            if isinstance(mod, (Qwen4GatedResidual, Qwen4Attention, Qwen4GatedDeltaNet, Qwen4SparseMoeBlock)):
+                mod.process_weights_after_loading()
+
+    def _release_backend_resources(self):
+        """Release all backend-owned packed buffers, streams, and scratch."""
+        for mod in self.modules():
+            if mod is not self and hasattr(mod, 'release_resources'):
+                mod.release_resources()
+
+    def _apply(self, *args, **kwargs):
+        was_cuda = self.lm_head.weight.is_cuda
+        ret = super()._apply(*args, **kwargs)
+        is_cuda = self.lm_head.weight.is_cuda
+        if not is_cuda:
+            self._release_backend_resources()
+        elif not was_cuda:
+            self._prepack_backend_weights()
+        return ret
 
     @classmethod
     def update_quant_config(cls, quant_config: QuantizationConfig | None):
@@ -575,11 +603,14 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         return eligible
 
     def reset_cudagraph(self):
-        """Clear cached graph rejections and release backend streams/scratch on reset or sleep."""
+        """Clear cached graph rejections and release transient streams/scratch while preserving packed weights on CUDA."""
         self._rejected_graph_keys.clear()
+        if not self.lm_head.weight.is_cuda:
+            self._release_backend_resources()
+            return
         for mod in self.modules():
-            if mod is not self and hasattr(mod, 'release_resources'):
-                mod.release_resources()
+            if mod is not self and hasattr(mod, 'release_graph_resources'):
+                mod.release_graph_resources()
 
     def can_capture_cudagraph(self, graph_key, captured_keys, device):
         """Admit a new graph before executing the stateful capture warmup."""

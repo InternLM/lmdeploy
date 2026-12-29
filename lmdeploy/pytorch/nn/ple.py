@@ -248,6 +248,10 @@ class PLE(nn.Module):
         target_device = self.key_proj.weight.device if device is None else torch.device(device)
         self.impl.warm_streams(target_device)
 
+    def release_graph_resources(self) -> None:
+        """Release transient execution streams (PLE has no packed weights)."""
+        self.impl.release_graph_resources()
+
     def release_resources(self) -> None:
         """Release backend-owned ephemeral resources (e.g., on sleep or reset)."""
         self.impl.release_resources()

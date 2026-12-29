@@ -307,14 +307,18 @@ class CudaQSAAttentionImpl(QSAAttentionImpl):
             return None
         return self._refresh_packed_qkv_idx(q_w, k_w, v_w, idx_w)
 
-    def release_resources(self) -> None:
-        """Drop packed weight buffers and shared QSA CUDA scratch buffers."""
-        self._qkv_idx_weight = None
-        self._qkv_idx_key = None
+    def release_graph_resources(self) -> None:
+        """Drop transient QSA CUDA scratch buffers while keeping packed weights."""
         from lmdeploy.pytorch.kernels.cuda import qwen4_fast_topk, qwen4_nvfp4_reader
 
         qwen4_fast_topk.clear_qsa_scratch()
         qwen4_nvfp4_reader.clear_qsa_scratch()
+
+    def release_resources(self) -> None:
+        """Drop packed weight buffers and shared QSA CUDA scratch buffers."""
+        self._qkv_idx_weight = None
+        self._qkv_idx_key = None
+        self.release_graph_resources()
 
     def _attend(self, kernel, query, gate, key_cache, value_cache, index_query, index_cache, metadata):
         """Select causal logical tokens and run the Hopper sparse reader in
