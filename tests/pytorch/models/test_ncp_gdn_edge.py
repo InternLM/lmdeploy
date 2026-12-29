@@ -16,9 +16,15 @@ from lmdeploy.pytorch.backends.gated_delta_chunk import (
 
 def test_gdn_prefill_skew_batch_guard():
     impl = DefaultGatedDeltaChunkImpl.__new__(DefaultGatedDeltaChunkImpl)
-    # [4033, 1, ...] style skew: padding 4033 to 4032+64 inflates 63x.
+    # [4033, 1, ...] style skew: padding 4033 to 4032+64 inflates >2x
+    # relative to the per-request chunked path (each request rounded to BT=64).
     assert impl._prefill_batch_skewed([4033, 2, 2, 2])
+    # Normal mixed chunked-prefill groups: raw token sum is much smaller than
+    # R * Tp, but each request's BT=64-rounded sum makes the ratio <=2x, so
+    # these must stay on the batched path (otherwise numerics regress).
     assert not impl._prefill_batch_skewed([64, 64, 64])
+    assert not impl._prefill_batch_skewed([64, 16, 8])
+    assert not impl._prefill_batch_skewed([32, 32, 8])
     assert not impl._prefill_batch_skewed([])
 
 
