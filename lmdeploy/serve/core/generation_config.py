@@ -54,7 +54,9 @@ def validate_reasoning_effort(
 
 
 def _filter_gen_config(config: dict[str, Any]) -> dict[str, Any]:
-    return {key: value for key, value in config.items() if key in _GENERATION_CONFIG_FIELDS and value is not None}
+    # Transport is a client capability, not a model sampling default.
+    return {key: value for key, value in config.items()
+            if key in _GENERATION_CONFIG_FIELDS and key != 'routed_experts_format' and value is not None}
 
 
 def _load_hf_generation_config(path: str, trust_remote_code: bool) -> dict[str, Any]:

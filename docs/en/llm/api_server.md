@@ -424,6 +424,23 @@ returned lengths rather than silently appending a full-history response.
 This reduces repeated returned routing rows, not GPU-to-CPU collection,
 internal cache storage, or the final full history required by training.
 
+### Choosing the HTTP transport
+
+On `/generate`, `/v1/chat/completions` and `/v1/messages`, use
+`routed_experts_format` alongside `return_routed_experts: true`:
+
+- `auto` (default): preserve the server's existing choice of Ray key or JSON list.
+- `ray`: request a single-use key. The server must support Ray object transfer
+  and the client must connect to the same cluster. An unsupported request is rejected.
+- `base64`: return a self-contained object, even on a Ray server. No Ray
+  connection is needed on the client. The `data` field encodes a C-order,
+  little-endian `uint16` array after slicing, including any sentinel values.
+
+For example, `{"format":"base64","dtype":"uint16","shape":[1,1,2],"data":"AQD//w=="}`
+represents `[[[1, 65535]]]`. Unlike an empty JSON list, a zero-row object
+preserves the layer and top-k dimensions. Streaming responses carry routing
+only on the final routing event. This field does not enable collection.
+
 ### Reading routed experts
 
 Pass the final response field to `resolve_routed_experts`, regardless of which

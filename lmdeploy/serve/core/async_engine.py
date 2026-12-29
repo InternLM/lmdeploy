@@ -47,6 +47,7 @@ from lmdeploy.vl.media.base import MediaInputError
 from .content_stop import BufferedEngineStream, ChatContentStop
 from .exceptions import ErrorCode, RequestError, SafeRunException
 from .generation_config import validate_reasoning_effort
+from .routed_experts import validate_routed_experts_format
 
 logger = get_logger('lmdeploy')
 
@@ -675,6 +676,9 @@ class AsyncEngine:
                     f'Input length ({input_len}) must be smaller than the model context length ({self.session_len}).')
 
             gen_config = self._determine_gen_config(input_ids, gen_config=gen_config)
+            format_error = validate_routed_experts_format(self.backend_config, gen_config.routed_experts_format)
+            if format_error is not None:
+                raise RequestError(ErrorCode.INVALID_REQUEST, format_error)
             if gen_config.routed_experts_start_len > input_len:
                 raise RequestError(
                     ErrorCode.INVALID_REQUEST,

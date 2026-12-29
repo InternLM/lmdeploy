@@ -15,8 +15,12 @@ from lmdeploy.serve.openai.protocol import ChatCompletionRequest, GenerateReqInp
 
 @pytest.mark.parametrize('start', [0, 3, 8, 11])
 @pytest.mark.parametrize('finish', [ResponseType.FINISH, ResponseType.CANCEL])
-@pytest.mark.parametrize('transport', ['inline', 'store_put', 'direct_transfer'])
-def test_crop_only_returned_routes(start, finish, transport, monkeypatch):
+@pytest.mark.parametrize('transport, fmt', [
+    ('inline', 'auto'), ('store_put', 'auto'), ('direct_transfer', 'auto'),
+    ('store_put', 'ray'), ('direct_transfer', 'ray'),
+    ('inline', 'base64'), ('store_put', 'base64'), ('direct_transfer', 'base64'),
+])
+def test_crop_only_returned_routes(start, finish, transport, fmt, monkeypatch):
     from lmdeploy.pytorch import envs
 
     monkeypatch.setattr(envs, 'r3_direct_transfer', transport == 'direct_transfer')
@@ -29,8 +33,13 @@ def test_crop_only_returned_routes(start, finish, transport, monkeypatch):
     store.put_ref.remote = AsyncMock(return_value='key')
     with patch('lmdeploy.pytorch.engine.engine_instance._SHARED_STORE', store, create=True), \
             patch('ray.put') as put:
-        out = asyncio.run(EngineInstance._get_extra_outputs(instance, resp, 12, start))
-    if transport == 'direct_transfer':
+        out = asyncio.run(EngineInstance._get_extra_outputs(instance, resp, 12, start, fmt))
+    if fmt == 'base64' or transport == 'inline':
+        np.testing.assert_array_equal(out['routed_experts'], routes[start:])
+        put.assert_not_called()
+        store.put.remote.assert_not_called()
+        store.put_ref.remote.assert_not_called()
+    elif transport == 'direct_transfer':
         np.testing.assert_array_equal(put.call_args.args[0], routes[start:])
         store.put_ref.remote.assert_awaited_once_with((put.return_value, len(routes) - start),
                                                      nbytes=routes[start:].nbytes)
@@ -38,8 +47,6 @@ def test_crop_only_returned_routes(start, finish, transport, monkeypatch):
     elif transport == 'store_put':
         np.testing.assert_array_equal(store.put.remote.call_args.args[0], routes[start:])
         assert out['routed_experts'] == 'key'
-    else:
-        np.testing.assert_array_equal(out['routed_experts'], routes[start:])
     # Scheduler / BlockTrie full history is not mutated by the response slice.
     np.testing.assert_array_equal(resp.data['routed_experts'], original)
 

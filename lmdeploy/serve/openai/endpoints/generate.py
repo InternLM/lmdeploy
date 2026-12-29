@@ -11,6 +11,10 @@ from fastapi.responses import Response, StreamingResponse
 from lmdeploy.messages import PytorchEngineConfig
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.serve.core.exceptions import RequestError
+from lmdeploy.serve.core.routed_experts import (
+    encode_routed_experts_for_http,
+    validate_routed_experts_format,
+)
 from lmdeploy.serve.observability.request_trace import trace_frame
 from lmdeploy.serve.openai.endpoints.common import build_serving_generation_config, validate_request
 from lmdeploy.serve.openai.errors import (
@@ -75,6 +79,9 @@ def check_request(request: GenerateReqInput, server_context) -> str:
         if not engine_config.enable_return_routed_experts:
             return ('routed experts requested but not configured in engine configuration. '
                     'May start api_server with --enable-return-routed-experts flag.')
+    format_error = validate_routed_experts_format(engine_config, request.routed_experts_format)
+    if format_error is not None:
+        return format_error
 
     if (request.prompt is not None) ^ (request.input_ids is None):
         return 'You must specify exactly one of prompt or input_ids'
@@ -184,7 +191,7 @@ def register(router: APIRouter, server_context) -> None:
                 output_top_logprobs=top_logprobs,
                 input_top_logprobs=input_top_logprobs,
                 prompt_tokens=res.input_token_len,
-                routed_experts=routed_experts,
+                routed_experts=encode_routed_experts_for_http(routed_experts, request.routed_experts_format),
                 completion_tokens=res.generate_token_len)
 
             return GenerateReqOutput(text=text, output_ids=output_ids, meta_info=meta,

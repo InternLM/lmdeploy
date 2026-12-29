@@ -116,6 +116,9 @@ is a strict non-negative integer, defaults to `0` (full history), and cannot
 exceed the processed prompt length. Streaming and non-streaming requests use
 the same offset; slicing applies to final routing output.
 
+Set the top-level `routed_experts_format` to `auto` (default), `ray` or
+`base64` to [choose the transport](./api_server.md#choosing-the-http-transport).
+
 These are LMDeploy extensions, not standard Anthropic fields. Anthropic SDK
 clients can pass `extra_body={"return_routed_experts": True, "routed_experts_start_len": 4}` to `client.messages.create(...)`; the SDK
 merges these fields into the top-level HTTP body. A literal nested `extra_body`

@@ -7,6 +7,8 @@ from typing import Any, Literal
 import shortuuid
 from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field
 
+from lmdeploy.messages import RoutedExpertsFormat, RoutedExpertsPayload
+
 
 class ErrorResponse(BaseModel):
     """Error responses."""
@@ -281,6 +283,11 @@ class ChatCompletionRequest(BaseModel):
         validation_alias=AliasChoices('routed_experts_start_len', AliasPath('extra_body', 'routed_experts_start_len')),
         description='Absolute start position of returned routing rows; does not limit prefix caching.',
     )
+    routed_experts_format: RoutedExpertsFormat = Field(
+        default='auto',
+        validation_alias=AliasChoices('routed_experts_format', AliasPath('extra_body', 'routed_experts_format')),
+        description=('Transport/encoding of routed experts: auto, ray or base64.'),
+    )
 
 
 class FunctionCall(BaseModel):
@@ -347,7 +354,7 @@ class ChatCompletionResponseChoice(BaseModel):
     output_token_logprobs: list[tuple[float, int]] | None = None
     finish_reason: Literal['stop', 'length', 'tool_calls', 'parse_error', 'error', 'abort'] | None = None
     output_ids: list[int] | None = None
-    routed_experts: list[list[list[int]]] | str | None = None
+    routed_experts: RoutedExpertsPayload = None
 
 
 class ChatCompletionResponse(BaseModel):
@@ -393,7 +400,7 @@ class ChatCompletionResponseStreamChoice(BaseModel):
     output_token_logprobs: list[tuple[float, int]] | None = None
     output_ids: list[int] | None = None
     finish_reason: Literal['stop', 'length', 'tool_calls', 'parse_error', 'error', 'abort'] | None = None
-    routed_experts: list[list[list[int]]] | str | None = None
+    routed_experts: RoutedExpertsPayload = None
 
 
 class ChatCompletionStreamResponse(BaseModel):
@@ -646,6 +653,7 @@ class GenerateReqInput(BaseModel):
     include_stop_str_in_output: bool | None = False
     return_routed_experts: bool | None = False
     routed_experts_start_len: int = Field(default=0, ge=0, strict=True)
+    routed_experts_format: RoutedExpertsFormat = 'auto'
     repetition_ngram_size: int = Field(default=0, ge=0)
     repetition_ngram_threshold: int = Field(default=0, ge=0)
     # kwargs for media IO
@@ -668,7 +676,7 @@ class GenerateReqMetaOutput(BaseModel):
     input_token_logprobs: list[tuple[float, int]] | None = None  # (logprob, token_id)
     output_top_logprobs: list[list[tuple[float, int]]] | None = None  # per-output-token top (logprob, token_id)
     input_top_logprobs: list[list[tuple[float, int]]] | None = None  # per-input-token top (logprob, token_id)
-    routed_experts: list[list[list[int]]] | str | None = None  # (num_token, num_layer, topk_expert)
+    routed_experts: RoutedExpertsPayload = None  # (num_token, num_layer, topk_expert)
 
 
 # /generate output

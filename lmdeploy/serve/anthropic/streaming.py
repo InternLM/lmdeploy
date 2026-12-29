@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from lmdeploy.serve.core.exceptions import RequestError
+from lmdeploy.serve.core.routed_experts import encode_routed_experts_for_http
 from lmdeploy.serve.observability.request_trace import trace_frame
 from lmdeploy.serve.openai.protocol import ChatCompletionRequest
 
@@ -329,7 +330,9 @@ async def stream_messages_response(parsed_stream,
     stop_sequence = None if final_chunk is None else final_chunk.stop_sequence
     if stop_sequence is not None:
         stop_reason = 'stop_sequence'
-    routed_experts = final_chunk.routed_experts if return_routed_experts and final_chunk is not None else None
+    routed_experts = (encode_routed_experts_for_http(final_chunk.routed_experts,
+                                                     request.routed_experts_format)
+                      if return_routed_experts and final_chunk is not None else None)
     yield _format_sse(
         MessageDeltaEvent(
             delta=MessageDelta(stop_reason=stop_reason, stop_sequence=stop_sequence),

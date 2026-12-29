@@ -92,6 +92,14 @@ def test_responses_request_ignores_unknown_generation_fields():
     assert gen_config.return_ppl is False
 
 
+def test_route_transport_is_not_inherited_from_model_defaults():
+    defaults = {'routed_experts_format': 'ray'}
+    request = GenerateReqInput(input_ids=[1], return_routed_experts=True)
+    assert build_generation_config(request, defaults).routed_experts_format == 'auto'
+    request = GenerateReqInput(input_ids=[1], return_routed_experts=True, routed_experts_format='base64')
+    assert build_generation_config(request, defaults).routed_experts_format == 'base64'
+
+
 def test_build_generation_config_from_merged_values():
     request = ChatCompletionRequest(model='test', messages=[{'role': 'user', 'content': 'hi'}], temperature=0.2)
     gen_config = build_generation_config(

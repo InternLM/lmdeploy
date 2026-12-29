@@ -104,3 +104,31 @@ def test_cancel_during_lookup(directory):
         store.take_ref.remote.assert_not_called()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('rows', [0, 3])
+def test_base64_round_trip_without_ray(monkeypatch, rows):
+    import base64
+
+    from lmdeploy.routed_experts import encode_routed_experts
+
+    monkeypatch.setitem(sys.modules, 'ray', None)
+    routes = np.arange(48, dtype='>u2').reshape(6, 2, 4)[::2, :, ::2][:rows]
+    routes[:, 0] = 65535
+    value = encode_routed_experts(routes)
+    assert value == dict(format='base64', dtype='uint16', shape=[rows, 2, 2],
+                         data=base64.b64encode(routes.astype('<u2').tobytes()).decode('ascii'))
+    actual = asyncio.run(resolve_routed_experts(value))
+    assert actual.dtype == np.dtype('<u2')
+    np.testing.assert_array_equal(actual, routes)
+    asyncio.run(discard_routed_experts(value))
+
+
+@pytest.mark.parametrize('bad', [
+    dict(format='unknown'), dict(dtype='object'), dict(data=123), dict(data='!!!AAA='),
+    dict(shape=[True, 1, 1]), dict(shape=[-1, 1, 1]), dict(shape=[2, 1, 1]), dict(shape=[1, 1]),
+])
+def test_invalid_base64(bad):
+    value = dict(format='base64', dtype='uint16', shape=[1, 1, 1], data='AAA=')
+    with pytest.raises(ValueError):
+        asyncio.run(resolve_routed_experts({**value, **bad}))

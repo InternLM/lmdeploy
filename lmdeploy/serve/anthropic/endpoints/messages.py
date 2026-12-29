@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, Request
 from lmdeploy.serve.core.chat_runner import ChatRunner, ChatRunnerOptions
 from lmdeploy.serve.core.exceptions import RequestError
 from lmdeploy.serve.core.pd import parse_pd_request
+from lmdeploy.serve.core.routed_experts import encode_routed_experts_for_http
 from lmdeploy.serve.openai.protocol import ChatCompletionRequest
 from lmdeploy.serve.utils.server_utils import validate_json_request
 from lmdeploy.serve.utils.streaming_response import ManagedStreamingResponse
@@ -89,6 +90,7 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
             return_token_ids=bool(request.return_token_ids),
             return_routed_experts=bool(request.return_routed_experts),
             routed_experts_start_len=request.routed_experts_start_len,
+            routed_experts_format=request.routed_experts_format,
             include_stop_str_in_output=bool(request.include_stop_str_in_output),
             reasoning_effort=reasoning_effort,
             chat_template_kwargs=template_kwargs,
@@ -169,6 +171,8 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
             output_ids=res.token_ids if chat_request.return_token_ids else None,
             prompt_token_ids=chat_runner.prompt_token_ids if chat_request.return_token_ids else None,
             output_token_logprobs=output_token_logprobs,
-            routed_experts=res.routed_experts if chat_request.return_routed_experts else None,
+            routed_experts=(encode_routed_experts_for_http(
+                res.routed_experts, chat_request.routed_experts_format)
+                            if chat_request.return_routed_experts else None),
         )
         return response.model_dump(exclude={'prompt_token_ids'} if not chat_request.return_token_ids else None)

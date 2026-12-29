@@ -1,11 +1,15 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Consume routed experts from an LMDeploy response."""
 import asyncio
+import base64
+import math
 import threading
 
 import numpy as np
 
-RoutedExperts = np.ndarray | list[list[list[int]]] | str | None
+from .messages import EncodedRoutedExperts, RoutedExpertsPayload
+
+RoutedExperts = np.ndarray | RoutedExpertsPayload
 _store = None
 _lookup_lock = threading.Lock()
 
@@ -76,6 +80,8 @@ async def resolve_routed_experts(value: RoutedExperts) -> np.ndarray | None:
     """
     if value is None or isinstance(value, np.ndarray):
         return value
+    if isinstance(value, dict):
+        return _decode_routed_experts(value)
     if isinstance(value, list):
         return np.asarray(value)
     if isinstance(value, str):
@@ -87,3 +93,26 @@ async def discard_routed_experts(value: RoutedExperts) -> None:
     """Release an unclaimed Ray key; inline or absent data is a no-op."""
     if isinstance(value, str):
         await _consume_key(value, discard=True)
+
+
+def encode_routed_experts(routes: np.ndarray) -> EncodedRoutedExperts:
+    """Encode a sliced routing tensor without expanding it to Python
+    integers."""
+    if routes.ndim != 3 or routes.dtype.type is not np.uint16:
+        raise ValueError('Expected uint16 routed experts with shape [tokens, layers, top_k]')
+    data = np.ascontiguousarray(routes, dtype='<u2').reshape(-1)
+    return EncodedRoutedExperts(format='base64', dtype='uint16', shape=list(routes.shape),
+                                data=base64.b64encode(data).decode('ascii'))
+
+
+def _decode_routed_experts(value: dict) -> np.ndarray:
+    shape = value.get('shape')
+    data = value.get('data')
+    if value.get('format') != 'base64' or value.get('dtype') != 'uint16' or not isinstance(data, str):
+        raise ValueError('Invalid routed experts encoding')
+    if not isinstance(shape, list) or len(shape) != 3 or any(type(n) is not int or n < 0 for n in shape):
+        raise ValueError('Invalid routed experts shape')
+    raw = base64.b64decode(data, validate=True)
+    if len(raw) != math.prod(shape) * 2:
+        raise ValueError('Routed experts byte count does not match shape')
+    return np.frombuffer(raw, dtype='<u2').reshape(shape)

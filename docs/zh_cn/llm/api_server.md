@@ -448,6 +448,20 @@ Partial continuation 示例：输入 `A B C`，生成 `D E` 后暂停，客户�
 
 该选项只减少重复返回的路由行，不减少 GPU→CPU 全量采集、内部缓存或训练所需的最终完整历史。
 
+### 选择 HTTP 传输格式
+
+`/generate`、`/v1/chat/completions` 和 `/v1/messages` 支持在请求
+`return_routed_experts: true` 时指定 `routed_experts_format`：
+
+- `auto`（默认）：沿用服务端原有的 Ray 凭证或 JSON 列表。
+- `ray`：返回一次性领取凭证。客户端须连接同一 Ray 集群；不支持 Ray 对象传输的服务端会拒绝该请求。
+- `base64`：即使服务端使用 Ray，也返回自包含对象，客户端不需要连接 Ray。`data` 为裁剪后的
+  C 顺序、小端 `uint16` 数组的 Base64 编码，保留原始哨兵值。
+
+例如 `{"format":"base64","dtype":"uint16","shape":[1,1,2],"data":"AQD//w=="}`
+表示 `[[[1, 65535]]]`。与空 JSON 列表不同，零行时仍保留层数和 top-k 维度。
+流式响应只在最终路由事件中返回数据。格式字段本身不会开启采集。
+
 ### 读取路由结果
 
 无论使用哪个 HTTP 客户端，都可以把最终响应中的路由字段传给 `resolve_routed_experts`。

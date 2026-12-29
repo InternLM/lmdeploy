@@ -114,7 +114,10 @@ PyTorch 后端的 `/v1/messages` 支持顶层 JSON 字段 `return_routed_experts
 偏移必须是非负整数，默认 `0`（全量历史），不能超过预处理后的 prompt 长度。
 流式和非流式请求使用同一偏移，在最终路由输出处裁剪。
 
-这两个字段是 LMDeploy 扩展，不属于 Anthropic 标准。Anthropic SDK 可向
+顶层字段 `routed_experts_format` 可指定 `auto`（默认）、`ray` 或 `base64`，
+详见[选择 HTTP 传输格式](./api_server.md#选择-http-传输格式)。
+
+这些字段是 LMDeploy 扩展，不属于 Anthropic 标准。Anthropic SDK 可向
 `client.messages.create(...)` 传入 `extra_body={"return_routed_experts": True, "routed_experts_start_len": 4}`；SDK 会将字段合并到 HTTP 请求体顶层。
 本接口不支持字面上的嵌套 `extra_body` 对象。
 

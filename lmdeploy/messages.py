@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 import torch
 from pydantic.dataclasses import dataclass as pydantic_dataclass
+from typing_extensions import TypedDict
 
 from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.disagg.conn.protocol import MigrationRequest
@@ -29,6 +30,18 @@ class QuantPolicy(enum.IntEnum):
 
 
 KVTransferRole = Literal['kv_producer', 'kv_consumer', 'kv_both']
+RoutedExpertsFormat = Literal['auto', 'ray', 'base64']
+
+
+class EncodedRoutedExperts(TypedDict):
+    """Base64-encoded routed experts returned by HTTP APIs."""
+    format: Literal['base64']
+    dtype: Literal['uint16']
+    shape: list[int]
+    data: str
+
+
+RoutedExpertsPayload = list[list[list[int]]] | str | EncodedRoutedExperts | None
 
 
 @dataclass
@@ -185,6 +198,10 @@ class GenerationConfig:
             history). Must be a non-negative integer no greater than the prompt
             length. Only slices returned rows; does not limit prefix-cache
             matching or internal routed-expert storage.
+        routed_experts_format: Transport/encoding of routed experts. ``auto`` keeps
+            the backend default transport; ``ray`` requires a Ray executor with
+            transfer enabled; ``base64`` bypasses Ray registration and encodes
+            only at the HTTP boundary. Defaults to ``auto``.
         logits_processors: Custom logit processors.
         repetition_ngram_size: The size of n-grams to consider for repetition early stop.
             Must be non-negative; values below 0 are treated as 0.
@@ -236,6 +253,8 @@ class GenerationConfig:
     # ngram, generation would stop if latest [size] tokens are repeated for [threshold] times
     repetition_ngram_size: int = 0
     repetition_ngram_threshold: int = 0
+
+    routed_experts_format: RoutedExpertsFormat = 'auto'
 
     def convert_stop_bad_words_to_ids(self, tokenizer: Tokenizer):
         """Convert stop_words/bad_sords to ids and append the ids to
@@ -289,6 +308,8 @@ class GenerationConfig:
             f'min_p should be in range [0, 1], but found {self.min_p}'
         if type(self.routed_experts_start_len) is not int or self.routed_experts_start_len < 0:
             raise ValueError('routed_experts_start_len must be a non-negative integer')
+        if self.routed_experts_format not in ('auto', 'ray', 'base64'):
+            raise ValueError("routed_experts_format must be 'auto', 'ray' or 'base64'")
         if self.logprob_start_len < -1:
             raise ValueError('logprob_start_len must be greater than or equal to -1')
         if self.logprob_start_len >= 0 and (self.logprobs is None or self.logprobs < 0):
