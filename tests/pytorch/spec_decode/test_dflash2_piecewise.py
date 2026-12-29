@@ -1128,3 +1128,28 @@ def test_deferred_prefill_replay(hc_prefill_context):
             assert len(actual) == len(expected)
             for slot, (a, b) in enumerate(zip(actual, expected)):
                 assert torch.equal(a.view(torch.uint8), b.view(torch.uint8)), (i, slot)
+
+
+def test_dp_plan_yields_and_backs_off(monkeypatch):
+    import asyncio
+
+    from lmdeploy.pytorch.backends.cuda.graph_runner import dp_plan
+
+    observed = []
+    clock = iter((0., 0.0003, 0.0027, 0.0032))
+
+    async def pause(seconds):
+        observed.append(seconds)
+
+    graph = object.__new__(dp_plan.DPPlanGraph)
+    graph._values = torch.zeros(5, dtype=torch.int64).numpy()
+    graph._stream = object()
+    graph._output = torch.tensor([[1, 2, 0, 0, 0]] * 8)
+    graph._graph = SimpleNamespace(replay=lambda: None)
+    graph._event = SimpleNamespace(record=lambda: None, query=lambda: len(observed) == 3)
+    monkeypatch.setattr(torch.cuda, 'stream', lambda stream: nullcontext())
+    monkeypatch.setattr(dp_plan, 'asyncio', SimpleNamespace(sleep=pause))
+    monkeypatch.setattr(dp_plan, 'time', SimpleNamespace(perf_counter=lambda: next(clock)))
+    result = asyncio.run(graph.gather([2]))
+    assert result.tolist() == [[2]] * 8
+    assert observed == [0., 0., .001]

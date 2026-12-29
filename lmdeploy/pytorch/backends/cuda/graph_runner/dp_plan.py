@@ -63,7 +63,10 @@ class DPPlanGraph:
         with torch.cuda.stream(self._stream):
             self._graph.replay()
             self._event.record()
-        deadline = time.perf_counter() + 0.0002
+        # Yield to other tasks while waiting for the last EP peer. A 1 ms
+        # timer can dominate the exchange when arrivals differ by a few
+        # hundred microseconds. Resume timed waiting on longer stalls.
+        deadline = time.perf_counter() + 0.003
         while not self._event.query():
             await asyncio.sleep(0 if time.perf_counter() < deadline else 0.001)
         widths = self._output[:, 0].tolist()
