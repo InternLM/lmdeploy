@@ -874,7 +874,8 @@ def test_engine_always_prefetches_before_checkpoint_confirmation(copied, defer):
         events.append('acceptance')
         return response
 
-    def confirm(batch_id, actual):
+    def confirm(batch_id, actual, *, finishing_ids):
+        assert finishing_ids == ({11} if defer else set())
         assert batch_id == 7 and actual is mask
         events.append('confirm')
 
@@ -893,7 +894,7 @@ def test_engine_always_prefetches_before_checkpoint_confirmation(copied, defer):
     loop._finish_forward_output = finish
     cache_inputs = None if copied is None else CacheCheckpointInputs(decode_save_id=7)
     delta = SimpleNamespace(ssm_checkpoint_state_ids=None)
-    running = [SimpleNamespace(session_id=i, status=MessageStatus.STOPPED) for i in (1, 2, 3)]
+    running = [SimpleNamespace(session_id=i, seq_id=10 + i, status=MessageStatus.STOPPED) for i in (1, 2, 3)]
     running.append(SimpleNamespace(session_id=4, status=MessageStatus.TO_BE_MIGRATED))
     asyncio.run(loop._main_loop_get_outputs(running, dict(inputs=None, delta=delta, cache_inputs=cache_inputs)))
     assert events == (['prefetch', 'lookup', 'output', 'unpin', 'acceptance']
@@ -2024,6 +2025,108 @@ def test_borrowed_state_keeps_original_publication(monkeypatch, preempt, cancel_
         assert not _finish_decode(scheduler, a)
     _check_final_readback(monkeypatch, borrowed, prefill=prefill, pages={page: 11},
                           units={borrowed.state.unit_id: 12}, expected=(11, 12), mixed=False)
+    _finish_store_maker(maker)
+
+
+@pytest.mark.parametrize('speculative', [False, True])
+@pytest.mark.parametrize('finish_first', ['producer', 'borrower', 'evict'])
+def test_advancing_borrower_preserves_pending_decode_pair(speculative, finish_first):
+    from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker
+
+    maker = _decode_store_maker(speculative=speculative, requests=2, prefill_last_only=True)
+    scheduler = maker.scheduler
+    producer, _ = _start_decode(maker, 0, 190)
+    borrower, _ = _start_decode(maker, 1, 190)
+    for seq in (producer, borrower):
+        _advance_to_checkpoint(scheduler, seq, 192)
+    shared = producer.prefix_cache.decode_checkpoint_node
+    assert shared is borrower.prefix_cache.decode_checkpoint_node
+    original = shared.state_checkpoint
+    assert original.decode_producer() is producer
+    assert producer.logical_blocks[2] != borrower.logical_blocks[2]
+
+    # The borrower's private page cannot extend the shared pair in the Store.
+    _advance_to_checkpoint(scheduler, borrower, 256)
+    assert borrower.prefix_cache.decode_checkpoint_node.state_checkpoint.deferred_start_block is None
+    assert producer.prefix_cache.decode_checkpoint_node is shared
+    assert shared.state_checkpoint is original
+    if finish_first == 'evict':
+        # Preserving a pending save must not pin the checkpoint under pressure.
+        scheduler.state_checkpoints.evict(8)
+        assert shared.state_checkpoint is None
+        assert not _finish_decode(scheduler, producer)
+    else:
+        if finish_first == 'borrower':
+            assert not _finish_decode(scheduler, borrower)
+        save, = _finish_decode(scheduler, producer)
+        assert save.state.boundary_tokens == 192 and save.state.unit_id == original.slot
+        assert save.logical_block_ids == (producer.logical_blocks[2],)
+        scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
+    if finish_first != 'borrower':
+        assert not _finish_decode(scheduler, borrower)
+    _finish_store_maker(maker)
+
+
+@pytest.mark.parametrize('speculative', [False, True])
+@pytest.mark.parametrize('producer_first', [False, True])
+@pytest.mark.parametrize('cancelled', [False, True])
+def test_producer_stops_in_same_forward_as_borrower_advances(speculative, producer_first, cancelled):
+    from unittest.mock import AsyncMock
+
+    from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker
+
+    maker = _decode_store_maker(speculative=speculative, requests=2, prefill_last_only=True)
+    scheduler = maker.scheduler
+    owner = scheduler.state_manager
+    producer, _ = _start_decode(maker, 0, 190)
+    borrower, _ = _start_decode(maker, 1, 190)
+    running = [producer, borrower] if producer_first else [borrower, producer]
+    for seq in (producer, borrower):
+        _advance_to_checkpoint(scheduler, seq, 192)
+        seq.resp = SimpleNamespace(data=None, _input_logprobs=None, first_token_timestamp=0)
+    shared = producer.prefix_cache.decode_checkpoint_node
+    assert shared is borrower.prefix_cache.decode_checkpoint_node
+    pair = shared.state_checkpoint
+    assert pair.decode_producer() is producer and pair.deferred_start_block == 2
+    assert producer.logical_blocks[2] != borrower.logical_blocks[2]
+
+    # Only the borrower crosses a boundary in this batch. The producer
+    # reaches STOPPED before the worker's copy is confirmed on the host.
+    for token in range(borrower.num_valid_ids, 256):
+        borrower.update_token_ids([token], draft_token_ids=[], mode=UpdateTokenMode.DECODE)
+    scheduler.block_manager.allocate(borrower, prealloc_size=8)
+    access = owner.submit_decode(tuple(owner.bank_for(seq) for seq in running))
+    delta = SimpleNamespace(is_decoding=True, max_q_seqlen=1, seq_length=torch.ones(2), ssm_checkpoint_state_ids=None)
+    batch, plan = scheduler.decode_checkpoints.prepare(running, None, delta, access_id=access.access_id)
+    assert plan[1].tolist() == [256] and pair.pin_count == 0
+    if cancelled:
+        # A cancelled producer is already STOPPED when the batch returns.
+        scheduler.stop_session(producer.session_id)
+    stopped = torch.tensor([seq is producer for seq in running])
+    output = BatchedOutputs(next_token_ids=torch.tensor([seq.num_valid_ids for seq in running]),
+                            stopped=stopped, stop_pos=stopped.long() - 1, ssm_state_access_id=access.access_id,
+                            extra_outputs=SimpleNamespace(draft_token_ids=torch.empty((2, 0), dtype=torch.long)),
+                            decode_checkpoint_mask=torch.tensor([True]))
+    maker.prefetch_next_inputs = AsyncMock(return_value=(None, None))
+    executor = SimpleNamespace(get_output_async=AsyncMock(return_value=output))
+    config = EngineLoopConfig(role=EngineRole.Hybrid, defer_decode_store_save=True)
+    loop = EngineLoop(None, scheduler, scheduler.state_checkpoints, executor, scheduler.seq_meta.strategy, maker,
+                      config, compact_state_manager=owner)
+    cache = CacheCheckpointInputs(ssm_state_access_id=access.access_id, decode_save_id=batch)
+    asyncio.run(loop._main_loop_get_outputs(running, dict(inputs=None, delta=delta, cache_inputs=cache)))
+
+    assert producer.status == MessageStatus.STOPPED and borrower.status == MessageStatus.RUNNING
+    assert borrower.prefix_cache.last_decode_save_step == 256
+    if cancelled:
+        assert shared.state_checkpoint is None
+    else:
+        assert shared.state_checkpoint is pair
+        save, = scheduler.build_connector_meta([]).save_requests
+        assert save.request_id == producer.seq_id and save.state.boundary_tokens == 192
+        assert save.state.unit_id == pair.slot and save.logical_block_ids == (producer.logical_blocks[2],)
+        scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={save.save_id}))
+    assert not _finish_decode(scheduler, borrower)
+    assert not scheduler.kv_save_coordinator.has_pending()
     _finish_store_maker(maker)
 
 
