@@ -68,7 +68,8 @@ class CudaOpsBackend(DefaultOpsBackend):
             return cast(ImplT, CudaKdaImpl(indexed_state=spec.indexed_state))
         if isinstance(spec, ApplyRotaryEmbBuildSpec):
             from .apply_rotary_emb import TritonApplyRotaryEmbImpl
-            return cast(ImplT, TritonApplyRotaryEmbImpl(enable_fp32_compute=spec.enable_fp32_compute))
+            return cast(ImplT, TritonApplyRotaryEmbImpl(enable_fp32_compute=spec.enable_fp32_compute,
+                                                        flash_attn_order=spec.flash_attn_order))
         if isinstance(spec, RMSNormBuildSpec):
             from .norm import TritonRMSNormImpl
             return cast(ImplT, TritonRMSNormImpl(spec.hidden_size, spec.eps))
@@ -206,6 +207,9 @@ class CudaOpsBackend(DefaultOpsBackend):
             from .attention import _build_paged_attention
             return cast(ImplT, _build_paged_attention(spec))
         if isinstance(spec, FlashAttentionBuildSpec):
+            if spec.backend == 'fa3':
+                from .flash_attention import FA3FlashAttentionImpl
+                return cast(ImplT, FA3FlashAttentionImpl(spec))
             from .flash_attention import TritonFlashAttentionImpl
             return cast(
                 ImplT,

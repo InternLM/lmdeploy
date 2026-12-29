@@ -248,10 +248,10 @@ class ApplyRotaryEmb(nn.Module):
     """Apply rotary embedding, optionally computing in FP32 before the output
     cast."""
 
-    def __init__(self, enable_fp32_compute: bool = False):
+    def __init__(self, enable_fp32_compute: bool = False, *, flash_attn_order: bool = False):
         super().__init__()
         self.impl = get_backend().build_op(
-            ApplyRotaryEmbBuildSpec(enable_fp32_compute=enable_fp32_compute),
+            ApplyRotaryEmbBuildSpec(enable_fp32_compute=enable_fp32_compute, flash_attn_order=flash_attn_order),
             enable_deterministic=get_build_model_context().enable_deterministic,
         )
 

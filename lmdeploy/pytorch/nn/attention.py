@@ -190,6 +190,7 @@ class FlashAttention(nn.Module):
         causal: bool = True,
         sliding_window: int = None,
         logit_softcapping: float = 0.0,
+        backend: str | None = None,
         **kwargs,
     ):
         super().__init__()
@@ -199,7 +200,10 @@ class FlashAttention(nn.Module):
             v_head_dim = head_dim
         num_heads, num_kv_heads = _update_num_heads(num_heads, num_kv_heads)
 
-        self.impl = get_backend().build_op(
+        ops = get_backend()
+        if backend is not None and (backend != 'fa3' or ops.get_name() != 'cuda'):
+            raise ValueError(f'Unsupported flash attention backend {backend!r} on {ops.get_name()}')
+        self.impl = ops.build_op(
             FlashAttentionBuildSpec(
                 num_heads=num_heads,
                 head_dim=head_dim,
@@ -209,9 +213,17 @@ class FlashAttention(nn.Module):
                 causal=causal,
                 sliding_window=sliding_window,
                 logit_softcapping=logit_softcapping,
+                backend=backend,
             ),
             enable_deterministic=get_build_model_context().enable_deterministic,
         )
+
+    def forward_packed(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
+                       cu_seqlens: torch.Tensor, max_seqlen: int | None = None) -> torch.Tensor:
+        """Self-attention over packed sequences; cu_seqlens starts at zero."""
+        if max_seqlen is None:
+            max_seqlen = query.size(0)
+        return self.impl.forward_packed(query, key, value, cu_seqlens, max_seqlen)
 
     def forward(self,
                 query: torch.Tensor,
