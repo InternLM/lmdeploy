@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
 from collections.abc import Callable
+from functools import partial
 from inspect import signature
 
 import torch
@@ -28,6 +29,15 @@ from ..step_metadata import register_piecewise_graph_impl
 from .ep_utils import gather_outputs_by_attn_tp, split_inputs_by_attn_tp
 
 logger = get_logger('lmdeploy')
+
+
+def _is_static_moe_activation(value: object) -> bool:
+    """Only the model's fixed, scalar-bound SwiGLU is safe for direct
+    replay."""
+    if type(value) is not partial:
+        return False
+    from lmdeploy.pytorch.models.glm5_next import _GLM53_COMPACT_FP8_MOE_ACT
+    return value is _GLM53_COMPACT_FP8_MOE_ACT
 
 
 class FusedMoENormal:
@@ -555,6 +565,7 @@ class FusedDeepEpMoEBlockedF8Impl(TritonFusedMoEBlockedF8Impl):
             adapter_factory=ViewTolerantPaddedAdapter,
             reuse_bridge_after_next_step=True,
             replay_out_kwarg='piecewise_out',
+            is_static_callback=_is_static_moe_activation,
         )
         def run_eager_moe(
             hidden_states: torch.Tensor,

@@ -20,10 +20,32 @@ def _trace(monkeypatch, forward, **frame_inputs):
     return builder.build(forward, ())
 
 
+@pytest.mark.parametrize('activation', ['none', 'glm', 'opaque', 'frame'])
 @pytest.mark.parametrize('tp,rows,bucket,direct', [
+    (2, 112, 112, True), (2, 512, 512, True), (2, 8192, 8192, True),
     (2, 8, 8, True), (2, 7, 7, False), (2, 6, 8, False), (2, 1, 1, False), (1, 64, 64, False),
 ])
-def test_fp8_moe_gathers_into_exact_bridge(monkeypatch, tp, rows, bucket, direct):
+def test_fp8_moe_gathers_into_exact_bridge(monkeypatch, tp, rows, bucket, direct, activation):
+    from functools import partial
+
+    from lmdeploy.pytorch.models.glm5_next import Glm5NextMoE
+
+    act_func = None
+    if activation in ('glm', 'frame'):
+        act_func = Glm5NextMoE.fused_moe_act_func
+    elif activation == 'opaque':
+        act_func = partial(torch.add, other=torch.ones(1))
+        direct = False
+
+    frame = {}
+    if activation == 'frame':
+        frame['activation'] = act_func
+        direct = False
+
+    def expert(x, *args, **kwargs):
+        assert kwargs['act_func'] is act_func
+        return x + 1
+
     ctx = SimpleNamespace(dist_config=SimpleNamespace(attn_tp=tp), attn_tp_group=SimpleNamespace(rank=0, gpu_group=1),
                           global_is_decoding=lambda: False)
     manager = SimpleNamespace(current_context=lambda: ctx)
@@ -32,7 +54,7 @@ def test_fp8_moe_gathers_into_exact_bridge(monkeypatch, tp, rows, bucket, direct
     impl = object.__new__(blocked_fp8.FusedDeepEpMoEBlockedF8Impl)
     impl._piecewise_forward = None
     impl.renormalize = False
-    impl.fusedmoe_build = lambda mode: SimpleNamespace(forward=lambda x, *args, **kw: x + 1)
+    impl.fusedmoe_build = lambda mode: SimpleNamespace(forward=expert)
     impl.enable_piecewise_cuda_graph()
     x = torch.arange(bucket * 4).view(bucket, 4).float()
     routes = torch.zeros((bucket, 2), dtype=torch.long)
@@ -54,14 +76,18 @@ def test_fp8_moe_gathers_into_exact_bridge(monkeypatch, tp, rows, bucket, direct
     monkeypatch.setattr(ep_utils.dist, 'all_gather', gather)
     monkeypatch.setattr(ep_utils.dist, 'all_gather_into_tensor', gather_into)
     with pcg.piecewise_graph_execution(rows, bucket):
-        plan = _trace(monkeypatch, lambda: impl.forward(x, weights, routes, None, None, None, None))
+        param = torch.nn.Parameter(torch.ones(2))
+        plan = _trace(monkeypatch, lambda: impl.forward(
+            x, weights, routes, param, param, param, param, expert_list=[0, 1], act_func=act_func), **frame)
+        if frame:
+            act_func = frame['activation'] = partial(torch.add, other=plan.output)
         fallback = ['list'] if tp > 1 and rows > 1 else []
         assert calls == fallback
         for _ in range(2):
             calls.clear()
             plan.output.fill_(-1)
             x.add_(10)
-            plan.steps[0].run()
+            plan.steps[0].run(frame)
             assert calls == ([plan.output.data_ptr()] if direct else fallback)
             torch.testing.assert_close(plan.output[:rows], x[:rows] + 1)
             assert not plan.output[rows:].count_nonzero()

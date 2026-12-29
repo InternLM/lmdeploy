@@ -193,6 +193,7 @@ class BoundaryDeclaration:
     adapter_factory: Callable[[], BoundaryAdapter] | None
     reuse_bridge_after_next_step: bool
     replay_out_kwarg: str | None = None
+    is_static_callback: Callable[[object], bool] | None = None
 
 
 class _Builder(Protocol):
@@ -221,6 +222,7 @@ def eager_boundary(
     reuse_bridge_after_next_step: bool = False,
     eager_only_output: bool = False,
     replay_out_kwarg: str | None = None,
+    is_static_callback: Callable[[object], bool] | None = None,
 ) -> Callable[[_CallableT], _CallableT]:
     ...
 
@@ -232,6 +234,7 @@ def eager_boundary(
     reuse_bridge_after_next_step: bool = False,
     eager_only_output: bool = False,
     replay_out_kwarg: str | None = None,
+    is_static_callback: Callable[[object], bool] | None = None,
 ) -> _CallableT | Callable[[_CallableT], _CallableT]:
     """Declare a function that must execute eagerly between graph pieces.
 
@@ -242,6 +245,8 @@ def eager_boundary(
     ``replay_out_kwarg`` lets an operator write a tensor result directly to its
     bridge during replay when inputs have fixed bindings and disjoint storage.
     The operator may decline and return a fresh tensor.
+    ``is_static_callback`` can identify an operator's tensor-free callbacks
+    by identity. Frame references and eager slots remain dynamic.
     """
 
     if func is None:
@@ -251,6 +256,7 @@ def eager_boundary(
             reuse_bridge_after_next_step=reuse_bridge_after_next_step,
             eager_only_output=eager_only_output,
             replay_out_kwarg=replay_out_kwarg,
+            is_static_callback=is_static_callback,
         )
 
     if eager_only_output and (adapter_factory is not None or reuse_bridge_after_next_step
@@ -262,6 +268,7 @@ def eager_boundary(
         adapter_factory=None if eager_only_output else adapter_factory or FixedOutputAdapter,
         reuse_bridge_after_next_step=reuse_bridge_after_next_step,
         replay_out_kwarg=replay_out_kwarg,
+        is_static_callback=is_static_callback,
     )
 
     @wraps(func)
@@ -325,7 +332,8 @@ def _tensor_storages(value: Any) -> Iterable[torch.UntypedStorage]:
             yield from _tensor_storages(item)
 
 
-def _disjoint_storage(output: torch.Tensor, inputs: Any) -> bool:
+def _disjoint_storage(output: torch.Tensor, inputs: Any,
+                      is_static_callback: Callable[[object], bool] | None = None) -> bool:
     """Allow direct writes only when every bound input is provably disjoint."""
     storage = output.untyped_storage()
     begin = storage.data_ptr()
@@ -342,7 +350,8 @@ def _disjoint_storage(output: torch.Tensor, inputs: Any) -> bool:
         if type(value) is dict:
             return all(disjoint(key) and disjoint(item) for key, item in value.items())
         # Opaque objects and container subclasses can hold hidden tensor aliases.
-        return type(value) in _EAGER_CONSTANT_TYPES
+        return (type(value) in _EAGER_CONSTANT_TYPES
+                or (is_static_callback is not None and callable(value) and is_static_callback(value)))
 
     return disjoint(inputs)
 
@@ -630,7 +639,7 @@ class _CaptureBuilder:
                 raise UnsupportedBoundaryError('direct replay requires a free keyword and a tensor bridge')
             # Check the replay bindings because frame references and eager
             # result slots may resolve to the bridge on a later replay.
-            if _disjoint_storage(result, (replay_args, replay_kwargs)):
+            if _disjoint_storage(result, (replay_args, replay_kwargs), declaration.is_static_callback):
                 replay_kwargs[out_kwarg] = result
         self._steps.append(EagerStep(declaration, replay_args, replay_kwargs, output_binding))
         if declaration.reuse_bridge_after_next_step:
