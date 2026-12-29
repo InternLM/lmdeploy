@@ -133,10 +133,12 @@ class _Transport:
             return False, str(exc)
 
 
-def _send_ipc(agent, monkeypatch, weights, version=None):
+def _send_ipc(agent, monkeypatch, weights, version=None, uuid='device', transfers=None):
     named = list(weights.items())
 
     def update_weights_from_ipc(_ctx, _handle, device_id, *, run, post_hook):
+        if transfers is not None:
+            transfers.append(device_id)
         run(named)
         if post_hook is not None:
             post_hook()
@@ -145,19 +147,22 @@ def _send_ipc(agent, monkeypatch, weights, version=None):
                         lambda name: SimpleNamespace(update_weights_from_ipc=update_weights_from_ipc))
     monkeypatch.setattr(agent_module.torch.cuda, 'current_device', lambda: 0)
     monkeypatch.setattr(agent_module.torch.cuda, 'get_device_properties',
-                        lambda _device: SimpleNamespace(uuid='device'))
+                        lambda _device: SimpleNamespace(uuid=uuid))
     request = UpdateWeightsFromIPCRequest(zmq_handles={'GPU-device': 'ipc://weights'}, weight_version=version)
     return agent.update_weights_from_ipc(request)
 
 
 class _Peer:
-    """Fill the other rank's share of the two collectives of a versioned
-    refresh: the error agreement before finalization (error or None) and the
-    version vote ((version, error))."""
+    """Fill the other rank's share of the collectives of a two-rank refresh.
 
-    def __init__(self, error=None, vote_error=None, index=0):
-        self.error = error
-        self.vote_error = error if vote_error is None else vote_error
+    The error agreements (before the IPC transfer and before finalization)
+    take the next of `errors`; the version vote gets `vote_error` or the last
+    error.
+    """
+
+    def __init__(self, errors=(None, ), vote_error=None, index=0):
+        self.errors = list(errors)
+        self.vote_error = self.errors[-1] if vote_error is None else vote_error
         self.index = index
         self.calls = []
 
@@ -165,8 +170,10 @@ class _Peer:
         self.calls.append(local)
         shares = [None, None]
         shares[self.index] = local
-        shares[1 - self.index] = (local[0], self.vote_error) if isinstance(local, tuple) else self.error
-        out[:] = shares
+        if isinstance(local, tuple):
+            shares[1 - self.index] = (local[0], self.vote_error)
+        else:
+            shares[1 - self.index] = self.errors.pop(0) if self.errors else None
         out[:] = shares
 
 
@@ -328,7 +335,7 @@ def test_ipc_version_vote_failure_keeps_full_load_mode(monkeypatch):
     monkeypatch.setattr(agent_module.dist, 'all_gather_object', peer.all_gather_object)
     ok, message = _send_ipc(agent, monkeypatch, {'first': _tensor(1), 'second': _tensor(2)}, version='new')
     assert not ok and 'injected vote failure' in message
-    assert peer.calls == [None, ('new', None)]
+    assert peer.calls == [None, None, ('new', None)]
     assert agent._weights_need_full_load
 
 
@@ -345,11 +352,12 @@ def _send_versioned(kind, agent, monkeypatch, weights):
 ])
 def test_peer_failure_stops_this_rank_before_finalization(monkeypatch, kind, peer_error):
     agent, _ = _make_agent(monkeypatch, store=True, world_size=2)
-    peer = _Peer(error=peer_error)
+    peer = _Peer(errors=[None, peer_error] if kind == 'ipc' else [peer_error])
     monkeypatch.setattr(agent_module.dist, 'all_gather_object', peer.all_gather_object)
     ok, message = _send_versioned(kind, agent, monkeypatch, {'first': _tensor(1), 'second': _tensor(2)})
     assert not ok and 'rank 1' in message and peer_error in message
-    assert peer.calls == [None, ('new', 'RuntimeError: Weight update failed on rank 1: ' + peer_error)]
+    start = [None] if kind == 'ipc' else []
+    assert peer.calls == start + [None, ('new', 'RuntimeError: Weight update failed on rank 1: ' + peer_error)]
     agent_module.process_weights_after_loading.assert_not_called()
     agent.reset_graph_runner.assert_not_called()
     assert agent._weights_need_full_load
@@ -363,9 +371,9 @@ def test_own_coverage_failure_is_agreed_before_the_vote(monkeypatch, kind):
     monkeypatch.setattr(agent_module.dist, 'all_gather_object', peer.all_gather_object)
     ok, message = _send_versioned(kind, agent, monkeypatch, {'first': _tensor(1)})
     assert not ok and 'rank 1' in message and 'unwritten' in message
-    assert len(peer.calls) == 2
-    assert peer.calls[0] == "update left 1 parameters unwritten: ['main.second']"
-    assert peer.calls[1] == ('new', 'RuntimeError: ' + peer.calls[0])
+    own = "update left 1 parameters unwritten: ['main.second']"
+    start = [None] if kind == 'ipc' else []
+    assert peer.calls == start + [own, ('new', 'RuntimeError: ' + own)]
     agent_module.process_weights_after_loading.assert_not_called()
     agent.reset_graph_runner.assert_not_called()
     assert agent._weights_need_full_load
@@ -373,11 +381,11 @@ def test_own_coverage_failure_is_agreed_before_the_vote(monkeypatch, kind):
 
 def test_peer_failure_stops_this_rank_without_store_versioning(monkeypatch):
     agent, _ = _make_agent(monkeypatch, world_size=2)
-    peer = _Peer(error="update left 1 parameters unwritten: ['main.second']")
+    peer = _Peer(errors=[None, "update left 1 parameters unwritten: ['main.second']"])
     monkeypatch.setattr(agent_module.dist, 'all_gather_object', peer.all_gather_object)
     ok, message = _send_ipc(agent, monkeypatch, {'first': _tensor(1), 'second': _tensor(2)})
     assert not ok and 'rank 1' in message and 'unwritten' in message
-    assert peer.calls == [None]
+    assert peer.calls == [None, None]
     agent_module.process_weights_after_loading.assert_not_called()
     assert agent._weights_need_full_load
 
@@ -410,6 +418,49 @@ def _exercise_ipc_peer_coverage_failure(rank, rendezvous):
             weights = {'first': _tensor(1)} if rank == 1 else {'first': _tensor(1), 'second': _tensor(2)}
             ok, message = _send_ipc(agent, patch, weights, version='new')
             assert not ok and 'rank 1' in message and 'unwritten' in message
+            agent_module.process_weights_after_loading.assert_not_called()
+            agent.reset_graph_runner.assert_not_called()
+            assert agent._weights_need_full_load
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize('store', [False, True])
+def test_two_rank_ipc_refresh_with_one_unmatched_device_never_starts(tmp_path, store):
+    import torch.distributed as dist
+    import torch.multiprocessing as mp
+
+    if not dist.is_gloo_available():
+        pytest.skip('requires Gloo')
+    mp.spawn(_exercise_ipc_unmatched_device, args=((tmp_path / 'gloo').as_uri(), store), nprocs=2)
+
+
+def _exercise_ipc_unmatched_device(rank, rendezvous, store):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    dist.init_process_group('gloo',
+                            init_method=rendezvous,
+                            world_size=2,
+                            rank=rank,
+                            timeout=timedelta(seconds=30))
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            agent, _ = _make_agent(patch, store=store, world_size=2)
+            agent.rank = rank
+            agent.dist_ctx.rank = rank
+            agent.dist_ctx.cpu_group = dist.group.WORLD
+            transfers = []
+            ok, message = _send_ipc(agent,
+                                    patch, {'first': _tensor(1), 'second': _tensor(2)},
+                                    version='new' if store else None,
+                                    uuid='device' if rank == 0 else 'unmatched',
+                                    transfers=transfers)
+            assert not ok and 'GPU-unmatched' in message
+            if rank == 0:
+                assert 'rank 1' in message
+            assert transfers == []
             agent_module.process_weights_after_loading.assert_not_called()
             agent.reset_graph_runner.assert_not_called()
             assert agent._weights_need_full_load

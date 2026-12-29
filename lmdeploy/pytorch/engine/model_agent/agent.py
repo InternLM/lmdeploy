@@ -2174,12 +2174,16 @@ class BaseModelAgent:
         if self._weight_update_agreed or not self._weights_need_full_load or self.dist_config.world_size <= 1:
             return local_error
         self._weight_update_agreed = True
+        return self._exchange_weight_update_error(local_error)
+
+    def _exchange_weight_update_error(self, local_error: str | None) -> str | None:
+        """Return the local error, or the ones the other ranks report."""
         errors = [None] * self.dist_config.world_size
         dist.all_gather_object(errors, local_error, group=self.dist_ctx.cpu_group)
-        if local_error is None:
-            failed = [f'rank {rank}: {error}' for rank, error in enumerate(errors) if error is not None]
-            local_error = 'Weight update failed on ' + '; '.join(failed) if failed else None
-        return local_error
+        if local_error is not None:
+            return local_error
+        failed = [f'rank {rank}: {error}' for rank, error in enumerate(errors) if error is not None]
+        return 'Weight update failed on ' + '; '.join(failed) if failed else None
 
     def _load_updated_weight_bucket(self, weights: list[tuple[str, torch.Tensor]], op_name: str,
                                     ipc_event: torch.cuda.Event | None = None):
@@ -2294,12 +2298,18 @@ class BaseModelAgent:
 
         device_id = torch.cuda.current_device()
         device_uuid = f'GPU-{torch.cuda.get_device_properties(device_id).uuid!s}'
-        try:
-            zmq_handle = request.zmq_handles[device_uuid]
-        except KeyError as e:
-            raise ValueError(
-                f'No checkpoint-engine ZMQ handle for local device {device_uuid}. '
-                f'Available devices: {sorted(request.zmq_handles)}') from e
+        zmq_handle = request.zmq_handles.get(device_uuid)
+        start_error = None
+        if zmq_handle is None:
+            start_error = (f'No checkpoint-engine ZMQ handle for local device {device_uuid}. '
+                           f'Available devices: {sorted(request.zmq_handles)}')
+        if self._weights_need_full_load and self.dist_config.world_size > 1:
+            # Every rank enters the transfer or none does. One that cannot would
+            # skip the agreement after it, leaving its peers waiting there or
+            # meeting it in the version vote instead.
+            start_error = self._exchange_weight_update_error(start_error)
+        if start_error is not None:
+            raise ValueError(start_error)
 
         # CE does not send the final acknowledgement if its post_hook raises.
         defer_finalize = versioned or self._weights_need_full_load
