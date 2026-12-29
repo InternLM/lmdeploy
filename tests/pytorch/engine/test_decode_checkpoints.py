@@ -1762,6 +1762,98 @@ def test_partial_prefill_tp_repair_loads_across_ranks(monkeypatch, speculative):
 
 
 @pytest.mark.parametrize('speculative', [False, True])
+@pytest.mark.parametrize('new_prefix', [None, 0, 64, 192])
+def test_unsent_final_save_respects_current_store_prefix(speculative, new_prefix):
+    from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker
+
+    maker = _decode_store_maker(speculative=speculative, prefill_last_only=True)
+    scheduler = maker.scheduler
+    store = scheduler.kv_connector.connector_scheduler
+    seq, (prefill,) = _start_decode(maker, 0, 190, ack=False)
+    _advance_to_checkpoint(scheduler, seq, 192)
+    seq.finish()
+    scheduler.decode_checkpoints.save_last(seq)
+    final, = store._ready_decode_saves
+    assert final.start_block == 2 and len(final.block_ids) == 1
+    assert store._next_save_block[seq.seq_id] == 3
+
+    if new_prefix is None:
+        # An earlier failure has already rewound the cursor past this suffix.
+        ids = {prefill.save_id}
+        scheduler.update_connector_output(KVConnectorOutput(completed_save_ids=ids, failed_save_ids=ids))
+        expected = 0
+    else:
+        # The same sequence has an independent lookup result for a new turn.
+        scheduler.update_connector_output(KVConnectorOutput(completed_save_ids={prefill.save_id}))
+        seq.update_token_ids(list(range(seq.num_valid_ids, 275)), mode=UpdateTokenMode.INPUTS)
+        _resume_stored_prefix(scheduler, seq, new_prefix)
+        expected = new_prefix // 64
+    assert store._next_save_block[seq.seq_id] == expected
+    metadata = scheduler.build_connector_meta([])
+    assert metadata.save_requests == (final,)
+    scheduler.rollback_compact_connector_meta(metadata)
+    assert store.get_store_prefix(seq).covered_blocks() == expected
+    assert store._next_save_block[seq.seq_id] == expected
+    assert not seq.prefix_cache.decode_store_save_pending
+    assert not scheduler.kv_save_coordinator.has_pending()
+    assert not store._inflight_saves
+    _finish_store_maker(maker)
+
+
+@pytest.mark.parametrize('speculative', [False, True])
+@pytest.mark.parametrize('completion', ['before', 'queued', 'late', 'ended'])
+def test_unsent_repair_rolls_back_failed_prefill(monkeypatch, speculative, completion):
+    from tests.pytorch.engine.test_compact_inputs_maker import _finish_store_maker
+
+    maker = _decode_store_maker(speculative=speculative, requests=2, prefill_last_only=True, store_credits=3)
+    scheduler = maker.scheduler
+    store = scheduler.kv_connector.connector_scheduler
+    seq, (prefill,) = _start_decode(maker, 0, 190, ack=False)
+    _advance_to_checkpoint(scheduler, seq, 192)
+    ack = KVConnectorOutput(completed_save_ids={prefill.save_id})
+    scheduler.update_connector_output(KVConnectorOutput(failed_save_ids={prefill.save_id}))
+    if completion == 'before':
+        scheduler.update_connector_output(ack)
+
+    seq.finish()
+    scheduler.decode_checkpoints.save_last(seq)
+    repair, = store._ready_decode_saves
+    assert repair.publication_id == prefill.publication_id
+    assert not store._compact_publications[seq.seq_id].failed_prefills
+    if completion == 'queued':
+        scheduler.update_connector_output(ack)
+    elif completion == 'ended':
+        scheduler.end_session(0)
+
+    # A later forward carries the queued repair but fails before dispatch.
+    maker.running_seqs = []
+    scheduler.add_session(1).add_sequence(list(range(1000, 1100)))
+
+    def fail(*args, **kwargs):
+        raise RuntimeError('cancel CPU packet')
+
+    monkeypatch.setattr(scheduler.state_checkpoints, 'attach_forward', fail)
+    with pytest.raises(RuntimeError, match='cancel CPU packet'):
+        maker._make_forward_inputs(True)
+    assert repair.save_id not in store._inflight_saves
+    assert not seq.prefix_cache.decode_store_save_pending
+    if completion == 'ended':
+        assert seq.seq_id not in store._compact_publications
+        assert seq.seq_id not in store._next_save_block
+    else:
+        assert store._compact_publications[seq.seq_id].failed_prefills == {prefill.save_id: prefill}
+        assert store.get_store_prefix(seq).covered_blocks() == 0
+    if completion == 'late':
+        assert not store._inflight_saves[prefill.save_id].superseded
+    if completion in ('late', 'ended'):
+        scheduler.update_connector_output(ack)
+    assert store.get_store_prefix(seq).covered_blocks() == 0
+    assert not scheduler.kv_save_coordinator.has_pending()
+    assert scheduler.state_manager.get_num_free_store_saves() == 3
+    _finish_store_maker(maker)
+
+
+@pytest.mark.parametrize('speculative', [False, True])
 @pytest.mark.parametrize('repair_failed', [False, True])
 @pytest.mark.parametrize('old_finishes_last', [False, True])
 def test_final_repair_replaces_failed_prefill_dependency(speculative, repair_failed, old_finishes_last):
