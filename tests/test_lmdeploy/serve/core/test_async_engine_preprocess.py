@@ -314,8 +314,6 @@ def test_generate_rejects_raw_and_consumed_requests():
     asyncio.run(_run())
 
 
-
-
 def test_determine_gen_config_merges_template_stop_words():
     class _Tokenizer:
         eos_token_id = 2
