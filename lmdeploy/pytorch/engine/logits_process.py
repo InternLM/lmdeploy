@@ -324,6 +324,14 @@ class SamplingInputs:
             old = getattr(delta, f.name)
             if old is None:
                 continue
+            if f.name == 'max_ignore_eos':
+                cur = getattr(self, 'max_ignore_eos', None)
+                self.max_ignore_eos = max(old, cur or 0)
+                if hasattr(self, 'has_ignore_eos'):
+                    self.has_ignore_eos = self.max_ignore_eos > 0
+                continue
+            if not isinstance(old, torch.Tensor):
+                continue
             fresh = getattr(self, f.name)
             if old.size(0) != k or not 0 <= k <= self.batch_size:
                 raise ValueError('Invalid decode sampling row count.')
@@ -331,7 +339,7 @@ class SamplingInputs:
                 tail = old.new_full((self.batch_size - k, *old.shape[1:]), -1)
             else:
                 tail = fresh[k:]
-            if f.name == 'all_ids':
+            if f.name in ('all_ids', 'generated_ids'):
                 width = max(old.size(1), tail.size(1))
                 old = torch.nn.functional.pad(old, (0, width - old.size(1)), value=-1)
                 tail = torch.nn.functional.pad(tail, (0, width - tail.size(1)), value=-1)

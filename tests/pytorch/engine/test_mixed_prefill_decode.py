@@ -1955,3 +1955,272 @@ def test_dp_prefill_period_aligns_mixed_admission_and_bounds_deferral():
             break
     else:
         pytest.fail('Mixed prefill starved beyond dp_prefill_period bound')
+
+
+def test_overlay_decode_delta_scalars_and_generated_ids():
+    from dataclasses import dataclass
+
+    @dataclass
+    class _ExtendedDelta(SamplingInputsDelta):
+        generated_ids: torch.Tensor | None = None
+        max_ignore_eos: int | None = None
+        ngram_window: int | None = None
+
+    policy = SamplingInputs(
+        batch_size=3,
+        all_ids=torch.tensor([[0], [0], [8]]),
+        generated_ids=torch.tensor([[10, 11], [12, 13], [14, 15]]),
+        random_offsets=torch.tensor([0, 0, 7]),
+        num_ignore_eos=torch.tensor([0, 0, 3]),
+    )
+    policy.max_ignore_eos = 2
+    policy.has_ignore_eos = True
+    delta = _ExtendedDelta(
+        num_ignore_eos=torch.tensor([3, 4]),
+        random_offsets=torch.tensor([5, 6]),
+        all_ids=torch.tensor([[1, 2, 3], [4, 5, 6]]),
+        generated_ids=torch.tensor([[20, 21, 22, 23], [24, 25, 26, 27]]),
+        max_ignore_eos=5,
+        ngram_window=4,
+    )
+    policy.overlay_decode_delta(delta, 2)
+    assert policy.max_ignore_eos == 5 and policy.has_ignore_eos is True
+    assert policy.all_ids.tolist() == [[1, 2, 3], [4, 5, 6], [8, -1, -1]]
+    assert policy.generated_ids.tolist() == [[20, 21, 22, 23], [24, 25, 26, 27], [14, 15, -1, -1]]
+    assert policy.num_ignore_eos.tolist() == [3, 4, 3]
+    assert policy.random_offsets.tolist() == [5, 6, 7]
+
+    # Narrower delta generated_ids and zero max_ignore_eos update cleanly.
+    policy_narrow = SamplingInputs(
+        batch_size=3,
+        generated_ids=torch.tensor([[1, 2, 3], [4, 5, 6], [7, 8, 9]]),
+    )
+    policy_narrow.max_ignore_eos = 0
+    policy_narrow.has_ignore_eos = True
+    policy_narrow.overlay_decode_delta(
+        _ExtendedDelta(generated_ids=torch.tensor([[30], [31]]), max_ignore_eos=0, ngram_window=2),
+        2,
+    )
+    assert policy_narrow.generated_ids.tolist() == [[30, -1, -1], [31, -1, -1], [7, 8, 9]]
+    assert policy_narrow.max_ignore_eos == 0 and policy_narrow.has_ignore_eos is False
+
+    # Missing fresh generated_ids fills prefill tail with -1 and preserves larger cur max_ignore_eos.
+    policy_missing = SamplingInputs(batch_size=3)
+    policy_missing.max_ignore_eos = 4
+    policy_missing.has_ignore_eos = False
+    policy_missing.overlay_decode_delta(
+        _ExtendedDelta(generated_ids=torch.tensor([[40, 41], [42, 43]]), max_ignore_eos=1, ngram_window=8),
+        2,
+    )
+    assert policy_missing.generated_ids.tolist() == [[40, 41], [42, 43], [-1, -1]]
+    assert policy_missing.max_ignore_eos == 4 and policy_missing.has_ignore_eos is True
+
+
+@pytest.mark.parametrize('use_do_prefill', [True, False])
+def test_saturated_mixed_batch_releases_compatible_waiter(use_do_prefill):
+    # 32 active spec decodes * width 4 == 128 == max_prefill_token_num -> room == 0,
+    # empty mixed_chunks, compatible waiting seq must not starve across rounds.
+    maker, _, _ = _maker(True, budget=0, max_batches=64, limit=128, num_spec_tokens=3)
+    maker.config.prefill_interval = 2
+    _start(maker, 32)
+    assert len(maker.running_seqs) == 32 and not maker.mixed_chunks
+    waiter = _add(maker, 100, 4)
+    released_step = None
+    for step in range(1, 21):
+        prefill_flag = maker.do_prefill() if use_do_prefill else False
+        batch = maker._make_forward_inputs(prefill_flag)
+        inputs = batch['inputs']
+        kind = maker._forward_kind(inputs, batch['delta'])
+        _dispatch(maker, batch)
+        maker._last_forward_kind = kind
+        if inputs is not None and not inputs.is_mixed_batch and batch['running'] == [waiter]:
+            released_step = step
+            break
+    assert released_step is not None, 'Compatible waiter starved on saturated mixed batch'
+    assert released_step <= maker.config.prefill_interval + 1
+    assert waiter in maker.running_seqs and maker._zero_budget_rounds == 0
+
+
+def test_duck_typed_prefill_delayer_coordination():
+    # 1. _dp_mixed_phase_deferred honors duck-typed _prefill_delayer_active / _delayer_should_hold.
+    maker, _, _ = _maker(budget=16, max_batches=12, limit=256)
+    _start(maker, 2)
+    seq = _add(maker, 50, 16)
+    state = dict(active=True, hold=True, release=False)
+    maker._prefill_delayer_active = lambda: state['active']
+    maker._delayer_should_hold = lambda: state['hold']
+    maker._delayer_should_release = lambda: state['release']
+
+    assert maker._dp_mixed_phase_deferred() is True
+    held = maker._make_forward_inputs(False)
+    assert held['inputs'] is None and seq.status == MessageStatus.WAITING
+
+    state['hold'] = False
+    assert maker._dp_mixed_phase_deferred() is False
+    admitted = maker._make_forward_inputs(False)
+    assert admitted['inputs'] is not None and admitted['inputs'].is_mixed_batch and admitted['running'][-1] is seq
+
+    # Inactive delayer falls back to dp_prefill_period.
+    state['active'] = False
+    maker.config.dp_prefill_period = 4
+    maker.observe_dp_round(0)
+    assert maker._dp_mixed_phase_deferred() is True
+
+    # 2. Saturated verifier: hold suppresses release even past prefill_interval,
+    #    while _delayer_should_release releases immediately before prefill_interval.
+    sat, _, _ = _maker(True, budget=0, max_batches=64, limit=128, num_spec_tokens=3)
+    sat.config.prefill_interval = 16
+    _start(sat, 32)
+    waiter = _add(sat, 200, 4)
+    sat_state = dict(active=True, hold=True, release=False)
+    sat._prefill_delayer_active = lambda: sat_state['active']
+    sat._delayer_should_hold = lambda: sat_state['hold']
+    sat._delayer_should_release = lambda: sat_state['release']
+    sat._zero_budget_rounds = 16
+    sat._last_forward_kind = 'decode'
+    assert sat._make_forward_inputs(True)['inputs'] is None and waiter.status == MessageStatus.WAITING
+
+    sat._zero_budget_rounds = 0
+    sat._last_forward_kind = 'prefill'
+    sat_state['hold'] = False
+    sat_state['release'] = True
+    released = sat._make_forward_inputs(False)
+    assert released['inputs'] is not None and not released['inputs'].is_mixed_batch
+    assert released['running'] == [waiter]
+
+    # 3. _mixed_budget zero-dynamic-budget path releases immediately when _delayer_should_release is True.
+    zero_maker, zero_waiter = _saturated_history()
+    zero_maker.config.prefill_interval = 16
+    zero_maker._prefill_delayer_active = lambda: True
+    zero_maker._delayer_should_hold = lambda: False
+    zero_maker._delayer_should_release = lambda: True
+    mixed_rel = zero_maker._make_forward_inputs(False)
+    assert mixed_rel['inputs'] is not None and mixed_rel['inputs'].is_mixed_batch
+    assert mixed_rel['running'][-1] is zero_waiter
+
+
+def test_mixed_spec_stop_word_clamps_state_commit_and_steps_once(monkeypatch):
+    from contextlib import contextmanager
+
+    from lmdeploy.pytorch.engine.model_agent import mixed as mixed_mod
+    from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs, ARSpecStoppingCriteria
+
+    # Verify ARSpecExtraInputs.select_rows handles None draft/rejection fields and slices extra row tensors.
+    pre_draft = ARSpecExtraInputs(
+        next_token_ids=torch.tensor([10, 20, 30]),
+        last_token_indices=torch.tensor([1, 5, 9]),
+        output_draft_token_ids=None,
+        num_rejected_tokens=None,
+        output_token_ids=torch.tensor([[10, 11], [20, 21], [30, -1]]),
+        context_lengths=torch.tensor([2, 3, 1]),
+    )
+    sliced = pre_draft.select_rows(slice(2))
+    assert sliced.output_draft_token_ids is None and sliced.num_rejected_tokens is None
+    assert sliced.next_token_ids.tolist() == [10, 20]
+    assert sliced.last_token_indices.tolist() == [1, 5]
+    assert sliced.context_lengths.tolist() == [2, 3]
+
+    # Row 0 has stop_words=[3]; cold prefill emits 2 and drafts [3, 4, 5], so the mixed
+    # verifier emits [3, 4, 5, -1] (3 tokens accepted, stop word hits at draft index 0).
+    # Row 1 has no stop word and accepts all 3 tokens. Row 2 is a final prefill row.
+    maker, factory, _ = _maker(True, num_spec_tokens=3)
+    agent = _worker(monkeypatch, factory, True, accepted=3)
+    _add(maker, 0, 3, max_new_tokens=10, stop_words=[3])
+    _add(maker, 1, 3, max_new_tokens=10)
+    cold = maker._make_forward_inputs(True)
+    _dispatch(maker, cold)
+    _execute(agent, cold)
+    assert agent.step_inputs.stopping_criteria.num_appendable_ids.tolist() == [9, 9]
+
+    agent.step_inputs.model_inputs.state_offsets = torch.tensor([17, 29])
+    maker.config.is_ssm = maker.config.capabilities.supports_stateful_mixed_prefill_decode = True
+    _add(maker, 2, 2, max_new_tokens=10)
+    batch = maker._make_forward_inputs(False)
+
+    events = []
+    commit_calls = []
+
+    def commit_spec_state(*args):
+        events.append('commit')
+        commit_calls.append(args)
+
+    orig_draft_fwd = agent.spec_agent.async_model_forward
+
+    async def tracked_draft_fwd(*args, **kwargs):
+        events.append('draft_forward')
+        return await orig_draft_fwd(*args, **kwargs)
+
+    step_calls = []
+    orig_step = ARSpecStoppingCriteria.step
+
+    def tracked_step(self, *args, **kwargs):
+        step_calls.append(self.num_appendable_ids.tolist())
+        return orig_step(self, *args, **kwargs)
+
+    agent.state_cache_engine = NS(named_state_caches={})
+    agent.patched_model.get_model = lambda: NS(commit_spec_state=commit_spec_state)
+    monkeypatch.setattr(agent.spec_agent, 'async_model_forward', tracked_draft_fwd)
+    monkeypatch.setattr(ARSpecStoppingCriteria, 'step', tracked_step)
+
+    reply = _execute(agent, batch)
+    assert events == ['commit', 'draft_forward']
+    assert len(commit_calls) == 1
+    assert commit_calls[0][1].tolist() == [17, 29]
+    assert commit_calls[0][-1].tolist() == [1, 3]
+    assert reply.stopped.tolist() == [True, False, False]
+    assert reply.stop_pos.tolist() == [0, -1, -1]
+    # Stopping criteria must step exactly once per partition (no double decrement).
+    assert step_calls == [[9, 9], [10]]
+    assert agent.step_inputs.stopping_criteria.num_appendable_ids.tolist() == [0, 6, 9]
+
+    # TP follower broadcasts authoritative stop_pos from rank 0, clamps commit_spec_state,
+    # and steps local stopping criteria exactly once.
+    maker2, factory2, _ = _maker(True, num_spec_tokens=3)
+    follower = _worker(monkeypatch, factory2, True, accepted=3)
+    _add(maker2, 0, 3, max_new_tokens=10)
+    cold2 = maker2._make_forward_inputs(True)
+    _dispatch(maker2, cold2)
+    _execute(follower, cold2)
+    follower.step_inputs.model_inputs.state_offsets = torch.tensor([55])
+    maker2.config.is_ssm = maker2.config.capabilities.supports_stateful_mixed_prefill_decode = True
+    _add(maker2, 1, 2, max_new_tokens=10)
+    batch2 = maker2._make_forward_inputs(False)
+
+    follower.need_output = False
+    follower.dist_ctx.dist_config.attn_tp = 2
+    sentinel_group = object()
+    follower.dist_ctx.attn_tp_group = NS(gpu_group=sentinel_group)
+    follower.state_cache_engine = NS(named_state_caches={})
+    follower_commit = Mock()
+    follower.patched_model.get_model = lambda: NS(commit_spec_state=follower_commit)
+    follower.spec_agent.async_sampling_logits = Mock(side_effect=AssertionError('TP follower must not sample'))
+
+    @contextmanager
+    def fake_broadcast(anchors, extra, enable):
+        assert enable and anchors.shape == (2,)
+        anchors.copy_(torch.tensor([5, 3]))
+        extra.num_rejected_tokens.copy_(torch.tensor([1, 0]))
+        extra.last_token_indices.copy_(torch.tensor([2, 5]))
+        extra.output_token_ids.copy_(torch.tensor([[3, 4, 5, -1], [3, -1, -1, -1]]))
+        yield
+
+    bcast_calls = []
+
+    def fake_dist_broadcast(tensor, src, group):
+        assert src == 0 and group is sentinel_group
+        bcast_calls.append(tuple(tensor.shape))
+        tensor.copy_(torch.tensor([0, -1], dtype=torch.long))
+
+    follower._broadcast_next_token = fake_broadcast
+    follower.spec_agent.post_broadcast = lambda *args: nullcontext()
+    monkeypatch.setattr(mixed_mod.dist, 'get_global_rank', lambda group, rank: rank)
+    monkeypatch.setattr(mixed_mod.dist, 'broadcast', fake_dist_broadcast)
+    step_calls.clear()
+
+    _execute(follower, batch2)
+    assert bcast_calls == [(2,)]
+    follower_commit.assert_called_once()
+    assert follower_commit.call_args.args[1].tolist() == [55]
+    assert follower_commit.call_args.args[-1].tolist() == [1]
+    assert step_calls == [[9], [10]]
+    assert follower.step_inputs.stopping_criteria.num_appendable_ids.tolist() == [6, 9]

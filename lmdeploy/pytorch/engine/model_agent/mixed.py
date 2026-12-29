@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 import torch
+import torch.distributed as dist
 
 from ...model_inputs import ModelInputs
 from ...strategies.ar.model_inputs import select_prompt_rows
@@ -63,14 +64,51 @@ class _MixedStepState:
             empty = inputs.input_ids.new_empty
             extra = ARSpecExtraInputs(next_token_ids=empty(k + f), last_token_indices=empty(k + f),
                                       output_token_ids=empty((k + f, width)), num_rejected_tokens=empty(k + f))
+        def stop_partitions():
+            flags, positions, criteria = [], [], []
+            for is_decode in (True, False):
+                if not is_decode and not f:
+                    break
+                rows = slice(k) if is_decode else slice(k, None)
+                stop = self.decode_stopping if is_decode else self.prefill_stopping
+                part = self.decode_dense if is_decode else select_prompt_rows(self.prefill_inputs)[0]
+                part_extra = extra.select_rows(rows)
+                if not is_decode:
+                    part_extra.output_token_ids = part_extra.output_token_ids[:, :1]
+                done, pos, updated = stop.step(
+                    extra.next_token_ids[rows],
+                    sampling.select_rows(rows).stop_words,
+                    inputs=part,
+                    extra_inputs=part_extra,
+                )
+                flags.append(done)
+                positions.append(pos)
+                criteria.append(updated)
+            return torch.cat(flags), torch.cat(positions), criteria
+
+        if agent.need_output:
+            stopped, stop_pos, criteria = stop_partitions()
+            stop_pos = stop_pos.to(dtype=torch.long)
+        else:
+            stop_pos = inputs.input_ids.new_empty(k + f, dtype=torch.long)
         with agent._broadcast_next_token(extra.next_token_ids, extra, enable=broadcast):
             pass
+        group = getattr(getattr(agent.dist_ctx, 'attn_tp_group', None), 'gpu_group', None)
+        if broadcast and group is not None:
+            dist.broadcast(stop_pos, src=dist.get_global_rank(group, 0), group=group)
+        if not agent.need_output:
+            stopped, local_stop_pos, criteria = stop_partitions()
+            if not (broadcast and group is not None):
+                stop_pos = local_stop_pos.to(dtype=torch.long)
         raw = getattr(agent.patched_model, 'get_model', lambda: agent.patched_model)()
         commit = getattr(raw, 'commit_spec_state', None)
         if commit is not None and self.decode_exec.state_offsets is not None:
+            raw_accepted = (width - extra.num_rejected_tokens[:k]).clamp_min(0)
+            raw_accepted = torch.minimum(raw_accepted, self.decode_exec.seq_length)
+            dec_stop = stop_pos[:k]
+            accepted = torch.where(dec_stop >= 0, torch.minimum(raw_accepted, dec_stop + 1), raw_accepted)
             commit(agent.state_cache_engine.named_state_caches, self.decode_exec.state_offsets,
-                   self.decode_exec.history_lengths, self.decode_exec.seq_length,
-                   width - extra.num_rejected_tokens[:k])
+                   self.decode_exec.history_lengths, self.decode_exec.seq_length, accepted)
         extra.target_hidden_states = output['hidden_states']
         extra.target_position_ids = output.get('position_ids')
         extra.target_inputs_embeds = output.get('target_inputs_embeds')
@@ -80,7 +118,7 @@ class _MixedStepState:
             extra.output_draft_token_ids = inputs.input_ids.new_empty((k + f, width - 1))
         with agent.spec_agent.post_broadcast(extra, agent.dist_ctx, broadcast):
             pass
-        return extra.next_token_ids, extra.output_token_ids, extra.logprobs, extra
+        return extra.next_token_ids, extra.output_token_ids, extra.logprobs, extra, stopped, stop_pos, criteria
 
     async def finish(self, agent, inputs, output, sampling, broadcast, routes):
         from .agent import BatchedOutputs
@@ -90,7 +128,10 @@ class _MixedStepState:
         logits = output['logits'][0]
         stopped, positions = [], []
         if spec:
-            anchors, tokens, logprobs, extra = await self._verify(agent, inputs, output, sampling, broadcast)
+            anchors, tokens, logprobs, extra, flags, pos, criteria = await self._verify(
+                agent, inputs, output, sampling, broadcast)
+            stopped.append(flags)
+            positions.append(pos)
         else:
             extra = self.decode_extra
             logprobs = None
@@ -124,13 +165,10 @@ class _MixedStepState:
             part_meta = metas[:k] if is_decode else [metas[k + i] for i in layout.final_rows]
             policy = sampling.select_rows(rows)
             if spec:
-                stop = self.decode_stopping if is_decode else self.prefill_stopping
+                stop = criteria[0 if is_decode else 1]
                 part_extra = extra.select_rows(rows)
                 if not is_decode:
                     part_extra.output_token_ids = part_extra.output_token_ids[:, :1]
-                flags, pos, stop = stop.step(anchors[rows], policy.stop_words, inputs=part, extra_inputs=part_extra)
-                stopped.append(flags)
-                positions.append(pos)
             else:
                 stop = emit_stop.select_rows(rows)
                 part_extra = extra

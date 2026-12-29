@@ -591,12 +591,20 @@ class _ForwardInputsTask:
             elif live:
                 self._try_decode()
             return True
-        if (not has_room and queue and (queue.deferred_waiter is not None
-                                        or maker._zero_budget_rounds >= cfg.prefill_interval)
-                and (self.state.prefill or maker._last_forward_kind == 'decode')):
-            if self._drain_mixed_chunk():
-                maker._zero_budget_rounds = 0
-                return True
+        release_fn = getattr(maker, '_delayer_should_release', None)
+        release = bool(release_fn()) if callable(release_fn) else False
+        if not has_room and has_slot and not (live and maker._dp_mixed_phase_deferred()):
+            due = release or queue.deferred_waiter is not None or maker._zero_budget_rounds >= cfg.prefill_interval
+            if due and (self.state.prefill or maker._last_forward_kind == 'decode' or release):
+                # Decide before reserving decode blocks. A saturated verifier
+                # can only release a new waiter on a standalone prefill turn.
+                if not queue and waiting:
+                    maker._zero_budget_rounds = 0
+                    self.state.prefill = True
+                    return False
+                if queue and self._drain_mixed_chunk():
+                    maker._zero_budget_rounds = 0
+                    return True
         if not live:
             self.state.prefill = True
             if queue:
@@ -606,7 +614,8 @@ class _ForwardInputsTask:
         if not all(map(mixed_prefill_eligible, live)):
             if not queue:
                 return False
-            if not maker._dp_mixed_phase_deferred() and (self.state.prefill or maker._last_forward_kind == 'decode'):
+            if not maker._dp_mixed_phase_deferred() and (
+                    self.state.prefill or maker._last_forward_kind == 'decode' or release):
                 if self._drain_mixed_chunk():
                     return True
             self._try_decode()
@@ -711,7 +720,9 @@ class _ForwardInputsTask:
         if not budget:
             # The estimate can round to zero despite available physical room.
             maker._zero_budget_rounds += 1
-            if k >= cfg.max_batches or maker._zero_budget_rounds < cfg.prefill_interval:
+            release_fn = getattr(maker, '_delayer_should_release', None)
+            release = bool(release_fn()) if callable(release_fn) else False
+            if k >= cfg.max_batches or (not release and maker._zero_budget_rounds < cfg.prefill_interval):
                 return 0, 0
             budget = min(room, cfg.max_mixed_prefill_tokens or room,
                          max(cfg.block_size, cfg.mixed_prefill_min_final_chunk_tokens))
@@ -2096,6 +2107,10 @@ class InputsMakerAsync:
     def _dp_mixed_phase_deferred(self) -> bool:
         """Align mixed P+D admissions across DP ranks onto shared periodic
         rounds."""
+        delayer_active = getattr(self, '_prefill_delayer_active', None)
+        if callable(delayer_active) and delayer_active():
+            hold_fn = getattr(self, '_delayer_should_hold', None)
+            return bool(hold_fn()) if callable(hold_fn) else False
         period = getattr(self.config, 'dp_prefill_period', 0)
         upcoming = getattr(self, '_next_dp_round', None)
         if period <= 1 or upcoming is None:

@@ -98,9 +98,13 @@ class ARSpecExtraInputs(ExtraInputs):
         """Retain one emitted partition without retaining target
         activations."""
         return ARSpecExtraInputs(
-            output_draft_token_ids=self.output_draft_token_ids[indices],
-            num_rejected_tokens=self.num_rejected_tokens[indices],
+            next_token_ids=self.next_token_ids[indices] if self.next_token_ids is not None else None,
+            last_token_indices=self.last_token_indices[indices] if self.last_token_indices is not None else None,
+            output_draft_token_ids=(self.output_draft_token_ids[indices]
+                                    if self.output_draft_token_ids is not None else None),
+            num_rejected_tokens=self.num_rejected_tokens[indices] if self.num_rejected_tokens is not None else None,
             output_token_ids=self.output_token_ids[indices] if self.output_token_ids is not None else None,
+            context_lengths=self.context_lengths[indices] if self.context_lengths is not None else None,
             proposal=self.proposal.select(indices) if self.proposal is not None else None,
             draft_features=self.draft_features[indices] if self.draft_features is not None else None,
             draft_confidence=(self.draft_confidence.select(indices, cpu_indices)
