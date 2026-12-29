@@ -346,9 +346,13 @@ class DPForwardInputsMaker:
             self._prev_step_real = False
             forward_inputs = self._make_dummy_forward_inputs()
         elif forward_inputs['inputs'] is None and forward_inputs['delta'] is None:
-            assert forward_inputs['kv_connector_metadata'] is not None
             self._prev_step_real = False
-            forward_inputs = {**forward_inputs, **self._make_dummy_forward_inputs()}
+            if forward_inputs.get('kv_connector_metadata') is None:
+                # Pure local cache flushes do not enter world collectives or consume a DP round.
+                cache_inputs = forward_inputs.get('cache_inputs')
+                assert bool(getattr(cache_inputs, 'hot_swa_flush_plan', None))
+            else:
+                forward_inputs = {**forward_inputs, **self._make_dummy_forward_inputs()}
         else:
             inputs = forward_inputs.get('inputs')
             self._prev_step_real = not (inputs is not None and getattr(inputs, 'is_dummy', False))

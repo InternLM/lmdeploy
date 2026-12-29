@@ -606,3 +606,71 @@ def test_wait_dist_work_watchdog_suppresses_benign_callback_race_warning(monkeyp
         asyncio.run(_run_gil_handoff_race())
     assert work2.wait_calls == 1
     assert 'wait_dist_work:' not in caplog.text
+
+
+def test_dp_maker_connector_only_and_local_flush_steps():
+    """Verify connector-only, pure-local flush, and invalid empty steps in
+    DPForwardInputsMaker.get()."""
+    async def _run():
+        ev = _BlockingCudaEvent()
+        ev.trigger()
+        maker, agent, _ = _make_dp_maker(ev)
+        dummy_fn = Mock(return_value={'inputs': 'dummy'})
+        maker._make_dummy_forward_inputs = dummy_fn
+        try:
+            # 1. Connector-only step attaches dummy forward inputs and clears _prev_step_real.
+            meta = object()
+            maker._prev_step_real = True
+            agent._in_que.put_nowait({'inputs': None, 'delta': None, 'kv_connector_metadata': meta})
+            res = await asyncio.wait_for(maker.get(), timeout=0.5)
+            assert res['inputs'] == 'dummy'
+            assert res['delta'] is None
+            assert res['kv_connector_metadata'] is meta
+            assert maker._prev_step_real is False
+            dummy_fn.assert_called_once_with()
+
+            # 2. Pure-local flush step passes through untouched without building dummy inputs.
+            dummy_fn.reset_mock()
+            maker._prev_step_real = True
+            flush_step = {
+                'inputs': None,
+                'delta': None,
+                'kv_connector_metadata': None,
+                'cache_inputs': SimpleNamespace(hot_swa_flush_plan=((0, 1), )),
+            }
+            agent._in_que.put_nowait(flush_step)
+            res_flush = await asyncio.wait_for(maker.get(), timeout=0.5)
+            assert res_flush is flush_step
+            assert res_flush['inputs'] is None
+            assert res_flush['delta'] is None
+            assert maker._prev_step_real is False
+            dummy_fn.assert_not_called()
+
+            # 3. Empty step without connector metadata or flush plan raises AssertionError.
+            dummy_fn.reset_mock()
+            maker._prev_step_real = True
+            agent._in_que.put_nowait({
+                'inputs': None,
+                'delta': None,
+                'kv_connector_metadata': None,
+                'cache_inputs': None,
+            })
+            with pytest.raises(AssertionError):
+                await asyncio.wait_for(maker.get(), timeout=0.5)
+            assert maker._prev_step_real is False
+            dummy_fn.assert_not_called()
+
+            # Empty hot_swa_flush_plan also raises AssertionError.
+            agent._in_que.put_nowait({
+                'inputs': None,
+                'delta': None,
+                'kv_connector_metadata': None,
+                'cache_inputs': SimpleNamespace(hot_swa_flush_plan=()),
+            })
+            with pytest.raises(AssertionError):
+                await asyncio.wait_for(maker.get(), timeout=0.5)
+            dummy_fn.assert_not_called()
+        finally:
+            maker.close()
+
+    asyncio.run(_run())
