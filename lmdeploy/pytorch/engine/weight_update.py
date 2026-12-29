@@ -14,6 +14,8 @@ def reduce_worker_status(results, op_name):
     """Aggregate per-worker boolean status and error messages across ranks."""
     successes, messages = zip(*results)
     if all(successes):
+        if all(isinstance(result, WeightUpdateRejected) for result in results):
+            return WeightUpdateRejected(True, messages[0])
         return True, messages[0]
     message = ' | '.join(f'rank{idx}: {message}' for idx, message in enumerate(messages))
     message = f'{op_name}: {message}'

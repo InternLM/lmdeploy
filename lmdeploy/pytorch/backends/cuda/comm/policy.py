@@ -87,7 +87,7 @@ def requires_cuda_peer_visibility(dist_config, moe_backend: str, model_config: A
     is_v41 = _is_deepseek_v41_config(dist_config, model_config)
     if not getattr(dist_config, 'enable_deterministic', False):
         v41_moe = str(os.environ.get('LMDEPLOY_V41_MOE_BACKEND', envs.v41_moe_backend)).strip().lower()
-        if v41_moe == 'mega_moe' and ep > 1 and moe_tp == 1:
+        if v41_moe in ('mega_moe', 'deepgemm_mega_moe') and ep > 1 and moe_tp == 1:
             return True
         if (v41_moe == 'auto'
                 and ep > 1

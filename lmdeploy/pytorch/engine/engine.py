@@ -877,7 +877,15 @@ class Engine(EngineBase):
     async def _run_weights_update(self, func, request, *, source=None, reject_reason=None, release_group=None):
         """External senders may already be blocked in a collective or IPC
         exchange."""
-        self._check_dflash2_weight_update()
+        try:
+            self._check_dflash2_weight_update()
+        except ValueError as exc:
+            if source == 'ipc' and getattr(request, 'zmq_handles', None):
+                reject_reason = str(exc)
+            elif source == 'distributed' and getattr(request, 'names', None):
+                reject_reason = str(exc)
+            else:
+                raise
         async with self._async_weight_operation():
             previous = None
             if source is None:

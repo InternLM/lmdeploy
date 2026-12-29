@@ -2977,9 +2977,12 @@ class BaseModelAgent:
                 raise
 
         def _post_hook():
-            if not received_tensors and getattr(self, '_weight_update_dirty', False):
-                raise RuntimeError('A failed update requires a full reload before a final marker.')
-            self._finalize_updated_weights(abort_on_error=False)
+            post_error = (
+                'A failed update requires a full reload before a final marker.'
+                if (not received_tensors and getattr(self, '_weight_update_dirty', False))
+                else None
+            )
+            self._finalize_updated_weights(local_error=post_error, abort_on_error=False)
 
         worker.update_weights_from_ipc(
             ctx,
@@ -2992,7 +2995,7 @@ class BaseModelAgent:
             local_error = local_error or ctx.error
         if local_error is not None:
             raise RuntimeError(local_error)
-        if not received_tensors and getattr(self, '_weight_update_dirty', False):
+        if defer_finalize and not received_tensors and getattr(self, '_weight_update_dirty', False):
             raise RuntimeError('A failed update requires a full reload before a final marker.')
         if defer_finalize and versioned and not received_tensors:
             raise RuntimeError('Checkpoint-engine refresh received no tensors')
@@ -3383,7 +3386,7 @@ class BaseModelAgent:
                 entered_model_update = True
                 try:
                     self._load_updated_weight_bucket(weights, 'update_weights_from_distributed')
-                    if weights:
+                    if weights or not request.finished:
                         self._pending_weight_group = group_name
                 except Exception as exc:
                     local_exc = exc
@@ -3444,6 +3447,7 @@ class BaseModelAgent:
                 self._weight_update_mutated = False
             msg = f'Succeeded to destroy group {group_name!r}.'
             if was_pending and not was_mutated:
+                self._rl_store_needs_commit = getattr(self, '_pre_update_rl_store_needs_commit', False)
                 return WeightUpdateRejected(True, msg)
             return True, msg
         except Exception as e:
