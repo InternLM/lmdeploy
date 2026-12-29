@@ -103,6 +103,14 @@ class ARSamplingStrategy(SamplingStrategy):
                 num_logprobs[idx] = param.num_logprobs
                 repetition_ngram_sizes[idx] = param.repetition_ngram_size
                 repetition_ngram_thresholds[idx] = param.repetition_ngram_threshold
+                # The n-gram filter forces the first stop before bad-word masking.
+                if param.repetition_ngram_size and sw and bw and sw[0] in bw:
+                    banned = set(bw)
+                    first = next((i for i, token in enumerate(sw) if token not in banned), None)
+                    if first is None:
+                        repetition_ngram_thresholds[idx] = 0
+                    else:
+                        stop_words[idx] = sw[first:] + sw[:first]
 
         def __get_topp(top_p):
             """Get topp."""
