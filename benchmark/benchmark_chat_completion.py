@@ -55,7 +55,7 @@ class SSEEvent:
     usage: dict[str, int] | None = None
     done: bool = False
     raw: dict[str, Any] | None = None
-    routed_experts: str | None = None
+    routed_experts: str | list[list[list[int]]] | None = None
 
     @property
     def token_text(self) -> str:
@@ -110,10 +110,6 @@ class RequestTrace:
 
 
 SendOne = Callable[[BenchmarkRequest, str, float, int], Awaitable[RequestTrace]]
-SHARED_STORE = 'shared_store'
-SHARED_STORE_NAMESPACE = 'lmdeploy'
-_shared_store_actor: Any | None = None
-_shared_store_lock = asyncio.Lock()
 
 
 def _connect_ray():
@@ -122,37 +118,8 @@ def _connect_ray():
 
     if not ray.is_initialized():
         ray_address = os.environ.get('RAY_ADDRESS', 'auto')
-        ctx = ray.init(address=ray_address, namespace=SHARED_STORE_NAMESPACE, ignore_reinit_error=True)
+        ctx = ray.init(address=ray_address, ignore_reinit_error=True)
         print(f'ray cluster address: {ctx.address_info["address"]}')
-
-
-async def fetch_routed_experts(key: str) -> Any:
-    """Fetch routed_experts from shared_store without blocking the event
-    loop."""
-    import ray
-
-    global _shared_store_actor
-    if _shared_store_actor is None:
-        async with _shared_store_lock:
-            if _shared_store_actor is None:
-                _shared_store_actor = await asyncio.to_thread(ray.get_actor, SHARED_STORE,
-                                                              namespace=SHARED_STORE_NAMESPACE)
-    shared_store = _shared_store_actor
-    try:
-        # Select the protocol before claiming: both operations consume the key.
-        if not hasattr(shared_store, 'take_ref'):
-            return await shared_store.get.remote(key)
-        ref, rows = await shared_store.take_ref.remote(key)
-    except ray.exceptions.ActorDiedError:
-        if _shared_store_actor is shared_store:
-            _shared_store_actor = None
-        raise
-
-    # Never retry a successful claim if the producer died.
-    routes = await ref
-    if not 0 <= rows <= len(routes):
-        raise ValueError('Invalid routed expert row count')
-    return routes[:rows]
 
 
 def _split_csv(value: str | None) -> list[str] | None:
@@ -539,9 +506,10 @@ async def request_chat_completion(
                             event.usage.get('completion_tokens', trace.completion_tokens) or 0
                         )
                         trace.cached_tokens = _cached_tokens_from_usage(event.usage)
-                    if event.routed_experts and return_routed_experts:
+                    if return_routed_experts and event.routed_experts is not None:
                         try:
-                            await fetch_routed_experts(event.routed_experts)
+                            from lmdeploy import resolve_routed_experts
+                            await resolve_routed_experts(event.routed_experts)
                         except Exception as e:  # noqa: BLE001 - record and keep consuming SSE.
                             trace.error = repr(e)
 
