@@ -326,15 +326,25 @@ def _tensor_storages(value: Any) -> Iterable[torch.UntypedStorage]:
 
 
 def _disjoint_storage(output: torch.Tensor, inputs: Any) -> bool:
-    """Imported views can start inside another storage, e.g. via DLPack."""
+    """Allow direct writes only when every bound input is provably disjoint."""
     storage = output.untyped_storage()
     begin = storage.data_ptr()
     end = begin + storage.nbytes()
-    for other in _tensor_storages(inputs):
-        address = other.data_ptr()
-        if address < end and begin < address + other.nbytes():
-            return False
-    return True
+
+    def disjoint(value):
+        if type(value) in (torch.Tensor, torch.nn.Parameter):
+            # Imported views can start inside another storage, e.g. via DLPack.
+            other = value.untyped_storage()
+            address = other.data_ptr()
+            return address >= end or address + other.nbytes() <= begin
+        if type(value) in (tuple, list):
+            return all(disjoint(item) for item in value)
+        if type(value) is dict:
+            return all(disjoint(key) and disjoint(item) for key, item in value.items())
+        # Opaque objects and container subclasses can hold hidden tensor aliases.
+        return type(value) in _EAGER_CONSTANT_TYPES
+
+    return disjoint(inputs)
 
 
 @dataclass
@@ -618,11 +628,9 @@ class _CaptureBuilder:
         if out_kwarg is not None:
             if out_kwarg in kwargs or not isinstance(result, torch.Tensor):
                 raise UnsupportedBoundaryError('direct replay requires a free keyword and a tensor bridge')
-            # Frame inputs and eager-only results can alias the bridge on a
-            # later replay. Only fixed bindings can be checked at capture.
-            rebound = any(isinstance(value, (_FrameValueRef, _EagerValueSlot))
-                          for value in (*replay_args, *replay_kwargs.values()))
-            if not rebound and _disjoint_storage(result, (args, kwargs)):
+            # Check the replay bindings because frame references and eager
+            # result slots may resolve to the bridge on a later replay.
+            if _disjoint_storage(result, (replay_args, replay_kwargs)):
                 replay_kwargs[out_kwarg] = result
         self._steps.append(EagerStep(declaration, replay_args, replay_kwargs, output_binding))
         if declaration.reuse_bridge_after_next_step:

@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Exercise the CUDA boundary protocol without loading DeepEP."""
 from contextlib import nullcontext
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
@@ -128,6 +129,35 @@ def test_rebound_input_cannot_be_a_direct_output(monkeypatch, device, via_slot):
             actual = bridge
         torch.testing.assert_close(actual, live + 7)
         assert seen == [None]
+
+
+def test_opaque_input_cannot_be_a_direct_output(monkeypatch):
+    """A fixed object may hide an alias of the previous reusable bridge."""
+    @dataclass(frozen=True)
+    class Box:
+        value: torch.Tensor
+
+    seen = []
+
+    @pcg.eager_boundary(adapter_factory=pcg.ViewTolerantPaddedAdapter,
+                        reuse_bridge_after_next_step=True, replay_out_kwarg='out')
+    def add(x, out=None):
+        seen.append(out is not None)
+        if isinstance(x, Box):
+            x = x.value
+        result = torch.empty_like(x) if out is None else out
+        return result.fill_(7).add_(x)
+
+    x = torch.arange(8)
+    with pcg.piecewise_graph_execution(8, 8):
+        plan = _trace(monkeypatch, lambda: add(Box(add(x))))
+        for _ in range(2):
+            seen.clear()
+            for step in plan.steps:
+                step.run()
+            torch.testing.assert_close(plan.output, x + 14)
+            assert seen == [True, False]
+            x.add_(10)
 
 
 @pytest.mark.parametrize('active', [False, True])
