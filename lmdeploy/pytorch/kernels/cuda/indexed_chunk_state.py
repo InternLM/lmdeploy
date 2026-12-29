@@ -33,9 +33,9 @@ from fla.utils import IS_NVIDIA_HOPPER
 
 
 @cache
-def _is_sm90(device: torch.device) -> bool:
-    return (device.type == 'cuda' and torch.version.cuda is not None
-            and torch.cuda.get_device_capability(device) == (9, 0))
+def _is_h200(device: torch.device) -> bool:
+    # Only this GPU family has validated the offline four-warp selection.
+    return torch.cuda.get_device_name(device).startswith('NVIDIA H200')
 
 
 @triton.heuristics({
@@ -507,7 +507,7 @@ def indexed_chunk_state_fwd(
     # Offline H200 validation: long GLM KDA and Qwen3.5 GDN prefills are register-heavy
     # at two warps. Four warps preserve the value tile and chunk arithmetic while
     # reducing register pressure. Keep every unvalidated geometry conservative.
-    if (IS_NVIDIA_HOPPER and length >= 512 and _is_sm90(k.device)
+    if (IS_NVIDIA_HOPPER and length >= 512 and _is_h200(k.device)
             and dim == value_dim == 128 and state_v_first
             and k.dtype == torch.bfloat16 and pool.dtype == torch.float32
             and ((count == 1 and heads == value_heads and heads in (8, 64) and gk is not None and g is None)

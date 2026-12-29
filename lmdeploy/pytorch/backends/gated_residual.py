@@ -29,6 +29,8 @@ def get_hc_medium_small_m() -> bool:
 class GatedResidualImpl(ABC):
     """Backend interface for Qwen4 gated residual (hyper-connection) operators."""
 
+    tiled_norm: bool | None = None
+
     def update_weights(self, down_weight: torch.Tensor, inject_weight: torch.Tensor | None) -> None:
         """Prepare optional backend-owned weight layouts after weight loading or reload."""
 

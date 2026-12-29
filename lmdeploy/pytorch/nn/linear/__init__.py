@@ -47,6 +47,8 @@ def build_linear(
     dp_gather: bool = False,
     layer_type: str = 'attn',
     prefix: str = '',
+    *,
+    small_m_fastpath: bool = False,
 ) -> nn.Module:
     """Build linear."""
     if layer_type is None:
@@ -73,6 +75,7 @@ def build_linear(
             tp_align_size=tp_align_size,
             dp_gather=dp_gather,
             layer_type=layer_type,
+            small_m_fastpath=small_m_fastpath,
         )
 
     if quant_method == 'awq':
@@ -201,6 +204,8 @@ def build_rowwise_linear(
     check_dist: bool = True,
     layer_type: str = 'attn',
     prefix: str = '',
+    *,
+    small_m_fastpath: bool = False,
 ) -> nn.Module:
     """Build rowwise parallel linear layer."""
     if check_dist:
@@ -221,6 +226,7 @@ def build_rowwise_linear(
         tp_align_size=tp_align_size,
         layer_type=layer_type,
         prefix=prefix,
+        small_m_fastpath=small_m_fastpath,
     )
 
 

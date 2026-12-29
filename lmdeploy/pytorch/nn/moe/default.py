@@ -220,6 +220,7 @@ class FusedMoE(FusedMoEBase):
         self.device = device
         self.act_func = act_func
         self.gate_up_layout = gate_up_layout
+        self.supports_shared_router_pack = False
 
     def update_weights(self):
         """Update weights."""

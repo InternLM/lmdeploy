@@ -1,7 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Dispatch and prefill checkpoint planning for Qwen4."""
 
-from inspect import signature
 from itertools import accumulate
 from math import gcd
 
@@ -26,13 +25,7 @@ def hopper_chunk_gdn():
 
 def _supports_periodic_checkpoints():
     """Check whether the active backend supports periodic interior GDN checkpoints."""
-    scan = hopper_chunk_gdn()
-    if scan is True:
-        return get_backend().supports_gdn_periodic_checkpoints()
-    if not callable(scan):
-        return False
-    required = {'state_checkpoints', 'checkpoint_cu_starts', 'checkpoint_every_n_tokens'}
-    return required <= signature(scan).parameters.keys()
+    return hopper_chunk_gdn() is True and get_backend().supports_gdn_periodic_checkpoints()
 
 
 def plan_qwen4_prefill_checkpoints(lengths, histories, steps, *, is_chunk, prefill_tokens=LONG_PREFILL_TOKENS):

@@ -740,7 +740,9 @@ def fused_moe_blocked_fp8(input: torch.Tensor,
                           act_func: Callable = None,
                           *,
                           output_scale: float = 1.0,
-                          fp32_acc: bool = False) -> torch.Tensor:
+                          fp32_acc: bool = False,
+                          act_scale_fmt: str | None = None,
+                          ue8m0_min_scale: float | None = None) -> torch.Tensor:
     """Fused moe."""
     device = input.device
     M = input.size(0)
@@ -820,11 +822,16 @@ def fused_moe_blocked_fp8(input: torch.Tensor,
     # activate
     intermediate_cache1 = intermediate_cache1.flatten(0, -2)
     if act_func is None:
-        gate_cache = silu_and_mul(intermediate_cache1)
+        gate_cache = (silu_and_mul(intermediate_cache1, precise_silu=True)
+                      if act_scale_fmt == 'ue8m0' else silu_and_mul(intermediate_cache1))
     else:
         gate_cache = act_func(intermediate_cache1)
     del intermediate_cache1
-    gate_cache, gate_scale = quant_fp8(gate_cache, group_size, dtype=input.dtype)
+    gate_cache, gate_scale = quant_fp8(gate_cache,
+                                       group_size,
+                                       dtype=input.dtype,
+                                       scale_fmt=act_scale_fmt,
+                                       ue8m0_min_scale=ue8m0_min_scale)
 
     intermediate_cache2 = _make_intermediate((M, topk, w2.shape[1]), dtype=out_dtype, device=device, zeros=not full_exp)
     # down

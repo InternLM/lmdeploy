@@ -3,7 +3,7 @@ import dataclasses
 import json
 import os
 import uuid
-from typing import Literal
+from typing import Any, Literal
 
 from mmengine import Registry
 
@@ -832,12 +832,71 @@ class HFChatTemplate(BaseChatTemplate):
             ids = ids[:-len(suffix)]
         return ids
 
-    def prepare_multimodal_messages(self, messages: list[dict]) -> list[dict]:
-        """Match GLM-5.3-Flash tool rendering order before collecting media.
+    @staticmethod
+    def reorder_qwen4_tool_messages(messages: list[dict]) -> list[dict]:
+        """Match Qwen4ChatEncoder._reorder_tool_results without deep-copying media objects."""
+        out: list[dict] = []
+        id_index: dict[str, tuple[int, Any]] = {}
+        i, n = 0, len(messages)
+        while i < n:
+            m = messages[i]
+            role = m.get('role')
+            if role == 'assistant':
+                id_index = {}
+                tool_calls = m.get('tool_calls')
+                if isinstance(tool_calls, list):
+                    for pos, tc in enumerate(tool_calls, start=1):
+                        if not isinstance(tc, dict):
+                            continue
+                        cid = tc.get('id')
+                        if cid is None:
+                            continue
+                        key = str(cid)
+                        if key in id_index:
+                            continue
+                        fn = tc.get('function')
+                        name = fn.get('name') if isinstance(fn, dict) else tc.get('name')
+                        id_index[key] = (pos, name)
+                out.append(m)
+                i += 1
+                continue
+            if role != 'tool':
+                out.append(m)
+                i += 1
+                continue
+            run, off, unresolved = [], 0, False
+            while i < n and messages[i].get('role') == 'tool':
+                tm = messages[i]
+                cid = tm.get('tool_call_id', tm.get('id'))
+                matched = id_index.get(str(cid)) if cid is not None else None
+                if matched is None:
+                    unresolved = True
+                    run.append((None, off, tm, None))
+                else:
+                    run.append((matched[0], off, tm, matched[1]))
+                off += 1
+                i += 1
+            if unresolved:
+                out.extend(t[2] for t in run)
+            else:
+                run.sort(key=lambda t: (t[0], t[1]))
+                for _, _, tool_message, name in run:
+                    resolved = dict(tool_message)
+                    if name is not None:
+                        resolved['tool'] = name
+                        if 'name' in resolved:
+                            resolved['name'] = name
+                    out.append(resolved)
+        return out
 
-        Its template renders an unambiguous, contiguous result group in the preceding assistant's tool-call order. Both
-        the prompt and media collector must see that order. Other templates keep their original message order.
+    def prepare_multimodal_messages(self, messages: list[dict]) -> list[dict]:
+        """Match GLM-5.3-Flash and Qwen4 tool rendering order before collecting media.
+
+        Both templates reorder an unambiguous, contiguous tool-result run to match the preceding assistant's tool-call
+        order so prompt rendering and media collection agree. Other templates keep their original message order.
         """
+        if self.uses_qwen4_encoder:
+            return self.reorder_qwen4_tool_messages(messages)
         if not self.is_glm5_next:
             return messages
         ordered = list(messages)

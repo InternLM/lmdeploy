@@ -488,7 +488,8 @@ class MultimodalProcessor:
                                                           media_io_kwargs,
                                                           allowed_media_domains=self.allowed_media_domains,
                                                           defer_image_decode=defer_image_decode)
-        messages = chat_template.prepare_multimodal_messages(messages)
+        if (chat_template_kwargs or {}).get('chat_template') is None:
+            messages = chat_template.prepare_multimodal_messages(messages)
 
         if self.backend == 'turbomind':
             if self.vl_encoder._uses_new_preprocess:

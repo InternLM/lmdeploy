@@ -2421,33 +2421,45 @@ class BaseModelAgent:
             torch.cuda.empty_cache()
 
         with self.all_context():
+            from lmdeploy.pytorch.backends.deepep_state import get_deepep_state
+
             local_error = None
             local_exc: Exception | None = None
-            multi_rank_finish = request.finished and self.dist_config.world_size > 1
+            rl_versioning = self._rl_store_versioning_enabled()
+            sync_size = 1
+            sync_group = None
+            if request.finished:
+                if self.dist_config.world_size > 1 and (rl_versioning or get_deepep_state().enabled()):
+                    sync_size = self.dist_config.world_size
+                    sync_group = self.dist_ctx.cpu_group
+                elif getattr(self.dist_config, 'attn_tp', 1) > 1:
+                    sync_size = self.dist_config.attn_tp
+                    sync_group = self.dist_ctx.attn_tp_group.cpu_group
+            multi_rank_finish = request.finished and sync_size > 1
             try:
                 _apply_bucket()
             except Exception as e:
                 if not multi_rank_finish:
                     raise
-                # Synchronize finalization status across ranks before any collective
-                # graph reset (e.g. DeepEP barrier) or RL Store version vote.
+                # Synchronize finalization status across participating ranks before
+                # any collective graph reset (e.g. DeepEP barrier) or RL Store vote.
                 local_exc = e
                 local_error = f'{type(e).__name__}: {e}'
             if request.finished:
                 peer_errors: list[tuple[int, str]] = []
                 if multi_rank_finish:
                     vote = (request.weight_version, local_error)
-                    votes = [vote] * self.dist_config.world_size
-                    dist.all_gather_object(votes, vote, group=self.dist_ctx.cpu_group)
+                    votes = [vote] * sync_size
+                    dist.all_gather_object(votes, vote, group=sync_group)
                     peer_errors = [(rank, err) for rank, (_, err) in enumerate(votes) if err is not None]
                 if local_error is None and not peer_errors:
                     try:
                         self._refresh_updated_graphs()
                     except Exception as e:
-                        if not (multi_rank_finish and self._rl_store_versioning_enabled()):
+                        if not (multi_rank_finish and rl_versioning):
                             raise
                         local_error = f'{type(e).__name__}: {e}'
-                if self._rl_store_versioning_enabled():
+                if rl_versioning:
                     self._advance_rl_store_weight_version(version=request.weight_version, local_error=local_error)
                 elif local_exc is not None:
                     raise local_exc

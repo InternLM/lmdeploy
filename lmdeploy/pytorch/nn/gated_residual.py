@@ -122,8 +122,7 @@ class GatedResidual(nn.Module):
     @tiled_norm.setter
     def tiled_norm(self, value: bool | None) -> None:
         self._tiled_norm = value
-        if hasattr(self, 'impl') and hasattr(self.impl, 'tiled_norm'):
-            self.impl.tiled_norm = value
+        self.impl.tiled_norm = value
 
     def process_weights_after_loading(self) -> None:
         """Prepare backend-owned packed layouts after checkpoint loading or reload."""

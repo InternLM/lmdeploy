@@ -179,6 +179,18 @@ class HcDownSiluMma:
             mbar: cute.struct.Align[
                 cute.struct.MemRange[cutlass.Int64, self.num_stages * 2], 8
             ]
+            red: cute.struct.Align[
+                cute.struct.MemRange[
+                    cutlass.Float32, self.num_epilogue_elems * self.num_mma_warps
+                ],
+                16,
+            ]
+            partials: cute.struct.Align[
+                cute.struct.MemRange[
+                    cutlass.Float32, self.num_epilogue_elems * self.split_k
+                ],
+                16,
+            ]
 
         atom_g2s = cute.make_copy_atom(
             cute.nvgpu.cpasync.CopyG2SOp(
@@ -294,6 +306,21 @@ class HcDownSiluMma:
         storage = shared_storage(storage_ptr)  # type: ignore[call-arg]
         sA = storage.a.get_tensor(sA_layout)
         sB = storage.b.get_tensor(sB_layout)
+        num_elems: cutlass.Constexpr = self.num_epilogue_elems
+        elems_per_thread: cutlass.Constexpr = self.epilogue_elems_per_thread
+        smem_red = storage.red.get_tensor(
+            cute.make_layout((self.num_mma_warps, num_elems), stride=(num_elems, 1))
+        )
+        partials = storage.partials.get_tensor(
+            cute.make_layout((self.split_k, num_elems), stride=(num_elems, 1))
+        )
+        cta_rank = cute.arch.block_idx_in_cluster()
+        epilogue_thread_layout = cute.make_layout(
+            (elems_per_thread, self.num_mma_threads),
+            stride=(self.num_mma_threads, 1),
+        )
+        epilogue_slots = cute.make_tensor(0, epilogue_thread_layout)
+        epilogue_slot_coords = cute.make_identity_tensor((bN, bM))
 
         # Pipeline cp.async producers into MMA consumers.
         producer_group = pipeline.CooperativeGroup(
@@ -445,40 +472,16 @@ class HcDownSiluMma:
                 mainloop_pipeline.consumer_release(consumer_state)
                 consumer_state.advance()
 
-            # Cluster reduction epilogue.
-            # Reduce per-warp accumulators within this CTA.
-            num_elems: cutlass.Constexpr = self.num_epilogue_elems
-            elems_per_thread: cutlass.Constexpr = self.epilogue_elems_per_thread
-            # Map MMA threads to linear CTA output elements.
-            epilogue_thread_layout = cute.make_layout(
-                (elems_per_thread, self.num_mma_threads),
-                stride=(self.num_mma_threads, 1),
-            )
-            epilogue_slots = cute.make_tensor(0, epilogue_thread_layout)
-            epilogue_slot_coords = cute.make_identity_tensor((bN, bM))
-            # Layout: (mma_warp, linear MN element).
-            smem_red = cute.make_tensor(
-                cute.arch.alloc_smem(
-                    cutlass.Float32, num_elems * num_mma_warps, alignment=16
-                ),
-                cute.make_layout((num_mma_warps, num_elems), stride=(num_elems, 1)),
-            )
+            # Cluster reduction epilogue: reduce per-warp accumulators within this CTA,
+            # then publish this CTA's split-K partial into CTA 0's DSMEM slot.
             smem_warp = cute.make_tensor(
                 cute.domain_offset((mma_warp_idx, 0), smem_red).iterator,
                 cute.make_layout((bM, bN), stride=(bN, 1)),
             )
             tCsC_partial = thr_mma.partition_C(smem_warp)
             cute.autovec_copy(tCrC, tCsC_partial)
-            cute.arch.sync_threads()
-
-            # Layout: (split-K rank, linear MN element).
-            partials = cute.make_tensor(
-                cute.arch.alloc_smem(
-                    cutlass.Float32, num_elems * self.split_k, alignment=16
-                ),
-                cute.make_layout((self.split_k, num_elems), stride=(num_elems, 1)),
-            )
-            cta_rank = cute.arch.block_idx_in_cluster()
+            # Only the 128 MMA threads participate in the per-warp SMEM reduction.
+            cute.arch.barrier(barrier_id=1, number_of_threads=self.num_mma_threads)
 
             for ei in cutlass.range_constexpr(elems_per_thread):
                 elem_idx = epilogue_slots[ei, mma_tidx]
@@ -494,26 +497,22 @@ class HcDownSiluMma:
                             reduction_profile=0,
                         )
                     )
-                partials[cta_rank, elem_idx] = total
+                if cta_rank == 0:
+                    partials[0, elem_idx] = total
+                else:
+                    my_slot = cute.domain_offset((cta_rank, elem_idx), partials).iterator
+                    remote = set_block_rank(my_slot, cutlass.Int32(0))
+                    st_shared_remote_f32(remote, total)
 
-            cute.arch.sync_threads()
+        # Uniform CTA + cluster synchronization across all 256 threads in every CTA
+        # so all peer DSMEM stores into CTA 0's `partials` are visible.
+        cute.arch.sync_threads()
+        cute.arch.cluster_arrive()
+        cute.arch.cluster_wait()
 
-            # Broadcast this CTA's partials to peer DSMEM.
-            for ei in cutlass.range_constexpr(elems_per_thread):
-                elem_idx = epilogue_slots[ei, mma_tidx]
-                my_slot = cute.domain_offset((cta_rank, elem_idx), partials).iterator
-                my_val = partials[cta_rank, elem_idx]
-                for peer in cutlass.range_constexpr(self.split_k):
-                    remote = set_block_rank(my_slot, cutlass.Int32(peer))
-                    st_shared_remote_f32(remote, my_val)
-
-            cute.arch.cluster_arrive()
-            cute.arch.cluster_wait()  # peer DSMEM stores are now visible
-
-            cute.arch.sync_threads()
-
-            # Reduce split-K partials, apply the fused mHC SiLU epilogue, and
-            # write the bf16 global output.
+        # Single writer CTA (cta_rank == 0) reduces split-K partials, applies the
+        # fused mHC SiLU epilogue, and writes the bf16 global output once.
+        if not is_dma_warp and cta_rank == 0:
             for ei in cutlass.range_constexpr(elems_per_thread):
                 elem_idx = epilogue_slots[ei, mma_tidx]
                 local_coord = cute.select(epilogue_slot_coords[elem_idx], mode=[1, 0])

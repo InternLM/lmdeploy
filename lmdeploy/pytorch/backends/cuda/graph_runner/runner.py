@@ -357,7 +357,8 @@ class CUDAGraphRunner(GraphRunner):
         self._packed_block_offsets = None
         if self._piecewise_graph_manager is not None:
             self._piecewise_graph_manager.reset()
-        reset_model = getattr(self.model, 'reset_cudagraph', None)
+        model = getattr(self, 'model', None)
+        reset_model = getattr(model, 'reset_cudagraph', None)
         if reset_model is not None:
             reset_model()
         _destroy_deepep_buffer()

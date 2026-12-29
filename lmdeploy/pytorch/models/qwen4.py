@@ -19,8 +19,9 @@ from lmdeploy.pytorch.distributed import get_dist_manager
 from lmdeploy.pytorch.envs import enable_decode_torch_compile
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
 from lmdeploy.pytorch.nn import build_rotary_embedding_from_config
+from lmdeploy.pytorch.nn.activation import SiluAndMul
 from lmdeploy.pytorch.nn.gated_delta import GatedDeltaMeta, GatedDeltaMetaBuilder
-from lmdeploy.pytorch.nn.linear import build_colwise_linear
+from lmdeploy.pytorch.nn.linear import build_colwise_linear, build_merged_colwise_linear, build_rowwise_linear
 from lmdeploy.pytorch.nn.moe import SharedMoECombine, SoftmaxTopK, build_fused_moe
 from lmdeploy.pytorch.nn.norm import RMSNormGated
 from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader, load_weight
@@ -28,7 +29,7 @@ from lmdeploy.utils import get_logger
 from lmdeploy.vl.constants import Modality
 
 from .patch import add_prefix, get_build_model_context
-from .qwen3_5 import Qwen3_5GatedDeltaNet, Qwen3_5MLP
+from .qwen3_5 import Qwen3_5GatedDeltaNet
 from .qwen3_5_moe import Qwen3_5MoeSparseMoeBlock, Qwen3_5MoeTopKRouter
 from .qwen3_vl import Qwen3VLInputProcessor, Qwen3VLVisionModel
 from .qwen4_attention import (
@@ -126,6 +127,48 @@ class Qwen4MoeTopKRouter(Qwen3_5MoeTopKRouter):
         return self.softmax_topk.route_scores(scores)
 
 
+class Qwen4SharedMLP(nn.Module):
+    """Shared expert MLP opting its BF16 down_proj into Qwen4's small-M fast path."""
+
+    def __init__(self,
+                 config,
+                 intermediate_size: int | None = None,
+                 dtype: torch.dtype | None = None,
+                 device: torch.device | None = None,
+                 is_tp: bool = True,
+                 all_reduce: bool = True,
+                 prefix: str = ''):
+        super().__init__()
+        quantization_config = getattr(config, 'quantization_config', None)
+        size = config.intermediate_size if intermediate_size is None else intermediate_size
+        self.gate_up_proj = build_merged_colwise_linear(
+            config.hidden_size,
+            [size, size],
+            bias=False,
+            dtype=dtype,
+            device=device,
+            quant_config=quantization_config,
+            is_tp=is_tp,
+            prefix=add_prefix('gate_up_proj', prefix),
+        )
+        self.act_fn = SiluAndMul(inplace=True)
+        self.down_proj = build_rowwise_linear(
+            size,
+            config.hidden_size,
+            bias=False,
+            quant_config=quantization_config,
+            dtype=dtype,
+            device=device,
+            is_tp=is_tp,
+            all_reduce=all_reduce,
+            prefix=add_prefix('down_proj', prefix),
+            small_m_fastpath=True,
+        )
+
+    def forward(self, x, all_routed_experts: torch.Tensor | None = None):
+        return self.down_proj(self.act_fn(self.gate_up_proj(x)))
+
+
 class Qwen4SparseMoeBlock(Qwen3_5MoeSparseMoeBlock):
     """Routed + sigmoid-gated shared MoE block delegating backend combine/fusion to BuildSpecs."""
 
@@ -157,7 +200,7 @@ class Qwen4SparseMoeBlock(Qwen3_5MoeSparseMoeBlock):
             act_scale_fmt='ue8m0',
         )
         self.moe_all_reduce = self.experts.build_moe_all_reduce()
-        self.shared_expert = Qwen3_5MLP(
+        self.shared_expert = Qwen4SharedMLP(
             config=config,
             intermediate_size=config.shared_expert_intermediate_size,
             dtype=dtype,
@@ -198,8 +241,7 @@ class Qwen4SparseMoeBlock(Qwen3_5MoeSparseMoeBlock):
             self._plain_weight(self.gate),
             self._plain_weight(self.shared_expert.gate_up_proj),
             self._plain_weight(self.shared_expert_gate),
-            enable_pack=(hasattr(self.experts.impl, 'supports_qwen4_fp8')
-                         and getattr(self.experts.impl, 'act_scale_fmt', None) == 'ue8m0'),
+            enable_pack=self.experts.supports_shared_router_pack,
         )
 
     def release_graph_resources(self):
@@ -462,7 +504,8 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         self._logged_decode_graph_config = False
         self._rejected_graph_keys: set[tuple] = set()
         self.model = Qwen4TextModel(text_config, dtype, device, fp8=self.fp8)
-        self.lm_head = self.build_lm_head(text_config.hidden_size, text_config.vocab_size, dtype=dtype, device=device)
+        self.lm_head = self.build_lm_head(text_config.hidden_size, text_config.vocab_size, dtype=dtype, device=device,
+                                          small_m_fastpath=True)
         self.visual = None
         self.input_processor = None
         vision_config = getattr(config, 'vision_config', None)
@@ -476,17 +519,48 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         if self.lm_head.weight.is_cuda:
             self._prepack_backend_weights()
 
+    packed_modules_mapping = {
+        'gate_up_proj': ['gate_proj', 'up_proj'],
+        'in_proj_ba': ['in_proj_b', 'in_proj_a'],
+    }
+
     def _prepack_backend_weights(self):
         """Pre-allocate or refresh SM90 packed buffers (including empty_init=True before KV sizing)."""
-        for mod in self.model.modules():
-            if isinstance(mod, (Qwen4GatedResidual, Qwen4Attention, Qwen4GatedDeltaNet, Qwen4SparseMoeBlock)):
-                mod.process_weights_after_loading()
+        for layer in self.model.layers:
+            layer.attn_hyper_connection.process_weights_after_loading()
+            layer.mlp_hyper_connection.process_weights_after_loading()
+            (layer.linear_attn if layer.is_linear_attention else layer.self_attn).process_weights_after_loading()
+            layer.mlp.process_weights_after_loading()
+        self.model.hyper_connection_mixer.process_weights_after_loading()
 
     def _release_backend_resources(self):
         """Release all backend-owned packed buffers, streams, and scratch."""
-        for mod in self.modules():
-            if mod is not self and hasattr(mod, 'release_resources'):
-                mod.release_resources()
+        for layer in self.model.layers:
+            layer.attn_hyper_connection.release_resources()
+            layer.mlp_hyper_connection.release_resources()
+            (layer.linear_attn if layer.is_linear_attention else layer.self_attn).release_resources()
+            layer.mlp.release_resources()
+            if layer.ple is not None:
+                layer.ple.release_resources()
+        self.model.hyper_connection_mixer.release_resources()
+
+    def load_lora_weights(self, weights: Iterable[tuple[str, torch.Tensor]], adapter_id: int):
+        """Normalize Qwen4 language_model LoRA keys and refresh packed raw-weight caches."""
+        from lmdeploy.pytorch.adapter.adapter import load_lora_weights as _load_lora_weights
+
+        def _normalize(items):
+            for name, tensor in items:
+                if name.startswith('base_model.model.model.language_model.'):
+                    name = 'base_model.model.model.' + name.removeprefix('base_model.model.model.language_model.')
+                elif name.startswith('base_model.model.language_model.'):
+                    name = 'base_model.model.model.' + name.removeprefix('base_model.model.language_model.')
+                elif name.startswith('model.language_model.'):
+                    name = 'base_model.model.model.' + name.removeprefix('model.language_model.')
+                yield name, tensor
+
+        _load_lora_weights(self, _normalize(weights), adapter_id=adapter_id)
+        if self.lm_head.weight.is_cuda:
+            self._prepack_backend_weights()
 
     def _apply(self, *args, **kwargs):
         was_cuda = self.lm_head.weight.is_cuda
@@ -608,9 +682,12 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         if not self.lm_head.weight.is_cuda:
             self._release_backend_resources()
             return
-        for mod in self.modules():
-            if mod is not self and hasattr(mod, 'release_graph_resources'):
-                mod.release_graph_resources()
+        for layer in self.model.layers:
+            if not layer.is_linear_attention:
+                layer.self_attn.release_graph_resources()
+            layer.mlp.release_graph_resources()
+            if layer.ple is not None:
+                layer.ple.release_graph_resources()
 
     def can_capture_cudagraph(self, graph_key, captured_keys, device):
         """Admit a new graph before executing the stateful capture warmup."""
@@ -742,7 +819,7 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         """Expand fused LMDeploy parameters into the keys expected in the checkpoint stream."""
         targets = {}
         for name, _ in self.named_parameters():
-            if '.ple.' in name:
+            if '.ple.' in name or '.lora_adapters.' in name:
                 continue
             if '.mlp.experts.' in name:
                 prefix, kind = name.split('.mlp.experts.', 1)

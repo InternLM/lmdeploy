@@ -200,8 +200,11 @@ class CudaOpsBackend(DefaultOpsBackend):
             from .lora import TritonLoRAImpl
             return cast(ImplT, TritonLoRAImpl())
         if isinstance(spec, LinearBuildSpec):
-            from .linear import CudaLinearImpl
-            return cast(ImplT, CudaLinearImpl())
+            if spec.small_m_fastpath and not enable_deterministic:
+                from .linear import CudaLinearImpl
+                return cast(ImplT, CudaLinearImpl())
+            from ..default.linear import DefaultLinearImpl
+            return cast(ImplT, DefaultLinearImpl())
         if isinstance(spec, SoftmaxTopKBuildSpec):
             from .moe.router import CudaSoftmaxTopKImpl
             return cast(

@@ -905,7 +905,10 @@ def test_packed_weight_caches_prepack_reload_replace_and_lora():
         torch.testing.assert_close(gdn.gated_delta.impl._packed_qkvzba[:qkv_before.size(0)], qkv_before * 2.0)
         gdn.release_resources()
 
-        # 4. SharedMoECombine (FP8 pre-packed + LoRA bypass)
+        # 4. SharedMoECombine (FP8 pre-packed + LoRA bypass; requires Triton >= 3.7.0 SM90 router)
+        from lmdeploy.pytorch.backends.cuda.moe.router import _sm90_router
+
+        has_sm90_router = _sm90_router(torch.device('cuda')) is not None
         moe_cfg = SimpleNamespace(
             hidden_size=2048, moe_intermediate_size=512, shared_expert_intermediate_size=512,
             num_experts=256, num_experts_per_tok=8, hidden_act='silu',
@@ -922,13 +925,16 @@ def test_packed_weight_caches_prepack_reload_replace_and_lora():
                   moe.shared_expert_gate.weight):
             p.copy_(torch.randn(p.shape, device='cuda', dtype=p.dtype, generator=rng) * 0.02)
         moe.process_weights_after_loading()
-        assert moe.shared_combine.impl._packed_gate_shared is not None
-        moe_ptr = moe.shared_combine.impl._packed_gate_shared.data_ptr()
-        g_before = moe.shared_combine.impl._packed_gate_shared[:256].clone()
-        moe.gate.weight.mul_(2.0)
-        moe.process_weights_after_loading()
-        assert moe.shared_combine.impl._packed_gate_shared.data_ptr() == moe_ptr
-        torch.testing.assert_close(moe.shared_combine.impl._packed_gate_shared[:256], g_before * 2.0)
+        if has_sm90_router:
+            assert moe.shared_combine.impl._packed_gate_shared is not None
+            moe_ptr = moe.shared_combine.impl._packed_gate_shared.data_ptr()
+            g_before = moe.shared_combine.impl._packed_gate_shared[:256].clone()
+            moe.gate.weight.mul_(2.0)
+            moe.process_weights_after_loading()
+            assert moe.shared_combine.impl._packed_gate_shared.data_ptr() == moe_ptr
+            torch.testing.assert_close(moe.shared_combine.impl._packed_gate_shared[:256], g_before * 2.0)
+        else:
+            assert moe.shared_combine.impl._packed_gate_shared is None
         # LoRA adapter attached on shared_expert_gate causes _plain_weight -> None so packed path is bypassed.
         moe.shared_expert_gate.lora_adapters['dummy'] = torch.nn.Identity()
         assert moe._combine_kwargs()['shared_gate_weight'] is None
@@ -970,14 +976,14 @@ def test_packed_weight_caches_prepack_reload_replace_and_lora():
                 hc_m.impl._packed_down_inject.data_ptr(),
                 gdn_m.gated_delta.impl._packed_qkvzba.data_ptr(),
                 qsa_m.impl._qkv_idx_weight.data_ptr(),
-                moe_m.shared_combine.impl._packed_gate_shared.data_ptr(),
+                moe_m.shared_combine.impl._packed_gate_shared.data_ptr() if has_sm90_router else None,
             )
             m_empty.reset_cudagraph()
             assert (
                 hc_m.impl._packed_down_inject.data_ptr(),
                 gdn_m.gated_delta.impl._packed_qkvzba.data_ptr(),
                 qsa_m.impl._qkv_idx_weight.data_ptr(),
-                moe_m.shared_combine.impl._packed_gate_shared.data_ptr(),
+                moe_m.shared_combine.impl._packed_gate_shared.data_ptr() if has_sm90_router else None,
             ) == ptrs
             m_empty.to('cpu')
             assert (
@@ -991,7 +997,8 @@ def test_packed_weight_caches_prepack_reload_replace_and_lora():
                 hc_m.impl._packed_down_inject is not None
                 and gdn_m.gated_delta.impl._packed_qkvzba is not None
                 and qsa_m.impl._qkv_idx_weight is not None
-                and moe_m.shared_combine.impl._packed_gate_shared is not None
+                and ((moe_m.shared_combine.impl._packed_gate_shared is not None) if has_sm90_router
+                     else (moe_m.shared_combine.impl._packed_gate_shared is None))
             )
             m_empty._release_backend_resources()
             del m_empty
@@ -1048,20 +1055,33 @@ def test_update_params_refreshes_graphs_and_non_cuda_rejects_indexed_gdn(monkeyp
     agent.update_params(req)
     assert len(post_loaded) == 1 and refreshed == [True]
 
-    # Multi-rank asymmetric failure (both RL Store enabled and disabled): rank 0 succeeds _apply_bucket()
-    # while rank 1 reports an error. Rank 0 must skip _refresh_updated_graphs() (avoiding DeepEP barrier deadlock).
-    agent.dist_config = SimpleNamespace(world_size=2)
-    agent.dist_ctx = SimpleNamespace(rank=0, cpu_group=object())
+    # Independent DP instance (world_size=2, attn_tp=1, RL Store off, DeepEP off) must NOT trigger global gather.
+    from lmdeploy.pytorch.backends.deepep_state import get_deepep_state
+
+    gather_calls = []
+    agent.dist_config = SimpleNamespace(world_size=2, attn_tp=1)
+    agent.dist_ctx = SimpleNamespace(rank=0, cpu_group=object(), attn_tp_group=SimpleNamespace(cpu_group=object()))
+    monkeypatch.setattr(get_deepep_state(), 'enabled', lambda: False)
 
     def _fake_all_gather(output, val, group=None):
+        gather_calls.append(group)
         output[0] = val
         output[1] = (None, 'ValueError: malformed peer ipc')
 
     monkeypatch.setattr(agent_mod.dist, 'all_gather_object', _fake_all_gather)
-    for rl_enabled in (True, False):
+    refreshed.clear()
+    agent._rl_store_versioning_enabled = lambda: False
+    agent.update_params(req)
+    assert gather_calls == [] and refreshed == [True]
+
+    # Multi-rank asymmetric failure (RL Store on, OR DeepEP on): rank 0 succeeds _apply_bucket()
+    # while rank 1 reports an error. Rank 0 must skip _refresh_updated_graphs() (avoiding DeepEP barrier deadlock).
+    for rl_enabled, deepep_enabled in ((True, False), (False, True)):
         refreshed.clear()
         voted_errors = []
+        gather_calls.clear()
         agent._rl_store_versioning_enabled = lambda enabled=rl_enabled: enabled
+        monkeypatch.setattr(get_deepep_state(), 'enabled', lambda enabled=deepep_enabled: enabled)
 
         def _fake_advance(**kw):
             voted_errors.append(kw['local_error'])
@@ -1070,8 +1090,103 @@ def test_update_params_refreshes_graphs_and_non_cuda_rejects_indexed_gdn(monkeyp
         agent._advance_rl_store_weight_version = _fake_advance
         with pytest.raises(RuntimeError, match='rank 1'):
             agent.update_params(req)
-        assert refreshed == []
+        assert len(gather_calls) == 1 and refreshed == []
         if rl_enabled:
             assert voted_errors == [None]
         else:
             assert voted_errors == []
+
+
+@torch.inference_mode()
+def test_ue8m0_fallback_and_linear_scoping_and_lora_reload(monkeypatch):
+    """Verify P1-3 UE8M0 fallback, P2-1 LoRA base reload/naming, and P2-2 LinearBuildSpec small_m_fastpath scoping."""
+    from lmdeploy.pytorch.backends.linear import LinearBuildSpec
+    from lmdeploy.pytorch.backends.cuda.linear import CudaLinearImpl
+    from lmdeploy.pytorch.backends.default.linear import DefaultLinearImpl
+    from lmdeploy.pytorch.backends.cuda.moe import blocked_fp8 as cuda_fp8_mod
+    from lmdeploy.pytorch.nn.linear import LoRA
+
+    # 1. P2-2: Non-Qwen4 LinearBuildSpec (small_m_fastpath=False) and deterministic mode stay on DefaultLinearImpl.
+    assert type(CudaOpsBackend.build_op(LinearBuildSpec(2048, 248320, False, torch.bfloat16))) is DefaultLinearImpl
+    assert type(CudaOpsBackend.build_op(
+        LinearBuildSpec(2048, 248320, False, torch.bfloat16, small_m_fastpath=True),
+        enable_deterministic=True,
+    )) is DefaultLinearImpl
+    assert type(CudaOpsBackend.build_op(
+        LinearBuildSpec(2048, 248320, False, torch.bfloat16, small_m_fastpath=True),
+        enable_deterministic=False,
+    )) is CudaLinearImpl
+
+    # 2. P1-3: TritonFusedMoEBlockedF8Impl fallback (use_qwen4_fp8=False) preserves act_scale_fmt='ue8m0'.
+    from lmdeploy.pytorch.kernels.cuda.moe import blocked_fp8 as kernel_fp8_mod
+    rng = torch.Generator(device='cuda').manual_seed(404)
+    fp8_spec = FusedMoEBlockedF8BuildSpec(
+        top_k=2, num_experts=4, hidden_dim=256, renormalize=False, block_size=128,
+        ep_size=1, ep_group=None, output_dtype=torch.bfloat16, fp8_dtype=torch.float8_e4m3fn,
+        num_max_dispatch_tokens_per_rank=4, layer_idx=0, act_func=None, scale_fmt=None,
+        act_scale_fmt='ue8m0',
+    )
+    ref_fp8 = DefaultOpsBackend.build_op(fp8_spec)
+    cuda_fp8 = CudaOpsBackend.build_op(fp8_spec)
+    assert cuda_fp8.use_qwen4_fp8 is False
+    seen_quant_calls = []
+    orig_backend_quant = cuda_fp8_mod.quant_fp8
+    orig_kernel_quant = kernel_fp8_mod.quant_fp8
+
+    def _spy_backend_quant(*args, **kwargs):
+        seen_quant_calls.append(('stage1', kwargs.get('scale_fmt'), kwargs.get('ue8m0_min_scale')))
+        return orig_backend_quant(*args, **kwargs)
+
+    def _spy_kernel_quant(*args, **kwargs):
+        seen_quant_calls.append(('stage2', kwargs.get('scale_fmt'), kwargs.get('ue8m0_min_scale')))
+        return orig_kernel_quant(*args, **kwargs)
+
+    monkeypatch.setattr(cuda_fp8_mod, 'quant_fp8', _spy_backend_quant)
+    monkeypatch.setattr(kernel_fp8_mod, 'quant_fp8', _spy_kernel_quant)
+    x = torch.randn((4, 256), device='cuda', dtype=torch.bfloat16, generator=rng) * 0.2
+    w1 = (torch.randn((4, 256, 256), device='cuda', generator=rng) * 0.3).to(torch.float8_e4m3fn)
+    w2 = (torch.randn((4, 256, 128), device='cuda', generator=rng) * 0.3).to(torch.float8_e4m3fn)
+    s1 = torch.full((4, 2, 2), 0.04, device='cuda', dtype=torch.float32)
+    s2 = torch.full((4, 2, 1), 0.04, device='cuda', dtype=torch.float32)
+    tw = torch.full((4, 2), 0.5, device='cuda', dtype=torch.float32)
+    tids = torch.tensor([[0, 1], [1, 2], [2, 3], [3, 0]], device='cuda', dtype=torch.long)
+    out_ref = ref_fp8.forward(x, tw, tids, w1, s1, w2, s2)
+    out_cuda = cuda_fp8.forward(x, tw, tids, w1, s1, w2, s2)
+    assert seen_quant_calls == [('stage1', 'ue8m0', 1e-10), ('stage2', 'ue8m0', 1e-10)]
+    torch.testing.assert_close(out_cuda, out_ref, rtol=8e-2, atol=8e-2)
+
+    # 3. P2-1: Attaching real LoRA adapter + language_model LoRA keys + full base checkpoint reload succeeds.
+    cfg = _tiny_qwen4_config(fp8=False)
+    mc = AutoModelConfigBuilder.build(cfg, device_type='cuda')
+    mc.dtype = torch.bfloat16
+    bctx = BuildModelContext(language_model_only=True, state_cache_is_indexed=mc.state_cache_is_indexed)
+    with monkeypatch.context() as mp:
+        mp.setattr('lmdeploy.pytorch.backends.selector._get_backend', lambda: DefaultOpsBackend)
+        m = build_patched_model(mc, device='cpu', build_model_ctx=bctx)
+    target_lin = m.model.layers[1].self_attn.q_proj
+    lora = LoRA(
+        target_lin.in_features, target_lin.out_features,
+        ranks=torch.tensor([0, 4]), scalings=torch.tensor([1.0, 2.0]),
+        lora_a=torch.zeros((4, target_lin.in_features), dtype=torch.bfloat16),
+        lora_b=torch.zeros((4, target_lin.out_features), dtype=torch.bfloat16),
+        base_slice=slice(0, target_lin.out_features), ctx_mgr=m.ctx_mgr, colwise=True, is_tp=False,
+    )
+    target_lin.lora_adapters['q_proj'] = lora
+    a_val = torch.ones((4, target_lin.in_features), dtype=torch.bfloat16)
+    b_val = torch.full((target_lin.out_features, 4), 2.0, dtype=torch.bfloat16)
+    m.load_lora_weights([
+        ('base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_A.weight', a_val),
+        ('model.language_model.layers.1.self_attn.q_proj.lora_B.weight', b_val),
+    ], adapter_id=1)
+    torch.testing.assert_close(lora.lora_A, a_val)
+    torch.testing.assert_close(lora.lora_B, b_val.t())
+    # Reload base weights cleanly without complaining about missing lora_A/lora_B.
+    targets = m._weight_targets()
+    assert not any('.lora_adapters.' in k for k in targets)
+    m._pending_weights = {}
+    for mod in m.modules():
+        if isinstance(mod, Qwen4PLE):
+            mod._loaded_weights = ({k for k in dict(mod.named_parameters()) if '.lora_adapters.' not in k}
+                                   | set(dict(mod.named_buffers()))) - {'ple_embedding.ngram_embedding.weight'}
+            mod._loaded_shards = set(range(mod.num_shards))
+    process_weights_after_loading(m)

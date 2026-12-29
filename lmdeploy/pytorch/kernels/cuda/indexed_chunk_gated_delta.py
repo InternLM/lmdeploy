@@ -19,7 +19,12 @@ from fla.ops.kda.gate import kda_gate_chunk_cumsum
 from fla.ops.utils import chunk_local_cumsum
 from fla.ops.utils.constant import RCP_LN2
 
-from .indexed_chunk_state import _is_sm90, indexed_chunk_state_fwd
+from .indexed_chunk_state import indexed_chunk_state_fwd
+
+
+@cache
+def _is_sm90(device: torch.device) -> bool:
+    return torch.version.cuda is not None and torch.cuda.get_device_capability(device) == (9, 0)
 
 
 @cache

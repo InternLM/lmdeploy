@@ -186,6 +186,7 @@ class FusedMoEBlockedF8(FusedMoEBase):
         self.init_dist_args(all_reduce)
         self.scale_fmt = scale_fmt
         self.act_scale_fmt = act_scale_fmt
+        self.supports_shared_router_pack = act_scale_fmt == 'ue8m0'
 
         super().__init__(
             tp=self.tp,

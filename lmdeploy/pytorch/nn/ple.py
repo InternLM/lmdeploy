@@ -222,7 +222,8 @@ class PLE(nn.Module):
 
     def validate_weights_loaded(self) -> None:
         """Validate completeness only after the outer loader streams all checkpoint files."""
-        required = (set(dict(self.named_parameters())) | set(dict(self.named_buffers()))) - {_TABLE_WEIGHT}
+        base_params = {k for k in dict(self.named_parameters()) if '.lora_adapters.' not in k}
+        required = (base_params | set(dict(self.named_buffers()))) - {_TABLE_WEIGHT}
         missing = required - self._loaded_weights
         missing_shards = set(range(self.num_shards)) - self._loaded_shards
         if missing or missing_shards:

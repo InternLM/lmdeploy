@@ -355,3 +355,44 @@ def test_p2_11_arspec_fixture_with_real_model_config_shape():
     seq.state.activate()
     assert seq.status == MessageStatus.WAITING
     scheduler.shutdown()
+
+
+def test_p1_4_qwen4_parallel_tool_results_align_images_and_no_triton_ar_strategy():
+    """Verify out-of-order Qwen4 tool results align media order and ARStrategyFactory imports without Triton."""
+    import subprocess
+    import sys
+    from lmdeploy.model import HFChatTemplate
+
+    tpl = HFChatTemplate.__new__(HFChatTemplate)
+    tpl.uses_qwen4_encoder = True
+    tpl.is_glm5_next = False
+    img_a, img_b = object(), object()
+    msgs = [
+        {'role': 'user', 'content': 'run two tools'},
+        {
+            'role': 'assistant',
+            'content': '',
+            'tool_calls': [
+                {'id': 'call_A', 'type': 'function', 'function': {'name': 'tool_a'}},
+                {'id': 'call_B', 'type': 'function', 'function': {'name': 'tool_b'}},
+            ],
+        },
+        {'role': 'tool', 'tool_call_id': 'call_B', 'content': [{'type': 'text', 'text': 'res_B'}, {'type': 'image', 'image': img_b}]},
+        {'role': 'tool', 'tool_call_id': 'call_A', 'content': [{'type': 'text', 'text': 'res_A'}, {'type': 'image', 'image': img_a}]},
+    ]
+    reordered = tpl.prepare_multimodal_messages(msgs)
+    assert [m['tool_call_id'] for m in reordered[2:]] == ['call_A', 'call_B']
+    assert reordered[2]['content'][1]['image'] is img_a
+    assert reordered[3]['content'][1]['image'] is img_b
+    # Idempotent and preserves original message list untouched.
+    assert tpl.prepare_multimodal_messages(reordered) == reordered
+    assert msgs[2]['tool_call_id'] == 'call_B'
+
+    # RunningLeon Inline 0 regression: ARStrategyFactory works when Triton is absent.
+    code = (
+        "import sys; sys.modules['triton'] = None; "
+        "from lmdeploy.pytorch.strategies.ar import ARStrategyFactory; "
+        "ARStrategyFactory(None).build_model_agent_strategy()"
+    )
+    res = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
