@@ -358,7 +358,7 @@ class CUDAGraphRunner(GraphRunner):
         super().reset()
         self._full_graph_runners.clear()
         self._packed_block_offsets = None
-        model = self.get_model() if hasattr(self, 'get_model') else getattr(self, 'model', None)
+        model = self.get_model() if hasattr(self, 'model') else None
         clear_spec = getattr(model, 'clear_spec_cudagraph_state', None)
         if clear_spec is not None:
             clear_spec()

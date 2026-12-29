@@ -120,7 +120,7 @@ def test_primed_static_storage_and_long_replay(monkeypatch):
         for name in ('block_offsets', 'r1_idx_block_offsets'):
             table = inputs[name]
             assert table.is_contiguous() and table.size(1) == bucket.kv // 64
-            assert not table[:, pages:].any()
+            assert (table[:, pages:] == -1).all()
             assert table[0, pages - 1] == pages
             assert (table <= pages).all()
         if q > 128:
