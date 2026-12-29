@@ -119,6 +119,9 @@ def _destroy_deepep_buffer() -> None:
     from torch import distributed as dist
 
     from lmdeploy.pytorch.backends.cuda.token_dispatcher import DeepEPBuffer
+    # The ranks reach this reset far apart when each reads its own weights (checkpoint-engine
+    # IPC), and DeepEP's intranode barrier traps after about 100 s: line up here first.
+    dist.barrier()
     DeepEPBuffer.destroy()
     dist.barrier()
 

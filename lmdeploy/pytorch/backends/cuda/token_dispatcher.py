@@ -124,21 +124,17 @@ class DeepEPBuffer:
 
     @classmethod
     def destroy(cls):
+        """Destroy every buffer this process holds; True when there was one."""
         if not cls._explicitly_destroy:
             return False
-        if cls._buffer_common is not None:
-            cls._buffer_common.destroy()
-            cls._buffer_common = None
-            return True
-        if cls._buffer_low_latency is not None:
-            cls._buffer_low_latency.destroy()
-            cls._buffer_low_latency = None
-            return True
-        if cls._buffer_normal is not None:
-            cls._buffer_normal.destroy()
-            cls._buffer_normal = None
-            return True
-        return False
+        destroyed = False
+        for name in ('_buffer_common', '_buffer_low_latency', '_buffer_normal'):
+            buffer = getattr(cls, name)
+            if buffer is not None:
+                buffer.destroy()
+                setattr(cls, name, None)
+                destroyed = True
+        return destroyed
 
     @classmethod
     def update_parameters(cls, hidden_size: int, num_experts: int):
