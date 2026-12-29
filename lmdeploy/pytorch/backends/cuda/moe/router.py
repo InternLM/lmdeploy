@@ -19,7 +19,8 @@ def _is_sm90(device: torch.device) -> bool:
 
 @cache
 def _sm90_router(device: torch.device):
-    """Return the Hopper Gluon softmax+top-8 router when Triton >= 3.7.0 is available."""
+    """Return the Hopper Gluon softmax+top-8 router when Triton >= 3.7.0 is
+    available."""
     if not _is_sm90(device):
         return None
     import triton
@@ -34,7 +35,8 @@ def _sm90_router(device: torch.device):
 
 
 class CudaSoftmaxTopKImpl(DefaultSoftmaxTopKImpl):
-    """CUDA softmax top-k routing with SM90 Gluon and single-group Triton fast paths."""
+    """CUDA softmax top-k routing with SM90 Gluon and single-group Triton fast
+    paths."""
 
     def _can_use_qwen4_cuda(self, x: torch.Tensor) -> bool:
         return (self.deterministic_tie_break and self.renormalize and self.n_groups <= 0
@@ -42,7 +44,8 @@ class CudaSoftmaxTopKImpl(DefaultSoftmaxTopKImpl):
                 and (x.shape[-1], self.top_k) == (256, 8))
 
     def route_scores(self, scores: torch.Tensor):
-        """Route pre-softmaxed FP32 scores using Triton single-group top-k when eligible."""
+        """Route pre-softmaxed FP32 scores using Triton single-group top-k when
+        eligible."""
         if self._can_use_qwen4_cuda(scores) and scores.dtype == torch.float32:
             from lmdeploy.pytorch.kernels.cuda.moe.route_single_group import fused_single_group_topk_router
 
@@ -56,7 +59,8 @@ class CudaSoftmaxTopKImpl(DefaultSoftmaxTopKImpl):
         return super().route_scores(scores)
 
     def forward_logits(self, logits: torch.Tensor):
-        """Compute FP32 softmax scores and route logits, using SM90 Gluon for BF16 (256, 8)."""
+        """Compute FP32 softmax scores and route logits, using SM90 Gluon for
+        BF16 (256, 8)."""
         if self._can_use_qwen4_cuda(logits) and logits.dtype == torch.bfloat16:
             router = _sm90_router(logits.device)
             if router is not None:
@@ -79,7 +83,8 @@ class CudaSoftmaxTopKImpl(DefaultSoftmaxTopKImpl):
 
 
 class CudaSharedMoECombineImpl(DefaultSharedMoECombineImpl):
-    """CUDA shared-expert MoE combine with SM90 packed projection cache and side-stream overlap."""
+    """CUDA shared-expert MoE combine with SM90 packed projection cache and
+    side-stream overlap."""
 
     def __init__(self, num_experts: int, top_k: int, hidden_dim: int, shared_ffn_dim: int):
         super().__init__(num_experts, top_k, hidden_dim, shared_ffn_dim)
@@ -93,21 +98,25 @@ class CudaSharedMoECombineImpl(DefaultSharedMoECombineImpl):
         return self._side_stream
 
     def warm_streams(self, device: torch.device) -> None:
-        """Pre-create the instance-scoped side stream before CUDA graph capture."""
+        """Pre-create the instance-scoped side stream before CUDA graph
+        capture."""
         if device.type == 'cuda':
             self._get_side_stream(device)
 
     def invalidate_packed_cache(self) -> None:
-        """Drop the cached packed ``[router, shared_gate_up, shared_gate]`` weight buffer."""
+        """Drop the cached packed ``[router, shared_gate_up, shared_gate]``
+        weight buffer."""
         self._packed_gate_shared = None
         self._packed_key = None
 
     def release_graph_resources(self) -> None:
-        """Drop the instance-scoped CUDA side stream while preserving packed weights."""
+        """Drop the instance-scoped CUDA side stream while preserving packed
+        weights."""
         self._side_stream = None
 
     def release_resources(self) -> None:
-        """Release cached packed buffers and the instance-scoped CUDA side stream."""
+        """Release cached packed buffers and the instance-scoped CUDA side
+        stream."""
         self.invalidate_packed_cache()
         self.release_graph_resources()
 
@@ -133,7 +142,8 @@ class CudaSharedMoECombineImpl(DefaultSharedMoECombineImpl):
         shared_gu_w: torch.Tensor,
         shared_g_w: torch.Tensor,
     ) -> torch.Tensor:
-        """Populate or copy in-place into the padded ``[1296, 2048]`` packed buffer."""
+        """Populate or copy in-place into the padded ``[1296, 2048]`` packed
+        buffer."""
         buf = self._packed_gate_shared
         if (buf is not None and buf.device == router_w.device
                 and buf.dtype == router_w.dtype and buf.shape == (1296, 2048)):
@@ -156,7 +166,8 @@ class CudaSharedMoECombineImpl(DefaultSharedMoECombineImpl):
         *,
         enable_pack: bool = True,
     ) -> None:
-        """Pre-allocate or refresh the SM90 packed gate+shared projection buffer after weight load."""
+        """Pre-allocate or refresh the SM90 packed gate+shared projection
+        buffer after weight load."""
         if (not enable_pack
                 or (self.num_experts, self.top_k, self.hidden_dim, self.shared_ffn_dim) != (256, 8, 2048, 512)
                 or router_w is None or shared_gu_w is None or shared_g_w is None
@@ -176,7 +187,8 @@ class CudaSharedMoECombineImpl(DefaultSharedMoECombineImpl):
         shared_gu_w: torch.Tensor,
         shared_g_w: torch.Tensor,
     ) -> torch.Tensor | None:
-        """Return a non-aliasing padded ``[1296, 2048]`` packed buffer rebuilt on device/version change."""
+        """Return a non-aliasing padded ``[1296, 2048]`` packed buffer rebuilt
+        on device/version change."""
         key = self._make_packed_key(router_w, shared_gu_w, shared_g_w)
         if self._packed_gate_shared is not None and self._packed_key == key:
             return self._packed_gate_shared
@@ -197,7 +209,8 @@ class CudaSharedMoECombineImpl(DefaultSharedMoECombineImpl):
         return super().combine(routed, shared, gate)
 
     def combine_routes(self, down: torch.Tensor, shared: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-        """Reduce unreduced BF16 route outputs and combine with gated shared output in FP32."""
+        """Reduce unreduced BF16 route outputs and combine with gated shared
+        output in FP32."""
         if (down.is_cuda and shared.is_cuda and gate.is_cuda and down.ndim == 3
                 and not torch.is_grad_enabled()):
             from lmdeploy.pytorch.kernels.cuda.moe.blocked_fp8 import sum_and_shared_moe_combine
@@ -223,7 +236,8 @@ class CudaSharedMoECombineImpl(DefaultSharedMoECombineImpl):
         shared_gate_weight: torch.Tensor | None = None,
         shared_down_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-        """Run SM90 UE8M0 FP8 routed experts + shared expert returning ``(down, shared, gate)``."""
+        """Run SM90 UE8M0 FP8 routed experts + shared expert returning ``(down,
+        shared, gate)``."""
         if self._packed_gate_shared is not None and self._packed_gate_shared.device != hidden_states.device:
             self.invalidate_packed_cache()
         if (experts_impl is None or gate_up_weight is None or gate_up_scale is None
@@ -253,7 +267,10 @@ class CudaSharedMoECombineImpl(DefaultSharedMoECombineImpl):
             and shared_gate_weight.is_contiguous() and shared_down_weight.is_contiguous()
             and _sm90_router(hidden_states.device) is not None
         )
-        packed = self._get_packed_gate_shared(router_weight, shared_gate_up_weight, shared_gate_weight) if can_use_packed else None
+        packed = (
+            self._get_packed_gate_shared(router_weight, shared_gate_up_weight, shared_gate_weight)
+            if can_use_packed else None
+        )
         if packed is not None:
             from lmdeploy.pytorch.kernels.cuda.moe.blocked_fp8 import quant_fp8_and_silu_mul_ue8m0
             from lmdeploy.pytorch.kernels.cuda.moe.qwen4_router import qwen4_topk_softmax_ids32
@@ -375,7 +392,8 @@ class CudaSharedMoECombineImpl(DefaultSharedMoECombineImpl):
         shared_gate_weight: torch.Tensor | None = None,
         shared_down_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Run routed + shared experts with CUDA side-stream overlap during graph capture."""
+        """Run routed + shared experts with CUDA side-stream overlap during
+        graph capture."""
         routes = self.forward_routes(
             hidden_states,
             router_fn=router_fn,

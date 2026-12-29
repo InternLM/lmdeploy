@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Pure-PyTorch reference implementation for Qwen4 QSA attention."""
 
-from collections.abc import Mapping
 import math
+from collections.abc import Mapping
 
 import torch
 
@@ -23,7 +23,8 @@ _NVFP4_E2M1_LUT = torch.tensor(
 
 
 def _quantize_nvfp4(values: torch.Tensor) -> torch.Tensor:
-    """Pack ``[..., head_dim]`` into ``[..., head_dim // 2 + head_dim // 16]`` uint8 NVFP4."""
+    """Pack ``[..., head_dim]`` into ``[..., head_dim // 2 + head_dim // 16]``
+    uint8 NVFP4."""
     head_dim = values.size(-1)
     fp32 = values.to(torch.float32)
     groups = fp32.reshape(*fp32.shape[:-1], head_dim // 16, 16)
@@ -52,7 +53,8 @@ def _quantize_nvfp4(values: torch.Tensor) -> torch.Tensor:
 
 
 def _store_nvfp4(cache: torch.Tensor, slots: torch.Tensor, rows: torch.Tensor) -> None:
-    """Quantize and store ``[tokens, kv_heads, head_dim]`` into a paged NVFP4 cache."""
+    """Quantize and store ``[tokens, kv_heads, head_dim]`` into a paged NVFP4
+    cache."""
     if rows.size(0) == 0:
         return
     num_pages, page_size = cache.size(0), cache.size(1)
@@ -66,7 +68,8 @@ def _store_nvfp4(cache: torch.Tensor, slots: torch.Tensor, rows: torch.Tensor) -
 
 
 def _dequantize_nvfp4(packed: torch.Tensor, head_dim: int) -> torch.Tensor:
-    """Dequantize packed ``[..., head_dim // 2 + head_dim // 16]`` uint8 NVFP4 to FP32."""
+    """Dequantize packed ``[..., head_dim // 2 + head_dim // 16]`` uint8 NVFP4
+    to FP32."""
     data_dim = head_dim // 2
     data_bytes, scale_bytes = packed.split((data_dim, head_dim // 16), dim=-1)
     lo = (data_bytes & 0x0F).to(torch.long)
@@ -92,7 +95,8 @@ def _update_index_cache_ref(
     page_size: int,
     ratio: int,
 ) -> None:
-    """Update per-page pending open groups and completed E4M3 compressed index keys."""
+    """Update per-page pending open groups and completed E4M3 compressed index
+    keys."""
     if raw.size(0) == 0:
         return
     num_pages = compressed.size(0)
@@ -182,7 +186,8 @@ def _update_index_cache_ref(
 
 
 class DefaultQSAAttentionImpl(QSAAttentionImpl):
-    """Pure-PyTorch reference QSA attention working on both CPU and CUDA tensors."""
+    """Pure-PyTorch reference QSA attention working on both CPU and CUDA
+    tensors."""
 
     def __init__(self, spec: QSAAttentionBuildSpec):
         super().__init__(spec)
@@ -214,7 +219,8 @@ class DefaultQSAAttentionImpl(QSAAttentionImpl):
         rotary,
         is_dummy: bool = False,
     ) -> torch.Tensor:
-        """Run exact pure-PyTorch QSA with NVFP4 K/V quant-dequant and FP8 indexer."""
+        """Run exact pure-PyTorch QSA with NVFP4 K/V quant-dequant and FP8
+        indexer."""
         shape = hidden_states.shape
         flat_hidden = hidden_states.reshape(-1, shape[-1])
         num_tokens = flat_hidden.size(0)

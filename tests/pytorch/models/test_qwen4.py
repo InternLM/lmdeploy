@@ -7,6 +7,7 @@ from transformers import PretrainedConfig
 
 from lmdeploy.messages import QuantPolicy
 from lmdeploy.pytorch.backends.cuda.graph_runner.runner import CUDAGraphRunner
+from lmdeploy.pytorch.backends.cuda.moe.router import _sm90_router as _qwen4_sm90_router
 from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, ModelConfig, QuantizationConfig
 from lmdeploy.pytorch.configurations import AutoModelConfigBuilder
@@ -407,9 +408,6 @@ def test_qwen4_router_prefers_lower_expert_ids_at_the_cutoff(device):
     torch.testing.assert_close(ids, expected_ids)
     selected_scores = scores.gather(-1, expected_ids)
     torch.testing.assert_close(weights, selected_scores / selected_scores.sum(dim=-1, keepdim=True))
-
-
-from lmdeploy.pytorch.backends.cuda.moe.router import _sm90_router as _qwen4_sm90_router
 
 
 @pytest.mark.skipif(not _sm90 or _qwen4_sm90_router(torch.device('cuda')) is None,

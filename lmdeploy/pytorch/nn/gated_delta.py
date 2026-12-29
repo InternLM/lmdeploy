@@ -167,7 +167,8 @@ class GatedDelta:
             [torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
         ] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """Run compact-state projection, conv1d, and recurrence when supported."""
+        """Run compact-state projection, conv1d, and recurrence when
+        supported."""
         return self.impl.forward_compact(
             hidden_states,
             in_proj_qkv_w,
@@ -197,11 +198,13 @@ class GatedDelta:
         in_proj_z_w: torch.Tensor | None,
         in_proj_ba_w: torch.Tensor | None,
     ) -> None:
-        """Build or refresh optional packed projection buffers in the backend impl."""
+        """Build or refresh optional packed projection buffers in the backend
+        impl."""
         self.impl.update_weights(in_proj_qkv_w, in_proj_z_w, in_proj_ba_w)
 
     def invalidate_packed_cache(self) -> None:
-        """Invalidate any cached packed projection buffer in the backend impl."""
+        """Invalidate any cached packed projection buffer in the backend
+        impl."""
         self.impl.invalidate_packed_cache()
 
     def release_resources(self) -> None:

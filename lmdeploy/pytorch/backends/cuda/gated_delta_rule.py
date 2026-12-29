@@ -211,7 +211,8 @@ def _sm90(device: torch.device) -> bool:
 
 @cache
 def hopper_chunk_gdn():
-    """Return FlashInfer's SM90 chunk gated-delta-rule entrypoint when available."""
+    """Return FlashInfer's SM90 chunk gated-delta-rule entrypoint when
+    available."""
     try:
         from flashinfer.gdn_prefill import chunk_gated_delta_rule
     except (ImportError, OSError):
@@ -226,7 +227,8 @@ def hopper_chunk_gdn():
 
 @cache
 def supports_periodic_checkpoints() -> bool:
-    """Return whether FlashInfer's SM90 chunk scan supports periodic checkpoint exports."""
+    """Return whether FlashInfer's SM90 chunk scan supports periodic checkpoint
+    exports."""
     scan = hopper_chunk_gdn()
     if not callable(scan):
         return False
@@ -398,7 +400,8 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
         self._packed_qkvzba_key = None
 
     def release_resources(self) -> None:
-        """Release cached buffers owned by this CUDA gated-delta implementation."""
+        """Release cached buffers owned by this CUDA gated-delta
+        implementation."""
         self.invalidate_packed_cache()
 
     @staticmethod
@@ -423,7 +426,8 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
         z_w: torch.Tensor,
         ba_w: torch.Tensor,
     ) -> torch.Tensor:
-        """Populate or copy in-place into the internal packed ``[qkv, z, ba]`` weight buffer."""
+        """Populate or copy in-place into the internal packed ``[qkv, z, ba]``
+        weight buffer."""
         qkv_rows = qkv_w.shape[0]
         z_rows = z_w.shape[0]
         total_rows = qkv_rows + z_rows + ba_w.shape[0]
@@ -446,7 +450,8 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
         in_proj_z_w: torch.Tensor | None,
         in_proj_ba_w: torch.Tensor | None,
     ) -> None:
-        """Pre-allocate or refresh the SM90 packed ``[qkv, z, ba]`` buffer after weight load."""
+        """Pre-allocate or refresh the SM90 packed ``[qkv, z, ba]`` buffer
+        after weight load."""
         weights = (in_proj_qkv_w, in_proj_z_w, in_proj_ba_w)
         if (any(w is None or not w.is_cuda or w.dtype != torch.bfloat16 or w.ndim != 2 or not w.is_contiguous()
                 for w in weights)
@@ -463,7 +468,8 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
         z_w: torch.Tensor,
         ba_w: torch.Tensor,
     ) -> torch.Tensor | None:
-        """Return a non-aliasing packed ``[qkv, z, ba]`` weight buffer rebuilt on device/version change."""
+        """Return a non-aliasing packed ``[qkv, z, ba]`` weight buffer rebuilt
+        on device/version change."""
         key = self._make_packed_key(qkv_w, z_w, ba_w)
         if self._packed_qkvzba is not None and self._packed_qkvzba_key == key:
             return self._packed_qkvzba
@@ -497,7 +503,8 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
             [torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
         ] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
-        """Run SM90 compact-state projection, conv1d, and recurrence returning ``(core_out, z)``, or ``None``."""
+        """Run SM90 compact-state projection, conv1d, and recurrence returning
+        ``(core_out, z)``, or ``None``."""
         if self._packed_qkvzba is not None and self._packed_qkvzba.device != hidden_states.device:
             self.invalidate_packed_cache()
         if (not _sm90(hidden_states.device) or hidden_states.dtype != torch.bfloat16 or torch.is_grad_enabled()

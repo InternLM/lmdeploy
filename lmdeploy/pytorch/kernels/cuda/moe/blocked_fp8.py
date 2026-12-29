@@ -963,7 +963,8 @@ def _silu_and_mul_quant_fp8_ue8m0_multirow_kernel(
 def silu_and_mul_quant_fp8_ue8m0(gate_up: torch.Tensor,
                                  dtype: torch.dtype = torch.float8_e4m3fn,
                                  ue8m0_min_scale: float = 1e-10) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused precise SiLU*mul + UE8M0 group FP8 quantization matching LMDeploy rounding."""
+    """Fused precise SiLU*mul + UE8M0 group FP8 quantization matching LMDeploy
+    rounding."""
     M = gate_up.size(0)
     K = gate_up.size(1) // 2
     group_size = 128
@@ -1048,7 +1049,8 @@ def _sum_and_shared_moe_combine(rows, shared_ptr, gate_ptr, out_ptr, width: tl.c
 
 
 def sum_and_shared_moe_combine(rows: torch.Tensor, shared: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-    """Sum weighted BF16 routes and combine with gated shared expert output in FP32."""
+    """Sum weighted BF16 routes and combine with gated shared expert output in
+    FP32."""
     tokens, top_k, width = rows.shape
     out = rows.new_empty((tokens, width), dtype=torch.float32)
     if tokens:

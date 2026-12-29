@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""DefaultOpsBackend vs CudaOpsBackend BuildSpec parity and sleep/wakeup survival tests for Qwen4."""
+"""DefaultOpsBackend vs CudaOpsBackend BuildSpec parity and sleep/wakeup
+survival tests for Qwen4."""
 
 from types import SimpleNamespace
 
@@ -19,10 +20,10 @@ from lmdeploy.pytorch.backends.moe import (
     SoftmaxTopKBuildSpec,
 )
 from lmdeploy.pytorch.backends.norm import RMSNormBuildSpec, RMSNormGatedBuildSpec
-from lmdeploy.pytorch.backends.ple import PLE_CONV_STATE, PLE_TOKEN_STATE, PLEBuildSpec
-from lmdeploy.pytorch.backends.qsa import QSA_CACHE_NAMES, QSAAttentionBuildSpec, Qwen4AttentionMetadata
+from lmdeploy.pytorch.backends.ple import PLE_TOKEN_STATE
+from lmdeploy.pytorch.backends.qsa import QSA_CACHE_NAMES, Qwen4AttentionMetadata
 from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
-from lmdeploy.pytorch.config import BackendConfig, CacheConfig, ModelConfig, QuantizationConfig
+from lmdeploy.pytorch.config import CacheConfig, QuantizationConfig
 from lmdeploy.pytorch.configurations import AutoModelConfigBuilder
 from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
 from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_requests
@@ -42,9 +43,9 @@ pytestmark = pytest.mark.skipif(not _IS_SM90, reason='Requires SM90 H200 GPU')
 
 def _has_flashinfer_qsa() -> bool:
     try:
-        from packaging.version import Version
         import flashinfer
         from flashinfer import sparse
+        from packaging.version import Version
 
         return Version(flashinfer.__version__) >= Version('0.7.6') and hasattr(sparse, 'qsa_sparse_paged_attention')
     except Exception:
@@ -171,7 +172,8 @@ def test_fused_moe_bf16_interleaved_and_fp8_ue8m0_and_shared_combine_parity(monk
     )
     ref_moe = DefaultOpsBackend.build_op(bf16_spec)
     cuda_moe = CudaOpsBackend.build_op(bf16_spec)
-    w1_ckpt = torch.randn((num_experts, 2 * ffn_dim, hidden_dim), device='cuda', dtype=torch.bfloat16, generator=rng) * 0.02
+    w1_ckpt = (torch.randn((num_experts, 2 * ffn_dim, hidden_dim), device='cuda',
+                           dtype=torch.bfloat16, generator=rng) * 0.02)
     w2_ckpt = torch.randn((num_experts, hidden_dim, ffn_dim), device='cuda', dtype=torch.bfloat16, generator=rng) * 0.02
     if qwen4_bf16.has_flashinfer_moe():
         assert type(cuda_moe).__name__ == 'Qwen4Bf16MoEImpl'
@@ -272,7 +274,6 @@ def test_gated_delta_rule_compact_buildspec_parity(is_decoding):
     val_dim = num_v_heads * head_v_dim
     conv_dim = 2 * key_dim + val_dim
 
-    batch = 2
     seq_lens = [1, 1] if is_decoding else [6, 10]
     total_tokens = sum(seq_lens)
 
@@ -822,7 +823,8 @@ def test_qwen4_model_parity_and_sleep_wakeup_reload(monkeypatch, fp8):
 
 @torch.inference_mode()
 def test_packed_weight_caches_prepack_reload_replace_and_lora():
-    """Verify all 4 SM90 packed caches pre-pack, preserve addr on reload, invalidate on replace, and honor LoRA."""
+    """Verify all 4 SM90 packed caches pre-pack, preserve addr on reload,
+    invalidate on replace, and honor LoRA."""
     from lmdeploy.pytorch.models.qwen4 import Qwen4GatedDeltaNet, Qwen4SparseMoeBlock
     from lmdeploy.pytorch.models.qwen4_hc import Qwen4GatedResidual
 
@@ -1005,14 +1007,17 @@ def test_packed_weight_caches_prepack_reload_replace_and_lora():
 
 
 def test_update_params_refreshes_graphs_and_non_cuda_rejects_indexed_gdn(monkeypatch):
-    """Verify legacy update_params refreshes captured graphs and Ascend/MACA reject indexed GDN specs."""
+    """Verify legacy update_params refreshes captured graphs and Ascend/MACA
+    reject indexed GDN specs."""
     from multiprocessing.reduction import ForkingPickler
+
     import pybase64
+
     from lmdeploy.pytorch.backends.ascend.op_backend import AscendOpsBackend
     from lmdeploy.pytorch.backends.causal_conv1d import CausalConv1dBuildSpec
     from lmdeploy.pytorch.backends.maca.op_backend import MacaOpsBackend
-    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
     from lmdeploy.pytorch.engine.model_agent import agent as agent_mod
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 
     for backend_cls in (AscendOpsBackend, MacaOpsBackend):
         for spec in (
@@ -1099,11 +1104,12 @@ def test_update_params_refreshes_graphs_and_non_cuda_rejects_indexed_gdn(monkeyp
 
 @torch.inference_mode()
 def test_ue8m0_fallback_and_linear_scoping_and_lora_reload(monkeypatch):
-    """Verify P1-3 UE8M0 fallback, P2-1 LoRA base reload/naming, and P2-2 LinearBuildSpec small_m_fastpath scoping."""
-    from lmdeploy.pytorch.backends.linear import LinearBuildSpec
+    """Verify P1-3 UE8M0 fallback, P2-1 LoRA base reload/naming, and P2-2
+    LinearBuildSpec small_m_fastpath scoping."""
     from lmdeploy.pytorch.backends.cuda.linear import CudaLinearImpl
-    from lmdeploy.pytorch.backends.default.linear import DefaultLinearImpl
     from lmdeploy.pytorch.backends.cuda.moe import blocked_fp8 as cuda_fp8_mod
+    from lmdeploy.pytorch.backends.default.linear import DefaultLinearImpl
+    from lmdeploy.pytorch.backends.linear import LinearBuildSpec
     from lmdeploy.pytorch.nn.linear import LoRA
 
     # 1. P2-2: Non-Qwen4 LinearBuildSpec (small_m_fastpath=False) and deterministic mode stay on DefaultLinearImpl.

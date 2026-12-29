@@ -304,7 +304,8 @@ def test_hc_incomplete_optional_runtime_uses_fallback(monkeypatch):
 @pytest.mark.parametrize('num_tokens', [1, 4, 8, 9, 12])
 @torch.inference_mode()
 def test_ple_short_single_request_prefill_does_not_oob_on_save(num_tokens):
-    """Single-request prefills shorter than conv_history_size (9) must save full history without IndexError."""
+    """Single-request prefills shorter than conv_history_size (9) must save
+    full history without IndexError."""
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     config = _config()
     ple = Qwen4PLE(config, 1, torch.bfloat16, device=device)

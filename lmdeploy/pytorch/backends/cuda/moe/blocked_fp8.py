@@ -377,7 +377,8 @@ class TritonFusedMoEBlockedF8Impl(FusedMoEBlockedF8Impl):
 
     def update_weights(self, gate_up_weights: torch.Tensor, down_weights: torch.Tensor,
                        gate_up_scale: torch.Tensor, down_scale: torch.Tensor):
-        """Select the Hopper UE8M0 FP8 schedule when the loaded layout matches."""
+        """Select the Hopper UE8M0 FP8 schedule when the loaded layout
+        matches."""
         self.use_qwen4_fp8 = False
         if (type(self) is TritonFusedMoEBlockedF8Impl
                 and self.act_scale_fmt == 'ue8m0'

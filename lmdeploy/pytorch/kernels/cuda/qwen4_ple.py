@@ -374,7 +374,8 @@ def try_ple_decode_conv_residual(conv_input: torch.Tensor, hidden: torch.Tensor,
                                  weight: torch.Tensor, conv_cache: torch.Tensor,
                                  input_states: torch.Tensor, has_history: torch.Tensor,
                                  lengths: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Single-token decode PLE convolution, residual update, and history staging."""
+    """Single-token decode PLE convolution, residual update, and history
+    staging."""
     channels = hidden.shape[-1]
     num_tokens = hidden.shape[0]
     if (not hidden.is_cuda or torch.is_grad_enabled() or num_tokens == 0

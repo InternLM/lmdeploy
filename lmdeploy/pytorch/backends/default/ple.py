@@ -65,8 +65,8 @@ class _PLEBatch:
     ) -> torch.Tensor:
         """Append each request's input-slot window to the packed token rows.
 
-        The history suffix is flattened in request order. Fresh and dummy requests receive the caller's padding value
-        in place of a saved window.
+        The history suffix is flattened in request order. Fresh and dummy requests receive the caller's padding value in
+        place of a saved window.
         """
         if select_fn is not None and self.decode_offsets is not None:
             history = select_fn(cache, self.input_states, self.decode_offsets)
@@ -77,7 +77,8 @@ class _PLEBatch:
         return torch.cat((current, history.flatten(0, 1)), dim=0)
 
     def indices(self, rows: torch.Tensor, positions: torch.Tensor, width: int) -> torch.Tensor:
-        """Resolve positions relative to this query into packed tokens or its prior window."""
+        """Resolve positions relative to this query into packed tokens or its
+        prior window."""
         return torch.where(
             positions >= 0,
             self.starts[rows] + positions,
@@ -259,7 +260,8 @@ class DefaultPLEImpl(PLEImpl):
         norm_conv_weight: torch.Tensor,
         conv_weight: torch.Tensor,
     ) -> torch.Tensor:
-        """Add the PLE update to ``[..., hc_count * hidden_size]`` activations."""
+        """Add the PLE update to ``[..., hc_count * hidden_size]``
+        activations."""
         input_ids = input_ids.reshape(-1).long()
         channels = self.hidden_size * self.hc_count
         if hidden_states.shape[-1] != channels:

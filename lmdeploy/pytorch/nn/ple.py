@@ -192,7 +192,8 @@ class PLE(nn.Module):
 
     @torch.no_grad()
     def load_weight(self, name: str, loaded_weight: torch.Tensor) -> None:
-        """Load one PLE-relative checkpoint key without materializing a full source table."""
+        """Load one PLE-relative checkpoint key without materializing a full
+        source table."""
         shard = _TABLE_SHARD.fullmatch(name)
         if shard is not None:
             index = int(shard[1])
@@ -221,7 +222,8 @@ class PLE(nn.Module):
             self._loaded_weights.add(name)
 
     def validate_weights_loaded(self) -> None:
-        """Validate completeness only after the outer loader streams all checkpoint files."""
+        """Validate completeness only after the outer loader streams all
+        checkpoint files."""
         base_params = {k for k in dict(self.named_parameters()) if '.lora_adapters.' not in k}
         required = (base_params | set(dict(self.named_buffers()))) - {_TABLE_WEIGHT}
         missing = required - self._loaded_weights
@@ -238,7 +240,8 @@ class PLE(nn.Module):
             raise ValueError('Qwen4 FP8 PLE embedding requires a positive finite scale.')
 
     def process_weights_after_loading(self) -> None:
-        """Finish a full update so the next round can reuse its checkpoint keys."""
+        """Finish a full update so the next round can reuse its checkpoint
+        keys."""
         self.validate_weights_loaded()
         self._loaded_weights.clear()
         self._loaded_shards.clear()
@@ -254,7 +257,8 @@ class PLE(nn.Module):
         self.impl.release_graph_resources()
 
     def release_resources(self) -> None:
-        """Release backend-owned ephemeral resources (e.g., on sleep or reset)."""
+        """Release backend-owned ephemeral resources (e.g., on sleep or
+        reset)."""
         self.impl.release_resources()
 
     def forward(
@@ -263,7 +267,8 @@ class PLE(nn.Module):
         input_ids: torch.Tensor,
         context: 'StepContext',
     ) -> torch.Tensor:
-        """Add the PLE update to ``[..., hc_count * hidden_size]`` activations."""
+        """Add the PLE update to ``[..., hc_count * hidden_size]``
+        activations."""
         ngram = self.ple_embedding
         embedding_scale = getattr(ngram.ngram_embedding, 'weight_scale', None)
         return self.impl.forward(

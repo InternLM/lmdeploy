@@ -190,7 +190,8 @@ class CudaQSAAttentionImpl(QSAAttentionImpl):
         self._qkv_idx_key: tuple | None = None
 
     def register_step_metadata(self, owner_module) -> None:
-        """Register the owning attention module with CUDA step-metadata collection."""
+        """Register the owning attention module with CUDA step-metadata
+        collection."""
         register_step_metadata_impl(owner_module)
 
     def get_step_metadata_provider(self) -> Qwen4AttentionMetaBuilder:
@@ -260,7 +261,8 @@ class CudaQSAAttentionImpl(QSAAttentionImpl):
         v_weight: torch.Tensor,
         idx_qk_weight: torch.Tensor,
     ) -> torch.Tensor:
-        """Populate or copy in-place into the internal packed Q/gate/K/V/index-QK buffer."""
+        """Populate or copy in-place into the internal packed Q/gate/K/V/index-
+        QK buffer."""
         q_rows = q_weight.size(0)
         k_rows = k_weight.size(0)
         v_rows = v_weight.size(0)
@@ -286,7 +288,8 @@ class CudaQSAAttentionImpl(QSAAttentionImpl):
         v_weight: torch.Tensor,
         idx_qk_weight: torch.Tensor,
     ) -> None:
-        """Build or refresh the internal non-aliasing packed Q/gate/K/V/index-QK buffer."""
+        """Build or refresh the internal non-aliasing packed Q/gate/K/V/index-
+        QK buffer."""
         if not self._can_pack_weights(q_weight, k_weight, v_weight, idx_qk_weight):
             self._qkv_idx_weight = None
             self._qkv_idx_key = None
@@ -308,7 +311,8 @@ class CudaQSAAttentionImpl(QSAAttentionImpl):
         return self._refresh_packed_qkv_idx(q_w, k_w, v_w, idx_w)
 
     def release_graph_resources(self) -> None:
-        """Drop transient QSA CUDA scratch buffers while keeping packed weights."""
+        """Drop transient QSA CUDA scratch buffers while keeping packed
+        weights."""
         from lmdeploy.pytorch.kernels.cuda import qwen4_fast_topk, qwen4_nvfp4_reader
 
         qwen4_fast_topk.clear_qsa_scratch()

@@ -1839,7 +1839,8 @@ void run_decode_direct(
     ext_name = 'lmdeploy_qwen4_nvfp4_reader_v7'
     build_root = os.environ.get('TORCH_EXTENSIONS_DIR')
     if not build_root:
-        base = os.environ.get('TILELANG_CACHE_DIR') or os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache/lmdeploy')
+        base = (os.environ.get('TILELANG_CACHE_DIR') or os.environ.get('XDG_CACHE_HOME')
+                or os.path.expanduser('~/.cache/lmdeploy'))
         build_root = os.path.join(base, 'torch_extensions')
     major, minor = torch.cuda.get_device_capability() if torch.cuda.is_available() else (9, 0)
     cu_tag = (torch.version.cuda or 'nocuda').replace('.', '_')
@@ -1995,7 +1996,8 @@ _DECODE_SCRATCH: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 def clear_qsa_scratch() -> None:
-    """Release cached decode scratch buffers (e.g., on sleep or graph reset)."""
+    """Release cached decode scratch buffers (e.g., on sleep or graph
+    reset)."""
     _DECODE_SCRATCH.clear()
 
 

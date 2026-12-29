@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Thin Qwen4 gated residual model wrapper delegating to ``lmdeploy.pytorch.nn.gated_residual``."""
+"""Thin Qwen4 gated residual model wrapper delegating to
+``lmdeploy.pytorch.nn.gated_residual``."""
 
 import torch
 

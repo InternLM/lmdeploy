@@ -291,7 +291,8 @@ def _compile_prefill_qkv_cuda():
     ext_name = 'lmdeploy_qwen4_prefill_qkv_v1'
     build_root = os.environ.get('TORCH_EXTENSIONS_DIR')
     if not build_root:
-        base = os.environ.get('TILELANG_CACHE_DIR') or os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache/lmdeploy')
+        base = (os.environ.get('TILELANG_CACHE_DIR') or os.environ.get('XDG_CACHE_HOME')
+                or os.path.expanduser('~/.cache/lmdeploy'))
         build_root = os.path.join(base, 'torch_extensions')
     major, minor = torch.cuda.get_device_capability() if torch.cuda.is_available() else (9, 0)
     cu_tag = (torch.version.cuda or 'nocuda').replace('.', '_')

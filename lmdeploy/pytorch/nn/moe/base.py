@@ -49,11 +49,13 @@ class SoftmaxTopK(nn.Module):
         )
 
     def forward(self, x: torch.Tensor):
-        """Apply softmax and select top-k experts returning ``(weights, ids)``."""
+        """Apply softmax and select top-k experts returning ``(weights,
+        ids)``."""
         return self.impl.forward(x)
 
     def forward_logits(self, logits: torch.Tensor):
-        """Compute FP32 softmax scores and route returning ``(scores, weights, ids)``."""
+        """Compute FP32 softmax scores and route returning ``(scores, weights,
+        ids)``."""
         return self.impl.forward_logits(logits)
 
     def route_scores(self, scores: torch.Tensor):
@@ -62,7 +64,8 @@ class SoftmaxTopK(nn.Module):
 
 
 class SharedMoECombine(nn.Module):
-    """Shared-expert combine with optional backend-fused routing and side-stream overlap."""
+    """Shared-expert combine with optional backend-fused routing and side-
+    stream overlap."""
 
     def __init__(self, num_experts: int, top_k: int, hidden_dim: int, shared_ffn_dim: int):
         super().__init__()
@@ -85,11 +88,13 @@ class SharedMoECombine(nn.Module):
         return self.impl.combine(routed, shared, gate)
 
     def combine_routes(self, down: torch.Tensor, shared: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-        """Reduce unreduced route outputs and combine with gated shared output in FP32."""
+        """Reduce unreduced route outputs and combine with gated shared output
+        in FP32."""
         return self.impl.combine_routes(down, shared, gate)
 
     def forward_routes(self, hidden_states: torch.Tensor, **kwargs):
-        """Run fused/side-stream routed+shared execution returning ``(down, shared, gate)``, or ``None``."""
+        """Run fused/side-stream routed+shared execution returning ``(down,
+        shared, gate)``, or ``None``."""
         return self.impl.forward_routes(hidden_states, **kwargs)
 
     def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -104,23 +109,28 @@ class SharedMoECombine(nn.Module):
         *,
         enable_pack: bool = True,
     ) -> None:
-        """Pre-allocate or refresh optional packed projection buffers in the backend impl."""
+        """Pre-allocate or refresh optional packed projection buffers in the
+        backend impl."""
         self.impl.update_weights(router_w, shared_gu_w, shared_g_w, enable_pack=enable_pack)
 
     def warm_streams(self, device: torch.device) -> None:
-        """Pre-create any backend execution streams prior to CUDA graph capture."""
+        """Pre-create any backend execution streams prior to CUDA graph
+        capture."""
         self.impl.warm_streams(device)
 
     def invalidate_packed_cache(self) -> None:
-        """Drop any cached packed projection buffers owned by the backend impl."""
+        """Drop any cached packed projection buffers owned by the backend
+        impl."""
         self.impl.invalidate_packed_cache()
 
     def release_graph_resources(self) -> None:
-        """Release transient execution streams while preserving packed weights."""
+        """Release transient execution streams while preserving packed
+        weights."""
         self.impl.release_graph_resources()
 
     def release_resources(self) -> None:
-        """Release any cached buffers and execution streams owned by the backend impl."""
+        """Release any cached buffers and execution streams owned by the
+        backend impl."""
         self.impl.release_resources()
 
 

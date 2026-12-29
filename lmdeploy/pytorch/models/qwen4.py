@@ -1,7 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Qwen4 image and text model topology built on LMDeploy OpsBackend BuildSpecs."""
+"""Qwen4 image and text model topology built on LMDeploy OpsBackend
+BuildSpecs."""
 
 from collections.abc import Iterable
 from copy import copy
@@ -48,7 +49,8 @@ Qwen4GatedRMSNorm = RMSNormGated
 
 
 class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
-    """Packed Gated DeltaNet delegating compact-state execution to GatedDeltaRuleBuildSpec."""
+    """Packed Gated DeltaNet delegating compact-state execution to
+    GatedDeltaRuleBuildSpec."""
 
     norm_cls = RMSNormGated
 
@@ -79,7 +81,8 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
         return None
 
     def forward(self, hidden_states, past_key_value, meta, *, is_chunk=False):
-        """Apply compact-state GDN via the backend op, or fall back to standard GDN."""
+        """Apply compact-state GDN via the backend op, or fall back to standard
+        GDN."""
         if isinstance(past_key_value, tuple):
             conv_state, recurrent_state = past_key_value[:2]
             compact = self.gated_delta.forward_compact(
@@ -112,14 +115,16 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
 
 
 class Qwen4MoeTopKRouter(Qwen3_5MoeTopKRouter):
-    """Lowest-ID tie-broken softmax top-k router backed by SoftmaxTopKBuildSpec."""
+    """Lowest-ID tie-broken softmax top-k router backed by
+    SoftmaxTopKBuildSpec."""
 
     def __init__(self, config, dtype: torch.dtype | None = None, device: torch.device | None = None):
         super().__init__(config, dtype=dtype, device=device)
         self.softmax_topk = SoftmaxTopK(top_k=self.top_k, renormalize=True, deterministic_tie_break=True)
 
     def forward(self, hidden_states):
-        """Route packed tokens returning ``(scores, topk_weights, topk_ids)``."""
+        """Route packed tokens returning ``(scores, topk_weights,
+        topk_ids)``."""
         logits = F.linear(hidden_states.reshape(-1, self.hidden_dim), self.weight)
         return self.softmax_topk.forward_logits(logits)
 
@@ -128,7 +133,8 @@ class Qwen4MoeTopKRouter(Qwen3_5MoeTopKRouter):
 
 
 class Qwen4SharedMLP(nn.Module):
-    """Shared expert MLP opting its BF16 down_proj into Qwen4's small-M fast path."""
+    """Shared expert MLP opting its BF16 down_proj into Qwen4's small-M fast
+    path."""
 
     def __init__(self,
                  config,
@@ -170,7 +176,8 @@ class Qwen4SharedMLP(nn.Module):
 
 
 class Qwen4SparseMoeBlock(Qwen3_5MoeSparseMoeBlock):
-    """Routed + sigmoid-gated shared MoE block delegating backend combine/fusion to BuildSpecs."""
+    """Routed + sigmoid-gated shared MoE block delegating backend
+    combine/fusion to BuildSpecs."""
 
     router_cls = Qwen4MoeTopKRouter
 
@@ -283,7 +290,8 @@ class Qwen4SparseMoeBlock(Qwen3_5MoeSparseMoeBlock):
 
 
 class Qwen4DecoderLayer(nn.Module):
-    """Apply PLE, hybrid attention, and routed MoE updates to the four residual streams."""
+    """Apply PLE, hybrid attention, and routed MoE updates to the four residual
+    streams."""
 
     def __init__(self, config, layer_idx: int, dtype: torch.dtype, device: torch.device,
                  prefix: str, ple_embedding_dtype: torch.dtype | None):
@@ -315,7 +323,8 @@ class Qwen4DecoderLayer(nn.Module):
                 attn_metadata: Any, *, normalized: torch.Tensor | None = None,
                 next_hc: Qwen4GatedResidual | None = None, fuse_hc: bool = False
                 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
-        """Mix streams for each sublayer and inject its output back into the residual."""
+        """Mix streams for each sublayer and inject its output back into the
+        residual."""
         if self.ple is not None:
             residual = self.ple(residual, input_ids, context)
             normalized = None
@@ -376,7 +385,8 @@ class Qwen4TextModel(nn.Module):
                 attn_metadata: Any,
                 inputs_embeds: torch.Tensor | None = None,
                 mrope_position_ids: torch.Tensor | None = None):
-        """Expand the embeddings into residual streams and collapse them with the final mixer."""
+        """Expand the embeddings into residual streams and collapse them with
+        the final mixer."""
         hidden_states = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
         if mrope_position_ids is not None:
             position_ids = mrope_position_ids.unsqueeze(1)
@@ -425,7 +435,8 @@ class Qwen4TextModel(nn.Module):
 
 
 class _WeightTarget(NamedTuple):
-    """Map a checkpoint key to its parameter and optional projection or expert shard."""
+    """Map a checkpoint key to its parameter and optional projection or expert
+    shard."""
     parameter: str
     shard_id: str | int | None = None
     expert_id: int | None = None
@@ -525,7 +536,8 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
     }
 
     def _prepack_backend_weights(self):
-        """Pre-allocate or refresh SM90 packed buffers (including empty_init=True before KV sizing)."""
+        """Pre-allocate or refresh SM90 packed buffers (including
+        empty_init=True before KV sizing)."""
         for layer in self.model.layers:
             layer.attn_hyper_connection.process_weights_after_loading()
             layer.mlp_hyper_connection.process_weights_after_loading()
@@ -545,7 +557,8 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         self.model.hyper_connection_mixer.release_resources()
 
     def load_lora_weights(self, weights: Iterable[tuple[str, torch.Tensor]], adapter_id: int):
-        """Normalize Qwen4 language_model LoRA keys and refresh packed raw-weight caches."""
+        """Normalize Qwen4 language_model LoRA keys and refresh packed raw-
+        weight caches."""
         from lmdeploy.pytorch.adapter.adapter import load_lora_weights as _load_lora_weights
 
         def _normalize(items):
@@ -574,7 +587,8 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
 
     @classmethod
     def update_quant_config(cls, quant_config: QuantizationConfig | None):
-        """Apply blocked FP8 GEMMs only to routed experts in the official FP8 checkpoint."""
+        """Apply blocked FP8 GEMMs only to routed experts in the official FP8
+        checkpoint."""
         if quant_config is not None and quant_config.quant_method == 'fp8':
             return replace(quant_config, fp8_quant_scope='moe_only', ignored_layers=[])
         return quant_config
@@ -584,7 +598,8 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         return self.model.embed_tokens
 
     def get_input_processor(self):
-        """Return the PyTorch image input processor when the tower is enabled."""
+        """Return the PyTorch image input processor when the tower is
+        enabled."""
         return self.input_processor
 
     def get_decode_warmup_variants(self, batch_size: int | None = None) -> tuple[dict, ...]:
@@ -595,11 +610,13 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
                                                                                          self.qsa_budget)))
 
     def _supports_padded_decode_cudagraph(self) -> bool:
-        """Enable 1..64 default buckets and padded decode graphs on CUDA unless deterministic."""
+        """Enable 1..64 default buckets and padded decode graphs on CUDA unless
+        deterministic."""
         return self.lm_head.weight.is_cuda and not self._enable_deterministic
 
     def get_cudagraph_exact_batch_sizes(self, cache_config) -> list[int]:
-        """Allow larger exact shapes only when the engine config selects them."""
+        """Allow larger exact shapes only when the engine config selects
+        them."""
         sizes = cache_config.cudagraph_capture_batch_sizes
         max_cap = (
             self._max_decode_graph_batch_size
@@ -618,7 +635,8 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
 
     def _resolve_decode_graph_batch_size(self, batch_size: int, cache_config,
                                          qsa_warmup_len: int | None) -> int | None:
-        """Return the exact or smallest padded decode bucket covering ``batch_size``."""
+        """Return the exact or smallest padded decode bucket covering
+        ``batch_size``."""
         sizes = self.get_cudagraph_exact_batch_sizes(cache_config)
         if not self._supports_padded_decode_cudagraph():
             return batch_size if batch_size in sizes else None
@@ -655,7 +673,8 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
             layer.mlp.warm_streams(device)
 
     def support_cuda_graph(self, input_ids, qsa_warmup_len=None, inputs_embeds=None, **kwargs):
-        """Capture single-token decode with exact or padded batches and bounded QSA geometry."""
+        """Capture single-token decode with exact or padded batches and bounded
+        QSA geometry."""
         context = self.ctx_mgr.current_context()
         if (inputs_embeds is not None or not context.is_decoding or context.dp_meta is not None
                 or context.enable_microbatch or context.max_q_seqlen != 1 or enable_decode_torch_compile):
@@ -677,7 +696,8 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         return eligible
 
     def reset_cudagraph(self):
-        """Clear cached graph rejections and release transient streams/scratch while preserving packed weights on CUDA."""
+        """Clear graph rejections and transient scratch; keep packed CUDA
+        weights."""
         self._rejected_graph_keys.clear()
         if not self.lm_head.weight.is_cuda:
             self._release_backend_resources()
@@ -816,7 +836,8 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
                     mrope_position_ids=context.mrope_position_ids)
 
     def _weight_targets(self):
-        """Expand fused LMDeploy parameters into the keys expected in the checkpoint stream."""
+        """Expand fused LMDeploy parameters into the keys expected in the
+        checkpoint stream."""
         targets = {}
         for name, _ in self.named_parameters():
             if '.ple.' in name or '.lora_adapters.' in name:

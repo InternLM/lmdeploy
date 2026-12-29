@@ -126,17 +126,20 @@ class OpsBackend(ABC):
 
     @classmethod
     def supports_native_chunk_gdn(cls) -> bool:
-        """Whether the backend provides native packed Gated DeltaNet prefill."""
+        """Whether the backend provides native packed Gated DeltaNet
+        prefill."""
         return False
 
     @classmethod
     def supports_gdn_periodic_checkpoints(cls) -> bool:
-        """Whether native Gated DeltaNet prefill supports periodic interior checkpoints."""
+        """Whether native Gated DeltaNet prefill supports periodic interior
+        checkpoints."""
         return False
 
     @classmethod
     def has_cudagraph_headroom(cls, device: torch.device, extra_bytes: int = 0) -> tuple[bool, int]:
-        """Check device memory headroom prior to admitting a new graph capture."""
+        """Check device memory headroom prior to admitting a new graph
+        capture."""
         return True, 0
 
     @classmethod
@@ -170,5 +173,6 @@ class OpsBackend(ABC):
         past_key_values,
         mrope_position_ids: torch.Tensor | None,
     ) -> dict | None:
-        """Optionally stage compact decode graph buffers in a fused backend launch."""
+        """Optionally stage compact decode graph buffers in a fused backend
+        launch."""
         return None

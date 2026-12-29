@@ -154,7 +154,8 @@ class QSAAttention(nn.Module):
         self.impl.register_step_metadata(self)
 
     def process_weights_after_loading(self) -> None:
-        """Notify the backend implementation to refresh any packed weight buffers."""
+        """Notify the backend implementation to refresh any packed weight
+        buffers."""
         self.impl.update_weights(
             self.q_proj.weight,
             self.k_proj.weight,
@@ -163,7 +164,8 @@ class QSAAttention(nn.Module):
         )
 
     def release_graph_resources(self) -> None:
-        """Release transient QSA scratch storage while preserving packed weights."""
+        """Release transient QSA scratch storage while preserving packed
+        weights."""
         self.impl.release_graph_resources()
 
     def release_resources(self) -> None:

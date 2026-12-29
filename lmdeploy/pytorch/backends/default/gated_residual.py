@@ -48,7 +48,8 @@ class DefaultGatedResidualImpl(GatedResidualImpl):
         up_fn=None,
         inject_fn=None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Return a normalized block input and optional per-stream injection logits."""
+        """Return a normalized block input and optional per-stream injection
+        logits."""
         if normalized is None:
             normalized = self._grouped_gemma_rmsnorm(hyper_input, hc_norm_weight)
         lowrank = down_fn(normalized) if down_fn is not None else F.linear(normalized, down_weight)
@@ -110,7 +111,8 @@ class DefaultGatedResidualImpl(GatedResidualImpl):
         gate: torch.Tensor,
         injection: torch.Tensor,
     ) -> torch.Tensor:
-        """Reduce routed MoE outputs, combine shared expert in FP32, and apply HC writeback."""
+        """Reduce routed MoE outputs, combine shared expert in FP32, and apply
+        HC writeback."""
         block_output = self._moe_block_output(hyper_input, down, shared, gate)
         return self.combine(hyper_input, block_output, injection)
 
@@ -125,7 +127,8 @@ class DefaultGatedResidualImpl(GatedResidualImpl):
         next_eps: float,
         next_tiled_norm: bool | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Combine MoE outputs with HC writeback without fused next-layer normalization."""
+        """Combine MoE outputs with HC writeback without fused next-layer
+        normalization."""
         block_output = self._moe_block_output(hyper_input, down, shared, gate)
         return self.combine_and_normalize(
             hyper_input,

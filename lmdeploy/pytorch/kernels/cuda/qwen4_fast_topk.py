@@ -1042,7 +1042,8 @@ void run_split(torch::Tensor scores, torch::Tensor visible, torch::Tensor positi
     ext_name = 'lmdeploy_qwen4_fast_topk_v2d'
     build_root = os.environ.get('TORCH_EXTENSIONS_DIR')
     if not build_root:
-        base = os.environ.get('TILELANG_CACHE_DIR') or os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache/lmdeploy')
+        base = (os.environ.get('TILELANG_CACHE_DIR') or os.environ.get('XDG_CACHE_HOME')
+                or os.path.expanduser('~/.cache/lmdeploy'))
         build_root = os.path.join(base, 'torch_extensions')
     major, minor = torch.cuda.get_device_capability() if torch.cuda.is_available() else (9, 0)
     cu_tag = (torch.version.cuda or 'nocuda').replace('.', '_')
@@ -1063,7 +1064,8 @@ _SPLIT_SCRATCH: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Te
 
 
 def clear_qsa_scratch() -> None:
-    """Release cached split-topk scratch buffers (e.g., on sleep or graph reset)."""
+    """Release cached split-topk scratch buffers (e.g., on sleep or graph
+    reset)."""
     _SPLIT_SCRATCH.clear()
 
 
@@ -1131,7 +1133,8 @@ def qsa_fast_topk_supported(scores: torch.Tensor, topk: int) -> bool:
 
 
 def qsa_fast_topk(scores: torch.Tensor, visible: torch.Tensor, topk: int = _TOPK) -> torch.Tensor:
-    """Return sorted ascending top-k group indices [rows, 512] matching deterministic=True."""
+    """Return sorted ascending top-k group indices [rows, 512] matching
+    deterministic=True."""
     if not qsa_fast_topk_supported(scores, topk):
         raise ValueError('Unsupported input for qsa_fast_topk.')
     rows, score_width = scores.shape
@@ -1159,7 +1162,8 @@ def qsa_fast_topk_and_expand(
     ratio: int = 4,
     width: int = 2051,
 ) -> torch.Tensor:
-    """Fused deterministic top-k selection and expansion into FlashInfer's [rows, width+1] layout."""
+    """Fused deterministic top-k selection and expansion into FlashInfer's
+    [rows, width+1] layout."""
     if not qsa_fast_topk_supported(scores, topk) or ratio != 4:
         raise ValueError('Unsupported input for qsa_fast_topk_and_expand.')
     rows, score_width = scores.shape

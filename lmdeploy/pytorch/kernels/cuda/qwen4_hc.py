@@ -437,7 +437,8 @@ def try_moe_hc_combine_sm90(
     gate: torch.Tensor,
     injection: torch.Tensor,
 ) -> torch.Tensor | None:
-    """Fuse routed MoE route sum, shared expert combine, and HC residual writeback."""
+    """Fuse routed MoE route sum, shared expert combine, and HC residual
+    writeback."""
     strides = _resolve_moe_hc_combine_strides(residual, down, shared, gate, injection)
     if strides is None:
         return None
@@ -488,7 +489,8 @@ def try_moe_hc_combine_norm_sm90(
     weight: torch.Tensor,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Fuse routed MoE route sum, shared combine, HC writeback, and next HC RMSNorm."""
+    """Fuse routed MoE route sum, shared combine, HC writeback, and next HC
+    RMSNorm."""
     if (weight.shape != (8192, ) or weight.dtype != torch.bfloat16 or not weight.is_contiguous()
             or weight.device != residual.device):
         return None

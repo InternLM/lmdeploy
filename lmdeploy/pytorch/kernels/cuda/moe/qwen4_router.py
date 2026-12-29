@@ -91,7 +91,8 @@ def qwen4_topk_softmax(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
 
 
 def qwen4_topk_softmax_ids32(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return FP32 normalized weights and int32 expert IDs without materializing scores."""
+    """Return FP32 normalized weights and int32 expert IDs without
+    materializing scores."""
     rows = logits.shape[0]
     weights = logits.new_empty((rows, 8), dtype=torch.float32)
     ids = logits.new_empty((rows, 8), dtype=torch.int32)

@@ -208,7 +208,8 @@ def test_p1_6_has_active_checkpoints_and_prefill_planner():
     assert meta.has_active_checkpoints is False
     assert meta.needs_interior_checkpoint is False
 
-    meta_active = SSMPrefillMetadata.from_lengths([128, 256], [0, 0], checkpoint_ids=[3, -1], checkpoint_offsets=[128, 0])
+    meta_active = SSMPrefillMetadata.from_lengths(
+        [128, 256], [0, 0], checkpoint_ids=[3, -1], checkpoint_offsets=[128, 0])
     assert meta_active.has_active_checkpoints is True
     assert meta_active.needs_interior_checkpoint is False
 
@@ -319,7 +320,7 @@ def test_p1_3_cleanup_guided_sessions_handles_none_and_early_return():
 
 def test_p2_11_arspec_fixture_with_real_model_config_shape():
     """P2-11: ARSpec stop/resume works cleanly with valid specdecode_config.model_config."""
-    from lmdeploy.pytorch.messages import MessageStatus, SamplingParam, UpdateTokenMode
+    from lmdeploy.pytorch.messages import SamplingParam, UpdateTokenMode
 
     cache = CacheConfig(
         max_batches=1,
@@ -344,7 +345,8 @@ def test_p2_11_arspec_fixture_with_real_model_config_shape():
     engine.req_manager = engine._bind_request_manager()
 
     resp = Response(ResponseType.INTERNAL_ENGINE_ERROR, 0, asyncio.Event())
-    engine.req_manager.process_request(RequestType.ADD_SESSION, [Request(RequestType.ADD_SESSION, 0, dict(session_id=0), resp)])
+    engine.req_manager.process_request(
+        RequestType.ADD_SESSION, [Request(RequestType.ADD_SESSION, 0, dict(session_id=0), resp)])
     assert resp.type == ResponseType.SUCCESS
 
     seq = scheduler.sessions[0].add_sequence(torch.tensor([1, 2, 3, 4]), sampling_param=SamplingParam(max_new_tokens=4))
@@ -358,9 +360,11 @@ def test_p2_11_arspec_fixture_with_real_model_config_shape():
 
 
 def test_p1_4_qwen4_parallel_tool_results_align_images_and_no_triton_ar_strategy():
-    """Verify out-of-order Qwen4 tool results align media order and ARStrategyFactory imports without Triton."""
+    """Verify out-of-order Qwen4 tool results align media order and
+    ARStrategyFactory imports without Triton."""
     import subprocess
     import sys
+
     from lmdeploy.model import HFChatTemplate
 
     tpl = HFChatTemplate.__new__(HFChatTemplate)
@@ -377,8 +381,16 @@ def test_p1_4_qwen4_parallel_tool_results_align_images_and_no_triton_ar_strategy
                 {'id': 'call_B', 'type': 'function', 'function': {'name': 'tool_b'}},
             ],
         },
-        {'role': 'tool', 'tool_call_id': 'call_B', 'content': [{'type': 'text', 'text': 'res_B'}, {'type': 'image', 'image': img_b}]},
-        {'role': 'tool', 'tool_call_id': 'call_A', 'content': [{'type': 'text', 'text': 'res_A'}, {'type': 'image', 'image': img_a}]},
+        {
+            'role': 'tool',
+            'tool_call_id': 'call_B',
+            'content': [{'type': 'text', 'text': 'res_B'}, {'type': 'image', 'image': img_b}],
+        },
+        {
+            'role': 'tool',
+            'tool_call_id': 'call_A',
+            'content': [{'type': 'text', 'text': 'res_A'}, {'type': 'image', 'image': img_a}],
+        },
     ]
     reordered = tpl.prepare_multimodal_messages(msgs)
     assert [m['tool_call_id'] for m in reordered[2:]] == ['call_A', 'call_B']
@@ -391,16 +403,18 @@ def test_p1_4_qwen4_parallel_tool_results_align_images_and_no_triton_ar_strategy
     # RunningLeon Inline 0 regression: ARStrategyFactory works when Triton is absent.
     code = (
         "import sys; sys.modules['triton'] = None; "
-        "from lmdeploy.pytorch.strategies.ar import ARStrategyFactory; "
-        "ARStrategyFactory(None).build_model_agent_strategy()"
+        'from lmdeploy.pytorch.strategies.ar import ARStrategyFactory; '
+        'ARStrategyFactory(None).build_model_agent_strategy()'
     )
     res = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
 
 
 def test_p1_a_and_p1_b_multimodal_explicit_chat_template_ordering():
-    """Verify Qwen4 explicit Jinja override preserves input image order while non-Qwen4 keeps prepare_multimodal_messages."""
+    """Verify Qwen4 Jinja override keeps input order while non-Qwen4 calls
+    prepare_multimodal_messages."""
     import asyncio
+
     from lmdeploy.model import HFChatTemplate
     from lmdeploy.serve.processors.multimodal import MultimodalProcessor
     from lmdeploy.vl.model.qwen4 import Qwen4VisionModel
@@ -494,7 +508,8 @@ def test_p1_a_and_p1_b_multimodal_explicit_chat_template_ordering():
     q4_vlm.preprocess(raw_msgs, input_prompt=[99, 10, 99])
     assert captured_images == [img_b, img_a]
 
-    # 3. P1-B: Non-Qwen4 model (e.g. GLM-5.3-Flash) with explicit chat_template override STILL runs prepare_multimodal_messages.
+    # 3. P1-B: Non-Qwen4 model (e.g. GLM-5.3-Flash) with explicit
+    # chat_template override still runs prepare_multimodal_messages.
     class _FakeGLMTemplate:
         uses_qwen4_encoder = False
 

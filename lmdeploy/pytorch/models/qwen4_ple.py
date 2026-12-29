@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Thin Qwen4 PLE model re-exports delegating to ``lmdeploy.pytorch.nn.ple``."""
+"""Thin Qwen4 PLE model re-exports delegating to
+``lmdeploy.pytorch.nn.ple``."""
 
 from lmdeploy.pytorch.nn.ple import PLE as Qwen4PLE
 from lmdeploy.pytorch.nn.ple import (

@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Thin Qwen4 sparse attention model re-exports delegating to ``lmdeploy.pytorch.nn.qsa``."""
+"""Thin Qwen4 sparse attention model re-exports delegating to
+``lmdeploy.pytorch.nn.qsa``."""
 
 from lmdeploy.pytorch.backends.qsa import (
     DefaultQSAAttentionMetaBuilder,

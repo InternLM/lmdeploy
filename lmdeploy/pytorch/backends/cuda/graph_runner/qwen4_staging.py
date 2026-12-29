@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""CUDA graph buffer padding, compact decode staging, and HBM headroom helpers."""
+"""CUDA graph buffer padding, compact decode staging, and HBM headroom
+helpers."""
 
 from copy import copy
 
@@ -37,7 +38,8 @@ def _pad_decode_graph_buffers_kernel(
 
 
 def pad_cuda_decode_graph_buffers(input_buffers: dict[str, torch.Tensor], real_batch: int, max_batches: int) -> None:
-    """Zero padded decode row lengths and clamp cumulative offsets in one launch."""
+    """Zero padded decode row lengths and clamp cumulative offsets in one
+    launch."""
     input_ids = input_buffers['input_ids']
     qkv_lens = input_buffers['qkv_lens']
     cu_seqlens = input_buffers['cu_seqlens']
@@ -63,7 +65,8 @@ def pad_cuda_decode_graph_buffers(input_buffers: dict[str, torch.Tensor], real_b
 
 
 def has_cuda_cudagraph_headroom(device: torch.device, extra_bytes: int = 0) -> tuple[bool, int]:
-    """Return ``(ok, free_bytes)`` checking 10% total HBM reserve plus ``extra_bytes``."""
+    """Return ``(ok, free_bytes)`` checking 10% total HBM reserve plus
+    ``extra_bytes``."""
     free, total = torch.cuda.mem_get_info(device)
     return free >= total // 10 + extra_bytes, free
 
@@ -79,7 +82,8 @@ def stage_cuda_compact_decode_cudagraph(
     past_key_values,
     mrope_position_ids: torch.Tensor | None,
 ) -> dict | None:
-    """Stage compact decode inputs and QSA coordinates in one fused CUDA launch when eligible."""
+    """Stage compact decode inputs and QSA coordinates in one fused CUDA launch
+    when eligible."""
     compact = context.ssm_state_meta
     step_plan = graph_meta.step_meta_plan
     step_buffers = graph_meta.step_meta_buffers

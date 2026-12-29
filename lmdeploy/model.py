@@ -834,7 +834,8 @@ class HFChatTemplate(BaseChatTemplate):
 
     @staticmethod
     def reorder_qwen4_tool_messages(messages: list[dict]) -> list[dict]:
-        """Match Qwen4ChatEncoder._reorder_tool_results without deep-copying media objects."""
+        """Match Qwen4ChatEncoder._reorder_tool_results without deep-copying
+        media objects."""
         out: list[dict] = []
         id_index: dict[str, tuple[int, Any]] = {}
         i, n = 0, len(messages)
@@ -890,7 +891,8 @@ class HFChatTemplate(BaseChatTemplate):
         return out
 
     def prepare_multimodal_messages(self, messages: list[dict]) -> list[dict]:
-        """Match GLM-5.3-Flash and Qwen4 tool rendering order before collecting media.
+        """Match GLM-5.3-Flash and Qwen4 tool rendering order before collecting
+        media.
 
         Both templates reorder an unambiguous, contiguous tool-result run to match the preceding assistant's tool-call
         order so prompt rendering and media collection agree. Other templates keep their original message order.

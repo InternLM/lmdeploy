@@ -89,7 +89,8 @@ class CudaGatedResidualImpl(DefaultGatedResidualImpl):
 
     @torch.no_grad()
     def _refresh_packed(self, down_weight: torch.Tensor, inject_weight: torch.Tensor) -> torch.Tensor:
-        """Populate an internal ``[272, 8192]`` buffer without aliasing parameter storage."""
+        """Populate an internal ``[272, 8192]`` buffer without aliasing
+        parameter storage."""
         packed = self._packed_down_inject
         if (packed is not None and packed.device == down_weight.device
                 and packed.dtype == down_weight.dtype and packed.shape == (272, 8192)):
@@ -104,14 +105,16 @@ class CudaGatedResidualImpl(DefaultGatedResidualImpl):
 
     @torch.no_grad()
     def update_weights(self, down_weight: torch.Tensor, inject_weight: torch.Tensor | None) -> None:
-        """Refresh the internal SM90 packed down+inject buffer after weight loading or reload."""
+        """Refresh the internal SM90 packed down+inject buffer after weight
+        loading or reload."""
         if not self._can_pack(down_weight, inject_weight):
             self.release_resources()
             return
         self._refresh_packed(down_weight, inject_weight)
 
     def release_resources(self) -> None:
-        """Drop the internal packed buffer (e.g., on sleep or device change)."""
+        """Drop the internal packed buffer (e.g., on sleep or device
+        change)."""
         self._packed_down_inject = None
         self._packed_key = None
 
@@ -135,7 +138,8 @@ class CudaGatedResidualImpl(DefaultGatedResidualImpl):
         global_is_decoding: bool,
         is_dummy: bool,
     ) -> tuple[bool, bool]:
-        """Return ``(use_fused_hc, short_decode)`` for SM90 BF16 8192-channel residual loops."""
+        """Return ``(use_fused_hc, short_decode)`` for SM90 BF16 8192-channel
+        residual loops."""
         if (residual.is_cuda and residual.dtype == torch.bfloat16 and residual.size(-1) == 8192
                 and not torch.is_grad_enabled() and _is_sm90(residual.device)):
             short_decode = 0 < num_tokens <= 64 and global_is_decoding
@@ -157,7 +161,8 @@ class CudaGatedResidualImpl(DefaultGatedResidualImpl):
         up_fn=None,
         inject_fn=None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Return a normalized block input and optional per-stream injection logits."""
+        """Return a normalized block input and optional per-stream injection
+        logits."""
         if (down_fn is not None or up_fn is not None or inject_fn is not None
                 or not (_use_triton(hyper_input) and hyper_input.size(-1) == hc_norm_weight.numel()
                         and hc_norm_weight.device == hyper_input.device and hc_norm_weight.is_contiguous())):
@@ -275,7 +280,8 @@ class CudaGatedResidualImpl(DefaultGatedResidualImpl):
         gate: torch.Tensor,
         injection: torch.Tensor,
     ) -> torch.Tensor:
-        """Fuse MoE route reduction, shared combine, and HC combine on SM90 when eligible."""
+        """Fuse MoE route reduction, shared combine, and HC combine on SM90
+        when eligible."""
         if (self.use_combine and injection is not None
                 and (self.hc_count, self.hidden_size) == (4, 2048)
                 and not torch.is_grad_enabled() and _is_sm90(hyper_input.device)):
@@ -302,7 +308,8 @@ class CudaGatedResidualImpl(DefaultGatedResidualImpl):
         next_eps: float,
         next_tiled_norm: bool | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Fuse MoE route reduction, shared combine, HC combine, and next HC RMSNorm on SM90."""
+        """Fuse MoE route reduction, shared combine, HC combine, and next HC
+        RMSNorm on SM90."""
         if (self.use_combine and injection is not None
                 and next_norm_weight is not None and next_tiled_norm is True
                 and (self.hc_count, self.hidden_size) == (4, 2048)

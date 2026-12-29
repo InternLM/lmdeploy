@@ -25,7 +25,8 @@ class SoftmaxTopKImpl(ABC):
         raise NotImplementedError
 
     def forward_logits(self, logits: torch.Tensor):
-        """Compute FP32 softmax scores and route to ``(scores, topk_weights, topk_ids)``."""
+        """Compute FP32 softmax scores and route to ``(scores, topk_weights,
+        topk_ids)``."""
         scores = torch.softmax(logits, dim=-1, dtype=torch.float32)
         weights, ids = self.route_scores(scores)
         return scores, weights, ids
@@ -281,7 +282,8 @@ class FusedMoEBlockedF8BuildSpec(BuildSpec[FusedMoEBlockedF8Impl]):
 
 
 class SharedMoECombineImpl(ABC):
-    """Shared-expert combine with optional backend-fused routing and side-stream overlap."""
+    """Shared-expert combine with optional backend-fused routing and side-
+    stream overlap."""
 
     @abstractmethod
     def combine(self, routed: torch.Tensor, shared: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
@@ -289,7 +291,8 @@ class SharedMoECombineImpl(ABC):
         raise NotImplementedError
 
     def combine_routes(self, down: torch.Tensor, shared: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-        """Reduce unreduced route outputs and combine with sigmoid-gated shared output in FP32."""
+        """Reduce unreduced route outputs and combine with sigmoid-gated shared
+        output in FP32."""
         routed = down.float().sum(dim=1).to(down.dtype)
         return self.combine(routed, shared, gate)
 
@@ -311,7 +314,8 @@ class SharedMoECombineImpl(ABC):
         shared_gate_weight: torch.Tensor | None = None,
         shared_down_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
-        """Run fused/side-stream routed+shared execution returning ``(down, shared, gate)``, or ``None``."""
+        """Run fused/side-stream routed+shared execution returning ``(down,
+        shared, gate)``, or ``None``."""
         return None
 
     def forward(
@@ -367,25 +371,31 @@ class SharedMoECombineImpl(ABC):
         *,
         enable_pack: bool = True,
     ) -> None:
-        """Pre-allocate or refresh optional packed projection buffers after weight loading."""
+        """Pre-allocate or refresh optional packed projection buffers after
+        weight loading."""
 
     def warm_streams(self, device: torch.device) -> None:
-        """Pre-create any backend execution streams prior to CUDA graph capture."""
+        """Pre-create any backend execution streams prior to CUDA graph
+        capture."""
 
     def invalidate_packed_cache(self) -> None:
-        """Drop any cached packed projection buffers owned by this implementation."""
+        """Drop any cached packed projection buffers owned by this
+        implementation."""
 
     def release_graph_resources(self) -> None:
-        """Release transient execution streams while preserving packed weights."""
+        """Release transient execution streams while preserving packed
+        weights."""
 
     def release_resources(self) -> None:
-        """Release any cached buffers and execution streams owned by this implementation."""
+        """Release any cached buffers and execution streams owned by this
+        implementation."""
         self.invalidate_packed_cache()
 
 
 @dataclass(frozen=True)
 class SharedMoECombineBuildSpec(BuildSpec[SharedMoECombineImpl]):
-    """Immutable requirements for constructing a shared-expert MoE combine operator."""
+    """Immutable requirements for constructing a shared-expert MoE combine
+    operator."""
 
     num_experts: int
     top_k: int

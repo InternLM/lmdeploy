@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Pure-PyTorch reference implementations for Gated DeltaNet metadata, causal conv1d, and recurrence."""
+"""Pure-PyTorch reference implementations for Gated DeltaNet metadata, causal
+conv1d, and recurrence."""
 
 from collections.abc import Callable
 from typing import Any
@@ -54,7 +55,8 @@ class DefaultCompactGatedDeltaMeta(GatedDeltaMeta):
 
 
 class DefaultGatedDeltaMetaImpl(GatedDeltaMetaImpl):
-    """Pure-PyTorch metadata builder for standard and indexed gated-delta ops."""
+    """Pure-PyTorch metadata builder for standard and indexed gated-delta
+    ops."""
 
     def __init__(self, indexed_state: bool = False, use_kda: bool = False) -> None:
         self.indexed_state = indexed_state
@@ -360,7 +362,8 @@ def _run_sequence_recurrence(
     use_qk_l2norm_in_kernel: bool,
     checkpoint_step: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """Run FP32 gated-delta recurrence on one sequence ``[T, H, D]`` with state ``[H, V, K]``."""
+    """Run FP32 gated-delta recurrence on one sequence ``[T, H, D]`` with state
+    ``[H, V, K]``."""
     seq_len, num_heads, head_k = q.shape
     head_v = v.shape[-1]
     q_f32 = q.float()
@@ -392,7 +395,8 @@ def _run_sequence_recurrence(
 
 
 class DefaultGatedDeltaRuleImpl(GatedDeltaRuleImpl):
-    """Pure-PyTorch reference implementation of Gated Delta Rule (CPU & CUDA)."""
+    """Pure-PyTorch reference implementation of Gated Delta Rule (CPU &
+    CUDA)."""
 
     def __init__(self, indexed_state: bool = False):
         self.indexed_state = indexed_state

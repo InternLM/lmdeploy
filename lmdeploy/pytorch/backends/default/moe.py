@@ -59,7 +59,8 @@ class DefaultSoftmaxTopKImpl(SoftmaxTopKImpl):
         return topk_weights, topk_ids
 
     def forward_logits(self, logits: torch.Tensor):
-        """Compute FP32 softmax scores and route to ``(scores, topk_weights, topk_ids)``."""
+        """Compute FP32 softmax scores and route to ``(scores, topk_weights,
+        topk_ids)``."""
         scores = torch.softmax(logits, dim=self.dim, dtype=torch.float32)
         topk_weights, topk_ids = self.route_scores(scores)
         return scores, topk_weights, topk_ids
@@ -115,7 +116,8 @@ class DefaultFusedMoEImpl(FusedMoEImpl):
         return _ep_expert_list(self.num_experts, world_size, rank)
 
     def load_gate_up(self, param: torch.Tensor, loaded_weight: torch.Tensor):
-        """Load fused gate/up weights, applying 32-row up/gate interleave when configured."""
+        """Load fused gate/up weights, applying 32-row up/gate interleave when
+        configured."""
         if self.gate_up_layout != 'interleaved_up_gate_32' or param.shape[1] % 64 != 0:
             from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader
 
@@ -234,7 +236,8 @@ class DefaultFusedMoEBlockedF8Impl(FusedMoEBlockedF8Impl):
         expert_list: list[int] = None,
         act_func: Callable = None,
     ):
-        """Dequantize touched experts in FP32 and evaluate routed MoE in pure PyTorch."""
+        """Dequantize touched experts in FP32 and evaluate routed MoE in pure
+        PyTorch."""
         orig_shape = hidden_states.shape
         x = hidden_states.reshape(-1, orig_shape[-1])
         tokens = x.size(0)

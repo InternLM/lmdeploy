@@ -1,4 +1,5 @@
-"""Unit and SM90 parity tests for Qwen4 H200 optimization invariants and Opus P0/P1 hardening."""
+"""Unit and SM90 parity tests for Qwen4 H200 optimization invariants and Opus
+P0/P1 hardening."""
 
 from types import SimpleNamespace
 
@@ -6,7 +7,6 @@ import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
-from torch import nn
 
 from lmdeploy.pytorch.backends.cuda.graph_runner.qwen4_staging import (
     _pad_decode_graph_buffers_kernel,
@@ -28,9 +28,9 @@ _SM90_SKIP = pytest.mark.skipif(not _IS_SM90, reason='Requires SM90 GPU')
 
 def _has_flashinfer_qsa() -> bool:
     try:
-        from packaging.version import Version
         import flashinfer
         from flashinfer import sparse
+        from packaging.version import Version
 
         return Version(flashinfer.__version__) >= Version('0.7.6') and hasattr(sparse, 'qsa_sparse_paged_attention')
     except Exception:
@@ -866,7 +866,8 @@ def test_fill_qwen4_decode_graph_inputs_fast_vs_slow_parity_and_aux_guard(monkey
 @_SM90_SKIP
 @torch.inference_mode()
 def test_qwen4_fast_topk_overflow_radix_multi_bin_barrier():
-    """Verify overflow radix fallback chooses exact lowest-ID cutoff without cross-warp rank races."""
+    """Verify overflow radix fallback chooses exact lowest-ID cutoff without
+    cross-warp rank races."""
     device = 'cuda'
     # Place 1200 ties (> kMaxTies=1024) in a single coarse 10-bit histogram bin across 3 distinct values:
     # 600 x 1.0, 300 x 1.001953125, 300 x 1.00390625 -> exact top-512 selects all 300 of 1.00390625

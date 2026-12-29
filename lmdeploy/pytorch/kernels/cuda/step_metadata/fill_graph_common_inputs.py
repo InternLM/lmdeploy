@@ -395,7 +395,8 @@ def fill_qwen4_decode_graph_inputs(
     ratio: int,
     pad_query_len: int,
 ) -> None:
-    """Fuse common graph input copy, compact state ID staging, padding, and QSA decode coordinates into one launch."""
+    """Fuse common graph input copy, compact state ID staging, padding, and QSA
+    decode coordinates into one launch."""
     num_tokens = input_ids.size(-1)
     batch_size, num_blocks = block_offsets.size()
     max_tokens = graph_input_ids.size(-1)

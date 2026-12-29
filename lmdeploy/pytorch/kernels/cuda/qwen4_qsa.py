@@ -571,7 +571,8 @@ def fused_qsa_prepare(
     idx_k_norm_w: torch.Tensor | None = None,
     idx_k_eps: float = 1e-6,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """Fused Q/gate/K/V/index-Q (and single-token decode index-K) norm, RoPE, E4M3 quant, and NVFP4 KV store."""
+    """Fused Q/gate/K/V/index-Q (and single-token decode index-K) norm, RoPE,
+    E4M3 quant, and NVFP4 KV store."""
     tokens = proj.size(0)
     q_out = torch.empty((tokens, 16, 256), dtype=torch.bfloat16, device=proj.device)
     gate_out = torch.empty((tokens, 16, 256), dtype=torch.bfloat16, device=proj.device)

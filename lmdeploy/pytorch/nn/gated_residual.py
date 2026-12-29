@@ -125,12 +125,14 @@ class GatedResidual(nn.Module):
         self.impl.tiled_norm = value
 
     def process_weights_after_loading(self) -> None:
-        """Prepare backend-owned packed layouts after checkpoint loading or reload."""
+        """Prepare backend-owned packed layouts after checkpoint loading or
+        reload."""
         inject_weight = self.block_inject_weight.weight if self.block_inject_weight is not None else None
         self.impl.update_weights(self.input_mix_weight_down.weight, inject_weight)
 
     def release_resources(self) -> None:
-        """Release backend-owned ephemeral buffers (e.g., on sleep or reset)."""
+        """Release backend-owned ephemeral buffers (e.g., on sleep or
+        reset)."""
         self.impl.release_resources()
 
     def set_medium_small_m(self, enabled: bool) -> bool:
@@ -145,7 +147,8 @@ class GatedResidual(nn.Module):
         global_is_decoding: bool,
         is_dummy: bool,
     ) -> tuple[bool, bool]:
-        """Return ``(use_fused_hc, short_decode)`` for the decoder layer loop."""
+        """Return ``(use_fused_hc, short_decode)`` for the decoder layer
+        loop."""
         return self.impl.supports_fused_layer_loop(residual, num_tokens, is_decoding, global_is_decoding, is_dummy)
 
     def mix(
@@ -155,7 +158,8 @@ class GatedResidual(nn.Module):
         normalized: torch.Tensor | None = None,
         medium_small_m: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Return a normalized block input and optional per-stream injection logits."""
+        """Return a normalized block input and optional per-stream injection
+        logits."""
         inject_weight = self.block_inject_weight.weight if self.block_inject_weight is not None else None
         has_lora = any(
             m is not None and bool(getattr(m, 'lora_adapters', None))
@@ -210,7 +214,8 @@ class GatedResidual(nn.Module):
         gate: torch.Tensor,
         injection: torch.Tensor,
     ) -> torch.Tensor:
-        """Fuse MoE route reduction, shared combine, and HC combine when eligible."""
+        """Fuse MoE route reduction, shared combine, and HC combine when
+        eligible."""
         return self.impl.combine_moe(hyper_input, down, shared, gate, injection)
 
     def combine_moe_and_normalize(
@@ -222,7 +227,8 @@ class GatedResidual(nn.Module):
         injection: torch.Tensor,
         next_hc: 'GatedResidual | None',
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Fuse MoE route reduction, shared combine, HC combine, and next HC RMSNorm."""
+        """Fuse MoE route reduction, shared combine, HC combine, and next HC
+        RMSNorm."""
         if next_hc is None:
             return self.combine_moe(hyper_input, down, shared, gate, injection), None
         return self.impl.combine_moe_and_normalize(

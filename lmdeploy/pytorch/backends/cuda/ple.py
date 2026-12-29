@@ -59,7 +59,8 @@ class CudaPLEImpl(DefaultPLEImpl):
         return self._side_stream, self._side_stream2
 
     def warm_streams(self, device: torch.device) -> None:
-        """Initialize instance-scoped side streams ahead of CUDA graph capture."""
+        """Initialize instance-scoped side streams ahead of CUDA graph
+        capture."""
         device = torch.device(device)
         if device.type == 'cuda' and torch.version.cuda is not None:
             self._ensure_streams(device)
@@ -214,7 +215,8 @@ class CudaPLEImpl(DefaultPLEImpl):
         norm_conv_weight: torch.Tensor,
         conv_weight: torch.Tensor,
     ) -> torch.Tensor:
-        """Add the PLE update to ``[..., hc_count * hidden_size]`` activations on CUDA."""
+        """Add the PLE update to ``[..., hc_count * hidden_size]`` activations
+        on CUDA."""
         if not hidden_states.is_cuda or torch.version.cuda is None:
             return super().forward(
                 hidden_states,

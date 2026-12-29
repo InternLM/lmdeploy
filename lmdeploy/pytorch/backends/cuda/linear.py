@@ -8,7 +8,8 @@ from ..default.linear import DefaultLinearImpl
 
 
 class CudaLinearImpl(DefaultLinearImpl):
-    """CUDA unquantized linear implementation with SM90 small-M BF16 fast path."""
+    """CUDA unquantized linear implementation with SM90 small-M BF16 fast
+    path."""
 
     def forward(self,
                 x: torch.Tensor,

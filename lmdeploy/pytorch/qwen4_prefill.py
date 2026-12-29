@@ -19,21 +19,22 @@ def qwen4_prefill_tokens(context=None):
 
 
 def hopper_chunk_gdn():
-    """Return truthy capability when the active backend supports native packed GDN prefill."""
+    """Return truthy capability when the active backend supports native packed
+    GDN prefill."""
     return get_backend().supports_native_chunk_gdn() or None
 
 
 def _supports_periodic_checkpoints():
-    """Check whether the active backend supports periodic interior GDN checkpoints."""
+    """Check whether the active backend supports periodic interior GDN
+    checkpoints."""
     return hopper_chunk_gdn() is True and get_backend().supports_gdn_periodic_checkpoints()
 
 
 def plan_qwen4_prefill_checkpoints(lengths, histories, steps, *, is_chunk, prefill_tokens=LONG_PREFILL_TOKENS):
     """Plan native periodic checkpoint exports without changing packed prefill.
 
-    The native scan exports every N tokens using at most one FP32 scratch row
-    per input row in the batch. When a common period exceeds that budget, keep
-    the largest compatible subset within budget rather than dropping all rows.
+    The native scan exports every N tokens using at most one FP32 scratch row per input row in the batch. When a common
+    period exceeds that budget, keep the largest compatible subset within budget rather than dropping all rows.
     """
     if is_chunk or sum(lengths) not in prefill_tokens:
         return steps, {}
@@ -99,7 +100,8 @@ def plan_qwen4_prefill_dispatch(lengths, histories, steps, *, is_chunk, indexed_
 
 
 def is_qwen4_long_prefill(tokens: int) -> bool:
-    """Select bounded prefill backed by the compact state plan (including chunks)."""
+    """Select bounded prefill backed by the compact state plan (including
+    chunks)."""
     if tokens <= 0:
         return False
     manager = get_step_ctx_manager()

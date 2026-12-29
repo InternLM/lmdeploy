@@ -30,7 +30,8 @@ def ple_layer_indices(config) -> list[int]:
 
 
 def ple_conv_history_size(config) -> int:
-    """Return the number of past tokens spanned by the dilated PLE convolution."""
+    """Return the number of past tokens spanned by the dilated PLE
+    convolution."""
     return (config.ple_conv_kernel_size - 1) * config.ngram_size
 
 
@@ -59,7 +60,8 @@ class PLEImpl(ABC):
         self.release_resources()
 
     def release_resources(self) -> None:
-        """Release backend-owned ephemeral resources (streams, scratch buffers)."""
+        """Release backend-owned ephemeral resources (streams, scratch
+        buffers)."""
 
     @abstractmethod
     def forward(
@@ -81,7 +83,8 @@ class PLEImpl(ABC):
         norm_conv_weight: torch.Tensor,
         conv_weight: torch.Tensor,
     ) -> torch.Tensor:
-        """Add the PLE update to ``[..., hc_count * hidden_size]`` activations."""
+        """Add the PLE update to ``[..., hc_count * hidden_size]``
+        activations."""
         raise NotImplementedError
 
 

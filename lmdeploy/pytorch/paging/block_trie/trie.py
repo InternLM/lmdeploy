@@ -684,7 +684,8 @@ class BlockTrie:
                 self._kv_evicted_blocks += reclaimed
                 child = None
 
-            if not self._exact_kv and child is not None and (preserve_blocks or (keep_private and end > seq.num_history_ids)):
+            if (not self._exact_kv and child is not None
+                    and (preserve_blocks or (keep_private and end > seq.num_history_ids))):
                 # An async Store save can still read the trie page. Keep
                 # prefill writes private and leave prefetched decode tables
                 # intact, but index the canonical path for future matches.

@@ -100,7 +100,8 @@ def qsa_graph_warmup_lengths(ratio: int, budget: int) -> tuple[int, ...]:
 
 
 def qsa_long_decode_upper(cache_config, max_position_embeddings: int | None = None) -> int | None:
-    """Return the upper KV bound for long-KV decode CUDA graphs when enabled."""
+    """Return the upper KV bound for long-KV decode CUDA graphs when
+    enabled."""
     session_len = getattr(cache_config, 'max_session_len', None)
     if session_len is not None:
         upper = min(session_len, _LONG_KV_BUCKETS[-1])
@@ -310,11 +311,13 @@ class QSAAttentionImpl(ABC):
         v_weight: torch.Tensor,
         idx_qk_weight: torch.Tensor,
     ) -> None:
-        """Refresh optional backend-side packed weight buffers after loading."""
+        """Refresh optional backend-side packed weight buffers after
+        loading."""
         pass
 
     def release_graph_resources(self) -> None:
-        """Release transient graph/scratch buffers while keeping packed weights."""
+        """Release transient graph/scratch buffers while keeping packed
+        weights."""
         pass
 
     def release_resources(self) -> None:

@@ -24,7 +24,8 @@ class CudaRMSNormGatedImpl(DefaultRMSNormGatedImpl):
                 residual: torch.Tensor | None = None,
                 prenorm: bool = False,
                 residual_in_fp32: bool = False):
-        """Normalize and gate, dispatching single-launch Triton for sigmoid D=128."""
+        """Normalize and gate, dispatching single-launch Triton for sigmoid
+        D=128."""
         if (self.activation == 'sigmoid' and x.is_cuda and torch.version.cuda is not None
                 and not torch.is_grad_enabled() and self.hidden_size == 128 and weight is not None
                 and residual is None and not prenorm and not residual_in_fp32):
@@ -46,7 +47,8 @@ class CudaRMSNormGatedImpl(DefaultRMSNormGatedImpl):
 
 
 class TritonRMSNormImpl(DefaultRMSNormImpl):
-    """Triton RMS norm implementation supporting standard and grouped Qwen4 variants."""
+    """Triton RMS norm implementation supporting standard and grouped Qwen4
+    variants."""
 
     def __init__(
         self,
