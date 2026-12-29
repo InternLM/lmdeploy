@@ -2299,7 +2299,346 @@ class V41InputProcessor(BaseModelInputProcessor):
         return PreprocessInputResult(input_ids=input_ids, input_multimodals={'image': image_inputs})
 
 
-class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
+def _plain_head_dtype(head: nn.Module) -> torch.dtype | None:
+    """Only an ordinary floating-point head accepts a weight-dtype activation
+    cast."""
+    dtype = getattr(getattr(head, 'weight', None), 'dtype', None)
+    if dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return None
+    scales = ('weight_scale_inv', 'weight_scale', 'scale', 'input_scale')
+    if any(getattr(head, attr, None) is not None for attr in scales):
+        return None
+    return dtype
+
+
+class V41CheckpointMixin:
+    """Common projection, expert and grouped-output loading for target and
+    draft."""
+
+    _checkpoint_label = 'DeepSeek-V4.1'
+
+    def graph_capture_signature(self) -> tuple | None:
+        """Describe unregistered graph inputs shared by the target and draft
+        loaders."""
+        # Shared draft aliases bypass Module registration. Their weights and buffers
+        # are already covered by the target, but sync can change the bindings.
+        aliases = tuple(id(getattr(self, key, None)) for key in ('_shared_embed', '_shared_head'))
+        tensors = []
+        for path, module in self.named_modules():
+            impl = getattr(module, 'impl', None)
+            runner = getattr(impl, 'runner', None)
+            prefill = getattr(runner, 'prefill_runner', None)
+            store = getattr(module, 'store', None)
+            gather = getattr(module, '_logits_gather_workspace', None)
+            # Includes HC views, grouped wo_a packs, block-32 dequant/GEMV caches,
+            # MoE residuals/locks, symmetric workspaces and Engram CPU/UVA aliases.
+            owners = (module, impl, getattr(impl, '_humming', None), store,
+                      getattr(store, '_peer_handle', None), runner,
+                      getattr(runner, 'workspace', None),
+                      getattr(prefill, 'workspace', None), getattr(gather, '_state', None),
+                      getattr(module, '_mxfp8_impl', None), getattr(module, 'router_impl', None))
+            for index, owner in enumerate(owners):
+                for name, value in getattr(owner, '__dict__', {}).items():
+                    if isinstance(value, torch.Tensor):
+                        if value.is_meta:
+                            return None
+                        tensors.append((path, index, name, value.data_ptr(), value.shape,
+                                        value.stride(), value.dtype, value.device))
+        return aliases, tuple(tensors)
+
+    def _clear_online_fp8_pairs(self):
+        """Reset per-transaction duplicate and FP8 weight/scale pairing
+        trackers."""
+        self._online_projection_keys = set()
+        self._online_fp8_weight_keys: set[str] = set()
+        self._online_fp8_scale_keys: set[str] = set()
+
+    def _mark_online_write(self):
+        """Record that at least one live parameter or table write has
+        occurred."""
+        if self._in_online_weight_update:
+            self._wrote_weights_in_update = True
+            self._weights_materialized = False
+            self._online_write_generation = getattr(self, '_online_write_generation', 0) + 1
+
+    def _claim_field(self, key, kind='projection'):
+        """Reject duplicate logical fields within a single online weight
+        update."""
+        if not self._in_online_weight_update:
+            return
+        keys = getattr(self, '_online_projection_keys', None)
+        if keys is None:
+            keys = set()
+            self._online_projection_keys = keys
+        if key in keys:
+            raise ValueError(f'Duplicate {self._checkpoint_label} {kind} field in weight update: {key}')
+        keys.add(key)
+
+    def validate_weight_update(self):
+        """Check logical checkpoint pairs before updating derived buffers."""
+        if self._load_buffers:
+            raise RuntimeError(f'Unpaired wo_a weight/scale buffers remaining: {sorted(self._load_buffers)}.')
+        fp8_weights = getattr(self, '_online_fp8_weight_keys', set())
+        fp8_scales = getattr(self, '_online_fp8_scale_keys', set())
+        if self._in_online_weight_update and fp8_weights != fp8_scales:
+            missing_scales = sorted(fp8_weights - fp8_scales)
+            missing_weights = sorted(fp8_scales - fp8_weights)
+            raise RuntimeError(f'Unpaired {self._checkpoint_label} FP8 projections: missing scales {missing_scales}, '
+                               f'missing weights {missing_weights}.')
+
+    def _validate_destination(self, name, param, weight, shard_id):
+        """Resolve the global checkpoint shape, including TP and vocabulary
+        padding."""
+        loader = getattr(param, 'weight_loader', None)
+        module = getattr(loader, '__self__', None)
+        if hasattr(module, 'out_names_map') and shard_id not in module.out_names_map:
+            raise ValueError(f'Expected a logical projection shard for {name}')
+        if hasattr(module, 'validate_checkpoint_shape'):
+            module.validate_checkpoint_shape(param, weight, shard_id)
+            return
+        shape = tuple(param.shape)
+        if shard_id is not None:
+            index = module.out_names_map[shard_id]
+            shape = (module.split_section[index], *shape[1:])
+            world, rank = module.get_tp_world_rank()
+            if weight.shape == shape and weight.chunk(world, 0)[rank].size(0) != module.all_out_features[index]:
+                raise ValueError(f'Invalid local shard shape for {name}')
+        elif hasattr(module, 'vocab_size_padded'):
+            shape = (module.vocab_size, *shape[1:])
+        elif hasattr(module, 'checkpoint_shape'):
+            shape = module.checkpoint_shape[:param.ndim]
+        elif name.endswith('.attn.attn_sink'):
+            shape = (self.args.n_heads,)
+        if weight.shape != shape:
+            raise ValueError(f'Shape mismatch for {name}: expected {shape}, got {tuple(weight.shape)}')
+
+    def _load_checkpoint_tensor(self, raw_name, mapped, weight, params, *, context_stage=None):
+        """Validate all destinations of one logical field before the first
+        write."""
+        if mapped.endswith('.weight_scale_inv') or '\n' in mapped or '\r' in mapped:
+            raise ValueError(f'Unexpected {self._checkpoint_label} checkpoint weight: {raw_name}')
+        if '.attn.wo_a.' in mapped:
+            self._load_wo_a(mapped, weight, params, raw_name=raw_name)
+            return
+        expert = _map_v41_expert_param_name(mapped)
+        if expert is not None:
+            param_name, eid, shard = expert
+            if param_name not in params:
+                raise ValueError(f'Unexpected expert weight: {raw_name}')
+            lid = int(mapped.split('.')[1])
+            experts = self.layers[lid].ffn.experts
+            scale = param_name.endswith('.scale')
+            experts.validate_checkpoint_shard(weight, eid, shard, is_scale=scale)
+            self._claim_field((lid, eid, shard, scale), 'routed expert')
+            if experts.owns_expert(eid):
+                self._mark_online_write()
+                if self._in_online_weight_update and hasattr(self, '_online_update_touched_moe_layers'):
+                    self._online_update_touched_moe_layers.add(lid)
+                load_weight(params[param_name], weight, expert_id=eid, shard_id=shard)
+            return
+        if '.ffn.experts.' in mapped:
+            raise ValueError(f'Unexpected expert weight: {raw_name}')
+
+        is_scale = mapped.endswith('.scale')
+        dest = mapped[:-6] + '.weight_scale_inv' if is_scale else mapped
+        shard = None
+        mappings = _STACKED_SHARED_EXPERT_MAPPING if '.ffn.shared_experts.' in dest else _STACKED_ATTN_MAPPING
+        for merged, field, index in mappings:
+            if field in dest:
+                dest, shard = dest.replace(field, merged), index
+                break
+        if dest not in params:
+            raise ValueError(f'Unexpected {self._checkpoint_label} projection parameter {dest!r} for {raw_name}')
+        param = params[dest]
+        targets = [(param, shard)]
+        if context_stage is not None:
+            ctx_name = 'context_wkv_proj.' + dest.rsplit('.', 1)[1]
+            ctx_param = params.get(ctx_name)
+            if ctx_param is None or ctx_param.dtype != param.dtype:
+                raise ValueError(f'Mismatched auxiliary context_wkv_proj dtype for {raw_name}')
+            targets.append((ctx_param, context_stage))
+
+        if self._in_online_weight_update:
+            for target, index in targets:
+                self._validate_destination(raw_name, target, weight, index)
+            prefix = raw_name.rsplit('.', 1)[0]
+            fp8 = (torch.float8_e4m3fn, torch.float8_e5m2)
+            if is_scale:
+                e8m0_dtype = getattr(torch, 'float8_e8m0fnu', None)
+                allowed_scale_dtypes = {param.dtype}
+                if e8m0_dtype is not None:
+                    allowed_scale_dtypes.add(e8m0_dtype)
+                if any(
+                    getattr(getattr(getattr(t, 'weight_loader', None), '__self__', None), 'scale_fmt', None) == 'ue8m0'
+                    for t, _ in targets
+                ):
+                    allowed_scale_dtypes.add(torch.uint8)
+                if weight.dtype not in allowed_scale_dtypes:
+                    raise ValueError(f'Unsupported scale dtype {weight.dtype} for {raw_name}')
+                if params[dest[:-len('weight_scale_inv')] + 'weight'].dtype not in fp8:
+                    raise ValueError(f'Unexpected scale for {raw_name}')
+                self._online_fp8_scale_keys.add(prefix)
+            elif param.dtype in fp8 and weight.dtype == param.dtype:
+                self._online_fp8_weight_keys.add(prefix)
+            elif weight.dtype != param.dtype and not (
+                    weight.dtype in _DENSE_FLOAT_DTYPES and param.dtype in (*fp8, *_DENSE_FLOAT_DTYPES)):
+                raise ValueError(f'Unsupported {self._checkpoint_label} projection weight dtype {weight.dtype} '
+                                 f'for {raw_name} (expected {param.dtype})')
+            self._claim_field(raw_name)
+            self._mark_online_write()
+        for target, index in targets:
+            if index is None:
+                load_weight(target, weight)
+            else:
+                load_weight(target, weight, shard_id=index)
+        self._maybe_mark_auto_quantized_scale(raw_name, weight, param)
+
+    def _record_checkpoint_field(self, raw_name: str, mapped: str):
+        """Only publish paired wo_a fields after writing the grouped
+        parameter."""
+        if '.attn.wo_a.' in mapped and self._is_quantized():
+            if mapped in self._load_buffers:
+                return
+            prefix = raw_name.rsplit('.', 1)[0]
+            self._loaded_checkpoint_keys.update((prefix + '.weight', prefix + '.scale'))
+        else:
+            self._loaded_checkpoint_keys.add(raw_name)
+        self._auto_quantized_scale_keys.discard(raw_name)
+
+    def _maybe_mark_auto_quantized_scale(self, name: str, weight: torch.Tensor, param: nn.Parameter) -> None:
+        """Track synthesized ``.scale`` keys for BF16 auto-quant and invalidate
+        them if overwritten by raw FP8."""
+        if not self._is_quantized() or not name.endswith('.weight') or weight.device.type == 'meta':
+            return
+        if param.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2):
+            return
+        scale_name = name[:-7] + '.scale'
+        if weight.dtype in _DENSE_FLOAT_DTYPES:
+            self._loaded_checkpoint_keys.add(scale_name)
+            self._auto_quantized_scale_keys.add(scale_name)
+        elif weight.dtype in (torch.float8_e4m3fn, torch.float8_e5m2) and scale_name in self._auto_quantized_scale_keys:
+            self._auto_quantized_scale_keys.discard(scale_name)
+            self._loaded_checkpoint_keys.discard(scale_name)
+
+    def _load_wo_a(self, name: str, weight: torch.Tensor, params_dict: dict[str, nn.Parameter],
+                   *, raw_name=None) -> None:
+        """Load and shard grouped wo_a attention output projection weights."""
+        raw_name = raw_name or name
+        o_groups = self.args.o_groups
+        self._claim_field(raw_name, 'wo_a')
+        if self._in_online_weight_update:
+            prefix, field = name.rsplit('.', 1)
+            param = params_dict.get(prefix + '.weight')
+            if param is None or field not in ('weight', 'scale'):
+                raise ValueError(f'Unexpected wo_a parameter: {raw_name}')
+            expected = (o_groups * param.size(2), param.size(1))
+            attn = self.layers[int(name.split('.')[1])].attn
+            if field == 'scale':
+                if not self._is_quantized() or weight.dtype not in (torch.float32, torch.float8_e8m0fnu, torch.uint8):
+                    raise ValueError(f'Unsupported wo_a scale dtype {weight.dtype} for {raw_name}')
+                block = attn.wq_a_wkv.block_size
+                expected = tuple(n // block for n in expected)
+            elif weight.dtype not in _DENSE_FLOAT_DTYPES:
+                native = getattr(attn.wq_a_wkv, 'fp8_dtype', torch.float8_e4m3fn)
+                if not self._is_quantized() or weight.dtype != native:
+                    raise ValueError(f'Unsupported wo_a weight dtype {weight.dtype} for {raw_name}')
+            if weight.shape != expected:
+                raise ValueError(f'Shape mismatch for {raw_name}: expected {expected}, got {tuple(weight.shape)}')
+
+        direct_dense = (
+            not self._is_quantized()
+            or (
+                name.endswith('.weight')
+                and weight.dtype in _DENSE_FLOAT_DTYPES
+                and weight.device.type != 'meta'
+                and weight.ndim == 2
+            )
+        )
+        if direct_dense:
+            if not name.endswith('.weight') or name not in params_dict:
+                raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+            param = params_dict[name]
+            expected_shape = (o_groups * param.size(2), param.size(1))
+            if weight.device.type != 'meta' and tuple(weight.shape) != expected_shape:
+                raise ValueError(
+                    f'Invalid dense wo_a weight shape for {name}: '
+                    f'expected {expected_shape}, got {tuple(weight.shape)}.'
+                )
+            if self._is_quantized():
+                scale_name = name[:-7] + '.scale'
+                if scale_name in self._load_buffers:
+                    raise ValueError(
+                        f'Conflicting dense wo_a weight {name} received after pending scale {scale_name}.'
+                    )
+                synthetic_scale = raw_name[:-7] + '.scale'
+                self._loaded_checkpoint_keys.add(synthetic_scale)
+                self._auto_quantized_scale_keys.add(synthetic_scale)
+            grouped = weight.view(o_groups, param.size(2), param.size(1)).transpose(-1, -2)
+            self._mark_online_write()
+            load_weight(param, grouped)
+            layer_match = _LAYER_PREFIX_RE.match(name)
+            if layer_match is not None:
+                wo_a_mod = self.layers[int(layer_match.group(1))].attn.wo_a
+                if isinstance(wo_a_mod, V41GroupedWoA) and param is wo_a_mod.weight:
+                    wo_a_mod.clear_canonical_fp8()
+            return
+
+        if name.endswith('.weight'):
+            if weight.device.type != 'meta' and weight.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2):
+                raise ValueError(f'Unsupported quantized wo_a weight dtype {weight.dtype} for {name}.')
+            weight_name = name
+            scale_name = name[:-7] + '.scale'
+        elif name.endswith('.scale'):
+            scale_name = name
+            weight_name = name[:-6] + '.weight'
+        else:
+            raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+
+        if weight_name not in params_dict:
+            raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+
+        partner_name = scale_name if name == weight_name else weight_name
+        if partner_name not in self._load_buffers:
+            # Clone so a cross-bucket slice never pins an entire FlattenedTensorBucket.
+            self._load_buffers[name] = weight.clone()
+            return
+        partner = self._load_buffers.pop(partner_name)
+        w_tensor, s_tensor = (weight, partner) if name == weight_name else (partner, weight)
+        world_size, rank = get_tp_world_rank('attn')
+        dequantized = _dequantize_wo_a_shard(w_tensor, s_tensor, world_size=world_size, rank=rank)
+        local_groups = o_groups // world_size
+        grouped = dequantized.view(local_groups, -1, dequantized.size(-1)).transpose(-1, -2)
+        if grouped.shape != params_dict[weight_name].shape:
+            raise ValueError(f'Invalid wo_a output shape for {name}: {tuple(grouped.shape)}')
+        self._mark_online_write()
+        if world_size == 1:
+            load_weight(params_dict[weight_name], grouped)
+        else:
+            params_dict[weight_name].data.copy_(grouped)
+        self._auto_quantized_scale_keys.discard(raw_name.rsplit('.', 1)[0] + '.scale')
+        layer_match = _LAYER_PREFIX_RE.match(weight_name)
+        if layer_match is not None and w_tensor.device.type != 'meta':
+            wo_a_mod = self.layers[int(layer_match.group(1))].attn.wo_a
+            if (
+                isinstance(wo_a_mod, V41GroupedWoA)
+                and params_dict[weight_name] is wo_a_mod.weight
+                and local_groups == wo_a_mod.batch
+            ):
+                if w_tensor.dtype == torch.float8_e4m3fn:
+                    block_m = w_tensor.size(0) // s_tensor.size(0)
+                    block_n = w_tensor.size(1) // s_tensor.size(1)
+                    if world_size > 1:
+                        w_shard = w_tensor.chunk(world_size, dim=0)[rank].contiguous()
+                        s_shard = s_tensor.chunk(world_size, dim=0)[rank].contiguous()
+                    else:
+                        w_shard = w_tensor
+                        s_shard = s_tensor
+                    wo_a_mod.set_canonical_fp8(w_shard, s_shard, block_size=(block_m, block_n))
+                else:
+                    wo_a_mod.clear_canonical_fp8()
+
+
+class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, CudaGraphMixin):
     """DeepSeek-V4.1-Flash causal language model."""
 
     prefer_pageable_cpu_offload: bool = True
@@ -2481,9 +2820,17 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         self._loaded_checkpoint_keys: set[str] = set()
         self._auto_quantized_scale_keys: set[str] = set()
         self._loaded_external_keys: set[str] = set()
+        self._online_engram_touched_layers: set[int] = set()
+        self._online_engram_invalidated_layers: set[int] = set()
+        self._online_engram_keys: set[str] = set()
         self._has_completed_initial_load: bool = False
         self._weights_materialized: bool = False
         self._initial_load_completed_this_update: bool = False
+        self._wrote_weights_in_update = False
+        self._online_write_generation = 0
+        self._pre_update_materialized = False
+        self._clear_online_fp8_pairs()
+        self._requires_full_reload = False
         self._in_online_weight_update: bool = False
         self._online_update_touched_moe_layers: set[int] = set()
         self._last_update_touched_moe_layers: set[int] = set()
@@ -2493,7 +2840,6 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         self._online_update_aborted = False
         self._online_update_tx_id = 0
         self._committed_online_tx_id = 0
-        self._online_weights_mutated: bool = False
         self._decoder_swa_valid_floor: torch.Tensor | None = None
         self._has_any_skipped_decoder_swa = False
         self._external_weights_ctx: dict[str, Any] | None = None
@@ -2730,14 +3076,27 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 shapes.append((1, q_len))
         return tuple(shapes)
 
+    @property
+    def _online_weights_mutated(self):
+        """Alias for whether any tensor was written in the active online
+        update."""
+        return self._wrote_weights_in_update
+
+    @_online_weights_mutated.setter
+    def _online_weights_mutated(self, value):
+        self._wrote_weights_in_update = value
+
     def begin_weight_update(self) -> None:
         """Enter online weight-update mode (idempotent across buckets until
         finalized)."""
         if not self._in_online_weight_update:
             self._in_online_weight_update = True
+            self._pre_update_materialized = self._weights_materialized
+            self._clear_online_fp8_pairs()
+            getattr(self, '_online_engram_keys', set()).clear()
+            getattr(self, '_online_engram_touched_layers', set()).clear()
+            self._wrote_weights_in_update = False
             self._uncommitted_online_update = True
-            self._online_weights_mutated = False
-            self._weights_materialized = False
             self._online_update_tx_id = getattr(self, '_committed_online_tx_id', 0) + 1
             self._online_capabilities_synced = False
             if not self._online_update_aborted:
@@ -2755,46 +3114,48 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 self._auto_quantized_scale_keys.clear()
 
     def commit_weight_update(self) -> None:
-        """Mark the most recent finalized online weight update as globally
-        committed."""
+        """A global commit makes the current manifest authoritative."""
         self._committed_online_tx_id = getattr(self, '_committed_online_tx_id', 0) + 1
         self._online_update_tx_id = self._committed_online_tx_id
         self._in_online_weight_update = False
         self._last_update_touched_moe_layers.clear()
         getattr(self, '_last_update_touched_engram_layers', set()).clear()
         self._uncommitted_online_update = False
-        self._online_weights_mutated = False
+        touched_engram = getattr(self, '_online_engram_touched_layers', None)
+        if touched_engram is not None:
+            getattr(self, '_online_engram_invalidated_layers', set()).difference_update(touched_engram)
+            touched_engram.clear()
+        getattr(self, '_online_engram_keys', set()).clear()
+        self._wrote_weights_in_update = False
+        self._initial_load_completed_this_update = False
 
-    def abort_weight_update(self) -> None:
-        """Discard in-flight online weight-update state after a mid-bucket,
-        finalize, or vote failure."""
+    def abort_weight_update(self, *, force: bool | None = None) -> None:
+        """Preserve an untouched model on validation errors, invalidate in-
+        place writes."""
         committed_tx = getattr(self, '_committed_online_tx_id', None)
         if committed_tx is not None:
             self._online_update_tx_id = committed_tx
-        has_dirty_experts = any(
-            self._expert_update_pending(layer.ffn.experts)
-            or layer.ffn.experts.gate_up._has_dirty
-            or layer.ffn.experts.down._has_dirty
-            for layer in self.layers
-        )
+        self._clear_online_fp8_pairs()
+        self._load_buffers.clear()
         online_engram = getattr(self, '_online_update_touched_engram_layers', None)
         last_engram = getattr(self, '_last_update_touched_engram_layers', None)
-        has_touched_engram = bool(online_engram) or bool(last_engram)
-        if (not self._in_online_weight_update and not self._uncommitted_online_update
-                and not self._online_update_aborted and not has_dirty_experts
-                and not self._online_weights_mutated and not has_touched_engram):
-            self._load_buffers.clear()
+        if force is not True and not self._uncommitted_online_update and not self._in_online_weight_update:
             return
-        self._online_update_aborted = True
-        self._weights_materialized = False
-        self._in_online_weight_update = False
         self._uncommitted_online_update = False
+        if force is False and not self._wrote_weights_in_update and not self._initial_load_completed_this_update:
+            self._in_online_weight_update = False
+            self._weights_materialized = getattr(self, '_pre_update_materialized', self._weights_materialized)
+            return
         self._clear_replay_tail_graphs()
-        self._load_buffers.clear()
-        if self._initial_load_completed_this_update or self._online_weights_mutated:
+        self._in_online_weight_update = False
+        self._weights_materialized = False
+        self._online_update_aborted = True
+        self._invalidate_online_engram()
+        if force or self._wrote_weights_in_update or self._initial_load_completed_this_update:
+            self._requires_full_reload = True
+            self._wrote_weights_in_update = False
             self._has_completed_initial_load = False
             self._initial_load_completed_this_update = False
-        self._online_weights_mutated = False
         if not self._has_completed_initial_load:
             self._loaded_checkpoint_keys.clear()
             self._auto_quantized_scale_keys.clear()
@@ -2815,6 +3176,24 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             online_engram.clear()
         if last_engram is not None:
             last_engram.clear()
+
+    def _invalidate_online_engram(self):
+        """Record online-mutated Engram layers that require a fresh full pair
+        before serving."""
+        touched = getattr(self, '_online_engram_touched_layers', None)
+        if not touched:
+            getattr(self, '_online_engram_keys', set()).clear()
+            return
+        invalidated = getattr(self, '_online_engram_invalidated_layers', None)
+        if invalidated is None:
+            invalidated = set()
+            self._online_engram_invalidated_layers = invalidated
+        invalidated.update(touched)
+        for lid in touched:
+            self.layers[lid].engram.store.invalidate_online_pair()
+            self._loaded_external_keys.difference_update(V41Engram.embed_tensor_names(lid))
+        touched.clear()
+        getattr(self, '_online_engram_keys', set()).clear()
 
     def _record_dirty_experts(self):
         """Track MoE layers modified during an active online weight update."""
@@ -2875,8 +3254,8 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         logits."""
         self._assert_weights_ready_for_inference()
         hidden_states = self.norm(hidden_states)
-        head_dtype = self.head.weight.dtype
-        if hidden_states.dtype != head_dtype:
+        head_dtype = _plain_head_dtype(self.head)
+        if head_dtype is not None and hidden_states.dtype != head_dtype:
             hidden_states = hidden_states.to(dtype=head_dtype)
         return self.head(hidden_states)
 
@@ -3999,7 +4378,9 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         self._refresh_l0_hc_presum()
         pending_initial_check = bool(self._loaded_checkpoint_keys) and not self._has_completed_initial_load
         if (
-            not self._in_online_weight_update and not self._online_update_aborted
+            not self._in_online_weight_update
+            and not self._online_update_aborted
+            and not getattr(self, '_requires_full_reload', False)
             and not self._load_buffers
             and not pending_initial_check
             and (len(self.layers) == 0 or self.layers[0].hc_attn_fn.device.type != 'meta')
@@ -4012,8 +4393,8 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         if level >= 1:
             self._l0_hc_attn_fn_sum = self._l0_hc_attn_fn_sum_hilo = None
             self._reset_decoder_floors()
-            if self._in_online_weight_update or self._load_buffers:
-                self.abort_weight_update()
+        if level >= 1 and (self._in_online_weight_update or self._load_buffers):
+            self.abort_weight_update(force=False)
         if level >= 2:
             self._reset_online_update()
             if any(p.device.type == 'meta' for p in self.parameters()):
@@ -6020,9 +6401,10 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         runai_uri: str | None = None,
         device: torch.device | str | None = None,
         runai_config: dict | None = None,
+        only_layers: set[int] | None = None,
     ) -> None:
-        """Pass-2 loader for huge Engram embedding tables excluded from Pass-1
-        streaming."""
+        """Load paired external tables, optionally restricting Pass-2 to
+        selected layers."""
         if model_path:
             self.config._model_path = model_path
         if self.engram_layout is None:
@@ -6054,7 +6436,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 peer_group = get_local_host_gpu_group()
                 peer_cpu_group = get_local_host_cpu_group()
         for layer in self.layers:
-            if layer.engram is None:
+            if layer.engram is None or (only_layers is not None and layer.layer_id not in only_layers):
                 continue
             store = layer.engram.store
             weight_name, scale_name = V41Engram.embed_tensor_names(layer.layer_id)
@@ -6079,8 +6461,12 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                 raise RuntimeError(f'Failed to load external Engram weights for layer {layer.layer_id}.')
             self._loaded_external_keys.add(weight_name)
             self._loaded_external_keys.add(scale_name)
+            getattr(self, '_online_engram_invalidated_layers', set()).discard(layer.layer_id)
 
-        missing_external = self._engram_embed_names - self._loaded_external_keys
+        expected = self._engram_embed_names
+        if only_layers is not None:
+            expected = {name for lid in only_layers for name in V41Engram.embed_tensor_names(lid)}
+        missing_external = expected - self._loaded_external_keys
         if missing_external:
             raise RuntimeError(f'Missing external Engram weights: {sorted(missing_external)}.')
 
@@ -6202,8 +6588,14 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         """
         if self.engram_layout is None or len(self.layers) == 0:
             return
-        if not any(layer.engram is not None and not layer.engram.store.is_loaded
-                   and not layer.engram.store._mutated_online for layer in self.layers):
+        invalidated = getattr(self, '_online_engram_invalidated_layers', ())
+        # A missing online table must come from the retrying actor or an
+        # explicit Pass-2 reload. Never mix in the original disk checkpoint.
+        missing = {layer.layer_id for layer in self.layers
+                   if layer.engram is not None and not layer.engram.store.is_loaded
+                   and not layer.engram.store._mutated_online
+                   and layer.layer_id not in invalidated}
+        if not missing:
             return
         if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
             return
@@ -6225,7 +6617,8 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             return
         if self.engram_hasher is None and not _has_tokenizer_json(model_path):
             return
-        self.load_external_weights(model_path, runai_uri=runai_uri, device=dev, runai_config=runai_config)
+        self.load_external_weights(model_path, runai_uri=runai_uri, device=dev, runai_config=runai_config,
+                                   only_layers=missing)
 
     def validate_external_weights_ready(self) -> None:
         """Verify Engram hasher and external embedding stores are loaded before
@@ -6234,10 +6627,14 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             return
         if self.layers[0].hc_attn_fn.device.type == 'meta':
             return
+        invalidated = getattr(self, '_online_engram_invalidated_layers', ())
+        touched = getattr(self, '_online_engram_touched_layers', ())
         missing_layers = [
             layer.layer_id
             for layer in self.layers
-            if layer.engram is not None and not layer.engram.store.is_loaded
+            if layer.engram is not None and (
+                not layer.engram.store.is_loaded
+                or (layer.layer_id in invalidated and layer.layer_id not in touched))
         ]
         if missing_layers:
             raise RuntimeError(
@@ -6253,6 +6650,16 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                     'DeepSeek-V4.1 Engram hasher is not initialized; '
                     'tokenizer.json is required via config._model_path or load_external_weights().'
                 )
+
+    def validate_weight_update(self):
+        """Validate FP8, wo_a, and online Engram pairs before finalizing
+        buffers."""
+        super().validate_weight_update()
+        engram_keys = getattr(self, '_online_engram_keys', set())
+        for lid in getattr(self, '_online_engram_touched_layers', ()):
+            missing = set(V41Engram.embed_tensor_names(lid)) - engram_keys
+            if missing:
+                raise RuntimeError(f'Unpaired online Engram table, missing {sorted(missing)}')
 
     def process_weights_after_loading(self) -> None:
         """Only publish an update after the last child and all dependent hooks
@@ -6274,19 +6681,26 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                     online_engram.clear()
             self._online_update_aborted = False
         except BaseException:
-            self._weights_materialized = False
-            if self._in_online_weight_update:
-                self._online_update_aborted = True
+            if self._in_online_weight_update and not self._wrote_weights_in_update:
+                self.abort_weight_update(force=False)
+            else:
+                self._weights_materialized = False
+                if self._in_online_weight_update:
+                    self._online_update_aborted = True
+                    self._invalidate_online_engram()
+                    self._requires_full_reload = True
+                    self._has_completed_initial_load = False
             raise
         finally:
             self._in_online_weight_update = False
+            self._clear_online_fp8_pairs()
 
     def _finalize_weights(self):
         """Finalize deferred weight buffers such as paired wo_a FP8 scales."""
-        if self._load_buffers:
-            raise RuntimeError(f'Unpaired wo_a weight/scale buffers remaining: {sorted(self._load_buffers)}.')
+        self.validate_weight_update()
         validating_initial = not self._has_completed_initial_load and (
             bool(self._loaded_checkpoint_keys) or self._in_online_weight_update
+            or getattr(self, '_requires_full_reload', False)
         )
         if validating_initial:
             missing = self.get_missing_checkpoint_weights(include_external=False)
@@ -6308,6 +6722,7 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             self._maybe_autoload_engram()
             self.validate_external_weights_ready()
             self._has_completed_initial_load = True
+            self._requires_full_reload = False
             if self._in_online_weight_update:
                 self._initial_load_completed_this_update = True
             self._auto_quantized_scale_keys.clear()
@@ -6332,185 +6747,30 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         if self.engram_layout is not None:
             self._ensure_engram_stream(dev)
 
-    def _maybe_mark_auto_quantized_scale(self, name: str, weight: torch.Tensor, param: nn.Parameter) -> None:
-        """Track synthesized ``.scale`` keys for BF16 auto-quant and invalidate
-        them if overwritten by raw FP8."""
-        if not self._is_quantized() or not name.endswith('.weight') or weight.device.type == 'meta':
-            return
-        if param.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2):
-            return
-        scale_name = name[:-7] + '.scale'
-        if weight.dtype in _DENSE_FLOAT_DTYPES:
-            self._loaded_checkpoint_keys.add(scale_name)
-            self._auto_quantized_scale_keys.add(scale_name)
-        elif weight.dtype in (torch.float8_e4m3fn, torch.float8_e5m2) and scale_name in self._auto_quantized_scale_keys:
-            self._auto_quantized_scale_keys.discard(scale_name)
-            self._loaded_checkpoint_keys.discard(scale_name)
-
-    def _load_wo_a(self, name: str, weight: torch.Tensor, params_dict: dict[str, nn.Parameter]) -> None:
-        """Load and shard grouped wo_a attention output projection weights."""
-        o_groups = self.args.o_groups
-        direct_dense = (
-            not self._is_quantized()
-            or (
-                name.endswith('.weight')
-                and weight.dtype in _DENSE_FLOAT_DTYPES
-                and weight.device.type != 'meta'
-                and weight.ndim == 2
-            )
-        )
-        if direct_dense:
-            if not name.endswith('.weight') or name not in params_dict:
-                raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
-            param = params_dict[name]
-            expected_shape = (o_groups * param.size(2), param.size(1))
-            if weight.device.type != 'meta' and tuple(weight.shape) != expected_shape:
-                raise ValueError(
-                    f'Invalid dense wo_a weight shape for {name}: '
-                    f'expected {expected_shape}, got {tuple(weight.shape)}.'
-                )
-            if self._is_quantized():
-                scale_name = name[:-7] + '.scale'
-                if scale_name in self._load_buffers:
-                    raise ValueError(
-                        f'Conflicting dense wo_a weight {name} received after pending scale {scale_name}.'
-                    )
-                self._loaded_checkpoint_keys.add(scale_name)
-                self._auto_quantized_scale_keys.add(scale_name)
-            grouped = weight.view(o_groups, param.size(2), param.size(1)).transpose(-1, -2)
-            load_weight(param, grouped)
-            layer_match = _LAYER_PREFIX_RE.match(name)
-            if layer_match is not None:
-                wo_a_mod = self.layers[int(layer_match.group(1))].attn.wo_a
-                if isinstance(wo_a_mod, V41GroupedWoA) and param is wo_a_mod.weight:
-                    wo_a_mod.clear_canonical_fp8()
-            return
-
-        if name.endswith('.weight'):
-            if weight.device.type != 'meta' and weight.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2):
-                raise ValueError(f'Unsupported quantized wo_a weight dtype {weight.dtype} for {name}.')
-            weight_name = name
-            scale_name = name[:-7] + '.scale'
-            if scale_name in self._auto_quantized_scale_keys:
-                self._auto_quantized_scale_keys.discard(scale_name)
-                self._loaded_checkpoint_keys.discard(scale_name)
-        elif name.endswith('.scale'):
-            scale_name = name
-            weight_name = name[:-6] + '.weight'
-        else:
-            raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
-
-        if weight_name not in params_dict:
-            raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
-
-        partner_name = scale_name if name == weight_name else weight_name
-        if partner_name not in self._load_buffers:
-            # Clone so a cross-bucket slice never pins an entire FlattenedTensorBucket.
-            self._load_buffers[name] = weight.clone()
-            return
-        partner = self._load_buffers.pop(partner_name)
-        w_tensor, s_tensor = (weight, partner) if name == weight_name else (partner, weight)
-        world_size, rank = get_tp_world_rank('attn')
-        dequantized = _dequantize_wo_a_shard(w_tensor, s_tensor, world_size=world_size, rank=rank)
-        local_groups = o_groups // world_size
-        grouped = dequantized.view(local_groups, -1, dequantized.size(-1)).transpose(-1, -2)
-        if world_size == 1:
-            load_weight(params_dict[weight_name], grouped)
-        else:
-            params_dict[weight_name].data.copy_(grouped)
-        layer_match = _LAYER_PREFIX_RE.match(weight_name)
-        if layer_match is not None and w_tensor.device.type != 'meta':
-            wo_a_mod = self.layers[int(layer_match.group(1))].attn.wo_a
-            if (
-                isinstance(wo_a_mod, V41GroupedWoA)
-                and params_dict[weight_name] is wo_a_mod.weight
-                and local_groups == wo_a_mod.batch
-            ):
-                if w_tensor.dtype == torch.float8_e4m3fn:
-                    block_m = w_tensor.size(0) // s_tensor.size(0)
-                    block_n = w_tensor.size(1) // s_tensor.size(1)
-                    if world_size > 1:
-                        w_shard = w_tensor.chunk(world_size, dim=0)[rank].contiguous()
-                        s_shard = s_tensor.chunk(world_size, dim=0)[rank].contiguous()
-                    else:
-                        w_shard = w_tensor
-                        s_shard = s_tensor
-                    wo_a_mod.set_canonical_fp8(w_shard, s_shard, block_size=(block_m, block_n))
-                else:
-                    wo_a_mod.clear_canonical_fp8()
-
-    def _load_weights_attn(self, name: str, weight: torch.Tensor, params_dict: dict[str, nn.Parameter]) -> None:
-        """Load attention, indexer, and compressor weights for one layer."""
-        if '.wo_a.' in name:
-            self._load_wo_a(name, weight, params_dict)
-            return
-        target_name = name[:-6] + '.weight_scale_inv' if name.endswith('.scale') else name
-        for param_name, shard_name, shard_id in _STACKED_ATTN_MAPPING:
-            if shard_name in target_name:
-                mapped = target_name.replace(shard_name, param_name)
-                if mapped not in params_dict:
-                    raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
-                param = params_dict[mapped]
-                load_weight(param, weight, shard_id=shard_id)
-                self._maybe_mark_auto_quantized_scale(name, weight, param)
-                return
-        if target_name not in params_dict:
-            raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
-        param = params_dict[target_name]
-        load_weight(param, weight)
-        self._maybe_mark_auto_quantized_scale(name, weight, param)
-
-    def _load_weights_ffn(self, name: str, weight: torch.Tensor, params_dict: dict[str, nn.Parameter]) -> None:
-        """Load MoE routed expert, router, and shared expert weights for one
-        layer."""
-        if '.shared_experts.' in name:
-            target_name = name[:-6] + '.weight_scale_inv' if name.endswith('.scale') else name
-            for param_name, shard_name, shard_id in _STACKED_SHARED_EXPERT_MAPPING:
-                if shard_name in target_name:
-                    mapped = target_name.replace(shard_name, param_name)
-                    if mapped not in params_dict:
-                        raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
-                    param = params_dict[mapped]
-                    load_weight(param, weight, shard_id=shard_id)
-                    self._maybe_mark_auto_quantized_scale(name, weight, param)
-                    return
-            if target_name not in params_dict:
-                raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
-            param = params_dict[target_name]
-            load_weight(param, weight)
-            self._maybe_mark_auto_quantized_scale(name, weight, param)
-            return
-
-        mapped_expert = _map_v41_expert_param_name(name)
-        if mapped_expert is not None:
-            param_name, expert_id, shard_id = mapped_expert
-            if not (0 <= expert_id < self.args.n_routed_experts) or param_name not in params_dict:
-                raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
-            if self._in_online_weight_update:
-                self._online_update_touched_moe_layers.add(int(name.split('.')[1]))
-            load_weight(params_dict[param_name], weight, expert_id=expert_id, shard_id=shard_id)
-            return
-
-        if name not in params_dict:
-            raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
-        load_weight(params_dict[name], weight)
-
-    def _load_weights_engram(self, name: str, weight: torch.Tensor, params_dict: dict[str, nn.Parameter]) -> None:
-        """Load Engram projection and norm parameters for one layer."""
-        target_name = name[:-6] + '.weight_scale_inv' if name.endswith('.scale') else name
-        if target_name not in params_dict:
-            raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
-        param = params_dict[target_name]
-        load_weight(param, weight)
-        self._maybe_mark_auto_quantized_scale(name, weight, param)
+    @classmethod
+    def rename_weight(cls, name: str) -> str:
+        """Canonicalize the HF output head before manifest and duplicate
+        checks."""
+        return 'head.weight' if name == 'lm_head.weight' else name
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
         """Strictly load Pass-1 checkpoint weights (no ``model.`` prefix)."""
+        try:
+            self._load_checkpoint_bucket(weights)
+        except Exception:
+            if self._in_online_weight_update:
+                self.abort_weight_update(force=False)
+            raise
+
+    def _load_checkpoint_bucket(self, weights):
+        """Partition and load one checkpoint bucket into regular and Engram
+        targets."""
         for layer in self.layers:
             layer._updated_since_load = False
         if not self._in_online_weight_update:
             self._load_regular_weights(weights)
             return
+
         regular, embeds = [], []
         for item in weights:
             (embeds if item[0] in self._engram_embed_names else regular).append(item)
@@ -6528,18 +6788,28 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         if not engram_frozen and embeds:
             self._check_engram_manifest(embeds)
             for name, tensor in embeds:
-                self._online_weights_mutated = True
-                lid = int(name.split('.')[1])
-                layer = self.layers[lid]
-                if lid not in self._online_update_touched_engram_layers:
-                    self._online_update_touched_engram_layers.add(lid)
-                    if layer.engram is not None:
-                        layer.engram.store._weight_populated = False
-                        layer.engram.store._scale_populated = False
-                    for key in V41Engram.embed_tensor_names(lid):
-                        self._loaded_external_keys.discard(key)
-                layer.engram.load_online_embed_tensor(name, tensor, tx_id=self._online_update_tx_id,
-                                                     prior_error=str(error) if error is not None else None)
+                layer = self.layers[int(name.split('.')[1])]
+                store = layer.engram.store
+                before = store.online_write_generation
+                first_touch = layer.layer_id not in self._online_engram_touched_layers
+                try:
+                    layer.engram.load_online_embed_tensor(name, tensor, tx_id=self._online_update_tx_id,
+                                                         prior_error=str(error) if error is not None else None)
+                finally:
+                    if store.online_write_generation != before:
+                        self._mark_online_write()
+                        self._online_engram_touched_layers.add(layer.layer_id)
+                        self._online_update_touched_engram_layers.add(layer.layer_id)
+                        if first_touch:
+                            # Writing one half of a pair invalidates the partner half until it is also updated.
+                            if name.endswith('.weight'):
+                                store._scale_populated = False
+                            elif name.endswith('.scale'):
+                                store._weight_populated = False
+                            for key in V41Engram.embed_tensor_names(layer.layer_id):
+                                if key != name:
+                                    self._loaded_external_keys.discard(key)
+                self._online_engram_keys.add(name)
                 self._loaded_external_keys.add(name)
         if error is not None:
             raise error
@@ -6569,30 +6839,31 @@ class DeepseekV41ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         if any(item != manifest for item in statuses):
             raise RuntimeError('Online Engram update aborted: bucket manifest mismatch')
 
+    def _load_weights_engram(self, name: str, weight: torch.Tensor, params_dict: dict[str, nn.Parameter]) -> None:
+        """Load Engram projection and norm parameters for one layer."""
+        target_name = name[:-6] + '.weight_scale_inv' if name.endswith('.scale') else name
+        if target_name not in params_dict:
+            raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
+        param = params_dict[target_name]
+        load_weight(param, weight)
+        self._maybe_mark_auto_quantized_scale(name, weight, param)
+
     def _load_regular_weights(self, weights):
         """Load standard non-Engram checkpoint parameters into model
         weights."""
         params_dict = dict(self.named_parameters())
+        # A tied parameter appears only once in named_parameters().
+        params_dict['head.weight'] = self.head.weight
         for name, loaded_weight in weights:
+            if name == 'lm_head.weight':
+                name = self.rename_weight(name)
+            if name == 'head.weight' and hasattr(self.head, 'vocab_size_padded') and not self._in_online_weight_update:
+                # Online updates validate in _load_checkpoint_tensor. Validate
+                # initial streams too, before slicing could hide a short shard.
+                self._validate_destination(name, self.head.weight, loaded_weight, None)
             if name in self._engram_embed_names:
                 continue
             if self.is_unused_checkpoint_weight(name):
                 continue
-            if self._in_online_weight_update:
-                self._online_weights_mutated = True
-            if name.startswith(_VISION_PREFIXES) or name in _IMAGE_EXACT_KEYS:
-                if name not in params_dict:
-                    raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
-                load_weight(params_dict[name], loaded_weight)
-            elif '.ffn.' in name:
-                self._load_weights_ffn(name, loaded_weight, params_dict)
-            elif '.attn.' in name:
-                self._load_weights_attn(name, loaded_weight, params_dict)
-            elif '.engram.' in name:
-                self._load_weights_engram(name, loaded_weight, params_dict)
-            else:
-                if name not in params_dict:
-                    raise ValueError(f'Unexpected DeepSeek-V4.1 checkpoint weight: {name}')
-                load_weight(params_dict[name], loaded_weight)
-            self._loaded_checkpoint_keys.add(name)
-            self._auto_quantized_scale_keys.discard(name)
+            self._load_checkpoint_tensor(name, name, loaded_weight, params_dict)
+            self._record_checkpoint_field(name, name)

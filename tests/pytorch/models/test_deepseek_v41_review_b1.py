@@ -790,10 +790,13 @@ def test_blocked_fp8_decode_ue8m0_uint8_and_missing_e8m0_dtype(monkeypatch):
     merged.scale_fmt = 'ue8m0'
     merged.block_size = 128
     merged.all_out_features = [128, 128]
+    merged.split_section = [128, 128]
+    merged.scale_split_section = [1, 1]
     merged.out_names_map = {0: 0, 1: 1}
     merged.replicate = (False, False)
     merged.get_tp_world_rank = lambda: (1, 0)
     m_param = torch.nn.Parameter(torch.empty((2, 2), dtype=torch.float32), requires_grad=False)
+    merged.__dict__['weight_scale_inv'] = m_param
     merged.weight_loader(m_param, torch.full((1, 2), 122, dtype=torch.uint8), 0)
     torch.testing.assert_close(m_param.data[0], torch.full((2,), 0.03125, dtype=torch.float32))
 

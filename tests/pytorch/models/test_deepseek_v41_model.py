@@ -74,6 +74,44 @@ def _ref_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-20) -> 
     return (weight.float() * (xf * torch.rsqrt(var + eps))).to(x.dtype)
 
 
+def _make_v41_checkpoint_tensors(model, *, dense: bool = False):
+    """Yield every logical V4.1 checkpoint tensor with exact global shapes."""
+    params = dict(model.named_parameters())
+    params['head.weight'] = model.head.weight
+    args = model.args
+    block = getattr(model.layers[0].attn.wq_a_wkv, 'block_size', 1)
+    for name in sorted(model.expected_checkpoint_weight_names()):
+        if '.ffn.experts.' in name:
+            rows, cols = ((args.dim, args.moe_inter_dim) if '.w2.' in name else (args.moe_inter_dim, args.dim))
+            if name.endswith('.weight'):
+                yield name, torch.full((rows, cols // 2), 17, dtype=torch.int8)
+            else:
+                yield name, torch.full((rows, cols // 32), 127, dtype=torch.uint8)
+            continue
+        scale = name.endswith('.scale')
+        if scale and dense:
+            continue
+        field = name.rsplit('.', 1)[0]
+        if field.endswith('.attn.wo_a'):
+            shape = (args.o_groups * args.o_lora_rank, args.n_heads * args.head_dim // args.o_groups)
+        elif field.endswith('.attn.wq_a'):
+            shape = (args.q_lora_rank, args.dim)
+        elif field.endswith('.attn.wkv'):
+            shape = (args.head_dim, args.dim)
+        elif '.shared_experts.' in field:
+            shape = (args.dim, args.moe_inter_dim) if field.endswith('.w2') else (args.moe_inter_dim, args.dim)
+        else:
+            param = params[field + '.weight_scale_inv' if scale else name]
+            dtype = torch.bfloat16 if dense and param.dtype == torch.float8_e4m3fn else param.dtype
+            yield name, torch.ones_like(param, dtype=dtype)
+            continue
+        if scale:
+            yield name, torch.ones(tuple(n // block for n in shape))
+        else:
+            dtype = torch.bfloat16 if dense or not model._is_quantized() else torch.float8_e4m3fn
+            yield name, torch.ones(shape, dtype=dtype)
+
+
 def _make_tiny_v41_config(num_layers: int = 6, quantized: bool = False):
     """Build a tiny 6-layer DeepSeek-V4.1 config exercising cr=0, cr=2, cr=1,
     KV/index sharing, and candidates."""
@@ -424,7 +462,17 @@ class TestDeepseekV41CacheCollectionAndManifest:
         dummy = torch.empty((1,), device='meta')
         # Reverse order on one layer's wo_a to exercise scale-before-weight buffering.
         ordered_keys = sorted(all_keys, reverse=True)
-        model.load_weights((k, dummy) for k in ordered_keys)
+
+        def meta_tensor(key):
+            if '.ffn.experts.' not in key:
+                return dummy
+            rows, cols = model.args.moe_inter_dim, model.args.dim
+            if '.w2.' in key:
+                rows, cols = cols, rows
+            scale = key.endswith('.scale')
+            return torch.empty((rows, cols // (32 if scale else 2)), dtype=torch.uint8, device='meta')
+
+        model.load_weights((k, meta_tensor(k)) for k in ordered_keys)
         assert not model._load_buffers
         assert model.get_missing_checkpoint_weights(include_external=False) == set()
         model.process_weights_after_loading()
@@ -3583,6 +3631,9 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         expected_grouped = bf16_wo.view(cfg.o_groups, cfg.o_lora_rank, wo_in).transpose(-1, -2)
         assert torch.equal(model.layers[0].attn.wo_a.weight, expected_grouped)
 
+        model.process_weights_after_loading()
+        model.commit_weight_update()
+        model.begin_weight_update()
         # P3-1: FP8 wo_a under attn_tp=2 slices before dequantizing and loads local shard directly.
         w_fp8 = (torch.randn(wo_out, wo_in, device=device) * 0.5).to(torch.float8_e4m3fn)
         s_e8m0 = torch.full((wo_out // 32, wo_in // 32), 124, dtype=torch.uint8, device=device).view(
@@ -3846,27 +3897,10 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         with build_model_context(bm_ctx):
             model = DeepseekV41ForCausalLM(cfg, StepContextManager(bm_ctx), dtype=torch.bfloat16, device='cpu')
         model.set_external_weights_context({'model_path': str(ckpt_dir), 'runai_uri': None, 'runai_config': None})
-        # Preserve the real per-expert dirty masks for recovery after a failed vote.
-        real_load = v41_model_mod.load_weight
-
-        def mock_regular(param, weight, **kw):
-            if 'expert_id' in kw:
-                real_load(param, weight, **kw)
-
-        monkeypatch.setattr(v41_model_mod, 'load_weight', mock_regular)
-        wo_out = cfg.o_groups * cfg.o_lora_rank
-        wo_in = cfg.num_attention_heads * cfg.head_dim // cfg.o_groups
-        dummy = torch.zeros((2, 2), dtype=torch.bfloat16)
-        dummy_wo_a = torch.zeros((wo_out, wo_in), dtype=torch.bfloat16)
+        tensors = dict(_make_v41_checkpoint_tensors(model))
+        dummy = tensors['embed.weight']
         expected = sorted(model.expected_checkpoint_weight_names(include_external=False))
-
-        def _val_for(key: str) -> torch.Tensor:
-            if '.ffn.experts.' in key:
-                rows, cols = cfg.moe_intermediate_size, cfg.hidden_size
-                if '.w2.' in key:
-                    rows, cols = cols, rows
-                return torch.zeros((rows, cols // (32 if key.endswith('.scale') else 2)), dtype=torch.uint8)
-            return dummy_wo_a if key.endswith('.wo_a.weight') else dummy
+        _val_for = tensors.__getitem__
 
         try:
             # R03: empty online update (0 weights, begin_weight_update -> finalize) must fail on uninitialized model.
@@ -3962,7 +3996,6 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         BF16 auto-quant invalidation."""
         from lmdeploy.pytorch.model_inputs import StepContextManager
         from lmdeploy.pytorch.models.deepseek_v41 import DeepseekV41ForCausalLM
-        from lmdeploy.pytorch.models.deepseek_v41 import model as v41_model_mod
         from lmdeploy.pytorch.models.patch import build_model_context
 
         cfg = _make_tiny_v41_config(num_layers=2, quantized=True)
@@ -3992,50 +4025,29 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
             model.load_weights([('layers.0.attn.wo_a.weight', torch.zeros((wo_out, wo_in), dtype=torch.bfloat16))])
         model._load_buffers.clear()
 
-        # N05: BF16 dense weights pushed into quantized FP8 linears satisfy their .scale keys on strict first load.
-        monkeypatch.setattr(v41_model_mod, 'load_weight', lambda _p, _w, **_kw: None)
-        expected = model.expected_checkpoint_weight_names(include_external=False)
-        bf16_only_items: list[tuple[str, torch.Tensor]] = []
-        for name in sorted(expected):
-            if name.endswith('.scale') and '.ffn.experts.' not in name:
-                continue
-            if name.endswith('.wo_a.weight'):
-                bf16_only_items.append((name, torch.zeros((wo_out, wo_in), dtype=torch.bfloat16)))
-            else:
-                bf16_only_items.append((name, torch.zeros((2, 2), dtype=torch.bfloat16)))
+        # N05: every dense projection synthesizes its own scale. A second
+        # write in the same transaction must not replace that scale implicitly.
+        dense = dict(_make_v41_checkpoint_tensors(model, dense=True))
+        native = dict(_make_v41_checkpoint_tensors(model))
+        key = 'layers.0.attn.wq_b.weight'
+        scale = 'layers.0.attn.wq_b.scale'
+        model.begin_weight_update()
+        model.load_weights(dense.items())
+        assert not model.get_missing_checkpoint_weights(include_external=False)
+        with pytest.raises(ValueError, match='Duplicate'):
+            model.load_weights([(key, native[key])])
 
         model.begin_weight_update()
-        model.load_weights(bf16_only_items)
-        assert model.get_missing_checkpoint_weights(include_external=False) == set()
-
-        # R3-N05: overwriting a previously BF16 auto-quantized projection with raw FP8 weight invalidates its synthetic
-        # .scale key until an explicit .scale tensor is loaded.
-        model.load_weights([('layers.0.attn.wq_b.weight', torch.zeros((2, 2), dtype=torch.float8_e4m3fn))])
-        assert model.get_missing_checkpoint_weights(include_external=False) == {'layers.0.attn.wq_b.scale'}
-        with pytest.raises(RuntimeError, match='Missing 1 DeepSeek-V4.1'):
+        model.load_weights({**dense, key: native[key]}.items())
+        assert model.get_missing_checkpoint_weights(include_external=False) == {scale}
+        with pytest.raises(RuntimeError, match='Unpaired'):
             model.process_weights_after_loading()
-        assert model._has_completed_initial_load is False
 
-        # Providing explicit .scale after raw FP8 overwrite completes cleanly; same check for wo_a.
         model.begin_weight_update()
-        model.load_weights(bf16_only_items)
-        model.load_weights([
-            ('layers.0.attn.wq_b.weight', torch.zeros((2, 2), dtype=torch.float8_e4m3fn)),
-            ('layers.0.attn.wq_b.scale', torch.ones((1, 1), dtype=torch.float32)),
-        ])
-        assert model.get_missing_checkpoint_weights(include_external=False) == set()
+        model.load_weights({**dense, key: native[key], scale: native[scale]}.items())
+        assert not model.get_missing_checkpoint_weights(include_external=False)
         model.process_weights_after_loading()
-        assert model._has_completed_initial_load is True
-
-        # Sending an FP8 weight without its .scale must still report that .scale as missing.
-        model._has_completed_initial_load = False
-        model.begin_weight_update()
-        fp8_items = [
-            (k, torch.zeros((2, 2), dtype=torch.float8_e4m3fn) if k == 'layers.0.attn.wq_b.weight' else t)
-            for k, t in bf16_only_items
-        ]
-        model.load_weights(fp8_items)
-        assert model.get_missing_checkpoint_weights(include_external=False) == {'layers.0.attn.wq_b.scale'}
+        assert model._has_completed_initial_load
 
     def test_c05_decode_warmup_variants_respects_propagated_cache_config_without_context(self, monkeypatch):
         """Opus P1-4 / Neon P2-5 / C05: get_decode_warmup_variants caps cleanly

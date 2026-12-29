@@ -203,6 +203,7 @@ def register(router: APIRouter, server_context) -> None:
 
     @router.post('/init_weights_update_group',
                  dependencies=[Depends(validate_json_request)])
+    @serialize_lifecycle
     async def init_weights_update_group(request: InitWeightsUpdateGroupRequest,
                                         raw_request: Request = None):
         """Initialize the torch.distributed process group used by an external
@@ -244,6 +245,7 @@ def register(router: APIRouter, server_context) -> None:
 
     @router.post('/destroy_weights_update_group',
                  dependencies=[Depends(validate_json_request)])
+    @serialize_lifecycle
     async def destroy_weights_update_group(
             request: DestroyWeightsUpdateGroupRequest,
             raw_request: Request = None):

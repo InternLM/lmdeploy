@@ -463,6 +463,7 @@ class EngramTableStore:
         self._peer_handle: PeerTableHandle | None = None
         self._persistent_cache_key: tuple[str, str, int, int] | None = None
         self._mutated_online: bool = False
+        self.online_write_generation = 0
         self._shm_pg: Any = None
         self._shm_rank: int = 0
         self._shm_world_size: int = 1
@@ -477,6 +478,16 @@ class EngramTableStore:
         self._offloaded_scale: torch.Tensor | None = None
         self._offloaded_peer_meta: tuple[Any, Any, int, int, int] | None = None
         self._last_load_kwargs: dict[str, Any] | None = None
+
+    def begin_online_write(self) -> None:
+        """Mark the point beyond which a failed copy may have changed bytes."""
+        self._mutated_online = True
+        self.online_write_generation += 1
+
+    def invalidate_online_pair(self) -> None:
+        """Require both halves to be restored even if only one was
+        overwritten."""
+        self._weight_populated = self._scale_populated = False
 
     @property
     def is_loaded(self) -> bool:
@@ -1153,7 +1164,7 @@ class V41Engram(nn.Module):
             dst_u8 = self.store.weight if is_weight else self.store.scale
             assert dst_u8 is not None
 
-            self.store._mutated_online = True
+            self.store.begin_online_write()
             evict_persistent_cpu_shm_handle(self.store._persistent_cache_key, self.store._shm_handle)
             self.store._persistent_cache_key = None
 
@@ -1267,7 +1278,7 @@ class V41Engram(nn.Module):
 
             dst_u8 = self.store.weight if is_weight else self.store.scale
             assert dst_u8 is not None
-            self.store._mutated_online = True
+            self.store.begin_online_write()
 
             write_err: str | None = None
             try:
@@ -1349,7 +1360,7 @@ class V41Engram(nn.Module):
 
         # Mark mutated and immediately evict from the frozen persistent /dev/shm cache so
         # mutated weights are never served to future sleep(2) rebuilds.
-        self.store._mutated_online = True
+        self.store.begin_online_write()
         if self.store._shm_handle is not None or self.store._persistent_cache_key is not None:
             evict_persistent_cpu_shm_handle(self.store._persistent_cache_key, self.store._shm_handle)
             self.store._persistent_cache_key = None

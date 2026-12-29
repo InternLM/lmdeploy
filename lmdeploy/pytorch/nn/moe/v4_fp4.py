@@ -377,7 +377,7 @@ class V4ExpertTPWeights(nn.Module):
                 incomplete.append((expert_id, dw, ds))
         if incomplete:
             raise RuntimeError(
-                f'Incomplete canonical reload for repacked {self.weight_type} expert weights '
+                f'Incomplete canonical reload for {self.weight_type} expert weights '
                 f'(expected w_mask={full}, s_mask={full}; incomplete (expert_id, w_mask, s_mask)={incomplete[:4]}). '
                 'Reload complete weight and scale shards for every modified expert before update_weights().'
             )
@@ -739,6 +739,29 @@ class FusedMoEV4FP4(nn.Module):
         if hasattr(self.impl, 'set_act_group_size'):
             self.impl.set_act_group_size(act_group_size)
 
+    @property
+    def num_local_experts(self) -> int:
+        """Number of routed experts owned by this EP rank."""
+        return self.num_experts // self.ep_size
+
+    def owns_expert(self, expert_id: int) -> bool:
+        """Return whether ``expert_id`` belongs to this EP rank."""
+        return 0 <= expert_id - self.expert_offset < self.num_local_experts
+
+    def validate_checkpoint_shard(self, loaded_weight: torch.Tensor, expert_id: int, shard_id: str,
+                                  *, is_scale: bool) -> None:
+        """Validate the same logical slice the TP or EP loader will write."""
+        if not 0 <= expert_id < self.num_experts:
+            raise ValueError(f'expert_id={expert_id} out of range [0, {self.num_experts})')
+        group = self.down if shard_id == 'down' else self.gate_up
+        _shard_bit(group.weight_type, shard_id)
+        if self.ep_size > 1:
+            # EP loaders ignore globally valid experts owned by other ranks.
+            if self.owns_expert(expert_id):
+                group._validate_loaded_shard(loaded_weight, shard_id, is_scale=is_scale)
+        else:
+            group._validate_loaded_shard(loaded_weight, expert_id, shard_id, is_scale=is_scale)
+
     def abort_weight_update(self, *, force_poison: bool = False):
         """Abort an in-progress weight reload and poison forward() until full
         update_weights() succeeds."""
@@ -770,6 +793,13 @@ class FusedMoEV4FP4(nn.Module):
             if mark_unrepacked is not None:
                 mark_unrepacked(gate_up=gu_dirty, down=down_dirty)
 
+    @property
+    def has_pending_weight_update(self) -> bool:
+        """Include incomplete writes, deferred layouts and previously aborted
+        reloads."""
+        return (self.gate_up._has_dirty or self.down._has_dirty or self._aborted_dirty
+                or bool(getattr(self.impl, '_needs_repack', False)))
+
     def update_weights(self):
         supports_partial = bool(getattr(self.impl, 'supports_partial_expert_repack', False))
         if (getattr(self.gate_up, '_partial_staging', False) and not self._aborted_dirty
@@ -789,15 +819,11 @@ class FusedMoEV4FP4(nn.Module):
                 raise RuntimeError(
                     'Cannot finalize aborted down expert weights without reloading all local experts.'
                 )
-        gu_dirty = (
-            self.gate_up.get_dirty_experts(require_all_if_dirty=not supports_partial)
-            if self.gate_up._repacked
-            else None
+        gu_dirty = self.gate_up.get_dirty_experts(
+            require_all_if_dirty=self.gate_up._repacked and not supports_partial
         )
-        d_dirty = (
-            self.down.get_dirty_experts(require_all_if_dirty=not supports_partial)
-            if self.down._repacked
-            else None
+        d_dirty = self.down.get_dirty_experts(
+            require_all_if_dirty=self.down._repacked and not supports_partial
         )
 
         if supports_partial:

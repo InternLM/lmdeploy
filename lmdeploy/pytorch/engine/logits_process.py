@@ -25,7 +25,8 @@ def _process_temperature_(scores: torch.Tensor, temperature: torch.Tensor):
 def _process_bad_words_(scores: torch.Tensor,
                         bad_words: torch.Tensor,
                         mask: torch.Tensor,
-                        filter_value: float = -float('inf')):
+                        filter_value: float = -float('inf'),
+                        all_valid: bool = False):
     """Apply bad-word filtering to token scores.
 
     This function updates ``scores`` in place by setting the scores of
@@ -45,6 +46,9 @@ def _process_bad_words_(scores: torch.Tensor,
             invalid/masked and are not applied to ``scores``.
         filter_value (float, optional): The value to assign to the scores of
             bad-word tokens. Defaults to ``-float('inf')``.
+        all_valid (bool, optional): Whether every entry in ``bad_words`` is
+            guaranteed valid and requires no padding mask. Defaults to
+            ``False``.
     Returns:
         torch.Tensor: The ``scores`` tensor after bad-word filtering has
         been applied.
@@ -52,11 +56,20 @@ def _process_bad_words_(scores: torch.Tensor,
     if is_ascend():
         from lmdeploy.pytorch.backends.ascend.logits import _process_bad_words_ as ascend_bad_words
         return ascend_bad_words(scores, bad_words, mask, filter_value)
+    if all_valid:
+        scores.scatter_(1, bad_words, filter_value)
+        return scores
     # invalid badwords might be negative
     valid_bad_words = bad_words.where(mask, 0)
-    filtered_scores = scores.gather(1, valid_bad_words)
-    filtered_scores[mask] = filter_value
-    scores.scatter_(1, valid_bad_words, filtered_scores)
+    # Padding aliases token zero. Reduce using +inf as the neutral value
+    # so padding can never undo a real suppression at the same index.
+    if filter_value == -float('inf'):
+        values = torch.where(mask, scores.new_full((), filter_value), scores.new_full((), float('inf')))
+        scores.scatter_reduce_(1, valid_bad_words, values, reduce='amin', include_self=True)
+    else:
+        blocked = torch.zeros_like(scores, dtype=torch.bool)
+        blocked.scatter_reduce_(1, valid_bad_words, mask, reduce='amax', include_self=True)
+        scores.masked_fill_(blocked, filter_value)
     return scores
 
 
