@@ -611,7 +611,9 @@ class ExecutorBase:
         """
         model_config = self.model_config
         max_batches = self.cache_config.max_batches
-        if not model_config.enable_replayssm or model_config.model_paradigm != 'ar_spec':
+        # Prefill runs the draft model but never verifies proposals on the target.
+        if (not model_config.enable_replayssm or model_config.model_paradigm != 'ar_spec'
+                or self.cache_config.role == EngineRole.Prefill):
             return 0
         names = {GDN_REPLAY_RAW_V_CACHE_NAME, GDN_REPLAY_RAW_K_CACHE_NAME,
                  GDN_REPLAY_G_CACHE_NAME, GDN_REPLAY_BETA_CACHE_NAME}

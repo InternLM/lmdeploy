@@ -15,7 +15,7 @@ from lmdeploy.pytorch.config import (
     SpecDecodeConfig,
     SSMStateCapacity,
 )
-from lmdeploy.pytorch.disagg.config import EngineRole
+from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.utils import get_logger
 
 from .base import ExecutorBase
@@ -29,8 +29,8 @@ def _validate_replayssm_preallocation(cache_config: CacheConfig,
         return
     if cache_config.device_type != 'cuda':
         raise ValueError('ReplaySSM requires the PyTorch CUDA backend.')
-    if cache_config.role != EngineRole.Hybrid:
-        raise ValueError('ReplaySSM does not support P/D-disaggregated engine roles.')
+    if cache_config.role != EngineRole.Hybrid and cache_config.migration_backend != MigrationBackend.Mooncake:
+        raise ValueError('ReplaySSM P/D disaggregation requires Mooncake migration.')
     transfer_config = cache_config.kv_transfer_config
     if (transfer_config is not None and transfer_config.is_kv_transfer_instance
             and not cache_config.use_mooncake_store):

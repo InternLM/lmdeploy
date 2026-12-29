@@ -1279,7 +1279,14 @@ class BaseModelAgent:
                 sampling_inputs,
             )
         elif not inputs.is_dummy:
-            # prefill step
+            # Fresh prefill or the first decode of newly migrated rows.
+            if (cache_inputs is not None and cache_inputs.pd_first_token_ids is not None
+                    and inputs.ssm_state_meta is not None and inputs.ssm_state_meta.runtime_is_auxiliary):
+                from lmdeploy.pytorch.kernels.cuda.gated_delta_replayssm import reset_gdn_replayssm_cursor
+                # The received checkpoint already includes the entire prompt. Ignore any
+                # history left by the previous slot owner before the first verification.
+                reset_gdn_replayssm_cursor(self.state_cache_engine.named_state_caches[GDN_REPLAY_CURSOR_CACHE_NAME],
+                                           inputs.state_offsets)
             inputs = self._prepare_inputs_prefill(
                 inputs,
                 delta,
@@ -1480,8 +1487,12 @@ class BaseModelAgent:
             batched_output.ssm_state_access_id = ssm_state_access_id
             batched_output.pd_forward_id = pd_forward_id
             if pd_export:
-                ids = (inputs.ssm_state_meta.output_state_ids[:, 0] if inputs.ssm_state_meta is not None
-                       else torch.empty(0, dtype=torch.long, device=self.device))
+                state = inputs.ssm_state_meta
+                if state is None:
+                    ids = torch.empty(0, dtype=torch.long, device=self.device)
+                else:
+                    # Replay publishes the completed private slot, never an earlier prefix checkpoint.
+                    ids = inputs.state_offsets if state.runtime_is_auxiliary else state.output_state_ids[:, 0]
                 batched_output.pd_state_ids = ids.unsqueeze(0)
             if ssm_state_access_id is None:
                 self._push_output(batched_output)
@@ -1779,8 +1790,9 @@ class BaseModelAgent:
             from lmdeploy.pytorch.engine.cache_engine.state import SSMStatePlan
 
             capacity = cache_config.compact_state_capacity
-            self.compact_state_plan = (SSMStatePlan.from_model_config(self.model_config, capacity)
-                                       if capacity is not None else None)
+            self.compact_state_plan = (SSMStatePlan.from_model_config(
+                self.model_config, capacity, for_pd=cache_config.role != EngineRole.Hybrid)
+                if capacity is not None else None)
             tp = self.dist_config.attn_tp
             cache_request_model = self.patched_model
             # Ray may recollect plans after the model has been graph-wrapped.

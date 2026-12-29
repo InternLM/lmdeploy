@@ -524,3 +524,25 @@ because auxiliary runtime cannot itself be a shared-format transfer target.
 Loads pin those units through I/O and consuming prefill. The named payload and
 schema differ from the legacy Replay whole-slot format, so old Store records
 must not be interpreted as these checkpoints.
+
+### ReplaySSM with Mooncake PD
+
+Use the same ReplaySSM settings on Prefill and Decode. For GLM-5.3-Flash
+with MTP5, add `--enable-replayssm --replayssm-buffer-len 16` on both
+workers, or omit both flags on both workers. Keep the target, draft,
+attention TP and block layout identical. Batch sizes and cache capacities
+can differ, e.g. Prefill 16 and Decode 32. Peer validation rejects different
+state schemas before migration.
+
+With ReplaySSM, the model owns a packed request pool containing the convolution
+ring, prompt-end recurrent checkpoint and any KPool tails. Mooncake reads
+and writes that pool directly. The PD lease pins each private request slot
+until the transfer drains. Replay history, cursors and shared prefix/Store
+units stay local. Decode resets only the newly imported cursors before the
+first verification. Prefill runs the draft model without reserving target
+verification workspace.
+
+For ReplaySSM Decode with MTP or Store, omit
+`--prefix-cache-decode-save-first` and keep
+`--prefix-cache-decode-state-interval 0`. The flag
+`--prefix-cache-decode-store-last-only` alone does not enable checkpoints.

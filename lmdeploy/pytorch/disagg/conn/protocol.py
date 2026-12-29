@@ -132,12 +132,14 @@ class PDHandoff(BaseModel):
     auxiliary_id: int | None = None
     legacy_state_id: int | None = None
 
-    def validate_state_layout(self, attn_tp: int, *, compact: bool):
+    def validate_state_layout(self, attn_tp: int, *, compact: bool, replay: bool = False):
         """Require a complete state description before acquiring transfer
         holds."""
         if compact:
             if len(self.state_ids) != attn_tp or self.auxiliary_id is None or self.legacy_state_id is not None:
                 raise ValueError('Compact PD handoff requires one state ID per attention TP rank and an auxiliary ID.')
+            if replay and (not self.auxiliary_id or any(i != self.auxiliary_id for i in self.state_ids)):
+                raise ValueError('ReplaySSM export state is not owned by the request slot on every rank.')
         elif self.state_ids or self.auxiliary_id is not None:
             raise ValueError('Non-compact PD handoff cannot contain compact state IDs.')
 

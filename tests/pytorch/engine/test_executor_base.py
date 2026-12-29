@@ -749,8 +749,11 @@ def test_workspace_budget_bounds_all_retained_capacities(channelwise):
                  for t in make_gdn_replayssm_spec_workspace(state, capacity))
     executor = object.__new__(ExecutorBase)
     executor.model_config = config
-    executor.cache_config = SimpleNamespace(max_batches=5)
-    assert executor._get_replayssm_workspace_size() == actual
+    executor.cache_config = SimpleNamespace(max_batches=5, role=EngineRole.Prefill)
+    assert executor._get_replayssm_workspace_size() == 0
+    for role in (EngineRole.Decode, EngineRole.Hybrid):
+        executor.cache_config.role = role
+        assert executor._get_replayssm_workspace_size() == actual
     config.model_paradigm = 'ar'
     assert executor._get_replayssm_workspace_size() == 0
 
@@ -762,7 +765,7 @@ def test_workspace_rejects_incomplete_enabled_spec_schema():
     config = SimpleNamespace(enable_replayssm=True, model_paradigm='ar_spec', state_cache_specs=[])
     executor = object.__new__(ExecutorBase)
     executor.model_config = config
-    executor.cache_config = SimpleNamespace(max_batches=8)
+    executor.cache_config = SimpleNamespace(max_batches=8, role=EngineRole.Decode)
     with pytest.raises(ValueError, match='all four raw-history'):
         executor._get_replayssm_workspace_size()
     config.enable_replayssm = False

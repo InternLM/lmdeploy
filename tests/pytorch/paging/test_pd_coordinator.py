@@ -353,13 +353,14 @@ def test_receive_reuses_prefix_and_cancellation_retains_private_destination(stat
     assert owner.external_prefix_cache_hits == 0
 
 
-@pytest.mark.parametrize('compact', [False, True])
+@pytest.mark.parametrize('compact,replay', [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize('late_drain', [False, True])
-def test_receive_state_lifetime_through_direct_decode_or_late_drain(compact, late_drain, monkeypatch):
+def test_receive_state_lifetime_through_direct_decode_or_late_drain(compact, replay, late_drain, monkeypatch):
     cache = CacheConfig(max_batches=1, block_size=4, num_gpu_blocks=8, num_cpu_blocks=0,
                         states_shapes=[((2,), torch.float32)], num_state_caches=2,
                         enable_prefix_caching=True,
-                        compact_state_capacity=SSMStateCapacity(2, 4, 0) if compact else None)
+                        enable_replayssm=replay,
+                        compact_state_capacity=SSMStateCapacity(2, 4, runtime_is_auxiliary=replay) if compact else None)
     scheduler = Scheduler(SchedulerConfig(max_batches=1, max_session_len=32), cache,
                           SequenceMeta(4, strategy=ARSequenceStrategy()))
     migration = MigrationRequest(protocol=MigrationProtocol.RDMA, remote_engine_id='prefill', remote_session_id=2)
@@ -367,7 +368,7 @@ def test_receive_state_lifetime_through_direct_decode_or_late_drain(compact, lat
     migration.handoff = PDHandoff(transfer_id='read', engine_epoch='source', cache_schema='model',
                                    prompt_digest=prompt_digest(seq, seq.valid_ids), prompt_token_count=10,
                                    valid_token_count=10, first_token_id=10, random_seed=42, random_offset=11,
-                                   block_size=4, block_ids=[0, 1, 2], state_ids=[17],
+                                   block_size=4, block_ids=[0, 1, 2], state_ids=[4 if replay else 17],
                                    auxiliary_id=4, legacy_state_id=None if compact else 4)
     scheduler.pd_coordinator.enqueue_receive(seq)
     scheduler.pd_coordinator.receives[seq.seq_id].lease_deadline = monotonic() + 300
@@ -403,7 +404,9 @@ def test_receive_state_lifetime_through_direct_decode_or_late_drain(compact, lat
     monkeypatch.setattr(scheduler.block_trie, 'match', unexpected_match)
     assert scheduler.schedule_pd_decode() == [seq]
     assert seq.logical_state == state_id
-    if compact:
+    if replay:
+        assert bank.loaded_input is None and not bank.unit_ids
+    elif compact:
         assert bank.loaded_input == (bank.unit_ids[0], 10)
     assert seq.num_history_ids == 10 and seq.token_ids.tolist() == [10]
     assert seq.num_new_tokens == 1
@@ -674,3 +677,27 @@ def test_receive_does_not_count_unavailable_hanging_blocks(hold, monkeypatch):
     assert scheduler.schedule_migration() == [incoming]
     assert stopped.num_blocks == 0
     assert scheduler.block_manager.get_num_free_gpu_blocks() == 4
+
+
+def test_replay_export_pins_private_slot_and_rejects_another_slot():
+    cache = CacheConfig(max_batches=2, block_size=4, num_gpu_blocks=8, num_cpu_blocks=0,
+                        states_shapes=[((2,), torch.float32)], num_state_caches=3, enable_replayssm=True,
+                        compact_state_capacity=SSMStateCapacity(3, 1, runtime_is_auxiliary=True))
+    scheduler = Scheduler(SchedulerConfig(max_batches=2, max_session_len=32), cache,
+                          SequenceMeta(4, strategy=ARSequenceStrategy()))
+    seq = scheduler.add_session(1).add_sequence(np.arange(7), preserve_cache=True)
+    seq.pd_prompt_tokens = np.arange(7)
+    scheduler.block_manager.allocate(seq)
+    scheduler.state_manager.allocate(seq)
+    bank = scheduler.state_manager.bank_for(seq)
+    seq.sampling_param.random_seed = 42
+    seq.update_token_ids(np.array([7]), mode=UpdateTokenMode.PREFILL)
+    owner = scheduler.pd_coordinator
+    with pytest.raises(ValueError, match='not owned'):
+        owner.publish(seq, 'schema', [bank.auxiliary_id + 1])
+    assert not bank.accesses
+    handoff = owner.publish(seq, 'schema', [bank.auxiliary_id] * 2, attn_tp=2)
+    assert handoff.state_ids == [handoff.auxiliary_id] * 2
+    assert bank.accesses and not bank.unit_ids
+    assert owner.expire_exports(float('inf')) == [seq]
+    assert not bank.accesses

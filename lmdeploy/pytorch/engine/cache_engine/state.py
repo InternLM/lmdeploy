@@ -62,7 +62,8 @@ class SSMStatePlan:
     """
 
     @classmethod
-    def from_model_config(cls, model_config: ModelConfig, capacity: SSMStateCapacity) -> 'SSMStatePlan':
+    def from_model_config(cls, model_config: ModelConfig, capacity: SSMStateCapacity, *,
+                          for_pd: bool = False) -> 'SSMStatePlan':
         """Select declared single-boundary shapes, never guess legacy ring
         axes.
 
@@ -76,11 +77,11 @@ class SSMStatePlan:
             raise ValueError('Compact state execution currently requires the CUDA backend.')
         if specs and not model_config.state_cache_is_indexed:
             raise ValueError('Model does not declare indexed state payloads.')
-        plan = cls(specs, capacity)
+        plan = cls(specs, capacity, for_pd=for_pd)
         plan.model_declarations = tuple(deepcopy(specs))
         return plan
 
-    def __init__(self, state_specs: Sequence[StateCacheSpec], capacity: SSMStateCapacity):
+    def __init__(self, state_specs: Sequence[StateCacheSpec], capacity: SSMStateCapacity, *, for_pd: bool = False):
         self.capacity = capacity
         self.model_declarations = None  # only model-compiled plans may bind StateCacheEngine
         if any(spec.prefix_checkpoint != spec.store_cacheable for spec in state_specs):
@@ -98,7 +99,20 @@ class SSMStatePlan:
         self.auxiliary_specs = build_state_cache_tensor_specs((), state_specs=auxiliary_specs)
         backend = get_backend().get_cache_backend() if self.tensor_specs else None
         self._unit_layout = backend.build_state_layout(self.unit_specs) if self.unit_specs else None
-        self._auxiliary_layout = backend.build_state_layout(self.auxiliary_specs) if self.auxiliary_specs else None
+        self.pd_replay = for_pd and capacity.runtime_is_auxiliary
+        self._replay_local_layout = None
+        if self.pd_replay:
+            from lmdeploy.pytorch.disagg.replay import split_replay_state
+
+            # These are the actual model tensors. Only the first pool is registered for PD.
+            prompt, local = split_replay_state(self.auxiliary_specs)
+            self.auxiliary_specs = prompt + local
+            self._auxiliary_layout = backend.build_state_layout(prompt)
+            self._replay_local_layout = backend.build_state_layout(local)
+            if not isinstance(self._auxiliary_layout, PackedStateCacheLayout):
+                raise ValueError('ReplaySSM PD requires one packed prompt pool.')
+        else:
+            self._auxiliary_layout = backend.build_state_layout(self.auxiliary_specs) if self.auxiliary_specs else None
 
     def allocate(self, device: torch.device | str) -> tuple[CacheAllocation, CacheAllocation]:
         """Return unified-unit storage and independent request auxiliary
@@ -119,6 +133,10 @@ class SSMStatePlan:
                                     tensor_views=units.tensor_views)
         auxiliary = (self._auxiliary_layout.allocate(self.capacity.request_slots, device)
                      if self._auxiliary_layout is not None else empty)
+        if self._replay_local_layout is not None:
+            local = self._replay_local_layout.allocate(self.capacity.request_slots, device)
+            auxiliary = CacheAllocation(pools=auxiliary.pools + local.pools,
+                                        tensor_views=auxiliary.tensor_views + local.tensor_views)
         return units, auxiliary
 
     def get_nbytes(self) -> tuple[int, int]:
