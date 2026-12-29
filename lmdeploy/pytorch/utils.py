@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 # modify from: https://github.com/vllm-project/vllm
 import asyncio
+import ctypes
 import inspect
 from collections.abc import Sequence
 from contextlib import contextmanager
@@ -20,6 +21,14 @@ def get_gpu_memory(device_id: int = None) -> int:
     if device_id is None:
         device_id = torch.cuda.current_device()
     return torch.cuda.mem_get_info(device_id)
+
+
+def trim_cpu_memory():
+    """Return unused heap pages to the OS where glibc supports it."""
+    try:
+        ctypes.CDLL('libc.so.6').malloc_trim(0)
+    except (OSError, AttributeError) as e:
+        logger.debug(f'Memory trim unavailable: {e}')
 
 
 def get_cpu_memory() -> int:

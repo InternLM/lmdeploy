@@ -19,7 +19,7 @@ from lmdeploy.pytorch.kv_connector.base import (
 
 from .data import MooncakeStoreConnectorMetadata, validate_kv_head_replica_num
 from .scheduler import MooncakeStoreScheduler
-from .worker import MooncakeStoreWorker
+from .worker import MooncakeStoreWorker, StoreSession
 
 if TYPE_CHECKING:
     import torch
@@ -42,6 +42,7 @@ class MooncakeStoreConnector(KVConnectorBase):
         tp_rank: int = 0,
         tp_size: int = 1,
         kv_head_replica_num: int = 1,
+        store_session: StoreSession | None = None,
     ) -> None:
         super().__init__(role)
 
@@ -66,6 +67,7 @@ class MooncakeStoreConnector(KVConnectorBase):
                 tp_rank=tp_rank,
                 tp_size=tp_size,
                 kv_head_replica_num=kv_head_replica_num,
+                session=store_session,
             )
 
     def _require_scheduler(self) -> MooncakeStoreScheduler:
@@ -189,6 +191,9 @@ class MooncakeStoreConnector(KVConnectorBase):
 
     def get_finished(self) -> KVConnectorOutput:
         return self._require_worker().get_finished()
+
+    def suspend(self) -> StoreSession | None:
+        return self._require_worker().suspend()
 
     def shutdown(self) -> None:
         if self.connector_scheduler is not None:

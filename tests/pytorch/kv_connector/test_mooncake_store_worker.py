@@ -1,4 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import asyncio
 import ctypes
 import gc
 import json
@@ -2239,3 +2240,114 @@ def test_legacy_probe_signature_degrades_to_all_leases_once(tmp_path, monkeypatc
     assert store.batch_probe_key.call_count == 1
     assert store.lookup_calls == [[fa], [state], [fa, state]]
     worker.shutdown()
+
+
+@pytest.fixture
+def committed_agent(tmp_path, monkeypatch):
+    from lmdeploy.pytorch.engine.model_agent import agent as module
+
+    store = FakeStore()
+    store.unregister_buffer = Mock(return_value=0)
+    monkeypatch.setattr(worker_module, '_load_mooncake_store_factory', lambda: lambda: store)
+    monkeypatch.setattr(torch.cuda, 'synchronize', Mock())
+    monkeypatch.setattr(torch.cuda, 'empty_cache', Mock())
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: torch.device('cpu'))
+    ctx = SimpleNamespace(attn_tp_group=SimpleNamespace(rank=0))
+    monkeypatch.setattr(module, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: ctx))
+    rows = {'kv': FakeTensor(0x1000), 'mtp': FakeTensor(0x2000)}
+    monkeypatch.setattr(module, 'CacheEngine', Mock(side_effect=lambda *args, **kwargs: SimpleNamespace(
+        connector_kv_caches=rows.copy(), routed_experts_cache=None)))
+    monkeypatch.setattr(module, 'StateCacheEngine', Mock(return_value=SimpleNamespace(
+        compact_plan=None, connector_state_cache_pools=())))
+
+    path = write_store_config(tmp_path)
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.cache_config = make_cache_config(path)
+    extra = agent.cache_config.kv_transfer_config.kv_connector_extra_config
+    extra.update(rl_weight_versioning=True, weight_version='v1')
+    agent.rank = 0
+    agent.dist_config = SimpleNamespace(dp=1, attn_tp=1, world_size=1)
+    agent.model_config = SimpleNamespace(enable_replayssm=False, num_replicate_key_value_heads=1)
+    agent.state = module.SleepWakeupState()
+    agent.kv_connector = agent.pd_runtime = agent.memdecode_agent = agent._checkpoint_engine_zmq_ctx = None
+    agent.cache_stream = agent.compact_state_plan = agent.block_cache_plan = None
+    agent.spec_agent = SimpleNamespace(cache_engine=None, specdecode_config=None, build_cache_engine=Mock(),
+                                       get_model=lambda: None)
+    agent.patched_model = SimpleNamespace(get_model=Mock(return_value=torch.nn.Linear(1, 1)))
+    agent.all_context = nullcontext
+    for name in ('_drain_queues', '_release_completed_h2d_transfers', 'reset_graph_runner',
+                 'reset_runtime_state', 'warmup'):
+        monkeypatch.setattr(agent, name, Mock())
+
+    yield agent, store, rows
+    agent.release()
+    agent.release()
+    assert store.close_calls == 1
+
+
+def test_committed_sleep_rebinds_store_and_releases_while_asleep(committed_agent):
+    agent, store, rows = committed_agent
+    agent.build_cache_engine()
+    for address in (0x3000, 0x4000):
+        old = agent.kv_connector.connector_worker
+        asyncio.run(agent.sleep(1, 'v1'))
+        assert agent.kv_connector is None and agent.cache_engine is None
+        assert old.lookup_server is old.kv_send_thread is old.kv_recv_thread is None
+        assert [c.args[0] for c in store.unregister_buffer.call_args_list] == [p for p, _ in store.register_calls]
+        agent.wakeup(['weights'])
+        assert store.close_calls == 0 and store.unregister_buffer.call_count == len(store.register_calls)
+        rows['kv'] = FakeTensor(address)
+        agent.wakeup(['kv_cache'])
+        new = agent.kv_connector.connector_worker
+        assert new.store is store and len(store.setup_calls) == 1
+        assert new.lookup_server and new.kv_send_thread.is_alive() and new.kv_recv_thread.is_alive()
+        assert store.register_calls[-2:] == [(address, 4096), (0x2000, 4096)]
+    asyncio.run(agent.sleep(1, 'v1'))
+    assert store.close_calls == 0
+
+
+def test_committed_sleep_without_local_segment_closes_store(committed_agent, tmp_path):
+    agent, store, _ = committed_agent
+    write_store_config(tmp_path, global_segment_size=0)
+    agent.build_cache_engine()
+    asyncio.run(agent.sleep(1, 'v1'))
+    store.unregister_buffer.assert_not_called()
+    assert store.close_calls == 1
+
+
+def test_committed_sleep_unregister_failure_closes_store(committed_agent):
+    agent, store, _ = committed_agent
+    store.unregister_buffer.side_effect = [0, -1]
+    agent.build_cache_engine()
+    with pytest.raises(RuntimeError, match='unregister_buffer'):
+        asyncio.run(agent.sleep(1, 'v1'))
+    assert agent._store_session is None and store.close_calls == 1
+
+
+@pytest.mark.parametrize('change', ['register', 'rank', 'config', 'layout', 'version'])
+def test_committed_store_rebind_failure_closes_store(committed_agent, tmp_path, change):
+    agent, store, rows = committed_agent
+    agent.build_cache_engine()
+    asyncio.run(agent.sleep(1, 'v1'))
+    if change == 'register':
+        store.register_failure_at = 4
+    elif change == 'rank':
+        agent.rank = 1
+    elif change == 'config':
+        write_store_config(tmp_path, global_segment_size='4GB')
+    elif change == 'layout':
+        rows['kv'] = FakeTensor(0x3000, size=8192)
+    elif change == 'version':
+        agent.cache_config.kv_transfer_config.kv_connector_extra_config['weight_version'] = 'v2'
+    with pytest.raises(RuntimeError, match='Mooncake'):
+        agent.wakeup(['kv_cache'])
+    assert agent.state.is_sleeping and agent.kv_connector is None and store.close_calls == 1
+    assert len(store.register_calls) == (4 if change == 'register' else 2)
+
+
+def test_new_commit_discards_sleeping_segment(committed_agent):
+    agent, store, _ = committed_agent
+    agent.build_cache_engine()
+    asyncio.run(agent.sleep(1, 'v1'))
+    agent._advance_rl_store_weight_version(version='v2')
+    assert agent.can_reuse_weight_version('v2') and agent._store_session is None and store.close_calls == 1

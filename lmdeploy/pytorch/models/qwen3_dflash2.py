@@ -179,8 +179,6 @@ class DFlash2DraftModel(DFlashDraftModel):
     selection."""
 
     decoder_layer_cls = DFlash2Qwen3DecoderLayer
-    # Full GLM offload must not round every host tensor to a pinned allocator bucket.
-    prefer_pageable_cpu_offload = True
 
     def __init__(self, config, ctx_mgr, dtype=None, device=None, prefix=''):
         """Build the DFlash2 decoder, selector and initially empty graph

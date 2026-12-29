@@ -221,3 +221,20 @@ def test_fp32_lm_head(model_name, enabled):
     torch.testing.assert_close(logits, expected, rtol=0, atol=0)
     if enabled:
         assert not torch.equal(logits, torch.nn.functional.linear(hidden, weight).float())
+
+
+def test_tied_head_survives_weight_finalization_and_conversion():
+    from transformers import Qwen3Config
+
+    from lmdeploy.pytorch.models.qwen3 import Qwen3ForCausalLM
+    from lmdeploy.pytorch.weight_loader.model_weight_loader import process_weights_after_loading
+
+    config = Qwen3Config(vocab_size=128, hidden_size=64, num_hidden_layers=0, tie_word_embeddings=True)
+    with build_model_context(BuildModelContext(tie_word_embeddings=True)):
+        model = Qwen3ForCausalLM(config, None, dtype=torch.bfloat16, device='cpu')
+    embedding = model.get_input_embeddings()
+    for dtype in (torch.float32, torch.bfloat16):
+        process_weights_after_loading(model)
+        model.to(dtype=dtype)
+        assert model.lm_head.weight is embedding.weight
+        assert embedding.weight.weight_loader == embedding.weight_loader

@@ -9,7 +9,7 @@ import socket
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -96,6 +96,28 @@ def _resolve_device_backend(extra_config: Mapping[str, Any], device_type: str) -
     return backend
 
 
+@dataclass
+class StoreSession:
+    """Detached segment and its wire identity; never owns cache tensors or
+    threads."""
+
+    store: Any
+    backend: TransferBackend
+    config: MooncakeStoreConfig
+    ranks: tuple[int, int, int]
+    role: str
+    metadata: MooncakeStoreKeyMetadata
+    layout: str
+
+    def close(self) -> None:
+        try:
+            ret = self.backend.close_store(self.store)
+            if ret not in (None, 0):
+                logger.warning('Closing detached Mooncake Store returned %s', ret)
+        finally:
+            self.backend.close()
+
+
 class MooncakeStoreWorker:
     """Worker-side component of the Mooncake Store connector."""
 
@@ -111,6 +133,7 @@ class MooncakeStoreWorker:
         kv_head_replica_num: int = 1,
         store_factory: StoreFactory | None = None,
         replicate_config: Any = None,
+        session: StoreSession | None = None,
     ) -> None:
         kv_transfer_config = cast('KVTransferConfig', cache_config.kv_transfer_config)
         if global_rank < 0:
@@ -169,8 +192,23 @@ class MooncakeStoreWorker:
 
         config_path = extra_config.get('mooncake_config_path')
         self.store_config = MooncakeStoreConfig.load_from_config(config_path)
-        self._transfer_backend: TransferBackend = build_transfer_backend(
-            _resolve_device_backend(extra_config, cache_config.device_type))
+        self._registered_addresses: list[int] = []
+        self._layout = None
+        self._resume_metadata = None
+        backend = _resolve_device_backend(extra_config, cache_config.device_type)
+        if session is not None:
+            device_type = 'npu' if backend == 'ascend' else backend
+            if (session.config != self.store_config or session.ranks != self._rank_fields()
+                    or session.role != self.kv_role or session.backend.device_type != device_type
+                    or not extra_config.get('rl_weight_versioning')):
+                raise RuntimeError('Mooncake Store configuration or rank changed during sleep')
+            self._resume_metadata = session.metadata
+            self._layout = session.layout
+            self._transfer_backend = session.backend
+            self.store = session.store
+            return
+
+        self._transfer_backend = build_transfer_backend(backend)
         if self._transfer_backend.device_type == 'cuda' and self.store_config.protocol == 'ascend':
             raise ValueError(
                 "device_backend='cuda' is incompatible with protocol='ascend'; "
@@ -478,6 +516,8 @@ class MooncakeStoreWorker:
         if ret != 0:
             raise RuntimeError(
                 f'Mooncake register_buffer failed for {registration.name!r} with return code {ret}')
+        if self._layout is not None:
+            self._registered_addresses.append(registration.address)
 
     def _layout_fingerprint(self, kv_caches, state_registrations, row_block_sizes, cache_schema):
         """Identify the wire format, not addresses, capacities, or cache
@@ -559,9 +599,17 @@ class MooncakeStoreWorker:
         state_registrations, state_backing_storages = self._build_state_registrations(state_cache_pools)
         row_block_sizes = self._prepare_transfer_layout(registrations) if registrations else ()
         # Publish the same immutable identity to lookup and both transfer threads.
-        if cache_schema:
-            self.key_metadata = replace(self.key_metadata, layout_fingerprint=self._layout_fingerprint(
-                kv_caches, state_registrations, row_block_sizes, cache_schema))
+        extra = self._cache_config.kv_transfer_config.kv_connector_extra_config
+        # Check layouts even without a wire fingerprint, without changing existing Store keys.
+        reusable = self.store_config.global_segment_size > 0 and extra.get('rl_weight_versioning')
+        if cache_schema or reusable:
+            layout = self._layout_fingerprint(kv_caches, state_registrations, row_block_sizes, cache_schema)
+            if self._resume_metadata is not None and layout != self._layout:
+                raise RuntimeError('Mooncake Store cache layout changed during sleep')
+            if reusable:
+                self._layout = layout
+            if cache_schema:
+                self.key_metadata = replace(self.key_metadata, layout_fingerprint=layout)
         publication_registration = ()
         if compact:
             # Registered host tags avoid GPU copies/synchronization in the I/O threads.
@@ -572,6 +620,8 @@ class MooncakeStoreWorker:
             self._publication_buffer = buf
             publication_registration = (MooncakeStoreRegistration('publication_ids', buf.ctypes.data, buf.nbytes),)
             self.key_metadata = replace(self.key_metadata, tagged_shards=True)
+        if self._resume_metadata is not None and self.key_metadata != self._resume_metadata:
+            raise RuntimeError('Mooncake Store namespace or schema changed during sleep')
         total = len(registrations) + len(state_registrations) + len(route_registrations) + len(publication_registration)
         total_bytes = sum(registration.size for registration in registrations)
         total_bytes += sum(registration.size for registration in state_registrations)
@@ -842,11 +892,7 @@ class MooncakeStoreWorker:
         )
         return (matched_tokens, predecessor) if coverage_limit else matched_tokens
 
-    def shutdown(self) -> None:
-        """Release Mooncake resources exactly once.
-
-        Transfer threads drain and join before the backend closes the store.
-        """
+    def _stop_io(self) -> None:
         lookup_server = self.lookup_server
         self.lookup_server = None
         if lookup_server is not None:
@@ -862,6 +908,31 @@ class MooncakeStoreWorker:
             sender.close()
             self.kv_send_thread = None
 
+    def suspend(self) -> StoreSession | None:
+        """Drain I/O and return only the self-hosted segment, never its old
+        addresses."""
+        if self._layout is None:
+            self.shutdown()
+            return None
+        self._stop_io()
+        try:
+            for address in self._registered_addresses:
+                ret = self._transfer_backend.unregister_buffer(self.store, address)
+                if ret != 0:
+                    raise RuntimeError(f'Mooncake unregister_buffer failed with return code {ret}')
+        except Exception:
+            self.shutdown()
+            raise
+        session = StoreSession(self.store, self._transfer_backend, self.store_config, self._rank_fields(),
+                               self.kv_role, self.key_metadata, self._layout)
+        self.store = None
+        self._routed_experts_cache = None
+        self._publication_buffer = None
+        return session
+
+    def shutdown(self) -> None:
+        """Drain and close unless ownership passed to a detached session."""
+        self._stop_io()
         store = self.store
         self.store = None
         if store is not None:
@@ -874,6 +945,6 @@ class MooncakeStoreWorker:
             log('Mooncake Store interaction after: operation=close global_rank=%d tp_rank=%d tp_size=%d '
                 'status=%s elapsed_ms=%.3f ret=%s',
                 *self._rank_fields(), status, (time.perf_counter() - start) * 1000, ret)
-        self._transfer_backend.close()
+            self._transfer_backend.close()
         self._routed_experts_cache = None
         self._publication_buffer = None

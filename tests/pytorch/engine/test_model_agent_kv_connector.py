@@ -81,6 +81,7 @@ def test_factory_forwards_worker_rank_context(monkeypatch):
         'tp_rank': 3,
         'tp_size': 8,
         'kv_head_replica_num': 1,
+        'store_session': None,
     }
 
 
@@ -179,6 +180,7 @@ def test_build_cache_engine_replaces_connector_and_registers_row_mapping(monkeyp
         'tp_rank': 3,
         'tp_size': 8,
         'kv_head_replica_num': 4,
+        'store_session': None,
     }
     assert events[5] == (
         'register', {

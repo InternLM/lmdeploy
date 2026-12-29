@@ -11,6 +11,8 @@ from .base import KVConnectorBase, KVConnectorRole
 if TYPE_CHECKING:
     from lmdeploy.pytorch.config import CacheConfig, DistConfig
 
+    from .mooncake.store.worker import StoreSession
+
 
 def prepare_kv_connector_config(
     cache_config: CacheConfig,
@@ -74,6 +76,7 @@ def build_kv_connector(
     tp_rank: int = 0,
     tp_size: int = 1,
     kv_head_replica_num: int = 1,
+    store_session: StoreSession | None = None,
 ) -> KVConnectorBase | None:
     """Build the configured connector without importing optional backends
     eagerly."""
@@ -93,6 +96,7 @@ def build_kv_connector(
             tp_rank=tp_rank,
             tp_size=tp_size,
             kv_head_replica_num=kv_head_replica_num,
+            store_session=store_session,
         )
 
     raise ValueError(f'Unsupported KV connector: {connector_name!r}')
