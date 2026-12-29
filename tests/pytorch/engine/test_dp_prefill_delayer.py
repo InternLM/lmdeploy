@@ -661,3 +661,17 @@ def test_idle_observe_prevents_spurious_missed_target_and_period_gates_dp(make_m
 
     prefill_maker = make_maker(enable_prefill_delayer=False, dp_prefill_period=4, role=EngineRole.Prefill)
     assert not prefill_maker._dp_alignment_enabled()
+
+
+def test_has_prefillable_work_recognizes_non_empty_mixed_chunks(make_maker):
+    maker = make_maker(enable_prefill_delayer=True)
+    _start_decode(maker)
+    assert not maker.scheduler.has_waiting()
+    assert not maker.has_pending_long_context_chunk()
+    assert maker._has_prefillable_work() is False
+
+    maker.mixed_chunks = []
+    assert maker._has_prefillable_work() is False
+
+    maker.mixed_chunks = [object()]
+    assert maker._has_prefillable_work() is True

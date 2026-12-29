@@ -1723,7 +1723,7 @@ class InputsMakerAsync:
         return (total - bm.get_num_free_gpu_blocks()) / total
 
     def _has_prefillable_work(self) -> bool:
-        if self.has_pending_long_context_chunk():
+        if self.has_pending_long_context_chunk() or bool(getattr(self, 'mixed_chunks', None)):
             return True
         scheduler = self.scheduler
         if not scheduler.has_waiting() or scheduler.num_ready() + scheduler.num_running() >= self.config.max_batches:
