@@ -3,10 +3,14 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+import torch
 from fastapi import APIRouter
 
 from lmdeploy.messages import PytorchEngineConfig, RequestMetrics, request_timing
 from lmdeploy.pytorch.disagg.config import EngineRole
+from lmdeploy.pytorch.engine.engine_loop import EngineLoop, EngineLoopConfig
+from lmdeploy.pytorch.engine.model_agent import BatchedOutputs
+from lmdeploy.pytorch.messages import MessageStatus
 from lmdeploy.serve.openai.endpoints.generate import register
 from lmdeploy.serve.openai.protocol import GenerateReqInput
 from lmdeploy.trace import PrefillMetrics
@@ -119,6 +123,34 @@ def test_request_timing_summarizes_events_and_tokens():
     assert timing['cached_tokens'] == 3
     assert timing['prefill']['computed_tokens'] == 4
     assert request_timing(None, 1) is None
+
+
+def test_engine_loop_records_first_token_without_tracing(monkeypatch):
+    monkeypatch.setattr('lmdeploy.pytorch.engine.engine_loop.TRACE_ENABLED', False)
+    seq = SimpleNamespace(status=MessageStatus.RUNNING, num_token_ids=1, generated_ids=[1], session_id=7,
+                          input_start_pos=0, input_end_pos=96, cached_tokens=0, remote_prefill_cached_tokens=None,
+                          resp=SimpleNamespace(_input_logprobs=None, data=None, first_token_timestamp=0,
+                                               prefill_summary=None),
+                          resp_cache=False, sampling_param=SimpleNamespace(num_logprobs=0), routed_experts=None,
+                          return_ce_loss=False, return_logits=False, prefill_trace=None,
+                          engine_events=[
+                              SimpleNamespace(type=SimpleNamespace(name='QUEUED'), timestamp=8.0),
+                              SimpleNamespace(type=SimpleNamespace(name='SCHEDULED'), timestamp=9.0),
+                          ])
+    loop = EngineLoop.__new__(EngineLoop)
+    loop.config = EngineLoopConfig(role=EngineRole.Hybrid)
+    loop.seq_strategy = SimpleNamespace(update_running=lambda **kwargs: None)
+    loop.scheduler = SimpleNamespace(cache_routed_experts=lambda seqs: None)
+    for stamp, terminal in [(10.0, False), (11.0, False), (12.0, True)]:
+        native_output = BatchedOutputs(next_token_ids=torch.tensor([1]), stopped=torch.tensor([terminal]),
+                                       new_token_timestamp=stamp)
+        output = loop._make_infer_outputs(native_output, [seq], None, None)[7]
+    timing = request_timing(output.req_metrics, 3)
+    assert output.req_metrics.first_token_timestamp == 10.0
+    assert timing['queue_s'] == pytest.approx(1.0)
+    assert timing['prefill_s'] == pytest.approx(1.0)
+    assert timing['decode_s'] == pytest.approx(2.0)
+    assert timing['tpot_s'] == pytest.approx(1.0)
 
 
 def test_generate_stream_puts_timing_only_on_the_final_chunk_when_requested():
