@@ -21,6 +21,7 @@ logger = get_logger('lmdeploy')
 QUANT_SAFE_WEIGHTS_NAME = 'quant_model_weights.safetensors'
 QUANT_SAFE_WEIGHTS_INDEX_NAME = 'quant_model_weights.safetensors.index.json'
 _runai_env_lock = threading.RLock()
+_LOAD_WEIGHT_CALLS = 0
 
 
 @contextmanager
@@ -42,10 +43,17 @@ def _runai_option_environment(config):
                     os.environ[env_key] = value
 
 
+def get_load_weight_calls() -> int:
+    """Count parameter loads dispatched by this worker."""
+    return _LOAD_WEIGHT_CALLS
+
+
 def load_weight(param: torch.nn.Parameter, loaded_weight: torch.Tensor, **kwargs):
     """Load weight."""
+    global _LOAD_WEIGHT_CALLS
     if getattr(param, 'require_matching_dtype', False) and loaded_weight.dtype != param.dtype:
         raise TypeError(f'Expected {param.dtype} checkpoint weight, got {loaded_weight.dtype}.')
+    _LOAD_WEIGHT_CALLS += 1
     if hasattr(param, 'weight_loader'):
         param.weight_loader(param, loaded_weight, **kwargs)
     else:

@@ -2635,6 +2635,36 @@ class TestCheckpointEngineWeightUpdate:
         assert 'engine is awake' in message
         assert not any(isinstance(event, tuple) and event[0] == 'load_weights' for event in events)
 
+    def test_skipped_llama_weights_cannot_recover_partial_update(self, monkeypatch):
+        from transformers import LlamaConfig
+
+        from lmdeploy.pytorch.models.llama import LlamaForCausalLM
+
+        config = LlamaConfig(vocab_size=16, hidden_size=16, intermediate_size=32, num_hidden_layers=1,
+                             num_attention_heads=2)
+        model = LlamaForCausalLM(config, ctx_mgr=None, dtype=torch.float32, device=torch.device('cpu'))
+        agent = self._make_agent([])
+        agent.patched_model.model = model
+        agent._update_params_ipc_event = None
+        monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
+
+        def update(weights):
+            bucket = FlattenedTensorBucket(named_tensors=weights)
+            agent._update_params_ipc_tensor = bucket.get_flattened_tensor()
+            payload = pybase64.b64encode(pickle.dumps({'metadata': bucket.metadata})).decode()
+            agent.update_params(UpdateParamsRequest(serialized_named_tensors=payload,
+                                                    load_format='flattened_bucket', finished=True))
+
+        norm = model.model.norm.weight
+        with pytest.raises(KeyError, match='missing'):
+            update([('model.norm.weight', torch.zeros_like(norm)), ('missing', torch.ones(1))])
+        assert agent.has_dirty_weight_update() and not norm.count_nonzero()
+        with pytest.raises(RuntimeError, match='reload'):
+            update([('model.layers.0.self_attn.rotary_emb.inv_freq', torch.ones(4))])
+        assert agent.has_dirty_weight_update() and not getattr(agent, '_update_params_pending', False)
+        update([('model.norm.weight', torch.ones_like(norm))])
+        assert not agent.has_dirty_weight_update() and torch.all(norm == 1)
+
 
 class TestMemDecodeModelAgentLifecycle:
 

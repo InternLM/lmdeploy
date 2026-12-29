@@ -51,6 +51,7 @@ from lmdeploy.pytorch.strategies.base.model_agent import ExtraInputs, ExtraOutpu
 from lmdeploy.pytorch.utils import get_gpu_memory, monkey_patch_hf_modules_cache, wait_for_async_tasks
 from lmdeploy.pytorch.weight_loader.model_weight_loader import (
     ModelWeightLoader,
+    get_load_weight_calls,
     load_model_weights,
     process_weights_after_loading,
 )
@@ -2492,6 +2493,28 @@ class BaseModelAgent:
         if peer_error is not None:
             raise RuntimeError(peer_error)
 
+    @staticmethod
+    def _model_write_marker(model):
+        generation = getattr(model, '_online_write_generation', None)
+        if isinstance(generation, int):
+            return 'gen', generation
+        loader = getattr(type(model), 'load_weights', None)
+        if (isinstance(model, torch.nn.Module) and 'load_weights' not in vars(model)
+                and getattr(loader, '__module__', '').startswith('lmdeploy.pytorch.models.')):
+            return 'loader', get_load_weight_calls()
+        return None
+
+    def _load_bucket_weights(self, model, weights):
+        """Track partial writes on failure and assume custom loaders write."""
+        before = self._model_write_marker(model)
+        try:
+            model.load_weights(iter(weights))
+        finally:
+            if before is None or self._model_write_marker(model) != before:
+                self._weight_update_mutated = True
+                self._pending_weight_version = None
+                self._pending_offloaded_restore = False
+
     def _load_updated_weight_bucket(self, weights: list[tuple[str, torch.Tensor]], op_name: str):
         """Load one externally supplied bucket into the target and draft
         models."""
@@ -2504,25 +2527,12 @@ class BaseModelAgent:
                                                 (spec_model, draft_weights, 'draft')]:
                 if target is None or not target_weights:
                     continue
-                # Only clear prior offloaded-restore state once this round actually mutates weights.
-                tracks_gen = isinstance(getattr(target, '_online_write_generation', None), int)
-                before_gen = target._online_write_generation if tracks_gen else None
-                if not tracks_gen:
-                    self._weight_update_mutated = True
-                    self._pending_weight_version = None
-                    self._pending_offloaded_restore = False
                 begin_upd = getattr(target, 'begin_weight_update', None)
                 if begin_upd is not None:
                     begin_upd()
                 renamed = list(ModelWeightLoader._rename_weights_iterator(target_weights, target))
                 logger.info(f'{op_name}: {tag}_num_tensors={len(renamed)}')
-                try:
-                    target.load_weights(iter(renamed))
-                finally:
-                    if tracks_gen and target._online_write_generation != before_gen:
-                        self._weight_update_mutated = True
-                        self._pending_weight_version = None
-                        self._pending_offloaded_restore = False
+                self._load_bucket_weights(target, renamed)
         except Exception:
             self._abort_updated_models()
             raise
@@ -2781,7 +2791,7 @@ class BaseModelAgent:
         # The vote includes writes on other ranks and in previous buckets.
         # An empty marker must not open a new model transaction or publish a
         # Store generation. Legacy models still run their finalization hooks.
-        empty_round = from_update_params and not self._weight_update_mutated and peer_error is None
+        empty_round = not self._weight_update_mutated and peer_error is None
         if empty_round:
             dirty_error = self._gather_first_rank_error(
                 'A failed update requires a full reload before a final marker.'
@@ -2789,7 +2799,8 @@ class BaseModelAgent:
             )
             if dirty_error is not None:
                 raise RuntimeError(dirty_error)
-            if callable(getattr(model, 'begin_weight_update', None)) or hasattr(model, '_weights_materialized'):
+            if from_update_params and (callable(getattr(model, 'begin_weight_update', None))
+                                       or hasattr(model, '_weights_materialized')):
                 self._validate_empty_weight_round(model)
                 return
         if peer_error is None:
@@ -2818,7 +2829,7 @@ class BaseModelAgent:
             if not versioned:
                 peer_error = self._gather_first_rank_error(local_error)
 
-        if versioned and empty_round and peer_error is None:
+        if versioned and from_update_params and empty_round and peer_error is None:
             peer_error = self._gather_first_rank_error(local_error)
             if peer_error is None:
                 self._rl_store_needs_commit = self._pre_update_rl_store_needs_commit
@@ -3149,23 +3160,11 @@ class BaseModelAgent:
             loaded_targets: list[Any] = []
             for m, w, tag in prepared:
                 loaded_targets.append(m)
-                tracks_gen = isinstance(getattr(m, '_online_write_generation', None), int)
-                before_gen = m._online_write_generation if tracks_gen else None
-                if not tracks_gen:
-                    self._weight_update_mutated = True
-                    self._pending_weight_version = None
-                    self._pending_offloaded_restore = False
                 begin_upd = getattr(m, 'begin_weight_update', None)
                 if begin_upd is not None:
                     begin_upd()
                 logger.debug(f'Update_params: {tag}_num_tensors={len(w)}')
-                try:
-                    m.load_weights(iter(w))
-                finally:
-                    if tracks_gen and m._online_write_generation != before_gen:
-                        self._weight_update_mutated = True
-                        self._pending_weight_version = None
-                        self._pending_offloaded_restore = False
+                self._load_bucket_weights(m, w)
 
                 if self._update_params_ipc_event is not None:
                     self._update_params_ipc_event.record()

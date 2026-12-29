@@ -125,6 +125,7 @@ class V41IndexScoreMeta(_V4IndexScoreMeta):
     seq_block_offsets: torch.Tensor | None = None
     token_seq: torch.Tensor | None = None
     _block_offsets: torch.Tensor | None = field(default=None, init=False, repr=False)
+    _shared_block_offsets: list[torch.Tensor | None] | None = field(default=None, init=False, repr=False)
 
     @property
     def num_block_cols(self) -> int:
@@ -139,6 +140,8 @@ class V41IndexScoreMeta(_V4IndexScoreMeta):
     def resolve_block_offsets(self) -> torch.Tensor | None:
         """Materialize and cache the per-row int32 contiguous page table on
         demand."""
+        if self._block_offsets is None and self._shared_block_offsets is not None:
+            self._block_offsets = self._shared_block_offsets[0]
         if self._block_offsets is None and self.seq_block_offsets is not None and self.token_seq is not None:
             if self.token_seq.numel() > 0:
                 expanded = self.seq_block_offsets.index_select(0, self.token_seq)
@@ -149,6 +152,8 @@ class V41IndexScoreMeta(_V4IndexScoreMeta):
             if not expanded.is_contiguous():
                 expanded = expanded.contiguous()
             self._block_offsets = expanded
+            if self._shared_block_offsets is not None:
+                self._shared_block_offsets[0] = expanded
         return self._block_offsets
 
     @property
@@ -539,6 +544,7 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
         *,
         seq_block_offsets: torch.Tensor | None = None,
         token_seq: torch.Tensor | None = None,
+        shared_block_offsets: list[torch.Tensor | None] | None = None,
     ) -> V41IndexScoreMeta:
         """Build int32 page-table and sequence metadata for sparse indexer
         scoring."""
@@ -583,7 +589,7 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
             schedule_metadata = deep_gemm.get_paged_mqa_logits_metadata(
                 context_lens, entries_per_block, deep_gemm.get_num_sms())
 
-        return V41IndexScoreMeta(
+        score_meta = V41IndexScoreMeta(
             context_lens=context_lens,
             topk_seqlens=topk_seqlens,
             block_offsets=page_table,
@@ -593,6 +599,8 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
             seq_block_offsets=seq_block_offsets,
             token_seq=token_seq,
         )
+        score_meta._shared_block_offsets = shared_block_offsets
+        return score_meta
 
     @staticmethod
     def _precompute_decode(
@@ -854,6 +862,7 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
         if not seq_page_table.is_contiguous():
             seq_page_table = seq_page_table.contiguous()
         max_blocks = seq_page_table.size(1)
+        shared_page_table: list[torch.Tensor | None] = [None]
 
         for ratio in (1, 2):
             entries_per_block = meta.block_size // ratio
@@ -882,7 +891,8 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
                 row_cl = torch.empty((0, ), dtype=torch.int32, device=device)
 
             ratio_meta.index_score_meta = V41AttentionMetadata._build_index_score_meta(
-                meta, ratio, row_cl, None, seq_block_offsets=seq_page_table, token_seq=token_seq)
+                meta, ratio, row_cl, None, seq_block_offsets=seq_page_table, token_seq=token_seq,
+                shared_block_offsets=shared_page_table)
 
         if token_seq.numel() > 0:
             token_slot = slot.index_select(0, token_seq)

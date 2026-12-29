@@ -984,7 +984,7 @@ def _drop_thinking_messages(messages: list[dict[str, Any]]) -> list[dict[str, An
     return result
 
 
-def _resolve_task_target_index(messages: list[dict[str, Any]], task: str) -> int:
+def _resolve_task_target_index(messages: list[dict[str, Any]], task: str, *, context_len: int) -> int:
     """Validate an explicit quick-instruction task and return its target user
     message index."""
     if task not in VALID_TASKS or not messages:
@@ -997,15 +997,17 @@ def _resolve_task_target_index(messages: list[dict[str, Any]], task: str) -> int
             target_idx -= 1
     if messages[target_idx].get('role') != 'user':
         raise ValueError('A DeepSeek quick instruction requires a supported task on the final user turn')
+    if target_idx < context_len and messages[target_idx].get('task') != task:
+        raise ValueError('Cannot change quick-instruction task on a user turn already rendered in context')
     return target_idx
 
 
-def _apply_tail_task(messages: list[dict[str, Any]], task: str | None) -> list[dict[str, Any]]:
+def _apply_tail_task(messages: list[dict[str, Any]], task: str | None, *, context_len: int = 0) -> list[dict[str, Any]]:
     """Return a shallow copy of ``messages`` with ``task`` attached to the
     final user turn."""
     if task is None:
         return messages
-    target_idx = _resolve_task_target_index(messages, task)
+    target_idx = _resolve_task_target_index(messages, task, context_len=context_len)
     updated = list(messages)
     updated[target_idx] = {**updated[target_idx], 'task': task}
     return updated
@@ -1023,7 +1025,7 @@ def _encode_messages_text(
     """Encode preprocessed (text-only) messages into the V4.1 prompt format."""
     context = context if context else []
 
-    full_messages = _apply_tail_task(context + messages, task)
+    full_messages = _apply_tail_task(context + messages, task, context_len=len(context))
 
     prompt = _special(bos_token if add_default_bos_token and len(context) == 0 else '')
 
@@ -1072,7 +1074,7 @@ def encode_messages(
     for msg in raw_full:
         _validate_no_image_sp_tokens(msg)
     if task is not None:
-        _resolve_task_target_index(raw_full, task)
+        _resolve_task_target_index(raw_full, task, context_len=len(context) if context else 0)
 
     # Collect images only after tool results are in their final prompt order.
     context = merge_tool_messages(context or [])
