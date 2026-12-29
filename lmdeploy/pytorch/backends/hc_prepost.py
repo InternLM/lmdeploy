@@ -20,6 +20,10 @@ class HCPrePostImpl(ABC):
         Pre."""
         raise NotImplementedError
 
+    def try_prefill_mixes(self, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor | None:
+        """Optionally project and RMS-scale a complete prefill."""
+        return None
+
     def prepare_projection_weight(self, weight: torch.Tensor) -> torch.Tensor | None:
         """Prepare an optional projection layout after loading model
         weights."""

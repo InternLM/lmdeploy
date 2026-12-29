@@ -6,9 +6,23 @@ from lmdeploy.pytorch.backends.hc_prepost import HCPrePostImpl
 from lmdeploy.pytorch.kernels.cuda.dsv4.hc_prepost import hc_post_expand, hc_pre_reduce, hc_pre_reduce_norm
 
 
+@torch.compile(dynamic=True, fullgraph=True)
+def _widen_and_mean_square(x: torch.Tensor):
+    wide = x.float()
+    return wide, wide.square().mean(-1, keepdim=True)
+
+
+@torch.compile(dynamic=True, fullgraph=True)
+def _scale_projection(mixes: torch.Tensor, mean_square: torch.Tensor, eps: float):
+    return mixes * torch.rsqrt(mean_square + eps)
+
+
 class TritonHCPrePostImpl(HCPrePostImpl):
 
     def __init__(self, hc_mult: int, sinkhorn_iters: int, eps: float):
+        from .step_metadata import register_piecewise_graph_impl
+        self._graph_execution = None
+        register_piecewise_graph_impl(self)
         self.hc_mult = hc_mult
         self.sinkhorn_iters = sinkhorn_iters
         self.eps = eps
@@ -36,6 +50,39 @@ class TritonHCPrePostImpl(HCPrePostImpl):
 
         return hc_post_pre(x, residual, post, comb, fn, scale, base, norm_weight, self.sinkhorn_iters,
                            self.eps, norm_eps)
+
+    def supports_piecewise_cuda_graph(self) -> bool:
+        return True
+
+    def enable_piecewise_cuda_graph(self) -> None:
+        from lmdeploy.pytorch.distributed import get_dist_manager
+
+        from .graph_runner.piecewise import get_piecewise_graph_execution
+        dist = get_dist_manager().current_context().dist_config
+        if self.hc_mult == 4 and (dist.dp, dist.attn_tp, dist.ep) == (8, 1, 8):
+            self._graph_execution = get_piecewise_graph_execution
+
+    def try_prefill_mixes(self, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor | None:
+        # Only the exact large prefill is warmed and captured with this reduction.
+        execution = self._graph_execution() if self._graph_execution is not None else None
+        if (execution is None or execution.raw_tokens != 8192 or execution.token_bucket != 8192
+                or x.shape != (1, 8192, 16384) or x.dtype != torch.bfloat16 or not x.is_contiguous()
+                or weight.shape != (24, 16384) or weight.dtype != torch.float32 or not weight.is_contiguous()
+                or x.device != weight.device or not x.is_cuda or torch.backends.cuda.matmul.allow_tf32
+                or torch.cuda.get_device_capability(x.device) != (9, 0)):
+            return None
+        from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
+        manager = get_step_ctx_manager()
+        if (manager is None or manager.build_ctx.moe_backend != 'deepgemm_mega_moe'
+                or manager.build_ctx.enable_deterministic):
+            return None
+        ctx = manager.current_context()
+        if ctx is None or ctx.is_decoding or not ctx.cache_config.dflash2_piecewise:
+            return None
+        # Keep the rounded post, FP32 GEMM shape and weight layout. The mean
+        # square is available before GEMM without rereading the FP32 input.
+        wide, mean_square = _widen_and_mean_square(x)
+        return _scale_projection(torch.nn.functional.linear(wide, weight), mean_square, eps)
 
     def prepare_projection_weight(self, weight: torch.Tensor) -> torch.Tensor | None:
         if (self.hc_mult == 4 and weight.is_cuda

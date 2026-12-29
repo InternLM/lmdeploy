@@ -36,6 +36,35 @@ def _store_state(state: torch.Tensor, value: torch.Tensor,
     _state_scatter(state.unsqueeze(1), ids, torch.zeros_like(ids), value)
 
 
+def _can_write_kda_bridge(bridge: torch.Tensor, meta: Any) -> bool:
+    """Check live compact metadata against the graph-owned storage."""
+    from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
+
+    from .gated_delta_rule import CudaCompactGatedDeltaMeta
+
+    if (type(meta) is not CudaCompactGatedDeltaMeta or meta.is_decoding
+            or type(meta.ssm_state_meta) is not SSMStateMetadata
+            or type(meta.ssm_prefill_meta) is not SSMPrefillMetadata):
+        return False
+    storage = bridge.untyped_storage()
+    begin = storage.data_ptr()
+    end = begin + storage.nbytes()
+    device = bridge.device
+    for record in (meta, meta.ssm_state_meta, meta.ssm_prefill_meta):
+        for value in vars(record).values():
+            if type(value) is torch.Tensor:
+                if value.layout != torch.strided or value.device != device:
+                    return False
+                buf = value.untyped_storage()
+                address = buf.data_ptr()
+                if address < end and begin < address + buf.nbytes():
+                    return False
+            elif (value is not None and type(value) not in (int, float, bool)
+                  and value is not meta.ssm_state_meta and value is not meta.ssm_prefill_meta):
+                return False
+    return True
+
+
 class CudaKdaImpl(KdaImpl):
     """FLA prefill and shared channelwise gated-delta decode."""
 
@@ -95,14 +124,31 @@ class CudaKdaImpl(KdaImpl):
 
         original_forward = self.forward
 
+        class KdaOutputAdapter(ViewTolerantPaddedAdapter):
+
+            validated_replay_kwarg = 'metadata'
+
+            @staticmethod
+            def validate_replay_output(bridge, _args, kwargs):
+                execution = get_piecewise_graph_execution()
+                # Reading the state tables costs more than a copy on small chunks.
+                return (execution.raw_tokens == execution.token_bucket >= 4096
+                        and bridge.layout == torch.strided and bridge.is_contiguous()
+                        and _can_write_kda_bridge(bridge, kwargs['metadata']))
+
+        direct = self.indexed_state and self.flashkda_supports_checkpoints
+
         @eager_boundary(
-            adapter_factory=partial(ViewTolerantPaddedAdapter, token_axis=1),
+            adapter_factory=partial(KdaOutputAdapter, token_axis=1),
             reuse_bridge_after_next_step=True,
+            replay_out_kwarg='pcg_out' if direct else None,
         )
-        def run_eager(mixed_qkv, raw_gate, raw_beta, *args, **kwargs):
+        def run_eager(mixed_qkv, raw_gate, raw_beta, *args, pcg_out=None, **kwargs):
             execution = get_piecewise_graph_execution()
             assert execution is not None
             rows = execution.raw_tokens
+            if pcg_out is not None:
+                return self.forward_indexed(mixed_qkv, raw_gate, raw_beta, *args, pcg_out=pcg_out, **kwargs)
             return original_forward(mixed_qkv[:, :rows], raw_gate[:, :rows], raw_beta[:, :rows], *args, **kwargs)
 
         def piecewise_forward(mixed_qkv, raw_gate, raw_beta, *args, **kwargs):
@@ -471,11 +517,13 @@ class CudaKdaImpl(KdaImpl):
         num_heads: int,
         head_dim: int,
         lower_bound: float,
+        *,
+        pcg_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         from .causal_conv1d import CausalConv1dTilelangImpl
         ids = metadata.ssm_state_meta
         mixed = CausalConv1dTilelangImpl.forward_indexed(
-            mixed_qkv, conv_weight, conv_bias, conv_state, metadata, 'silu')
+            mixed_qkv, conv_weight, conv_bias, conv_state, metadata, 'silu', pcg_prefill=pcg_out is not None)
         q, k, v = [x.unflatten(-1, (num_heads, head_dim))
                    for x in mixed.split(num_heads * head_dim, dim=-1)]
         gate = raw_gate.unflatten(-1, (num_heads, head_dim)).contiguous()
@@ -494,6 +542,11 @@ class CudaKdaImpl(KdaImpl):
                 and recurrent_state.dtype in (torch.float32, torch.bfloat16) and lower_bound is not None
                 and recurrent_state[0].is_contiguous()
                 and (prefill.checkpoint_ids is None or self.flashkda_supports_checkpoints)):
+            if (pcg_out is not None and self.flashkda_supports_checkpoints
+                    and pcg_out.shape == gate.shape and pcg_out.dtype == gate.dtype and pcg_out.device == gate.device):
+                return self.flashkda_prefill(q, k, v, gate, beta, recurrent_state, ids.input_state_ids,
+                                             ids.output_state_ids[:, 0], prefill, a_log, dt_bias, lower_bound,
+                                             out=pcg_out)
             return self.flashkda_prefill(q, k, v, gate, beta, recurrent_state, ids.input_state_ids,
                                          ids.output_state_ids[:, 0], prefill, a_log, dt_bias, lower_bound)
         # indexed_chunk_kda normalizes projection views for FLA's chunk math.

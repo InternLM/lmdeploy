@@ -75,6 +75,11 @@ class HcPrePost(nn.Module):
         if x_fp32 is not None:
             assert x_fp32.shape == x.shape and x_fp32.dtype == torch.float32
         x = x.flatten(2)
+        if x_fp32 is None and x.device.type == 'cuda' and x.size(1) >= 8192:
+            mixes = self.impl.try_prefill_mixes(x, hc_fn, norm_eps)
+            if mixes is not None:
+                return self.impl.pre(hidden_states, mixes, hc_scale, hc_base, dtype,
+                                     norm_weight=norm_weight, norm_eps=norm_eps)
         # Long prefills amortize the additional compiled-call overhead.
         if x_fp32 is not None:
             x = x_fp32.flatten(2)

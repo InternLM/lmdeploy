@@ -857,3 +857,92 @@ def test_check_dflash2_before_workspace_allocation(monkeypatch, peer):
     with pytest.raises(RuntimeError, match='identical model build settings') if peer else nullcontext():
         agent.build_model()
     assert events == (['agreement'] if peer else ['agreement', 'target', 'draft'])
+
+
+@pytest.mark.parametrize('dp,hc_mult,enabled', [(4, 4, False), (8, 3, False), (8, 4, True)])
+def test_pcg_hc_installed_per_topology(monkeypatch, dp, hc_mult, enabled):
+    from lmdeploy.pytorch import distributed
+    from lmdeploy.pytorch.backends.cuda.hc_prepost import TritonHCPrePostImpl
+    manager = SimpleNamespace(current_context=lambda: SimpleNamespace(dist_config=_dist(dp)))
+    monkeypatch.setattr(distributed, 'get_dist_manager', lambda: manager)
+    impl = TritonHCPrePostImpl(hc_mult, 20, 1e-6)
+    assert impl._graph_execution is None
+    plan = CudaStepMetaPlan((), (), implementations=(impl,))
+    assert plan.enable_piecewise_cuda_graph()
+    assert (impl._graph_execution is not None) == enabled
+
+
+@pytest.fixture
+def hc_prefill_context():
+    from lmdeploy.pytorch.model_inputs import BuildModelContext, StepContextManager, step_ctx_manager
+
+    manager = StepContextManager(BuildModelContext(moe_backend='deepgemm_mega_moe', num_spec_tokens=7))
+    cache = _cache()
+    cache.dflash2_piecewise = True
+    ctx = SimpleNamespace(is_decoding=False, cache_config=cache)
+    with step_ctx_manager(manager), manager.context(ctx):
+        yield manager
+
+
+@pytest.mark.parametrize('raw,bucket,arch,tf32,contiguous,qualified', [
+    (8192, 8192, 9, False, True, True),
+    (8192, 8192, 9, False, False, False),
+    (8191, 8192, 9, False, True, False),
+    (8192, 16384, 9, False, True, False),
+    (8192, 8192, 8, False, True, False),
+    (8192, 8192, 9, True, True, False),
+])
+def test_pcg_hc_guards(monkeypatch, hc_prefill_context, raw, bucket, arch, tf32, contiguous, qualified):
+    from lmdeploy.pytorch.backends.cuda import hc_prepost as hc
+    impl = hc.TritonHCPrePostImpl(4, 20, 1e-6)
+    impl._graph_execution = piecewise.get_piecewise_graph_execution
+    x = SimpleNamespace(shape=(1, 8192, 16384), dtype=torch.bfloat16, device='cuda', is_cuda=True,
+                        is_contiguous=lambda: contiguous)
+    w = SimpleNamespace(shape=(24, 16384), dtype=torch.float32, device='cuda', is_contiguous=lambda: True)
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: (arch, 0))
+    monkeypatch.setattr(torch.backends.cuda, 'matmul', SimpleNamespace(allow_tf32=tf32))
+    monkeypatch.setattr(hc, '_widen_and_mean_square', lambda x: ('wide', 'mean'))
+    monkeypatch.setattr(torch.nn.functional, 'linear', lambda x, w: (x, w))
+    monkeypatch.setattr(hc, '_scale_projection', lambda product, mean, eps: (product, mean, eps))
+    assert impl.try_prefill_mixes(x, w, 1e-5) is None
+    with piecewise.piecewise_graph_execution(raw, bucket):
+        mixes = impl.try_prefill_mixes(x, w, 1e-5)
+    assert mixes == ((('wide', w), 'mean', 1e-5) if qualified else None)
+    if qualified:
+        ctx = hc_prefill_context.current_context()
+        build = hc_prefill_context.build_ctx
+        for obj, attr, value in [(build, 'moe_backend', 'default'), (build, 'enable_deterministic', True),
+                                 (ctx, 'is_decoding', True), (ctx.cache_config, 'dflash2_piecewise', False)]:
+            with monkeypatch.context() as change, piecewise.piecewise_graph_execution(raw, bucket):
+                change.setattr(obj, attr, value)
+                assert impl.try_prefill_mixes(x, w, 1e-5) is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+@torch.inference_mode()
+def test_pcg_hc_mixes_match_eager(hc_prefill_context):
+    from lmdeploy.pytorch.backends.cuda.hc_prepost import TritonHCPrePostImpl
+    from lmdeploy.pytorch.nn.hc_prepost import _cast_fp32
+    from lmdeploy.pytorch.nn.norm import rms_scale
+    if torch.cuda.get_device_capability() != (9, 0) or torch.backends.cuda.matmul.allow_tf32:
+        pytest.skip('requires SM90 and FP32 arithmetic')
+    impl = TritonHCPrePostImpl(4, 20, 1e-6)
+    impl._graph_execution = piecewise.get_piecewise_graph_execution
+    x = torch.randn(1, 8192, 16384, device='cuda', dtype=torch.bfloat16)
+    weight = torch.randn(24, 16384, device='cuda', dtype=torch.float32)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream), piecewise.piecewise_graph_execution(8192, 8192):
+        for _ in range(3):
+            impl.try_prefill_mixes(x, weight, 1e-5)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            result = impl.try_prefill_mixes(x, weight, 1e-5)
+        assert result is not None
+        for _ in range(3):
+            x.normal_()
+            weight.normal_()
+            graph.replay()
+            full = _cast_fp32(x)
+            ref = rms_scale(torch.nn.functional.linear(full, weight), full, eps=1e-5)
+            assert torch.equal(result.view(torch.uint8), ref.view(torch.uint8))

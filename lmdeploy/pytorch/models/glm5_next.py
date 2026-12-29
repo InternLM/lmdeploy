@@ -642,12 +642,18 @@ class Glm5NextMoE(DeepseekV2MoE):
             get_piecewise_graph_execution,
         )
 
-        @eager_boundary(adapter_factory=ViewTolerantPaddedAdapter, reuse_bridge_after_next_step=True)
-        def run_eager(hidden_states, topk_weights, topk_ids):
+        @eager_boundary(
+            adapter_factory=ViewTolerantPaddedAdapter,
+            reuse_bridge_after_next_step=True,
+            replay_out_kwarg='piecewise_out',
+        )
+        def run_eager(hidden_states, topk_weights, topk_ids, **kwargs):
             execution = get_piecewise_graph_execution()
             assert execution is not None
             rows = execution.raw_tokens
-            return self._forward_experts_impl(hidden_states[:rows], topk_weights[:rows], topk_ids[:rows])
+            if rows != hidden_states.size(0):
+                hidden_states, topk_weights, topk_ids = hidden_states[:rows], topk_weights[:rows], topk_ids[:rows]
+            return self._forward_experts_impl(hidden_states, topk_weights, topk_ids, **kwargs)
 
         def piecewise_forward(hidden_states, topk_weights, topk_ids):
             if get_piecewise_graph_execution() is None:
@@ -661,7 +667,7 @@ class Glm5NextMoE(DeepseekV2MoE):
             return self._piecewise_mega_forward(hidden_states, topk_weights, topk_ids)
         return self._forward_experts_impl(hidden_states, topk_weights, topk_ids)
 
-    def _forward_experts_impl(self, hidden_states, topk_weights, topk_ids):
+    def _forward_experts_impl(self, hidden_states, topk_weights, topk_ids, **kwargs):
         runner = None
         if self.mega_moe is not None:
             runner = self.mega_moe.for_step(get_step_ctx_manager().current_context())
@@ -672,7 +678,7 @@ class Glm5NextMoE(DeepseekV2MoE):
         weights = self.mega_moe_weights
         if weights is None:
             raise RuntimeError('MegaMoE weights have not been initialized.')
-        return runner(hidden_states, topk_weights, topk_ids, weights, self.mega_moe_shared_weights)
+        return runner(hidden_states, topk_weights, topk_ids, weights, self.mega_moe_shared_weights, **kwargs)
 
     def forward(
         self,

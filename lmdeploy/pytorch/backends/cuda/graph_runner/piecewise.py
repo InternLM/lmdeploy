@@ -5,7 +5,7 @@ from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import wraps
+from functools import cached_property, wraps
 from typing import Any, Protocol, TypeVar, overload
 
 import torch
@@ -244,6 +244,9 @@ def eager_boundary(
     that result must never be consumed by a captured graph piece.
     ``replay_out_kwarg`` lets an operator write a tensor result directly to its
     bridge during replay when inputs have fixed bindings and disjoint storage.
+    An adapter can name one validated_replay_kwarg and implement
+    validate_replay_output(bridge, args, kwargs) to check its live storage
+    on each replay. All other inputs must still pass the fixed binding check.
     The operator may decline and return a fresh tensor.
     ``is_static_callback`` can identify an operator's tensor-free callbacks
     by identity. Frame references and eager slots remain dynamic.
@@ -484,15 +487,40 @@ class EagerStep:
     args: tuple[Any, ...]
     kwargs: dict[str, Any]
     output: _EagerOutputBinding
+    validate_replay_output: Callable[..., bool] | None = None
 
     @property
     def label(self) -> str:
         return f'eager:{self.declaration.func.__qualname__}'
 
+    @cached_property
+    def _live_args(self):
+        return tuple((i, v) for i, v in enumerate(self.args) if isinstance(v, (_FrameValueRef, _EagerValueSlot)))
+
+    @cached_property
+    def _live_kwargs(self):
+        return tuple((k, v) for k, v in self.kwargs.items() if isinstance(v, (_FrameValueRef, _EagerValueSlot)))
+
     def run(self, frame_inputs: Mapping[str, Any] | None = None) -> None:
+        # Only cache binding positions. Never retain a resolved request or
+        # modify the plan's fixed arguments, including when validation fails.
         frame_inputs = {} if frame_inputs is None else frame_inputs
-        args = tuple(_resolve_eager_argument(value, frame_inputs) for value in self.args)
-        kwargs = {name: _resolve_eager_argument(value, frame_inputs) for name, value in self.kwargs.items()}
+        args = self.args
+        if self._live_args:
+            values = list(args)
+            for i, ref in self._live_args:
+                values[i] = _resolve_eager_argument(ref, frame_inputs)
+            args = tuple(values)
+        kwargs = self.kwargs
+        if self._live_kwargs or self.validate_replay_output is not None:
+            kwargs = kwargs.copy()
+            for name, ref in self._live_kwargs:
+                kwargs[name] = _resolve_eager_argument(ref, frame_inputs)
+        if self.validate_replay_output is not None:
+            # Only an operator that knows every runtime input may opt in.
+            bridge = self.output.bridge
+            if self.validate_replay_output(bridge, args, kwargs):
+                kwargs[self.declaration.replay_out_kwarg] = bridge
         self.output.bind(self.declaration.func(*args, **kwargs))
 
 
@@ -633,15 +661,22 @@ class _CaptureBuilder:
         replay_args = tuple(self._bind_eager_argument(value) for value in args)
         replay_kwargs = {name: self._bind_eager_argument(value) for name, value in kwargs.items()}
         result, output_binding = self._bind_eager_output(declaration, output, args, kwargs)
+        validator = None
         out_kwarg = declaration.replay_out_kwarg
         if out_kwarg is not None:
             if out_kwarg in kwargs or not isinstance(result, torch.Tensor):
                 raise UnsupportedBoundaryError('direct replay requires a free keyword and a tensor bridge')
-            # Check the replay bindings because frame references and eager
-            # result slots may resolve to the bridge on a later replay.
-            if _disjoint_storage(result, (replay_args, replay_kwargs), declaration.is_static_callback):
+            # A live metadata argument needs an operator-specific check
+            # on every replay. All other bindings must be disjoint now.
+            checked_key = getattr(output_binding.adapter, 'validated_replay_kwarg', None)
+            if checked_key is not None:
+                fixed = {k: v for k, v in replay_kwargs.items() if k != checked_key}
+                if checked_key in replay_kwargs and _disjoint_storage(
+                        result, (replay_args, fixed), declaration.is_static_callback):
+                    validator = output_binding.adapter.validate_replay_output
+            elif _disjoint_storage(result, (replay_args, replay_kwargs), declaration.is_static_callback):
                 replay_kwargs[out_kwarg] = result
-        self._steps.append(EagerStep(declaration, replay_args, replay_kwargs, output_binding))
+        self._steps.append(EagerStep(declaration, replay_args, replay_kwargs, output_binding, validator))
         if declaration.reuse_bridge_after_next_step:
             self._previous_reusable_bridge = result
         self._begin_piece()
