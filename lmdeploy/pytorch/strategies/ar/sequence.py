@@ -29,6 +29,7 @@ SeqList = list[SchedulerSequence]
 class SchedulerSequenceDefault(SchedulerSequence):
 
     _recompute_compact_on_resume: bool = field(default=False, init=False, repr=False)
+    _paging_epoch: int = field(default=0, init=False, repr=False)
 
     def _discard_stale_compact_state(self) -> None:
         if self._recompute_compact_on_resume:

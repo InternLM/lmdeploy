@@ -896,3 +896,112 @@ def test_qwen4_fast_topk_overflow_radix_multi_bin_barrier():
         expanded = qwen4_fast_topk.qsa_fast_topk_and_expand(scores, visible, positions, 512, 4, 2051)
         exp_expanded = expand_qsa_selection(positions, exp, 512, 4, 2051)
         assert torch.equal(expanded, exp_expanded), f'overflow radix expand mismatch at width={width}'
+
+
+@_FLASHINFER_QSA_SKIP
+@torch.inference_mode()
+def test_qwen4_nvfp4_reader_exceeds_65535_rows_on_grid_x(monkeypatch):
+    """Verify NVFP4 reader and QSA _attend handle >65,535 rows on grid.x with
+    1024 MiB workspace."""
+    from lmdeploy.pytorch import envs
+    from lmdeploy.pytorch.backends.cuda.attention.qsa import (
+        CudaQSAAttentionImpl,
+        Qwen4AttentionMetadata,
+        _get_flashinfer_qsa,
+    )
+    from lmdeploy.pytorch.backends.qsa import QSAAttentionBuildSpec
+
+    device = torch.device('cuda')
+    rng = torch.Generator(device=device).manual_seed(5253)
+    page_size = 64
+    num_reqs = 32
+    rows_per_req = 2052
+    total_rows = num_reqs * rows_per_req  # 65,664 > 65,535 CUDA grid.y limit
+    kv_len = rows_per_req
+    pages_per_req = (kv_len + page_size - 1) // page_size
+    num_blocks = pages_per_req + 1
+    topk = 512
+    ratio = 4
+
+    # Share physical KV pages across the 32 requests to keep test VRAM tiny
+    # while still launching 65,664 query rows in one kernel grid.
+    key_cache = torch.zeros((num_blocks, page_size, 2, 144), dtype=torch.uint8, device=device)
+    val_cache = torch.zeros((num_blocks, page_size, 2, 144), dtype=torch.uint8, device=device)
+    k_bf16 = torch.randn((pages_per_req * page_size, 2, 256), dtype=torch.bfloat16, device=device, generator=rng) * 0.2
+    v_bf16 = torch.randn((pages_per_req * page_size, 2, 256), dtype=torch.bfloat16, device=device, generator=rng) * 0.2
+    slots = torch.arange(pages_per_req * page_size, dtype=torch.int64, device=device)
+    store_qsa_nvfp4(key_cache, slots, k_bf16)
+    store_qsa_nvfp4(val_cache, slots, v_bf16)
+
+    q = torch.randn((total_rows, 16, 256), dtype=torch.bfloat16, device=device, generator=rng) * 0.2
+    gate = torch.randn((total_rows, 16, 256), dtype=torch.bfloat16, device=device, generator=rng) * 0.2
+    block_table = torch.arange(pages_per_req, dtype=torch.int32, device=device).unsqueeze(0).expand(num_reqs, -1)
+    block_table = block_table.contiguous()
+    query_starts = torch.arange(0, total_rows + 1, rows_per_req, dtype=torch.int32, device=device)
+    positions = torch.arange(rows_per_req, dtype=torch.int32, device=device).repeat(num_reqs)
+    token_to_req = torch.arange(num_reqs, dtype=torch.int32, device=device).repeat_interleave(rows_per_req)
+
+    # 1. Direct read_qwen4_nvfp4_pair_prefill at 65,536 rows with groups enabled
+    #    (previously failed in DirectOrigG8 because grid.y == 65,536 > 65,535).
+    rows_64k = 65536
+    groups_64k = torch.arange(topk, dtype=torch.int32, device=device).unsqueeze(0).expand(rows_64k, -1).contiguous()
+    out_64k = torch.empty((rows_64k, 16, 256), dtype=torch.bfloat16, device=device)
+    qs_64k = torch.clamp(query_starts, max=rows_64k)
+    qwen4_nvfp4_reader.read_qwen4_nvfp4_pair_prefill(
+        q[:rows_64k],
+        key_cache,
+        val_cache,
+        qs_64k,
+        positions[:rows_64k],
+        groups_64k,
+        block_table,
+        token_to_req[:rows_64k],
+        gate[:rows_64k],
+        out_64k,
+        0,
+        rows_64k,
+        topk=topk,
+        ratio=ratio,
+    )
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_64k).all()
+
+    # 2. End-to-end CudaQSAAttentionImpl._attend at 32 x 2,052 = 65,664 rows
+    #    with LMDEPLOY_DSA_INDEXER_MAX_LOGITS_MB=1024 vs 512 MiB split control.
+    idx_groups_per_page = page_size // ratio
+    index_cache = (torch.randn((num_blocks, idx_groups_per_page, 1, 128), device=device, generator=rng) * 0.2).to(
+        torch.float8_e4m3fn)
+    index_query = (torch.randn((total_rows, 4, 128), device=device, generator=rng) * 0.2).to(torch.float8_e4m3fn)
+    visible_groups = (positions + 1) // ratio
+    meta = Qwen4AttentionMetadata(
+        slots=torch.empty((0,), dtype=torch.int64, device=device),
+        positions=positions,
+        block_table=block_table,
+        token_to_request=token_to_req,
+        query_starts=query_starts,
+        visible_groups=visible_groups,
+        max_kv_len=kv_len,
+        max_query_len=rows_per_req,
+        is_decoding=False,
+    )
+    spec = QSAAttentionBuildSpec(
+        num_heads=16,
+        num_kv_heads=2,
+        head_dim=256,
+        rotary_dim=64,
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        indexer_head_dim=128,
+        indexer_compress_ratio=4,
+        indexer_budget=2048,
+        max_position_embeddings=4096,
+        device=device,
+    )
+    impl = CudaQSAAttentionImpl(spec)
+    kernel = _get_flashinfer_qsa(device)
+    monkeypatch.setattr(envs, 'dsa_indexer_max_logits_mb', 512)
+    out_512 = impl._attend(kernel, q, gate, key_cache, val_cache, index_query, index_cache, meta)
+    monkeypatch.setattr(envs, 'dsa_indexer_max_logits_mb', 1024)
+    out_1024 = impl._attend(kernel, q, gate, key_cache, val_cache, index_query, index_cache, meta)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out_1024, out_512, rtol=1e-2, atol=1e-2)

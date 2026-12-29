@@ -520,3 +520,112 @@ def test_p1_a_and_p1_b_multimodal_explicit_chat_template_ordering():
     assert glm_seen['prompt_order'] == ['call_A', 'call_B']
     assert glm_seen['preprocess_order'] == ['call_A', 'call_B']
     assert glm_seen['images'] == [img_a, img_b]
+
+
+def test_two_session_stop_append_invalidates_stale_prefill_chunker():
+    """Verify STOP + append on A while B is waiting resets A's chunk progress
+    and restarts A cleanly at step 0."""
+    from lmdeploy.pytorch.engine.engine_loop import RunableEventAsync
+    from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync, LongContextChunker
+
+    cache = CacheConfig(
+        max_batches=2,
+        block_size=64,
+        num_cpu_blocks=0,
+        num_gpu_blocks=16,
+        max_prefill_token_num=128,
+        enable_prefix_caching=False,
+        states_shapes=[((2, 2), torch.float32)],
+        num_state_caches=3,
+    )
+    cache.compact_state_capacity = SSMStateCapacity.from_cache_config(cache, 1)
+    scheduler = Scheduler(
+        SchedulerConfig(max_batches=2, max_session_len=1024),
+        cache,
+        SequenceMeta(64, strategy=ARSequenceStrategy()),
+    )
+    try:
+        seq_a = scheduler.add_session(0).add_sequence(
+            torch.full((385,), 1, dtype=torch.long),
+            sampling_param=SamplingParam(max_new_tokens=16),
+        )
+        maker = InputsMakerAsync.__new__(InputsMakerAsync)
+        maker.config = SimpleNamespace(role=EngineRole.Hybrid)
+        maker.running_seqs = []
+        maker.long_context_chunker = LongContextChunker(128)
+        chunker = maker.long_context_chunker
+        runable = RunableEventAsync(scheduler, maker.has_pending_long_context_chunk)
+
+        # Chunk 1 for A (0..128) is scheduled and activated.
+        out = scheduler.schedule(is_prefill=True, prealloc_size=1)
+        assert out.running == [seq_a]
+        scheduler.activate_seqs([seq_a])
+        chunker.set_seq(seq_a)
+        chunk1 = SimpleNamespace(is_chunk=True, is_last_chunk=False, max_q_seqlen=128)
+        maker.update_running_seqs([seq_a], chunk1)
+        assert seq_a.num_history_ids == 128
+        assert chunker.next_step == 128
+
+        # Prefetch Chunk 2 (128..256) and track its in-flight PD forward hold.
+        assert scheduler.reserve_long_context_chunk(seq_a, 128, is_last_chunk=False)
+        fwd_id = scheduler.sequence_lifecycle.submit_pd_forward([seq_a])
+        chunk2 = SimpleNamespace(is_chunk=True, is_last_chunk=False, max_q_seqlen=128)
+
+        # Queue B ([2] * 129) alongside STOP for A.
+        seq_b = scheduler.add_session(1).add_sequence(
+            torch.full((129,), 2, dtype=torch.long),
+            sampling_param=SamplingParam(max_new_tokens=16),
+        )
+        scheduler.stop_session(0)
+        assert seq_a.status == MessageStatus.STOPPED
+        assert seq_a._recompute_compact_on_resume is True
+
+        # With B waiting, RunableEventAsync.has_unfinished() must still run
+        # extra_runable_checker and clear the stopped chunker.
+        assert runable.has_unfinished() is True
+        assert not chunker.enabled()
+
+        # Also verify the tighter race where ADD_MESSAGE([9]) arrives before
+        # has_unfinished() could clear the chunker.
+        chunker.seq = seq_a
+        chunker.next_step = 128
+        chunker.paging_epoch = seq_a._paging_epoch
+        seq_a.update_token_ids(torch.tensor([9], dtype=torch.long), mode=UpdateTokenMode.INPUTS)
+        seq_a.state.activate()
+        assert seq_a.status == MessageStatus.WAITING
+        assert seq_a.num_history_ids == 0
+        assert seq_a.num_blocks == 0
+
+        # Old Chunk 2 reaches update_running_seqs: must clear stale chunker
+        # without restoring step=256 or pushing A into decode running_seqs.
+        maker.update_running_seqs([seq_a], chunk2)
+        assert not chunker.enabled()
+        assert seq_a.num_history_ids == 0
+        assert maker.running_seqs == []
+
+        # Retire Chunk 2's deferred pages; B can now take page 0, and A restarts
+        # from history 0 with fresh non-overlapping pages.
+        assert scheduler.sequence_lifecycle.complete_pd_forward(fwd_id) is True
+        out_b = scheduler.schedule(is_prefill=True, prealloc_size=1)
+        assert out_b.running == [seq_b]
+        assert seq_b.status == MessageStatus.READY
+        chunker.set_seq(seq_b)
+        # Newly prefetched READY chunker must survive has_unfinished() before activate_seqs().
+        assert runable.has_unfinished() is True
+        assert chunker.seq is seq_b
+        scheduler.activate_seqs([seq_b])
+        chunker.clear()
+        b_blocks = set(seq_b.logical_blocks.get_real_blocks().tolist())
+        assert len(b_blocks) > 0
+
+        out_a2 = scheduler.schedule(is_prefill=True, prealloc_size=1)
+        assert out_a2.running == [seq_a]
+        assert seq_a.status == MessageStatus.READY
+        assert seq_a.num_history_ids == 0
+        chunker.set_seq(seq_a)
+        assert runable.has_unfinished() is True
+        assert chunker.seq is seq_a
+        a_blocks = set(seq_a.logical_blocks.get_real_blocks().tolist())
+        assert len(a_blocks) > 0 and b_blocks.isdisjoint(a_blocks)
+    finally:
+        scheduler.shutdown()

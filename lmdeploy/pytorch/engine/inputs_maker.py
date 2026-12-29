@@ -217,6 +217,8 @@ class LongContextChunker:
         """Set the sequence currently being chunked."""
         self.seq = seq
         self.next_step = seq.num_history_ids
+        self.paging_epoch = getattr(seq, '_paging_epoch', 0)
+        self.expected_history = seq.num_history_ids
 
         input_mm = seq.get_input_multimodals()
         # Only remaining multimodals are emitted by next_chunk_size().
@@ -252,12 +254,24 @@ class LongContextChunker:
         self.seq: SchedulerSequence = None
         self.multimodals: MultiModalInputs = defaultdict(list)
         self.next_step: int = 0
+        self.paging_epoch: int | None = None
+        self.expected_history: int | None = None
         self.max_prefill_num: int = self.max_prefill_token_num
         self.has_multimodal = False
+
+    def _is_seq_stale(self) -> bool:
+        if self.seq is None:
+            return False
+        if self.paging_epoch is not None and getattr(self.seq, '_paging_epoch', 0) != self.paging_epoch:
+            return True
+        return self.expected_history is not None and self.seq.num_history_ids != self.expected_history
 
     def update_step(self, inputs: ModelInputs):
         """Step chunker."""
         if self.seq is None:
+            return
+        if self._is_seq_stale() or self.seq.status == MessageStatus.STOPPED:
+            self.clear()
             return
         if self.is_last_chunk():
             # last chunk should be treated as normal prefill
@@ -266,6 +280,8 @@ class LongContextChunker:
         chunk_size = inputs.max_q_seqlen
         self.next_step += chunk_size
         self.seq.set_step(self.next_step)
+        if self.expected_history is not None:
+            self.expected_history = self.next_step
 
         # remove used multimodals
         for mms in self.multimodals.values():
@@ -276,10 +292,10 @@ class LongContextChunker:
     def check_enable(self):
         if not self.enabled():
             return
-        if self.seq.status != MessageStatus.RUNNING:
-            # A stopped long request no longer has a valid continuation.  We do
-            # not send a cleanup-only worker forward here. Avoiding a no-work
-            # forward also keeps DP ranks aligned.
+        if self.seq.status not in (MessageStatus.RUNNING, MessageStatus.READY) or self._is_seq_stale():
+            # A stopped or reset long request no longer has a valid
+            # continuation. We do not send a cleanup-only worker forward here.
+            # Avoiding a no-work forward also keeps DP ranks aligned.
             self.clear()
 
 
@@ -805,6 +821,8 @@ class InputsMakerAsync:
     ``is_chunk_multimodal`` and ``is_last_chunk`` because VLM and speculative
     decoding paths interpret them downstream.
     """
+
+    compact_state_manager: 'SSMStateManager | None' = None
 
     def __init__(
         self,
@@ -1611,10 +1629,13 @@ class InputsMakerAsync:
     def update_running_seqs(self, running: 'SeqList', inputs: 'ModelInputs|None'):
         """Update running seqs."""
         is_decoding = inputs is None
-        if self.long_context_chunker.enabled() and not is_decoding and inputs.is_chunk:
-            # long context chunk does not need to update running seqs
-            self.long_context_chunker.update_step(inputs)
-            return
+        if not is_decoding and inputs.is_chunk:
+            if self.long_context_chunker.enabled() and running == [self.long_context_chunker.seq]:
+                # long context chunk does not need to update running seqs
+                self.long_context_chunker.update_step(inputs)
+                return
+            if not getattr(inputs, 'is_last_chunk', True):
+                return
 
         # Prefill workers must advance chunk history above, but must not add
         # completed prefills to the decode-running list.

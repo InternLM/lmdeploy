@@ -1174,7 +1174,9 @@ def test_ue8m0_fallback_and_linear_scoping_and_lora_reload(monkeypatch):
     ds_cuda.forward(x, tw, tids, w1, s1, w2, s2)
     assert seen_quant_calls == [('stage1', 'ue8m0', None), ('stage2', None, None)]
 
-    # 3. P2-1: Attaching real LoRA adapter + language_model LoRA keys + full base checkpoint reload succeeds.
+    # 3. P2-1: Attaching real LoRA adapters + language_model LoRA keys + real
+    #    base checkpoint reload via m.load_weights(...) succeeds, including a
+    #    missing-shard negative case and verifying LoRA weights stay intact.
     cfg = _tiny_qwen4_config(fp8=False)
     mc = AutoModelConfigBuilder.build(cfg, device_type='cuda')
     mc.dtype = torch.bfloat16
@@ -1182,6 +1184,58 @@ def test_ue8m0_fallback_and_linear_scoping_and_lora_reload(monkeypatch):
     with monkeypatch.context() as mp:
         mp.setattr('lmdeploy.pytorch.backends.selector._get_backend', lambda: DefaultOpsBackend)
         m = build_patched_model(mc, device='cpu', build_model_ctx=bctx)
+
+    def _build_tiny_checkpoint(model, fill_val: float) -> list[tuple[str, torch.Tensor]]:
+        items: list[tuple[str, torch.Tensor]] = []
+        params = dict(model.named_parameters())
+        for ckpt_key, target in model._weight_targets().items():
+            param = params[target.parameter]
+            shape = param.shape
+            if target.shard_id in ('a', 'b') or target.shard_id in (0, 1):
+                shape = (shape[0] // 2, *shape[1:])
+            elif target.expert_id is not None:
+                shape = shape[1:]
+                if target.shard_id in ('gate', 'up'):
+                    shape = (shape[0] // 2, *shape[1:])
+            tensor = torch.full(shape, fill_val, dtype=param.dtype)
+            if ckpt_key.startswith('model.'):
+                ckpt_key = 'model.language_model.' + ckpt_key.removeprefix('model.')
+            items.append((ckpt_key, tensor))
+        for layer_idx, layer in enumerate(model.model.layers):
+            if layer.ple is None:
+                continue
+            ple = layer.ple
+            ple_prefix = f'model.language_model.layers.{layer_idx}.ple.'
+            for pname, param in ple.named_parameters():
+                if '.lora_adapters.' in pname or pname == 'ple_embedding.ngram_embedding.weight':
+                    continue
+                items.append((ple_prefix + pname, torch.full_like(param, fill_val)))
+            for bname, buf in ple.named_buffers():
+                if bname == 'ple_embedding.ngram_heads_vocab_sizes':
+                    # Use valid positive sizes summing within the table row count.
+                    head_rows = ple._table_rows // buf.numel()
+                    items.append((ple_prefix + bname, torch.full_like(buf, head_rows)))
+                elif bname == 'ple_embedding.ngram_heads_offsets':
+                    head_rows = ple._table_rows // buf.numel()
+                    items.append((ple_prefix + bname,
+                                  torch.arange(buf.numel(), dtype=buf.dtype) * head_rows))
+                else:
+                    items.append((ple_prefix + bname, buf.clone()))
+            emb_w = ple.ple_embedding.ngram_embedding.weight
+            for shard_idx in range(ple.num_shards):
+                shard = torch.full((ple._shard_rows, emb_w.shape[1]), fill_val, dtype=emb_w.dtype)
+                items.append((f'{ple_prefix}ple_embedding.ngram_embedding.shard_{shard_idx}.weight', shard))
+        return items
+
+    # Round 1: full base checkpoint load through m.load_weights(...).
+    m.load_weights(_build_tiny_checkpoint(m, 0.05))
+    process_weights_after_loading(m)
+    torch.testing.assert_close(
+        m.model.layers[1].self_attn.q_proj.weight,
+        torch.full_like(m.model.layers[1].self_attn.q_proj.weight, 0.05),
+    )
+
+    # Attach real LoRA adapters on both attention and PLE projections.
     target_lin = m.model.layers[1].self_attn.q_proj
     lora = LoRA(
         target_lin.in_features, target_lin.out_features,
@@ -1191,21 +1245,117 @@ def test_ue8m0_fallback_and_linear_scoping_and_lora_reload(monkeypatch):
         base_slice=slice(0, target_lin.out_features), ctx_mgr=m.ctx_mgr, colwise=True, is_tp=False,
     )
     target_lin.lora_adapters['q_proj'] = lora
+    ple_lin = m.model.layers[0].ple.key_proj
+    ple_lora = LoRA(
+        ple_lin.in_features, ple_lin.out_features,
+        ranks=torch.tensor([0, 4]), scalings=torch.tensor([1.0, 2.0]),
+        lora_a=torch.zeros((4, ple_lin.in_features), dtype=torch.bfloat16),
+        lora_b=torch.zeros((4, ple_lin.out_features), dtype=torch.bfloat16),
+        base_slice=slice(0, ple_lin.out_features), ctx_mgr=m.ctx_mgr, colwise=True, is_tp=False,
+    )
+    ple_lin.lora_adapters['key_proj'] = ple_lora
+
     a_val = torch.ones((4, target_lin.in_features), dtype=torch.bfloat16)
     b_val = torch.full((target_lin.out_features, 4), 2.0, dtype=torch.bfloat16)
+    ple_a_val = torch.full((4, ple_lin.in_features), 3.0, dtype=torch.bfloat16)
+    ple_b_val = torch.full((ple_lin.out_features, 4), 4.0, dtype=torch.bfloat16)
     m.load_lora_weights([
         ('base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_A.weight', a_val),
         ('model.language_model.layers.1.self_attn.q_proj.lora_B.weight', b_val),
+        ('base_model.model.language_model.layers.0.ple.key_proj.lora_A.weight', ple_a_val),
+        ('base_model.model.language_model.layers.0.ple.key_proj.lora_B.weight', ple_b_val),
     ], adapter_id=1)
     torch.testing.assert_close(lora.lora_A, a_val)
     torch.testing.assert_close(lora.lora_B, b_val.t())
-    # Reload base weights cleanly without complaining about missing lora_A/lora_B.
-    targets = m._weight_targets()
-    assert not any('.lora_adapters.' in k for k in targets)
-    m._pending_weights = {}
-    for mod in m.modules():
-        if isinstance(mod, Qwen4PLE):
-            mod._loaded_weights = ({k for k in dict(mod.named_parameters()) if '.lora_adapters.' not in k}
-                                   | set(dict(mod.named_buffers()))) - {'ple_embedding.ngram_embedding.weight'}
-            mod._loaded_shards = set(range(mod.num_shards))
+    torch.testing.assert_close(ple_lora.lora_A, ple_a_val)
+    torch.testing.assert_close(ple_lora.lora_B, ple_b_val.t())
+
+    # Round 2: reload a distinct base checkpoint with LoRA attached.
+    assert not any('.lora_adapters.' in k for k in m._weight_targets())
+    round2 = _build_tiny_checkpoint(m, 0.125)
+    omitted = [item for item in round2 if item[0].endswith('ngram_embedding.shard_1.weight')]
+    assert len(omitted) == 1
+    m.load_weights([item for item in round2 if item[0] != omitted[0][0]])
+    with pytest.raises(ValueError, match='Missing Qwen4 PLE weights'):
+        process_weights_after_loading(m)
+    m.load_weights(omitted)
     process_weights_after_loading(m)
+    # Base parameters updated to 0.125 while LoRA tensors stayed intact.
+    torch.testing.assert_close(target_lin.weight, torch.full_like(target_lin.weight, 0.125))
+    torch.testing.assert_close(ple_lin.weight, torch.full_like(ple_lin.weight, 0.125))
+    emb_w = m.model.layers[0].ple.ple_embedding.ngram_embedding.weight
+    torch.testing.assert_close(emb_w, torch.full_like(emb_w, 0.125))
+    torch.testing.assert_close(lora.lora_A, a_val)
+    torch.testing.assert_close(lora.lora_B, b_val.t())
+    torch.testing.assert_close(ple_lora.lora_A, ple_a_val)
+    torch.testing.assert_close(ple_lora.lora_B, ple_b_val.t())
+
+
+@torch.inference_mode()
+def test_router_and_shared_combine_strided_views_fallback_parity():
+    """Verify non-unit-stride router logits and non-contiguous combine inputs
+    fall back accurately."""
+    router_spec = SoftmaxTopKBuildSpec(top_k=8, dim=-1, renormalize=True, deterministic_tie_break=True)
+    ref_router = DefaultOpsBackend.build_op(router_spec)
+    cuda_router = CudaOpsBackend.build_op(router_spec)
+
+    # Exact strided-view reproducer: view[:, ::2] is all zeros while odd columns
+    # in base hold 10. Deterministic tie-breaking must pick experts 0..7.
+    base = torch.zeros((2, 512), device='cuda', dtype=torch.bfloat16)
+    base[:, 1:16:2] = 10
+    view = base[:, ::2]
+    ref_s, ref_w, ref_ids = ref_router.forward_logits(view)
+    cuda_s, cuda_w, cuda_ids = cuda_router.forward_logits(view)
+    assert cuda_ids.tolist() == [list(range(8)), list(range(8))]
+    torch.testing.assert_close(cuda_ids, ref_ids)
+    torch.testing.assert_close(cuda_w, ref_w, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(cuda_s, ref_s, rtol=1e-5, atol=1e-5)
+
+    fw_ref_w, fw_ref_ids = ref_router.forward(view)
+    fw_cuda_w, fw_cuda_ids = cuda_router.forward(view)
+    torch.testing.assert_close(fw_cuda_ids, fw_ref_ids)
+    torch.testing.assert_close(fw_cuda_w, fw_ref_w, rtol=1e-5, atol=1e-5)
+
+    scores_base = torch.full((2, 512), 1.0 / 256.0, device='cuda', dtype=torch.float32)
+    scores_base[:, 1:16:2] = 1.0
+    scores_view = scores_base[:, ::2]
+    rs_ref_w, rs_ref_ids = ref_router.route_scores(scores_view)
+    rs_cuda_w, rs_cuda_ids = cuda_router.route_scores(scores_view)
+    assert rs_cuda_ids.tolist() == [list(range(8)), list(range(8))]
+    torch.testing.assert_close(rs_cuda_ids, rs_ref_ids)
+    torch.testing.assert_close(rs_cuda_w, rs_ref_w, rtol=1e-5, atol=1e-5)
+
+    # Strided down / shared / gate inputs to combine_routes and combine must
+    # match DefaultSharedMoECombineImpl.
+    rng = torch.Generator(device='cuda').manual_seed(707)
+    comb_spec = SharedMoECombineBuildSpec(num_experts=256, top_k=8, hidden_dim=2048, shared_ffn_dim=512)
+    ref_comb = DefaultOpsBackend.build_op(comb_spec)
+    cuda_comb = CudaOpsBackend.build_op(comb_spec)
+
+    down_base = torch.randn((2, 8, 4096), device='cuda', dtype=torch.bfloat16, generator=rng)
+    shared_base = torch.randn((2, 4096), device='cuda', dtype=torch.bfloat16, generator=rng)
+    gate_base = torch.randn((2, 16), device='cuda', dtype=torch.bfloat16, generator=rng)
+    down_contig = down_base[:, :, :2048].contiguous()
+    shared_strided = shared_base[:, ::2]
+    down_strided = down_base[:, :, ::2]
+    gate_strided = gate_base[:, :1]
+
+    torch.testing.assert_close(
+        cuda_comb.combine_routes(down_contig, shared_strided, gate_strided),
+        ref_comb.combine_routes(down_contig, shared_strided, gate_strided),
+        rtol=1e-4,
+        atol=1e-4,
+    )
+    torch.testing.assert_close(
+        cuda_comb.combine_routes(down_strided, shared_base[:, :2048].contiguous(), gate_strided),
+        ref_comb.combine_routes(down_strided, shared_base[:, :2048].contiguous(), gate_strided),
+        rtol=1e-4,
+        atol=1e-4,
+    )
+    torch.testing.assert_close(
+        cuda_comb.combine(shared_strided, shared_base[:, :2048].contiguous(), gate_strided),
+        ref_comb.combine(shared_strided, shared_base[:, :2048].contiguous(), gate_strided),
+        rtol=1e-4,
+        atol=1e-4,
+    )
+    cuda_comb.release_resources()

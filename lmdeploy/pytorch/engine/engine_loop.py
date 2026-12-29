@@ -70,9 +70,8 @@ class RunableEventAsync:
 
     def has_unfinished(self):
         """Check whether scheduler or engine-local state has runnable work."""
-        if self.scheduler.has_unfinished():
-            return True
-        return self.extra_runable_checker is not None and self.extra_runable_checker()
+        extra_unfinished = self.extra_runable_checker is not None and self.extra_runable_checker()
+        return self.scheduler.has_unfinished() or extra_unfinished
 
     async def wait(self):
         """Wait event."""
@@ -124,6 +123,8 @@ class EngineLoopConfig:
 
 class EngineLoop:
     """Engine loop manager should be created in an async context."""
+
+    compact_state_manager: 'SSMStateManager | None' = None
 
     def __init__(self,
                  req_manager: 'RequestManager',
@@ -417,10 +418,11 @@ class EngineLoop:
         if model_inputs is not None and (model_inputs.is_chunk and not model_inputs.is_last_chunk):
             # chunk long context does not need to update seqs and outputs
             seq = running[0]
-            seq.append_routed_experts(all_routed_experts)
-            seq.append_logits(logits)
-            seq.append_ce_loss(ce_loss, finish=False)
-            self.scheduler.cache_routed_experts([seq])
+            if seq.status == MessageStatus.RUNNING:
+                seq.append_routed_experts(all_routed_experts)
+                seq.append_logits(logits)
+                seq.append_ce_loss(ce_loss, finish=False)
+                self.scheduler.cache_routed_experts([seq])
             return dict()
 
         new_token_timestamp = batched_outputs.new_token_timestamp

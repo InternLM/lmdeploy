@@ -41,7 +41,7 @@ class CudaSoftmaxTopKImpl(DefaultSoftmaxTopKImpl):
     def _can_use_qwen4_cuda(self, x: torch.Tensor) -> bool:
         return (self.deterministic_tie_break and self.renormalize and self.n_groups <= 0
                 and self.dim in (-1, x.ndim - 1) and x.is_cuda and x.ndim == 2
-                and (x.shape[-1], self.top_k) == (256, 8))
+                and x.stride(-1) == 1 and (x.shape[-1], self.top_k) == (256, 8))
 
     def route_scores(self, scores: torch.Tensor):
         """Route pre-softmaxed FP32 scores using Triton single-group top-k when
@@ -201,7 +201,7 @@ class CudaSharedMoECombineImpl(DefaultSharedMoECombineImpl):
         if (routed.shape == shared.shape and gate.shape == (routed.shape[0], 1)
                 and routed.numel() > 0 and routed.dtype == shared.dtype == gate.dtype == torch.bfloat16
                 and routed.device == shared.device == gate.device and _is_sm90(routed.device)
-                and routed.is_contiguous() and shared.is_contiguous() and gate.is_contiguous()
+                and routed.is_contiguous() and shared.is_contiguous() and gate.stride(-1) == 1
                 and not torch.is_grad_enabled()):
             from lmdeploy.pytorch.kernels.cuda.qwen4_hc import hc_shared_moe_combine
 
@@ -211,7 +211,15 @@ class CudaSharedMoECombineImpl(DefaultSharedMoECombineImpl):
     def combine_routes(self, down: torch.Tensor, shared: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         """Reduce unreduced BF16 route outputs and combine with gated shared
         output in FP32."""
-        if (down.is_cuda and shared.is_cuda and gate.is_cuda and down.ndim == 3
+        if (down.is_cuda and down.ndim == 3
+                and down.device == shared.device == gate.device
+                and shared.shape == (down.shape[0], down.shape[2])
+                and gate.shape == (down.shape[0], 1)
+                and down.shape[1] > 0 and down.shape[2] > 0
+                and down.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                and shared.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                and gate.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                and down.is_contiguous() and shared.is_contiguous() and gate.stride(-1) == 1
                 and not torch.is_grad_enabled()):
             from lmdeploy.pytorch.kernels.cuda.moe.blocked_fp8 import sum_and_shared_moe_combine
 
@@ -243,6 +251,7 @@ class CudaSharedMoECombineImpl(DefaultSharedMoECombineImpl):
         if (experts_impl is None or gate_up_weight is None or gate_up_scale is None
                 or down_weight is None or down_scale is None
                 or torch.is_grad_enabled() or not hidden_states.is_cuda
+                or hidden_states.ndim != 2 or hidden_states.stride(-1) != 1
                 or hidden_states.dtype != torch.bfloat16 or hidden_states.numel() == 0
                 or not _is_sm90(hidden_states.device)
                 or not hasattr(experts_impl, 'supports_qwen4_fp8')

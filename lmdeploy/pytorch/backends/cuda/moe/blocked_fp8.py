@@ -418,7 +418,7 @@ class TritonFusedMoEBlockedF8Impl(FusedMoEBlockedF8Impl):
         if not self.use_qwen4_fp8 or not hidden_states.is_cuda:
             return False
         topk_dtype = topk_weights.dtype if isinstance(topk_weights, torch.Tensor) else topk_weights
-        return (hidden_states.dtype == torch.bfloat16
+        return (hidden_states.dtype == torch.bfloat16 and hidden_states.stride(-1) == 1
                 and topk_dtype == torch.float32 and expert_list is None
                 and gate_up_bias is None and down_bias is None and act_func is None)
 

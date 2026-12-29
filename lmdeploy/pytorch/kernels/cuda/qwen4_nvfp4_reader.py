@@ -193,10 +193,10 @@ __global__ void __launch_bounds__(kNumThreads) PairDensePagedNVFP4Kernel(
     int32_t num_blocks,
     int32_t page_size,
     int32_t table_width) {
-  const int32_t pair_idx = blockIdx.y;
+  const int32_t pair_idx = blockIdx.x;
   if (pair_idx >= counts[0]) return;
 
-  const int32_t kv_head = blockIdx.x;
+  const int32_t kv_head = blockIdx.y;
   const uint32_t warp = threadIdx.x / 32u;
   const uint32_t lane = threadIdx.x % 32u;
   const uint32_t g = lane / 4u;
@@ -537,11 +537,11 @@ __global__ void __launch_bounds__(kNumThreads, MAX_BLOCKS) DirectOrigG8(
     int32_t table_width,
     int32_t topk,
     int32_t ratio) {
-  int32_t row = blockIdx.y;
+  int32_t row = blockIdx.x;
   if (row >= counts[1]) return;
   row = __ldg(&row_map[row]);
 
-  const int32_t kv_head = blockIdx.x;
+  const int32_t kv_head = blockIdx.y;
   const uint32_t warp = threadIdx.x / 32u;
   const uint32_t lane = threadIdx.x % 32u;
   const uint32_t g = lane / 4u;
@@ -855,12 +855,12 @@ __global__ void __launch_bounds__(kNumThreads, USE_ROW_MAP ? 5 : 1) DirectGroupG
     int32_t topk,
     int32_t ratio,
     int32_t num_splits) {
-  int32_t row = blockIdx.y;
+  int32_t row = blockIdx.x;
   if constexpr (USE_ROW_MAP) {
     if (row >= counts[1]) return;
     row = row_map[row];
   }
-  const int32_t kv_head = blockIdx.x;
+  const int32_t kv_head = blockIdx.y;
   const int32_t split = blockIdx.z;
   const uint32_t warp = threadIdx.x / 32u;
   const uint32_t lane = threadIdx.x % 32u;
@@ -1213,10 +1213,10 @@ __global__ void __launch_bounds__(128, MAX_BLKS) MultiPairSparseG8Kernel(
   constexpr int kThreads = 128;
   constexpr int kBitsetGroups = MultiPairSparseSmem<W_PAIRS>::kBitsetGroups;
   const int32_t total_sparse = counts[1];
-  const int32_t base_idx = blockIdx.y * W_ROWS;
+  const int32_t base_idx = blockIdx.x * W_ROWS;
   if (base_idx >= total_sparse) return;
 
-  const int32_t kv_head = blockIdx.x;
+  const int32_t kv_head = blockIdx.y;
   const int32_t first_head = kv_head * 8;
   const uint32_t tid = threadIdx.x;
   const uint32_t warp = tid / 32u;
@@ -1639,7 +1639,7 @@ void launch_prefill_hybrid(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   if (max_dense_pairs > 0) {
-    PairDensePagedNVFP4Kernel<<<dim3(2, max_dense_pairs), kNumThreads, 0, stream>>>(
+    PairDensePagedNVFP4Kernel<<<dim3(max_dense_pairs, 2), kNumThreads, 0, stream>>>(
         static_cast<const nv_bfloat16*>(q), k_data, v_data, k_sf, v_sf,
         dense_pairs, counts, positions, block_table, token_to_req,
         static_cast<const nv_bfloat16*>(gate), static_cast<nv_bfloat16*>(out),
@@ -1652,8 +1652,8 @@ void launch_prefill_hybrid(
     constexpr size_t smem_bytes = sizeof(MultiPairSparseSmem<2>);
     C10_CUDA_CHECK(cudaFuncSetAttribute(
         MultiPairSparseG8Kernel<2, 3>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
-    const int32_t sparse_grid_y = (max_sparse_rows + 3) / 4;
-    MultiPairSparseG8Kernel<2, 3><<<dim3(2, sparse_grid_y, 1), 128, smem_bytes, stream>>>(
+    const int32_t sparse_grid_x = (max_sparse_rows + 3) / 4;
+    MultiPairSparseG8Kernel<2, 3><<<dim3(sparse_grid_x, 2, 1), 128, smem_bytes, stream>>>(
         static_cast<const nv_bfloat16*>(q), k_data, v_data, k_sf, v_sf,
         sparse_rows, counts, groups, positions, block_table, token_to_req,
         static_cast<const nv_bfloat16*>(gate), static_cast<nv_bfloat16*>(out),
@@ -1663,7 +1663,7 @@ void launch_prefill_hybrid(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
   if (groups != nullptr && max_overflow_rows > 0) {
-    DirectOrigG8<5, true><<<dim3(2, max_overflow_rows, 1), kNumThreads, 0, stream>>>(
+    DirectOrigG8<5, true><<<dim3(max_overflow_rows, 2, 1), kNumThreads, 0, stream>>>(
         static_cast<const nv_bfloat16*>(q), k_data, v_data, k_sf, v_sf,
         overflow_rows, counts + 1, groups, positions, block_table, token_to_req,
         static_cast<const nv_bfloat16*>(gate), static_cast<nv_bfloat16*>(out),
@@ -1689,7 +1689,7 @@ void launch_decode_direct(
     int64_t sf_bs, int64_t sf_ts, int64_t sf_hs, int64_t table_stride,
     cudaStream_t stream) {
   if (rows <= 0) return;
-  DirectGroupG8NVFP4Kernel<false><<<dim3(2, rows, splits), kNumThreads, 0, stream>>>(
+  DirectGroupG8NVFP4Kernel<false><<<dim3(rows, 2, splits), kNumThreads, 0, stream>>>(
       static_cast<const nv_bfloat16*>(q), k_data, v_data, k_sf, v_sf,
       nullptr, nullptr, groups, positions, block_table, token_to_req,
       static_cast<const nv_bfloat16*>(gate), static_cast<nv_bfloat16*>(out),
@@ -1836,7 +1836,7 @@ void run_decode_direct(
       stream);
 }
 """
-    ext_name = 'lmdeploy_qwen4_nvfp4_reader_v7'
+    ext_name = 'lmdeploy_qwen4_nvfp4_reader_v8'
     build_root = os.environ.get('TORCH_EXTENSIONS_DIR')
     if not build_root:
         base = (os.environ.get('TILELANG_CACHE_DIR') or os.environ.get('XDG_CACHE_HOME')

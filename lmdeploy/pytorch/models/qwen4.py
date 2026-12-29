@@ -922,4 +922,7 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         if self._pending_weights:
             missing = sorted(self._pending_weights)
             raise ValueError(f'Qwen4 checkpoint is missing {len(missing)} tensors, including {missing[:8]}.')
+        for layer in self.model.layers:
+            if layer.ple is not None:
+                layer.ple.validate_weights_loaded()
         self._pending_weights = None
