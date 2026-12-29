@@ -989,6 +989,10 @@ class PackedVerification:
                                                        vocab_size=agent.model_config.vocab_size,
                                                        meta=agent.make_dummy_meta)
             profile = self.profile_inputs(agent, inputs, overrides)
+            # Dummy rows carry zero adapter IDs. Real adapter-free mixed steps
+            # omit them, which permits native verification to replay a prefill plan.
+            if not global_decode and not getattr(agent, 'adapters', None):
+                profile.local_adapter_ids = None
 
             def measure(tokens):
                 query = profile

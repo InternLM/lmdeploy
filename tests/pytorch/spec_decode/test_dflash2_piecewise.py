@@ -154,6 +154,60 @@ def test_ascend_prefill_ignores_cuda_kpool_under_transfer_to_npu(monkeypatch):
     assert calls == [(meta, 3, 4, 64)]
 
 
+@pytest.mark.parametrize('dp,adapters', [(4, None), (8, None), (8, {}), (8, {'lora': 'path'})])
+def test_mixed_av_cost_profiles_use_prepared_plans(monkeypatch, dp, adapters):
+    from lmdeploy.pytorch import model_inputs
+    from lmdeploy.pytorch.spec_decode.packed_verification import PackedVerification
+    from lmdeploy.pytorch.strategies.ar_spec.model_inputs import ARSpecModelInputsStrategy
+
+    obj, context = _runner(monkeypatch, dp=dp)
+    manager = obj._piecewise_graph_manager
+    runtime = manager._runtime
+    replays = []
+
+    def build(key, inputs, *_):
+        static = runtime._make_bucket_inputs(inputs, key)
+
+        def replay(bind, frame_inputs):
+            static[0].fill_(-1)
+            bind(static)
+            replays.append(key.token_bucket)
+
+        graph = SimpleNamespace(replay_with_input_binder=replay)
+        plan = SimpleNamespace(graph=graph, descriptor=key, output_buffers={'hidden_states': static[0]})
+        return piecewise.PiecewiseGraphBuild(plan, None)
+
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda: None)
+    monkeypatch.setattr(runtime, 'warmup', lambda *args: None)
+    monkeypatch.setattr(runtime, 'build', build)
+    for rows in (112, 120, 128):
+        inputs = _inputs(rows)
+        manager.prepare(manager.get_piecewise_graph_descriptor(context, inputs), inputs)
+
+    agent = SimpleNamespace(adapters=adapters, cache_config=obj.cache_config, device='cpu', dist_config=_dist(dp),
+                            model_config=SimpleNamespace(vocab_size=32, hf_config=SimpleNamespace()),
+                            inputs_strategy=ARSpecModelInputsStrategy(7), make_dummy_meta=None)
+    monkeypatch.setattr(model_inputs, 'get_backend', lambda: SimpleNamespace(update_step_context=lambda ctx: ctx))
+    monkeypatch.setattr(model_inputs.DPMeta, 'build', staticmethod(lambda n, counts: model_inputs.DPMeta()))
+    policy = PackedVerification(8)
+
+    def measure(agent, query, overrides):
+        context = model_inputs.StepContext.new(query, agent.model_config, agent.cache_config)
+        obj.ctx_mgr.current_context = lambda: context
+        kwargs = _inputs(query.input_ids.numel())
+        result = obj(**dict(kwargs, input_ids=query.input_ids, position_ids=context.position_ids))
+        if result == 'eager':
+            return 1.
+        torch.testing.assert_close(result['hidden_states'], query.input_ids)
+        return 0.5
+
+    monkeypatch.setattr(policy, '_measure_target', measure)
+    policy._warmup_mixed_target(agent, [16, 15, 14])
+    # The 112-token packed layout stays eager even though a plan exists.
+    assert replays == ([] if adapters else [128, 120, 112])
+    assert policy.mixed_native[16] == (1. if adapters else 0.5)
+
+
 @pytest.mark.parametrize('dp,verify_sizes', [(4, [96, 112, 120, 128]), (8, [48, 56, 64, 96, 112, 120, 128])])
 def test_mixed_round_and_full_graph_ownership(monkeypatch, dp, verify_sizes):
     obj, context = _runner(monkeypatch, dp=dp)
