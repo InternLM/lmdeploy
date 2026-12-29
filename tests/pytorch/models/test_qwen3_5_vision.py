@@ -59,8 +59,13 @@ def test_vision_attention_and_fusion(monkeypatch, device_backend, use_fa3):
     monkeypatch.setattr('lmdeploy.pytorch.kernels.cuda.flash_attn_varlen_func', native)
     monkeypatch.setattr(attention, 'use_fa3', use_fa3)
     if use_fa3:
+
+        def text_kv_cache(*args, **kwargs):
+            raise AssertionError('text attention must not run in the vision fusion test')
+
+        # The text attention impl is built from the same module; it must import but never run.
         monkeypatch.setitem(sys.modules, 'lmdeploy.pytorch.third_party.flash_attn_interface',
-                            SimpleNamespace(flash_attn_varlen_func=fa3))
+                            SimpleNamespace(flash_attn_varlen_func=fa3, flash_attn_with_kvcache=text_kv_cache))
         override_hf_config(config, {'vision_config': {'attn_backend': 'fa3'}})
     model = Qwen3_5ForConditionalGeneration(config, StepContextManager(), dtype=torch.bfloat16, device='cpu')
     for param in model.parameters():
