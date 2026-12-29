@@ -43,9 +43,32 @@ class TritonHCPrePostImpl(HCPrePostImpl):
                 and norm_weight.shape == (x.size(3),) and x.dtype == norm_weight.dtype == torch.bfloat16
                 and torch.cuda.get_device_capability(x.device)[0] == 9)
 
+    def supports_fused_prefill(self, x: torch.Tensor) -> bool:
+        if self._graph_execution is None or x.shape != (1, 8192, 4, 4096) or not x.is_contiguous():
+            return False
+        # The contraction order of the vectorized Post and the reduction
+        # layout of the compiled Pre are specific to this SM90 toolchain.
+        import triton
+        return (torch.__version__ == '2.12.1+cu130' and triton.__version__ == '3.7.1'
+                and self._can_project_prefill(x.flatten(2)))
+
     def fused_post_pre(self, x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor,
                        fn: torch.Tensor, scale: torch.Tensor, base: torch.Tensor, norm_weight: torch.Tensor,
-                       norm_eps: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                       norm_eps: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        if x.shape == (1, 8192, 4096):
+            if (not self.supports_fused_prefill(residual) or fn.shape != (24, 16384) or fn.dtype != torch.float32
+                    or not fn.is_contiguous() or fn.device != x.device):
+                return None
+            from lmdeploy.pytorch.kernels.cuda.dsv4.hc_post_prefill import hc_post_prefill
+
+            prepared = hc_post_prefill(x, residual, post, comb)
+            if prepared is None:
+                return None
+            state, wide, mean_square = prepared
+            mixes = _scale_projection(torch.nn.functional.linear(wide, fn), mean_square, norm_eps)
+            y, post, comb = self.pre(state, mixes, scale, base, x.dtype, norm_weight, norm_eps)
+            return state, y, post, comb
+
         from lmdeploy.pytorch.kernels.cuda.dsv4.hc_post_pre import hc_post_pre
 
         return hc_post_pre(x, residual, post, comb, fn, scale, base, norm_weight, self.sinkhorn_iters,
@@ -62,22 +85,25 @@ class TritonHCPrePostImpl(HCPrePostImpl):
         if self.hc_mult == 4 and (dist.dp, dist.attn_tp, dist.ep) == (8, 1, 8):
             self._graph_execution = get_piecewise_graph_execution
 
-    def try_prefill_mixes(self, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor | None:
+    def _can_project_prefill(self, x: torch.Tensor) -> bool:
         # Only the exact large prefill is warmed and captured with this reduction.
         execution = self._graph_execution() if self._graph_execution is not None else None
         if (execution is None or execution.raw_tokens != 8192 or execution.token_bucket != 8192
                 or x.shape != (1, 8192, 16384) or x.dtype != torch.bfloat16 or not x.is_contiguous()
-                or weight.shape != (24, 16384) or weight.dtype != torch.float32 or not weight.is_contiguous()
-                or x.device != weight.device or not x.is_cuda or torch.backends.cuda.matmul.allow_tf32
+                or not x.is_cuda or torch.backends.cuda.matmul.allow_tf32
                 or torch.cuda.get_device_capability(x.device) != (9, 0)):
-            return None
+            return False
         from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
         manager = get_step_ctx_manager()
         if (manager is None or manager.build_ctx.moe_backend != 'deepgemm_mega_moe'
                 or manager.build_ctx.enable_deterministic):
-            return None
+            return False
         ctx = manager.current_context()
-        if ctx is None or ctx.is_decoding or not ctx.cache_config.dflash2_piecewise:
+        return ctx is not None and not ctx.is_decoding and ctx.cache_config.dflash2_piecewise
+
+    def try_prefill_mixes(self, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor | None:
+        if (not self._can_project_prefill(x) or weight.shape != (24, 16384) or weight.dtype != torch.float32
+                or not weight.is_contiguous() or weight.device != x.device):
             return None
         # Keep the rounded post, FP32 GEMM shape and weight layout. The mean
         # square is available before GEMM without rereading the FP32 input.

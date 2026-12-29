@@ -1023,3 +1023,108 @@ def test_dp_plan_dependencies_before_local_draft(monkeypatch):
         monkeypatch.setattr(torch.cuda, 'current_stream', lambda: role)
         graph.after_target()
     assert waits == ['prefill', 'dummy', 'decode']
+
+
+def test_deferred_prefill_guard(monkeypatch, hc_prefill_context):
+    import triton
+
+    from lmdeploy.pytorch.backends.cuda.hc_prepost import TritonHCPrePostImpl
+    impl = TritonHCPrePostImpl(4, 20, 1e-6)
+    flat = SimpleNamespace(shape=(1, 8192, 16384), dtype=torch.bfloat16, device='cuda', is_cuda=True,
+                           is_contiguous=lambda: True)
+    residual = SimpleNamespace(shape=(1, 8192, 4, 4096), is_contiguous=lambda: True, flatten=lambda dim: flat)
+    monkeypatch.setattr(torch, '__version__', '2.12.1+cu130')
+    monkeypatch.setattr(triton, '__version__', '3.7.1')
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: (9, 0))
+    monkeypatch.setattr(torch.backends.cuda, 'matmul', SimpleNamespace(allow_tf32=False))
+    with piecewise.piecewise_graph_execution(8192, 8192):
+        assert not impl.supports_fused_prefill(residual)
+    impl._graph_execution = piecewise.get_piecewise_graph_execution
+    assert not impl.supports_fused_prefill(residual)
+    with piecewise.piecewise_graph_execution(8191, 8192):
+        assert not impl.supports_fused_prefill(residual)
+    with piecewise.piecewise_graph_execution(8192, 8192):
+        assert impl.supports_fused_prefill(residual)
+        with monkeypatch.context() as scoped:
+            scoped.setattr(triton, '__version__', '3.8.0')
+            assert not impl.supports_fused_prefill(residual)
+        with monkeypatch.context() as scoped:
+            scoped.setattr(torch, '__version__', '2.11.0')
+            assert not impl.supports_fused_prefill(residual)
+        with monkeypatch.context() as scoped:
+            scoped.setattr(hc_prefill_context.current_context(), 'is_decoding', True)
+            assert not impl.supports_fused_prefill(residual)
+
+
+def test_deferred_prefill_materializes_on_fallback(monkeypatch):
+    from lmdeploy.pytorch.nn.hc_prepost import HcPrePost
+    hc = HcPrePost.__new__(HcPrePost)
+    torch.nn.Module.__init__(hc)
+    hc.impl = SimpleNamespace(fused_post_pre=lambda *args: None)
+    x = torch.ones(1, 3, 4)
+    residual = torch.randn(1, 3, 4, 4)
+    norm = SimpleNamespace(weight=torch.ones(4), eps=1e-6)
+    expected = residual + x.unsqueeze(2)
+    monkeypatch.setattr(hc, 'post_expand', lambda x, res, *_: res + x.unsqueeze(2))
+
+    def pre(value, *unused, **kwargs):
+        assert kwargs['x_fp32'] is None and torch.equal(value, expected)
+        return value.sum(2), 'post', 'comb'
+
+    monkeypatch.setattr(hc, 'pre', pre)
+    state, y, post, comb = hc.pre_with_norm(x, None, None, None, norm, hc_state=(residual, None, None))
+    assert torch.equal(expected, state) and torch.equal(expected.sum(2), y)
+    assert (post, comb) == ('post', 'comb')
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA graph replay')
+def test_deferred_prefill_replay(hc_prefill_context):
+    from lmdeploy.pytorch.backends.cuda.hc_prepost import TritonHCPrePostImpl, _widen_and_mean_square
+    from lmdeploy.pytorch.kernels.cuda.dsv4.hc_post_prefill import hc_post_prefill
+
+    impl = TritonHCPrePostImpl(4, 20, 1e-6)
+    impl._graph_execution = piecewise.get_piecewise_graph_execution
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.inference_mode(), torch.cuda.stream(stream), piecewise.piecewise_graph_execution(8192, 8192):
+        residual = torch.randn(1, 8192, 4, 4096, device='cuda', dtype=torch.bfloat16)
+        if not impl.supports_fused_prefill(residual):
+            pytest.skip('requires the matching SM90 prefill kernels')
+        x = torch.randn(1, 8192, 4096, device='cuda', dtype=torch.bfloat16)
+        post = torch.randn(1, 8192, 4, device='cuda')
+        comb = torch.randn(1, 8192, 4, 4, device='cuda')
+        fn = torch.randn(24, 16384, device='cuda') / 128
+        scale = torch.rand(3, device='cuda')
+        base = torch.rand(24, device='cuda')
+        norm = torch.randn(4096, device='cuda', dtype=torch.bfloat16)
+        assert hc_post_prefill(x[:, :-1], residual, post, comb) is None
+        assert hc_post_prefill(x, residual, post, comb.transpose(2, 3)) is None
+        assert hc_post_prefill(x, residual, post.half(), comb) is None
+
+        def run():
+            return impl.fused_post_pre(x, residual, post, comb, fn, scale, base, norm, 1e-5)
+
+        for _ in range(3):
+            assert run() is not None
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            results = run()
+            prepared = hc_post_prefill(x, residual, post, comb)
+        for i in range(8):
+            x.normal_().mul_(2.**(i - 4))
+            residual.normal_()
+            post.normal_()
+            comb.normal_()
+            if i % 2:
+                post.sigmoid_()
+                comb.copy_(comb.softmax(-1))
+            graph.replay()
+            state = impl.post_expand(x, residual, post, comb)
+            wide, mean = _widen_and_mean_square(state.flatten(2))
+            mixes = impl.try_prefill_mixes(state.flatten(2), fn, 1e-5)
+            ref = impl.pre(state, mixes, scale, base, x.dtype, norm, 1e-5)
+            expected = (state, wide, mean, state, *ref)
+            actual = (*prepared, *results)
+            assert len(actual) == len(expected)
+            for slot, (a, b) in enumerate(zip(actual, expected)):
+                assert torch.equal(a.view(torch.uint8), b.view(torch.uint8)), (i, slot)

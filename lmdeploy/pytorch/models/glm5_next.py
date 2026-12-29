@@ -1784,6 +1784,8 @@ class Glm5NextModel(nn.Module):
         small_cuda_batch = is_cuda and num_tokens <= 32
         fuse_mhc = (is_cuda and self.layers[0].hc_prepost.can_fuse_decode(
             hidden_states, self.norm.weight, attn_metadata.is_decoding))
+        if is_cuda and not small_cuda_batch and not attn_metadata.is_decoding:
+            fuse_mhc = self.layers[0].hc_prepost.can_fuse_prefill(hidden_states)
         prepare_hc_fp32 = small_cuda_batch and not fuse_mhc
         aux_hidden_states = []
         for idx, (layer, past_key_value) in enumerate(zip(self.layers, past_key_values)):

@@ -13,11 +13,17 @@ class HCPrePostImpl(ABC):
     def supports_fused_decode(self, x: torch.Tensor, norm_weight: torch.Tensor) -> bool:
         return False
 
+    def supports_fused_prefill(self, x: torch.Tensor) -> bool:
+        return False
+
     def fused_post_pre(self, x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor,
                        fn: torch.Tensor, scale: torch.Tensor, base: torch.Tensor, norm_weight: torch.Tensor,
-                       norm_eps: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                       norm_eps: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
         """Consume the previous Post inputs and produce the normalized next
-        Pre."""
+        Pre.
+
+        Return None to materialize a deferred Post separately.
+        """
         raise NotImplementedError
 
     def try_prefill_mixes(self, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor | None:
