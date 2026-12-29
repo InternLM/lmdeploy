@@ -207,6 +207,8 @@ class MooncakeMigrationManagement:
 
     def __init__(self, init_request: DistServeInitRequest, resources: MooncakeTransferResources):
         self.resources = resources
+        self.init_request = init_request
+        self.retired = False
         self.remote_engine_config: MooncakeEngineConfig = init_request.remote_engine_config
         self.remote_engine_id = init_request.remote_engine_id
         self.remote_kv_table: dict[str, dict] = {}
@@ -214,6 +216,9 @@ class MooncakeMigrationManagement:
 
     def connect(self, connect_request: DistServeKVTransferEndpointInfo):
         """Connect to the remote engine."""
+        if (connect_request.engine_epoch is not None
+                and connect_request.engine_epoch != self.remote_engine_config.engine_epoch):
+            raise ValueError('PD endpoint does not belong to the initialized engine incarnation.')
         remote_endpoint_info = json.loads(connect_request.endpoint_info)
 
         self.remote_url = remote_endpoint_info['session_id']
@@ -290,24 +295,36 @@ class MooncakeMigrationManagement:
                     raise
 
     def _migrate(self, assignment: MigrationAssignment) -> tuple[PDTransferResult, 'ScatterTransferTicket | None']:
+        def failed(reason):
+            # All validation here precedes the first native call.
+            return PDTransferResult(transfer_id=assignment.transfer_id, status='failed_drained', error=reason), None
+
         resources = self.resources
+        # A lease may have been granted before the peer restarted, or a
+        # reconnect may have retired this link while waiting for a slot.
+        expected_epoch = assignment.remote_engine_epoch
+        if (self.retired or not self.remote_url
+                or (expected_epoch is not None and expected_epoch != self.remote_engine_config.engine_epoch)):
+            return failed('PD source connection changed before submission.')
         if assignment.deadline and time() >= assignment.deadline:
-            return PDTransferResult(transfer_id=assignment.transfer_id, status='failed_drained',
-                                    error='PD submission deadline expired before native I/O.'), None
-        if not self.remote_url:
-            raise RuntimeError(f'No connection established to remote engine {self.remote_engine_id}')
+            return failed('PD submission deadline expired before native I/O.')
         local_addresses, remote_addresses, lengths = [], [], []
         fragments = {}
         for task in assignment.batch:
             key = str(task.mr_key)
-            local, remote = resources.local_kv_table[key], self.remote_kv_table[key]
+            local, remote = resources.local_kv_table.get(key), self.remote_kv_table.get(key)
+            if local is None or remote is None:
+                return failed(f'PD memory region {key} is not registered.')
             if isinstance(task, PoolRunAssignment):
-                src, dst, sizes = _expand_runs(task, local['length'], remote['length'])
+                try:
+                    src, dst, sizes = _expand_runs(task, local['length'], remote['length'])
+                except ValueError as error:
+                    return failed(str(error))
             else:
                 if (task.source_offset < 0 or task.target_offset < 0 or task.length <= 0
                         or task.source_offset + task.length > local['length']
                         or task.target_offset + task.length > remote['length']):
-                    raise ValueError('PD transfer exceeds its registered allocation.')
+                    return failed('PD transfer exceeds its registered allocation.')
                 src, dst, sizes = [task.source_offset], [task.target_offset], [task.length]
             if resources.has_drain_ticket:
                 if key in fragments:
@@ -324,9 +341,10 @@ class MooncakeMigrationManagement:
         result = PDTransferResult(transfer_id=assignment.transfer_id, status='completed')
         if not assignment.batch:
             return result, None
+        if self.retired:
+            return failed('PD connection changed while preparing addresses.')
         if assignment.deadline and time() >= assignment.deadline:
-            return PDTransferResult(transfer_id=assignment.transfer_id, status='failed_drained',
-                                    error='PD submission deadline expired while preparing addresses.'), None
+            return failed('PD submission deadline expired while preparing addresses.')
         ticket = None
         # This is the native exception boundary. Once submission may have
         # happened, an exception does not prove that DMA has stopped.
@@ -370,7 +388,15 @@ class MooncakeBackend(MigrationBackendImpl):
     def p2p_initialize(self, init_request: DistServeInitRequest):
         if self.resources is None:
             self.resources = MooncakeTransferResources(rank=init_request.rank)
-        self.links[init_request.remote_engine_id] = MooncakeMigrationManagement(init_request, resources=self.resources)
+        self._replace_link(MooncakeMigrationManagement(init_request, resources=self.resources))
+
+    def _replace_link(self, link: MooncakeMigrationManagement):
+        # Never rewrite the address or registration table of a queued or
+        # in-flight read. A submitted read must drain on its original link.
+        old = self.links.get(link.remote_engine_id)
+        if old is not None:
+            old.retired = True
+        self.links[link.remote_engine_id] = link
 
     def register_memory_region(self, register_mr_request: DistServeRegisterMRMessage):
         self.resources.register_memory_region(register_mr_request)
@@ -379,7 +405,9 @@ class MooncakeBackend(MigrationBackendImpl):
         return self.resources.endpoint_info
 
     def p2p_connect(self, remote_engine_id: str, connect_request: DistServeKVTransferEndpointInfo):
-        self.links[remote_engine_id].connect(connect_request)
+        link = MooncakeMigrationManagement(self.links[remote_engine_id].init_request, self.resources)
+        link.connect(connect_request)
+        self._replace_link(link)
 
     async def p2p_migrate(self, assignment: MigrationAssignment, async_op: bool = False):
         result = await self.links[assignment.remote_engine_id].p2p_migrate(assignment, async_op=async_op)

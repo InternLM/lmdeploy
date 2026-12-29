@@ -23,9 +23,9 @@ from lmdeploy.pytorch.disagg.conn.protocol import (
     DistServeEngineEndpointInfo,
     DistServeInitRequest,
     DistServeInitResponse,
-    DistServeKVTransferEndpointInfo,
     PDControlRequest,
 )
+from lmdeploy.pytorch.disagg.schema import validate_pd_group
 
 if TYPE_CHECKING:
     from lmdeploy.pytorch.engine.engine import Engine
@@ -36,6 +36,18 @@ _RETRYABLE_ZMQ_ERRORS = {
     errno.EAGAIN, errno.EINTR, errno.ECONNRESET, errno.ECONNREFUSED,
     errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ETIMEDOUT,
 }
+
+
+def _control_items(raw: dict, field: str):
+    """Skip unaddressable items without losing valid siblings in the batch."""
+    items = raw.get(field) if raw['kind'] == f'pd_{field}' else [raw]
+    if not isinstance(items, list):
+        raise ValueError(f'PD {field} must be a list.')
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get('request_id'), str) or not item['request_id']:
+            logger.warning('Ignoring PD %s item without a valid request ID.', field)
+            continue
+        yield item
 
 
 @dataclass
@@ -69,16 +81,20 @@ class EngineP2PConnection:
         self._initializations = {}
         self._receiver_tasks = {}
         self._connected_addresses = {}
+        self._connected_endpoints = {}
         self.local_engine_id = ''
 
         self.use_unique_kvtransfer_engine = os.environ.get('LMDEPLOY_USE_UNIQUE_KVTRANSFER_ENGINE', False)
 
     def p2p_initialize(self, init_request: DistServeInitRequest):
-        from lmdeploy.pytorch.engine.executor.dist_utils import find_available_port
-
-        if init_request.local_engine_config.engine_epoch != self.engine.scheduler.pd_coordinator.epoch:
+        local = init_request.local_engine_config
+        if local.engine_epoch != self.engine.scheduler.pd_coordinator.epoch:
             raise ValueError('PD local engine incarnation has changed; refresh engine_info.')
-        self.local_engine_id = init_request.local_engine_id
+        local_tp = self.engine.dist_config.attn_tp
+        remote_tp = init_request.remote_engine_config.tp_size
+        if local.tp_size != local_tp or remote_tp != local_tp:
+            raise ValueError(f'PD requires matching attention TP before connecting (local={local_tp}, '
+                             f'advertised={local.tp_size}, remote={remote_tp}).')
         peer = init_request.remote_engine_id
         identity = (peer, init_request.remote_engine_config.engine_epoch)
         receiver_task = self._receiver_tasks.get(peer)
@@ -87,46 +103,79 @@ class EngineP2PConnection:
             return self._initializations[identity]
         if peer in self.p2p_conn_ctx:
             self.zmq_disconnect(peer)
+        # Publish the channel only after every shard registered its pools.
+        endpoints = self.engine.executor.p2p_initialize(init_request)
+        if not endpoints:
+            raise ValueError('PD initialization returned no worker endpoints.')
+        schema = self.cache_schema
+        if schema or local.protocol_version == 2 or any(ep.version == 2 for ep in endpoints):
+            schema = schema or endpoints[0].cache_schema
+            epoch = validate_pd_group(endpoints, local_tp, schema)
+            if epoch is not None and epoch != local.engine_epoch:
+                raise ValueError('PD worker endpoints do not match the local engine incarnation.')
+
         ctx = zmq.asyncio.Context(2)
-        sender = ctx.socket(zmq.PUSH)
-        sender_port = find_available_port()
-        sender_hostname = urlparse(init_request.local_engine_id).hostname
-        zmq_address = f'tcp://{sender_hostname}:{sender_port}'
-        sender.bind(zmq_address)
-        receiver = ctx.socket(zmq.PULL)
+        try:
+            sender = ctx.socket(zmq.PUSH)
+            sender_host = urlparse(init_request.local_engine_id).hostname
+            sender_port = sender.bind_to_random_port(f'tcp://{sender_host}')
+            receiver = ctx.socket(zmq.PULL)
+            address = f'tcp://{sender_host}:{sender_port}'
+            response = DistServeInitResponse(engine_endpoint_info=DistServeEngineEndpointInfo(zmq_address=address),
+                                              kvtransfer_endpoint_info=endpoints,
+                                              status=DistServeConnectionStatus.SUCCESS)
+        except Exception:
+            ctx.destroy(linger=0)
+            raise
 
-        self.p2p_conn_ctx[init_request.remote_engine_id] = ctx
-        self.p2p_sender[init_request.remote_engine_id] = sender
-        self.p2p_receiver[init_request.remote_engine_id] = receiver
-
-        kvtransfer_endpoint_info: list[DistServeKVTransferEndpointInfo] = self.engine.executor.p2p_initialize(
-            init_request)
-        if kvtransfer_endpoint_info[0].version == 2:
-            self.cache_schema = kvtransfer_endpoint_info[0].cache_schema
-
-        response = DistServeInitResponse(engine_endpoint_info=DistServeEngineEndpointInfo(zmq_address=zmq_address),
-                                          kvtransfer_endpoint_info=kvtransfer_endpoint_info,
-                                          status=DistServeConnectionStatus.SUCCESS)
+        self.local_engine_id = init_request.local_engine_id
+        self.cache_schema = schema
+        self.p2p_conn_ctx[peer] = ctx
+        self.p2p_sender[peer] = sender
+        self.p2p_receiver[peer] = receiver
         self._initializations[identity] = response
-        self._control_channels[peer] = _ControlChannel(
-            batched=init_request.remote_engine_config.control_batch_version >= 1)
+        # A release queued while disconnected still needs its original ACK waiter.
+        channel = self._control_channels.setdefault(peer, _ControlChannel())
+        channel.batched = init_request.remote_engine_config.control_batch_version >= 1
         return response
 
     def p2p_connect(self, conn_request: DistServeConnectionRequest):
+        # A v2 endpoint list describes one replica, independent of the DP rank.
+        # Reject a partial TP group before disconnecting a healthy peer.
+        endpoints = conn_request.remote_kvtransfer_endpoint_info
         peer = conn_request.remote_engine_id
+        if self.cache_schema:
+            epoch = validate_pd_group(endpoints, self.engine.dist_config.attn_tp, self.cache_schema)
+            if epoch is not None and (peer, epoch) not in self._initializations:
+                raise ValueError('PD peer incarnation has changed; refresh engine_info.')
         address = conn_request.remote_engine_endpoint_info.zmq_address
-        if self._connected_addresses.get(peer) == address:
+        if peer not in self.p2p_conn_ctx:
+            raise ValueError('PD connection requires initialization for this peer.')
+        if (self._connected_addresses.get(peer) == address and self._is_connected(peer)
+                and self._connected_endpoints.get(peer) == endpoints):
             return DistServeConnectionResponse(status=DistServeConnectionStatus.SUCCESS)
-        previous_address = self._connected_addresses.get(peer)
-        if previous_address is not None:
-            self.p2p_receiver[peer].disconnect(previous_address)
-            self._receiver_tasks.pop(peer).cancel()
-        self.p2p_receiver[conn_request.remote_engine_id].connect(conn_request.remote_engine_endpoint_info.zmq_address)
-        self.engine.executor.p2p_connect(remote_engine_id=conn_request.remote_engine_id,
-                                         conn_request=conn_request.remote_kvtransfer_endpoint_info)
-        event_loop = asyncio.get_event_loop()
-        self._receiver_tasks[peer] = event_loop.create_task(self.handle_zmq_recv(peer))
+
+        # A failed worker RPC may have changed a subset of the TP links. Stop
+        # advertising the old channel and let the next handshake retry it.
+        self._connected_addresses.pop(peer, None)
+        self._connected_endpoints.pop(peer, None)
+        task = self._receiver_tasks.pop(peer, None)
+        if task is not None:
+            task.cancel()
+        receiver = self.p2p_receiver[peer]
+        if task is not None or receiver.closed:
+            receiver.close(linger=0)
+            receiver = self.p2p_conn_ctx[peer].socket(zmq.PULL)
+            self.p2p_receiver[peer] = receiver
+        try:
+            receiver.connect(address)
+            self.engine.executor.p2p_connect(remote_engine_id=peer, conn_request=endpoints)
+            self._receiver_tasks[peer] = asyncio.get_event_loop().create_task(self.handle_zmq_recv(peer))
+        except Exception:
+            receiver.close(linger=0)
+            raise
         self._connected_addresses[peer] = address
+        self._connected_endpoints[peer] = endpoints
         return DistServeConnectionResponse(status=DistServeConnectionStatus.SUCCESS)
 
     def p2p_drop_connect(self, drop_conn_request: DistServeDropConnectionRequest):
@@ -142,11 +191,15 @@ class EngineP2PConnection:
         self.zmq_disconnect(drop_conn_request.remote_engine_id)
         return {'success': True}
 
+    def _is_connected(self, peer):
+        task = self._receiver_tasks.get(peer)
+        sender = self.p2p_sender.get(peer)
+        return (peer in self._connected_addresses and task is not None and not task.done()
+                and sender is not None and not sender.closed and not self.p2p_receiver[peer].closed)
+
     def connected_peer_epochs(self):
         """Expose live peer incarnations for Router's background discovery."""
-        return {peer: epoch for peer, epoch in self._initializations
-                if peer in self._connected_addresses and not self._receiver_tasks[peer].done()
-                and not self.p2p_sender[peer].closed and not self.p2p_receiver[peer].closed}
+        return {peer: epoch for peer, epoch in self._initializations if self._is_connected(peer)}
 
     async def zmq_send(self, remote_engine_id: str, remote_session_id: int):
         req = DistServeCacheFreeRequest(remote_engine_id=remote_engine_id, remote_session_id=remote_session_id)
@@ -227,10 +280,9 @@ class EngineP2PConnection:
                 payload = (dict(kind='pd_controls', controls=controls) if channel.batched
                            else dict(kind='pd_control', **controls[0]))
                 try:
-                    sender = self.p2p_sender.get(peer)
-                    if sender is None:
+                    if not self._is_connected(peer):
                         raise ConnectionError(f'PD control peer is not connected: {peer}')
-                    await asyncio.wait_for(sender.send_json(payload), timeout=5)
+                    await asyncio.wait_for(self.p2p_sender[peer].send_json(payload), timeout=5)
                 except Exception as error:
                     # Retry transport interruptions, not invalid sockets, context teardown,
                     # serialization errors or programming errors. Do not strand other items.
@@ -270,9 +322,14 @@ class EngineP2PConnection:
             # cannot tear down the receive loop.
             try:
                 raw = await receiver.recv_json()
+                if not isinstance(raw, dict):
+                    raise ValueError('PD message must be a JSON object.')
                 if raw.get('kind') in ('pd_ack', 'pd_acks'):
                     channel = self._control_channels[remote_engine_id]
-                    for ack in raw['acks'] if raw['kind'] == 'pd_acks' else [raw]:
+                    for ack in _control_items(raw, 'acks'):
+                        if not isinstance(ack.get('error'), str):
+                            logger.warning('Ignoring PD acknowledgment with invalid error field.')
+                            continue
                         request_id = ack['request_id']
                         pending = channel.pending.get(request_id)
                         if pending is None:
@@ -287,13 +344,15 @@ class EngineP2PConnection:
                     continue
                 if raw.get('kind') in ('pd_control', 'pd_controls'):
                     acks = []
-                    for item in raw['controls'] if raw['kind'] == 'pd_controls' else [raw]:
+                    for item in _control_items(raw, 'controls'):
                         error = ''
                         try:
-                            self.apply_control(PDControlRequest.model_validate(item['control']))
+                            self.apply_control(PDControlRequest.model_validate(item.get('control')))
                         except ValueError as exc:
                             error = str(exc)
                         acks.append(dict(request_id=item['request_id'], error=error))
+                    if not acks:
+                        continue
                     await asyncio.wait_for(self.p2p_sender[remote_engine_id].send_json(
                         dict(kind='pd_acks', acks=acks) if raw['kind'] == 'pd_controls'
                         else dict(kind='pd_ack', **acks[0])), timeout=5)
@@ -331,6 +390,7 @@ class EngineP2PConnection:
         self.p2p_sender.pop(remote_engine_id).close(linger=0)
         self.p2p_conn_ctx.pop(remote_engine_id).term()
         self._connected_addresses.pop(remote_engine_id, None)
+        self._connected_endpoints.pop(remote_engine_id, None)
         self._initializations = {key: value for key, value in self._initializations.items()
                                  if key[0] != remote_engine_id}
 

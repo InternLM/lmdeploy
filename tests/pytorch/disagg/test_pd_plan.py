@@ -140,7 +140,7 @@ def test_dflash2_worker_plan_copies_rank_local_kv_and_state(tp, pages, cached):
 
     def endpoint(rank, tensors):
         pools = describe_pd_pools({name: [CachePool(t.flatten(1, 2), 1)] for name, t in zip(widths, tensors)})
-        return SimpleNamespace(version=2, cache_schema='schema', cache_pools=pools, tp_rank=rank)
+        return SimpleNamespace(version=2, cache_schema='schema', cache_pools=pools, tp_rank=rank, engine_epoch='p')
 
     for rank in range(8):
         local = rank % tp
@@ -156,6 +156,9 @@ def test_dflash2_worker_plan_copies_rank_local_kv_and_state(tp, pages, cached):
         runtime.remote_endpoints = {}
         completed = PDTransferResult(transfer_id='x', status='completed')
         runtime.backend = Mock(p2p_migrate=AsyncMock(return_value=completed))
+        result, = asyncio.run(runtime.migrate(batch))
+        assert result.status == 'failed_drained' and 'not connected' in result.error
+        runtime.backend.p2p_migrate.assert_not_called()
         endpoints = [endpoint(i, src) for i in range(tp)]
         with pytest.raises(ValueError, match='attention TP'):
             runtime.p2p_connect('p', endpoints[:1] if tp == 2 else endpoints * 2)
@@ -165,7 +168,7 @@ def test_dflash2_worker_plan_copies_rank_local_kv_and_state(tp, pages, cached):
                 with pytest.raises(ValueError, match='rank mismatch'):
                     runtime.p2p_connect('p', invalid)
             for field, value, reason in [('tp_rank', None, 'rank'), ('cache_schema', 'other', 'schema'),
-                                         ('version', 1, 'version')]:
+                                         ('version', 1, 'version'), ('engine_epoch', 'old', 'incarnation')]:
                 incompatible = [endpoint(i, src) for i in range(tp)]
                 setattr(incompatible[1 - local], field, value)
                 with pytest.raises(ValueError, match=reason):
@@ -176,6 +179,7 @@ def test_dflash2_worker_plan_copies_rank_local_kv_and_state(tp, pages, cached):
         result, = asyncio.run(runtime.migrate(batch))
         assert result is completed
         plan = runtime.backend.p2p_migrate.call_args.args[0]
+        assert plan.remote_engine_epoch == handoff.engine_epoch
         assert len(plan.batch) == (4 if cached else 12)
         for task in plan.batch:
             remote = src[task.mr_key].view(torch.uint8).flatten()

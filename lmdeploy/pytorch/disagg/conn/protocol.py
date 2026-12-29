@@ -72,8 +72,9 @@ class DistServeKVTransferEndpointInfo(BaseModel):
     cache_pools: tuple[DistServeCachePoolInfo, ...] | None = None
     version: int = 1
     cache_schema: str = ''
-    # TP2 shards have identical layouts. Older endpoints omit the rank.
+    # Older v2 workers omit the shard and engine identity.
     tp_rank: int | None = Field(default=None, ge=0)
+    engine_epoch: str | None = None
 
 
 class DistServeInitResponse(BaseModel):

@@ -49,6 +49,24 @@ def describe_pd_pools(groups: Mapping[str, Sequence['CachePool']]) -> tuple[Dist
     return tuple(result)
 
 
+def validate_pd_group(endpoints: Sequence[DistServeKVTransferEndpointInfo], attn_tp: int, schema: str):
+    """Validate the whole replica before connecting any shard.
+
+    Older workers may omit the TP rank and engine epoch on every endpoint.
+    """
+    if len(endpoints) != attn_tp or not endpoints:
+        raise ValueError('PD needs one remote endpoint per attention TP rank.')
+    ranks = [ep.tp_rank for ep in endpoints]
+    if any(rank is not None for rank in ranks) and ranks != list(range(attn_tp)):
+        raise ValueError('PD attention TP rank mismatch.')
+    if not schema or any(ep.version != 2 or ep.cache_schema != schema for ep in endpoints):
+        raise ValueError('PD endpoint version or cache schema mismatch.')
+    epoch = endpoints[0].engine_epoch
+    if any(ep.engine_epoch != epoch for ep in endpoints):
+        raise ValueError('PD endpoints belong to different engine incarnations.')
+    return epoch
+
+
 def validate_pd_peer(local: DistServeKVTransferEndpointInfo, remote: DistServeKVTransferEndpointInfo) -> None:
     """Reject incompatible peers before registering any receive operation."""
     if remote.version != 2 or local.cache_schema != remote.cache_schema:
