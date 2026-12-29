@@ -2447,14 +2447,16 @@ class TestModelAgentWakeup:
         assert len(moves) == 2
         assert all(event[3] == dict(device='cpu', non_blocking=not pageable_offload) for event in moves)
 
-    def test_dp_kv_cache_wakeup_warms_before_releasing_forward_task(self):
+    @pytest.mark.parametrize('empty_init', [False, True])
+    def test_dp_kv_cache_wakeup_warms_before_releasing_forward_task(self, empty_init):
         from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, SleepWakeupState
 
         events = []
 
         model_agent = BaseModelAgent.__new__(BaseModelAgent)
-        model_agent.state = SleepWakeupState()
-        model_agent.state.is_sleeping = True
+        model_agent.state = SleepWakeupState(is_sleeping=True)
+        if empty_init:
+            model_agent.state.to_sleep.set()
         model_agent.dist_config = SimpleNamespace(dp=2)
         model_agent.memdecode_agent = None
         model_agent.patched_model = SimpleNamespace(get_model=lambda: object())
@@ -2468,6 +2470,7 @@ class TestModelAgentWakeup:
         model_agent.wakeup(['kv_cache'])
 
         assert model_agent.state.is_sleeping is False
+        assert not model_agent.state.to_sleep.is_set()
         assert model_agent.state.to_wakeup.is_set()
         assert events == [
             'build_cache_engine',
