@@ -469,17 +469,21 @@ class FusedLogitsProcessor:
             generated_ids = sampling_inputs.generated_ids
             scores = _process_repetition_penalty_(scores, generated_ids, repetition_penalty)
 
-        if sampling_inputs.max_repetition_ngram_size > 0:
+        stop_words = sampling_inputs.stop_words
+        ignore_eos = sampling_inputs.num_ignore_eos > 0 if stop_words is not None else None
+        if stop_words is not None and sampling_inputs.max_repetition_ngram_size > 0:
             generated_ids = sampling_inputs.generated_ids
             assert generated_ids is not None
             assert sampling_inputs.repetition_ngram_threshold is not None
+            # Forcing a stop before min_new_tokens would leave no valid token after stop masking.
+            threshold = sampling_inputs.repetition_ngram_threshold.masked_fill(ignore_eos, 0)
             max_repetition_ngram_window_size = envs.repetition_window_size
             scores = _filter_repetition_ngram_(
                 scores,
-                sampling_inputs.stop_words,
+                stop_words,
                 generated_ids,
                 sampling_inputs.repetition_ngram_size,
-                sampling_inputs.repetition_ngram_threshold,
+                threshold,
                 sampling_inputs.max_repetition_ngram_size,
                 max_repetition_ngram_window_size,
             )
@@ -493,9 +497,7 @@ class FusedLogitsProcessor:
             bad_mask = sampling_inputs.bad_mask
             scores = _process_bad_words_(scores, bad_words, bad_mask)
 
-        stop_words = sampling_inputs.stop_words
         if stop_words is not None:
-            ignore_eos = sampling_inputs.num_ignore_eos > 0
             stop_mask = sampling_inputs.stop_mask
             stop_mask = torch.where(ignore_eos[:, None], stop_mask, False)
             scores = _process_bad_words_(scores, stop_words, stop_mask)

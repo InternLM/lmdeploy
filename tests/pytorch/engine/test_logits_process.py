@@ -250,3 +250,32 @@ def test_filter_ngram():
     stop_words = torch.randint(0, vocab_size, (batch_size, 3), dtype=torch.int64)
     _filter_repetition_ngram_(scores, stop_words, generated_ids, n, threshold, max_n, max_window_size)
     assert scores[0].isinf().sum().item() == vocab_size - 1
+
+
+def test_ngram_stop_respects_min_new_tokens():
+    import asyncio
+
+    from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, SamplingInputs
+
+    inputs = SamplingInputs(
+        batch_size=2,
+        max_num_logprobs=-1,
+        generated_ids=torch.tensor([[1, 2, 1, 2], [1, 2, 1, 2]]),
+        max_repetition_ngram_size=2,
+        repetition_ngram_threshold=torch.tensor([2, 2]),
+        stop_words=torch.tensor([[3], [3]]),
+        stop_mask=torch.ones((2, 1), dtype=torch.bool),
+        num_ignore_eos=torch.tensor([1, 0]),
+    )
+    processor = FusedLogitsProcessor(inputs)
+    logits = torch.tensor([[0., 1., 2., 3.], [0., 1., 2., 3.]])
+    scores, _ = asyncio.run(processor(logits.clone()))
+
+    neg_inf = -float('inf')
+    torch.testing.assert_close(scores[0], torch.tensor([0., 1., 2., neg_inf]))
+    torch.testing.assert_close(scores[1], torch.tensor([neg_inf, neg_inf, neg_inf, 0.]))
+
+    inputs.num_ignore_eos -= 1
+    inputs.generated_ids = torch.tensor([[1, 2, 1, 2, 1], [1, 2, 1, 2, 1]])
+    next_scores, _ = asyncio.run(processor(logits))
+    torch.testing.assert_close(next_scores[0], scores[1])
