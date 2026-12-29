@@ -109,6 +109,25 @@ def _reindex_model_inputs(inputs: ModelInputs, delta: ModelInputsDelta) -> Model
     )
 
 
+def decode_row_delta(inputs: ModelInputs) -> ModelInputsDelta | None:
+    """Selection of prefill rows that join the decode loop; None keeps every
+    row.
+
+    The length fields stay unset so the selection falls back to the batch bounds, which are upper bounds for the
+    retained rows.
+    """
+    if inputs.decode_indices is None:
+        return None
+    return ModelInputsDelta(
+        indices=inputs.decode_indices,
+        block_offsets=None,
+        indice_cpu=inputs.decode_indice_cpu,
+        max_q_seqlen=None,
+        max_kv_seqlen=None,
+        sum_kv_seqlen=None,
+    )
+
+
 @dataclass
 class ARStepInputs(StepInputs):
     """AR paradigm step inputs."""
@@ -126,6 +145,7 @@ class ARStepInputs(StepInputs):
         extra_outputs: ExtraOutputs,
     ):
         """Add prefill result into accumulated decode state."""
+        keep = decode_row_delta(inputs)
         # convert prefill inputs → first decode step
         if inputs.is_decoding:
             # A migrated request's first forward is already decode.
@@ -136,7 +156,14 @@ class ARStepInputs(StepInputs):
                 inputs, next_token_ids, max_q_seqlen=1, model_metas=model_metas, ssm_state_cursor=self.ssm_state_cursor)
 
         # advance sampling state
-        stopping_criteria = stopping_criteria.clone()
+        if keep is None:
+            stopping_criteria = stopping_criteria.clone()
+        else:
+            # Scoring rows never join the decode loop.
+            inputs = _reindex_model_inputs(inputs, keep)
+            next_token_ids = next_token_ids[keep.indices]
+            stopping_criteria = stopping_criteria.update(keep)
+            sampling_delta = reindex_sampling_delta(sampling_delta, keep)
         sampling_delta = step_sampling_delta(sampling_delta, next_token_ids)
 
         if self.model_inputs is None:

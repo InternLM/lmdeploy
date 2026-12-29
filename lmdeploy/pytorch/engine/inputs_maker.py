@@ -29,7 +29,7 @@ from lmdeploy.pytorch.long_context import (
     sort_long_context_multimodals,
 )
 from lmdeploy.pytorch.messages import MessageStatus
-from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta, VisionModelInputs
+from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta, VisionModelInputs, decode_row_selection
 from lmdeploy.pytorch.trace import begin_prefill, discard_prefill
 from lmdeploy.trace import ENABLED as TRACE_ENABLED
 from lmdeploy.utils import get_logger
@@ -1391,6 +1391,10 @@ class InputsMakerAsync:
         # model_metas
         model_metas = [msg.model_meta for msg in messages]
 
+        # rows kept for decoding
+        decode_indices, decode_indice_cpu = decode_row_selection(
+            [msg.sampling_param.max_new_tokens for msg in messages])
+
         # create model inputs for all required fields
         model_inputs = ModelInputs(
             input_ids=input_ids,
@@ -1403,6 +1407,8 @@ class InputsMakerAsync:
             max_kv_seqlen=max_kv_seqlen,
             sum_kv_seqlen=sum_kv_seqlen,
             model_metas=model_metas,
+            decode_indices=decode_indices,
+            decode_indice_cpu=decode_indice_cpu,
         )
         if is_prefill:
             model_inputs = fill_logits_indices(model_inputs, messages, [len(ids) for ids in token_ids])

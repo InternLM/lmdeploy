@@ -265,6 +265,12 @@ class ModelInputs:
     ssm_prefill_meta: SSMPrefillMetadata | None = None
     # -1 keeps the cursor, 0 resets to zero state, >0 reads a checkpoint.
     ssm_source_state_ids: torch.Tensor | None = None
+    # Prefill rows the scheduler keeps for decoding, as a selection in row
+    # order; None keeps every row. A CPU tensor so it rides the inputs' H2D
+    # transfer instead of a worker-side copy that would wait for the forward.
+    decode_indices: torch.Tensor | None = None
+    # Host copy of decode_indices for the model_metas list.
+    decode_indice_cpu: np.ndarray | None = None
 
     # Each packed AV query is a one-token causal attention row. Keep the
     # original request boundaries for recurrent states and raw KPool writes.
@@ -359,6 +365,18 @@ class ModelInputs:
         out_dict = {f.name: getattr(self, f.name) for f in fields(self)}
         out_dict.update(kwargs)
         return ModelInputs(**out_dict)
+
+
+def decode_row_selection(max_new_tokens: list[int]) -> tuple[torch.Tensor | None, np.ndarray | None]:
+    """Rows of a prefill batch that join the decode loop.
+
+    Returns (decode_indices, decode_indice_cpu) for ``ModelInputs``, or
+    (None, None) when every row decodes.
+    """
+    indice_cpu = np.flatnonzero(np.asarray(max_new_tokens) > 0)
+    if len(indice_cpu) == len(max_new_tokens):
+        return None, None
+    return torch.from_numpy(indice_cpu), indice_cpu
 
 
 @dataclass
