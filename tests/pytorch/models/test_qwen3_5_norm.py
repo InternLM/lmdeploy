@@ -93,17 +93,53 @@ def test_gdn_decay_tracks_reloaded_weights():
                                                 dtype=torch.bfloat16, device='cpu')
     gdn = model.model.language_model.layers[0].linear_attn
     prefix = 'model.language_model.layers.0.linear_attn.'
+    model.load_weights([(prefix + 'A_log', torch.zeros_like(gdn.A_log))])
+    decay = gdn.get_A_log_exp()
     for value in (0., 1.):
         a_log = torch.full_like(gdn.A_log, value)
         model.load_weights([(prefix + 'A_log', a_log)])
-        decay = gdn.get_A_log_exp()
-        torch.testing.assert_close(decay, -a_log.float().exp())
         assert gdn.get_A_log_exp() is decay
+        torch.testing.assert_close(decay, -a_log.float().exp())
 
     dt_bias = torch.zeros_like(gdn.dt_bias)
     model.load_weights([(prefix + 'dt_bias', dt_bias)])
     torch.testing.assert_close(gdn.dt_bias, dt_bias)
     assert gdn.get_A_log_exp() is decay
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA graph replay requires CUDA')
+@torch.inference_mode()
+def test_gdn_decay_graph_replay_reads_reloaded_weights():
+    context = BuildModelContext(language_model_only=True)
+    with build_model_context(context), get_device_manager().context(DeviceContext('cuda')):
+        model = Qwen3_5ForConditionalGeneration(_tiny_config(), StepContextManager(context),
+                                                dtype=torch.bfloat16, device='cuda')
+    gdn = model.model.language_model.layers[0].linear_attn
+    prefix = 'model.language_model.layers.0.linear_attn.'
+    a_log = torch.zeros_like(gdn.A_log)
+    model.load_weights([(prefix + 'A_log', a_log)])
+    decay = gdn.get_A_log_exp()
+
+    # A captured step reads the cached decay where it was allocated. Warm up
+    # on a side stream and capture, as the graph runner does.
+    x = torch.randn(4, decay.numel(), device='cuda')
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            out = x * gdn.get_A_log_exp()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = x * gdn.get_A_log_exp()
+    graph.replay()
+    torch.testing.assert_close(out, x * decay)
+
+    a_log = torch.full_like(gdn.A_log, 1.)
+    model.load_weights([(prefix + 'A_log', a_log)])
+    graph.replay()
+    torch.testing.assert_close(out, x * (-a_log.float().exp()))
+    torch.testing.assert_close(gdn.get_A_log_exp(), -a_log.float().exp())
 
 
 @pytest.mark.parametrize('key', [None, 'sage_decision_attention', 'intern_decision_attention'])

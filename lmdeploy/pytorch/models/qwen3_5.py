@@ -466,6 +466,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         return self.A_log_exp
 
+    def refresh_A_log_exp(self):
+        """Refresh the cached decay in place for captured CUDA graphs."""
+        if self.A_log_exp is not None:
+            with torch.inference_mode():
+                self.A_log_exp.copy_(-self.A_log.float().exp())
+
     def make_params(self, num_v_heads: int, device: torch.device | None):
         tp, _ = get_tp_world_rank()
         num_v_heads = num_v_heads // tp
@@ -515,7 +521,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         loaded_weight = loaded_weight.chunk(tp, dim=0)[rank]
         default_weight_loader(param, loaded_weight)
         if param is self.A_log:
-            self.A_log_exp = None
+            self.refresh_A_log_exp()
 
     def fix_ba_ordering(self, mixed_ba: torch.Tensor):
         """Derives `b` and `a` tensors from `mixed_ba`."""
