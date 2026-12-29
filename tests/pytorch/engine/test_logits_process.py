@@ -189,6 +189,34 @@ def test_filter_minp_sorted():
     torch.testing.assert_close(out, gt)
 
 
+def test_ngram_stop_respects_bad_words():
+    import asyncio
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor
+    from lmdeploy.pytorch.messages import SamplingParam
+    from lmdeploy.pytorch.strategies.ar.sampling import ARSamplingStrategy
+
+    def make_seq(idx, bad_words):
+        param = SamplingParam(top_k=1, stop_words=[6, 7], bad_words=bad_words,
+                              repetition_ngram_size=2, repetition_ngram_threshold=2)
+        return SimpleNamespace(sampling_param=param, generated_ids=np.array([1, 2, 1, 2]),
+                               num_new_tokens=4, num_valid_ids=5, session=SimpleNamespace(session_id=idx), seq_id=idx)
+
+    seqs = [make_seq(0, [0, 6]), make_seq(1, [6, 7]), make_seq(2, [0, 7])]
+    inputs = ARSamplingStrategy(0).make_sampling_inputs(seqs).to_device('cpu')
+    processor = FusedLogitsProcessor(inputs)
+    logits = torch.arange(8, dtype=torch.float32).repeat(3, 1)
+    scores, _ = asyncio.run(processor(logits))
+
+    # Force the first allowed stop, or keep normal sampling if both stops are banned.
+    assert processor.sampling(scores).tolist() == [7, 5, 6]
+    assert scores.isfinite().sum(1).tolist() == [1, 6, 1]
+    assert seqs[0].sampling_param.stop_words == [6, 7]
+
+
 def test_filter_ngram():
     from lmdeploy.pytorch.engine.logits_process import _filter_repetition_ngram_
     vocab_size = 100
