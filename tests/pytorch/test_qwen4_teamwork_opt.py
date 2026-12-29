@@ -26,6 +26,23 @@ _IS_SM90 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (
 _SM90_SKIP = pytest.mark.skipif(not _IS_SM90, reason='Requires SM90 GPU')
 
 
+def _has_flashinfer_qsa() -> bool:
+    try:
+        from packaging.version import Version
+        import flashinfer
+        from flashinfer import sparse
+
+        return Version(flashinfer.__version__) >= Version('0.7.6') and hasattr(sparse, 'qsa_sparse_paged_attention')
+    except Exception:
+        return False
+
+
+_FLASHINFER_QSA_SKIP = pytest.mark.skipif(
+    not (_IS_SM90 and _has_flashinfer_qsa()),
+    reason='Requires SM90 GPU and FlashInfer >= 0.7.6 qsa_sparse_paged_attention',
+)
+
+
 
 
 
@@ -184,7 +201,7 @@ def test_qwen4_fast_topk_runtime_compile_fallback(monkeypatch):
         qwen4_fast_topk._get_fast_topk_mod.cache_clear()
 
 
-@_SM90_SKIP
+@_FLASHINFER_QSA_SKIP
 def test_nvfp4_pair_prefill_vs_flashinfer_reference():
     from flashinfer.sparse import qsa_sparse_paged_attention
 
@@ -238,7 +255,7 @@ def test_nvfp4_pair_prefill_vs_flashinfer_reference():
     torch.testing.assert_close(out_cand, out_ref, rtol=2e-2, atol=2e-2)
 
 
-@_SM90_SKIP
+@_FLASHINFER_QSA_SKIP
 def test_nvfp4_decode_direct_vs_flashinfer_reference():
     from flashinfer.sparse import qsa_sparse_paged_attention
 
@@ -451,7 +468,7 @@ def test_small_m_bf16_linear_all_qwen4_shapes_and_decode_recurrent():
         torch.testing.assert_close(state_batch, state_ref, rtol=0.0, atol=0.0)
 
 
-@_SM90_SKIP
+@_FLASHINFER_QSA_SKIP
 def test_nvfp4_pair_sparse_random_groups_and_ragged_lengths_vs_flashinfer():
     from flashinfer.sparse import qsa_sparse_paged_attention
 
@@ -532,6 +549,7 @@ def test_qwen4_hc_combine_norm_1cta_strided_z_and_up_gate_mix_parity():
     from lmdeploy.pytorch.kernels.cuda.qwen4_hc import (
         _moe_hc_combine_norm_sm90,
         _moe_hc_combine_norm_sm90_1cta,
+        has_sm90_hc_cute,
         try_hc_up_gate_mix_small_m,
     )
 
@@ -566,18 +584,22 @@ def test_qwen4_hc_combine_norm_1cta_strided_z_and_up_gate_mix_parity():
 
     # 3. HcUpGateMixSmallM parity across row_groups_per_cta regimes (8, 17, 24, 48).
     up_w = torch.randn((8192, 256), device=device, dtype=torch.bfloat16) * 0.05
+    cute_ready = has_sm90_hc_cute(torch.device(device))
     for m in (8, 17, 24, 48):
         low = torch.randn((1, m, 256), device=device, dtype=torch.bfloat16) * 0.2
         xn = torch.randn((1, m, 8192), device=device, dtype=torch.bfloat16) * 0.2
         with torch.no_grad():
             got_mix = try_hc_up_gate_mix_small_m(low, xn, up_w, 4)
+        if not cute_ready:
+            assert got_mix is None
+            continue
         assert got_mix is not None
         gates = F.linear(low.float(), up_w.float()).sigmoid().unflatten(-1, (4, 2048))
         ref_mix = (xn.float().unflatten(-1, (4, 2048)) * gates).mean(dim=-2).to(torch.bfloat16)
         torch.testing.assert_close(got_mix, ref_mix, rtol=1e-2, atol=1e-2)
 
 
-@_SM90_SKIP
+@_FLASHINFER_QSA_SKIP
 def test_nvfp4_pair_sparse_trailing_group_local_dominance_vs_flashinfer():
     from flashinfer.sparse import qsa_sparse_paged_attention
 

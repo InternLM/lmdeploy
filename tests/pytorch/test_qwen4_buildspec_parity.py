@@ -37,7 +37,24 @@ from lmdeploy.pytorch.models.qwen4_ple import Qwen4PLE
 from lmdeploy.pytorch.weight_loader.model_weight_loader import process_weights_after_loading
 
 _IS_SM90 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
-pytestmark = pytest.mark.skipif(not _IS_SM90, reason='Requires SM90 H200 GPU with FlashInfer')
+pytestmark = pytest.mark.skipif(not _IS_SM90, reason='Requires SM90 H200 GPU')
+
+
+def _has_flashinfer_qsa() -> bool:
+    try:
+        from packaging.version import Version
+        import flashinfer
+        from flashinfer import sparse
+
+        return Version(flashinfer.__version__) >= Version('0.7.6') and hasattr(sparse, 'qsa_sparse_paged_attention')
+    except Exception:
+        return False
+
+
+_FLASHINFER_QSA_SKIP = pytest.mark.skipif(
+    not (_IS_SM90 and _has_flashinfer_qsa()),
+    reason='Requires SM90 GPU and FlashInfer >= 0.7.6 qsa_sparse_paged_attention',
+)
 
 
 @pytest.mark.parametrize('variant, hidden_size, num_groups, unfolded_offset, shape', [
@@ -136,7 +153,9 @@ def test_fused_moe_bf16_interleaved_and_fp8_ue8m0_and_shared_combine_parity(monk
     topk_w, topk_ids = torch.topk(probs, top_k, dim=-1)
     topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True)
 
-    # 1. BF16 FusedMoE with interleaved_up_gate_32 layout (exercises Qwen4Bf16MoEImpl on SM90).
+    # 1. BF16 FusedMoE with interleaved_up_gate_32 layout (exercises Qwen4Bf16MoEImpl when FlashInfer MoE is installed).
+    from lmdeploy.pytorch.backends.cuda.moe import qwen4_bf16
+
     bf16_spec = FusedMoEBuildSpec(
         top_k=top_k,
         num_experts=num_experts,
@@ -152,20 +171,27 @@ def test_fused_moe_bf16_interleaved_and_fp8_ue8m0_and_shared_combine_parity(monk
     )
     ref_moe = DefaultOpsBackend.build_op(bf16_spec)
     cuda_moe = CudaOpsBackend.build_op(bf16_spec)
-    assert type(cuda_moe).__name__ == 'Qwen4Bf16MoEImpl'
-
     w1_ckpt = torch.randn((num_experts, 2 * ffn_dim, hidden_dim), device='cuda', dtype=torch.bfloat16, generator=rng) * 0.02
     w2_ckpt = torch.randn((num_experts, hidden_dim, ffn_dim), device='cuda', dtype=torch.bfloat16, generator=rng) * 0.02
-    w1_ref_param = torch.empty_like(w1_ckpt)
-    w1_cuda_param = torch.empty_like(w1_ckpt)
-    ref_moe.load_gate_up(w1_ref_param, w1_ckpt)
-    cuda_moe.load_gate_up(w1_cuda_param, w1_ckpt)
-    assert torch.equal(w1_ref_param, w1_cuda_param)
-
-    w1_ref, w2_ref = ref_moe.update_weights(w1_ref_param, w2_ckpt.clone())
-    w1_cuda, w2_cuda = cuda_moe.update_weights(w1_cuda_param, w2_ckpt.clone())
-    out_ref = ref_moe.forward(x, topk_w, topk_ids, w1_ref, w2_ref)
-    out_cuda = cuda_moe.forward(x, topk_w, topk_ids, w1_cuda, w2_cuda)
+    if qwen4_bf16.has_flashinfer_moe():
+        assert type(cuda_moe).__name__ == 'Qwen4Bf16MoEImpl'
+        w1_ref_param = torch.empty_like(w1_ckpt)
+        w1_cuda_param = torch.empty_like(w1_ckpt)
+        ref_moe.load_gate_up(w1_ref_param, w1_ckpt)
+        cuda_moe.load_gate_up(w1_cuda_param, w1_ckpt)
+        assert torch.equal(w1_ref_param, w1_cuda_param)
+        w1_ref, w2_ref = ref_moe.update_weights(w1_ref_param, w2_ckpt.clone())
+        w1_cuda, w2_cuda = cuda_moe.update_weights(w1_cuda_param, w2_ckpt.clone())
+        out_ref = ref_moe.forward(x, topk_w, topk_ids, w1_ref, w2_ref)
+        out_cuda = cuda_moe.forward(x, topk_w, topk_ids, w1_cuda, w2_cuda)
+    else:
+        assert type(cuda_moe).__name__ == 'TritonFusedMoEImpl'
+        std_ref = DefaultOpsBackend.build_op(FusedMoEBuildSpec(
+            top_k=top_k, num_experts=num_experts, renormalize=False, hidden_dim=hidden_dim,
+            ep_size=1, ep_group=None, layer_idx=0, output_dtype=torch.bfloat16,
+            num_max_dispatch_tokens_per_rank=tokens, ffn_dim=ffn_dim, gate_up_layout='gate_up'))
+        out_ref = std_ref.forward(x, topk_w, topk_ids, w1_ckpt, w2_ckpt)
+        out_cuda = cuda_moe.forward(x, topk_w, topk_ids, w1_ckpt, w2_ckpt)
     torch.testing.assert_close(out_cuda, out_ref, rtol=4e-2, atol=4e-2)
 
     # 2. Blocked FP8 FusedMoE with act_scale_fmt='ue8m0' (exercises use_qwen4_fp8=True on SM90).
@@ -193,9 +219,12 @@ def test_fused_moe_bf16_interleaved_and_fp8_ue8m0_and_shared_combine_parity(monk
         torch.float8_e4m3fn)
     s1 = torch.full((num_experts, (2 * ffn_dim) // 128, hidden_dim // 128), 0.03, device='cuda', dtype=torch.float32)
     s2 = torch.full((num_experts, hidden_dim // 128, ffn_dim // 128), 0.03, device='cuda', dtype=torch.float32)
+    import triton
+    from packaging.version import Version
+
     ref_w1, ref_w2, ref_s1, ref_s2 = ref_fp8.update_weights(fp8_w1.clone(), fp8_w2.clone(), s1.clone(), s2.clone())
     c_w1, c_w2, c_s1, c_s2 = cuda_fp8.update_weights(fp8_w1.clone(), fp8_w2.clone(), s1.clone(), s2.clone())
-    assert getattr(cuda_fp8, 'use_qwen4_fp8', False) is True
+    assert getattr(cuda_fp8, 'use_qwen4_fp8', False) is (Version(triton.__version__) >= Version('3.7.0'))
     out_fp8_ref = ref_fp8.forward(x, topk_w, topk_ids, ref_w1, ref_s1, ref_w2, ref_s2)
     out_fp8_cuda = cuda_fp8.forward(x, topk_w, topk_ids, c_w1, c_s1, c_w2, c_s2)
     torch.testing.assert_close(out_fp8_cuda, out_fp8_ref, rtol=8e-2, atol=8e-2)
@@ -310,8 +339,12 @@ def test_gated_delta_rule_compact_buildspec_parity(is_decoding):
     )
     core_ref, z_ref = ref_op.forward_compact(
         hidden, w_qkv, w_z, w_ba, conv_w, None, 'silu', A_log, A_log_exp, dt_bias, conv_ref, rec_ref, meta_ref, **kw)
-    core_cuda, z_cuda = cuda_op.forward_compact(
+    cuda_res = cuda_op.forward_compact(
         hidden, w_qkv, w_z, w_ba, conv_w, None, 'silu', A_log, A_log_exp, dt_bias, conv_cuda, rec_cuda, meta_cuda, **kw)
+    if cuda_res is None:
+        assert not is_decoding
+        pytest.skip('FlashInfer GDN prefill kernel is unavailable')
+    core_cuda, z_cuda = cuda_res
 
     torch.testing.assert_close(z_cuda, z_ref, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(core_cuda, core_ref, rtol=3e-2, atol=3e-2)
@@ -454,6 +487,7 @@ def test_ple_buildspec_parity(monkeypatch, mode):
     ple_cuda.release_resources()
 
 
+@_FLASHINFER_QSA_SKIP
 @pytest.mark.parametrize('mode', ['dense_prefill', 'sparse_prefill', 'sparse_decode'])
 @torch.inference_mode()
 def test_qsa_attention_buildspec_parity(monkeypatch, mode):
@@ -633,6 +667,7 @@ def _tiny_qwen4_config(fp8: bool):
     return config
 
 
+@_FLASHINFER_QSA_SKIP
 @pytest.mark.parametrize('fp8', [False, True])
 @torch.inference_mode()
 def test_qwen4_model_parity_and_sleep_wakeup_reload(monkeypatch, fp8):
@@ -826,29 +861,30 @@ def test_packed_weight_caches_prepack_reload_replace_and_lora():
         m_lora, _ = hc.mix(x_hc)
         assert lora_calls == [1] and not torch.equal(m_lora, m2)
 
-        # 2. QSAAttention (2048 -> Q/K/V/idx)
-        qsa_cfg = SimpleNamespace(
-            hidden_size=2048, num_attention_heads=16, num_key_value_heads=2, head_dim=256, rms_norm_eps=1e-6,
-            indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=128, indexer_compress_ratio=4,
-            indexer_budget=2048, rope_parameters={'partial_rotary_factor': 0.25}, max_position_embeddings=4096)
-        mgr = StepContextManager()
-        with step_ctx_manager(mgr):
-            qsa = Qwen4Attention(qsa_cfg, dtype=torch.bfloat16, device='cuda')
-        for p in qsa.parameters():
-            p.copy_(torch.randn(p.shape, device='cuda', dtype=p.dtype, generator=rng) * 0.02)
-        qsa.process_weights_after_loading()
-        assert qsa.impl._qkv_idx_weight is not None
-        qsa_ptr = qsa.impl._qkv_idx_weight.data_ptr()
-        q_before = qsa.impl._qkv_idx_weight[:qsa.q_proj.weight.size(0)].clone()
-        qsa.q_proj.weight.mul_(2.0)
-        qsa.process_weights_after_loading()
-        assert qsa.impl._qkv_idx_weight.data_ptr() == qsa_ptr
-        torch.testing.assert_close(qsa.impl._qkv_idx_weight[:qsa.q_proj.weight.size(0)], q_before * 2.0)
-        # Parameter replacement under inference_mode refreshes automatically.
-        qsa.q_proj.weight = torch.nn.Parameter(q_before.clone(), requires_grad=False)
-        packed = qsa.impl._get_packed_qkv_idx(qsa.q_proj, qsa.k_proj, qsa.v_proj, qsa.indexer.index_qk_proj)
-        torch.testing.assert_close(packed[:q_before.size(0)], q_before)
-        qsa.release_resources()
+        # 2. QSAAttention (2048 -> Q/K/V/idx; requires FlashInfer >= 0.7.6 qsa_sparse_paged_attention)
+        if _has_flashinfer_qsa():
+            qsa_cfg = SimpleNamespace(
+                hidden_size=2048, num_attention_heads=16, num_key_value_heads=2, head_dim=256, rms_norm_eps=1e-6,
+                indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=128, indexer_compress_ratio=4,
+                indexer_budget=2048, rope_parameters={'partial_rotary_factor': 0.25}, max_position_embeddings=4096)
+            mgr = StepContextManager()
+            with step_ctx_manager(mgr):
+                qsa = Qwen4Attention(qsa_cfg, dtype=torch.bfloat16, device='cuda')
+            for p in qsa.parameters():
+                p.copy_(torch.randn(p.shape, device='cuda', dtype=p.dtype, generator=rng) * 0.02)
+            qsa.process_weights_after_loading()
+            assert qsa.impl._qkv_idx_weight is not None
+            qsa_ptr = qsa.impl._qkv_idx_weight.data_ptr()
+            q_before = qsa.impl._qkv_idx_weight[:qsa.q_proj.weight.size(0)].clone()
+            qsa.q_proj.weight.mul_(2.0)
+            qsa.process_weights_after_loading()
+            assert qsa.impl._qkv_idx_weight.data_ptr() == qsa_ptr
+            torch.testing.assert_close(qsa.impl._qkv_idx_weight[:qsa.q_proj.weight.size(0)], q_before * 2.0)
+            # Parameter replacement under inference_mode refreshes automatically.
+            qsa.q_proj.weight = torch.nn.Parameter(q_before.clone(), requires_grad=False)
+            packed = qsa.impl._get_packed_qkv_idx(qsa.q_proj, qsa.k_proj, qsa.v_proj, qsa.indexer.index_qk_proj)
+            torch.testing.assert_close(packed[:q_before.size(0)], q_before)
+            qsa.release_resources()
 
         # 3. GatedDeltaNet (pre-packed in process_weights_after_loading)
         gdn_cfg = SimpleNamespace(
@@ -900,63 +936,65 @@ def test_packed_weight_caches_prepack_reload_replace_and_lora():
 
         # 5. Full 2-layer SM90-geometry model: empty_init pre-packs immediately, reset_cudagraph preserves buffers,
         #    .to('cpu') releases all 4 packed caches, and .to('cuda') re-packs them.
-        sm90_cfg = _tiny_qwen4_config(fp8=True)
-        for k, v in dict(
-            hidden_size=2048,
-            linear_num_key_heads=16,
-            linear_num_value_heads=32,
-            max_position_embeddings=4096,
-            num_experts=256,
-            num_experts_per_tok=8,
-            moe_intermediate_size=512,
-            shared_expert_intermediate_size=512,
-            hc_lowrank=256,
-            ple_layer_ids=[],
-        ).items():
-            setattr(sm90_cfg.text_config, k, v)
-        from lmdeploy.pytorch.models.qwen4 import Qwen4MoeForConditionalGeneration
+        if _has_flashinfer_qsa():
+            sm90_cfg = _tiny_qwen4_config(fp8=True)
+            for k, v in dict(
+                hidden_size=2048,
+                linear_num_key_heads=16,
+                linear_num_value_heads=32,
+                max_position_embeddings=4096,
+                num_experts=256,
+                num_experts_per_tok=8,
+                moe_intermediate_size=512,
+                shared_expert_intermediate_size=512,
+                hc_lowrank=256,
+                ple_layer_ids=[],
+            ).items():
+                setattr(sm90_cfg.text_config, k, v)
+            from lmdeploy.pytorch.models.qwen4 import Qwen4MoeForConditionalGeneration
 
-        sm90_mc = AutoModelConfigBuilder.build(sm90_cfg, device_type='cuda')
-        sm90_mc.dtype = torch.bfloat16
-        sm90_bctx = BuildModelContext(
-            language_model_only=True,
-            state_cache_is_indexed=sm90_mc.state_cache_is_indexed,
-            quant_config=Qwen4MoeForConditionalGeneration.update_quant_config(QuantizationConfig.from_config(sm90_cfg)),
-        )
-        m_empty = build_patched_model(sm90_mc, device='cuda', build_model_ctx=sm90_bctx)
-        hc_m = m_empty.model.layers[0].attn_hyper_connection
-        gdn_m = m_empty.model.layers[0].linear_attn
-        qsa_m = m_empty.model.layers[1].self_attn
-        moe_m = m_empty.model.layers[0].mlp
-        ptrs = (
-            hc_m.impl._packed_down_inject.data_ptr(),
-            gdn_m.gated_delta.impl._packed_qkvzba.data_ptr(),
-            qsa_m.impl._qkv_idx_weight.data_ptr(),
-            moe_m.shared_combine.impl._packed_gate_shared.data_ptr(),
-        )
-        m_empty.reset_cudagraph()
-        assert (
-            hc_m.impl._packed_down_inject.data_ptr(),
-            gdn_m.gated_delta.impl._packed_qkvzba.data_ptr(),
-            qsa_m.impl._qkv_idx_weight.data_ptr(),
-            moe_m.shared_combine.impl._packed_gate_shared.data_ptr(),
-        ) == ptrs
-        m_empty.to('cpu')
-        assert (
-            hc_m.impl._packed_down_inject is None
-            and gdn_m.gated_delta.impl._packed_qkvzba is None
-            and qsa_m.impl._qkv_idx_weight is None
-            and moe_m.shared_combine.impl._packed_gate_shared is None
-        )
-        m_empty.to('cuda')
-        assert (
-            hc_m.impl._packed_down_inject is not None
-            and gdn_m.gated_delta.impl._packed_qkvzba is not None
-            and qsa_m.impl._qkv_idx_weight is not None
-            and moe_m.shared_combine.impl._packed_gate_shared is not None
-        )
-        m_empty._release_backend_resources()
-        del m_empty
+            sm90_mc = AutoModelConfigBuilder.build(sm90_cfg, device_type='cuda')
+            sm90_mc.dtype = torch.bfloat16
+            sm90_bctx = BuildModelContext(
+                language_model_only=True,
+                state_cache_is_indexed=sm90_mc.state_cache_is_indexed,
+                quant_config=Qwen4MoeForConditionalGeneration.update_quant_config(
+                    QuantizationConfig.from_config(sm90_cfg)),
+            )
+            m_empty = build_patched_model(sm90_mc, device='cuda', build_model_ctx=sm90_bctx)
+            hc_m = m_empty.model.layers[0].attn_hyper_connection
+            gdn_m = m_empty.model.layers[0].linear_attn
+            qsa_m = m_empty.model.layers[1].self_attn
+            moe_m = m_empty.model.layers[0].mlp
+            ptrs = (
+                hc_m.impl._packed_down_inject.data_ptr(),
+                gdn_m.gated_delta.impl._packed_qkvzba.data_ptr(),
+                qsa_m.impl._qkv_idx_weight.data_ptr(),
+                moe_m.shared_combine.impl._packed_gate_shared.data_ptr(),
+            )
+            m_empty.reset_cudagraph()
+            assert (
+                hc_m.impl._packed_down_inject.data_ptr(),
+                gdn_m.gated_delta.impl._packed_qkvzba.data_ptr(),
+                qsa_m.impl._qkv_idx_weight.data_ptr(),
+                moe_m.shared_combine.impl._packed_gate_shared.data_ptr(),
+            ) == ptrs
+            m_empty.to('cpu')
+            assert (
+                hc_m.impl._packed_down_inject is None
+                and gdn_m.gated_delta.impl._packed_qkvzba is None
+                and qsa_m.impl._qkv_idx_weight is None
+                and moe_m.shared_combine.impl._packed_gate_shared is None
+            )
+            m_empty.to('cuda')
+            assert (
+                hc_m.impl._packed_down_inject is not None
+                and gdn_m.gated_delta.impl._packed_qkvzba is not None
+                and qsa_m.impl._qkv_idx_weight is not None
+                and moe_m.shared_combine.impl._packed_gate_shared is not None
+            )
+            m_empty._release_backend_resources()
+            del m_empty
 
 
 def test_update_params_refreshes_graphs_and_non_cuda_rejects_indexed_gdn(monkeypatch):
