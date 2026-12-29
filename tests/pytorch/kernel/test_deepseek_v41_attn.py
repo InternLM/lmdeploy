@@ -1861,6 +1861,7 @@ def test_v41_prefill_defers_page_table_expansion_256k_8k_cpu(monkeypatch):
     """Prefill metadata must defer expanding [T, max_blocks] until paged/Triton
     fallback accesses .block_offsets."""
     from dataclasses import replace
+    from unittest.mock import Mock
 
     num_blocks = 4096  # 256K tokens at block_size=64
     kv_len = num_blocks * BLOCK_SIZE
@@ -1914,12 +1915,18 @@ def test_v41_prefill_defers_page_table_expansion_256k_8k_cpu(monkeypatch):
     )
     monkeypatch.setattr(v41_indexer_mod, 'quant_fp8', lambda x, **kw: (x, torch.ones(x.size(0), 1)))
     monkeypatch.setattr(V41IndexerRunner, '_scoring_paths', lambda *a: (False, True))
-    V41IndexerRunner(index_topk=3, compress_ratio=1, num_heads=1)(q_short, w_short, idx_cache_short, short_meta)
-    assert short_score._block_offsets is None
+    for ratio in (1, 2):
+        V41IndexerRunner(index_topk=3, compress_ratio=ratio, num_heads=1)(q_short, w_short, idx_cache_short, short_meta)
+        assert short_meta.get_ratio_meta(ratio).index_score_meta._block_offsets is None
 
     # Fallback .block_offsets lazily materializes the exact [8192, 4096] int32 contiguous tensor and caches it.
     r1_score = meta.get_ratio_meta(1).index_score_meta
+    r2_score = meta.get_ratio_meta(2).index_score_meta
+    select = Mock(wraps=seq_bo.index_select)
+    monkeypatch.setattr(seq_bo, 'index_select', select)
     expanded = r1_score.block_offsets
+    assert r2_score.block_offsets is expanded
+    select.assert_called_once()
     assert expanded.shape == (q_len, num_blocks)
     assert expanded.dtype == torch.int32
     assert expanded.is_contiguous()

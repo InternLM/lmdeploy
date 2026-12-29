@@ -71,6 +71,7 @@ from lmdeploy.pytorch.strategies.base.model_agent import (
 from lmdeploy.pytorch.utils import get_gpu_memory, monkey_patch_hf_modules_cache, wait_for_async_tasks
 from lmdeploy.pytorch.weight_loader.model_weight_loader import (
     ModelWeightLoader,
+    get_load_weight_calls,
     load_model_weights,
     process_weights_after_loading,
 )
@@ -3108,6 +3109,17 @@ class BaseModelAgent:
         if peer_error is not None:
             raise RuntimeError(peer_error)
 
+    @staticmethod
+    def _model_write_marker(model):
+        generation = getattr(model, '_online_write_generation', None)
+        if isinstance(generation, int):
+            return 'gen', generation
+        loader = getattr(type(model), 'load_weights', None)
+        if (isinstance(model, torch.nn.Module) and 'load_weights' not in vars(model)
+                and getattr(loader, '__module__', '').startswith('lmdeploy.pytorch.models.')):
+            return 'loader', get_load_weight_calls()
+        return None
+
     def _load_updated_weight_bucket(
         self,
         weights: list[tuple[str, torch.Tensor]],
@@ -3133,26 +3145,19 @@ class BaseModelAgent:
                 self._drain_weight_streams()
                 # Only clear prior offloaded-restore state once this round actually mutates weights.
                 tracks_gen = isinstance(getattr(target, '_online_write_generation', None), int)
-                before_gen = target._online_write_generation if tracks_gen else None
                 if tracks_gen:
                     self.__dict__.setdefault('_started_weight_roles', set()).add(int(tag == 'draft'))
-                else:
-                    self._pending_weight_version = None
-                    self._pending_offloaded_restore = False
-                    if self._shares_target_weights():
-                        self._bundled_update_pending = True
-                    if tag == 'main':
-                        self._target_weights_touched = True
-                    else:
-                        self._draft_weights_touched = True
+                before_marker = self._model_write_marker(target)
                 begin_upd = getattr(target, 'begin_weight_update', None)
                 if begin_upd is not None:
                     begin_upd()
                 logger.info(f'{op_name}: {tag}_num_tensors={len(renamed)}')
+                wrote = False
                 try:
                     target.load_weights(iter(renamed))
                 finally:
-                    if tracks_gen and target._online_write_generation != before_gen:
+                    wrote = before_marker is None or self._model_write_marker(target) != before_marker
+                    if wrote:
                         self._pending_weight_version = None
                         self._pending_offloaded_restore = False
                         if self._shares_target_weights():
@@ -3161,7 +3166,7 @@ class BaseModelAgent:
                             self._target_weights_touched = True
                         else:
                             self._draft_weights_touched = True
-                if record_manifest and self._has_distributed_error_vote():
+                if record_manifest and (tracks_gen or wrote) and self._has_distributed_error_vote():
                     if not hasattr(self, '_weight_manifests'):
                         self._weight_manifests = (WeightManifest(), WeightManifest())
                     self._weight_manifests[int(tag == 'draft')].extend(target, renamed)
@@ -3563,6 +3568,14 @@ class BaseModelAgent:
                 model = patched.get_model() if patched is not None and hasattr(patched, 'get_model') else patched
                 if callable(getattr(model, 'begin_weight_update', None)) or hasattr(model, '_weights_materialized'):
                     self._validate_empty_weight_round(model)
+                    before = getattr(self, '_pre_round_rl_store_needs_commit', None)
+                    if before is not None:
+                        self._rl_store_needs_commit = (
+                            before
+                            or self.has_dirty_weight_update()
+                            or getattr(self, '_pending_weight_version', None) is not None
+                        )
+                    self._clear_weight_round()
                     return
             if local_error is None:
                 self._weight_round_aborted = False
@@ -3596,6 +3609,14 @@ class BaseModelAgent:
             if versioned and empty_round and peer_error is None:
                 peer_error = self._gather_first_rank_error(local_error)
                 if peer_error is None:
+                    before = getattr(self, '_pre_round_rl_store_needs_commit', None)
+                    if before is not None:
+                        self._rl_store_needs_commit = (
+                            before
+                            or self.has_dirty_weight_update()
+                            or getattr(self, '_pending_weight_version', None) is not None
+                        )
+                    self._clear_weight_round()
                     return
             if versioned:
                 if peer_error is not None:

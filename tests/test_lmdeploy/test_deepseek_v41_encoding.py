@@ -2766,3 +2766,17 @@ def test_encode_messages_explicit_task_and_validation():
         )
     with pytest.raises(ValueError, match='DeepSeek quick instruction'):
         encode_messages(tool_messages[:-1], thinking_mode='chat', task='title')
+
+
+@pytest.mark.parametrize('task', ['title', 'action'])
+def test_explicit_task_on_cached_user_turn(task):
+    context = [{'role': 'user', 'content': 'Hi'}]
+    messages = [{'role': 'assistant', 'content': 'A', 'prefix': True}]
+    with pytest.raises(ValueError, match='already rendered in context'):
+        encode_messages(messages, thinking_mode='chat', context=context, task=task)
+    with pytest.raises(ValueError, match='already rendered in context'):
+        DeepseekV41ChatTemplate().messages2prompt(messages, context=context, task=task)
+
+    context[0]['task'] = task
+    suffix = encode_messages(messages, thinking_mode='chat', context=context, task=task)
+    assert encode_messages(context, 'chat') + suffix == encode_messages(context + messages, 'chat', task=task)
