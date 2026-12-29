@@ -462,6 +462,8 @@ class DeepseekV2Attention(nn.Module):
             device=device,
             is_tp=True,
             quant_config=quantization_config,
+            # MLA absorption reads the weight device-side; keep torch copies.
+            release_torch_weights=False,
         )
         self.kc = DeepseekV2BMM(self.num_heads,
                                 config.qk_nope_head_dim,
@@ -805,7 +807,7 @@ class DeepseekV2MoE(nn.Module):
     def _forward_experts(self, hidden_states, topk_weights, topk_ids):
         output = self.experts(hidden_states, topk_weights, topk_ids)
         if self.shared_experts is not None:
-            output += self.shared_experts(hidden_states)
+            output += self.shared_experts(hidden_states).reshape(output.shape)
         return output
 
     def forward(self, hidden_states: torch.Tensor, all_routed_experts: torch.Tensor = None):
