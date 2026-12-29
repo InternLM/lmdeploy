@@ -154,16 +154,17 @@ def test_ascend_prefill_ignores_cuda_kpool_under_transfer_to_npu(monkeypatch):
     assert calls == [(meta, 3, 4, 64)]
 
 
-@pytest.mark.parametrize('dp,adapters', [(4, None), (8, None), (8, {}), (8, {'lora': 'path'})])
-def test_mixed_av_cost_profiles_use_prepared_plans(monkeypatch, dp, adapters):
+def _profile_mixed_av(monkeypatch, dp, adapters=None, cap=8192, batches=None):
     from lmdeploy.pytorch import model_inputs
     from lmdeploy.pytorch.spec_decode.packed_verification import PackedVerification
     from lmdeploy.pytorch.strategies.ar_spec.model_inputs import ARSpecModelInputsStrategy
 
-    obj, context = _runner(monkeypatch, dp=dp)
+    obj, context = _runner(monkeypatch, cap=cap, dp=dp)
+    obj.cache_config.cudagraph_capture_batch_sizes = batches
     manager = obj._piecewise_graph_manager
     runtime = manager._runtime
     replays = []
+    probes = []
 
     def build(key, inputs, *_):
         static = runtime._make_bucket_inputs(inputs, key)
@@ -180,11 +181,14 @@ def test_mixed_av_cost_profiles_use_prepared_plans(monkeypatch, dp, adapters):
     monkeypatch.setattr(torch.cuda, 'current_stream', lambda: None)
     monkeypatch.setattr(runtime, 'warmup', lambda *args: None)
     monkeypatch.setattr(runtime, 'build', build)
-    for rows in (112, 120, 128):
+    for rows in obj.get_prefill_warmup_token_sizes():
+        if rows > 128:
+            continue
         inputs = _inputs(rows)
         manager.prepare(manager.get_piecewise_graph_descriptor(context, inputs), inputs)
 
-    agent = SimpleNamespace(adapters=adapters, cache_config=obj.cache_config, device='cpu', dist_config=_dist(dp),
+    agent = SimpleNamespace(patched_model=obj, adapters=adapters, cache_config=obj.cache_config,
+                            device='cpu', dist_config=_dist(dp),
                             model_config=SimpleNamespace(vocab_size=32, hf_config=SimpleNamespace()),
                             inputs_strategy=ARSpecModelInputsStrategy(7), make_dummy_meta=None)
     monkeypatch.setattr(model_inputs, 'get_backend', lambda: SimpleNamespace(update_step_context=lambda ctx: ctx))
@@ -192,20 +196,54 @@ def test_mixed_av_cost_profiles_use_prepared_plans(monkeypatch, dp, adapters):
     policy = PackedVerification(8)
 
     def measure(agent, query, overrides):
+        batch = query.dp_meta.dp_batches[0]
+        packed = query.packed_q_lengths is not None
+        probes.append((batch, packed))
         context = model_inputs.StepContext.new(query, agent.model_config, agent.cache_config)
         obj.ctx_mgr.current_context = lambda: context
         kwargs = _inputs(query.input_ids.numel())
         result = obj(**dict(kwargs, input_ids=query.input_ids, position_ids=context.position_ids))
         if result == 'eager':
-            return 1.
+            return query.input_ids.numel() / batch if packed else float(batch)
         torch.testing.assert_close(result['hidden_states'], query.input_ids)
-        return 0.5
+        return float(17 - batch)
 
     monkeypatch.setattr(policy, '_measure_target', measure)
-    policy._warmup_mixed_target(agent, [16, 15, 14])
-    # The 112-token packed layout stays eager even though a plan exists.
+    policy._warmup_mixed_target(agent, sorted(obj.get_capture_batch_sizes(), reverse=True))
+    return policy, replays, probes
+
+
+@pytest.mark.parametrize('dp,adapters', [(4, None), (8, None), (8, {}), (8, {'lora': 'path'})])
+def test_mixed_av_cost_profiles_use_prepared_plans(monkeypatch, dp, adapters):
+    import numpy as np
+
+    from lmdeploy.pytorch.spec_decode.packed_verification import _unpadded_budgets
+
+    policy, replays, probes = _profile_mixed_av(monkeypatch, dp, adapters)
+    # Default decode grid. Packed verification stays eager even at 112 tokens.
+    assert [b for b, packed in probes if packed] == np.repeat([16, 8, 4, 2, 1], 3).tolist()
+    assert [b for b, packed in probes if not packed] == [16, 15, 14, 13, 8, 4, 2, 1]
     assert replays == ([] if adapters else [128, 120, 112])
-    assert policy.mixed_native[16] == (1. if adapters else 0.5)
+    assert policy.mixed_native[13:17].tolist() == ([13., 14., 15., 16.] if adapters else [13., 3., 2., 1.])
+    for batch in (13, 14, 15, 16):
+        # Only the first four drafts add expected gain. Native wins only on replay.
+        expected = batch + np.minimum(np.arange(7 * batch + 1), 4 * batch)
+        budgets = _unpadded_budgets(expected, batch, np.ones(17), policy.mixed_target[batch],
+                                    policy.mixed_native[batch])
+        assert budgets[batch - 1] == batch * (4 if adapters or batch == 13 else 7)
+
+
+@pytest.mark.parametrize('cap,batches,replays,prices', [
+    (96, None, [], [13., 14., 15., 16.]),
+    (104, None, [104], [4., 14., 15., 16.]),
+    (119, None, [112], [13., 3., 15., 16.]),
+    (128, [16], [128, 120, 112], [13., 3., 2., 1.]),
+])
+def test_mixed_av_exact_cap_and_custom_grid(monkeypatch, cap, batches, replays, prices):
+    # Only an exact, full-width plan can change the price of a native batch.
+    policy, actual, _ = _profile_mixed_av(monkeypatch, 8, cap=cap, batches=batches)
+    assert actual == replays
+    assert policy.mixed_native[13:17].tolist() == prices
 
 
 @pytest.mark.parametrize('dp,verify_sizes', [(4, [96, 112, 120, 128]), (8, [48, 56, 64, 96, 112, 120, 128])])

@@ -30,6 +30,10 @@ if TYPE_CHECKING:
     from .piecewise import PiecewiseGraphManager
 
 
+# Small native verifications use decode-only mHC and KDA projections on SM90.
+_DFLASH2_MIXED_EAGER_MAX_TOKENS = 96
+
+
 @functools.lru_cache
 def _get_capture_batch_size_impl(max_batches: int):
     """Capture batch size."""
@@ -234,10 +238,8 @@ class CUDAGraphRunner(GraphRunner):
         if manager is None or step_context.global_is_decoding():
             return None
         if self.cache_config.dflash2_piecewise:
-            # Packed AV needs live KDA expansion and compaction. Native
-            # SM90 verification up to 96 rows uses decode-only mHC and KDA
-            # projections. Neither may reuse a prefill trace.
-            if step_context.is_decoding and (model_inputs['input_ids'].size(1) <= 96
+            # Packed AV needs live KDA expansion and compaction.
+            if step_context.is_decoding and (model_inputs['input_ids'].size(1) <= _DFLASH2_MIXED_EAGER_MAX_TOKENS
                                              or getattr(step_context, 'packed_q_lengths', None) is not None):
                 return None
             if getattr(step_context, 'is_chunk_multimodal', False):
@@ -252,6 +254,12 @@ class CUDAGraphRunner(GraphRunner):
         if manager is None:
             return []
         return manager.get_capture_token_sizes()
+
+    def get_mixed_native_batch_sizes(self, width: int) -> set[int]:
+        """Full-width DFlash2 batches eligible for exact mixed-round replay."""
+        limit = self.cache_config.max_batches * width
+        return {n // width for n in self.get_prefill_warmup_token_sizes()
+                if _DFLASH2_MIXED_EAGER_MAX_TOKENS < n <= limit and n % width == 0}
 
     def _get_max_tokens(self, graph_key: tuple, input_ids: torch.Tensor, q_seqlens: torch.Tensor):
         max_batches = graph_key[0]
