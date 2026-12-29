@@ -398,7 +398,7 @@ def test_generate_tito_forwards_seed(seed, stream):
         result = await _make_generate(context)(request, raw_request=_RawRequest())
         if stream:
             return ''.join([chunk async for chunk in result.body_iterator])
-        return result
+        return GenerateReqOutput.model_validate_json(result.body)
     result = asyncio.run(run())
     assert engine.received['input_ids'] == [1, 2]
     assert engine.received['do_preprocess'] is False

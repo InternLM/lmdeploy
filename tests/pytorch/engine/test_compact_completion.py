@@ -253,6 +253,7 @@ def test_engine_loop_matches_exact_access_and_preserves_prefetched_holds(result)
     later = []
     loop = EngineLoop.__new__(EngineLoop)
     loop.config = SimpleNamespace(role=EngineRole.Hybrid)
+    loop.scheduler = SimpleNamespace(cache_config=SimpleNamespace(enable_batch_invariant=False))
     loop.compact_state_manager = owner
     loop.inputs_maker = SimpleNamespace(update_running_seqs=lambda *_: None)
     loop.state_checkpoints = object()  # Compact path must never call old hooks.
@@ -344,6 +345,7 @@ def test_engine_loop_retires_decode_input_from_completed_target_token_mask(token
     next_access = []
     loop = EngineLoop.__new__(EngineLoop)
     loop.config = SimpleNamespace(role=EngineRole.Hybrid)
+    loop.scheduler = SimpleNamespace(cache_config=SimpleNamespace(enable_batch_invariant=False))
     loop.compact_state_manager = owner
     loop.inputs_maker = SimpleNamespace(update_running_seqs=lambda *_: None)
     loop.state_checkpoints = object()  # This is a decode, not a prefill lifecycle hook.
@@ -399,6 +401,7 @@ def test_engine_loop_rejects_unproven_consumption_without_ack(case):
         tokens = tokens.unsqueeze(-1)
     loop = EngineLoop.__new__(EngineLoop)
     loop.config = SimpleNamespace(role=EngineRole.Hybrid)
+    loop.scheduler = SimpleNamespace(cache_config=SimpleNamespace(enable_batch_invariant=False))
     loop.compact_state_manager = owner
     loop.inputs_maker = SimpleNamespace(update_running_seqs=lambda *_: None)
 
@@ -432,6 +435,7 @@ def test_decode_without_shared_input_skips_consumption_tensor_work(monkeypatch):
     assert access.input_references == ()
     loop = EngineLoop.__new__(EngineLoop)
     loop.config = SimpleNamespace(role=EngineRole.Hybrid)
+    loop.scheduler = SimpleNamespace(cache_config=SimpleNamespace(enable_batch_invariant=False))
     loop.compact_state_manager = owner
     loop.inputs_maker = SimpleNamespace(update_running_seqs=lambda *_: None)
     loop._finish_forward_output = lambda *_: None
@@ -491,6 +495,7 @@ def test_decode_input_retirement_waits_for_pending_worker_event(monkeypatch, can
     monkeypatch.setattr(torch.cuda, 'stream', lambda _: nullcontext())
     loop = EngineLoop.__new__(EngineLoop)
     loop.config = SimpleNamespace(role=EngineRole.Hybrid)
+    loop.scheduler = SimpleNamespace(cache_config=SimpleNamespace(enable_batch_invariant=False))
     loop.compact_state_manager = owner
     loop.inputs_maker = SimpleNamespace(update_running_seqs=lambda *_: None)
     loop._finish_forward_output = lambda *_: None
@@ -559,6 +564,7 @@ def test_decode_input_retirement_waits_for_real_worker_event(cancel):
     done = agent._out_que._queue[0][1]
     loop = EngineLoop.__new__(EngineLoop)
     loop.config = SimpleNamespace(role=EngineRole.Hybrid)
+    loop.scheduler = SimpleNamespace(cache_config=SimpleNamespace(enable_batch_invariant=False))
     loop.compact_state_manager = owner
     loop.inputs_maker = SimpleNamespace(update_running_seqs=lambda *_: None)
     loop._finish_forward_output = lambda *_: None

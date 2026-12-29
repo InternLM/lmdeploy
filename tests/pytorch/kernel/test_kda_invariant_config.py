@@ -51,7 +51,8 @@ def test_single_config_overrules_wrong_cached_or_asset_winner(monkeypatch):
     tuner = tuners()[0]
     wrong = triton.Config({'BT': 16}, num_warps=16, num_stages=3)
     monkeypatch.setattr(tuner, 'should_check_fla_cache', lambda key: True)
-    monkeypatch.setattr(tuner, 'maybe_load_cached_config', lambda key: tuner.cache.update({key.autotune_key: wrong}))
+    monkeypatch.setattr(tuner, 'maybe_load_cached_config',
+                        lambda key, **kwargs: tuner.cache.update({key.autotune_key: wrong}))
     calls = []
     monkeypatch.setattr(tuner.fn, 'run', lambda *args, **kwargs: calls.append(kwargs))
     def forbidden(*args, **kwargs):

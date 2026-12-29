@@ -145,7 +145,7 @@ def build_executor(
         device_type=device_type,
         block_size=cache_config.block_size,
         enable_replayssm=cache_config.enable_replayssm,
-        enable_batch_invariant=backend_config.enable_batch_invariant,
+        enable_batch_invariant=cache_config.enable_batch_invariant,
         replayssm_buffer_len=cache_config.replayssm_buffer_len,
     )
 

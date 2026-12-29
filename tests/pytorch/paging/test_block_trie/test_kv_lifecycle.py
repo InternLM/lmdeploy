@@ -1,3 +1,6 @@
+import pytest
+
+
 def test_evict(block_trie, scheduler, num_gpu_blocks):
     block_mgr = scheduler.block_manager
     sess = scheduler.add_session(0)
@@ -48,15 +51,18 @@ def test_evict_prunes_stale_non_leaf_entry(block_trie, scheduler, num_gpu_blocks
     assert block_mgr.get_num_free_gpu_blocks() == num_gpu_blocks
 
 
-
-
-def test_referenced_tail_does_not_strand_unused_prefix(block_trie, scheduler):
+@pytest.mark.parametrize('checkpoint', [False, True])
+def test_referenced_tail_does_not_strand_unused_prefix(block_trie, scheduler, checkpoint):
     """Recompute may own a cached tail but use fresh blocks for its prefix."""
     import numpy as np
     bm = scheduler.block_manager
     seq = scheduler.add_session(71).add_sequence([1] * (4 * block_trie.block_size))
     bm.allocate(seq)
     block_trie.allocate(seq)
+    if checkpoint:
+        from lmdeploy.pytorch.paging.block_trie.node import NodeStateCheckpoint
+        leaf = seq.prefix_cache.trie_cursor
+        leaf.state_checkpoint = NodeStateCheckpoint(slot=-1, step=leaf.prefix_len)
     tail = seq.logical_blocks.get_real_blocks()[2:].copy()
     # Replace the producer with an owner of just the tail: earlier blocks
     # have private recompute copies and need no reference to the cached prefix.

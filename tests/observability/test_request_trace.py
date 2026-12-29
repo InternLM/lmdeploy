@@ -845,7 +845,7 @@ class ReviewedScopeTests(RecordTestCase):
         exec(compile(ast.fix_missing_locations(module), str(path), 'exec'), names)
         for remote_tokens, prefetched in ((0, False), (8, False), (0, True), (8, True), (6, True)):
             c = names['MooncakeStoreScheduler']()
-            c._cache_config = NS(block_size=4, prefix_cache_token_lookahead=0,
+            c._cache_config = NS(block_size=4, prefix_cache_token_lookahead=0, enable_batch_invariant=False,
                                  state_lookup_alignment=4, max_batches=8, store_checkpoint_interval=0)
             c._is_hybrid = remote_tokens == 6
             c._compact_capacity = None

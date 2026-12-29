@@ -124,8 +124,17 @@ def test_mooncake_remote_hash_encodes_arithmetic_phase_only_under_bi(bi_on):
         assert h_single[1] == h_cut[1], 'BI OFF must keep original Mooncake key hashing unchanged'
 
 
+_fp8_kv = pytest.mark.parametrize('qp,fp8_dtype', [
+    pytest.param(QuantPolicy.FP8, torch.float8_e4m3fn, marks=pytest.mark.skipif(
+        torch.cuda.is_available() and torch.cuda.get_device_capability() < (8, 9),
+        reason='Triton E4M3FN requires SM89 or newer')),
+    (QuantPolicy.FP8_E5M2, torch.float8_e5m2),
+])
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
-def test_pagedattention_fp8_mtp_whole_window_gpu_bi_and_cudagraph(monkeypatch):
+@_fp8_kv
+def test_pagedattention_fp8_mtp_whole_window_gpu_bi_and_cudagraph(monkeypatch, qp, fp8_dtype):
     """GPU: single-launch FP8 KV MTP window (seq_len=1,3,4) is bit-exact across B=1 vs B=16 and CUDA Graph."""
     from lmdeploy.pytorch.backends.cuda import batch_invariant as policy
     from lmdeploy.pytorch.kernels.cuda.pagedattention import flash_attn_with_kvcache
@@ -137,8 +146,8 @@ def test_pagedattention_fp8_mtp_whole_window_gpu_bi_and_cudagraph(monkeypatch):
         B, H, H_kv, D, BS = 16, 16, 2, 256, 64
         num_blocks = 64
         q = torch.randn(B * seq_len, H, D, device='cuda', dtype=torch.bfloat16)
-        k_fp8 = torch.randn(num_blocks, BS, H_kv, D, device='cuda', dtype=torch.bfloat16).to(torch.float8_e4m3fn)
-        v_fp8 = torch.randn(num_blocks, BS, H_kv, D, device='cuda', dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+        k_fp8 = torch.randn(num_blocks, BS, H_kv, D, device='cuda', dtype=torch.bfloat16).to(fp8_dtype)
+        v_fp8 = torch.randn(num_blocks, BS, H_kv, D, device='cuda', dtype=torch.bfloat16).to(fp8_dtype)
         ks = torch.tensor(0.5, device='cuda', dtype=torch.float32)
         vs = torch.tensor(0.5, device='cuda', dtype=torch.float32)
         pt = torch.arange(B * 4, device='cuda', dtype=torch.int32).view(B, 4) % num_blocks
@@ -150,12 +159,12 @@ def test_pagedattention_fp8_mtp_whole_window_gpu_bi_and_cudagraph(monkeypatch):
         out_b = flash_attn_with_kvcache(
             q, k_fp8, v_fp8, cache_seqlens=seqlens, page_table=pt,
             max_seqlen_q=seq_len, softmax_scale=scale, causal=True,
-            k_scales_zeros=ks, v_scales_zeros=vs, quant_policy=QuantPolicy.FP8,
+            k_scales_zeros=ks, v_scales_zeros=vs, quant_policy=qp,
         )
         out_1 = flash_attn_with_kvcache(
             q[:seq_len], k_fp8, v_fp8, cache_seqlens=seqlens[:1], page_table=pt[:1],
             max_seqlen_q=seq_len, softmax_scale=scale, causal=True,
-            k_scales_zeros=ks, v_scales_zeros=vs, quant_policy=QuantPolicy.FP8,
+            k_scales_zeros=ks, v_scales_zeros=vs, quant_policy=qp,
         )
         assert not torch.isnan(out_b).any()
         assert torch.equal(out_b[:seq_len].view(torch.int16), out_1.view(torch.int16))
@@ -167,7 +176,7 @@ def test_pagedattention_fp8_mtp_whole_window_gpu_bi_and_cudagraph(monkeypatch):
             out_g.copy_(flash_attn_with_kvcache(
                 q, k_fp8, v_fp8, cache_seqlens=seqlens, page_table=pt,
                 max_seqlen_q=seq_len, softmax_scale=scale, causal=True,
-                k_scales_zeros=ks, v_scales_zeros=vs, quant_policy=QuantPolicy.FP8,
+                k_scales_zeros=ks, v_scales_zeros=vs, quant_policy=qp,
             ))
         g.replay()
         torch.cuda.synchronize()
@@ -233,10 +242,7 @@ def test_bi_evict_snapshot_roundtrip_bitexact():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
-@pytest.mark.parametrize('qp,fp8_dtype', [
-    (QuantPolicy.FP8, torch.float8_e4m3fn),
-    (QuantPolicy.FP8_E5M2, torch.float8_e5m2),
-])
+@_fp8_kv
 @pytest.mark.parametrize('bi_on', [False, True])
 def test_pagedattention_fp8_mtp_sliding_window_cross_page(monkeypatch, qp, fp8_dtype, bi_on):
     """FP8 whole-window sliding window must start from earliest query page

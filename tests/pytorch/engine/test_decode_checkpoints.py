@@ -889,6 +889,7 @@ def test_engine_always_prefetches_before_checkpoint_confirmation(copied, defer):
     loop.executor = SimpleNamespace(get_output_async=get_output)
     checkpoints = SimpleNamespace(finish=confirm, save_last=lambda seq: events.append(('save', seq.session_id)))
     loop.scheduler = SimpleNamespace(decode_checkpoints=checkpoints,
+                                     cache_config=SimpleNamespace(enable_batch_invariant=False),
                                      prefetch_kv_lookups=lambda: events.append('lookup'))
     loop.resp_queue = SimpleNamespace(put_nowait=lambda output: events.append('response'))
     loop._finish_forward_output = finish

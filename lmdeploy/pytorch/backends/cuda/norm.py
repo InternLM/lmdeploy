@@ -7,6 +7,15 @@ from ..default.norm import DefaultRMSNormGatedImpl
 from ..norm import RMSNormImpl
 
 
+def _gated_norm_tuners():
+    from fla.modules.fused_norm_gate import layer_norm_gated_fwd_kernel
+    try:
+        from fla.modules.fused_norm_gate import layer_norm_gated_fwd_kernel_row
+    except ImportError:  # FLA < 0.6
+        from fla.modules.fused_norm_gate import layer_norm_gated_fwd_kernel1 as layer_norm_gated_fwd_kernel_row
+    return layer_norm_gated_fwd_kernel.fn, layer_norm_gated_fwd_kernel_row.fn
+
+
 class CudaRMSNormGatedImpl(DefaultRMSNormGatedImpl):
     """Use FLA's original CUDA calculation with externally owned weights."""
 
@@ -14,10 +23,10 @@ class CudaRMSNormGatedImpl(DefaultRMSNormGatedImpl):
         from .batch_invariant import is_batch_invariant_policy_enabled
         if self._fla_forward is None and is_batch_invariant_policy_enabled():
             import triton
-            from fla.modules.fused_norm_gate import layer_norm_gated_fwd_kernel, layer_norm_gated_fwd_kernel1
+            block, row = _gated_norm_tuners()
             # The backend now owns execution; keep the original BI reduction geometry.
-            layer_norm_gated_fwd_kernel.fn.configs = [triton.Config({'BT': 16}, num_warps=8, num_stages=3)]
-            layer_norm_gated_fwd_kernel1.fn.configs = [triton.Config({}, num_warps=8, num_stages=3)]
+            block.configs = [triton.Config({'BT': 16}, num_warps=8, num_stages=3)]
+            row.configs = [triton.Config({}, num_warps=8, num_stages=3)]
         return super().forward(x, weight, z, residual, prenorm, residual_in_fp32)
 
 

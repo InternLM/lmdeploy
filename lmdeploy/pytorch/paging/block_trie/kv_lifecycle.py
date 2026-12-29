@@ -68,6 +68,15 @@ class KVBlockLifecycle:
         return (node.block_id >= 0 and len(node.children) == 0
                 and (node.parent is None or node.is_attached()))
 
+    def _has_reclaimable_ancestor(self, leaf: Node) -> bool:
+        """Keep shared checkpoints canonical if pruning cannot free a page."""
+        node = leaf.parent
+        while node is not None and node.block_id >= 0 and not self.state_checkpoints.is_pinned(node):
+            if self.allocator.get_ref_count(node.block_id) == 1:
+                return True
+            node = node.parent
+        return False
+
     def _try_evict_leaf(self,
                         candidate_heap: list[tuple[float, int, Node]],
                         evicted_blocks: list[int],
@@ -83,6 +92,8 @@ class KVBlockLifecycle:
                 continue
             refs = int(self.allocator.get_ref_count(leaf.block_id))
             if refs != 1 and not allow_referenced:
+                continue
+            if refs != 1 and leaf.state_checkpoint is not None and not self._has_reclaimable_ancestor(leaf):
                 continue
             break
         else:

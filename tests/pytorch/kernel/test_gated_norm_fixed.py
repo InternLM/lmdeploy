@@ -4,15 +4,15 @@ import pytest
 import torch
 
 from lmdeploy.pytorch.backends.cuda import batch_invariant
+from lmdeploy.pytorch.backends.cuda.norm import _gated_norm_tuners
 from lmdeploy.pytorch.nn.norm import RMSNormGated
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 
 
 def norm(monkeypatch, width, dtype, activation='sigmoid', **kwargs):
-    from fla.modules.fused_norm_gate import layer_norm_gated_fwd_kernel, layer_norm_gated_fwd_kernel1
-    for kernel in (layer_norm_gated_fwd_kernel, layer_norm_gated_fwd_kernel1):
-        monkeypatch.setattr(kernel.fn, 'configs', kernel.fn.configs)
+    for tuner in _gated_norm_tuners():
+        monkeypatch.setattr(tuner, 'configs', tuner.configs)
     monkeypatch.setattr(batch_invariant, '_BATCH_INVARIANT_POLICY_ENABLED', True)
     return RMSNormGated(width, eps=1e-5, activation=activation, device='cuda', dtype=dtype, **kwargs)
 
@@ -65,9 +65,9 @@ def test_residual_prenorm_strides(monkeypatch, width, residual_in_fp32):
 @pytest.mark.parametrize('width', [128, 1024])
 @torch.inference_mode()
 def test_single_config_ignores_timing_cache_and_graph(monkeypatch, width):
-    from fla.modules.fused_norm_gate import layer_norm_gated_fwd_kernel, layer_norm_gated_fwd_kernel1
     layer = norm(monkeypatch, width, torch.bfloat16, elementwise_affine=False)
-    tuner = (layer_norm_gated_fwd_kernel if width <= 512 else layer_norm_gated_fwd_kernel1).fn
+    block, row = _gated_norm_tuners()
+    tuner = block if width <= 512 else row
     def no_tuning(*args, **kwargs):
         raise AssertionError('Fixed BI config must not load/benchmark tuning winners')
     monkeypatch.setattr(tuner, '_bench', no_tuning)
