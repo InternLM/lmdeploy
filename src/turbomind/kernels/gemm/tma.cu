@@ -1,4 +1,6 @@
 
+#include <cstdint>
+
 #include "src/turbomind/core/check.h"
 #include "src/turbomind/core/cuda_data_type.h"
 #include "src/turbomind/kernels/gemm/tma.h"
@@ -42,6 +44,9 @@ CUtensorMap make_2d_tma_desc(void*              global_address,
                              uint32_t           smem_dims[2],
                              CUtensorMapSwizzle swizzle)
 {
+    if (!global_address) {
+        global_address = reinterpret_cast<void*>(std::uintptr_t{0x100});
+    }
     uint64_t global_stride[1] = {stride_in_bytes};
     uint32_t elem_strides[2]  = {1, 1};
 

@@ -181,6 +181,9 @@ struct GemmUniversalSm90MxFp4Fp8Unfolded {
 
     static auto MakeTmaActivation(void* ptr, int m, int k, int ld)
     {
+        if (!ptr) {
+            ptr = reinterpret_cast<void*>(std::uintptr_t{0x100});
+        }
         auto gmem =
             cute::make_tensor(cute::make_gmem_ptr(reinterpret_cast<Ta*>(ptr)),
                               cute::make_layout(cute::make_shape(m, k), cute::make_stride(int64_t{ld}, cute::_1{})));
@@ -191,6 +194,9 @@ struct GemmUniversalSm90MxFp4Fp8Unfolded {
 
     static auto MakeTmaPacked(void* ptr, int n, int k)
     {
+        if (!ptr) {
+            ptr = reinterpret_cast<void*>(std::uintptr_t{0x100});
+        }
         const int out_fragments = n / kOutputFragmentN;
         const int k32_fragments = k / kOpK;
         auto      layout        = cute::make_layout(
@@ -204,6 +210,9 @@ struct GemmUniversalSm90MxFp4Fp8Unfolded {
 
     static auto MakeTmaQparam(void* ptr, int n, int k)
     {
+        if (!ptr) {
+            ptr = reinterpret_cast<void*>(std::uintptr_t{0x100});
+        }
         const int out_fragments = n / kOutputFragmentN;
         const int k128_groups   = k / TILE_K;
         auto      layout        = cute::make_layout(

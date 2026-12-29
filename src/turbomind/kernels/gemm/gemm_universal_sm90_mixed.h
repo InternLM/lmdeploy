@@ -614,6 +614,9 @@ struct GemmUniversalSm90Mixed {
 
     static auto MakeTmaPacked(void* ptr, int n, int k)
     {
+        if (!ptr) {
+            ptr = reinterpret_cast<void*>(std::uintptr_t{0x100});
+        }
         const int k_fragments   = k / kSm90MixedFragmentK;
         const int out_fragments = n / kSm90MixedFragmentN;
         auto      layout        = cute::make_layout(
@@ -636,6 +639,9 @@ struct GemmUniversalSm90Mixed {
 
     static auto MakeTmaQparam(void* ptr, int n, int k)
     {
+        if (!ptr) {
+            ptr = reinterpret_cast<void*>(std::uintptr_t{0x100});
+        }
         const int out_fragments = n / kSm90MixedFragmentN;
         const int q_groups      = cute::ceil_div(k, kGroupSize);
         auto      layout =
