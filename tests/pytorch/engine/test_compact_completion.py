@@ -538,6 +538,7 @@ def test_decode_input_retirement_waits_for_real_worker_event(cancel):
     stream = torch.cuda.Stream()
     agent = BaseModelAgent.__new__(BaseModelAgent)
     agent._out_que = asyncio.Queue()
+    agent.dist_config = SimpleNamespace(dp=1)
     agent.out_stream = torch.cuda.Stream()
     agent._release_completed_h2d_transfers = lambda: None
     tokens = torch.tensor([7], device='cuda')

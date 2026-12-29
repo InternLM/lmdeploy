@@ -506,7 +506,7 @@ class FusedLogitsProcessor:
             await asyncio.to_thread(self._fill_guided_bitmask, guided_bitmask)
             self.guided_decoding_manager.apply_batched_bitmap(scores, guided_bitmask)
 
-        if apply_custom_processors and any(custom_logits_processors):
+        if apply_custom_processors and any(custom_logits_processors or ()):
             await self._wait_stream_once()
             scores = _apply_custom_logits_processors(custom_logits_processors, all_ids, scores)
 
@@ -576,6 +576,19 @@ class FusedLogitsProcessor:
     def _filter_sorted_logits(self, logits: torch.Tensor):
         scores, indices = self._sort_logits(logits)
         return self._filter_probs_(scores), indices
+
+    @torch.inference_mode()
+    def filter_logits(self, logits: torch.Tensor):
+        """Apply sampling filters in vocabulary order without modifying logits.
+
+        Speculative verification needs the same target distribution as AR, but its backend consumes logits rather than
+        sampled token IDs.
+        """
+        inputs = self.sampling_inputs
+        if inputs.max_top_k <= 0 and inputs.top_k is None and inputs.top_p is None and inputs.min_p is None:
+            return logits
+        scores, indices = self._filter_sorted_logits(logits)
+        return torch.full_like(logits, -float('inf')).scatter_(1, indices, scores)
 
     @torch.inference_mode()
     def filter_spec_logits(self, logits: torch.Tensor, bonus_inputs: SamplingInputs):
