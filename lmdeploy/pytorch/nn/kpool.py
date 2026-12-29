@@ -129,6 +129,7 @@ class KPoolIndexer(nn.Module):
         self.softmax_scale = index_head_dim**-0.5
         self.scale_fmt = scale_fmt
         self.cache_dtype = torch.bfloat16 if envs.glm53_kpool_bf16 else torch.float8_e4m3fn
+        self.paged_bf16_cache = False
         self._block_cache_binding: BlockCacheBinding | None = None
 
         def add_prefix(name: str) -> str:
@@ -188,6 +189,16 @@ class KPoolIndexer(nn.Module):
     def get_block_cache_requests(self, context: BlockCacheRequestContext):
         """Declare the pooled index cache through the shared cache planner."""
         geometry = context.geometry
+        if self.paged_bf16_cache:
+            # Each index page covers the same tokens as its corresponding KV page.
+            if geometry.kernel_block_size % self.index_kpool:
+                raise ValueError('KPool requires a kernel block size divisible by index_kpool.')
+            return (BlockCacheRequest(
+                name=DSA_INDEXER_K_CACHE_NAME,
+                shape=(geometry.kernel_block_size // self.index_kpool, 1, self.head_dim),
+                dtype=torch.bfloat16,
+                per_row_contiguous=True,
+            ), )
         if (geometry.logical_block_size != KPOOL_PAGE_SIZE
                 or geometry.kernel_block_size != KPOOL_PAGE_SIZE):
             raise ValueError('GLM-5.3 KPool requires logical block_size=64 and kernel_block_size=64.')

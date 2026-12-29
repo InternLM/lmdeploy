@@ -13,6 +13,8 @@ from openai.types.shared import Reasoning
 
 from lmdeploy.serve.openai.api_server import validation_exception_handler
 from lmdeploy.serve.openai.responses import ResponsesRequest, create_responses_router
+from lmdeploy.serve.parsers.response_parser import BaseResponseParser
+from lmdeploy.serve.parsers.tool_parser.glm47_tool_parser import Glm47ToolParser
 
 
 @pytest.mark.parametrize('structured', [False, True])
@@ -179,6 +181,41 @@ def test_responses_tool_choice_validation_uses_tool_choice_error_param(
 
     assert response.status_code == 400
     assert json.loads(response.body)['error']['param'] == 'tool_choice'
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('options', [{}, {'tools': []}, {'tool_choice': 'auto'}])
+def test_responses_without_tools_preserve_tool_markup(responses_endpoint, fake_raw_request, sse_payloads,
+                                                       stream, options):
+    class Parser(BaseResponseParser):
+        tool_parser_cls = Glm47ToolParser
+
+    endpoint, context = responses_endpoint
+    context.response_parser_cls = Parser
+    original_generate = context.async_engine.generate
+    markup = '<tool_call>get_weather</tool_call>'
+
+    async def generate(*args, **kwargs):
+        async for result in original_generate(*args, **kwargs):
+            result.response = markup
+            yield result
+
+    context.async_engine.generate = generate
+
+    async def run():
+        request = ResponsesRequest(model='fake-model', input='Hi', stream=stream, **options)
+        response = await endpoint(request, fake_raw_request)
+        if stream:
+            events = sse_payloads([event async for event in response.body_iterator])
+            assert ''.join(e['delta'] for e in events if e['type'] == 'response.output_text.delta') == markup
+            return next(e['response'] for e in events if e['type'] == 'response.completed')
+        return response
+
+    result = asyncio.run(run())
+    assert result['tool_choice'] == 'auto'
+    assert result['tools'] == []
+    assert [item['type'] for item in result['output']] == ['message']
+    assert result['output'][0]['content'][0]['text'] == markup
 
 
 def test_responses_tool_choice_none_does_not_require_tool_parser(

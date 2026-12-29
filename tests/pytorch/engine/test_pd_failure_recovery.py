@@ -17,13 +17,13 @@ from lmdeploy.pytorch.paging.scheduler import Scheduler
 from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
 
 
-def make_transfer(migrate, logprobs=None, *, admit=True):
+def make_transfer(migrate, logprobs=None, *, admit=True, decode_scheduler=None):
     def scheduler():
         return Scheduler(SchedulerConfig(max_batches=2, max_session_len=32),
                          CacheConfig(max_batches=2, block_size=4, num_gpu_blocks=8, num_cpu_blocks=0),
                          SequenceMeta(4, strategy=ARSequenceStrategy()))
 
-    prefill, decode = scheduler(), scheduler()
+    prefill, decode = scheduler(), decode_scheduler if decode_scheduler is not None else scheduler()
     source = prefill.add_session(1).add_sequence(np.arange(8), preserve_cache=True)
     source.pd_prompt_tokens = np.arange(8)
     prefill.block_manager.allocate(source)
@@ -104,6 +104,80 @@ def test_receive_cannot_reuse_prefetched_decode_tail(store_first):
         assert pages.get_num_free_gpu_blocks() == free + 1
         pages.release_logical_blocks(saved)
     assert pages.get_num_free_gpu_blocks() == free + 3
+
+
+@pytest.mark.parametrize('retire', ['complete', 'drain', 'end_session', 'already_complete', 'wait_for_capacity'])
+def test_prefix_dedup_keeps_pending_decode_pages_out_of_pd_receives(retire):
+    # Four pages are held during deduplication. Admission needs three more
+    # for the incoming row and one growth page for each of the two rows.
+    blocks = 8 if retire == 'wait_for_capacity' else 9
+    scheduler = Scheduler(SchedulerConfig(max_batches=2, max_session_len=32, prefill_interval=4),
+                          CacheConfig(max_batches=2, block_size=4, num_gpu_blocks=blocks, num_cpu_blocks=0,
+                                      enable_prefix_caching=True, role=EngineRole.Decode),
+                          SequenceMeta(4, strategy=ARSequenceStrategy()))
+    _, _, incoming, _ = make_transfer(None, admit=False, decode_scheduler=scheduler)
+    pages = scheduler.block_manager
+    lifecycle = scheduler.sequence_lifecycle
+    trie = scheduler.block_trie
+
+    # A previous request has already published this continuation.
+    tokens = np.arange(8) + 32
+    cached = scheduler.add_session(3).add_sequence(tokens)
+    pages.allocate(cached)
+    trie.allocate(cached)
+    canonical = pages.get_block_table(cached).copy()
+    scheduler.end_session(cached.session_id)
+
+    # The decode forward filling the last slot is still using its private
+    # page when CPU prefetch grows the table and finds the same trie path.
+    seq = scheduler.add_session(4).add_sequence(tokens[:-1])
+    trie.match(seq)
+    pages.allocate(seq)
+    seq.update_token_ids(tokens[-1:], mode=UpdateTokenMode.PREFILL)
+    seq.activate()
+    scheduler.activate_seqs([seq])
+    tail_block = seq.logical_blocks[-1]
+    tail = pages.get_block_table(seq)[-1]
+    assert tail != canonical[-1]
+    previous = lifecycle.submit_pd_forward([seq])
+    current = lifecycle.submit_pd_forward([seq])
+    if retire == 'already_complete':
+        assert not lifecycle.complete_pd_forward(previous)
+        assert not lifecycle.complete_pd_forward(current)
+    assert scheduler.schedule_running([seq]) == [True]
+    assert np.array_equal(pages.get_block_table(seq)[:2], canonical)
+    if retire == 'already_complete':
+        # Immediate release does not depend on the allocator's reuse order.
+        assert pages.allocator.get_ref_count(tail_block) == 0
+        return
+    assert not lifecycle.complete_pd_forward(previous)
+    if retire == 'end_session':
+        scheduler.end_session(seq.session_id)
+        assert not seq.num_blocks
+    receive = scheduler.pd_coordinator.receives[incoming.seq_id]
+    receive.lease_deadline = monotonic() + 300
+    if retire == 'wait_for_capacity':
+        # The replaced page only becomes available after the last writer finishes.
+        assert scheduler.schedule_migration() == []
+        assert pages.allocator.get_ref_count(tail_block) == 1
+        assert lifecycle.complete_pd_forward(current)
+        assert pages.allocator.get_ref_count(tail_block) == 0
+        assert scheduler.schedule_migration() == [incoming]
+        assert np.array_equal(pages.get_block_table(seq)[:2], canonical)
+        return
+    assert scheduler.schedule_migration() == [incoming]
+    assert tail not in {dst for _, dst in receive.request.block_pairs}
+    assert pages.allocator.get_ref_count(tail_block) == 1
+    free = pages.get_num_free_gpu_blocks()
+    if retire == 'drain':
+        lifecycle.drain_pd_forwards()
+    else:
+        assert lifecycle.complete_pd_forward(current)
+    assert pages.allocator.get_ref_count(tail_block) == 0
+    # Ending the session also releases the new private page after the shared prefix.
+    assert pages.get_num_free_gpu_blocks() == free + (2 if retire == 'end_session' else 1)
+    if retire != 'end_session':
+        assert np.array_equal(pages.get_block_table(seq)[:2], canonical)
 
 
 def test_recomputed_sequence_keeps_its_new_table_when_old_forward_completes():

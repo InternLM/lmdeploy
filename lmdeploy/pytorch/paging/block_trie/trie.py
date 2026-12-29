@@ -432,6 +432,13 @@ class BlockTrie:
         self._append_state_checkpoint_routed_experts(seq, node, initial_step)
 
         prefix_cache = seq.prefix_cache
+        if initial_step and not prefix_cache.trie_cursor.is_attached():
+            # A sparse hit can jump from an evicted cursor to a rebuilt
+            # path. Refresh private pages that allocation will now skip.
+            mapping = prefix_cache.recompute_overlap.trie_block_map
+            for block_idx in mapping:
+                if block_idx < len(matched_block_ids):
+                    mapping[block_idx] = matched_block_ids[block_idx]
         prefix_cache.restore.select(checkpoint.slot, node)
         prefix_cache.trie_cursor = node
         fresh_start_idx = step // self.block_size
@@ -702,6 +709,10 @@ class BlockTrie:
             node = child
 
         seq.prefix_cache.trie_cursor = node
+        # Deduplication changes future tables, but a queued decode step can
+        # still write the replaced pages until all TP ranks acknowledge it.
+        if free_blocks and seq.pd_forward_id and seq.state.lifecycle.defer_pd_block_release(seq, free_blocks):
+            free_blocks = []
         self._kv_lifecycle.commit_path_extension(node, ref_blocks=ref_blocks, free_blocks=free_blocks)
 
     def attach_decode_checkpoint(self, seq: SchedulerSequence, step: int):
@@ -782,6 +793,21 @@ class BlockTrie:
             self.allocator.free(blocks)
         self._roots.clear()
         self._kv_lifecycle.leaves.clear()
+
+    def can_evict(self, num_blocks: int, projected_refs: dict[int, int]) -> bool:
+        """Check GPU capacity after candidate releases without changing
+        ownership."""
+        if num_blocks <= 0:
+            return True
+        if not self.enabled:
+            return False
+        for node in self._state_checkpoints.evictable_frozen_checkpoints():
+            block = node.state_checkpoint.frozen_block_id
+            if self.allocator.get_ref_count(block) == 1:
+                num_blocks -= 1
+                if num_blocks <= 0:
+                    return True
+        return self._kv_lifecycle.can_evict(num_blocks, projected_refs)
 
     def evict(self, max_num_blocks: int):
         """Evict checkpoint-frozen and trie-owned KV blocks.
