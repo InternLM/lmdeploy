@@ -450,6 +450,13 @@ class BlockTrie:
         self._append_state_checkpoint_routed_experts(seq, node, initial_step)
 
         prefix_cache = seq.prefix_cache
+        if initial_step and not prefix_cache.trie_cursor.is_attached():
+            # A sparse hit can jump from an evicted cursor to a rebuilt
+            # path. Refresh private pages that allocation will now skip.
+            mapping = prefix_cache.recompute_overlap.trie_block_map
+            for block_idx in mapping:
+                if block_idx < len(matched_block_ids):
+                    mapping[block_idx] = matched_block_ids[block_idx]
         prefix_cache.restore.select(checkpoint.slot, node)
         prefix_cache.trie_cursor = node
         fresh_start_idx = step // self.block_size
