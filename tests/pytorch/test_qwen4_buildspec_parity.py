@@ -33,9 +33,9 @@ from lmdeploy.pytorch.engine.cache_engine.schema import build_state_cache_tensor
 from lmdeploy.pytorch.engine.cache_engine.view import NamedCacheView
 from lmdeploy.pytorch.model_inputs import BuildModelContext, StepContext, StepContextManager, step_ctx_manager
 from lmdeploy.pytorch.models.patch import build_model_context, build_patched_model
+from lmdeploy.pytorch.models.qwen4 import Qwen4MoeForConditionalGeneration
 from lmdeploy.pytorch.models.qwen4_attention import Qwen4Attention
 from lmdeploy.pytorch.models.qwen4_ple import Qwen4PLE
-from lmdeploy.pytorch.weight_loader.model_weight_loader import process_weights_after_loading
 
 _IS_SM90 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
 pytestmark = pytest.mark.skipif(not _IS_SM90, reason='Requires SM90 H200 GPU')
@@ -227,6 +227,8 @@ def test_fused_moe_bf16_interleaved_and_fp8_ue8m0_and_shared_combine_parity(monk
     ref_w1, ref_w2, ref_s1, ref_s2 = ref_fp8.update_weights(fp8_w1.clone(), fp8_w2.clone(), s1.clone(), s2.clone())
     c_w1, c_w2, c_s1, c_s2 = cuda_fp8.update_weights(fp8_w1.clone(), fp8_w2.clone(), s1.clone(), s2.clone())
     assert getattr(cuda_fp8, 'use_qwen4_fp8', False) is (Version(triton.__version__) >= Version('3.7.0'))
+    strided = x.new_empty((tokens, 2 * hidden_dim))[:, ::2]
+    assert not cuda_fp8.supports_qwen4_fp8(strided, topk_w)
     out_fp8_ref = ref_fp8.forward(x, topk_w, topk_ids, ref_w1, ref_s1, ref_w2, ref_s2)
     out_fp8_cuda = cuda_fp8.forward(x, topk_w, topk_ids, c_w1, c_s1, c_w2, c_s2)
     torch.testing.assert_close(out_fp8_cuda, out_fp8_ref, rtol=8e-2, atol=8e-2)
@@ -712,15 +714,9 @@ def test_qwen4_model_parity_and_sleep_wakeup_reload(monkeypatch, fp8):
             b_ref.fill_(0.05)
             b_cuda.fill_(0.05)
 
-    # Clear pending weight tracking so process_weights_after_loading runs all backend hooks cleanly.
+    # These synthetic parameters were populated directly, without a checkpoint stream.
     for m in (model_ref, model_cuda):
-        m._pending_weights = {}
-        for mod in m.modules():
-            if isinstance(mod, Qwen4PLE):
-                mod._loaded_weights = (set(dict(mod.named_parameters())) | set(dict(mod.named_buffers()))) - {
-                    'ple_embedding.ngram_embedding.weight'}
-                mod._loaded_shards = set(range(mod.num_shards))
-        process_weights_after_loading(m)
+        m._prepack_backend_weights()
 
     def _run_model(model, input_ids):
         seq_len = input_ids.numel()
@@ -801,19 +797,13 @@ def test_qwen4_model_parity_and_sleep_wakeup_reload(monkeypatch, fp8):
     logits_wakeup = _run_model(model_cuda, input_ids)
     torch.testing.assert_close(logits_wakeup, logits_cuda, rtol=1e-2, atol=1e-2)
 
-    # In-place weight reload contract: calling process_weights_after_loading refreshes packed buffers.
+    # Refresh the packed buffers after an in-place update.
     for m in (model_ref, model_cuda):
-        m._pending_weights = {}
-        for mod in m.modules():
-            if isinstance(mod, Qwen4PLE):
-                mod._loaded_weights = (set(dict(mod.named_parameters())) | set(dict(mod.named_buffers()))) - {
-                    'ple_embedding.ngram_embedding.weight'}
-                mod._loaded_shards = set(range(mod.num_shards))
         m.model.layers[0].attn_hyper_connection.input_mix_weight_down.weight.mul_(2.0)
         m.model.layers[0].linear_attn.in_proj_qkv.weight.mul_(1.5)
         m.model.layers[1].self_attn.q_proj.weight.mul_(1.5)
         m.model.layers[0].mlp.gate.weight.mul_(1.5)
-        process_weights_after_loading(m)
+        m._prepack_backend_weights()
 
     logits_ref_mut = _run_model(model_ref, input_ids)
     logits_cuda_mut = _run_model(model_cuda, input_ids)
@@ -822,9 +812,9 @@ def test_qwen4_model_parity_and_sleep_wakeup_reload(monkeypatch, fp8):
 
 
 @torch.inference_mode()
-def test_packed_weight_caches_prepack_reload_replace_and_lora():
-    """Verify all 4 SM90 packed caches pre-pack, preserve addr on reload,
-    invalidate on replace, and honor LoRA."""
+def test_packed_weight_caches_prepack_reload_and_replace():
+    """Check SM90 prepacking, address reuse on reload and invalidation on
+    replacement."""
     from lmdeploy.pytorch.models.qwen4 import Qwen4GatedDeltaNet, Qwen4SparseMoeBlock
     from lmdeploy.pytorch.models.qwen4_hc import Qwen4GatedResidual
 
@@ -851,17 +841,6 @@ def test_packed_weight_caches_prepack_reload_replace_and_lora():
             hc.input_mix_weight_down.weight.clone().mul_(0.5), requires_grad=False)
         m2, _ = hc.mix(x_hc)
         torch.testing.assert_close(m2, m0, rtol=1e-3, atol=1e-3)
-        # LoRA adapter attached on HC linear bypasses raw-weight packed path and invokes BaseLinear._forward_lora.
-        lora_calls = []
-
-        class _AddHalfAdapter(torch.nn.Module):
-            def forward(self, x, out):
-                lora_calls.append(1)
-                return out + 0.5
-
-        hc.input_mix_weight_down.lora_adapters['dummy'] = _AddHalfAdapter()
-        m_lora, _ = hc.mix(x_hc)
-        assert lora_calls == [1] and not torch.equal(m_lora, m2)
 
         # 2. QSAAttention (2048 -> Q/K/V/idx; requires FlashInfer >= 0.7.6 qsa_sparse_paged_attention)
         if _has_flashinfer_qsa():
@@ -907,7 +886,7 @@ def test_packed_weight_caches_prepack_reload_replace_and_lora():
         torch.testing.assert_close(gdn.gated_delta.impl._packed_qkvzba[:qkv_before.size(0)], qkv_before * 2.0)
         gdn.release_resources()
 
-        # 4. SharedMoECombine (FP8 pre-packed + LoRA bypass; requires Triton >= 3.7.0 SM90 router)
+        # 4. SharedMoECombine (FP8 pre-packed; requires Triton >= 3.7.0 SM90 router)
         from lmdeploy.pytorch.backends.cuda.moe.router import _sm90_router
 
         has_sm90_router = _sm90_router(torch.device('cuda')) is not None
@@ -937,9 +916,6 @@ def test_packed_weight_caches_prepack_reload_replace_and_lora():
             torch.testing.assert_close(moe.shared_combine.impl._packed_gate_shared[:256], g_before * 2.0)
         else:
             assert moe.shared_combine.impl._packed_gate_shared is None
-        # LoRA adapter attached on shared_expert_gate causes _plain_weight -> None so packed path is bypassed.
-        moe.shared_expert_gate.lora_adapters['dummy'] = torch.nn.Identity()
-        assert moe._combine_kwargs()['shared_gate_weight'] is None
         moe.release_resources()
 
         # 5. Full 2-layer SM90-geometry model: empty_init pre-packs immediately, reset_cudagraph preserves buffers,
@@ -959,8 +935,6 @@ def test_packed_weight_caches_prepack_reload_replace_and_lora():
                 ple_layer_ids=[],
             ).items():
                 setattr(sm90_cfg.text_config, k, v)
-            from lmdeploy.pytorch.models.qwen4 import Qwen4MoeForConditionalGeneration
-
             sm90_mc = AutoModelConfigBuilder.build(sm90_cfg, device_type='cuda')
             sm90_mc.dtype = torch.bfloat16
             sm90_bctx = BuildModelContext(
@@ -1103,14 +1077,12 @@ def test_update_params_refreshes_graphs_and_non_cuda_rejects_indexed_gdn(monkeyp
 
 
 @torch.inference_mode()
-def test_ue8m0_fallback_and_linear_scoping_and_lora_reload(monkeypatch):
-    """Verify P1-3 UE8M0 fallback, P2-1 LoRA base reload/naming, and P2-2
-    LinearBuildSpec small_m_fastpath scoping."""
+def test_ue8m0_fallback_and_linear_scoping(monkeypatch):
+    """Verify UE8M0 fallback and the scope of the Qwen4 linear fast path."""
     from lmdeploy.pytorch.backends.cuda.linear import CudaLinearImpl
     from lmdeploy.pytorch.backends.cuda.moe import blocked_fp8 as cuda_fp8_mod
     from lmdeploy.pytorch.backends.default.linear import DefaultLinearImpl
     from lmdeploy.pytorch.backends.linear import LinearBuildSpec
-    from lmdeploy.pytorch.nn.linear import LoRA
 
     # 1. P2-2: Non-Qwen4 LinearBuildSpec (small_m_fastpath=False) and deterministic mode stay on DefaultLinearImpl.
     assert type(CudaOpsBackend.build_op(LinearBuildSpec(2048, 248320, False, torch.bfloat16))) is DefaultLinearImpl
@@ -1174,121 +1146,9 @@ def test_ue8m0_fallback_and_linear_scoping_and_lora_reload(monkeypatch):
     ds_cuda.forward(x, tw, tids, w1, s1, w2, s2)
     assert seen_quant_calls == [('stage1', 'ue8m0', None), ('stage2', None, None)]
 
-    # 3. P2-1: Attaching real LoRA adapters + language_model LoRA keys + real
-    #    base checkpoint reload via m.load_weights(...) succeeds, including a
-    #    missing-shard negative case and verifying LoRA weights stay intact.
-    cfg = _tiny_qwen4_config(fp8=False)
-    mc = AutoModelConfigBuilder.build(cfg, device_type='cuda')
-    mc.dtype = torch.bfloat16
-    bctx = BuildModelContext(language_model_only=True, state_cache_is_indexed=mc.state_cache_is_indexed)
-    with monkeypatch.context() as mp:
-        mp.setattr('lmdeploy.pytorch.backends.selector._get_backend', lambda: DefaultOpsBackend)
-        m = build_patched_model(mc, device='cpu', build_model_ctx=bctx)
-
-    def _build_tiny_checkpoint(model, fill_val: float) -> list[tuple[str, torch.Tensor]]:
-        items: list[tuple[str, torch.Tensor]] = []
-        params = dict(model.named_parameters())
-        for ckpt_key, target in model._weight_targets().items():
-            param = params[target.parameter]
-            shape = param.shape
-            if target.shard_id in ('a', 'b') or target.shard_id in (0, 1):
-                shape = (shape[0] // 2, *shape[1:])
-            elif target.expert_id is not None:
-                shape = shape[1:]
-                if target.shard_id in ('gate', 'up'):
-                    shape = (shape[0] // 2, *shape[1:])
-            tensor = torch.full(shape, fill_val, dtype=param.dtype)
-            if ckpt_key.startswith('model.'):
-                ckpt_key = 'model.language_model.' + ckpt_key.removeprefix('model.')
-            items.append((ckpt_key, tensor))
-        for layer_idx, layer in enumerate(model.model.layers):
-            if layer.ple is None:
-                continue
-            ple = layer.ple
-            ple_prefix = f'model.language_model.layers.{layer_idx}.ple.'
-            for pname, param in ple.named_parameters():
-                if '.lora_adapters.' in pname or pname == 'ple_embedding.ngram_embedding.weight':
-                    continue
-                items.append((ple_prefix + pname, torch.full_like(param, fill_val)))
-            for bname, buf in ple.named_buffers():
-                if bname == 'ple_embedding.ngram_heads_vocab_sizes':
-                    # Use valid positive sizes summing within the table row count.
-                    head_rows = ple._table_rows // buf.numel()
-                    items.append((ple_prefix + bname, torch.full_like(buf, head_rows)))
-                elif bname == 'ple_embedding.ngram_heads_offsets':
-                    head_rows = ple._table_rows // buf.numel()
-                    items.append((ple_prefix + bname,
-                                  torch.arange(buf.numel(), dtype=buf.dtype) * head_rows))
-                else:
-                    items.append((ple_prefix + bname, buf.clone()))
-            emb_w = ple.ple_embedding.ngram_embedding.weight
-            for shard_idx in range(ple.num_shards):
-                shard = torch.full((ple._shard_rows, emb_w.shape[1]), fill_val, dtype=emb_w.dtype)
-                items.append((f'{ple_prefix}ple_embedding.ngram_embedding.shard_{shard_idx}.weight', shard))
-        return items
-
-    # Round 1: full base checkpoint load through m.load_weights(...).
-    m.load_weights(_build_tiny_checkpoint(m, 0.05))
-    process_weights_after_loading(m)
-    torch.testing.assert_close(
-        m.model.layers[1].self_attn.q_proj.weight,
-        torch.full_like(m.model.layers[1].self_attn.q_proj.weight, 0.05),
-    )
-
-    # Attach real LoRA adapters on both attention and PLE projections.
-    target_lin = m.model.layers[1].self_attn.q_proj
-    lora = LoRA(
-        target_lin.in_features, target_lin.out_features,
-        ranks=torch.tensor([0, 4]), scalings=torch.tensor([1.0, 2.0]),
-        lora_a=torch.zeros((4, target_lin.in_features), dtype=torch.bfloat16),
-        lora_b=torch.zeros((4, target_lin.out_features), dtype=torch.bfloat16),
-        base_slice=slice(0, target_lin.out_features), ctx_mgr=m.ctx_mgr, colwise=True, is_tp=False,
-    )
-    target_lin.lora_adapters['q_proj'] = lora
-    ple_lin = m.model.layers[0].ple.key_proj
-    ple_lora = LoRA(
-        ple_lin.in_features, ple_lin.out_features,
-        ranks=torch.tensor([0, 4]), scalings=torch.tensor([1.0, 2.0]),
-        lora_a=torch.zeros((4, ple_lin.in_features), dtype=torch.bfloat16),
-        lora_b=torch.zeros((4, ple_lin.out_features), dtype=torch.bfloat16),
-        base_slice=slice(0, ple_lin.out_features), ctx_mgr=m.ctx_mgr, colwise=True, is_tp=False,
-    )
-    ple_lin.lora_adapters['key_proj'] = ple_lora
-
-    a_val = torch.ones((4, target_lin.in_features), dtype=torch.bfloat16)
-    b_val = torch.full((target_lin.out_features, 4), 2.0, dtype=torch.bfloat16)
-    ple_a_val = torch.full((4, ple_lin.in_features), 3.0, dtype=torch.bfloat16)
-    ple_b_val = torch.full((ple_lin.out_features, 4), 4.0, dtype=torch.bfloat16)
-    m.load_lora_weights([
-        ('base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_A.weight', a_val),
-        ('model.language_model.layers.1.self_attn.q_proj.lora_B.weight', b_val),
-        ('base_model.model.language_model.layers.0.ple.key_proj.lora_A.weight', ple_a_val),
-        ('base_model.model.language_model.layers.0.ple.key_proj.lora_B.weight', ple_b_val),
-    ], adapter_id=1)
-    torch.testing.assert_close(lora.lora_A, a_val)
-    torch.testing.assert_close(lora.lora_B, b_val.t())
-    torch.testing.assert_close(ple_lora.lora_A, ple_a_val)
-    torch.testing.assert_close(ple_lora.lora_B, ple_b_val.t())
-
-    # Round 2: reload a distinct base checkpoint with LoRA attached.
-    assert not any('.lora_adapters.' in k for k in m._weight_targets())
-    round2 = _build_tiny_checkpoint(m, 0.125)
-    omitted = [item for item in round2 if item[0].endswith('ngram_embedding.shard_1.weight')]
-    assert len(omitted) == 1
-    m.load_weights([item for item in round2 if item[0] != omitted[0][0]])
-    with pytest.raises(ValueError, match='Missing Qwen4 PLE weights'):
-        process_weights_after_loading(m)
-    m.load_weights(omitted)
-    process_weights_after_loading(m)
-    # Base parameters updated to 0.125 while LoRA tensors stayed intact.
-    torch.testing.assert_close(target_lin.weight, torch.full_like(target_lin.weight, 0.125))
-    torch.testing.assert_close(ple_lin.weight, torch.full_like(ple_lin.weight, 0.125))
-    emb_w = m.model.layers[0].ple.ple_embedding.ngram_embedding.weight
-    torch.testing.assert_close(emb_w, torch.full_like(emb_w, 0.125))
-    torch.testing.assert_close(lora.lora_A, a_val)
-    torch.testing.assert_close(lora.lora_B, b_val.t())
-    torch.testing.assert_close(ple_lora.lora_A, ple_a_val)
-    torch.testing.assert_close(ple_lora.lora_B, ple_b_val.t())
+    model = object.__new__(Qwen4MoeForConditionalGeneration)
+    with pytest.raises(NotImplementedError, match='Qwen4 does not support LoRA adapters'):
+        model.load_lora_weights([], adapter_id=1)
 
 
 @torch.inference_mode()

@@ -157,15 +157,11 @@ class CudaGatedResidualImpl(DefaultGatedResidualImpl):
         *,
         normalized: torch.Tensor | None = None,
         medium_small_m: bool = False,
-        down_fn=None,
-        up_fn=None,
-        inject_fn=None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Return a normalized block input and optional per-stream injection
         logits."""
-        if (down_fn is not None or up_fn is not None or inject_fn is not None
-                or not (_use_triton(hyper_input) and hyper_input.size(-1) == hc_norm_weight.numel()
-                        and hc_norm_weight.device == hyper_input.device and hc_norm_weight.is_contiguous())):
+        if not (_use_triton(hyper_input) and hyper_input.size(-1) == hc_norm_weight.numel()
+                and hc_norm_weight.device == hyper_input.device and hc_norm_weight.is_contiguous()):
             return super().mix(
                 hyper_input,
                 hc_norm_weight,
@@ -174,9 +170,6 @@ class CudaGatedResidualImpl(DefaultGatedResidualImpl):
                 inject_weight,
                 normalized=normalized,
                 medium_small_m=medium_small_m,
-                down_fn=down_fn,
-                up_fn=up_fn,
-                inject_fn=inject_fn,
             )
 
         from lmdeploy.pytorch.kernels.cuda.qwen4_hc import (
@@ -258,18 +251,13 @@ class CudaGatedResidualImpl(DefaultGatedResidualImpl):
         if (self.use_combine and injection is not None
                 and next_norm_weight is not None and next_tiled_norm is True
                 and (self.hc_count, self.hidden_size) == (4, 2048)
-                and next_norm_weight.shape == (8192, )
                 and not torch.is_grad_enabled() and _is_sm90(hyper_input.device)):
-            short = hyper_input.ndim == 3 and hyper_input.size(0) == 1 and 0 < hyper_input.size(1) <= 64
-            # The projection can leave padding between its four logits; the
-            # SM90 combine_norm kernels accept any unit-inner-stride injection view.
-            if short or injection.stride(-1) == 1:
-                from lmdeploy.pytorch.kernels.cuda.qwen4_hc import _try_hc_combine_norm_sm90
+            from lmdeploy.pytorch.kernels.cuda.qwen4_hc import _try_hc_combine_norm_sm90
 
-                fused = _try_hc_combine_norm_sm90(
-                    hyper_input, block_output, injection, next_norm_weight, next_eps)
-                if fused is not None:
-                    return fused
+            fused = _try_hc_combine_norm_sm90(
+                hyper_input, block_output, injection, next_norm_weight, next_eps)
+            if fused is not None:
+                return fused
         return self.combine(hyper_input, block_output, injection), None
 
     def combine_moe(
@@ -313,16 +301,13 @@ class CudaGatedResidualImpl(DefaultGatedResidualImpl):
         if (self.use_combine and injection is not None
                 and next_norm_weight is not None and next_tiled_norm is True
                 and (self.hc_count, self.hidden_size) == (4, 2048)
-                and next_norm_weight.shape == (8192, )
                 and not torch.is_grad_enabled() and _is_sm90(hyper_input.device)):
-            short = hyper_input.ndim == 3 and hyper_input.size(0) == 1 and 0 < hyper_input.size(1) <= 64
-            if short or injection.stride(-1) == 1:
-                from lmdeploy.pytorch.kernels.cuda.qwen4_hc import try_moe_hc_combine_norm_sm90
+            from lmdeploy.pytorch.kernels.cuda.qwen4_hc import try_moe_hc_combine_norm_sm90
 
-                fused = try_moe_hc_combine_norm_sm90(
-                    hyper_input, down, shared, gate, injection, next_norm_weight, next_eps)
-                if fused is not None:
-                    return fused
+            fused = try_moe_hc_combine_norm_sm90(
+                hyper_input, down, shared, gate, injection, next_norm_weight, next_eps)
+            if fused is not None:
+                return fused
         if down.is_cuda and torch.version.cuda is not None and shared.is_cuda and gate.is_cuda:
             from lmdeploy.pytorch.kernels.cuda.moe.blocked_fp8 import sum_and_shared_moe_combine
 

@@ -211,14 +211,9 @@ class CudaSharedMoECombineImpl(DefaultSharedMoECombineImpl):
     def combine_routes(self, down: torch.Tensor, shared: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         """Reduce unreduced BF16 route outputs and combine with gated shared
         output in FP32."""
-        if (down.is_cuda and down.ndim == 3
-                and down.device == shared.device == gate.device
-                and shared.shape == (down.shape[0], down.shape[2])
-                and gate.shape == (down.shape[0], 1)
-                and down.shape[1] > 0 and down.shape[2] > 0
-                and down.dtype in (torch.bfloat16, torch.float16, torch.float32)
-                and shared.dtype in (torch.bfloat16, torch.float16, torch.float32)
-                and gate.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        if (down.ndim == 3 and shared.shape == (down.size(0), down.size(2)) and gate.shape == (down.size(0), 1)
+                and down.numel() > 0 and down.dtype == shared.dtype == gate.dtype == torch.bfloat16
+                and down.device == shared.device == gate.device and down.is_cuda
                 and down.is_contiguous() and shared.is_contiguous() and gate.stride(-1) == 1
                 and not torch.is_grad_enabled()):
             from lmdeploy.pytorch.kernels.cuda.moe.blocked_fp8 import sum_and_shared_moe_combine
@@ -305,8 +300,7 @@ class CudaSharedMoECombineImpl(DefaultSharedMoECombineImpl):
                 side_stream.wait_event(start_ev)
                 shared_act.record_stream(side_stream)
                 with torch.cuda.stream(side_stream):
-                    shared = (small_m_bf16_linear(shared_act, shared_down_weight)
-                              if shared_down_weight is not None and shared_act.size(0) <= 32 else None)
+                    shared = small_m_bf16_linear(shared_act, shared_down_weight) if rows <= 32 else None
                     if shared is None:
                         shared = down_fallback(shared_act)
                 shared.record_stream(main_stream)
@@ -336,8 +330,7 @@ class CudaSharedMoECombineImpl(DefaultSharedMoECombineImpl):
                     down_scale,
                     prequantized_a1=prequantized_a1,
                 )
-                shared = (small_m_bf16_linear(shared_act, shared_down_weight)
-                          if shared_down_weight is not None and shared_act.size(0) <= 64 else None)
+                shared = small_m_bf16_linear(shared_act, shared_down_weight)
                 if shared is None:
                     shared = down_fallback(shared_act)
             return down, shared, gate

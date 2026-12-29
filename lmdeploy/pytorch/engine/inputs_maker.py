@@ -218,7 +218,6 @@ class LongContextChunker:
         self.seq = seq
         self.next_step = seq.num_history_ids
         self.paging_epoch = getattr(seq, '_paging_epoch', 0)
-        self.expected_history = seq.num_history_ids
 
         input_mm = seq.get_input_multimodals()
         # Only remaining multimodals are emitted by next_chunk_size().
@@ -255,16 +254,12 @@ class LongContextChunker:
         self.multimodals: MultiModalInputs = defaultdict(list)
         self.next_step: int = 0
         self.paging_epoch: int | None = None
-        self.expected_history: int | None = None
         self.max_prefill_num: int = self.max_prefill_token_num
         self.has_multimodal = False
 
     def _is_seq_stale(self) -> bool:
-        if self.seq is None:
-            return False
-        if self.paging_epoch is not None and getattr(self.seq, '_paging_epoch', 0) != self.paging_epoch:
-            return True
-        return self.expected_history is not None and self.seq.num_history_ids != self.expected_history
+        return self.paging_epoch is not None and (
+            getattr(self.seq, '_paging_epoch', 0) != self.paging_epoch or self.seq.num_history_ids != self.next_step)
 
     def update_step(self, inputs: ModelInputs):
         """Step chunker."""
@@ -280,8 +275,6 @@ class LongContextChunker:
         chunk_size = inputs.max_q_seqlen
         self.next_step += chunk_size
         self.seq.set_step(self.next_step)
-        if self.expected_history is not None:
-            self.expected_history = self.next_step
 
         # remove used multimodals
         for mms in self.multimodals.values():

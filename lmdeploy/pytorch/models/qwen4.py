@@ -73,11 +73,8 @@ class Qwen4GatedDeltaNet(Qwen3_5GatedDeltaNet):
         return x, z, b, a
 
     def _plain_weight(self, mod: nn.Module) -> torch.Tensor | None:
-        if (getattr(mod, 'bias', None) is None
-                and getattr(mod, 'tp', 1) == 1
-                and not getattr(mod, 'lora_adapters', None)
-                and hasattr(mod, 'weight')):
-            return mod.weight
+        if getattr(mod, 'bias', None) is None and getattr(mod, 'tp', 1) == 1:
+            return getattr(mod, 'weight', None)
         return None
 
     def forward(self, hidden_states, past_key_value, meta, *, is_chunk=False):
@@ -236,11 +233,7 @@ class Qwen4SparseMoeBlock(Qwen3_5MoeSparseMoeBlock):
 
     @staticmethod
     def _plain_weight(mod: nn.Module) -> torch.Tensor | None:
-        if (getattr(mod, 'bias', None) is None
-                and not getattr(mod, 'lora_adapters', None)
-                and hasattr(mod, 'weight')):
-            return mod.weight
-        return None
+        return getattr(mod, 'weight', None) if getattr(mod, 'bias', None) is None else None
 
     @torch.no_grad()
     def process_weights_after_loading(self):
@@ -530,11 +523,6 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         if self.lm_head.weight.is_cuda:
             self._prepack_backend_weights()
 
-    packed_modules_mapping = {
-        'gate_up_proj': ['gate_proj', 'up_proj'],
-        'in_proj_ba': ['in_proj_b', 'in_proj_a'],
-    }
-
     def _prepack_backend_weights(self):
         """Pre-allocate or refresh SM90 packed buffers (including
         empty_init=True before KV sizing)."""
@@ -557,23 +545,8 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         self.model.hyper_connection_mixer.release_resources()
 
     def load_lora_weights(self, weights: Iterable[tuple[str, torch.Tensor]], adapter_id: int):
-        """Normalize Qwen4 language_model LoRA keys and refresh packed raw-
-        weight caches."""
-        from lmdeploy.pytorch.adapter.adapter import load_lora_weights as _load_lora_weights
-
-        def _normalize(items):
-            for name, tensor in items:
-                if name.startswith('base_model.model.model.language_model.'):
-                    name = 'base_model.model.model.' + name.removeprefix('base_model.model.model.language_model.')
-                elif name.startswith('base_model.model.language_model.'):
-                    name = 'base_model.model.model.' + name.removeprefix('base_model.model.language_model.')
-                elif name.startswith('model.language_model.'):
-                    name = 'base_model.model.model.' + name.removeprefix('model.language_model.')
-                yield name, tensor
-
-        _load_lora_weights(self, _normalize(weights), adapter_id=adapter_id)
-        if self.lm_head.weight.is_cuda:
-            self._prepack_backend_weights()
+        """Reject LoRA loading until Qwen4 explicitly supports adapters."""
+        raise NotImplementedError('Qwen4 does not support LoRA adapters.')
 
     def _apply(self, *args, **kwargs):
         was_cuda = self.lm_head.weight.is_cuda
@@ -840,7 +813,7 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
         checkpoint stream."""
         targets = {}
         for name, _ in self.named_parameters():
-            if '.ple.' in name or '.lora_adapters.' in name:
+            if '.ple.' in name:
                 continue
             if '.mlp.experts.' in name:
                 prefix, kind = name.split('.mlp.experts.', 1)

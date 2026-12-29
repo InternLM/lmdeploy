@@ -298,7 +298,7 @@ class CudaQSAAttentionImpl(QSAAttentionImpl):
 
     def _get_packed_qkv_idx(self, q_proj, k_proj, v_proj, indexer_qk_proj) -> torch.Tensor | None:
         projs = (q_proj, k_proj, v_proj, indexer_qk_proj)
-        if any(getattr(m, 'bias', None) is not None or getattr(m, 'lora_adapters', None) for m in projs):
+        if any(getattr(m, 'bias', None) is not None for m in projs):
             return None
         q_w, k_w, v_w, idx_w = q_proj.weight, k_proj.weight, v_proj.weight, indexer_qk_proj.weight
         if not self._can_pack_weights(q_w, k_w, v_w, idx_w):
