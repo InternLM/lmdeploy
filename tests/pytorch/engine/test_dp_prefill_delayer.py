@@ -675,3 +675,55 @@ def test_has_prefillable_work_recognizes_non_empty_mixed_chunks(make_maker):
 
     maker.mixed_chunks = [object()]
     assert maker._has_prefillable_work() is True
+
+
+@pytest.mark.parametrize('budget', [0, 16])
+def test_mixed_chunks_advances_deferred_rounds_and_triggers_must_prefill(make_maker, budget):
+    max_delay_passes = 6
+    workers = _workers(dp=2)
+    makers = [
+        make_maker(
+            dp=2,
+            enable_prefill_delayer=True,
+            prefill_delayer_max_delay_passes=max_delay_passes,
+            interleaved_prefill_tokens=budget,
+        ) for _ in range(2)
+    ]
+    for maker in makers:
+        _start_decode(maker)
+        maker.observe_dp_round(0, target_round=0)
+
+    rank0, rank1 = makers
+    assert not rank0.scheduler.has_waiting()
+    assert not rank0.has_pending_long_context_chunk()
+    rank0.mixed_chunks = [object()]
+
+    for i in range(max_delay_passes):
+        assert rank0._deferred_prefill_rounds == i
+        assert rank0._delayer_should_hold()
+        payload0 = _submit(rank0)
+        payload1 = _submit(rank1)
+        assert payload0['inputs'] is None and payload0['delta'] is not None
+        assert payload1['inputs'] is None and payload1['delta'] is not None
+        assert payload0['dp_has_waiting_prefill'] is True
+        assert payload0['dp_must_prefill'] is (i >= max_delay_passes - 2)
+        assert payload1['dp_has_waiting_prefill'] is False
+        assert payload1['dp_must_prefill'] is False
+        assert rank0._deferred_prefill_rounds == i + 1
+        assert rank1._deferred_prefill_rounds == 0
+        out = _group_step(workers, [payload0, payload1])
+        assert out.dp_schedule_round == i + 1
+        assert out.dp_prefill_target_round == (max_delay_passes + 1 if i >= max_delay_passes - 2 else 0)
+        for maker in makers:
+            maker.observe_dp_round(out.dp_schedule_round, target_round=out.dp_prefill_target_round)
+
+    assert rank0._next_dp_round == max_delay_passes + 1
+    assert rank0._delayer_should_release()
+    assert not rank0.protect_decode_turn()
+    assert rank0.do_prefill()
+
+    rank0.mixed_chunks = []
+    after_clear = _submit(rank0)
+    assert after_clear['dp_has_waiting_prefill'] is False
+    assert after_clear['dp_must_prefill'] is False
+    assert rank0._deferred_prefill_rounds == 0

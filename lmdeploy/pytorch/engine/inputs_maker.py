@@ -1901,13 +1901,19 @@ class InputsMakerAsync:
             forward_inputs = dict(forward_inputs, prefill_trace=trace_batch)
         return forward_inputs, next_running
 
+    def _has_deferred_prefill_work(self) -> bool:
+        if self._prefill_delayer_active():
+            return self._has_prefillable_work()
+        chunker = getattr(self, 'long_context_chunker', None)
+        return (self.scheduler.has_waiting() or (chunker is not None and chunker.enabled())
+                or bool(getattr(self, 'mixed_chunks', None)))
+
     def _record_dp_alignment_dispatch(self, inputs: ModelInputs | None) -> bool:
         """Advance the local estimate only for accepted, nonempty forwards."""
         if self._last_forward_kind is None or (inputs is not None and inputs.is_dummy):
             self._next_dp_round = None
             return False
-        if (self._last_forward_kind == 'decode' and self._dp_alignment_enabled()
-                and (self.scheduler.has_waiting() or self.long_context_chunker.enabled())):
+        if self._last_forward_kind == 'decode' and self._dp_alignment_enabled() and self._has_deferred_prefill_work():
             self._deferred_prefill_rounds += 1
         else:
             self._deferred_prefill_rounds = 0
