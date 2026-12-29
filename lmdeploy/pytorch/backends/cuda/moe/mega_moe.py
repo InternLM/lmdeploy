@@ -17,6 +17,8 @@ from lmdeploy.pytorch.kernels.cuda.moe.ep_fp8 import project_gate_up
 from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
 from lmdeploy.utils import get_logger
 
+from .ep_utils import gather_outputs_by_attn_tp, split_inputs_by_attn_tp
+
 if TYPE_CHECKING:
     from lmdeploy.pytorch.model_inputs import BuildModelContext
     from lmdeploy.pytorch.nn.moe.blocked_fp8 import FusedMoEBlockedF8
@@ -196,7 +198,11 @@ class Sm90MegaMoE:
             ctx = get_step_ctx_manager().current_context()
             if ctx.dp_meta is not None and ctx.dp_meta.dp_token_counts:
                 counts = ctx.dp_meta.dp_token_counts
-                return triton.cdiv(sum(counts), len(counts))
+                attn_tp = get_dist_manager().current_context().dist_config.attn_tp
+                # DP metadata describes the rows before the attention-TP split.
+                # Tiny inputs remain replicated, matching split_inputs_by_attn_tp.
+                total = sum(n * attn_tp if n < attn_tp else n for n in counts)
+                return triton.cdiv(total, len(counts) * attn_tp)
         return self.capacity
 
     def prepare_shared_weights(self, shared_expert, previous=None):
@@ -215,6 +221,11 @@ class Sm90MegaMoE:
     def __call__(self, hidden, topk_weights, topk_ids, weights, shared_weights):
         if shared_weights is None:
             raise ValueError('DeepGEMM shared-expert fusion requires packed shared weights.')
+        # Attention TP peers own the same input rows. Match the ordinary EP
+        # path: mask in the original token coordinates, partition rows, and
+        # restore the complete output on each peer without summing it again.
+        hidden, topk_weights, topk_ids, split_size = split_inputs_by_attn_tp(
+            hidden, topk_weights, topk_ids, mask_padding=True)
         rows = hidden.shape[0]
         if rows > self.capacity:
             raise ValueError(f'MegaMoE got {rows} rows with capacity {self.capacity}.')
@@ -226,7 +237,8 @@ class Sm90MegaMoE:
         shared_l1, shared_l2 = shared_weights
         self._launch(result, *weights, self.workspace, activation_clamp=self.swiglu_limit,
                      shared_l1_weights=shared_l1, shared_l2_weights=shared_l2, num_tokens_for_block_m=token_hint)
-        return result if rows else result[:0]
+        output = result if rows else result[:0]
+        return gather_outputs_by_attn_tp(output, split_size)
 
 
 def build_sm90_mega_moe(config, dtype: torch.dtype, device: torch.device, build_ctx: BuildModelContext) -> Sm90MegaMoE:

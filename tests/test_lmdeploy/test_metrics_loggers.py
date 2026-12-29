@@ -196,3 +196,68 @@ def test_evicted_blocks_counter_increments_by_delta():
         stats = SchedulerStats(num_evicted_blocks=cumulative)
         logger.record_schedule(stats)
         assert _get_sample_value('lmdeploy:evicted_blocks_total', labels) == cumulative
+
+
+def test_variable_draft_lengths_only_count_verified_positions():
+    import math
+    from types import SimpleNamespace
+
+    logger = LoggingStatLogger()
+    prometheus = PrometheusStatLogger('dynamic-width', max_model_len=16, dp_rank=0)
+    labels = {'model_name': 'dynamic-width', 'engine': '0'}
+
+    def rate(pos):
+        return _get_sample_value('lmdeploy:spec_decode_per_position_accept_rate',
+                                 labels | {'position': str(pos)})
+
+    for k in (1, 3):
+        stats = SpeculativeDecodingStats(num_spec_tokens=4)
+        info = dict(num_draft_tokens=k, num_accepted_tokens=k)
+        stats.update_from_output(SimpleNamespace(req_metrics=SimpleNamespace(spec_info=info)))
+        logger.record_specdecode(stats)
+        prometheus.record_specdecode(stats)
+    assert 'Per-position acceptance rate: 1.000, 1.000, 1.000, nan' in logger.get_spec_msg()
+    assert [rate(i) for i in range(3)] == [1., 1., 1.]
+    assert math.isnan(rate(3))
+    for pos, verified in enumerate([2, 1, 1, 0]):
+        assert _get_sample_value('lmdeploy:spec_decode_num_draft_tokens_per_pos_total',
+                                 labels | {'position': str(pos)}) == verified
+    stats = SpeculativeDecodingStats(num_spec_tokens=4)
+    stats.update_per_draft(2, 1)
+    stats.update_per_draft(0, 0)
+    assert 'per_position_acceptance_rate=1.000, 0.000, nan, nan' in repr(stats)
+    assert 'mean_acceptance_length=1.50' in repr(stats)
+    logger.record_specdecode(stats)
+    prometheus.record_specdecode(stats)
+    assert 'Per-position acceptance rate: 1.000, 0.500, 1.000, nan' in logger.get_spec_msg()
+    assert [rate(i) for i in range(3)] == [1., .5, 1.]
+    assert math.isnan(rate(3))
+    assert _get_sample_value('lmdeploy:spec_decode_mean_accept_rate', labels) == pytest.approx(5 / 6)
+    assert _get_sample_value('lmdeploy:spec_decode_mean_accept_length', labels) == pytest.approx(1 + 5 / 4)
+    logger._reset(0)
+    logger.record_specdecode(stats)
+    assert 'Per-position acceptance rate: 1.000, 0.000, nan, nan' in logger.get_spec_msg()
+    assert 'Mean acceptance length: 1.50' in logger.get_spec_msg()
+
+
+def test_av_keeps_proposal_denominator_on_trimmed_and_anchor_only_steps():
+    from types import SimpleNamespace
+
+    stats = SpeculativeDecodingStats(num_spec_tokens=7)
+    logger = LoggingStatLogger()
+    prometheus = PrometheusStatLogger('av-prefix', max_model_len=16, dp_rank=0)
+    labels = {'model_name': 'av-prefix', 'engine': '0'}
+    for verified in (2, 0):
+        info = dict(num_draft_tokens=7, num_verified_tokens=verified, num_accepted_tokens=verified)
+        stats.update_from_output(SimpleNamespace(req_metrics=SimpleNamespace(spec_info=info)))
+    assert stats.num_drafts == 2 and stats.num_draft_tokens == 14
+    assert stats.num_draft_tokens_per_pos.tolist() == [1, 1, 0, 0, 0, 0, 0]
+    logger.record_specdecode(stats)
+    prometheus.record_specdecode(stats)
+    assert 'Draft acceptance rate: 14.29%' in logger.get_spec_msg()
+    assert 'Mean acceptance length: 2.00' in logger.get_spec_msg()
+    assert _get_sample_value('lmdeploy:spec_decode_num_draft_tokens_total', labels) == 14
+    assert _get_sample_value('lmdeploy:spec_decode_mean_accept_rate', labels) == pytest.approx(2 / 14)
+    for pos, count in enumerate([1, 1, 0, 0, 0, 0, 0]):
+        assert _get_sample_value('lmdeploy:spec_decode_num_draft_tokens_per_pos_total',
+                                 labels | {'position': str(pos)}) == count
