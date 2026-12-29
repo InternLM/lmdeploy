@@ -160,9 +160,17 @@ def test_dflash2_worker_plan_copies_rank_local_kv_and_state(tp, pages, cached):
         with pytest.raises(ValueError, match='attention TP'):
             runtime.p2p_connect('p', endpoints[:1] if tp == 2 else endpoints * 2)
         if tp > 1:
-            with pytest.raises(ValueError, match='rank mismatch'):
-                runtime.p2p_connect('p', endpoints[::-1])
-            runtime.backend.p2p_connect.assert_not_called()
+            # Reject a bad sibling even if our own endpoint matches.
+            for invalid in (endpoints[::-1], [endpoints[local]] * tp):
+                with pytest.raises(ValueError, match='rank mismatch'):
+                    runtime.p2p_connect('p', invalid)
+            for field, value, reason in [('tp_rank', None, 'rank'), ('cache_schema', 'other', 'schema'),
+                                         ('version', 1, 'version')]:
+                incompatible = [endpoint(i, src) for i in range(tp)]
+                setattr(incompatible[1 - local], field, value)
+                with pytest.raises(ValueError, match=reason):
+                    runtime.p2p_connect('p', incompatible)
+        runtime.backend.p2p_connect.assert_not_called()
         runtime.p2p_connect('p', endpoints)
         assert runtime.remote_endpoints['p'] is endpoints[local]
         result, = asyncio.run(runtime.migrate(batch))

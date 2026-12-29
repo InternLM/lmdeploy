@@ -59,6 +59,10 @@ def test_dflash2_pd_roles(monkeypatch, tmp_path, dp, tp, adaptive):
         schemas[role] = execution_schema(target, cache, tp, [], [], result)
         with pytest.raises(ValueError, match='Mooncake TE'):
             ConfigBuilder.build_specdecode_config('target', spec, engine, replace(cache, migration_backend=None), dist)
+        # Isolate PD admission from MegaMoE's own topology restrictions.
+        small = replace(engine, dp=dp // 2, dp_rank=0, ep=4, moe_backend='default')
+        with pytest.raises(ValueError, match='DFlash PD requires .*EP8'):
+            ConfigBuilder.build_specdecode_config('target', spec, small, cache, ConfigBuilder.build_dist_config(small))
 
     schema = schemas[EngineRole.Prefill]
     assert schema == schemas[EngineRole.Decode]

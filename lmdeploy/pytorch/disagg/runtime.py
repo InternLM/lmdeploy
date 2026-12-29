@@ -63,6 +63,12 @@ class PDWorkerRuntime:
         rank."""
         if len(endpoints) != self.attn_tp:
             raise ValueError('PD needs one remote endpoint per attention TP rank.')
+        # All workers see the same list. Reject a malformed group before any rank connects.
+        ranks = [ep.tp_rank for ep in endpoints]
+        if any(rank is not None for rank in ranks) and ranks != list(range(self.attn_tp)):
+            raise ValueError('PD attention TP rank mismatch.')
+        if len({(ep.version, ep.cache_schema) for ep in endpoints}) != 1:
+            raise ValueError('PD attention TP endpoints disagree on version or cache schema.')
         remote = endpoints[self.tp_rank]
         validate_pd_peer(self.local_endpoint, remote)
         self.backend.p2p_connect(remote_engine_id, remote)
