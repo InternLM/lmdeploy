@@ -25,8 +25,10 @@ class LinearWeights(nn.Module):
                  device: torch.device,
                  bias: bool = False,
                  expert_list: list[int] | None = None,
-                 expert_id_mapper: Callable[[int], int] | None = None):
+                 expert_id_mapper: Callable[[int], int] | None = None,
+                 logical_num_experts: int | None = None):
         super().__init__()
+        self.logical_num_experts = num_experts if logical_num_experts is None else logical_num_experts
         weight = torch.empty((num_experts, out_features, in_features), dtype=dtype, device=device)
         weight = torch.nn.Parameter(weight, requires_grad=False)
         self.register_parameter('weight', weight)
@@ -66,6 +68,11 @@ class LinearWeights(nn.Module):
         weight = torch.nn.Parameter(weight, requires_grad=False)
         weight.weight_loader = weight_loader
         self.register_parameter('weight', weight)
+
+    def weight_shards(self):
+        experts = self.expert_map if self.expert_list is not None else range(self.logical_num_experts)
+        shards = ('gate', 'up') if self.weight_type == 'gate_up' else ('down', )
+        return tuple((expert_id, shard_id) for expert_id in experts for shard_id in shards)
 
     def storage_expert_id(self, expert_id: int):
         """Map logical expert id to physical storage id."""
@@ -188,7 +195,8 @@ class FusedMoE(FusedMoEBase):
                                      device=device,
                                      bias=bias,
                                      expert_list=expert_list,
-                                     expert_id_mapper=expert_id_mapper)
+                                     expert_id_mapper=expert_id_mapper,
+                                     logical_num_experts=num_experts)
         self.down = LinearWeights(
             storage_num_experts,
             ffn_dim,
@@ -199,6 +207,7 @@ class FusedMoE(FusedMoEBase):
             bias=bias,
             expert_list=expert_list,
             expert_id_mapper=expert_id_mapper,
+            logical_num_experts=num_experts,
         )
 
         self.hidden_dim = hidden_dim

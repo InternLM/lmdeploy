@@ -1081,6 +1081,14 @@ class Qwen3_5ForConditionalGeneration(nn.Module, DeployModelMixinV1, PiecewiseCu
         bm_ctx = get_build_model_context()
         self.is_spec_decoding = bm_ctx.num_spec_tokens > 0
 
+    def weight_coverage_exclusions(self):
+        quant = self.ctx_mgr.build_ctx.quant_config
+        if type(self) is not Qwen3_5ForConditionalGeneration or (quant is not None and quant.quant_method is not None):
+            return None
+        if self.config.tie_word_embeddings and self.lm_head.weight is not self.get_input_embeddings().weight:
+            return (self.lm_head.weight, )
+        return ()
+
     def forward(
         self,
         input_ids: torch.Tensor,

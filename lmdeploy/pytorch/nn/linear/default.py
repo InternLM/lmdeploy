@@ -233,6 +233,9 @@ class MergedBaseLinear(BaseLinear):
             new_all_out_features.append(new_out_feat)
         return new_all_out_features
 
+    def weight_shards(self):
+        return tuple(self.out_names_map)
+
     def weight_loader(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor, shard_id: Any):
         """Weight loader."""
         world_size, rank = self.get_tp_world_rank()
