@@ -34,10 +34,6 @@ class Qwen4VisionModel(VisionModel):
                    input_prompt: str | list[int],
                    mm_processor_kwargs: dict[str, Any] | None = None):
         """Expand image pads and split batched patches by prompt span."""
-        if isinstance(input_prompt, list):
-            from lmdeploy.model import HFChatTemplate
-
-            messages = HFChatTemplate.reorder_qwen4_tool_messages(messages)
         items = self.collect_multimodal_items(messages)
         if not items or any(modality != Modality.IMAGE for modality, _, _ in items):
             raise ValueError('Qwen4 multimodal requests require image inputs.')

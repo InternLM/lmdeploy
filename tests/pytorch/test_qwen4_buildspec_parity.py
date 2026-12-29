@@ -1155,6 +1155,19 @@ def test_ue8m0_fallback_and_linear_scoping_and_lora_reload(monkeypatch):
     assert seen_quant_calls == [('stage1', 'ue8m0', 1e-10), ('stage2', 'ue8m0', 1e-10)]
     torch.testing.assert_close(out_cuda, out_ref, rtol=8e-2, atol=8e-2)
 
+    # 2b. P2-A: DeepSeek-V3.1/V3.2 (scale_fmt='ue8m0', act_scale_fmt=None) keeps stage-1 UE8M0 without
+    # Qwen4's 1e-10 floor and preserves standard dynamic FP8 stage-2 quantization (no precise_silu / UE8M0).
+    seen_quant_calls.clear()
+    ds_spec = FusedMoEBlockedF8BuildSpec(
+        top_k=2, num_experts=4, hidden_dim=256, renormalize=False, block_size=128,
+        ep_size=1, ep_group=None, output_dtype=torch.bfloat16, fp8_dtype=torch.float8_e4m3fn,
+        num_max_dispatch_tokens_per_rank=4, layer_idx=0, act_func=None, scale_fmt='ue8m0',
+        act_scale_fmt=None,
+    )
+    ds_cuda = CudaOpsBackend.build_op(ds_spec)
+    ds_cuda.forward(x, tw, tids, w1, s1, w2, s2)
+    assert seen_quant_calls == [('stage1', 'ue8m0', None), ('stage2', None, None)]
+
     # 3. P2-1: Attaching real LoRA adapter + language_model LoRA keys + full base checkpoint reload succeeds.
     cfg = _tiny_qwen4_config(fp8=False)
     mc = AutoModelConfigBuilder.build(cfg, device_type='cuda')

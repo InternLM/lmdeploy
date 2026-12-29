@@ -456,12 +456,12 @@ class TritonFusedMoEBlockedF8Impl(FusedMoEBlockedF8Impl):
             output = fused_moe_blocked_fp8_ue8m0(hidden_states, gate_up_weights, gate_up_scale, down_weights,
                                                  down_scale, topk_weights, topk_ids)
             return output.unflatten(0, input_size[:-1])
-        act_scale_fmt = self.act_scale_fmt if self.act_scale_fmt is not None else self.scale_fmt
-        ue8m0_min_scale = 1e-10 if act_scale_fmt == 'ue8m0' else None
+        input_scale_fmt = self.act_scale_fmt if self.act_scale_fmt is not None else self.scale_fmt
+        ue8m0_min_scale = 1e-10 if self.act_scale_fmt == 'ue8m0' else None
         input_quant, input_scale = quant_fp8(hidden_states,
                                              self.block_size,
                                              dtype=gate_up_weights.dtype,
-                                             scale_fmt=act_scale_fmt,
+                                             scale_fmt=input_scale_fmt,
                                              ue8m0_min_scale=ue8m0_min_scale)
         expert_offset = 0
         num_experts = None
@@ -486,7 +486,7 @@ class TritonFusedMoEBlockedF8Impl(FusedMoEBlockedF8Impl):
                                        act_func=act_func,
                                        output_scale=self.output_scale,
                                        fp32_acc=self.fp32_acc,
-                                       act_scale_fmt=act_scale_fmt,
+                                       act_scale_fmt=self.act_scale_fmt,
                                        ue8m0_min_scale=ue8m0_min_scale)
         output = output.unflatten(0, input_size[:-1])
         return output

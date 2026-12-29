@@ -488,7 +488,8 @@ class MultimodalProcessor:
                                                           media_io_kwargs,
                                                           allowed_media_domains=self.allowed_media_domains,
                                                           defer_image_decode=defer_image_decode)
-        if (chat_template_kwargs or {}).get('chat_template') is None:
+        if not (getattr(chat_template, 'uses_qwen4_encoder', False)
+                and chat_template_kwargs.get('chat_template') is not None):
             messages = chat_template.prepare_multimodal_messages(messages)
 
         if self.backend == 'turbomind':

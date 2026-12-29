@@ -396,3 +396,112 @@ def test_p1_4_qwen4_parallel_tool_results_align_images_and_no_triton_ar_strategy
     )
     res = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
+
+
+def test_p1_a_and_p1_b_multimodal_explicit_chat_template_ordering():
+    """Verify Qwen4 explicit Jinja override preserves input image order while non-Qwen4 keeps prepare_multimodal_messages."""
+    import asyncio
+    from lmdeploy.model import HFChatTemplate
+    from lmdeploy.serve.processors.multimodal import MultimodalProcessor
+    from lmdeploy.vl.model.qwen4 import Qwen4VisionModel
+
+    img_a, img_b = object(), object()
+    raw_msgs = [
+        {'role': 'user', 'content': 'run two tools'},
+        {
+            'role': 'assistant',
+            'content': '',
+            'tool_calls': [
+                {'id': 'call_A', 'type': 'function', 'function': {'name': 'tool_a'}},
+                {'id': 'call_B', 'type': 'function', 'function': {'name': 'tool_b'}},
+            ],
+        },
+        {'role': 'tool', 'tool_call_id': 'call_B', 'content': [{'type': 'image', 'data': img_b}]},
+        {'role': 'tool', 'tool_call_id': 'call_A', 'content': [{'type': 'image', 'data': img_a}]},
+    ]
+
+    async def _run_case(chat_template, chat_template_kwargs):
+        seen = {}
+        proc = MultimodalProcessor.__new__(MultimodalProcessor)
+        proc.chat_template = chat_template
+        proc.backend = 'pytorch'
+        proc.defer_image_decode = False
+        proc.allowed_media_domains = None
+        proc.tokenizer = None
+
+        async def _fake_parse(messages, *args, **kwargs):
+            return messages
+
+        proc.async_parse_multimodal_item = _fake_parse
+
+        class _FakeVLM:
+            def get_input_prompt(self, messages, **kwargs):
+                seen['prompt_order'] = [m['tool_call_id'] for m in messages[2:]]
+                return [101, 102, 103]
+
+        class _FakeEncoder:
+            _uses_new_preprocess = True
+            model = _FakeVLM()
+
+            async def preprocess(self, messages, input_prompt=None, **kwargs):
+                seen['preprocess_order'] = [m['tool_call_id'] for m in messages[2:]]
+                seen['images'] = [data for _, data, _ in Qwen4VisionModel.collect_multimodal_items(messages)]
+                return {'input_ids': input_prompt, 'multimodal': {}}
+
+        proc.vl_encoder = _FakeEncoder()
+        await proc._get_multimodal_prompt_input(
+            raw_msgs, do_preprocess=True, adapter_name='', chat_template_kwargs=chat_template_kwargs)
+        return seen
+
+    # 1. Qwen4 native encoder (no explicit template): reordered to A, B for both prompt and media.
+    q4_tpl = HFChatTemplate.__new__(HFChatTemplate)
+    q4_tpl.uses_qwen4_encoder = True
+    q4_tpl.is_glm5_next = False
+    native_seen = asyncio.run(_run_case(q4_tpl, None))
+    assert native_seen['prompt_order'] == ['call_A', 'call_B']
+    assert native_seen['preprocess_order'] == ['call_A', 'call_B']
+    assert native_seen['images'] == [img_a, img_b]
+
+    # 2. P1-A: Qwen4 with explicit Jinja template override: preserves input order B, A even when prompt is list[int].
+    jinja_seen = asyncio.run(_run_case(q4_tpl, {'chat_template': '{{ messages }}'}))
+    assert jinja_seen['prompt_order'] == ['call_B', 'call_A']
+    assert jinja_seen['preprocess_order'] == ['call_B', 'call_A']
+    assert jinja_seen['images'] == [img_b, img_a]
+
+    # Also verify Qwen4VisionModel.preprocess itself does not re-sort messages when input_prompt is list[int].
+    from lmdeploy.vl.model.base import MultimodalSpecialTokens
+    q4_vlm = Qwen4VisionModel.__new__(Qwen4VisionModel)
+    captured_images = []
+
+    class _DummyImageProc:
+        pass
+
+    class _DummyProcessor:
+        image_processor = _DummyImageProc()
+
+        def __call__(self, *, input_ids, images, images_kwargs, return_tensors):
+            captured_images.extend(images)
+            return {
+                'input_ids': torch.tensor([input_ids], dtype=torch.long),
+                'pixel_values': torch.zeros((8, 4), dtype=torch.float32),
+                'image_grid_thw': torch.tensor([[1, 2, 2], [1, 2, 2]], dtype=torch.long),
+            }
+
+    q4_vlm.processor = _DummyProcessor()
+    q4_vlm.mm_feature_dtype = torch.bfloat16
+    q4_vlm.mm_tokens = MultimodalSpecialTokens(image_token='<image>', image_token_id=99)
+    q4_vlm._postprocess_mm_output = lambda x, dtype: x.to(dtype)
+    q4_vlm.preprocess(raw_msgs, input_prompt=[99, 10, 99])
+    assert captured_images == [img_b, img_a]
+
+    # 3. P1-B: Non-Qwen4 model (e.g. GLM-5.3-Flash) with explicit chat_template override STILL runs prepare_multimodal_messages.
+    class _FakeGLMTemplate:
+        uses_qwen4_encoder = False
+
+        def prepare_multimodal_messages(self, messages):
+            return list(messages[:2]) + [messages[3], messages[2]]
+
+    glm_seen = asyncio.run(_run_case(_FakeGLMTemplate(), {'chat_template': '{{ glm_template }}'}))
+    assert glm_seen['prompt_order'] == ['call_A', 'call_B']
+    assert glm_seen['preprocess_order'] == ['call_A', 'call_B']
+    assert glm_seen['images'] == [img_a, img_b]
