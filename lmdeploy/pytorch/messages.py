@@ -1005,6 +1005,9 @@ class SchedulerSequence:
 
     def get_prefix_cache_max_candidate_step(self):
         """Get the exclusive raw prefix-reuse limit before safety rewinds."""
+        # Cached KV cannot supply logits or cross-entropy for skipped prompt tokens.
+        if self.return_logits or self.return_ce_loss:
+            return 0
         max_step = self.num_valid_ids - 1
         logprob_start = self.logprob_start_pos
         if logprob_start >= 0:
