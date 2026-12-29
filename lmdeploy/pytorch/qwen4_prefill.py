@@ -1,13 +1,14 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Dispatch and prefill checkpoint planning for Qwen4."""
 
-from functools import cache, reduce
+from functools import reduce
 from inspect import signature
 from itertools import accumulate
 from math import gcd
 
 import torch
 
+from .backends import get_backend
 from .model_inputs import get_step_ctx_manager
 
 LONG_PREFILL_TOKENS = range(1, 16385)
@@ -19,21 +20,16 @@ def qwen4_prefill_tokens(context=None):
     return LONG_PREFILL_TOKENS
 
 
-@cache
 def hopper_chunk_gdn():
-    try:
-        from flashinfer.gdn_prefill import chunk_gated_delta_rule
-    except (ImportError, OSError):
-        return None
-    required = {'initial_state', 'cu_seqlens', 'output_final_state', 'backend'}
-    if required <= signature(chunk_gated_delta_rule).parameters.keys():
-        return chunk_gated_delta_rule
-    return None
+    """Return truthy capability when the active backend supports native packed GDN prefill."""
+    return get_backend().supports_native_chunk_gdn() or None
 
 
-@cache
 def _supports_periodic_checkpoints():
+    """Check whether the active backend supports periodic interior GDN checkpoints."""
     scan = hopper_chunk_gdn()
+    if scan is True:
+        return get_backend().supports_gdn_periodic_checkpoints()
     if not callable(scan):
         return False
     required = {'state_checkpoints', 'checkpoint_cu_starts', 'checkpoint_every_n_tokens'}

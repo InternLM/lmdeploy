@@ -1,10 +1,12 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from collections.abc import Callable, Hashable
 from dataclasses import dataclass
-from functools import lru_cache, partial
+from functools import cache, lru_cache, partial
+from inspect import signature
 from typing import Any, ClassVar
 
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 
@@ -201,6 +203,37 @@ def has_fla():
         return False
 
 
+@cache
+def _sm90(device: torch.device) -> bool:
+    return (device.type == 'cuda' and torch.version.cuda is not None
+            and torch.cuda.get_device_capability(device) == (9, 0))
+
+
+@cache
+def hopper_chunk_gdn():
+    """Return FlashInfer's SM90 chunk gated-delta-rule entrypoint when available."""
+    try:
+        from flashinfer.gdn_prefill import chunk_gated_delta_rule
+    except (ImportError, OSError):
+        return None
+    if not callable(chunk_gated_delta_rule):
+        return None
+    required = {'initial_state', 'cu_seqlens', 'output_final_state', 'backend'}
+    if required <= signature(chunk_gated_delta_rule).parameters.keys():
+        return chunk_gated_delta_rule
+    return None
+
+
+@cache
+def supports_periodic_checkpoints() -> bool:
+    """Return whether FlashInfer's SM90 chunk scan supports periodic checkpoint exports."""
+    scan = hopper_chunk_gdn()
+    if not callable(scan):
+        return False
+    required = {'state_checkpoints', 'checkpoint_cu_starts', 'checkpoint_every_n_tokens'}
+    return required <= signature(scan).parameters.keys()
+
+
 @triton.jit
 def _state_select_kernel(
     state_ptr,
@@ -336,6 +369,9 @@ def _state_scatter(state, state_indices, spec_offsets, src):
 
 class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
 
+    hopper_chunk_gdn = staticmethod(hopper_chunk_gdn)
+    supports_periodic_checkpoints = staticmethod(supports_periodic_checkpoints)
+
     def __init__(self, indexed_state: bool = False):
         self.indexed_state = indexed_state
         # intracard_cp implement would force sync cuda stream
@@ -351,8 +387,255 @@ class CudaGatedDeltaRuleImpl(GatedDeltaRuleImpl):
         self.recurrent_func = fused_recurrent_gated_delta_rule
         self._piecewise_forward: Callable[..., torch.Tensor] | None = None
         self._piecewise_forward_mixer: Callable[..., torch.Tensor] | None = None
+        self._packed_qkvzba: torch.Tensor | None = None
+        self._packed_qkvzba_key: tuple | None = None
 
         register_step_metadata_impl(self)
+
+    def invalidate_packed_cache(self) -> None:
+        """Drop the cached packed QKVZBA projection buffer."""
+        self._packed_qkvzba = None
+        self._packed_qkvzba_key = None
+
+    def release_resources(self) -> None:
+        """Release cached buffers owned by this CUDA gated-delta implementation."""
+        self.invalidate_packed_cache()
+
+    def _get_packed_qkvzba(
+        self,
+        qkv_w: torch.Tensor,
+        z_w: torch.Tensor,
+        ba_w: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return a non-aliasing packed ``[qkv, z, ba]`` weight buffer rebuilt on device/version change."""
+        key = (
+            qkv_w.device,
+            qkv_w.data_ptr(),
+            z_w.data_ptr(),
+            ba_w.data_ptr(),
+            qkv_w.untyped_storage()._cdata,
+            z_w.untyped_storage()._cdata,
+            ba_w.untyped_storage()._cdata,
+            None if qkv_w.is_inference() else qkv_w._version,
+            None if z_w.is_inference() else z_w._version,
+            None if ba_w.is_inference() else ba_w._version,
+        )
+        if self._packed_qkvzba is not None and self._packed_qkvzba_key == key:
+            return self._packed_qkvzba
+        if torch.cuda.is_current_stream_capturing():
+            return None
+
+        qkv_rows = qkv_w.shape[0]
+        z_rows = z_w.shape[0]
+        total_rows = qkv_rows + z_rows + ba_w.shape[0]
+        with torch.no_grad():
+            buf = self._packed_qkvzba
+            if (buf is not None and buf.device == qkv_w.device
+                    and buf.dtype == qkv_w.dtype and buf.shape == (total_rows, qkv_w.shape[1])):
+                buf[:qkv_rows].copy_(qkv_w)
+                buf[qkv_rows:qkv_rows + z_rows].copy_(z_w)
+                buf[qkv_rows + z_rows:].copy_(ba_w)
+            else:
+                buf = torch.cat((qkv_w, z_w, ba_w), dim=0).contiguous()
+                self._packed_qkvzba = buf
+        self._packed_qkvzba_key = key
+        return buf
+
+    def forward_compact(
+        self,
+        hidden_states: torch.Tensor,
+        in_proj_qkv_w: torch.Tensor | None,
+        in_proj_z_w: torch.Tensor | None,
+        in_proj_ba_w: torch.Tensor | None,
+        conv_weight: torch.Tensor,
+        conv_bias: torch.Tensor | None,
+        conv_activation: str,
+        a_log: torch.Tensor,
+        a_log_exp: torch.Tensor | None,
+        dt_bias: torch.Tensor,
+        conv_state: torch.Tensor | GatedDeltaReplayState,
+        recurrent_state: torch.Tensor | GatedDeltaReplayState,
+        gated_delta_meta: GatedDeltaMeta,
+        *,
+        num_k_heads: int,
+        num_v_heads: int,
+        head_k_dim: int,
+        head_v_dim: int,
+        conv_kernel_size: int,
+        is_chunk: bool = False,
+        fallback_qkvzba_fn: Callable[
+            [torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        ] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Run SM90 compact-state projection, conv1d, and recurrence returning ``(core_out, z)``, or ``None``."""
+        if self._packed_qkvzba is not None and self._packed_qkvzba.device != hidden_states.device:
+            self.invalidate_packed_cache()
+        if (not _sm90(hidden_states.device) or hidden_states.dtype != torch.bfloat16 or torch.is_grad_enabled()
+                or hidden_states.ndim != 3 or hidden_states.shape[0] != 1
+                or (head_k_dim, head_v_dim, conv_kernel_size) != (128, 128, 4)):
+            return None
+        if self._piecewise_forward is not None:
+            from lmdeploy.pytorch.backends.cuda.graph_runner.piecewise import get_piecewise_graph_execution
+
+            if get_piecewise_graph_execution() is not None:
+                return None
+
+        from lmdeploy.pytorch.qwen4_prefill import qwen4_prefill_tokens
+
+        tokens = hidden_states.shape[1]
+        if not (0 < tokens <= 64 or tokens in qwen4_prefill_tokens()):
+            return None
+        if (not isinstance(gated_delta_meta, CudaCompactGatedDeltaMeta)
+                or isinstance(conv_state, GatedDeltaReplayState)
+                or isinstance(recurrent_state, GatedDeltaReplayState)):
+            return None
+        if (tokens > (64 if gated_delta_meta.is_decoding else 48)
+                and (gated_delta_meta.is_decoding or tokens not in qwen4_prefill_tokens()
+                     or (num_k_heads, num_v_heads) != (16, 32))):
+            return None
+
+        ids = gated_delta_meta.ssm_state_meta
+        prefill = gated_delta_meta.ssm_prefill_meta
+        if ids.runtime_is_auxiliary or ids.output_state_ids.shape[1] != 1:
+            return None
+
+        chunk_gdn = None
+        if not gated_delta_meta.is_decoding:
+            if is_chunk:
+                if (prefill.has_active_checkpoints or tokens % 64
+                        or prefill.cu_seqlens.numel() != 2 or conv_activation != 'silu'):
+                    return None
+            else:
+                if prefill.use_indexed_gdn:
+                    return None
+                chunk_gdn = self.hopper_chunk_gdn()
+                if chunk_gdn is None:
+                    return None
+
+        key_dim = num_k_heads * head_k_dim
+        value_dim = num_v_heads * head_v_dim
+        conv_dim = key_dim * 2 + value_dim
+        hidden_size = hidden_states.shape[-1]
+        taps = conv_weight[:, 0] if conv_weight.ndim == 3 else conv_weight
+        if (conv_bias is not None or taps.dtype != torch.bfloat16 or not taps.is_contiguous()
+                or taps.shape != (conv_dim, 4)
+                or conv_state.dtype != torch.bfloat16 or conv_state.shape[1:] != (conv_dim, 3)
+                or recurrent_state.dtype != torch.float32
+                or recurrent_state.shape[1:] != (num_v_heads, 128, 128)
+                or recurrent_state.stride()[1:] != (128 * 128, 128, 1)
+                or conv_state.shape[0] != recurrent_state.shape[0]
+                or not (taps.device == conv_state.device == recurrent_state.device == hidden_states.device)
+                or ids.input_state_ids.device != hidden_states.device):
+            return None
+
+        from lmdeploy.pytorch.kernels.cuda import qwen4_gated_delta as gdn
+        from lmdeploy.pytorch.kernels.cuda.qwen4_small_m_gemm import small_m_bf16_linear
+
+        qkv_rows = conv_dim
+        z_rows = value_dim
+        ba_rows = num_v_heads * 2
+        can_pack = (
+            in_proj_qkv_w is not None and in_proj_z_w is not None and in_proj_ba_w is not None
+            and in_proj_qkv_w.device == in_proj_z_w.device == in_proj_ba_w.device == hidden_states.device
+            and in_proj_qkv_w.dtype == in_proj_z_w.dtype == in_proj_ba_w.dtype == torch.bfloat16
+            and in_proj_qkv_w.shape == (qkv_rows, hidden_size)
+            and in_proj_z_w.shape == (z_rows, hidden_size)
+            and in_proj_ba_w.shape == (ba_rows, hidden_size)
+            and in_proj_qkv_w.is_contiguous() and in_proj_z_w.is_contiguous() and in_proj_ba_w.is_contiguous()
+        )
+        packed = self._get_packed_qkvzba(in_proj_qkv_w, in_proj_z_w, in_proj_ba_w) if can_pack else None
+        if packed is not None:
+            if gated_delta_meta.is_decoding and tokens <= 32 and (num_k_heads, num_v_heads) == (16, 32):
+                qkvzba = small_m_bf16_linear(hidden_states[0], packed)
+                if qkvzba is None:
+                    qkvzba = F.linear(hidden_states[0], packed)
+                x, z_flat, b, a = qkvzba.split((qkv_rows, z_rows, num_v_heads, num_v_heads), dim=-1)
+                z = z_flat.unsqueeze(0).unflatten(-1, (-1, head_v_dim))
+            else:
+                qkvz = F.linear(hidden_states[0], packed[:qkv_rows + z_rows])
+                x, z_flat = qkvz.split((qkv_rows, z_rows), dim=-1)
+                z = z_flat.unsqueeze(0).unflatten(-1, (-1, head_v_dim))
+                b, a = F.linear(hidden_states[0], in_proj_ba_w).split((num_v_heads, num_v_heads), dim=-1)
+        elif fallback_qkvzba_fn is not None:
+            x, z, b, a = fallback_qkvzba_fn(hidden_states)
+            if x.ndim == 3:
+                x = x[0]
+            if b.ndim == 3:
+                b = b[0]
+            if a.ndim == 3:
+                a = a[0]
+            if z.ndim == 2:
+                z = z.unsqueeze(0).unflatten(-1, (-1, head_v_dim))
+            elif z.ndim == 3:
+                z = z.unflatten(-1, (-1, head_v_dim))
+        else:
+            return None
+
+        source, dest = ids.input_state_ids, ids.output_state_ids[:, 0]
+        if gated_delta_meta.is_decoding:
+            filtered = gdn.decode_conv(x, taps, conv_state, source, dest)
+            core = gdn.decode_recurrent(filtered, a, b, a_log, dt_bias, recurrent_state, source, dest,
+                                        num_k_heads, num_v_heads)
+        elif is_chunk:
+            from lmdeploy.pytorch.kernels.cuda.causal_conv1d import _export_conv_history
+            from lmdeploy.pytorch.kernels.cuda.indexed_chunk_gated_delta import (
+                _wide_output_kernel,
+                indexed_chunk_gated_delta_rule,
+            )
+
+            # The wide FLA output kernel addresses one Q/K head per value-head group.
+            grouped_qk = (tokens >= 512 and tokens % 64 == 0 and _sm90(x.device)
+                          and _wide_output_kernel() is not None)
+            if a_log_exp is None:
+                a_log_exp = -a_log.float().exp()
+            prepared = gdn.indexed_prefill_inputs(x, taps, conv_state, source, a, b, a_log_exp, dt_bias,
+                                                  grouped_qk=grouped_qk)
+            export = _export_conv_history(conv_dim, 4, x.dtype, x.stride(0), conv_state.stride(), source.dtype, False)
+            export(x.T, conv_state, source, dest, prefill.cu_seqlens, None, None)
+            core = indexed_chunk_gated_delta_rule(
+                *prepared, recurrent_state, source, dest, state_v_first=True, cu_seqlens=prefill.cu_seqlens,
+                chunk_indices=prefill.chunk_indices, chunk_offsets=prefill.chunk_offsets, prefer_wide_output=True)
+        else:
+            from lmdeploy.pytorch.kernels.cuda.causal_conv1d import _export_conv_history
+
+            cu_seqlens = prefill.cu_seqlens
+            q, k, v = gdn.prefill_qkv(x, taps, conv_state, cu_seqlens, prefill.seq_idx, source,
+                                      num_k_heads, num_v_heads)
+            decay, beta = gdn.prefill_gates(a, b, a_log, dt_bias)
+            units = recurrent_state.unsqueeze(1)
+            offsets = torch.zeros_like(source)
+            initial = _state_select(units, source, offsets)
+            checkpoints = None
+            checkpoint_kwargs = {}
+            if prefill.needs_interior_checkpoint:
+                if not prefill.checkpoint_interval:
+                    raise ValueError('Native Qwen4 GDN checkpoints require a periodic export plan.')
+                requests = prefill.checkpoint_requests
+                checkpoints = recurrent_state.new_empty((requests.numel(), *recurrent_state.shape[1:]))
+                checkpoint_kwargs = dict(state_checkpoints=checkpoints,
+                                         checkpoint_cu_starts=prefill.checkpoint_cu_starts,
+                                         checkpoint_every_n_tokens=prefill.checkpoint_interval)
+            core, final = chunk_gdn(q, k, v, decay, beta, initial_state=initial, cu_seqlens=cu_seqlens.int(),
+                                    output_final_state=True, backend='flashinfer', **checkpoint_kwargs)
+            has_checkpoints = checkpoints is not None
+            export = _export_conv_history(conv_dim, 4, x.dtype, x.stride(0), conv_state.stride(), source.dtype,
+                                          has_checkpoints)
+            export(x.T, conv_state, source, dest, cu_seqlens, prefill.checkpoint_ids if has_checkpoints else None,
+                   prefill.checkpoint_offsets if has_checkpoints else None)
+            valid = (source >= 0) & (source < recurrent_state.size(0)) & (dest > 0) & (cu_seqlens.diff() > 0)
+            _state_scatter(units, dest, offsets.masked_fill(~valid, -1), final)
+            if has_checkpoints:
+                rows = requests.clamp_min(0)
+                checkpoint_dest = prefill.checkpoint_ids[rows]
+                checkpoint_source = source[rows]
+                valid = ((requests >= 0) & (checkpoint_source >= 0) & (checkpoint_source < recurrent_state.size(0))
+                         & (checkpoint_dest > 0) & (checkpoint_dest != checkpoint_source)
+                         & (checkpoint_dest != dest[rows]))
+                _state_scatter(units, checkpoint_dest.masked_fill(~valid, -1), torch.zeros_like(requests), checkpoints)
+
+        if core.ndim == 3:
+            core = core.unsqueeze(0)
+        return core, z
 
     def get_step_metadata_provider(self):
         """Describe preparation required by this selected implementation."""

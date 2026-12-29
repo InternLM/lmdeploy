@@ -12,16 +12,19 @@ import pytest
 import torch
 from torch import nn
 
+from lmdeploy.pytorch.backends import qsa as qsa_base
+from lmdeploy.pytorch.backends.cuda.attention.qsa import Qwen4AttentionMetaBuilder, _coalesced_reader_rows
 from lmdeploy.pytorch.backends.cuda.step_metadata import CudaSequenceMetadata, collect_step_metadata
 from lmdeploy.pytorch.backends.default.op_backend import DefaultOpsBackend
 from lmdeploy.pytorch.config import CacheConfig
+from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
 from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_requests
 from lmdeploy.pytorch.engine.cache_engine.plan import build_block_cache_plan
 from lmdeploy.pytorch.engine.cache_engine.view import NamedCacheView
 from lmdeploy.pytorch.kernels.cuda import qwen4_qsa
 from lmdeploy.pytorch.model_inputs import StepContextManager, step_ctx_manager
 from lmdeploy.pytorch.models import qwen4_attention
-from lmdeploy.pytorch.models.qwen4_attention import Qwen4Attention, Qwen4AttentionMetaBuilder, Qwen4AttentionMetadata
+from lmdeploy.pytorch.models.qwen4_attention import Qwen4Attention, Qwen4AttentionMetadata
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
 _INTERPRETER = pytest.mark.skipif(os.getenv('TRITON_INTERPRET') != '1', reason='enable the Triton CPU interpreter')
@@ -236,15 +239,17 @@ def test_qsa_pools_then_normalizes_and_rotates_at_group_start():
 @torch.inference_mode()
 def test_qsa_index_query_preserves_the_unrotated_half(monkeypatch):
     monkeypatch.setattr('lmdeploy.pytorch.backends.selector._get_backend', lambda: DefaultOpsBackend)
-    monkeypatch.setattr(qwen4_qsa, 'update_qsa_index_cache', lambda *args, **kwargs: None)
-    indexer = Qwen4Attention(_config(), device='cpu').indexer
+    attn = Qwen4Attention(_config(), device='cpu')
+    indexer = attn.indexer
     # Gate zero-rotation with sin=0. Exactly one sign change distinguishes
     # the passthrough half from an accidental zero/garbage fill.
     indexer.index_qk_proj.weight.zero_()
     indexer.index_qk_proj.weight[:, 0].fill_(1.)
     indexer.index_qk_proj.weight[64:128, 0].fill_(-1.)
-    meta = SimpleNamespace(max_kv_len=2052, slots=None, token_to_request=None, query_starts=None, is_decoding=False)
-    query = indexer(torch.ones(1, 16, dtype=torch.bfloat16), _rotary(torch.tensor([0])), meta, None, None, 8)
+    idx_q_raw, _ = indexer.index_qk_proj(torch.ones(1, 16, dtype=torch.bfloat16)).split((4 * 128, 128), dim=-1)
+    cos, sin = _rotary(torch.tensor([0]))
+    query = attn.impl.project_index_query(
+        idx_q_raw, cos.reshape(-1, 64), sin.reshape(-1, 64), indexer.q_layernorm, attn.rotary)
     assert torch.all(query[0, 0, :64].float() == 1.)
     assert torch.all(query[0, 0, 64:].float() == -1.)
     assert torch.all(query[0, 1:].float() == 1.)
@@ -277,7 +282,8 @@ def test_qsa_scores_visible_groups_and_expands_only_topk_plus_tail():
 def test_qsa_sparse_reader_gets_stable_group_order_and_cutoff_ties(monkeypatch):
     from lmdeploy.pytorch.kernels.cuda import sparse_index_topk
 
-    model = Qwen4Attention(_config(), device='cpu')
+    with get_device_manager().context(DeviceContext('cuda')):
+        model = Qwen4Attention(_config(), device='cpu')
     pages = list(range(1, 34))
     step = _step([pages, [34] + [0] * 32], [1, 1], [2052, 1], page_size=64, is_decoding=True)
     metadata = _metadata(step)
@@ -309,11 +315,12 @@ def test_qsa_sparse_reader_gets_stable_group_order_and_cutoff_ties(monkeypatch):
         out.zero_()
 
     monkeypatch.setattr(sparse_index_topk, 'sparse_index_topk', select)
-    model._attend(read, query, query, cache, cache, index_query, index_cache, metadata)
+    model.impl._attend(read, query, query, cache, cache, index_query, index_cache, metadata)
 
 
 def test_qsa_releases_expanded_indices_before_allocating_next_chunk(monkeypatch):
-    model = Qwen4Attention(_config(), device='cpu')
+    with get_device_manager().context(DeviceContext('cuda')):
+        model = Qwen4Attention(_config(), device='cpu')
     metadata = _metadata(_step([[0]], [3], [0]))
     query = torch.zeros(3, 16, 256, dtype=torch.bfloat16)
     pages = torch.empty(1, 8, 2, 144, dtype=torch.uint8)
@@ -327,14 +334,14 @@ def test_qsa_releases_expanded_indices_before_allocating_next_chunk(monkeypatch)
         chunk_indices.append(ref(indices))
         out.zero_()
 
-    monkeypatch.setattr(qwen4_attention, '_score_workspace_bytes', lambda: 32)
+    monkeypatch.setattr(qsa_base, '_score_workspace_bytes', lambda: 32)
     monkeypatch.setattr(qwen4_qsa, 'expand_qsa_selection', expand)
-    model._attend(read, query, query, pages, pages, None, None, metadata)
+    model.impl._attend(read, query, query, pages, pages, None, None, metadata)
     assert len(chunk_indices) == 2
 
-    monkeypatch.setattr(qwen4_attention, '_score_workspace_bytes', lambda: 8)
+    monkeypatch.setattr(qsa_base, '_score_workspace_bytes', lambda: 8)
     with pytest.raises(ValueError, match='LMDEPLOY_DSA_INDEXER_MAX_LOGITS_MB'):
-        model._attend(read, query, query, pages, pages, None, None, metadata)
+        model.impl._attend(read, query, query, pages, pages, None, None, metadata)
 
 
 @_INTERPRETER
@@ -560,15 +567,16 @@ def test_qsa_competitive_graph_uses_live_lengths_and_preserves_cutoff_ties(batch
 def test_prefill_score_budget_preserves_reader_tiles(monkeypatch):
     from lmdeploy.pytorch.kernels.cuda import sparse_index_topk
 
-    model = Qwen4Attention(_config(), device='cpu')
+    with get_device_manager().context(DeviceContext('cuda')):
+        model = Qwen4Attention(_config(), device='cpu')
     metadata = _metadata(_step([list(range(34))], [9], [2048], page_size=64))
     query = torch.empty(9, 16, 256, dtype=torch.bfloat16)
     keys = torch.empty(34, 64, 2, 144, dtype=torch.uint8)
     index_query = torch.zeros(9, 4, 128, dtype=torch.float8_e4m3fn)
     index_cache = torch.empty(34, 16, 128, dtype=torch.float8_e4m3fn)
-    row_bytes = qwen4_attention._workspace_row_bytes(2051, metadata.max_kv_len // 4, 512)
+    row_bytes = qsa_base._workspace_row_bytes(2051, metadata.max_kv_len // 4, 512)
     reader_limit = 4 * row_bytes
-    monkeypatch.setattr(qwen4_attention, '_QSA_READER_TILE_BYTES', reader_limit)
+    monkeypatch.setattr(qsa_base, '_QSA_READER_TILE_BYTES', reader_limit)
     allocations = []
     tile_sizes = []
 
@@ -587,8 +595,8 @@ def test_prefill_score_budget_preserves_reader_tiles(monkeypatch):
         tile_sizes.append(q.size(0))
 
     for limit in (reader_limit, 16 * reader_limit):
-        monkeypatch.setattr(qwen4_attention, '_score_workspace_bytes', lambda limit=limit: limit)
-        model._attend(reader, query, query, keys, keys, index_query, index_cache, metadata)
+        monkeypatch.setattr(qsa_base, '_score_workspace_bytes', lambda limit=limit: limit)
+        model.impl._attend(reader, query, query, keys, keys, index_query, index_cache, metadata)
         assert tile_sizes == [4, 4, 1]
         assert len(set(allocations)) == 1
         tile_sizes.clear()
@@ -602,4 +610,4 @@ def test_prefill_score_budget_preserves_reader_tiles(monkeypatch):
     (66, 66, 66),      # A single tile already uses its original split.
 ])
 def test_qsa_coalesces_only_single_split_reader_tiles(rows, tile_rows, expected):
-    assert qwen4_attention._coalesced_reader_rows(rows, tile_rows, 67) == expected
+    assert _coalesced_reader_rows(rows, tile_rows, 67) == expected

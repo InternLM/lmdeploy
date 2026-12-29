@@ -916,9 +916,13 @@ def test_periodic_prefill_export_filters_before_reserving_slots(monkeypatch):
         _finish_store_maker(maker)
 
 
-def test_short_restore_uses_only_the_published_prefill_route():
+@pytest.mark.parametrize('native_available', [False, True])
+def test_short_restore_uses_only_the_published_prefill_route(monkeypatch, native_available):
+    from lmdeploy.pytorch import qwen4_prefill
     from lmdeploy.pytorch.qwen4_prefill import plan_qwen4_prefill_dispatch
 
+    monkeypatch.setattr(qwen4_prefill, 'hopper_chunk_gdn', lambda: (True if native_available else None))
+    monkeypatch.setattr(qwen4_prefill, '_supports_periodic_checkpoints', lambda: native_available)
     maker = _maker(1, budget=256, prefix=True, block_size=64, checkpoint_budget=2)
     maker.config.prefill_checkpoint_planner = plan_qwen4_prefill_dispatch
     scheduler, owner = maker.scheduler, maker.compact_state_manager
@@ -929,7 +933,7 @@ def test_short_restore_uses_only_the_published_prefill_route():
         assert packet['running'] == [producer]
         assert not packet['inputs'].ssm_prefill_meta.use_indexed_gdn
         checkpoint = producer.prefix_cache.pending_save.node.state_checkpoint
-        assert checkpoint.indexed_gdn and checkpoint.step == 64
+        assert checkpoint.indexed_gdn is (not native_available) and checkpoint.step == 64
         ticket = packet['cache_inputs'].ssm_state_access_id
         maker.state_checkpoints.publish_forward(ticket)
         owner.acknowledge(ticket)
@@ -941,7 +945,7 @@ def test_short_restore_uses_only_the_published_prefill_route():
         assert packet['running'] == [consumer]
         inputs = packet['inputs']
         assert inputs.seq_length.tolist() == [45] and consumer.cached_tokens == 64
-        assert inputs.ssm_prefill_meta.use_indexed_gdn
+        assert inputs.ssm_prefill_meta.use_indexed_gdn is (not native_available)
     finally:
         _finish_store_maker(maker)
 

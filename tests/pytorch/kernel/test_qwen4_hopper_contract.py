@@ -95,10 +95,11 @@ def test_hc_weight_reload_updates_both_linear_views_and_fused_storage():
     down.fill_(1)
     inject.fill_(2)
     hc.process_weights_after_loading()
-    packed = hc._packed_weights()
+    packed = hc.impl._packed_down_inject
     assert packed is not None
-    assert packed.data_ptr() == down.data_ptr()
-    assert inject.storage_offset() == 256 * 8192
+    # Non-aliasing backend buffer: parameters retain independent storage.
+    assert packed.data_ptr() != down.data_ptr()
+    assert packed.data_ptr() != inject.data_ptr()
     assert packed.shape == (272, 8192)
     assert torch.all(packed[:256] == 1) and torch.all(packed[256:260] == 2)
     assert torch.count_nonzero(packed[260:]) == 0
@@ -106,7 +107,7 @@ def test_hc_weight_reload_updates_both_linear_views_and_fused_storage():
     down.fill_(3)
     inject.fill_(4)
     hc.process_weights_after_loading()
-    assert hc._packed_weights() is packed
+    assert hc.impl._packed_down_inject is packed
     assert hc.input_mix_weight_down.weight is down and hc.block_inject_weight.weight is inject
     assert torch.all(packed[:256] == 3) and torch.all(packed[256:260] == 4)
     assert torch.count_nonzero(packed[260:]) == 0
@@ -210,8 +211,10 @@ def test_gdn_native_prefill_exports_only_owned_nonempty_rows(monkeypatch):
     config = SimpleNamespace(hidden_size=128, hidden_act='silu', rms_norm_eps=1e-6, linear_conv_kernel_dim=4,
                              linear_key_head_dim=128, linear_value_head_dim=128, linear_num_key_heads=2,
                              linear_num_value_heads=4)
+    from lmdeploy.pytorch.backends.cuda.gated_delta_rule import hopper_chunk_gdn
+
     device = torch.device('cuda')
-    chunk_gdn = Qwen4GatedDeltaNet._hopper_chunk_gdn()
+    chunk_gdn = hopper_chunk_gdn()
     if chunk_gdn is None:
         pytest.skip('Requires the FlashInfer Hopper GDN API')
     build_ctx = BuildModelContext(state_cache_is_indexed=True)
@@ -247,7 +250,7 @@ def test_gdn_native_prefill_exports_only_owned_nonempty_rows(monkeypatch):
         events.append((initial, final))
         return core, final
 
-    monkeypatch.setattr(layer, '_hopper_chunk_gdn', lambda: scan)
+    monkeypatch.setattr(layer.gated_delta.impl, 'hopper_chunk_gdn', lambda: scan)
     out = layer(hidden, (conv, ssm), meta)
     assert out.shape == hidden.shape and torch.isfinite(out).all()
     ((initial, final),) = events
@@ -310,7 +313,9 @@ def test_native_gdn_checkpoint_observes_the_same_packed_prefill(monkeypatch, len
     conv = torch.randn(units, layer.conv_dim, 3, device=device, dtype=torch.bfloat16, generator=gen)
     state = torch.randn(units, 32, 128, 128, device=device, generator=gen) * 0.01
     hidden = torch.randn(1, sum(lengths), 128, device=device, dtype=torch.bfloat16, generator=gen)
-    scan = layer._hopper_chunk_gdn()
+    from lmdeploy.pytorch.backends.cuda.gated_delta_rule import hopper_chunk_gdn
+
+    scan = hopper_chunk_gdn()
     scratch = []
 
     def observe(*args, **kwargs):
@@ -318,7 +323,7 @@ def test_native_gdn_checkpoint_observes_the_same_packed_prefill(monkeypatch, len
         scratch.append(kwargs.get('state_checkpoints'))
         return result
 
-    monkeypatch.setattr(layer, '_hopper_chunk_gdn', lambda: observe)
+    monkeypatch.setattr(layer.gated_delta.impl, 'hopper_chunk_gdn', lambda: observe)
 
     def run(prefill):
         pool = conv.clone(), state.clone()

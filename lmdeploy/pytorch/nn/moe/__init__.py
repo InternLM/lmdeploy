@@ -5,7 +5,7 @@ import torch
 
 from lmdeploy.pytorch.models.patch import get_build_model_context
 
-from .base import MoeType, SoftmaxTopK  # noqa: F401
+from .base import MoeType, SharedMoECombine, SoftmaxTopK  # noqa: F401
 from .v4_fp4 import FusedMoEV4FP4  # noqa: F401
 
 
@@ -27,6 +27,8 @@ def build_fused_moe(
     *,
     output_scale: float = 1.0,
     fp32_acc: bool = False,
+    gate_up_layout: str = 'gate_up',
+    act_scale_fmt: str | None = None,
 ):
     """Fused moe builder."""
     quant_method = None
@@ -50,6 +52,7 @@ def build_fused_moe(
             act_func=act_func,
             output_scale=output_scale,
             fp32_acc=fp32_acc,
+            gate_up_layout=gate_up_layout,
         )
 
     if quant_method == 'smooth_quant':
@@ -123,6 +126,7 @@ def build_fused_moe(
             act_func=act_func,
             output_scale=output_scale,
             fp32_acc=fp32_acc,
+            act_scale_fmt=act_scale_fmt,
         )
     elif quant_method == 'compressed-tensors':
         # W4A16 already requests FP32 expert reduction for every invocation.

@@ -98,7 +98,7 @@ class Qwen4ModelConfigBuilder(AutoModelConfigBuilder):
         if text.mamba_ssm_dtype != 'float32':
             raise ValueError('Qwen4 requires FP32 Gated DeltaNet recurrent state.')
 
-        from lmdeploy.pytorch.models.qwen4_ple import ple_state_cache_specs
+        from lmdeploy.pytorch.nn.ple import ple_state_cache_specs
 
         config = DefaultModelConfigBuilder.build(text, model_path, tp=tp)
         config.use_mrope = not language_model_only and getattr(hf_config, 'vision_config', None) is not None

@@ -228,11 +228,12 @@ class AscendOpsBackend(DefaultOpsBackend):
             from .apply_rotary_emb import AscendApplyRotaryEmbImpl
 
             return cast(ImplT, AscendApplyRotaryEmbImpl(enable_fp32_compute=spec.enable_fp32_compute))
-        if isinstance(spec, RMSNormBuildSpec):
+        if (isinstance(spec, RMSNormBuildSpec)
+                and spec.num_groups == 1 and spec.variant == 'standard' and not spec.unfolded_offset):
             from .norm import AscendRMSNormImpl
 
             return cast(ImplT, AscendRMSNormImpl(spec.hidden_size, spec.eps))
-        if isinstance(spec, RMSNormGatedBuildSpec):
+        if isinstance(spec, RMSNormGatedBuildSpec) and spec.activation != 'sigmoid':
             from .norm import AscendRMSNormGatedImpl
 
             return cast(ImplT, AscendRMSNormGatedImpl(spec.hidden_size, spec.eps, spec.activation))
@@ -240,7 +241,8 @@ class AscendOpsBackend(DefaultOpsBackend):
             from .qmodules import AscendRMSNormW8A8Impl
 
             return cast(ImplT, AscendRMSNormW8A8Impl(spec.hidden_size, spec.eps, spec.quant_dtype))
-        if isinstance(spec, SoftmaxTopKBuildSpec):
+        if (isinstance(spec, SoftmaxTopKBuildSpec)
+                and not spec.renormalize and not spec.deterministic_tie_break):
             from .moe import AscendSoftmaxTopKImpl
 
             return cast(ImplT, AscendSoftmaxTopKImpl(spec.top_k, spec.dim, spec.n_groups))

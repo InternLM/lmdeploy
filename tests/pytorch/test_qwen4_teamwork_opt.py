@@ -8,6 +8,9 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from lmdeploy.pytorch.backends.cuda.graph_runner.qwen4_staging import (
+    _pad_decode_graph_buffers_kernel,
+)
 from lmdeploy.pytorch.backends.cuda.graph_runner.runner import CUDAGraphRunner
 from lmdeploy.pytorch.kernels.cuda import qwen4_fast_topk, qwen4_gated_delta, qwen4_nvfp4_reader
 from lmdeploy.pytorch.kernels.cuda.qwen4_qsa import (
@@ -17,11 +20,7 @@ from lmdeploy.pytorch.kernels.cuda.qwen4_qsa import (
 )
 from lmdeploy.pytorch.kernels.cuda.qwen4_small_m_gemm import small_m_bf16_linear
 from lmdeploy.pytorch.kernels.cuda.sparse_index_topk import sparse_index_topk
-from lmdeploy.pytorch.models.qwen4 import (
-    Qwen4MoeForConditionalGeneration,
-    _pad_decode_graph_buffers_kernel,
-)
-from lmdeploy.pytorch.models.qwen4_hc import _has_no_global_hooks, _is_unhooked_module
+from lmdeploy.pytorch.models.qwen4 import Qwen4MoeForConditionalGeneration
 
 _IS_SM90 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
 _SM90_SKIP = pytest.mark.skipif(not _IS_SM90, reason='Requires SM90 GPU')
@@ -64,16 +63,7 @@ def test_triton_decode_padding_kernels_do_not_specialize_batch_dims():
 
 
 
-def test_hook_helpers_detect_hooks_and_overrides():
-    mod = nn.Linear(4, 4, bias=False)
-    assert _has_no_global_hooks()
-    assert _is_unhooked_module(mod, nn.Linear)
-    handle = mod.register_forward_hook(lambda *args: None)
-    assert not _is_unhooked_module(mod, nn.Linear)
-    handle.remove()
-    assert _is_unhooked_module(mod, nn.Linear)
-    mod.forward = lambda x: x
-    assert not _is_unhooked_module(mod, nn.Linear)
+
 
 
 
@@ -646,7 +636,10 @@ def test_nvfp4_pair_sparse_trailing_group_local_dominance_vs_flashinfer():
 def test_fill_qwen4_decode_graph_inputs_fast_vs_slow_parity_and_aux_guard(monkeypatch):
     from types import SimpleNamespace
 
+    from lmdeploy.pytorch.backends.cuda.attention.qsa import Qwen4AttentionMetaBuilder
+    from lmdeploy.pytorch.backends.cuda.graph_runner import qwen4_staging
     from lmdeploy.pytorch.compact_state import SSMStateMetadata
+    from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
     from lmdeploy.pytorch.kernels.cuda.compact_state import stage_compact_state_ids
     from lmdeploy.pytorch.kernels.cuda.qwen4_qsa import fill_qsa_decode_coordinates
     from lmdeploy.pytorch.kernels.cuda.step_metadata.fill_graph_common_inputs import (
@@ -654,8 +647,7 @@ def test_fill_qwen4_decode_graph_inputs_fast_vs_slow_parity_and_aux_guard(monkey
         fill_qwen4_decode_graph_inputs,
     )
     from lmdeploy.pytorch.models import qwen4 as qwen4_mod
-    from lmdeploy.pytorch.models.qwen4 import Qwen4MoeForConditionalGeneration, _pad_decode_graph_buffers
-    from lmdeploy.pytorch.models.qwen4_attention import Qwen4AttentionMetaBuilder
+    from lmdeploy.pytorch.models.qwen4 import Qwen4MoeForConditionalGeneration
 
     torch.manual_seed(73)
     device = 'cuda'
@@ -722,7 +714,7 @@ def test_fill_qwen4_decode_graph_inputs_fast_vs_slow_parity_and_aux_guard(monkey
                 slow_bufs['qkv_lens'], slow_bufs['cu_seqlens'], pad_query_len,
             )
             if batch < max_batches:
-                _pad_decode_graph_buffers(slow_bufs, batch, max_batches)
+                qwen4_staging.pad_cuda_decode_graph_buffers(slow_bufs, batch, max_batches)
             fill_qsa_decode_coordinates(
                 slow_bufs['block_offsets'], slow_bufs['qkv_lens'][2],
                 slow_pos, slow_slots, page_size, slow_vis, ratio, real_batch=batch,
@@ -765,7 +757,7 @@ def test_fill_qwen4_decode_graph_inputs_fast_vs_slow_parity_and_aux_guard(monkey
     # 3. Auxiliary runtime state (runtime_is_auxiliary=True) must bypass the fast path and call super().
     fast_calls = []
     super_calls = []
-    monkeypatch.setattr(qwen4_mod, 'fill_qwen4_decode_graph_inputs', lambda *a, **kw: fast_calls.append(a))
+    monkeypatch.setattr(qwen4_staging, 'fill_qwen4_decode_graph_inputs', lambda *a, **kw: fast_calls.append(a))
     monkeypatch.setattr(
         qwen4_mod.CudaGraphMixin,
         'fill_buffers_cudagraph',
@@ -820,14 +812,15 @@ def test_fill_qwen4_decode_graph_inputs_fast_vs_slow_parity_and_aux_guard(monkey
         )
         model = object.__new__(Qwen4MoeForConditionalGeneration)
         model.ctx_mgr = SimpleNamespace(current_context=lambda: ctx)
-        out = model.fill_buffers_cudagraph(
-            graph_meta,
-            torch.tensor([[1, 2]], dtype=torch.int64, device=device),
-            torch.tensor([[9, 19]], dtype=torch.int64, device=device),
-            None,
-            attn_meta,
-            None,
-        )
+        with get_device_manager().context(DeviceContext('cuda')):
+            out = model.fill_buffers_cudagraph(
+                graph_meta,
+                torch.tensor([[1, 2]], dtype=torch.int64, device=device),
+                torch.tensor([[9, 19]], dtype=torch.int64, device=device),
+                None,
+                attn_meta,
+                None,
+            )
         return out, len(fast_calls), len(super_calls)
 
     non_aux = SSMStateMetadata(

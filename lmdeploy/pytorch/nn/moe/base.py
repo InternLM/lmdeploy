@@ -8,7 +8,7 @@ import torch.nn as nn
 
 import lmdeploy.pytorch.distributed as dist
 from lmdeploy.pytorch.backends import get_backend
-from lmdeploy.pytorch.backends.moe import SoftmaxTopKBuildSpec
+from lmdeploy.pytorch.backends.moe import SharedMoECombineBuildSpec, SoftmaxTopKBuildSpec
 from lmdeploy.pytorch.config import TPMode
 from lmdeploy.pytorch.distributed import get_dist_manager, get_tp_world_rank
 from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
@@ -25,17 +25,88 @@ class MoeType(Enum):
 class SoftmaxTopK(nn.Module):
     """Softmax topk."""
 
-    def __init__(self, top_k: int, dim: int = -1, n_groups: int = -1):
+    def __init__(
+        self,
+        top_k: int,
+        dim: int = -1,
+        n_groups: int = -1,
+        renormalize: bool = False,
+        deterministic_tie_break: bool = False,
+    ):
         super().__init__()
         self.top_k = top_k
+        self.renormalize = renormalize
+        self.deterministic_tie_break = deterministic_tie_break
         self.impl = get_backend().build_op(
-            SoftmaxTopKBuildSpec(top_k, dim, n_groups=n_groups),
+            SoftmaxTopKBuildSpec(
+                top_k,
+                dim,
+                n_groups=n_groups,
+                renormalize=renormalize,
+                deterministic_tie_break=deterministic_tie_break,
+            ),
             enable_deterministic=get_build_model_context().enable_deterministic,
         )
 
     def forward(self, x: torch.Tensor):
-        """forward."""
+        """Apply softmax and select top-k experts returning ``(weights, ids)``."""
         return self.impl.forward(x)
+
+    def forward_logits(self, logits: torch.Tensor):
+        """Compute FP32 softmax scores and route returning ``(scores, weights, ids)``."""
+        return self.impl.forward_logits(logits)
+
+    def route_scores(self, scores: torch.Tensor):
+        """Route pre-softmaxed scores returning ``(weights, ids)``."""
+        return self.impl.route_scores(scores)
+
+
+class SharedMoECombine(nn.Module):
+    """Shared-expert combine with optional backend-fused routing and side-stream overlap."""
+
+    def __init__(self, num_experts: int, top_k: int, hidden_dim: int, shared_ffn_dim: int):
+        super().__init__()
+        self.num_experts = num_experts
+        self.top_k = top_k
+        self.hidden_dim = hidden_dim
+        self.shared_ffn_dim = shared_ffn_dim
+        self.impl = get_backend().build_op(
+            SharedMoECombineBuildSpec(
+                num_experts=num_experts,
+                top_k=top_k,
+                hidden_dim=hidden_dim,
+                shared_ffn_dim=shared_ffn_dim,
+            ),
+            enable_deterministic=get_build_model_context().enable_deterministic,
+        )
+
+    def combine(self, routed: torch.Tensor, shared: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        """Combine routed and sigmoid-gated shared expert outputs in FP32."""
+        return self.impl.combine(routed, shared, gate)
+
+    def combine_routes(self, down: torch.Tensor, shared: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        """Reduce unreduced route outputs and combine with gated shared output in FP32."""
+        return self.impl.combine_routes(down, shared, gate)
+
+    def forward_routes(self, hidden_states: torch.Tensor, **kwargs):
+        """Run fused/side-stream routed+shared execution returning ``(down, shared, gate)``, or ``None``."""
+        return self.impl.forward_routes(hidden_states, **kwargs)
+
+    def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
+        """Run routed + shared experts and combine into an FP32 tensor."""
+        return self.impl.forward(hidden_states, **kwargs)
+
+    def warm_streams(self, device: torch.device) -> None:
+        """Pre-create any backend execution streams prior to CUDA graph capture."""
+        self.impl.warm_streams(device)
+
+    def invalidate_packed_cache(self) -> None:
+        """Drop any cached packed projection buffers owned by the backend impl."""
+        self.impl.invalidate_packed_cache()
+
+    def release_resources(self) -> None:
+        """Release any cached buffers and execution streams owned by the backend impl."""
+        self.impl.release_resources()
 
 
 def update_dims(hidden_dim: int, ffn_dim: int):

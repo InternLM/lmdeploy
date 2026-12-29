@@ -588,6 +588,19 @@ def _build_fused_moe(spec: FusedMoEBuildSpec) -> FusedMoEImpl:
             out_dtype=spec.output_dtype,
             num_max_dispatch_tokens_per_rank=spec.num_max_dispatch_tokens_per_rank,
         )
+    if (spec.gate_up_layout == 'interleaved_up_gate_32'
+            and not spec.renormalize
+            and not spec.fp32_acc
+            and spec.output_scale == 1.0
+            and spec.output_dtype == torch.bfloat16
+            and (spec.num_experts, spec.top_k, spec.hidden_dim, spec.ffn_dim) == (256, 8, 2048, 512)
+            and torch.version.cuda is not None
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() == (9, 0)):
+        from .qwen4_bf16 import Qwen4Bf16MoEImpl, has_flashinfer_moe
+
+        if has_flashinfer_moe():
+            return Qwen4Bf16MoEImpl(spec.top_k, spec.num_experts)
     return TritonFusedMoEImpl(
         top_k=spec.top_k,
         num_experts=spec.num_experts,

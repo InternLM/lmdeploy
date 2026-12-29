@@ -9,9 +9,21 @@ from ..norm import LayerNormImpl, RMSNormGatedImpl, RMSNormImpl
 class DefaultRMSNormImpl(RMSNormImpl):
     """RMS norm implementation api."""
 
-    def __init__(self, hidden_size: int, eps: float = 1e-6):
+    _UNFOLDED_VARIANTS = ('gemma', 'gemma_tiled', 'gemma_untiled', 'ple_grouped', 'ple_conv')
+
+    def __init__(
+        self,
+        hidden_size: int,
+        eps: float = 1e-6,
+        num_groups: int = 1,
+        variant: str = 'standard',
+        unfolded_offset: bool = False,
+    ):
         self.hidden_size = hidden_size
         self.eps = eps
+        self.num_groups = num_groups
+        self.variant = variant
+        self.unfolded_offset = unfolded_offset or variant in self._UNFOLDED_VARIANTS
 
     def forward(self, x: torch.Tensor, weight: torch.Tensor, residual: torch.Tensor = None):
         """forward."""
@@ -19,14 +31,21 @@ class DefaultRMSNormImpl(RMSNormImpl):
         if residual is not None:
             x = x + residual
             residual = x
-        x = x.to(torch.float32)
-        variance = x.square().mean(-1, keepdim=True)
-        x = x * torch.rsqrt(variance + self.eps)
-        x = weight.to(torch.float32) * x
-        x = x.to(input_dtype)
+        x_f32 = x.to(torch.float32)
+        if self.num_groups > 1:
+            streams = x_f32.unflatten(-1, (self.num_groups, self.hidden_size))
+            variance = streams.square().mean(-1, keepdim=True)
+            normed = (streams * torch.rsqrt(variance + self.eps)).flatten(-2)
+        else:
+            variance = x_f32.square().mean(-1, keepdim=True)
+            normed = x_f32 * torch.rsqrt(variance + self.eps)
+        scale = weight.to(torch.float32)
+        if self.unfolded_offset:
+            scale = 1.0 + scale
+        out = (normed * scale).to(input_dtype)
         if residual is None:
-            return x
-        return x, residual
+            return out
+        return out, residual
 
 
 class DefaultLayerNormImpl(LayerNormImpl):
@@ -73,7 +92,16 @@ class DefaultRMSNormGatedImpl(RMSNormGatedImpl):
                 residual: torch.Tensor | None = None,
                 prenorm: bool = False,
                 residual_in_fp32: bool = False):
-        """Call the same functional entry point as FusedRMSNormGated."""
+        """Call pure-PyTorch FP32 reference for sigmoid/CPU, or FLA for CUDA SiLU."""
+        if (residual is None and not prenorm and not residual_in_fp32
+                and (self.activation == 'sigmoid' or not x.is_cuda)):
+            x_f32 = x.to(torch.float32)
+            normed = x_f32 * torch.rsqrt(x_f32.square().mean(-1, keepdim=True) + self.eps)
+            if weight is not None:
+                normed = normed * weight.to(torch.float32)
+            z_f32 = (z if z.shape == x.shape else z.reshape(x.shape)).to(torch.float32)
+            gate = torch.sigmoid(z_f32) if self.activation == 'sigmoid' else torch.nn.functional.silu(z_f32)
+            return (normed * gate).to(x.dtype)
         if self._fla_forward is None:
             from fla.modules.fused_norm_gate import rms_norm_gated
             try:

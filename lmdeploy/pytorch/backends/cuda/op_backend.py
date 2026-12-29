@@ -41,9 +41,11 @@ class CudaOpsBackend(DefaultOpsBackend):
         from ..compressor import V4CompressorBuildSpec
         from ..flash_attention import FlashAttentionBuildSpec
         from ..gated_delta_rule import GatedDeltaMetaBuildSpec, GatedDeltaRuleBuildSpec
+        from ..gated_residual import GatedResidualBuildSpec
         from ..hc_prepost import HCPrePostBuildSpec
         from ..indexer import V4IndexerBuildSpec
         from ..kda import KdaBuildSpec
+        from ..linear import LinearBuildSpec
         from ..lora import LoRABuildSpec
         from ..moe import (
             FusedMoEBlockedF8BuildSpec,
@@ -52,12 +54,16 @@ class CudaOpsBackend(DefaultOpsBackend):
             FusedMoEV4FP4BuildSpec,
             FusedMoEW4A16BuildSpec,
             FusedMoEW8A8BuildSpec,
+            SharedMoECombineBuildSpec,
+            SoftmaxTopKBuildSpec,
         )
         from ..moe_router import RouterGemmBuildSpec, RouterNoauxTCBuildSpec
         from ..multinomial_sampling import MultinomialSamplingBuildSpec
         from ..norm import RMSNormBuildSpec, RMSNormGatedBuildSpec
         from ..nsa import NSAIndexFP8BuildSpec
+        from ..ple import PLEBuildSpec
         from ..qmodules import LinearW8A8BuildSpec, RMSNormW8A8BuildSpec
+        from ..qsa import QSAAttentionBuildSpec
         from ..rejection_sampling import RejectionSamplingBuildSpec
         from ..static_fp8_modules import LinearStaticF8BuildSpec
         if isinstance(spec, SiluAndMulBuildSpec):
@@ -71,7 +77,16 @@ class CudaOpsBackend(DefaultOpsBackend):
             return cast(ImplT, TritonApplyRotaryEmbImpl(enable_fp32_compute=spec.enable_fp32_compute))
         if isinstance(spec, RMSNormBuildSpec):
             from .norm import TritonRMSNormImpl
-            return cast(ImplT, TritonRMSNormImpl(spec.hidden_size, spec.eps))
+            return cast(
+                ImplT,
+                TritonRMSNormImpl(
+                    spec.hidden_size,
+                    spec.eps,
+                    num_groups=spec.num_groups,
+                    variant=spec.variant,
+                    unfolded_offset=spec.unfolded_offset,
+                ),
+            )
         if isinstance(spec, RMSNormGatedBuildSpec):
             from .norm import CudaRMSNormGatedImpl
             return cast(ImplT, CudaRMSNormGatedImpl(spec.hidden_size, spec.eps, spec.activation))
@@ -184,6 +199,63 @@ class CudaOpsBackend(DefaultOpsBackend):
         if isinstance(spec, LoRABuildSpec):
             from .lora import TritonLoRAImpl
             return cast(ImplT, TritonLoRAImpl())
+        if isinstance(spec, LinearBuildSpec):
+            from .linear import CudaLinearImpl
+            return cast(ImplT, CudaLinearImpl())
+        if isinstance(spec, SoftmaxTopKBuildSpec):
+            from .moe.router import CudaSoftmaxTopKImpl
+            return cast(
+                ImplT,
+                CudaSoftmaxTopKImpl(
+                    spec.top_k,
+                    spec.dim,
+                    n_groups=spec.n_groups,
+                    renormalize=spec.renormalize,
+                    deterministic_tie_break=spec.deterministic_tie_break,
+                ),
+            )
+        if isinstance(spec, SharedMoECombineBuildSpec):
+            from .moe.router import CudaSharedMoECombineImpl
+            return cast(
+                ImplT,
+                CudaSharedMoECombineImpl(
+                    spec.num_experts,
+                    spec.top_k,
+                    spec.hidden_dim,
+                    spec.shared_ffn_dim,
+                ),
+            )
+        if isinstance(spec, GatedResidualBuildSpec):
+            from .gated_residual import CudaGatedResidualImpl
+            return cast(
+                ImplT,
+                CudaGatedResidualImpl(
+                    spec.hidden_size,
+                    spec.hc_count,
+                    spec.hc_lowrank,
+                    spec.eps,
+                    use_combine=spec.use_combine,
+                    tiled_norm=spec.tiled_norm,
+                ),
+            )
+        if isinstance(spec, PLEBuildSpec):
+            from .ple import CudaPLEImpl
+            return cast(
+                ImplT,
+                CudaPLEImpl(
+                    spec.hidden_size,
+                    spec.hc_count,
+                    spec.ple_embed_dim,
+                    spec.ngram_size,
+                    spec.heads_per_ngram,
+                    spec.ple_conv_kernel_size,
+                    spec.eos_token_id,
+                    eps=spec.eps,
+                ),
+            )
+        if isinstance(spec, QSAAttentionBuildSpec):
+            from .attention.qsa import CudaQSAAttentionImpl
+            return cast(ImplT, CudaQSAAttentionImpl(spec))
         if isinstance(spec, FusedMoEBuildSpec):
             from .moe.default import _build_fused_moe
             return cast(ImplT, _build_fused_moe(spec))
@@ -451,3 +523,54 @@ class CudaOpsBackend(DefaultOpsBackend):
     def support_ray():
         """Support ray."""
         return True
+
+    @classmethod
+    def supports_native_chunk_gdn(cls) -> bool:
+        from .gated_delta_rule import hopper_chunk_gdn
+        return hopper_chunk_gdn() is not None
+
+    @classmethod
+    def supports_gdn_periodic_checkpoints(cls) -> bool:
+        from .gated_delta_rule import supports_periodic_checkpoints
+        return supports_periodic_checkpoints()
+
+    @classmethod
+    def has_cudagraph_headroom(cls, device: torch.device, extra_bytes: int = 0) -> tuple[bool, int]:
+        from .graph_runner.qwen4_staging import has_cuda_cudagraph_headroom
+        return has_cuda_cudagraph_headroom(device, extra_bytes=extra_bytes)
+
+    @classmethod
+    def pad_decode_cudagraph_buffers(
+        cls,
+        input_buffers: dict[str, torch.Tensor],
+        real_batch: int,
+        max_batches: int,
+    ) -> None:
+        from .graph_runner.qwen4_staging import pad_cuda_decode_graph_buffers
+        pad_cuda_decode_graph_buffers(input_buffers, real_batch, max_batches)
+
+    @classmethod
+    def stage_compact_decode_cudagraph(
+        cls,
+        graph_meta,
+        context,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        block_offsets: torch.Tensor,
+        attn_metadata,
+        inputs_embeds: torch.Tensor | None,
+        past_key_values,
+        mrope_position_ids: torch.Tensor | None,
+    ) -> dict | None:
+        from .graph_runner.qwen4_staging import stage_cuda_compact_decode_cudagraph
+        return stage_cuda_compact_decode_cudagraph(
+            graph_meta,
+            context,
+            input_ids,
+            position_ids,
+            block_offsets,
+            attn_metadata,
+            inputs_embeds,
+            past_key_values,
+            mrope_position_ids,
+        )

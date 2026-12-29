@@ -186,7 +186,7 @@ def test_qwen4_local_prefix_config_requires_full_qsa_pages():
         (2, 24, {'ssm_state_meta': None}, False, None),
     ])
 def test_qwen4_full_graph_dispatch(monkeypatch, batch, length, overrides, eligible, width):
-    monkeypatch.setattr('lmdeploy.pytorch.models.qwen4_attention.qsa_graph_tile_size', lambda: 64)
+    monkeypatch.setattr('lmdeploy.pytorch.backends.qsa.qsa_graph_tile_size', lambda: 64)
     model, _ = _build_cpu_model()
     state_ids = torch.arange(batch)
     inputs = torch.zeros((1, batch), dtype=torch.long)
@@ -205,7 +205,7 @@ def test_qwen4_full_graph_dispatch(monkeypatch, batch, length, overrides, eligib
 
 
 def test_qwen4_competitive_graph_capacity_uses_only_usable_pages(monkeypatch):
-    monkeypatch.setattr('lmdeploy.pytorch.models.qwen4_attention.qsa_graph_tile_size', lambda: 64)
+    monkeypatch.setattr('lmdeploy.pytorch.backends.qsa.qsa_graph_tile_size', lambda: 64)
     model, _ = _build_cpu_model()
     state_ids = torch.arange(2)
     inputs = torch.zeros((1, 2), dtype=torch.long)
@@ -409,7 +409,10 @@ def test_qwen4_router_prefers_lower_expert_ids_at_the_cutoff(device):
     torch.testing.assert_close(weights, selected_scores / selected_scores.sum(dim=-1, keepdim=True))
 
 
-@pytest.mark.skipif(not _sm90 or Qwen4MoeTopKRouter._sm90_router(torch.device('cuda')) is None,
+from lmdeploy.pytorch.backends.cuda.moe.router import _sm90_router as _qwen4_sm90_router
+
+
+@pytest.mark.skipif(not _sm90 or _qwen4_sm90_router(torch.device('cuda')) is None,
                     reason='Requires SM90 and Triton 3.7')
 @torch.inference_mode()
 def test_qwen4_sm90_router_breaks_rounded_score_ties_and_renormalizes():
@@ -485,6 +488,9 @@ def test_qwen4_eager_runner_routes_ple_gdn_qsa_and_final_mixer(monkeypatch):
     model.model.embed_tokens.weight.fill_(1)
     monkeypatch.setattr(model.model, 'gated_delta_meta_builder', build_gdn_meta)
     for layer in model.model.layers:
+        for hc in (layer.attn_hyper_connection, layer.mlp_hyper_connection):
+            for param in hc.parameters():
+                param.zero_()
         if layer.is_linear_attention:
             monkeypatch.setattr(layer.linear_attn, 'forward', gdn)
         else:

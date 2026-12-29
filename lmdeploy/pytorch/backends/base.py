@@ -123,3 +123,52 @@ class OpsBackend(ABC):
     def build_moe_forward_dptp(gemm_func):
         from lmdeploy.pytorch.nn.moe.base import MoEForwardDPTP
         return MoEForwardDPTP(gemm_func)
+
+    @classmethod
+    def supports_native_chunk_gdn(cls) -> bool:
+        """Whether the backend provides native packed Gated DeltaNet prefill."""
+        return False
+
+    @classmethod
+    def supports_gdn_periodic_checkpoints(cls) -> bool:
+        """Whether native Gated DeltaNet prefill supports periodic interior checkpoints."""
+        return False
+
+    @classmethod
+    def has_cudagraph_headroom(cls, device: torch.device, extra_bytes: int = 0) -> tuple[bool, int]:
+        """Check device memory headroom prior to admitting a new graph capture."""
+        return True, 0
+
+    @classmethod
+    def pad_decode_cudagraph_buffers(
+        cls,
+        input_buffers: dict[str, torch.Tensor],
+        real_batch: int,
+        max_batches: int,
+    ) -> None:
+        """Zero padded decode row lengths and clamp cumulative offsets."""
+        input_ids = input_buffers['input_ids']
+        qkv_lens = input_buffers['qkv_lens']
+        cu_seqlens = input_buffers['cu_seqlens']
+        pad_tok = input_ids[0, 0] if real_batch > 0 else 0
+        input_ids[0, real_batch:] = pad_tok
+        qkv_lens[0, real_batch:] = real_batch
+        qkv_lens[1:, real_batch:] = 0
+        cu_seqlens[0, real_batch + 1:] = real_batch
+        cu_seqlens[1, real_batch + 1:] = cu_seqlens[1, real_batch]
+
+    @classmethod
+    def stage_compact_decode_cudagraph(
+        cls,
+        graph_meta,
+        context,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        block_offsets: torch.Tensor,
+        attn_metadata,
+        inputs_embeds: torch.Tensor | None,
+        past_key_values,
+        mrope_position_ids: torch.Tensor | None,
+    ) -> dict | None:
+        """Optionally stage compact decode graph buffers in a fused backend launch."""
+        return None

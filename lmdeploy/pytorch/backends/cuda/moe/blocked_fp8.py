@@ -360,7 +360,9 @@ class TritonFusedMoEBlockedF8Impl(FusedMoEBlockedF8Impl):
                  block_size: int = 128,
                  out_dtype: torch.dtype = torch.float16,
                  output_scale: float = 1.0,
-                 fp32_acc: bool = False):
+                 fp32_acc: bool = False,
+                 act_scale_fmt: str | None = None,
+                 layer_idx: int = 0):
         super().__init__()
         self.num_experts = num_experts
         self.top_k = top_k
@@ -369,7 +371,35 @@ class TritonFusedMoEBlockedF8Impl(FusedMoEBlockedF8Impl):
         self.out_dtype = out_dtype
         self.output_scale = output_scale
         self.fp32_acc = fp32_acc
+        self.act_scale_fmt = act_scale_fmt
+        self.layer_idx = layer_idx
         self.use_qwen4_fp8 = False
+
+    def update_weights(self, gate_up_weights: torch.Tensor, down_weights: torch.Tensor,
+                       gate_up_scale: torch.Tensor, down_scale: torch.Tensor):
+        """Select the Hopper UE8M0 FP8 schedule when the loaded layout matches."""
+        self.use_qwen4_fp8 = False
+        if (type(self) is TritonFusedMoEBlockedF8Impl
+                and self.act_scale_fmt == 'ue8m0'
+                and gate_up_weights.is_cuda and torch.version.cuda is not None
+                and torch.cuda.get_device_capability(gate_up_weights.device) == (9, 0)
+                and self.block_size == 128 and self.scale_fmt is None
+                and self.top_k == 8 and self.num_experts == 256
+                and not self.renormalize and not self.fp32_acc and self.output_scale == 1.0
+                and gate_up_weights.dtype == down_weights.dtype == torch.float8_e4m3fn
+                and gate_up_scale.dtype == down_scale.dtype == torch.float32
+                and gate_up_weights.shape == (256, 1024, 2048)
+                and down_weights.shape == (256, 2048, 512)
+                and gate_up_scale.shape == (256, 8, 16)
+                and down_scale.shape == (256, 16, 4)):
+            import triton
+            from packaging.version import Version
+
+            if Version(triton.__version__) >= Version('3.7.0'):
+                self.use_qwen4_fp8 = True
+                if self.layer_idx == 0:
+                    logger.info('Using Qwen4 SM90 UE8M0 FP8 experts.')
+        return gate_up_weights, down_weights, gate_up_scale, down_scale
 
     def ep_expert_list(self, world_size: int, rank: int):
         """Experts list of current rank."""
@@ -384,7 +414,7 @@ class TritonFusedMoEBlockedF8Impl(FusedMoEBlockedF8Impl):
                            gate_up_bias: torch.Tensor = None,
                            down_bias: torch.Tensor = None,
                            act_func: Callable = None) -> bool:
-        if not self.use_qwen4_fp8:
+        if not self.use_qwen4_fp8 or not hidden_states.is_cuda:
             return False
         topk_dtype = topk_weights.dtype if isinstance(topk_weights, torch.Tensor) else topk_weights
         return (hidden_states.dtype == torch.bfloat16
@@ -695,6 +725,8 @@ def _build_fused_moe_blocked_f8(spec: FusedMoEBlockedF8BuildSpec) -> FusedMoEBlo
             out_dtype=spec.output_dtype,
             output_scale=spec.output_scale,
             fp32_acc=spec.fp32_acc,
+            act_scale_fmt=spec.act_scale_fmt,
+            layer_idx=spec.layer_idx,
         )
     impl.set_scale_fmt(spec.scale_fmt)
     return impl

@@ -125,8 +125,6 @@ def test_qwen4_gated_norm_fallback(case, monkeypatch):
 
     monkeypatch.setattr(layer.impl, 'forward', fallback)
     assert layer(x, gate, residual=residual, prenorm=prenorm) is expected
-    # Dispatch validates the same inputs before considering prefill metadata.
-    assert layer(x, gate, residual=residual, prenorm=prenorm, prefill_layout=()) is expected
 
 
 def test_qwen35_gated_norm_default():

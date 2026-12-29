@@ -3,6 +3,7 @@ import functools
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -19,6 +20,16 @@ class SoftmaxTopKImpl(ABC):
         group_offsets = (torch.arange(n_groups, device=device) * group_size).view(1, -1, 1)  # [1, n_groups, 1]
         return group_offsets
 
+    def route_scores(self, scores: torch.Tensor):
+        """Route pre-softmaxed scores to ``(topk_weights, topk_ids)``."""
+        raise NotImplementedError
+
+    def forward_logits(self, logits: torch.Tensor):
+        """Compute FP32 softmax scores and route to ``(scores, topk_weights, topk_ids)``."""
+        scores = torch.softmax(logits, dim=-1, dtype=torch.float32)
+        weights, ids = self.route_scores(scores)
+        return scores, weights, ids
+
     @abstractmethod
     def forward(self, x: torch.Tensor):
         """forward."""
@@ -32,6 +43,8 @@ class SoftmaxTopKBuildSpec(BuildSpec[SoftmaxTopKImpl]):
     top_k: int
     dim: int = -1
     n_groups: int = -1
+    renormalize: bool = False
+    deterministic_tie_break: bool = False
 
 
 class FusedMoEImpl(ABC):
@@ -75,6 +88,8 @@ class FusedMoEBuildSpec(BuildSpec[FusedMoEImpl]):
     num_max_dispatch_tokens_per_rank: int
     output_scale: float = 1.0
     fp32_acc: bool = False
+    ffn_dim: int = 0
+    gate_up_layout: str = 'gate_up'
 
 
 class FusedMoEW8A8Impl(ABC):
@@ -262,6 +277,107 @@ class FusedMoEBlockedF8BuildSpec(BuildSpec[FusedMoEBlockedF8Impl]):
     scale_fmt: str | None
     output_scale: float = 1.0
     fp32_acc: bool = False
+    act_scale_fmt: str | None = None
+
+
+class SharedMoECombineImpl(ABC):
+    """Shared-expert combine with optional backend-fused routing and side-stream overlap."""
+
+    @abstractmethod
+    def combine(self, routed: torch.Tensor, shared: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        """Combine routed and sigmoid-gated shared expert outputs in FP32."""
+        raise NotImplementedError
+
+    def combine_routes(self, down: torch.Tensor, shared: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        """Reduce unreduced route outputs and combine with sigmoid-gated shared output in FP32."""
+        routed = down.float().sum(dim=1).to(down.dtype)
+        return self.combine(routed, shared, gate)
+
+    def forward_routes(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        router_fn: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+        shared_expert_fn: Callable[[torch.Tensor], torch.Tensor],
+        shared_gate_fn: Callable[[torch.Tensor], torch.Tensor],
+        experts_impl: Any = None,
+        gate_up_weight: torch.Tensor | None = None,
+        gate_up_scale: torch.Tensor | None = None,
+        down_weight: torch.Tensor | None = None,
+        down_scale: torch.Tensor | None = None,
+        router_weight: torch.Tensor | None = None,
+        shared_gate_up_weight: torch.Tensor | None = None,
+        shared_down_weight: torch.Tensor | None = None,
+        shared_gate_weight: torch.Tensor | None = None,
+        shared_down_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Run fused/side-stream routed+shared execution returning ``(down, shared, gate)``, or ``None``."""
+        return None
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        router_fn: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+        experts_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
+        shared_expert_fn: Callable[[torch.Tensor], torch.Tensor],
+        shared_gate_fn: Callable[[torch.Tensor], torch.Tensor],
+        experts_impl: Any = None,
+        gate_up_weight: torch.Tensor | None = None,
+        gate_up_scale: torch.Tensor | None = None,
+        down_weight: torch.Tensor | None = None,
+        down_scale: torch.Tensor | None = None,
+        router_weight: torch.Tensor | None = None,
+        shared_gate_up_weight: torch.Tensor | None = None,
+        shared_down_weight: torch.Tensor | None = None,
+        shared_gate_weight: torch.Tensor | None = None,
+        shared_down_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Run routed + shared experts and combine into an FP32 tensor."""
+        routes = self.forward_routes(
+            hidden_states,
+            router_fn=router_fn,
+            shared_expert_fn=shared_expert_fn,
+            shared_gate_fn=shared_gate_fn,
+            experts_impl=experts_impl,
+            gate_up_weight=gate_up_weight,
+            gate_up_scale=gate_up_scale,
+            down_weight=down_weight,
+            down_scale=down_scale,
+            router_weight=router_weight,
+            shared_gate_up_weight=shared_gate_up_weight,
+            shared_down_weight=shared_down_weight,
+            shared_gate_weight=shared_gate_weight,
+            shared_down_fn=shared_down_fn,
+        )
+        if routes is not None:
+            down, shared, gate = routes
+            return self.combine_routes(down, shared, gate)
+        _, topk_weights, topk_ids = router_fn(hidden_states)
+        routed = experts_fn(hidden_states, topk_weights, topk_ids)
+        shared = shared_expert_fn(hidden_states)
+        gate = shared_gate_fn(hidden_states)
+        return self.combine(routed, shared, gate)
+
+    def warm_streams(self, device: torch.device) -> None:
+        """Pre-create any backend execution streams prior to CUDA graph capture."""
+
+    def invalidate_packed_cache(self) -> None:
+        """Drop any cached packed projection buffers owned by this implementation."""
+
+    def release_resources(self) -> None:
+        """Release any cached buffers and execution streams owned by this implementation."""
+        self.invalidate_packed_cache()
+
+
+@dataclass(frozen=True)
+class SharedMoECombineBuildSpec(BuildSpec[SharedMoECombineImpl]):
+    """Immutable requirements for constructing a shared-expert MoE combine operator."""
+
+    num_experts: int
+    top_k: int
+    hidden_dim: int
+    shared_ffn_dim: int
 
 
 class FusedMoEV4FP4Impl(ABC):
