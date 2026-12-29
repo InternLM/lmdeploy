@@ -299,3 +299,33 @@ def test_hc_incomplete_optional_runtime_uses_fallback(monkeypatch):
     finally:
         get_kernel.cache_clear()
         kernels.has_sm90_hc_cute.cache_clear()
+
+
+@pytest.mark.parametrize('num_tokens', [1, 4, 8, 9, 12])
+@torch.inference_mode()
+def test_ple_short_single_request_prefill_does_not_oob_on_save(num_tokens):
+    """Single-request prefills shorter than conv_history_size (9) must save full history without IndexError."""
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    config = _config()
+    ple = Qwen4PLE(config, 1, torch.bfloat16, device=device)
+    gen = torch.Generator(device=device).manual_seed(17 + num_tokens)
+    for param in ple.parameters():
+        param.uniform_(-0.1, 0.1, generator=gen)
+    specs = build_state_cache_tensor_specs((), state_specs=ple_state_cache_specs(config, torch.bfloat16))
+    allocation = PackedStateCacheLayout(specs).allocate(4, device)
+    caches = NamedCacheView(specs, allocation.tensor_views)
+
+    ids = torch.arange(1, num_tokens + 1, device=device, dtype=torch.long).unsqueeze(0)
+    hidden = torch.randn((1, num_tokens, config.hc_count * config.hidden_size),
+                         dtype=torch.bfloat16, device=device, generator=gen)
+    lengths = torch.tensor([num_tokens], device=device)
+    prefill = SSMPrefillMetadata.from_lengths([num_tokens], [0]).to_device(device)
+    inputs = torch.tensor([0], device=device)
+    outputs = torch.tensor([[1]], device=device)
+    state = SSMStateMetadata(outputs, inputs, outputs)
+    context = SimpleNamespace(q_start_loc=torch.tensor([0], device=device), q_seqlens=lengths,
+                              kv_seqlens=lengths, state_offsets=inputs, ssm_state_meta=state,
+                              ssm_prefill_meta=prefill, named_state_caches=caches,
+                              is_decoding=False, is_dummy=False, max_q_seqlen=num_tokens)
+    out = ple(hidden, ids, context)
+    assert out.shape == hidden.shape and torch.isfinite(out).all()

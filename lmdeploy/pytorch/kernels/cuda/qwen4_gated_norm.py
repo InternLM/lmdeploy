@@ -87,8 +87,8 @@ def sigmoid_rms_norm(x: torch.Tensor, weight: torch.Tensor, gate: torch.Tensor, 
     return output
 
 
-def try_sigmoid_rms_norm(x: torch.Tensor, weight: torch.Tensor, gate: torch.Tensor | None, eps: float,
-                         *, prefill_layout=None, hopper_reference: bool = False) -> torch.Tensor | None:
+def try_sigmoid_rms_norm(x: torch.Tensor, weight: torch.Tensor, gate: torch.Tensor | None,
+                         eps: float) -> torch.Tensor | None:
     """Use the single-launch Triton sigmoid-gated RMSNorm when shapes match."""
     if _input_error(x, weight, gate) is not None:
         return None
@@ -99,8 +99,8 @@ def try_sigmoid_rms_norm(x: torch.Tensor, weight: torch.Tensor, gate: torch.Tens
     return output
 
 
-def try_sigmoid_rms_norm_strided_z(x: torch.Tensor, weight: torch.Tensor, gate_3d: torch.Tensor, eps: float,
-                                   *, hopper_reference: bool = False) -> torch.Tensor | None:
+def try_sigmoid_rms_norm_strided_z(x: torch.Tensor, weight: torch.Tensor, gate_3d: torch.Tensor,
+                                   eps: float) -> torch.Tensor | None:
     """Zero-copy single-launch gated RMSNorm for `(tokens, heads, 128)` strided gate."""
     if (x.ndim != 2 or x.size(1) != 128 or x.size(0) == 0 or gate_3d.ndim != 3
             or gate_3d.size(2) != 128 or gate_3d.size(0) * gate_3d.size(1) != x.size(0)

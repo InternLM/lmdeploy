@@ -21,6 +21,7 @@ from lmdeploy.pytorch.kernels.cuda.blocked_gemm_fp8 import per_token_group_quant
 from lmdeploy.pytorch.kernels.cuda.moe.blocked_fp8 import fused_moe_blocked_fp8, fused_moe_blocked_fp8_ue8m0
 from lmdeploy.pytorch.kernels.cuda.moe.ep_fp8 import fused_moe_v3_fp8
 from lmdeploy.pytorch.kernels.cuda.moe.fused_moe import _renormalize
+from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
 from lmdeploy.utils import get_logger
 
 from ..step_metadata import register_piecewise_graph_impl

@@ -4,7 +4,6 @@
 import asyncio
 from types import SimpleNamespace
 
-import pytest
 import torch
 
 from lmdeploy.pytorch.compact_state import SSMPrefillMetadata
@@ -274,17 +273,16 @@ def test_p2_1_encode_qwen4_messages_omits_special_tokens_for_im_end():
 
 
 def test_p2_2_multimodal_qwen4_populates_prompt_when_requested():
-    """P2-2: need_prompt_text=True decodes input_ids when vision preprocess omits prompt."""
+    """P2-2: need_prompt_text=True decodes input_ids via self.tokenizer when vision preprocess omits prompt."""
     from lmdeploy.serve.processors.multimodal import MultimodalProcessor
 
     proc = MultimodalProcessor.__new__(MultimodalProcessor)
     proc.backend = 'pytorch'
     proc.defer_image_decode = False
     proc.allowed_media_domains = None
-    proc.chat_template = SimpleNamespace(
-        prepare_multimodal_messages=lambda msgs: msgs,
-        tokenizer=SimpleNamespace(decode=lambda ids: f'decoded:{ids}'),
-    )
+    proc.tokenizer = SimpleNamespace(decode=lambda ids: f'decoded:{ids}')
+    # BaseChatTemplate has no `.tokenizer` attribute; ensure we never touch it.
+    proc.chat_template = SimpleNamespace(prepare_multimodal_messages=lambda msgs: msgs)
     proc.vl_encoder = SimpleNamespace(
         _uses_new_preprocess=True,
         model=SimpleNamespace(get_input_prompt=lambda **kw: [1, 2, 3]),
@@ -301,8 +299,28 @@ def test_p2_2_multimodal_qwen4_populates_prompt_when_requested():
     assert res['prompt'] == 'decoded:[1, 2, 3]'
 
 
+def test_p1_3_cleanup_guided_sessions_handles_none_and_early_return():
+    """P1-3: _cleanup_guided_sessions safely handles None (DP dummy) and drains at _async_step entry."""
+    from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
+
+    removed = []
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.guided_decoding_manager = SimpleNamespace(remove_processor=lambda sid: removed.append(sid))
+
+    # DP dummy passes sampling_inputs=None without crashing.
+    agent._cleanup_guided_sessions(None)
+    assert removed == []
+
+    si = SamplingInputs(session_to_cleanup=[77, 88])
+    agent._cleanup_guided_sessions(si)
+    assert removed == [77, 88]
+    assert si.session_to_cleanup == []
+
+
 def test_p2_11_arspec_fixture_with_real_model_config_shape():
     """P2-11: ARSpec stop/resume works cleanly with valid specdecode_config.model_config."""
+    from lmdeploy.pytorch.messages import MessageStatus, SamplingParam, UpdateTokenMode
+
     cache = CacheConfig(
         max_batches=1,
         block_size=16,
@@ -328,4 +346,12 @@ def test_p2_11_arspec_fixture_with_real_model_config_shape():
     resp = Response(ResponseType.INTERNAL_ENGINE_ERROR, 0, asyncio.Event())
     engine.req_manager.process_request(RequestType.ADD_SESSION, [Request(RequestType.ADD_SESSION, 0, dict(session_id=0), resp)])
     assert resp.type == ResponseType.SUCCESS
+
+    seq = scheduler.sessions[0].add_sequence(torch.tensor([1, 2, 3, 4]), sampling_param=SamplingParam(max_new_tokens=4))
+    scheduler.schedule(is_prefill=True)
+    scheduler.stop_session(0)
+    assert seq.status == MessageStatus.STOPPED
+    seq.update_token_ids(torch.tensor([5, 6]), mode=UpdateTokenMode.INPUTS)
+    seq.state.activate()
+    assert seq.status == MessageStatus.WAITING
     scheduler.shutdown()

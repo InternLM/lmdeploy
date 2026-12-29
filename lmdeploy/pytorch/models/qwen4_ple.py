@@ -13,7 +13,6 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from ..qwen4_prefill import qwen4_prefill_tokens
 from .qwen4_hc import GroupedGemmaRMSNorm
 
 if TYPE_CHECKING:
@@ -541,7 +540,7 @@ class Qwen4PLE(nn.Module):
         conv_saved = False
         if (hidden.is_cuda and torch.version.cuda is not None and self.dilation == 3 and batch.prefill is not None
                 and not batch.prefill.has_active_checkpoints and batch.lengths.numel() == 1 and not context.is_dummy
-                and input_ids.numel() == context.max_q_seqlen):
+                and input_ids.numel() == context.max_q_seqlen and input_ids.numel() >= self.conv_history_size):
             from ..kernels.cuda.qwen4_ple import try_ple_prefill_conv_residual
 
             output = try_ple_prefill_conv_residual(conv_input, hidden, gated_value, self.conv1d.weight[:, 0],

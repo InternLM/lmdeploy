@@ -855,14 +855,20 @@ class BaseModelAgent:
             logprobs=input_logprobs,
         )
 
+    def _cleanup_guided_sessions(self, sampling_inputs: SamplingInputs | None) -> None:
+        """Drain finished guided-decoding sessions before any early return."""
+        to_cleanup = getattr(sampling_inputs, 'session_to_cleanup', None)
+        if to_cleanup:
+            manager = getattr(self, 'guided_decoding_manager', None)
+            if manager is not None:
+                for session_id in to_cleanup:
+                    manager.remove_processor(session_id)
+            sampling_inputs.session_to_cleanup = []
+
     async def async_sampling_logits(self, logits: torch.Tensor, inputs: ModelInputs,
                                     extra_inputs: ExtraInputs, sampling_inputs: SamplingInputs):
         """Sampling logits."""
-        if sampling_inputs.session_to_cleanup:
-            if self.guided_decoding_manager is not None:
-                for session_id in sampling_inputs.session_to_cleanup:
-                    self.guided_decoding_manager.remove_processor(session_id)
-            sampling_inputs.session_to_cleanup = []
+        self._cleanup_guided_sessions(sampling_inputs)
         if self.spec_agent.is_enabled():
             target_logits = getattr(extra_inputs, 'target_logits', None)
             if target_logits is not None and target_logits.device.type == 'npu':
@@ -1249,6 +1255,7 @@ class BaseModelAgent:
         kv_connector_metadata=None,
     ):
         """Asyc forward task."""
+        self._cleanup_guided_sessions(sampling_inputs)
 
         dist_ctx = get_dist_manager().current_context()
         dist_config = dist_ctx.dist_config
@@ -1291,6 +1298,7 @@ class BaseModelAgent:
                 delta,
                 sampling_inputs,
             )
+            self._cleanup_guided_sessions(sampling_inputs)
         elif not inputs.is_dummy:
             # prefill step
             inputs = self._prepare_inputs_prefill(

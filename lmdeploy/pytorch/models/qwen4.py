@@ -27,12 +27,12 @@ from lmdeploy.pytorch.nn.gated_delta import GatedDeltaMeta, GatedDeltaMetaBuilde
 from lmdeploy.pytorch.nn.moe.blocked_fp8 import FusedMoEBlockedF8
 from lmdeploy.pytorch.nn.moe.default import FusedMoE
 from lmdeploy.pytorch.nn.norm import RMSNormGated
-from lmdeploy.pytorch.qwen4_prefill import LONG_PREFILL_TOKENS, hopper_chunk_gdn, qwen4_prefill_tokens
+from lmdeploy.pytorch.qwen4_prefill import hopper_chunk_gdn, qwen4_prefill_tokens
 from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader, load_weight
 from lmdeploy.utils import get_logger
 from lmdeploy.vl.constants import Modality
 
-from ..kernels.cuda.qwen4_small_m_gemm import small_m_bf16_linear, small_m_bf16_linear_argmax
+from ..kernels.cuda.qwen4_small_m_gemm import small_m_bf16_linear
 from ..kernels.cuda.step_metadata.fill_graph_common_inputs import fill_qwen4_decode_graph_inputs
 from .patch import get_build_model_context
 from .qwen3_5 import Qwen3_5GatedDeltaNet
@@ -970,14 +970,15 @@ class Qwen4MoeForConditionalGeneration(nn.Module, DeployModelMixinV1, CudaGraphM
             warm_ple_graph_streams(input_ids.device)
         return eligible
 
+    def reset_cudagraph(self):
+        """Clear cached graph rejections when the runner resets."""
+        self._rejected_graph_keys.clear()
+
     def can_capture_cudagraph(self, graph_key, captured_keys, device):
         """Admit a new graph before executing the stateful capture warmup."""
         if graph_key in self._rejected_graph_keys:
             return False
         batch_size, _, _, _, _, *score_width = graph_key
-        ctx = self.ctx_mgr.current_context()
-        if ctx is not None and ctx.is_dummy and batch_size <= 2:
-            return True
         logger = get_logger('lmdeploy')
         if not score_width:
             short_graphs = sum(key[0] == batch_size and len(key) == len(graph_key) for key in captured_keys)

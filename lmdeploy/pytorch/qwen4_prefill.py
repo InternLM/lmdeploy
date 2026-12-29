@@ -34,8 +34,10 @@ def hopper_chunk_gdn():
 @cache
 def _supports_periodic_checkpoints():
     scan = hopper_chunk_gdn()
+    if not callable(scan):
+        return False
     required = {'state_checkpoints', 'checkpoint_cu_starts', 'checkpoint_every_n_tokens'}
-    return scan is not None and required <= signature(scan).parameters.keys()
+    return required <= signature(scan).parameters.keys()
 
 
 def plan_qwen4_prefill_checkpoints(lengths, histories, steps, *, is_chunk, prefill_tokens=LONG_PREFILL_TOKENS):
@@ -56,7 +58,7 @@ def plan_qwen4_prefill_checkpoints(lengths, histories, steps, *, is_chunk, prefi
         return final_steps, {}
 
     nonzero = sorted({offset for offset in offsets if offset})
-    candidates = {reduce(gcd, nonzero), *nonzero}
+    candidates = {reduce(gcd, nonzero), *(gcd(a, b) for a in nonzero for b in nonzero), *nonzero}
     chosen_interval = None
     chosen_starts = None
     best_score = (-1, -1)

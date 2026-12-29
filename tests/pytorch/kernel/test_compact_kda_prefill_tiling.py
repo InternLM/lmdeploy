@@ -12,8 +12,8 @@ import triton
 def test_hopper_single_request_kda_tiling_is_bitexact(monkeypatch, heads, length, checkpoint):
     from lmdeploy.pytorch.kernels.cuda import indexed_chunk_state as state_module
     from lmdeploy.pytorch.kernels.cuda.indexed_chunk_gated_delta import indexed_chunk_kda
-    if not state_module.IS_NVIDIA_HOPPER or not state_module._is_h200(torch.device('cuda', 0)):
-        pytest.skip('Offline launch selection is H200-only.')
+    if not state_module.IS_NVIDIA_HOPPER or not state_module._is_sm90(torch.device('cuda', 0)):
+        pytest.skip('Offline launch selection is SM90-only.')
     torch.manual_seed(202620)
     q, k, v, gate = [torch.randn(1, length, heads, 128, device='cuda', dtype=torch.bfloat16) / 8
                      for _ in range(4)]
@@ -82,13 +82,12 @@ def test_hopper_single_request_kda_tiling_is_bitexact(monkeypatch, heads, length
         torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize('name,expected', [('NVIDIA H200', True), ('NVIDIA H200 NVL', True),
-                                          ('NVIDIA H100 80GB HBM3', False), ('NVIDIA B200', False)])
-def test_offline_tiling_device_scope(monkeypatch, name, expected):
+@pytest.mark.parametrize('capability,expected', [((9, 0), True), ((8, 0), False), ((8, 9), False), ((10, 0), False)])
+def test_offline_tiling_device_scope(monkeypatch, capability, expected):
     from lmdeploy.pytorch.kernels.cuda import indexed_chunk_state as state_module
-    state_module._is_h200.cache_clear()
-    monkeypatch.setattr(torch.cuda, 'get_device_name', lambda device: name)
+    state_module._is_sm90.cache_clear()
+    monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device: capability)
     try:
-        assert state_module._is_h200(torch.device('cuda', 0)) is expected
+        assert state_module._is_sm90(torch.device('cuda', 0)) is expected
     finally:
-        state_module._is_h200.cache_clear()
+        state_module._is_sm90.cache_clear()

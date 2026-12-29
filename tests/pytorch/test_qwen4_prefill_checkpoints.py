@@ -12,6 +12,8 @@ from lmdeploy.pytorch import qwen4_prefill
     ([512, 547], [0, 0], (448, 512), (0, 512), 512, [0, 1, 2], [-1, 1]),
     ([64, 115, 601], [0, 64, 0], (64, 128, 0), (64, 0, 0), 0, None, None),
     ([128, 547], [0, 64], (128, 576), (128, 576), 512, [0, 0, 1], [1]),
+    ([257, 385, 65, 8, 8, 8], [0, 0, 0, 0, 0, 0], (256, 384, 64, 0, 0, 0),
+     (256, 384, 0, 0, 0, 0), 128, [0, 2, 5, 5, 5, 5, 5], [-1, 0, -1, -1, 1]),
 ])
 def test_qwen4_periodic_checkpoint_plan(monkeypatch, lengths, histories, steps, selected, interval, starts, rows):
     monkeypatch.setattr(qwen4_prefill, '_supports_periodic_checkpoints', lambda: True)

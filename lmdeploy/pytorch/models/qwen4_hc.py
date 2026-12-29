@@ -11,8 +11,6 @@ import torch.nn.functional as F
 from torch import nn
 from torch.nn.modules import module as nn_module
 
-from ..qwen4_prefill import is_qwen4_long_prefill, qwen4_prefill_tokens
-
 
 def _use_triton(residual: torch.Tensor) -> bool:
     return (residual.is_cuda and torch.version.cuda is not None and residual.dtype == torch.bfloat16
