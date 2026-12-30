@@ -33,6 +33,26 @@ The following Prometheus metrics carry `model_name` and `engine` labels:
 | `lmdeploy:external_prefix_cache_load_failures_total` | Counter | Failed load operations that triggered local fallback                   |
 | `lmdeploy:external_prefix_cache_save_failures_total` | Counter | Completed save operations with a failure on any worker                 |
 
+For a completed PyTorch request with an accepted prefill summary, `lmdeploy:prompt_tokens_by_source_total`
+partitions the current prompt into tokens reused locally (`source="local"`), reused after a successful external
+load (`source="external"`) and the remainder (`source="uncached"`). The partition uses the first dispatch.
+Repeated work after preemption does not count as new input. Imported Decode prompts and missing summaries
+are excluded. Compare the sum of these counters with `lmdeploy:request_prompt_tokens_sum` on input workers
+to check coverage.
+
+For example, if 600 of 1,000 tokens are local and another 200 are loaded, the total reuse is 80%.
+The external contribution is 20% of the prompt. The conditional external lookup rate is 200 / 400 = 50%
+if all matches are loaded. Use the existing hits and queries counters for the conditional rate.
+A failed external load can still have a lookup hit. After a retry, the first prefill dispatch determines
+how much of the current prompt was actually reused, including any longer local match after eviction.
+Local and external reuse add up to the cached tokens reported in API usage and the Prefill handoff.
+Failed loads contribute no external reuse.
+
+`lmdeploy:prefill_computed_tokens_total` counts all positions executed through the first accepted prefill
+output. `lmdeploy:prefill_recomputed_tokens_total` counts the subset repeated after rollback during that
+initial prefill. The summary freezes at acceptance and excludes later replay caused by Decode preemption.
+Both counters update when a request finishes, so several chunks may appear at once.
+
 The throughput log also reports the three cumulative transfer counters as
 `External KV (loaded tokens/load failures/save failures)`. Loaded tokens include
 block overlap and retry transfers. Load failures exclude cancelled requests.

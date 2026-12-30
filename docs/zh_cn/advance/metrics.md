@@ -30,6 +30,20 @@ PyTorch 后端分别统计本地前缀缓存和 Mooncake Store，均沿用当前
 | `lmdeploy:external_prefix_cache_load_failures_total` | Counter | 加载失败并回退至本地计算的累计次数            |
 | `lmdeploy:external_prefix_cache_save_failures_total` | Counter | 至少一个 worker 写入失败的已完成写入操作数    |
 
+对于完成且有有效预填充摘要的 PyTorch 请求，`lmdeploy:prompt_tokens_by_source_total` 按首次执行时的来源，
+将本轮输入拆分为本地复用（`source="local"`）、外部加载后复用（`source="external"`）和其余输入（`source="uncached"`）。
+抢占后的重复计算不增加输入。跳过 Decode 导入的请求和缺失摘要的请求。可在输入侧将三项之和与
+`lmdeploy:request_prompt_tokens_sum` 对比，检查统计覆盖率。
+
+例如，输入 1,000 个 token，本地命中 600 个，外部额外加载并复用 200 个，总复用率为 80%，外部贡献为 20%。
+若命中的 token 均加载成功，则外部查询命中率为 200 / 400 = 50%。计算该命中率应使用已有的外部命中和查询计数器。
+加载失败时，查询仍可能命中。重试后，以首次实际执行预填充时跳过的本轮输入为准，包括回收后重新命中的更长本地前缀。
+本地与外部复用之和等于 API 用量和 Prefill 交接中报告的缓存 token 数。加载失败的部分不计入外部复用。
+
+`lmdeploy:prefill_computed_tokens_total` 统计首次预填充结果被接受前实际执行的全部位置数，包含重复计算。
+`lmdeploy:prefill_recomputed_tokens_total` 统计其中因回退而重复执行的位置数。首次预填充结果被接受时，摘要即固定，
+后续 Decode 抢占引发的重算不计入这两个指标。两个计数器在请求完成时更新，一次可能计入多个预填充分块。
+
 吞吐日志中的 `External KV (loaded tokens/load failures/save failures)` 同时打印以上三个累计传输指标。
 加载 token 数包含块重叠和重试产生的传输。加载失败次数排除已取消的请求。多个 worker
 同时报告失败时，同一写入操作只计一次。

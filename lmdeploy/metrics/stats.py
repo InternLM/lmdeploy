@@ -173,6 +173,7 @@ class RequestStats:
         self.lastest_token_time: float = 0.0
         self.finish_time: float = 0.0
         self.finish_reason: ResponseType = None
+        self.prefill = None
 
     def __repr__(self):
         return ('RequestStats(\n'
@@ -290,6 +291,11 @@ class IterationStats:
             # when users visit "/abort_request" endpoint, `req_metrics` might be None
             return
 
+        # The first API read carries the accepted summary once. Keep it
+        # through subsequent outputs, including empty terminal responses.
+        prefill = getattr(outputs.req_metrics, 'prefill', None)
+        if prefill is not None:
+            req_stats.prefill = prefill
         new_generation_tokens = len(outputs.token_ids)
         if outputs.status != ResponseType.SUCCESS:
             req_stats.finish_reason = outputs.status
