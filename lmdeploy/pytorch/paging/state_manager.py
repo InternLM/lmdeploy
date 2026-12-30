@@ -147,7 +147,12 @@ def build_state_manager(cache_config: CacheConfig) -> StateManager | SSMStateMan
     """Select one state owner before allocation; never instantiate both
     pools."""
     if cache_config.compact_state_capacity is not None:
-        return SSMStateManager(cache_config.compact_state_capacity)
+        from ..spec_decode.swa import pool_from, ring_from
+        pool = pool_from(cache_config)
+        return SSMStateManager(cache_config.compact_state_capacity,
+                               draft_leases=pool is not None,
+                               draft_cow=pool is not None,
+                               ring=ring_from(cache_config))
     # state is different from block, we always reserve one state for system use
     num_reserved = 1
     num_state_caches = cache_config.num_state_caches

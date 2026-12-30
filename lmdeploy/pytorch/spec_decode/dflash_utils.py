@@ -245,8 +245,20 @@ def uses_paired_dflash2_store(model_config, cache_config, specdecode_config) -> 
             and is_glm5_dflash2_pair(model_config, specdecode_config.model_config))
 
 
+def supports_draft_decode(cache, spec):
+    """Decode-save capability of a DFlash draft, bounded by the page size."""
+    if spec is None:
+        return False
+    width = spec.num_speculative_tokens + 1
+    return (spec.method == 'dflash' and cache.enable_prefix_caching
+            and cache.compact_state_capacity is not None
+            and (not cache.use_mooncake_store or (1 < width <= cache.block_size
+                and not getattr(cache, 'prefix_cache_decode_store_last_only', False)))
+            and 1 < width <= cache.block_size)
+
+
 def validate_dflash2_prefix_config(model_config, cache_config, dist_config, specdecode_config) -> bool:
-    """Admit only prefill checkpoints of the compact Flash/DFlash2 pair.
+    """Admit paired checkpoints of the compact Flash/DFlash2 pair.
 
     Target and draft use the same logical page table. Model-agent completion follows draft context materialization;
     request admission rejects input scoring before it can publish target-only pages.
@@ -261,10 +273,12 @@ def validate_dflash2_prefix_config(model_config, cache_config, dist_config, spec
             or cache_config.compact_state_capacity is None):
         raise ValueError('DFlash2 prefix caching requires a compact GLM-5.3-Flash target and stateless DFlash2 draft.')
     validate_block_draft_dist_config(dist_config, 'dflash')
-    if (cache_config.prefix_cache_decode_save_first or cache_config.prefix_cache_decode_state_interval):
-        raise ValueError('DFlash2 currently supports prefill prefix checkpoints only; disable decode checkpoint flags.')
-    if cache_config.prefill_save_alignment % 1024:
-        raise ValueError('GLM-5.3-Flash DFlash2 requires prefill_save_alignment to be a multiple of 1024.')
+    if ((cache_config.prefix_cache_decode_save_first or cache_config.prefix_cache_decode_state_interval)
+            and not supports_draft_decode(cache_config, spec)):
+        raise ValueError('DFlash2 decode requires fixed SWA COW, a draft width within one page, '
+                             'and immediate Store publication.')
+    if cache_config.prefill_save_alignment % 64:
+        raise ValueError('GLM-5.3-Flash DFlash2 requires prefill_save_alignment to be a multiple of 64.')
     if cache_config.enable_prefix_caching and cache_config.compact_state_capacity.checkpoint_budget <= 0:
         raise ValueError('DFlash2 prefix caching requires a positive prefix_cache_state_budget.')
     if spec.cache_config.enable_prefix_caching:
@@ -300,9 +314,11 @@ def validate_adaptive_verification_config(engine_config, cache_config, dist_conf
     if distributed and dist_config.moe_tp != 1:
         raise ValueError('DFlash2 adaptive verification requires MoE TP=1 for DP/EP.')
     transfer = cache_config.kv_transfer_config
+    disagg_transfer = (transfer is not None and transfer.is_kv_transfer_instance
+                       and not cache_config.use_mooncake_store)
     if (engine_config.device_type != 'cuda' or engine_config.enable_microbatch
             or engine_config.enable_return_routed_experts or engine_config.enable_replayssm
-            or (transfer is not None and transfer.is_kv_transfer_instance)
+            or disagg_transfer
             or cache_config.role != EngineRole.Hybrid):
         raise ValueError('DFlash2 adaptive verification requires CUDA and hybrid serving. Microbatch, '
                          'routed-expert output, ReplaySSM and KV transfer are unsupported.')

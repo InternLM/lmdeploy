@@ -86,6 +86,25 @@ def _scatter_block(
     return addresses, list(row_block_sizes)
 
 
+def _append_swa(rows, pages, boundary, addresses, sizes, ring=None):
+    """Append immutable draft pages in logical order to the same Store state
+    object."""
+    if not rows and not pages:
+        return
+    from ....spec_decode.swa import DEFAULT_RING
+    ring = ring or DEFAULT_RING
+    page, window = ring.page, ring.window
+    if (not rows or boundary % page or len(pages) != min(window // page, boundary // page)
+            or len(set(pages)) != len(pages)):
+        raise ValueError('Incomplete SWA checkpoint')
+    for base, stride, count in rows:
+        for page in pages:
+            if not 0 <= page < count:
+                raise ValueError('SWA page outside registered pool')
+            addresses.append(base + page * stride)
+            sizes.append(stride)
+
+
 def _state_row_layout(
     registrations: tuple[MooncakeStoreStateRegistration, ...],
 ) -> tuple[tuple[int, int, int], ...]:
@@ -342,6 +361,9 @@ class KVCacheStoreSendingThread(threading.Thread):
             else:
                 block_addresses, block_sizes = _scatter_state(
                     self.state_rows, self.num_state_slots, entry.source_index)
+                _append_swa(getattr(self, 'swa_rows', ()), getattr(request.state, 'swa_pages', ()),
+                            request.state.boundary_tokens, block_addresses, block_sizes,
+                            getattr(self, 'swa_ring', None))
             if self.key_metadata.tagged_shards:
                 block_addresses.append(self.publication_buffer.ctypes.data)
                 block_sizes.append(PUBLICATION_ID_BYTES)
@@ -606,6 +628,9 @@ class KVCacheStoreRecvingThread(threading.Thread):
                 raise ValueError('Mooncake load cannot write the reserved state slot')
             state_addresses, state_sizes = _scatter_state(
                 self.state_rows, self.num_state_slots, request.state_destination)
+            _append_swa(getattr(self, 'swa_rows', ()), request.swa_pages,
+                        request.remote_block_count * self.key_metadata.block_size, state_addresses, state_sizes,
+                        getattr(self, 'swa_ring', None))
             keys.append(build_store_key(self.key_metadata, self.tp_rank, request.block_hashes[-1], group_id=1))
             addresses.append(state_addresses)
             sizes.append(state_sizes)

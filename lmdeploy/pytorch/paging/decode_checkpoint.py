@@ -196,7 +196,12 @@ class DecodeCheckpointCoordinator:
                                            reference.unit_id if local else -1, reference.unit_id if store else -1,
                                            blocks, len(copies), reference))
                 # The worker resolves the exact source unit from its verified output table.
-                copies.append((row, step, -1, reference.unit_id))
+                pages = ()
+                if owner.draft_pages is not None:
+                    from ..spec_decode.swa import decode_plan
+                    pages = decode_plan(owner.draft_pages, owner._check_reference(reference), owner.bank_for(seq),
+                                        owner.ring)
+                copies.append((row, step, -1, reference.unit_id, *pages))
                 continue
             local_slot = (-1 if pending.is_pending and pending.step == step
                           else checkpoints.reserve_decode_snapshot())

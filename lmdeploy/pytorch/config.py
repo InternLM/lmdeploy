@@ -216,6 +216,10 @@ class CacheConfig:
     max_session_len: int | None = None
     # Extra positions visible to decode kernels before stopping is checked.
     decode_lookahead: int = 0
+    # Admitted draft SWA pool (``swa.Pool``) or None. One immutable description
+    # of enablement (slots) and ring geometry, sent to every worker with the
+    # cache config so scheduler, workers and executor address the same pages.
+    draft_swa: Any = None
 
     def resolve_session_len(self, session_len: int | None) -> int:
         """Limit a session to the usable unsharded cache, reserving one spare

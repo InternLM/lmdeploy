@@ -113,6 +113,10 @@ class WorkerWrapperBase:
         """Gather free mem."""
         return self.model_agent.get_free_mem()
 
+    def probe_draft_swa(self) -> bool:
+        """Report whether this rank can pack draft context KV."""
+        return self.model_agent.probe_draft_swa()
+
     def set_cache_config(self, cache_config: CacheConfig, spec_cache_config: CacheConfig = None):
         """Set all cache config."""
         self.model_agent.set_cache_config(cache_config, spec_cache_config)

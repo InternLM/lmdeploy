@@ -65,6 +65,10 @@ class UniExecutor(ExecutorBase):
         """Gather available memory."""
         return [self.model_agent.get_free_mem()]
 
+    def _probe_draft_packing(self) -> list[bool]:
+        """Report the local draft's packing capability without an RPC."""
+        return [self.model_agent.probe_draft_swa()]
+
     def set_cache_config(self, cache_config: CacheConfig, spec_cache_config: CacheConfig = None):
         """Set all cache config."""
         self.model_agent.set_cache_config(cache_config, spec_cache_config)

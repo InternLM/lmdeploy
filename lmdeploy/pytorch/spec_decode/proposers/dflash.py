@@ -31,6 +31,13 @@ class DFlash(BaseSpecProposer):
     """DFlash proposer with one-shot block drafting."""
 
     proposal_method = ProposalMethod.DIFFUSION
+    _context_kv = None
+    _draft_aliases = None
+
+    def reset_graph_state(self):
+        """Drop derived GPU state captured against the previous weights."""
+        self._context_kv = None
+        self._draft_aliases = None
 
     def build_model(self, empty_init: bool, target_model: torch.nn.Module = None, build_model_ctx=None):
         if target_model is None:
@@ -114,6 +121,21 @@ class DFlash(BaseSpecProposer):
         )
         context_inputs, target_hidden, context_lengths, query_start_positions = \
             self._prepare_context_materialization(inputs, extra_inputs)
+        if inputs.is_decoding:
+            from .context_kv import ContextKV
+            model = self._draft_model()
+            # Fixtures and removed-cache runners may expose no draft KV cache.
+            cache = getattr(cache_engine, 'gpu_cache', None)
+            if cache and (self._context_kv is None or not self._context_kv.matches(model, cache)) \
+                    and ContextKV.supported(model, cache):
+                self._context_kv = ContextKV(model, cache)
+                logger.info('DFlash2 fused context KV enabled')
+            eager = getattr(getattr(getattr(self, 'model', None), 'backend_config', None), 'eager_mode', False)
+            if (not eager and cache and self._context_kv is not None and self._context_kv.fused_kernel
+                    and self._context_kv.matches(model, cache)):
+                from ..swa import ring_from
+                self._context_kv.capture(model, context_inputs, target_hidden,
+                                         ring_from(cache_engine.cache_config))
         self._materialize_context(context_inputs, target_hidden, cache_engine)
         if not inputs.is_decoding:
             return None
@@ -226,6 +248,7 @@ class DFlash(BaseSpecProposer):
         context_inputs: ModelInputs,
         target_hidden: torch.Tensor,
         cache_engine: CacheEngine,
+        valid: torch.Tensor | None = None,
     ):
         """Project target aux hidden states into the draft KV cache."""
         if target_hidden.numel() == 0:
@@ -233,8 +256,14 @@ class DFlash(BaseSpecProposer):
         if context_inputs.is_dummy and context_inputs.dp_meta is not None:
             # No request state to commit. Query participation is independent.
             return
-        context_inputs = prepare_context_inputs(context_inputs)
         kv_caches = cache_engine.gpu_cache
+        plan = self._context_kv
+        if (plan is not None and plan.fused_kernel and valid is not None
+                and target_hidden.shape == (valid.numel() * context_inputs.max_q_seqlen, plan.fc_in_features)
+                and target_hidden.dtype == torch.bfloat16 and plan.matches(self._draft_model(), kv_caches)):
+            # Local projection only. Do not build attention or target DP/SSM metadata.
+            return plan.run(self._draft_model(), context_inputs, target_hidden, valid, cache_engine.cache_config)
+        context_inputs = prepare_context_inputs(context_inputs)
         ctx_mgr = self.model.ctx_mgr
         with step_ctx_manager(ctx_mgr):
             context = ctx_mgr.build_context(
@@ -313,6 +342,29 @@ class DFlash(BaseSpecProposer):
         )
         return context_inputs, target_hidden, context_lengths, query_start_positions
 
+    def _prefill_windows(self, inputs, hidden, cache_engine):
+        from ...model_inputs import StepContext
+        from ..swa import install_aliases, materialize, ring_from
+        model = self._draft_model()
+        cache = cache_engine.gpu_cache
+        ring = ring_from(cache_engine.cache_config)
+        plan = self._context_kv
+        if plan is None or not plan.matches(model, cache):
+            # Rebuild on demand: graph reset after a weight update clears the
+            # plan, and runners without prefill warmup never re-capture it.
+            from .context_kv import ContextKV
+            if not ContextKV.weights_supported(model, cache):
+                raise RuntimeError('DFlash2 SWA requires fused context KV weights')
+            plan = self._context_kv = ContextKV(model, cache)
+        _, pos = StepContext.get_mask_and_position_ids(inputs)
+        with record_function('dflash_swa_prefill'):
+            materialize(model, cache, hidden, pos, inputs.draft_windows, ring)
+            pool = getattr(cache_engine.cache_config, 'draft_swa', None)
+            if pool is not None:
+                if self._draft_aliases is None:
+                    self._draft_aliases = hidden.new_full((pool.slots, ring.pages, 2), -1, dtype=torch.long)
+                install_aliases(self._draft_aliases, inputs.draft_windows)
+
     def materialize_context(
         self,
         model_inputs: ModelInputs,
@@ -324,8 +376,24 @@ class DFlash(BaseSpecProposer):
         if cache_engine is None:
             raise RuntimeError('DFlash requires a draft cache engine for context K/V materialization.')
 
-        context_inputs, target_hidden, _, _ = self._prepare_context_materialization(model_inputs, extra_inputs)
-        self._materialize_context(context_inputs, target_hidden, cache_engine)
+        context_inputs, target_hidden, context_lengths, _ = self._prepare_context_materialization(
+            model_inputs, extra_inputs)
+        if getattr(getattr(cache_engine, 'cache_config', None), 'draft_swa', None) and not model_inputs.is_dummy:
+            if not model_inputs.is_decoding:
+                self._prefill_windows(context_inputs, target_hidden, cache_engine)
+            elif model_inputs.state_offsets is not None:
+                from ..swa import remap, ring_from
+                ring = ring_from(cache_engine.cache_config)
+                self._materialize_context(
+                    remap(context_inputs, model_inputs.state_offsets, self._draft_aliases, ring),
+                    target_hidden,
+                    cache_engine,
+                    context_lengths,
+                )
+            else:
+                self._materialize_context(context_inputs, target_hidden, cache_engine)
+        else:
+            self._materialize_context(context_inputs, target_hidden, cache_engine)
 
     def _project_masks(self, hidden_states, batch, length):
         """Project only the mask positions, excluding the anchor of each
@@ -385,7 +453,21 @@ class DFlash(BaseSpecProposer):
         query_inputs = self._build_query_inputs(model_inputs, context_lengths, extra_inputs.next_token_ids,
                                                 query_start_positions=query_start_positions)
 
-        self._materialize_context(context_inputs, target_hidden, cache_engine)
+        proposal_history = query_inputs.history_lengths
+        if getattr(getattr(cache_engine, 'cache_config', None), 'draft_swa', None) and not model_inputs.is_dummy:
+            from ..swa import remap, ring_from
+            ring = ring_from(cache_engine.cache_config)
+            slots = model_inputs.state_offsets
+            if model_inputs.is_decoding:
+                self._materialize_context(remap(context_inputs, slots, self._draft_aliases, ring),
+                                          target_hidden, cache_engine, context_lengths)
+            else:
+                self._prefill_windows(context_inputs, target_hidden, cache_engine)
+            query_inputs = remap(query_inputs, slots, self._draft_aliases, ring)
+        elif self._context_kv is not None and model_inputs.is_decoding:
+            self._materialize_context(context_inputs, target_hidden, cache_engine, context_lengths)
+        else:
+            self._materialize_context(context_inputs, target_hidden, cache_engine)
         local_batch = model_inputs.seq_length.numel()
         active = not model_inputs.is_dummy and not (model_inputs.is_chunk and not model_inputs.is_last_chunk)
         query_inputs = prepare_query(self, query_inputs, cache_engine)
@@ -437,7 +519,7 @@ class DFlash(BaseSpecProposer):
                     extra_inputs.draft_features = selected[3]
             extra_inputs.proposal = CandidateProposal(
                 candidates, probs, draft_token_ids.clone(), extra_inputs.next_token_ids.clone(),
-                query_inputs.history_lengths[:local_batch].clone(),
+                proposal_history[:local_batch].clone(),
                 torch.full((batch_size,), not model_inputs.is_dummy, device=logits.device, dtype=torch.bool),
                 sequence_ids=sampling_inputs.sequence_ids.clone())
             return draft_token_ids

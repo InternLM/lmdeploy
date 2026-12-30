@@ -189,6 +189,75 @@ class DFlash2DraftModel(DFlashDraftModel):
         self.candidate_selector = CandidateSelector(config, dtype=dtype, device=device)
         self.selector_graphs = {}
 
+    def context_kv_packable(self) -> bool:
+        """Whether this draft can repack TP-local K/V rows for the context
+        projection.
+
+        The layout contract lives with the model; the proposer and the SWA planner must not interpret QKV internals.
+        """
+        if getattr(self.config, 'quantization_config', None):
+            return False
+        if not len(self.layers):
+            return False
+        eps = self.layers[0].self_attn.k_norm.eps
+        for layer in self.layers:
+            attn = layer.self_attn
+            proj = attn.qkv_proj
+            norm = attn.k_norm.weight
+            if attn.k_norm.eps != eps or getattr(proj, 'lora_adapters', None) or proj.bias is not None:
+                return False
+            if not proj.weight.is_cuda or proj.weight.ndim != 2 or norm.ndim != 1:
+                return False
+            rows = int(proj.weight.shape[0])
+            head_dim = int(norm.shape[0])
+            if head_dim <= 0 or rows % 6 or (rows // 6) % head_dim:
+                return False
+            width = rows // 6
+            if tuple(getattr(proj, 'all_out_features', ())) != (4 * width, width, width):
+                return False
+            # QKV consumes the draft hidden size, not the fused target feature width.
+            if int(proj.weight.shape[1]) != int(self.config.hidden_size):
+                return False
+        return True
+
+    def context_kv_weights(self):
+        """Return packed TP-local K/V projection rows, K norm weights and eps.
+
+        Layer-major ``[K, V]`` rows skip the query partition; both the fused kernel and the PyTorch projection consume
+        this description. The packed rows are cached per weight generation, so a reload never serves stale ones.
+        """
+        if not self.context_kv_packable():
+            raise ValueError('DFlash draft context KV weights cannot be packed.')
+        generation = getattr(self, '_kv_generation', 0)
+        cached = self.__dict__.get('_context_kv_weights')
+        if cached is not None and cached[0] == generation:
+            return cached[1], cached[2], cached[3]
+        layers = [layer.self_attn for layer in self.layers]
+        packed = torch.cat([a.qkv_proj.weight[a.qkv_proj.all_out_features[0]:] for a in layers])
+        norm = torch.stack([a.k_norm.weight for a in layers])
+        weights = (generation, packed, norm, layers[0].k_norm.eps)
+        self._context_kv_weights = weights
+        return packed, norm, weights[3]
+
+    def context_kv_project(self, hidden, position_ids):
+        """Project target-context states to packed K/V rows and build RoPE
+        tables.
+
+        One entry for both consumers: the SWA prefill scatter and the fused decode kernel. It binds the packed rows to
+        this weight generation and keeps the RoPE contract inside the model.
+        """
+        projected = self.project_target_hidden(hidden)
+        rope = self._rotary_pos_emb_for_context(projected, position_ids)
+        return F.linear(projected, self.context_kv_weights()[0]), rope
+
+    def release_context_kv_weights(self):
+        """Drop derived packing before an offload moves parameters to CPU.
+
+        ``_context_kv_weights`` is a plain attribute, so ``Module.to`` never moves it. Replacing only the KV cache keeps
+        it reusable; an offload must release it explicitly.
+        """
+        self.__dict__.pop('_context_kv_weights', None)
+
     def select_proposal(self, hidden, logits, anchor_ids, temperature, is_greedy, seeds=None, offsets=None,
                         *, adaptive=False):
         """Use the smallest captured batch bucket that fits, or select
@@ -205,6 +274,7 @@ class DFlash2DraftModel(DFlashDraftModel):
         Track normalized names across shards; the post-load hook checks completeness only after all shards have been
         loaded.
         """
+        self._kv_generation = getattr(self, '_kv_generation', 0) + 1
         required = {name for name, _ in self.named_parameters()
                     if '_conv.' in name or name.startswith('candidate_selector.')}
         # ModelWeightLoader invokes this method once per checkpoint shard.

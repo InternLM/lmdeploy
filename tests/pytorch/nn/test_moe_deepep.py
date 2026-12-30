@@ -182,6 +182,67 @@ def test_deepep_buffer_uses_internal_default_token_limit(monkeypatch):
     assert td.DeepEPBuffer.destroy() is False
 
 
+def test_deepep_mode_cleans_low_latency_only_after_normal_use(monkeypatch):
+    from lmdeploy.pytorch.backends.cuda import token_dispatcher as td
+
+    class FakeBuffer:
+
+        def __init__(self):
+            self.clean_calls = 0
+
+        def clean_low_latency_buffer(self, *args):
+            self.clean_calls += 1
+
+    buf = FakeBuffer()
+    other_buf = FakeBuffer()
+    monkeypatch.setattr(td, 'Buffer', FakeBuffer)
+    monkeypatch.setattr(td, 'use_deepep', True)
+    monkeypatch.setattr(td.DeepEPBuffer, '_buffer_common', buf)
+    monkeypatch.setattr(td.DeepEPBuffer, '_deepep_mode', td.DeepEPMode.AUTO)
+    monkeypatch.setattr(td.DeepEPBuffer, '_latest_mode', td.DeepEPMode.AUTO)
+    monkeypatch.setattr(td.DeepEPBuffer, '_low_latency_buffer_dirty', False)
+    monkeypatch.setattr(td.DeepEPBuffer, '_hidden_size', 16)
+    monkeypatch.setattr(td.DeepEPBuffer, '_num_experts', 4)
+
+    # Normal -> LowLatency without normal-mode DeepEP dispatch (e.g. MegaMoE) skips cleanup.
+    assert td.DeepEPBuffer.set_deepep_mode(td.DeepEPMode.NORMAL) == (td.DeepEPMode.NORMAL, False)
+    assert td.DeepEPBuffer.set_deepep_mode(td.DeepEPMode.LOW_LATENCY) == (td.DeepEPMode.LOW_LATENCY, False)
+    assert buf.clean_calls == 0
+
+    # Marking a non-common buffer does not dirty _buffer_common.
+    td.DeepEPBuffer.mark_normal_buffer_used(other_buf)
+    assert td.DeepEPBuffer.set_deepep_mode(td.DeepEPMode.NORMAL) == (td.DeepEPMode.NORMAL, False)
+    assert td.DeepEPBuffer.set_deepep_mode(td.DeepEPMode.LOW_LATENCY) == (td.DeepEPMode.LOW_LATENCY, False)
+    assert buf.clean_calls == 0
+
+    # Normal-mode dispatch on _buffer_common dirties it -> next switch to LowLatency cleans once.
+    assert td.DeepEPBuffer.set_deepep_mode(td.DeepEPMode.NORMAL) == (td.DeepEPMode.NORMAL, False)
+    td.DeepEPBuffer.mark_normal_buffer_used(buf)
+    assert td.DeepEPBuffer.set_deepep_mode(td.DeepEPMode.LOW_LATENCY) == (td.DeepEPMode.LOW_LATENCY, True)
+    assert buf.clean_calls == 1
+
+    # Subsequent Normal -> LowLatency without another normal dispatch skips cleanup again.
+    assert td.DeepEPBuffer.set_deepep_mode(td.DeepEPMode.NORMAL) == (td.DeepEPMode.NORMAL, False)
+    assert td.DeepEPBuffer.set_deepep_mode(td.DeepEPMode.LOW_LATENCY) == (td.DeepEPMode.LOW_LATENCY, False)
+    assert buf.clean_calls == 1
+
+    # Dirty from AUTO or LOW_LATENCY must still clean on the next LOW_LATENCY switch.
+    monkeypatch.setattr(td.DeepEPBuffer, '_latest_mode', td.DeepEPMode.AUTO)
+    td.DeepEPBuffer.mark_normal_buffer_used(buf)
+    assert td.DeepEPBuffer.set_deepep_mode(td.DeepEPMode.LOW_LATENCY) == (td.DeepEPMode.LOW_LATENCY, True)
+    assert buf.clean_calls == 2
+
+    td.DeepEPBuffer.mark_normal_buffer_used(buf)
+    assert td.DeepEPBuffer.set_deepep_mode(td.DeepEPMode.LOW_LATENCY) == (td.DeepEPMode.LOW_LATENCY, True)
+    assert buf.clean_calls == 3
+
+    # Marking dirty with no common buffer is a no-op and never reports cleaned=True.
+    monkeypatch.setattr(td.DeepEPBuffer, '_buffer_common', None)
+    td.DeepEPBuffer.mark_normal_buffer_used()
+    assert td.DeepEPBuffer.set_deepep_mode(td.DeepEPMode.LOW_LATENCY) == (td.DeepEPMode.LOW_LATENCY, False)
+    assert td.DeepEPBuffer._low_latency_buffer_dirty is False
+
+
 def test_disposible_tensor_dispose_is_best_effort_with_extra_refs():
     from lmdeploy.pytorch.backends.cuda.token_dispatcher import DisposibleTensor
 

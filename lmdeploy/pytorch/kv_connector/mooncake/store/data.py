@@ -489,6 +489,7 @@ class MooncakeStoreLoadRequest:
     state_slot: int | None = None
     state_unit_id: int | None = None
     return_routed_experts: bool = False
+    swa_pages: tuple[int, ...] = ()
 
     def __post_init__(self):
         if self.state_unit_id is not None:
@@ -524,6 +525,7 @@ class MooncakeStoreCompactStateSave:
     boundary_tokens: int
     forward_end: int
     boundary_hash: bytes
+    swa_pages: tuple[int, ...] = ()
 
     def __post_init__(self):
         if type(self.unit_id) is not int or self.unit_id <= 0:

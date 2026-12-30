@@ -96,6 +96,15 @@ def _resolve_device_backend(extra_config: Mapping[str, Any], device_type: str) -
     return backend
 
 
+def _registration_slots(counts):
+    """Contiguous 1-based log indices per segment and the overall total."""
+    slots, start = [], 1
+    for count in counts:
+        slots.append(range(start, start + count))
+        start += count
+    return slots, start - 1
+
+
 class MooncakeStoreWorker:
     """Worker-side component of the Mooncake Store connector."""
 
@@ -275,6 +284,8 @@ class MooncakeStoreWorker:
             state_registrations=self._registered_state_regions,
             routed_experts_cache=self._routed_experts_cache,
         )
+        receiver.swa_rows = self._swa_rows
+        receiver.swa_ring = self._swa_ring
         receiver.start()
         self.kv_recv_thread = receiver
 
@@ -304,6 +315,8 @@ class MooncakeStoreWorker:
             state_registrations=self._registered_state_regions,
             routed_experts_cache=self._routed_experts_cache,
         )
+        sender.swa_rows = self._swa_rows
+        sender.swa_ring = self._swa_ring
         sender.start()
         self.kv_send_thread = sender
 
@@ -556,6 +569,21 @@ class MooncakeStoreWorker:
                                     routed_experts_shape=route_shape)
         registrations, backing_storages = (
             self._build_registrations(kv_caches) if kv_caches else ((), 0))
+        # The draft ring has a different physical capacity from the target FA pool.
+        swa = tuple(r for r in registrations if r.name.startswith('swa_window.'))
+        registrations = tuple(r for r in registrations if not r.name.startswith('swa_window.'))
+        self._swa_rows = ()
+        self._swa_ring = None
+        if swa:
+            from ....spec_decode.swa import ring_from
+            self._swa_ring = ring_from(self._cache_config)
+            rows = []
+            for r in swa:
+                count = kv_caches[r.name].shape[0]
+                if not count or r.size % count:
+                    raise ValueError('Invalid SWA page stride')
+                rows.append((r.address, r.size // count, count))
+            self._swa_rows = tuple(rows)
         state_registrations, state_backing_storages = self._build_state_registrations(state_cache_pools)
         row_block_sizes = self._prepare_transfer_layout(registrations) if registrations else ()
         # Publish the same immutable identity to lookup and both transfer threads.
@@ -572,23 +600,26 @@ class MooncakeStoreWorker:
             self._publication_buffer = buf
             publication_registration = (MooncakeStoreRegistration('publication_ids', buf.ctypes.data, buf.nbytes),)
             self.key_metadata = replace(self.key_metadata, tagged_shards=True)
-        total = len(registrations) + len(state_registrations) + len(route_registrations) + len(publication_registration)
-        total_bytes = sum(registration.size for registration in registrations)
-        total_bytes += sum(registration.size for registration in state_registrations)
+        segments = (swa, registrations, state_registrations, publication_registration, route_registrations)
+        slots, total = _registration_slots(len(segment) for segment in segments)
+        total_bytes = sum(registration.size for segment in segments[1:3] for registration in segment)
         total_bytes += sum(registration.size for registration in route_registrations)
-        for index, registration in enumerate(registrations, start=1):
+        total_bytes += sum(r.size for r in swa)
+        for index, registration in zip(slots[0], swa, strict=True):
             self._register_buffer(registration, index, total)
-        for index, registration in enumerate(state_registrations, start=len(registrations) + 1):
+        for index, registration in zip(slots[1], registrations, strict=True):
+            self._register_buffer(registration, index, total)
+        for index, registration in zip(slots[2], state_registrations, strict=True):
             self._register_buffer(
                 MooncakeStoreRegistration(registration.name, registration.address, registration.size),
                 index,
                 total,
             )
-        for registration in publication_registration:
-            self._register_buffer(registration, len(registrations) + len(state_registrations) + 1, total)
+        for index, registration in zip(slots[3], publication_registration, strict=True):
+            self._register_buffer(registration, index, total)
             total_bytes += registration.size
         self._registered_regions = registrations
-        for index, registration in enumerate(route_registrations, start=total - len(route_registrations) + 1):
+        for index, registration in zip(slots[4], route_registrations, strict=True):
             self._register_buffer(registration, index, total)
         self._row_block_sizes = row_block_sizes
         self._registered_state_regions = state_registrations

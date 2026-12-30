@@ -34,9 +34,10 @@ class SchedulerSequenceARSpec(SchedulerSequenceDefault):
         self._recompute_compact_on_resume = False
         self._strategy: ARSpecSequenceStrategy = self._seq_meta.strategy
         # MTP cache identity includes the next token used to complete the
-        # draft checkpoint. Other methods retain the configured rewind policy.
+        # draft checkpoint; DFlash2 SWA checkpoints are self-contained.
         self.prefix_cache.recompute_overlap.recompute_blocks = (
-            0 if self._seq_meta.prefix_cache_token_lookahead else self._strategy.recompute_blocks)
+            0 if (self._seq_meta.prefix_cache_token_lookahead or self._seq_meta.draft_swa)
+            else self._strategy.recompute_blocks)
 
     @property
     def num_valid_ids(self):

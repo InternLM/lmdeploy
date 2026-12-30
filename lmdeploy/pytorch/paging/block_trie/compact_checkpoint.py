@@ -2,6 +2,7 @@
 """Trie ownership of direct compact units; no state snapshot copy interface."""
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 
 import numpy as np
@@ -267,12 +268,13 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
         bank = owner.bank_for(seq)
         self.collect_completed()
         old_node = seq.prefix_cache.decode_checkpoint_node
-        while owner.get_num_free_optional() == 0:
-            # Do not evict this request's last accepted checkpoint to make room
-            # for an unconfirmed replacement.
-            # Readers/Store may retain an evicted unit, so recheck physical capacity.
-            candidates = (node for node in self._index.unique_nodes() if node is not old_node)
-            if self._evict_checkpoints(candidates, 1) == 0:
+        reclaimable = self._reclaimable_candidates(bank, step, exclude=old_node, decode=True)
+        if reclaimable is None:
+            return None
+        while owner.checkpoint_credits(bank, step, decode=True) == 0:
+            # Do not evict this request's last accepted checkpoint or units still
+            # held by Store/in-flight readers that cannot immediately free credits.
+            if self._evict_checkpoints(reclaimable, 1) == 0:
                 return None
         return owner.reserve_decode_snapshot(access_id, bank, step)
 
@@ -487,6 +489,55 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
                 or (checkpoint is not None and checkpoint.state_reference is not None
                     and checkpoint.state_reference.producing))
 
+    def _is_immediately_recyclable(self, candidate: Node) -> bool:
+        """Return whether dropping ``candidate``'s trie reference immediately
+        frees its compact unit."""
+        if self.is_pinned(candidate):
+            return False
+        checkpoint = candidate.state_checkpoint
+        if checkpoint is None or checkpoint.state_reference is None:
+            return False
+        ref = checkpoint.state_reference
+        if not ref.active:
+            return False
+        unit = ref._unit
+        return unit.bank is None and not unit.accesses and sum(unit.holders.values()) == 1
+
+    def _reclaimable_candidates(self, bank, step, *, exclude=None, decode: bool = False) -> list[Node] | None:
+        """Return immediately recyclable checkpoints that can satisfy
+        admission, or None if impossible."""
+        owner = self._state_manager
+        if owner.checkpoint_credits(bank, step, decode=decode) > 0:
+            return []
+        recyclable: list[Node] = []
+        releasable: Counter[int] = Counter()
+        for candidate in self._index.unique_nodes():
+            if candidate is exclude or not self._is_immediately_recyclable(candidate):
+                continue
+            recyclable.append(candidate)
+            unit = candidate.state_checkpoint.state_reference._unit
+            if owner.draft_pages is not None and unit.pages:
+                releasable.update(unit.pages.values())
+        unit_short = (owner.get_num_free_optional() < 1
+                      or (owner._free_draft_windows is not None and len(owner._free_draft_windows) < 1))
+        if owner.get_num_free_optional() + len(recyclable) < 1:
+            return None
+        if owner._free_draft_windows is not None and len(owner._free_draft_windows) + len(recyclable) < 1:
+            return None
+        if owner.draft_pages is not None:
+            aliases = (bank.aliases if bank is not None else None) if decode else owner._reusable_draft_aliases(bank)
+            needed = owner.draft_pages.pages_needed(step, aliases)
+            recoverable_pages = {p for p, count in releasable.items() if owner.draft_pages.refs[p] == count}
+            if len(owner.draft_pages.free) + len(recoverable_pages) < needed:
+                return None
+            if not unit_short:
+                recyclable = [
+                    candidate for candidate in recyclable
+                    if any(p in recoverable_pages
+                           for p in candidate.state_checkpoint.state_reference._unit.pages.values())
+                ]
+        return recyclable
+
     def _allocate_checkpoint(self, node, step, seq):
         """Reserve the indivisible state/tail bundle before changing trie
         truth."""
@@ -495,13 +546,13 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
         owner = self._state_manager
         bank = owner.bank_for(seq)
         self.collect_completed()
-        while owner.get_num_free_optional() == 0:
-            # Replacement cannot overwrite/reuse a unit that a detached node's
-            # consumer still holds. Eviction may drop only a logical reference,
-            # so keep checking physical capacity. Never evict our old node to
-            # fake replacement atomicity.
-            candidates = (candidate for candidate in self._index.unique_nodes() if candidate is not node)
-            if self._evict_checkpoints(candidates, 1) == 0:
+        reclaimable = self._reclaimable_candidates(bank, step, exclude=node)
+        if reclaimable is None:
+            return None
+        while owner.checkpoint_credits(bank, step) == 0:
+            # Replacement cannot overwrite/reuse a unit held by Store or an
+            # in-flight consumer. Evict only immediately recyclable entries.
+            if self._evict_checkpoints(reclaimable, 1) == 0:
                 return None
         reference = owner.reserve_checkpoint(bank, step)
         try:
