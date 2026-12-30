@@ -51,6 +51,36 @@ checkpoint objects divided by the configured cache-region size. Prefix-cache hit
 the engine actually skips when a request is first scheduled. Turbomind currently reports scheduler metrics for DP 1;
 per-rank Turbomind metrics with DP greater than 1 are not yet supported.
 
+## Request latency
+
+Use `lmdeploy:request_tpot_seconds` for the distribution of time per output token (TPOT) across completed requests.
+Each request contributes its first-to-last engine output interval divided by the number of generated tokens after
+the first. Empty terminal responses do not extend this interval. Use the following expressions for the mean
+across requests and the mean across tokens, respectively. In split deployments select Decode workers for both.
+
+```promql
+sum by (model_name) (rate(lmdeploy:request_tpot_seconds_sum[5m]))
+/
+sum by (model_name) (rate(lmdeploy:request_tpot_seconds_count[5m]))
+```
+
+```promql
+sum by (model_name) (rate(lmdeploy:request_tpot_decode_seconds_total[5m]))
+/
+sum by (model_name) (rate(lmdeploy:request_tpot_tokens_total[5m]))
+```
+
+- `lmdeploy:request_tpot_skipped_total` counts short requests, missing boundaries and invalid timestamps by reason.
+- `lmdeploy:iter_token_latency` measures the interval between nonempty engine outputs.
+  `lmdeploy:time_per_output_token_seconds` divides that interval by the number of new tokens in the output.
+  A speculative decoding iteration can return several tokens.
+- Worker TTFT ends when the API process receives its first nonempty output. Worker E2E ends at the final response.
+  Both start at dispatch after handle acquisition. Client measurements also reflect routing and transport.
+- On Decode, an imported first token is timestamped locally once KV is ready. The worker skips local queue,
+  prefill and inference histograms for imported prompts. Select Prefill workers for these phases.
+- `lmdeploy:request_timing_invalid_total` counts omitted phase samples. Queue time now has buckets below 300 ms.
+  During a rolling upgrade, calculate quantiles separately for each bucket layout.
+
 ## Dedicated monitoring port
 
 Use `--monitoring-port` to serve `/health` and `/metrics` from a separate thread

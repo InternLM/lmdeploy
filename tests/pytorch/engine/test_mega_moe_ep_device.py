@@ -38,6 +38,12 @@ def test_mega_moe_ep_device(monkeypatch, device_type, moe_backend, dp, ep, devic
     )
     new_group = Mock(side_effect=lambda **kwargs: kwargs)
     monkeypatch.setattr(dist, 'new_group', new_group)
+
+    def gather_topologies(topologies, local, group):
+        assert group['backend'] == 'gloo' and len(group['ranks']) == config.world_size
+        topologies[:] = [local] * config.world_size
+
+    monkeypatch.setattr(dist, 'all_gather_object', gather_topologies)
     current_device = Mock(return_value=device)
     monkeypatch.setattr(torch.cuda, 'current_device', current_device)
 
