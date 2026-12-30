@@ -1,0 +1,485 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+"""Regenerate lmdeploy-dashboard.json with python generate_dashboard.py."""
+
+import json
+from pathlib import Path
+from string import ascii_uppercase
+
+DS = {'type': 'prometheus', 'uid': '${DS_PROMETHEUS}'}
+GROUP = 'pd_group="$pd_group"'
+MODEL = GROUP + ',model_name="$model_name"'
+SCOPE = GROUP + ',instance=~"$instance"'
+SCOPED_MODEL = SCOPE + ',model_name="$model_name"'
+INPUT = 'prefill|hybrid'
+OUTPUT = 'decode|hybrid'
+ALL = 'prefill|decode|hybrid'
+POOL = '$pool'
+UID = 'b281712d-8bff-41ef-9f3f-71ad43c05e9b'
+INSTANCE = '{{pd_role}} · {{pd_instance}} · {{instance}}'
+GROUP_KEYS = 'pd_group,pd_role,job,instance,model_name,engine'
+TARGET = 'pd_group,pd_role,job,instance'
+COLOR = {
+    'Avg': 'gray',
+    'P50': 'blue',
+    'P90': 'purple',
+    'P95': 'orange',
+    'P99': 'red',
+    'Local': 'blue',
+    'External lookup': 'purple',
+    'Overall': 'green',
+}
+
+
+def selector(name, role=ALL, extra=''):
+    """Scope a metric to the selected deployment, model, instances and
+    roles."""
+    match = SCOPED_MODEL + f',pd_role=~"{role}"'
+    if extra:
+        match += ',' + extra
+    return 'lmdeploy:' + name + '{' + match + '}'
+
+
+def aggregate(expr, by='', op='sum'):
+    """Apply a PromQL aggregation and retain only the requested labels."""
+    return (f'{op} by ({by})' if by else op) + f'({expr})'
+
+
+def rate(name, role=ALL, extra='', by='', *, count=False):
+    """Apply rate or increase before aggregation to handle per-DP resets."""
+    fn = 'increase' if count else 'rate'
+    return aggregate(f'{fn}({selector(name, role, extra)}[$window])', by)
+
+
+def ratio(numerator, denominator):
+    """Leave gaps where the denominator is zero or missing."""
+    return f'({numerator}) / (({denominator}) > 0)'
+
+
+def quantile(name, role, p, extra='', by=''):
+    """Estimate percentile p on a 0–100 scale from pooled bucket rates."""
+    buckets = rate(name + '_bucket', role, extra, 'le,' + by if by else 'le')
+    return f'histogram_quantile({p / 100}, {buckets})'
+
+
+def mean(name, role, extra=''):
+    """Compute the histogram mean across workers weighted by sample count."""
+    return ratio(rate(name + '_sum', role, extra), rate(name + '_count', role, extra))
+
+
+def healthy(expr, role):
+    """Keep reachable targets with scheduler updates less than 45 seconds
+    old."""
+    live = 'up{' + SCOPE + f',pd_role=~"{role}"}}'
+    stamp = selector('scheduler_last_update_timestamp_seconds', role)
+    return f'({expr}) and on ({TARGET}) ({live} == 1) and on ({GROUP_KEYS}) ((time() - {stamp}) < 45)'
+
+
+def query_var(name, label, expr, *, all_values=False, sort=1):
+    """Build a Prometheus dropdown that refreshes on time range changes."""
+    return dict(
+        name=name,
+        label=label,
+        type='query',
+        datasource=DS,
+        refresh=2,
+        sort=sort,
+        definition=expr,
+        query=dict(query=expr, refId='StandardVariableQuery'),
+        options=[],
+        includeAll=all_values,
+        multi=False,
+        **(dict(allValue='.*', current={'text': 'All', 'value': '$__all'}) if all_values else {'current': {}}),
+    )
+
+
+def instance_variable():
+    """Display role and rank but filter by the unique scrape address."""
+    targets = f'lmdeploy:num_requests_running{{{MODEL},pd_role=~"{ALL}"}}'
+    query = (
+        f'query_result(label_join(max by (pd_role, pd_instance, instance) (max_over_time({targets}[$__range])), '
+        '"dp_choice", " · ", "pd_role", "pd_instance", "instance"))'
+    )
+    var = query_var('instance', 'DP Instance', query, all_values=True)
+    var.update(
+        multi=True,
+        regex='/dp_choice="(?<text>[^"]* · (?<value>[^"]+))"/',
+        description=(
+            'Filter all panels by role, data parallel rank and scrape address. All instances are selected by default. '
+            'Select both Prefill and Decode instances to see both stages.'
+        ),
+    )
+    return var
+
+
+def choices(name, label, values):
+    """Build a fixed dropdown with the first option selected by default."""
+    options = [dict(text=k, value=v, selected=i == 0) for i, (k, v) in enumerate(values.items())]
+    return dict(
+        name=name,
+        label=label,
+        type='custom',
+        options=options,
+        current=options[0],
+        query=', '.join(k if k == v else f'{k} : {v}' for k, v in values.items()),
+    )
+
+
+class Dashboard:
+    """Classic Grafana JSON, with expanded rows and deterministic panel IDs."""
+
+    def __init__(self):
+        self.panels = []
+        self.variables = [
+            dict(
+                name='DS_PROMETHEUS',
+                label='Prometheus',
+                type='datasource',
+                query='prometheus',
+                refresh=1,
+                current={},
+                options=[],
+            ),
+            query_var(
+                'pd_group', 'Deployment', f'label_values(lmdeploy:num_requests_running{{pd_role=~"{ALL}"}}, pd_group)'
+            ),
+            query_var('model_name', 'Model', f'label_values(lmdeploy:num_requests_running{{{GROUP}}}, model_name)'),
+            instance_variable(),
+            choices('pool', 'Ranking Pool', {'All': ALL, 'Hybrid': 'hybrid', 'Prefill': 'prefill', 'Decode': 'decode'}),
+            choices('window', 'Rate Window', {v: v for v in ('5m', '1m', '15m')}),
+        ]
+        self.data = dict(
+            uid=UID,
+            title='LMDeploy',
+            description='Worker metrics for Hybrid and split deployments. DP Instance applies to every section. '
+                        'Ranking Pool affects only the top and bottom five lists.',
+            editable=True,
+            graphTooltip=1,
+            schemaVersion=39,
+            version=0,
+            tags=['LMDeploy', 'inference'],
+            timezone='browser',
+            refresh='15s',
+            time={'from': 'now-1h', 'to': 'now'},
+            timepicker=dict(refresh_intervals=['15s', '30s', '1m', '5m']),
+            templating=dict(list=self.variables),
+            panels=self.panels,
+        )
+        self.x = self.y = self.height = 0
+        self.ids = set()
+
+    def _position(self, pid, w, h):
+        assert pid not in self.ids, pid
+        self.ids.add(pid)
+        if self.x + w > 24:
+            self.x = 0
+            self.y += self.height
+            self.height = 0
+        pos = dict(x=self.x, y=self.y, w=w, h=h)
+        self.x += w
+        self.height = max(self.height, h)
+        return pos
+
+    def row(self, pid, title):
+        """Start an expanded section spanning the full Grafana grid."""
+        self.panels.append(
+            dict(id=pid, type='row', title=title, collapsed=False, panels=[], gridPos=self._position(pid, 24, 1))
+        )
+
+    def panel(
+        self,
+        pid,
+        title,
+        queries,
+        unit='short',
+        *,
+        kind='timeseries',
+        w=12,
+        h=8,
+        desc='',
+        data_links=None,
+    ):
+        """Add a panel from a PromQL expression or legend and query pairs.
+
+        Stat and bar gauge panels always use instant queries. Heatmaps take cumulative histogram buckets.
+        """
+        if isinstance(queries, str):
+            queries = [('', queries)]
+        instant = kind in ('stat', 'bargauge')
+        targets = [
+            dict(
+                refId=key,
+                expr=expr,
+                legendFormat=legend,
+                editorMode='code',
+                instant=instant,
+                range=not instant,
+                datasource=DS,
+                format='heatmap' if kind == 'heatmap' else 'time_series',
+            )
+            for key, (legend, expr) in zip(ascii_uppercase, queries)
+        ]
+        defaults = dict(
+            # Heatmap cells contain sample counts. Only the bucket axis carries the measured unit.
+            unit='none' if kind == 'heatmap' else unit,
+            min=0,
+            noValue='N/A',
+            color=dict(mode='palette-classic'),
+            thresholds=dict(mode='absolute', steps=[dict(value=None, color='green')]),
+        )
+        if unit == 'percentunit':
+            defaults['max'] = 1
+        if data_links:
+            defaults['links'] = data_links
+        overrides = []
+        if kind == 'timeseries':
+            defaults['custom'] = dict(
+                lineWidth=2,
+                fillOpacity=4,
+                showPoints='never',
+                spanNulls=False,
+                lineInterpolation='linear',
+                drawStyle='line',
+                axisCenteredZero=False,
+            )
+            for legend, _ in queries:
+                if legend in COLOR:
+                    properties = [dict(id='color', value=dict(mode='fixed', fixedColor=COLOR[legend]))]
+                    if legend in ('Avg', 'P50', 'P90'):
+                        properties.append(dict(id='custom.lineWidth', value=1))
+                    if legend == 'P90':
+                        properties.append(dict(id='custom.lineStyle', value=dict(fill='dash', dash=[6, 4])))
+                    overrides.append(dict(matcher=dict(id='byName', options=legend), properties=properties))
+            options = dict(
+                legend=dict(calcs=['lastNotNull'], displayMode='list', placement='bottom', showLegend=True),
+                tooltip=dict(mode='multi', sort='desc'),
+            )
+        elif kind == 'heatmap':
+            options = dict(
+                calculate=False,
+                cellGap=1,
+                color=dict(mode='scheme', scheme='Spectral', scale='exponential', exponent=0.5, steps=64, min=0),
+                yAxis=dict(unit=unit, axisPlacement='left'),
+                legend=dict(show=True),
+                tooltip=dict(mode='single', yHistogram=True, showColorScale=True),
+            )
+        else:
+            options = dict(
+                reduceOptions=dict(values=False, calcs=['lastNotNull'], fields=''),
+                orientation='horizontal',
+                textMode='auto',
+                colorMode='none',
+                graphMode='none',
+                justifyMode='auto',
+            )
+            if kind == 'bargauge':
+                options.update(displayMode='basic', showUnfilled=True, valueMode='text', namePlacement='top')
+        self.panels.append(
+            dict(
+                id=pid,
+                type=kind,
+                title=title,
+                description=desc,
+                datasource=DS,
+                targets=targets,
+                gridPos=self._position(pid, w, h),
+                options=options,
+                fieldConfig=dict(defaults=defaults, overrides=overrides),
+            )
+        )
+
+    def stat(self, pid, title, expr, unit='short', **kwargs):
+        """Add an instant value tile that occupies a sixth of the row."""
+        self.panel(pid, title, expr, unit, kind='stat', w=4, h=4, **kwargs)
+
+    def latency(self, pid, title, name, role, extra='', unit='s', **kwargs):
+        """Plot the histogram mean alongside P50, P90, P95 and P99."""
+        curves = [('Avg', mean(name, role, extra))]
+        curves.extend((f'P{p}', quantile(name, role, p, extra)) for p in (50, 90, 95, 99))
+        self.panel(pid, title, curves, unit, **kwargs)
+
+    def heatmap(self, pid, title, name, role, extra='', unit='s'):
+        """Show rolling sample counts by bucket with units on the y-axis."""
+        expr = rate(name + '_bucket', role, extra, 'le', count=True)
+        self.panel(
+            pid,
+            title,
+            [('{{le}}', expr)],
+            unit,
+            kind='heatmap',
+            desc='Each cell shows the estimated sample count in a bucket over the rolling window. '
+            'Grafana subtracts adjacent cumulative buckets. Empty cells have no samples.',
+        )
+
+    def save(self):
+        """Write the dashboard JSON to the Grafana provisioning directory."""
+        path = Path(__file__).parent / 'dashboards' / 'json' / 'lmdeploy-dashboard.json'
+        path.write_text(json.dumps(self.data, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+
+
+TTFT = 'time_to_first_token_seconds'
+TPOT = 'request_tpot_seconds'
+KV = 'gpu_cache_usage_perc'
+PERCENT = 'percentunit'
+TOKENS = 'suffix:tok/s'
+ROLE = '{{pd_role}}'
+
+
+def overview(d):
+    """Show service totals once per stage in split deployments."""
+    d.row(1, '01   Service Overview')
+    success = rate('requests_finished_total', OUTPUT, 'outcome="success"')
+    d.stat(2, 'Success RPS', success, 'reqps', desc='Completions per second on Decode or Hybrid workers.')
+    d.stat(3, 'TTFT (P99)', quantile(TTFT, INPUT, 99), 's', desc='Worker time to first token on input workers.')
+    d.stat(4, 'TPOT (P99)', quantile(TPOT, OUTPUT, 99), 's', desc='Time per output token across completed requests.')
+    d.stat(5, 'Input TPS', rate('prompt_tokens_total', INPUT), TOKENS, desc='Prompt tokens including cached tokens.')
+    d.stat(6, 'Output TPS', rate('generation_tokens_total', OUTPUT), TOKENS, desc='Generated tokens per second.')
+    d.stat(7, 'Max KV Use', aggregate(healthy(selector(KV), ALL), op='max'), PERCENT,
+           desc='Highest reported cache utilization among reachable workers with fresh scheduler data.')
+
+
+def latency(d):
+    """Use input workers for admission and output workers for generation."""
+    d.row(10, '02   Request Latency')
+    d.latency(11, 'Time to First Token', TTFT, INPUT,
+              desc='Dispatch to the first nonempty output received by the API process. Excludes API handle wait.')
+    d.latency(12, 'Time per Output Token', TPOT, OUTPUT,
+              desc='One sample per completed request. Divide first-to-last output time by output length minus one.')
+    d.latency(13, 'Worker E2E Latency', 'e2e_request_latency_seconds', OUTPUT,
+              desc='Dispatch to final response on this worker. Separate Prefill work and router time are excluded.')
+    d.latency(14, 'Request Queue Time', 'request_queue_time_seconds', INPUT,
+              desc='Time from queue admission to first scheduling on input workers.')
+    d.latency(15, 'Prefill Time', 'request_prefill_time_seconds', INPUT,
+              desc='First scheduling to the first generated token. Includes any preemptions during prefill.')
+    d.latency(16, 'Decode Time', 'request_decode_time_seconds', OUTPUT,
+              desc='First output to completion on the output worker, including terminal delivery.')
+    d.latency(17, 'API Handle Wait', 'api_handle_wait_seconds', INPUT,
+              desc='Time spent acquiring an API handle before engine dispatch. PD receives use separate handles.')
+    weighted = ratio(rate('request_tpot_decode_seconds_total', OUTPUT), rate('request_tpot_tokens_total', OUTPUT))
+    d.panel(18, 'Mean TPOT by Weighting', [('Per request', mean(TPOT, OUTPUT)), ('Per token', weighted)], 's',
+            desc='The token mean weights each request by the number of tokens after its first. '
+            'Long generations contribute more to this mean.')
+
+
+def rankings(d, pid, title, expr, unit, detail):
+    """Link the most and least loaded instances to their individual trends."""
+    url = ('/d/' + UID + '/lmdeploy?from=${__from}&to=${__to}&${DS_PROMETHEUS:queryparam}'
+           '&${pd_group:queryparam}&${model_name:queryparam}&${window:queryparam}'
+           '&var-instance=${__field.labels.instance:percentencode}&viewPanel=' + str(detail))
+    links = [dict(title='View Instance Trend', url=url, targetBlank=True)]
+    for i, (label, op) in enumerate((('Top', 'topk'), ('Bottom', 'bottomk'))):
+        d.panel(pid + i, f'{title} · {label} 5', [(INSTANCE, f'{op}(5, {healthy(expr, POOL)})')], unit,
+                kind='bargauge', h=7, data_links=links,
+                desc='Current values in the ranking pool. Targets must be up with a scheduler update in the last 45s. '
+                'Click a bar to inspect its history. Lists can overlap in small pools.')
+
+
+def cache(d):
+    """Show historical cache use and token reuse on input workers."""
+    d.row(20, '03   KV Cache')
+    def blocks(kind):
+        return aggregate(healthy(selector('kv_cache_blocks', ALL, f'kind="{kind}"'), ALL), 'pd_role')
+
+    average = aggregate(healthy(selector(KV), ALL), 'pd_role', 'avg')
+    usage = ratio(blocks('used'), blocks('capacity')) + ' or ' + average
+    d.panel(21, 'KV Cache Usage', [(ROLE, usage)], PERCENT,
+            desc='Capacity-weighted utilization by role, or a worker mean when block counts are unavailable. '
+            'By default PyTorch counts blocks referenced by active requests.')
+    overall = ratio(rate('request_cached_tokens_sum', INPUT), rate('request_prompt_tokens_sum', INPUT))
+    def lookup(role):
+        return ratio(rate('external_prefix_cache_hits_total', role), rate('external_prefix_cache_queries_total', role))
+
+    local = ratio(rate('prompt_tokens_by_source_total', INPUT, 'source="local"'),
+                  rate('prompt_tokens_by_source_total', INPUT))
+    d.panel(22, 'Prefix Cache Hit Rate · Input',
+            [('Overall', overall), ('Local', local), ('External lookup', lookup(INPUT))], PERCENT,
+            desc='Overall and local reuse divide by prompt tokens. External lookup divides additional matches by '
+            'tokens queried after local reuse. These percentages are not additive.')
+    d.panel(25, 'Prefix Cache Hit Rate · Decode', [('PD receive', lookup('decode'))], PERCENT,
+            desc='Fraction of tokens missing locally that were supplied by Prefill during PD receives. '
+            'Only split deployments report this ratio. It does not measure external store lookups.')
+    d.panel(26, 'External KV Tokens · Input',
+            [('Queried', rate('external_prefix_cache_queries_total', INPUT)),
+             ('Matched', rate('external_prefix_cache_hits_total', INPUT)),
+             ('Loaded', rate('external_prefix_cache_loaded_tokens_total', INPUT))], TOKENS,
+            desc='Additional tokens looked up, matched at admission and loaded successfully. '
+            'Loads can include overlapping blocks or retries.')
+    rankings(d, 23, 'KV Usage', selector(KV, POOL), PERCENT, 21)
+
+
+def load(d):
+    """Separate throughput, concurrency and resource pressure by role."""
+    d.row(30, '04   Throughput and Scheduling')
+    d.panel(31, 'Token Throughput', [('Input', rate('prompt_tokens_total', INPUT)),
+                                     ('Output', rate('generation_tokens_total', OUTPUT)),
+                                     ('Recomputed', rate('prefill_recomputed_tokens_total'))], TOKENS,
+            desc='Prompt tokens on input workers and generated tokens on output workers. '
+            'Recomputed tokens show extra prefill work after eviction.')
+    d.panel(32, 'Completed Requests', [(ROLE, rate('request_generation_tokens_count', by='pd_role'))], 'reqps',
+            desc='Worker completions per second. One split request can complete on both Prefill and Decode.')
+    for pid, title, name in ((33, 'Running', 'num_requests_running'), (34, 'Waiting', 'num_requests_waiting')):
+        d.panel(pid, title + ' Requests', [(ROLE, aggregate(selector(name), 'pd_role'))],
+                desc='Scheduler totals by worker role. Waiting includes pending PD receives.')
+    running = selector('num_requests_running', POOL)
+    waiting = selector('num_requests_waiting', POOL)
+    rankings(d, 35, 'Running + Waiting', running + ' + ' + waiting, 'short', 37)
+    d.panel(37, 'Total Scheduler Load', [(ROLE, aggregate(
+        selector('num_requests_running') + ' + ' + selector('num_requests_waiting'), 'pd_role'))],
+        desc='Running plus waiting requests. Select a DP instance for its trend.')
+    d.panel(38, 'Cache Pressure',
+            [('Blocks evicted', rate('evicted_blocks_total')), ('Requests preempted', rate('preemptions_total'))],
+            'ops', desc='Prefix cache blocks evicted and request preemptions per second. '
+            'One request may be preempted more than once.')
+
+
+def profile(d):
+    """Compare length distributions and speculative decoding efficiency."""
+    d.row(40, '05   Request Profile and MTP')
+    for i, (title, name, role) in enumerate((('Input', 'request_prompt_tokens', INPUT),
+                                             ('Output', 'request_generation_tokens', OUTPUT))):
+        d.latency(41 + i, title + ' Tokens per Request', name, role, unit='short',
+                  desc='Token count distribution for completed requests over the rolling window.')
+        d.heatmap(43 + i, title + ' Length Distribution', name, role, unit='short')
+    accepted = rate('spec_decode_num_accepted_tokens_total', OUTPUT)
+    proposed = rate('spec_decode_num_draft_tokens_total', OUTPUT)
+    d.panel(45, 'MTP Acceptance Rate', [('Overall', ratio(accepted, proposed))],
+            PERCENT, desc='Accepted draft tokens divided by all proposed draft tokens.')
+    length = ratio(accepted, rate('spec_decode_num_drafts_total', OUTPUT))
+    d.panel(46, 'MTP Acceptance Length', [('Tokens per round', '1 + ' + length)], 'short',
+            desc='Average accepted tokens per speculative decoding round, including one bonus token.')
+    by_pos = rate('spec_decode_num_accepted_tokens_per_pos_total', OUTPUT, by='position')
+    verified = rate('spec_decode_num_draft_tokens_per_pos_total', OUTPUT, by='position')
+    d.panel(47, 'MTP Acceptance by Position', [('Position {{position}}', ratio(by_pos, verified))], PERCENT,
+            desc='Each position uses its own verified draft count. Unverified positions have no samples.')
+    d.latency(48, 'Time Between Outputs', 'iter_token_latency', OUTPUT,
+              desc='Time between nonempty engine outputs. Each output can contain multiple tokens.')
+
+
+def health(d):
+    """Expose failing workers even when the scrape endpoint still responds."""
+    d.row(50, '06   Health and Diagnostics')
+    up = 'up{' + SCOPE + f',pd_role=~"{ALL}"}}'
+    d.panel(51, 'Scrape Targets', [('Up · ' + ROLE, aggregate(up, 'pd_role')),
+                                   ('Total · ' + ROLE, aggregate(up, 'pd_role', 'count')),
+                                  ('Serving · ' + ROLE, aggregate(selector('serving'), 'pd_role'))],
+            desc='Reachable and configured scrape targets in the deployment. '
+            'Serving counts workers accepting requests for the model.')
+    age = 'time() - ' + selector('scheduler_last_update_timestamp_seconds')
+    d.panel(52, 'Oldest Scheduler Update', [(ROLE, aggregate(age, 'pd_role', 'max'))], 's',
+            desc='Age of the oldest scheduler snapshot per role. A rising value can indicate stalled collection.')
+    failures = rate('requests_finished_total', extra='outcome!="success"', by='pd_role,outcome')
+    d.panel(53, 'Unsuccessful Requests', [(ROLE + ' · {{outcome}}', failures)], 'reqps',
+            desc='Errors, engine aborts and caller cancellations per second at each worker stage.')
+    d.panel(54, 'Metrics Collection Failures', [('{{stage}}', rate('metrics_update_failures_total', by='stage'))],
+            'ops', desc='Failed output processing or scheduler polling attempts per second.')
+
+
+def build():
+    """Assemble the provisioned dashboard without writing to disk."""
+    d = Dashboard()
+    for section in (overview, latency, cache, load, profile, health):
+        section(d)
+    return d
+
+
+if __name__ == '__main__':
+    build().save()
