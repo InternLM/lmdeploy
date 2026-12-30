@@ -15,6 +15,7 @@ from lmdeploy.pytorch.engine.mp_engine.base import MPEngine
 from lmdeploy.pytorch.engine.mp_engine.base_worker import EngineWorkerBase
 from lmdeploy.pytorch.engine.request import RequestManager
 from lmdeploy.serve.core.async_engine import AsyncEngine
+from lmdeploy.serve.core.exceptions import RequestError
 from lmdeploy.serve.managers import SessionManager
 from lmdeploy.serve.openai.endpoints.management import register
 from lmdeploy.serve.utils.server_utils import EngineSleepingMiddleware
@@ -38,6 +39,7 @@ def _frontend(architecture='DFlash2DraftModel', through_mp=False):
     coordinator = Engine.__new__(Engine)
     coordinator.specdecode_config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=[architecture])))
+    coordinator.backend_config = SimpleNamespace(moe_backend='default')
     coordinator._sleeping_tags = set()
     coordinator._engine_loop = None
     coordinator.req_manager = RequestManager()
@@ -159,6 +161,22 @@ def test_ipc_readiness_after_level1_sleep_and_weights_wakeup(through_mp, archite
         assert not frontend.is_sleeping
         assert not coordinator._sleeping_tags
 
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('through_mp', [False, True])
+def test_fp4_mega_level2_sleep_rejected_before_teardown(through_mp):
+    async def run():
+        frontend, coordinator, _ = _frontend('DFlashDraftModel', through_mp)
+        coordinator.backend_config.moe_backend = 'deepgemm_mega_moe'
+        coordinator.executor.model_config = SimpleNamespace(hf_config=SimpleNamespace(expert_dtype='fp4'))
+        with pytest.raises(RequestError, match='Packed FP4 MegaMoE'):
+            await frontend.sleep(2)
+        frontend.session_mgr.async_abort_all.assert_not_awaited()
+        coordinator.executor.sleep.assert_not_awaited()
+        assert not frontend.is_sleeping
+        await frontend.sleep(1)
+        coordinator.executor.sleep.assert_awaited_once_with(1)
     asyncio.run(run())
 
 

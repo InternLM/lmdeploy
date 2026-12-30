@@ -94,6 +94,20 @@ def response_reqs(req_manager: RequestManager,
     req_manager.response(resp)
 
 
+def _set_decode_lookahead(cache_config, scheduler_config, specdecode_config):
+    # Mirror the scheduler reservation in both target and draft cache bounds.
+    cache_config.decode_lookahead = scheduler_config.prefill_interval
+    if specdecode_config is not None:
+        if specdecode_config.method in ('deepseek_mtp', 'dspark'):
+            from lmdeploy.pytorch.strategies.ar_spec.engine import ARSpecEngineStrategy
+
+            strategy = ARSpecEngineStrategy(scheduler_config, cache_config,
+                                            specdecode_config.num_speculative_tokens)
+            cache_config.decode_lookahead = strategy.get_prealloc_size(True)
+        if specdecode_config.cache_config is not None:
+            specdecode_config.cache_config.decode_lookahead = cache_config.decode_lookahead
+
+
 def _validate_runai_speculative_loading(specdecode_config, dist_config, empty_init: bool):
     """Reject S3 draft loads that only a subset of target TP ranks enter."""
     if (not empty_init and specdecode_config is not None and specdecode_config.model
@@ -196,17 +210,7 @@ class Engine(EngineBase):
                                                                        )
         _validate_runai_speculative_loading(self.specdecode_config, dist_config, engine_config.empty_init)
 
-        # Mirror the scheduler reservation in both target and draft cache bounds.
-        cache_config.decode_lookahead = scheduler_config.prefill_interval
-        if self.specdecode_config is not None:
-            if self.specdecode_config.method == 'deepseek_mtp':
-                from lmdeploy.pytorch.strategies.ar_spec.engine import ARSpecEngineStrategy
-
-                strategy = ARSpecEngineStrategy(scheduler_config, cache_config,
-                                                self.specdecode_config.num_speculative_tokens)
-                cache_config.decode_lookahead = strategy.get_prealloc_size(True)
-            if self.specdecode_config.cache_config is not None:
-                self.specdecode_config.cache_config.decode_lookahead = cache_config.decode_lookahead
+        _set_decode_lookahead(cache_config, scheduler_config, self.specdecode_config)
 
         # build model agent
         self.executor = build_executor(
@@ -786,6 +790,9 @@ class Engine(EngineBase):
         """Return an unsupported sleep reason without changing engine state."""
         if level != 1 and self._is_dflash2():
             return 'DFlash2 supports only level-1 sleep; level-2 storage replacement is not supported.'
+        if (level == 2 and self.backend_config.moe_backend == 'deepgemm_mega_moe'
+                and getattr(self.model_config.hf_config, 'expert_dtype', None) == 'fp4'):
+            return 'Packed FP4 MegaMoE supports only level-1 sleep; its weights cannot be reloaded after level-2.'
         return None
 
     async def can_reuse_weight_version(self, weight_version: str) -> bool:

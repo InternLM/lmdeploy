@@ -350,6 +350,16 @@ def test_v4_rectangular_cudagraph_builds_packed_decode_metadata(monkeypatch):
     assert meta.get_ratio_meta(128).decode.indices.shape == (20, 1, 128)
 
 
+def test_dspark_lookahead_matches_scheduler_for_target_and_draft():
+    from lmdeploy.pytorch.engine.engine import _set_decode_lookahead
+
+    cache, draft = SimpleNamespace(), SimpleNamespace()
+    spec = SimpleNamespace(method='dspark', num_speculative_tokens=3, cache_config=draft)
+    _set_decode_lookahead(cache, SimpleNamespace(prefill_interval=1), spec)
+    assert cache.decode_lookahead == draft.decode_lookahead == 8
+    assert (16510 + cache.decode_lookahead) // 128 >= 129
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 def test_rectangular_lookahead_crosses_r128_boundary(monkeypatch):
     def tensor(values):
