@@ -915,6 +915,7 @@ class SchedulerPressure:
     used: int
     preemptions: int
     oldest_waiting_seconds: float
+    scheduler_id: str | None = None
 
 
 @dataclass

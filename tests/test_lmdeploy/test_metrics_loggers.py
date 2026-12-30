@@ -229,6 +229,31 @@ def test_scheduler_pressure_tracks_progress_and_engine_restarts():
     assert _get_sample_value('lmdeploy:evicted_blocks_total', labels) == 11
 
 
+@pytest.mark.parametrize('new_tick, preemptions, evictions', [(11, 3, 1), (500, 2, 8), (501, 4, 12)])
+def test_scheduler_replacement_resets_all_counter_baselines(new_tick, preemptions, evictions):
+    from lmdeploy.messages import SchedulerPressure
+
+    logger = PrometheusStatLogger('test-model', max_model_len=16)
+
+    def record(now, scheduler_id, tick, preempted, evicted, queried):
+        stats = SchedulerStats(scheduler_tick=tick, num_evicted_blocks=evicted,
+                               external_prefix_cache_hit_rate=0.5, external_prefix_cache_queries=queried,
+                               external_prefix_cache_hits=queried // 2,
+                               pressure=SchedulerPressure(5, 2, 1, preempted, 0, scheduler_id))
+        with patch('lmdeploy.metrics.loggers.time.time', return_value=now):
+            logger.record_schedule(stats)
+
+    record(10, 'a', 500, 2, 8, 10)
+    record(20, 'b', new_tick, preemptions, evictions, 14)
+    record(30, 'b', new_tick, preemptions, evictions, 14)
+    assert _get_sample_value('lmdeploy:preemptions_total', {}) == 2 + preemptions
+    assert _get_sample_value('lmdeploy:evicted_blocks_total', {}) == 8 + evictions
+    assert _get_sample_value('lmdeploy:external_prefix_cache_queries_total', {}) == 24
+    assert _get_sample_value('lmdeploy:external_prefix_cache_hits_total', {}) == 12
+    assert _get_sample_value('lmdeploy:scheduler_last_progress_timestamp_seconds', {}) == 20
+    assert _get_sample_value('lmdeploy:scheduler_last_update_timestamp_seconds', {}) == 30
+
+
 def test_evicted_blocks_counter_increments_by_delta():
     """The eviction counter must track the cumulative eviction total by its
     delta, not by re-adding the cumulative value on every poll."""

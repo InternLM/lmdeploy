@@ -245,6 +245,7 @@ class PrometheusStatLogger(StatLoggerBase):
         self.counter_preemptions = prometheus_client.Counter(
             'lmdeploy:preemptions_total', 'Sequences returned to the queue by scheduler preemption.', labelnames)
         self._pressure_labels = labelvalues
+        self._scheduler_id = None
         self._last_tick = None
         self._last_preemptions = 0
 
@@ -513,6 +514,18 @@ class PrometheusStatLogger(StatLoggerBase):
 
     def record_schedule(self, stats: SchedulerStats) -> None:
         """Report schedule metrics to prometheus."""
+        pressure = stats.pressure
+        if pressure is not None:
+            # A replacement scheduler may already have higher totals on the first poll.
+            # Keep its identity internal so restarts never create new Prometheus series.
+            restarted = pressure.scheduler_id != self._scheduler_id
+            if pressure.scheduler_id is None and self._last_tick is not None:
+                restarted = stats.scheduler_tick < self._last_tick
+            if restarted:
+                self._last_tick = None
+                self._last_preemptions = self._last_num_evicted_blocks = 0
+                self._last_external_prefix_cache_counts = (0,) * len(self._external_prefix_cache_counters)
+            self._scheduler_id = pressure.scheduler_id
         self.gauge_scheduler_succeeded.set(stats.num_succeeded_reqs)
         self.gauge_scheduler_failed.set(stats.num_failed_reqs)
         self.gauge_scheduler_api_routed.set(stats.num_api_routed_reqs)
@@ -543,8 +556,7 @@ class PrometheusStatLogger(StatLoggerBase):
                 counter.inc(count - last)
             self._last_external_prefix_cache_counts = counts
         now = time.time()
-        if stats.pressure is not None:
-            pressure = stats.pressure
+        if pressure is not None:
             labels = self._pressure_labels
             for kind in ('capacity', 'allocated', 'used'):
                 self.gauge_kv_blocks.labels(*labels, kind).set(getattr(pressure, kind))

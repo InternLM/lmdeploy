@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import chain, islice
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 import numpy as np
 from torch.profiler import record_function
@@ -196,6 +197,7 @@ class Scheduler:
 
         self.pd_coordinator = PDCoordinator(self.block_manager, self.state_manager)
         self.scheduler_tick = 0
+        self._scheduler_id = uuid4().hex
         self._num_preemptions = 0
 
     def tick(self):
@@ -821,6 +823,7 @@ class Scheduler:
             used=round(cache_usage * total_blocks),
             preemptions=self._num_preemptions,
             oldest_waiting_seconds=time.monotonic() - oldest.waiting_since if oldest is not None else 0.0,
+            scheduler_id=self._scheduler_id,
         )
         return ScheduleMetrics(
             pressure=pressure,
