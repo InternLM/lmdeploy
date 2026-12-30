@@ -184,6 +184,22 @@ def test_zero_token_finish_records_request_reason():
     assert iteration_stats.ttft is None
 
 
+@pytest.mark.parametrize('with_pressure', [True, False])
+def test_progress_starts_at_first_snapshot_even_at_tick_zero(with_pressure):
+    from lmdeploy.messages import SchedulerPressure
+
+    logger = PrometheusStatLogger('test-model', max_model_len=16)
+    progress = 'lmdeploy:scheduler_last_progress_timestamp_seconds'
+    updated = 'lmdeploy:scheduler_last_update_timestamp_seconds'
+    assert _get_sample_value(progress, {}) == _get_sample_value(updated, {}) == 0
+    pressure = SchedulerPressure(10, 0, 0, 0, 0) if with_pressure else None
+    for now, tick, expected in [(10, 0, 10), (15, 0, 10), (20, 3, 20), (25, 3, 20)]:
+        with patch('lmdeploy.metrics.loggers.time.time', return_value=now):
+            logger.record_schedule(SchedulerStats(scheduler_tick=tick, pressure=pressure))
+        assert _get_sample_value(progress, {}) == expected
+        assert _get_sample_value(updated, {}) == now
+
+
 def test_scheduler_pressure_tracks_progress_and_engine_restarts():
     from lmdeploy.messages import SchedulerPressure
 

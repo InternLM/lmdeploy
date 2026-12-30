@@ -240,11 +240,12 @@ class PrometheusStatLogger(StatLoggerBase):
         self.gauge_oldest_wait = prometheus_client.Gauge(
             'lmdeploy:oldest_waiting_seconds', 'Age of the oldest ordinary scheduler queue entry.', labelnames)
         self.gauge_last_progress = prometheus_client.Gauge(
-            'lmdeploy:scheduler_last_progress_timestamp_seconds', 'Last observed scheduler tick change.', labelnames)
+            'lmdeploy:scheduler_last_progress_timestamp_seconds',
+            'First scheduler snapshot or last observed dispatch tick change.', labelnames).labels(*labelvalues)
         self.counter_preemptions = prometheus_client.Counter(
             'lmdeploy:preemptions_total', 'Sequences returned to the queue by scheduler preemption.', labelnames)
         self._pressure_labels = labelvalues
-        self._last_tick = 0
+        self._last_tick = None
         self._last_preemptions = 0
 
         self.gauge_prefix_cache_hit_rate = prometheus_client.Gauge(
@@ -548,17 +549,17 @@ class PrometheusStatLogger(StatLoggerBase):
             for kind in ('capacity', 'allocated', 'used'):
                 self.gauge_kv_blocks.labels(*labels, kind).set(getattr(pressure, kind))
             self.gauge_oldest_wait.labels(*labels).set(pressure.oldest_waiting_seconds)
-            if self._last_tick != stats.scheduler_tick:
-                self.gauge_last_progress.labels(*labels).set(now)
-                self._last_tick = stats.scheduler_tick
             delta = pressure.preemptions - self._last_preemptions
             self.counter_preemptions.labels(*labels).inc(delta if delta >= 0 else pressure.preemptions)
             self._last_preemptions = pressure.preemptions
-        self.gauge_scheduler_last_update.set(now)
         # A restarted engine can expose a smaller total while the API stays up.
         delta = stats.num_evicted_blocks - self._last_num_evicted_blocks
         self.counter_evicted_blocks_total.inc(delta if delta >= 0 else stats.num_evicted_blocks)
         self._last_num_evicted_blocks = stats.num_evicted_blocks
+        if self._last_tick != stats.scheduler_tick:
+            self.gauge_last_progress.set(now)
+            self._last_tick = stats.scheduler_tick
+        self.gauge_scheduler_last_update.set(now)
 
     def record_iteration(self, stats: IterationStats) -> None:
         """Report token-related metrics to prometheus."""

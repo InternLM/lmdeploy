@@ -8,7 +8,7 @@ excluded. This default is useful for comparing request load when routing across 
 `LMDEPLOY_ENABLE_REQUEST_CACHE_USAGE_METRIC=0` before starting the server to report total logical GPU-block occupancy
 instead, including blocks retained for prefix reuse.
 
-## Scheduler pressure on PyTorch
+## Scheduler progress and PyTorch queue pressure
 
 - `lmdeploy:kv_cache_blocks` reports logical GPU block counts. `kind="capacity"` is the total and
   `kind="allocated"` includes blocks retained for reuse. `kind="used"` follows the same configuration as
@@ -18,9 +18,10 @@ instead, including blocks retained for prefix reuse.
   increment it. `lmdeploy:evicted_blocks_total` counts prefix cache blocks evicted.
 - `lmdeploy:oldest_waiting_seconds` measures the current stay of the oldest ordinary waiting sequence. It
   resets on requeue and excludes separate PD, media and remote load queues.
-- `lmdeploy:scheduler_last_progress_timestamp_seconds` changes when a metrics poll observes a new scheduler
-  tick. Compare it with `lmdeploy:scheduler_last_update_timestamp_seconds` and queued work. Idle workers
-  can legitimately have an old progress timestamp.
+- On PyTorch and TurboMind, `lmdeploy:scheduler_last_progress_timestamp_seconds` is zero before the first
+  successful poll. That poll establishes a baseline even at tick zero. Later polls update it on a tick change.
+  A tick tracks scheduler dispatch, including connector-only work. Use token throughput to check model output.
+  Compare with `lmdeploy:scheduler_last_update_timestamp_seconds` and queued work since idle workers may have old ticks.
 
 ## Prefix caching
 
