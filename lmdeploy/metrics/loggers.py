@@ -393,10 +393,10 @@ class PrometheusStatLogger(StatLoggerBase):
         self.prompt_sources = {source: sources.labels(*labelvalues, source)
                                for source in ('local', 'external', 'uncached')}
         self.prefill_computed = prometheus_client.Counter(
-            'lmdeploy:prefill_computed_tokens_total', 'Executed prefill positions including repeated work.',
+            'lmdeploy:prefill_computed_tokens_total', 'Positions executed through initial prefill acceptance.',
             labelnames).labels(*labelvalues)
         self.prefill_recomputed = prometheus_client.Counter(
-            'lmdeploy:prefill_recomputed_tokens_total', 'Prefill positions executed again after rollback.',
+            'lmdeploy:prefill_recomputed_tokens_total', 'Positions repeated before initial prefill acceptance.',
             labelnames).labels(*labelvalues)
 
         self.histogram_iteration_tokens = \

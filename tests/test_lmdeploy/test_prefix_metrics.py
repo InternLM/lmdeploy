@@ -29,6 +29,9 @@ def test_completed_prompt_sources_and_replay(pd_import):
     record = trace.dispatch(seq, 850, 150, now=4)
     trace.complete(*record[1:], now=5)
     trace.accept(pd_import=pd_import)
+    # A later Decode preemption must not change initial prompt attribution or work.
+    trace.preempt(now=6)
+    assert trace.dispatch(seq, 0, 1000, now=7) is None
 
     # The summary is attached to the first API read, not to the final response.
     req = RequestStats(arrival_time=1, prompt_tokens=1000)
