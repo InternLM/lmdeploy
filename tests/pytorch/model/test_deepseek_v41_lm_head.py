@@ -146,17 +146,15 @@ def _worker(rank, world, uri):
 
 
 def test_tp8_head_gloo_load_update_and_shared_logits(tmp_path, monkeypatch):
-    monkeypatch.setenv('LMDEPLOY_V41_FP32_LM_HEAD', '0')
     monkeypatch.setenv('GLOO_SOCKET_IFNAME', 'lo')
     mp.start_processes(_worker, args=(8, (tmp_path / 'store').as_uri()), nprocs=8, start_method='forkserver')
 
 
 @pytest.mark.parametrize('vocab', [129280, 249, 193])
-def test_meta_to_empty_restores_full_weight_loader_and_workspace(vocab, monkeypatch):
-    monkeypatch.setenv('LMDEPLOY_V41_FP32_LM_HEAD', '1')
+def test_meta_to_empty_restores_full_weight_loader_and_workspace(vocab):
     comm = Mock()
     with _context(rank=7, communicator=comm):
-        model = _model(vocab, device='meta')
+        model = _model(vocab, device='meta', fp32=True)
         head = model.head
         assert isinstance(head, ParallelLMHead) and head.weight.is_meta and head.weight.dtype == torch.float32
         assert head.weight.size(0) == ((vocab + 63) // 64) * 8
