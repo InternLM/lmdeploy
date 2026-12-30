@@ -207,6 +207,32 @@ class TestGemmFP8:
     def gt(self, A, B):
         yield A @ B
 
+    @pytest.mark.parametrize('use_tma', [False, True])
+    @pytest.mark.parametrize('block_size', [128, 64])
+    def test_partial_weight_group(self, monkeypatch, use_tma, block_size, quant_dtype):
+        from lmdeploy.pytorch.kernels.cuda.blocked_gemm_fp8 import (
+            _gemm_fp8_kernel,
+            _gemm_fp8_tma_kernel,
+            blocked_gemm_fp8,
+        )
+
+        kernel = _gemm_fp8_tma_kernel if use_tma else _gemm_fp8_kernel
+        if block_size == 128:
+            # A 128-column tile hides the indexing error at column 192.
+            monkeypatch.setattr(kernel, 'configs', [c for c in kernel.configs if c.kwargs['BLOCK_N'] == 64])
+
+        m, n, k = 64, 272, 128
+        a = torch.ones((m, k), device='cuda').to(quant_dtype)
+        b = torch.ones((n, k), device='cuda').to(quant_dtype).t()
+        if not use_tma:
+            b = b.contiguous()
+        scale_a = torch.ones((m, k // block_size), device='cuda')
+        scales = torch.arange(1, 2 + n // block_size, dtype=torch.float32, device='cuda')
+        scale_b = scales.repeat(k // block_size, 1)
+        result = blocked_gemm_fp8(a, scale_a, b, scale_b, out_dtype=torch.float32)
+        expected = k * scales.repeat_interleave(block_size)[:n]
+        torch.testing.assert_close(result, expected.expand(m, n), rtol=0, atol=0)
+
     def test_gemm_fp8(self, quant_A, scale_A, quant_B, scale_B, out_dtype, gt):
         from lmdeploy.pytorch.kernels.cuda.blocked_gemm_fp8 import blocked_gemm_fp8
         C = blocked_gemm_fp8(quant_A, scale_A, quant_B, scale_B, out_dtype=out_dtype)
