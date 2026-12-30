@@ -185,12 +185,31 @@ def _check_layout(rank, rendezvous, backend, *, tp, dp, ep, dcp, mlp_tp=None, mo
         dist.destroy_process_group()
 
 
+def _check_mixed_ep_topology(rank, rendezvous):
+    """Three TP2 frontends and two TP1 frontends share one EP8 rendezvous."""
+    from lmdeploy.pytorch.config import DistConfig
+    from lmdeploy.pytorch.distributed import DistContext
+
+    tp = 2 if rank < 6 else 1
+    cfg = DistConfig(tp=tp, dp=WORLD // tp, ep=WORLD, dp_rank=rank // tp)
+    dist.init_process_group('gloo', init_method=rendezvous, rank=rank, world_size=WORLD,
+                            timeout=timedelta(seconds=30))
+    try:
+        with patch('lmdeploy.pytorch.distributed._build_tp_group') as build_tp:
+            with pytest.raises(RuntimeError, match='parallel topology'):
+                DistContext.build(rank, cfg, ccl_backend='gloo')
+            build_tp.assert_not_called()
+    finally:
+        dist.destroy_process_group()
+
+
 def _topology_worker(rank, rendezvous, backend):
     for dcp in (2, 4):
         _check_layout(rank, f'{rendezvous}-dcp{dcp}', backend, tp=8, dp=2, ep=8, dcp=dcp)
     _check_layout(rank, f'{rendezvous}-mlp-groups', backend, tp=4, dp=4, ep=8, dcp=2)
     _check_layout(rank, f'{rendezvous}-mlp4', backend, tp=8, dp=2, ep=1, dcp=2, mlp_tp=4, moe_tp=8)
     if backend == 'gloo':
+        _check_mixed_ep_topology(rank, f'{rendezvous}-mixed-ep')
         for dp, ep in ((1, 1), (1, 8), (2, 1)):
             _check_layout(rank, f'{rendezvous}-dp{dp}-ep{ep}', backend, tp=8, dp=dp, ep=ep, dcp=2)
 
