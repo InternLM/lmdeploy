@@ -289,7 +289,7 @@ def test_running_decode_publishes_each_boundary():
     loop = EngineLoop.__new__(EngineLoop)
     loop.scheduler = scheduler
     loop.seq_strategy = ARSequenceStrategy()
-    loop.config = SimpleNamespace(num_speculative_tokens=None)
+    loop.config = SimpleNamespace(num_speculative_tokens=None, enable_metrics=False)
     delta = SimpleNamespace(is_decoding=True, seq_length=torch.tensor([1]))
     refs = scheduler.state_manager._runtime_state_refs
     for boundary in (128, 256, 384):
@@ -453,7 +453,7 @@ def test_prefill_dispatch_retires_only_on_accepted_output(cancel):
     loop = EngineLoop.__new__(EngineLoop)
     loop.scheduler = scheduler
     loop.seq_strategy = ARSequenceStrategy()
-    loop.config = SimpleNamespace(num_speculative_tokens=None)
+    loop.config = SimpleNamespace(num_speculative_tokens=None, enable_metrics=False)
     seq.resp = SimpleNamespace(_input_logprobs=None, data=None, first_token_timestamp=0)
     output = BatchedOutputs(next_token_ids=torch.tensor([[300]]), stopped=torch.tensor([False]))
     loop._finish_forward_output(output, [seq], inputs, None)

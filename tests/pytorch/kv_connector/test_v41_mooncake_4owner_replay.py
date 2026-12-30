@@ -366,7 +366,7 @@ def test_decode_suffix_save_leased_until_all_workers_finish(policy, apc, action)
             loop = EngineLoop.__new__(EngineLoop)
             loop.scheduler = paging
             loop.seq_strategy = ARSequenceStrategy()
-            loop.config = SimpleNamespace(num_speculative_tokens=None)
+            loop.config = SimpleNamespace(num_speculative_tokens=None, enable_metrics=False)
             seq.resp = SimpleNamespace(_input_logprobs=None, data=None, first_token_timestamp=0)
             output = BatchedOutputs(next_token_ids=torch.tensor([[194]]), stopped=torch.tensor([True]))
             delta = SimpleNamespace(is_decoding=True, seq_length=torch.tensor([1]))
