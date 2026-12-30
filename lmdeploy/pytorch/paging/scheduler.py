@@ -115,6 +115,7 @@ class Scheduler:
         seq_meta.prefix_cache_token_lookahead = (
             cache_config.prefix_cache_token_lookahead
             if cache_config.enable_prefix_caching or cache_config.use_mooncake_store else 0)
+        seq_meta.draft_swa = bool(getattr(cache_config, 'draft_swa', None))
         # Selected compact GDN/KDA backends export recurrent state at relative
         # 64-token chunk boundaries; conv supports these same boundaries.
         seq_meta.compact_prefill_checkpoint_stride = (

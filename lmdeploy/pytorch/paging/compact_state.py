@@ -398,7 +398,7 @@ class SSMStateManager:
             unit.draft_window = self._free_draft_windows.pop()
         if self.draft_pages is not None:
             try:
-                self.draft_pages.reserve(unit, boundary, aliases=self._reusable_draft_aliases(bank))
+                self.draft_pages.reserve(unit, boundary, aliases=bank.aliases)
             except Exception:
                 self._release_partial_reservation(unit)
                 raise

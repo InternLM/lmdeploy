@@ -2,6 +2,7 @@
 """Trie ownership of direct compact units; no state snapshot copy interface."""
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 
 import numpy as np
@@ -267,6 +268,8 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
         bank = owner.bank_for(seq)
         self.collect_completed()
         old_node = seq.prefix_cache.decode_checkpoint_node
+        if not self._can_reclaim_for_checkpoint(bank, step, exclude=old_node, decode=True):
+            return None
         while owner.checkpoint_credits(bank, step, decode=True) == 0:
             # Do not evict this request's last accepted checkpoint to make room
             # for an unconfirmed replacement.
@@ -487,6 +490,41 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
                 or (checkpoint is not None and checkpoint.state_reference is not None
                     and checkpoint.state_reference.producing))
 
+    def _can_reclaim_for_checkpoint(self, bank, step, *, exclude=None, decode: bool = False) -> bool:
+        """Return whether evicting unpinned checkpoints can satisfy
+        admission."""
+        owner = self._state_manager
+        if owner.checkpoint_credits(bank, step, decode=decode) > 0:
+            return True
+        recyclable_units = 0
+        releasable: Counter[int] = Counter()
+        for candidate in self._index.unique_nodes():
+            if candidate is exclude or self.is_pinned(candidate):
+                continue
+            checkpoint = candidate.state_checkpoint
+            if checkpoint is None or checkpoint.state_reference is None:
+                continue
+            ref = checkpoint.state_reference
+            if not ref.active:
+                continue
+            unit = ref._unit
+            if unit.bank is not None or unit.accesses or sum(unit.holders.values()) != 1:
+                continue
+            recyclable_units += 1
+            if owner.draft_pages is not None and unit.pages:
+                releasable.update(unit.pages.values())
+        if owner.get_num_free_optional() + recyclable_units < 1:
+            return False
+        if owner._free_draft_windows is not None and len(owner._free_draft_windows) + recyclable_units < 1:
+            return False
+        if owner.draft_pages is not None:
+            aliases = (bank.aliases if bank is not None else None) if decode else owner._reusable_draft_aliases(bank)
+            needed = owner.draft_pages.pages_needed(step, aliases)
+            recoverable = sum(1 for p, count in releasable.items() if owner.draft_pages.refs[p] == count)
+            if len(owner.draft_pages.free) + recoverable < needed:
+                return False
+        return True
+
     def _allocate_checkpoint(self, node, step, seq):
         """Reserve the indivisible state/tail bundle before changing trie
         truth."""
@@ -495,6 +533,8 @@ class SSMStateCheckpointLifecycle(StateCheckpointLifecycle):
         owner = self._state_manager
         bank = owner.bank_for(seq)
         self.collect_completed()
+        if not self._can_reclaim_for_checkpoint(bank, step, exclude=node):
+            return None
         while owner.checkpoint_credits(bank, step) == 0:
             # Replacement cannot overwrite/reuse a unit that a detached node's
             # consumer still holds. Eviction may drop only a logical reference,

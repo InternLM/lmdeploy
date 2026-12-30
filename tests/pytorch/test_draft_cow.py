@@ -288,3 +288,163 @@ def test_prefill_restore_reuses_source_pages_under_page_pressure():
     owner.free(unaligned)
     maker.state_checkpoints.evict(8)
     assert not owner.draft_pages.refs and len(set(owner.draft_pages.free)) == 8 * PAGES
+
+
+def test_decode_snapshot_uses_bank_aliases_even_with_stale_input_ref():
+    """Decode snapshot reservation must use bank.aliases, matching
+    admission."""
+    from lmdeploy.pytorch.config import SSMStateCapacity
+    from lmdeploy.pytorch.paging.compact_state import SSMStateManager
+
+    owner = SSMStateManager(SSMStateCapacity(4, 8, 4), draft_leases=True, draft_cow=True)
+    pages = owner.draft_pages
+    # Seed an older 2048-token checkpoint bound via bank.input_ref.
+    prod = owner.allocate_bank(prefill=True)
+    old_ref = owner.reserve_checkpoint(prod, 2048)
+    a0 = owner.submit_prefill((prod,), checkpoints=(old_ref,))
+    owner.complete(a0)
+    bank = owner.allocate_bank()
+    owner.bind_input(bank, old_ref)
+    owner.release_reference(old_ref)
+    owner.release_bank(prod)
+
+    # Bank has advanced to 3072 in bank.aliases (pages 16..47), and only 18 free pages remain.
+    bank.aliases = {i: pages.free.pop() for i in range(16, 48)}
+    pages.retain(bank.aliases.values())
+    extra_pin = [pages.free.pop() for _ in range(len(pages.free) - 18)]
+    pages.retain(extra_pin)
+    assert len(pages.free) == 18
+    assert owner.checkpoint_credits(bank, 4096, decode=True) == 1
+
+    access = owner.submit_decode((bank,))
+    ref = owner.reserve_decode_snapshot(access.access_id, bank, 4096)
+    assert len(pages.free) == 2  # 16 fresh pages (48..63) + 16 reused from bank.aliases (32..47)
+    owner.complete(access)
+    owner.release_reference(ref)
+    pages.drop(extra_pin)
+    owner.release_bank(bank)
+    assert not pages.refs
+
+
+def test_unrecoverable_save_does_not_evict_existing_checkpoints():
+    """An optional save that cannot reclaim enough pages must evict zero
+    entries."""
+    maker, trie, add = _prefix_fixture(8)
+    owner, cache = enable(maker)
+
+    def run_prefill(seqs, steps, tags):
+        packet = _prefix_packet(maker, seqs, steps)
+        maker._bind_compact_state(packet)
+        x = packet['inputs'].to_device('cpu')
+        write(cache, x, tags)
+        tid = packet['cache_inputs'].ssm_state_access_id
+        maker.state_checkpoints.publish_forward(tid)
+        finish(maker, tid)
+
+    # 8 checkpoints occupy 8*32 = 256 pages (16 free). Pin 31 pages per checkpoint on active
+    # banks so evicting all 8 could recover at most 8 pages (16 + 8 = 24 < 32).
+    active_banks = []
+    for k in range(8):
+        seq = add([k * 10000 + i for i in range(2048)])
+        run_prefill([seq], (2048,), [k + 1])
+        owner.free(seq)
+        maker.scheduler.block_manager.free(seq)
+    nodes = list(maker.state_checkpoints._index.unique_nodes())
+    assert len(nodes) == 8 and len(owner.draft_pages.free) == 16
+    for node in nodes:
+        u = node.state_checkpoint.state_reference._unit
+        pinned = {p: phys for p, phys in list(u.pages.items())[1:]}  # 31 of 32 pages pinned
+        owner.draft_pages.retain(pinned.values())
+        active_banks.append(pinned)
+
+    # A 9th independent prefill checkpoint needs 32 fresh pages -> must skip with 0 evictions.
+    ninth = add([999999 + i for i in range(2048)])
+    assert maker.state_checkpoints.reserve_save(ninth, step=2048) == -1
+    assert len(list(maker.state_checkpoints._index.unique_nodes())) == 8
+    assert len(owner.draft_pages.free) == 16
+
+    # Equivalent decode snapshot loop must also evict 0 entries when pages cannot be recovered.
+    bank = owner.bank_for(ninth)
+    owner.promote_to_decode(bank)
+    access = owner.submit_decode((bank,))
+    assert maker.state_checkpoints.reserve_decode_snapshot(ninth, 2048, access_id=access.access_id) is None
+    assert len(list(maker.state_checkpoints._index.unique_nodes())) == 8
+    owner.complete(access)
+
+    for pinned in active_banks:
+        owner.draft_pages.drop(pinned.values())
+    owner.free(ninth)
+    maker.scheduler.block_manager.free(ninth)
+    maker.state_checkpoints.evict(8)
+    assert not owner.draft_pages.refs and len(set(owner.draft_pages.free)) == 8 * PAGES
+
+
+def test_dflash_swa_repeated_prompt_hits_64_token_checkpoint_local_and_store(monkeypatch):
+    """Real DFlash strategy sets recompute_blocks=0 under draft_swa for both
+    local and Store lookup."""
+    from types import SimpleNamespace as NS
+
+    import lmdeploy.pytorch.kv_connector.mooncake.store.worker as store_worker
+    from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig, SSMStateCapacity
+    from lmdeploy.pytorch.kv_connector.mooncake.store.worker import MooncakeStoreWorker
+    from lmdeploy.pytorch.messages import SequenceMeta
+    from lmdeploy.pytorch.paging.scheduler import Scheduler
+    from lmdeploy.pytorch.spec_decode.swa import Pool
+    from lmdeploy.pytorch.strategies.ar_spec.sequence import ARSpecSequenceStrategy
+
+    dflash_strategy = ARSpecSequenceStrategy(prefill_input_shift=0, recompute_blocks=1)
+    # Without draft_swa, DFlash retains recompute_blocks=1.
+    plain_sched = Scheduler(
+        SchedulerConfig(max_batches=4, max_session_len=4096),
+        CacheConfig(max_batches=4, block_size=64, num_cpu_blocks=0, num_gpu_blocks=256, enable_prefix_caching=True),
+        seq_meta=SequenceMeta(64, strategy=dflash_strategy),
+    )
+    plain_seq = plain_sched.add_session(0).add_sequence(list(range(2113)))
+    assert plain_seq.prefix_cache.recompute_overlap.recompute_blocks == 1
+
+    # With draft_swa, recompute_blocks=0 so an identical 2113-token prompt hits 2112 locally.
+    swa_cache = CacheConfig(
+        max_batches=4, block_size=64, num_cpu_blocks=0, num_gpu_blocks=256, enable_prefix_caching=True,
+        states_shapes=((1, 1, 1),), prefill_save_alignment=64, prefill_save_last_only=True,
+        prefix_cache_state_budget=4, draft_swa=Pool(8, PAGE, WINDOW, PAGES),
+    )
+    swa_cache.compact_state_capacity = SSMStateCapacity.from_cache_config(swa_cache, 8)
+    sched = Scheduler(SchedulerConfig(max_batches=4, max_session_len=4096), swa_cache,
+                      seq_meta=SequenceMeta(64, strategy=dflash_strategy))
+    trie = sched.block_trie
+    owner = sched.state_manager
+    prompt = list(range(2113))
+    s1 = sched.add_session(0).add_sequence(prompt)
+    assert s1.prefix_cache.recompute_overlap.recompute_blocks == 0
+    owner.allocate(s1)
+    sched.block_manager.allocate(s1)
+    trie.allocate(s1)
+    assert trie.state_checkpoints.reserve_save(s1, step=2112) >= 0
+    ref = s1.prefix_cache.pending_save.node.state_checkpoint.state_reference
+    a1 = owner.submit_prefill((owner.bank_for(s1),), checkpoints=(ref,))
+    trie.state_checkpoints.attach_forward(a1, [s1], final_checkpoints=(None,))
+    trie.state_checkpoints.publish_forward(a1.access_id)
+    owner.complete(a1)
+    trie.state_checkpoints.collect_completed()
+
+    s2 = sched.add_session(1).add_sequence(prompt)
+    trie.match(s2)
+    assert s2.num_history_ids == 2112
+
+    # Store lookup with recompute_blocks=0 also hits 2112 for the same 2113-token prompt
+    # (only the final 2112 checkpoint state key is present, matching prefill_save_last_only=True).
+    hashes = [i.to_bytes(8, 'big') for i in range(33)]
+    monkeypatch.setattr(store_worker, 'build_store_key',
+                        lambda meta, rank, h, group_id=0: f'{group_id}:{rank}:{h.hex()}')
+    present = {f'0:0:{h.hex()}' for h in hashes} | {f'1:0:{hashes[32].hex()}'}
+    w = MooncakeStoreWorker.__new__(MooncakeStoreWorker)
+    w.store = NS(batch_is_exist=lambda keys: [int(k in present) for k in keys])
+    w.key_metadata = NS(block_size=64, num_kv_head_shards=1, state_schema='s')
+    w._cache_config = swa_cache
+    w._probe_incompatible = True
+    w._store_routes = False
+    w.tp_size = 1
+    w._rank_fields = lambda: (0, 0, 1)
+    hit = w.lookup(2113, hashes, recompute_blocks=s2.prefix_cache.recompute_overlap.recompute_blocks)
+    assert hit == 2112
+    assert w.lookup(2113, hashes, recompute_blocks=1) == 0
