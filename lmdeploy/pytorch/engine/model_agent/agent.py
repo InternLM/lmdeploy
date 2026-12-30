@@ -2022,33 +2022,28 @@ class BaseModelAgent:
             schema = self._get_compact_store_schema()
 
             session = getattr(self, '_store_session', None)
-            try:
-                self.kv_connector = build_kv_connector(
-                    KVConnectorRole.WORKER,
-                    self.cache_config,
-                    global_rank=self.rank,
-                    tp_rank=tp_rank,
-                    tp_size=tp,
-                    kv_head_replica_num=self._get_connector_kv_head_replica_num(),
-                    store_session=session,
+            self.kv_connector = build_kv_connector(
+                KVConnectorRole.WORKER,
+                self.cache_config,
+                global_rank=self.rank,
+                tp_rank=tp_rank,
+                tp_size=tp,
+                kv_head_replica_num=self._get_connector_kv_head_replica_num(),
+                store_session=session,
+            )
+            if session is not None and self.kv_connector is None:
+                raise RuntimeError('Mooncake Store disabled during sleep')
+            self._store_session = None
+            if self.kv_connector is not None:
+                self.kv_connector.register_kv_caches(
+                    self._get_connector_kv_caches(),
+                    state_cache_pools=self.state_cache_engine.connector_state_cache_pools,
+                    **({'cache_schema': self._get_connector_cache_schema()}
+                       if self.model_config.enable_replayssm else {}),
+                    **({'state_cache_schema': schema} if schema is not None else {}),
+                    **({'routed_experts_cache': self.cache_engine.routed_experts_cache}
+                       if self.cache_engine.routed_experts_cache is not None else {}),
                 )
-                if session is not None and self.kv_connector is None:
-                    raise RuntimeError('Mooncake Store disabled during sleep')
-                self._store_session = None
-                if self.kv_connector is not None:
-                    self.kv_connector.register_kv_caches(
-                        self._get_connector_kv_caches(),
-                        state_cache_pools=self.state_cache_engine.connector_state_cache_pools,
-                        **({'cache_schema': self._get_connector_cache_schema()}
-                           if self.model_config.enable_replayssm else {}),
-                        **({'state_cache_schema': schema} if schema is not None else {}),
-                        **({'routed_experts_cache': self.cache_engine.routed_experts_cache}
-                           if self.cache_engine.routed_experts_cache is not None else {}),
-                    )
-            except Exception:
-                if session is not None:
-                    self._shutdown_kv_connector()
-                raise
 
             if self.memdecode_agent is not None:
                 self.memdecode_agent.set_cache_config(self.cache_config)
@@ -2626,6 +2621,30 @@ class BaseModelAgent:
         finally:
             self.misc_config.empty_init = old_empty_init
 
+    def _rebuild_wakeup_cache(self):
+        """Agree on cache readiness before any rank enters warmup
+        collectives."""
+        world_size = self.dist_config.world_size
+        local_error = None
+        try:
+            mega_moe = getattr(self.patched_model.get_model(), 'mega_moe', None)
+            if mega_moe is not None:
+                mega_moe.restore_workspaces()
+            self.build_cache_engine()
+        except Exception as exc:
+            if world_size == 1:
+                raise
+            local_error = f'{type(exc).__name__}: {exc}'
+
+        # Even ranks without a local Store segment must participate.
+        if world_size > 1:
+            errors = [None] * world_size
+            with torch.inference_mode(False):
+                dist.all_gather_object(errors, local_error, group=self.dist_ctx.cpu_group)
+            for rank, error in enumerate(errors):
+                if error is not None:
+                    raise RuntimeError(f'Cache rebuild failed on rank {rank}: {error}')
+
     @torch.inference_mode()
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
@@ -2653,10 +2672,19 @@ class BaseModelAgent:
                 self._rebuild_models_after_level2_sleep()
 
         if 'kv_cache' in tags:
-            mega_moe = getattr(self.patched_model.get_model(), 'mega_moe', None)
-            if mega_moe is not None:
-                mega_moe.restore_workspaces()
-            self.build_cache_engine()
+            try:
+                self._rebuild_wakeup_cache()
+            except Exception:
+                # Stop registered I/O before dropping any of its backing allocations.
+                self._shutdown_kv_connector()
+                self._close_pd_runtime()
+                self.cache_engine = None
+                self.state_cache_engine = None
+                self.spec_agent.cache_engine = None
+                if getattr(self, 'ssm_state_cursor', None) is not None:
+                    self.step_inputs.ssm_state_cursor = None
+                    self.ssm_state_cursor = None
+                raise
             self.warmup()
             self.state.is_sleeping = False
             # wake up signal

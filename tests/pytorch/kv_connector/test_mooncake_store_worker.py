@@ -2110,7 +2110,7 @@ def test_rl_failed_commit_then_full_refresh_restores_only_new_routes(tmp_path, m
     peer = 'different'
 
     def gather(out, local, group):
-        out[:] = [local, (peer, None)]
+        out[:] = [local, (peer, None) if local is not None else None]
 
     monkeypatch.setattr(module.dist, 'all_gather_object', gather)
 
@@ -2242,8 +2242,7 @@ def test_legacy_probe_signature_degrades_to_all_leases_once(tmp_path, monkeypatc
     worker.shutdown()
 
 
-@pytest.fixture
-def committed_agent(tmp_path, monkeypatch):
+def _make_committed_agent(tmp_path, monkeypatch):
     from lmdeploy.pytorch.engine.model_agent import agent as module
 
     store = FakeStore()
@@ -2279,6 +2278,12 @@ def committed_agent(tmp_path, monkeypatch):
                  'reset_runtime_state', 'warmup'):
         monkeypatch.setattr(agent, name, Mock())
 
+    return agent, store, rows
+
+
+@pytest.fixture
+def committed_agent(tmp_path, monkeypatch):
+    agent, store, rows = _make_committed_agent(tmp_path, monkeypatch)
     yield agent, store, rows
     agent.release()
     agent.release()
@@ -2351,3 +2356,72 @@ def test_new_commit_discards_sleeping_segment(committed_agent):
     asyncio.run(agent.sleep(1, 'v1'))
     agent._advance_rl_store_weight_version(version='v2')
     assert agent.can_reuse_weight_version('v2') and agent._store_session is None and store.close_calls == 1
+
+
+def test_committed_cache_allocation_failure_closes_session(committed_agent, monkeypatch):
+    from lmdeploy.pytorch.engine.model_agent import agent as module
+
+    agent, store, _ = committed_agent
+    agent.build_cache_engine()
+    asyncio.run(agent.sleep(1, 'v1'))
+    monkeypatch.setattr(module, 'StateCacheEngine', Mock(side_effect=MemoryError('state allocation')))
+    with pytest.raises(MemoryError, match='state allocation'):
+        agent.wakeup(['kv_cache'])
+    assert store.close_calls == 1 and agent._store_session is None
+    assert agent.cache_engine is agent.state_cache_engine is None
+    agent.warmup.assert_not_called()
+
+
+def _exercise_rebuild_failure(rank, tmp_path, failure):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    dist.init_process_group('gloo', init_method=(tmp_path / 'gloo').as_uri(), rank=rank, world_size=2,
+                            timeout=timedelta(seconds=15))
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(worker_module, '_get_local_hostname', lambda: 'localhost')
+            patch.setattr(torch, 'is_tensor', lambda x: isinstance(x, (torch.Tensor, FakeTensor)))
+            path = tmp_path / str(rank)
+            path.mkdir()
+            agent, store, _ = _make_committed_agent(path, patch)
+            agent.rank = rank
+            agent.dist_config.dp = agent.dist_config.world_size = 2
+            agent.dist_ctx = SimpleNamespace(cpu_group=dist.group.WORLD)
+            agent.state.to_sleep.set()
+            agent.warmup.side_effect = dist.barrier
+
+            def build_draft(stream):
+                agent.spec_agent.cache_engine = SimpleNamespace(connector_kv_caches={})
+
+            agent.spec_agent.build_cache_engine.side_effect = build_draft
+            try:
+                agent.build_cache_engine()
+                asyncio.run(agent.sleep(1, 'v1'))
+                with patch.context() as inject:
+                    if rank == 1:
+                        if failure == 'register_buffer':
+                            store.register_failure_at = 4
+                        else:
+                            inject.setattr(agent.spec_agent.build_cache_engine, 'side_effect', MemoryError(failure))
+                    with pytest.raises(RuntimeError, match=f'rank 1.*{failure}'):
+                        agent.wakeup(['kv_cache'])
+                agent.warmup.assert_not_called()
+                assert agent.state.is_sleeping and not agent.state.to_wakeup.is_set()
+                assert agent._store_session is agent.kv_connector is None and store.close_calls == 1
+                assert agent.cache_engine is agent.state_cache_engine is agent.spec_agent.cache_engine is None
+
+                agent.wakeup(['kv_cache'])
+                agent.warmup.assert_called_once()
+                assert not agent.state.is_sleeping and agent.state.to_wakeup.is_set()
+            finally:
+                agent.release()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason='requires Gloo')
+@pytest.mark.parametrize('failure', ['register_buffer', 'draft allocation'])
+def test_committed_rebuild_failure_rolls_back_all_ranks_before_warmup(tmp_path, failure):
+    torch.multiprocessing.spawn(_exercise_rebuild_failure, args=(tmp_path, failure), nprocs=2)

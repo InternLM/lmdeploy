@@ -238,3 +238,21 @@ def test_tied_head_survives_weight_finalization_and_conversion():
         model.to(dtype=dtype)
         assert model.lm_head.weight is embedding.weight
         assert embedding.weight.weight_loader == embedding.weight_loader
+
+
+@pytest.mark.parametrize('tied', [True, False])
+def test_internlm2_repeated_weight_refresh(tied):
+    from lmdeploy.pytorch.models.internlm2 import InternLM2ForCausalLM
+    from lmdeploy.pytorch.weight_loader.model_weight_loader import process_weights_after_loading
+
+    config = SimpleNamespace(vocab_size=128, hidden_size=64, pad_token_id=None, num_hidden_layers=0,
+                             rms_norm_eps=1e-6, num_attention_heads=4, max_position_embeddings=128,
+                             tie_word_embeddings=tied)
+    with build_model_context(BuildModelContext(tie_word_embeddings=tied)):
+        model = InternLM2ForCausalLM(config, None, dtype=torch.float32, device='cpu')
+    for value in (1., 2.):
+        embedding = torch.full((128, 64), value)
+        model.load_weights([('model.tok_embeddings.weight', embedding), ('output.weight', -embedding)])
+        process_weights_after_loading(model)
+        assert (model.output.weight is model.get_input_embeddings().weight) == tied
+        torch.testing.assert_close(model.output.weight, embedding if tied else -embedding)

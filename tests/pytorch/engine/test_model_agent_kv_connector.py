@@ -850,7 +850,7 @@ def test_wakeup_rebuilds_connector_with_kv_cache():
     events = []
     agent = _bare_model_agent()
     agent.state = SimpleNamespace(is_sleeping=True)
-    agent.dist_config = SimpleNamespace(dp=1)
+    agent.dist_config = SimpleNamespace(dp=1, world_size=1)
     mega_moe = SimpleNamespace(restore_workspaces=lambda: events.append('restore-workspaces'))
     agent.patched_model = SimpleNamespace(get_model=lambda: SimpleNamespace(mega_moe=mega_moe))
     agent.build_cache_engine = lambda: events.append('build-cache')

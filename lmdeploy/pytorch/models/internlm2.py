@@ -382,6 +382,8 @@ class InternLM2ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
 
         params_dict = dict(self.named_parameters())
         for name, loaded_weight in weights:
+            if name == 'output.weight' and getattr(self.config, 'tie_word_embeddings', False):
+                continue
             if 'rotary_emb.inv_freq' in name:
                 continue
             if ('rotary_emb.cos_cached' in name or 'rotary_emb.sin_cached' in name):

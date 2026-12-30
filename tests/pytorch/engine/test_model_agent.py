@@ -2459,7 +2459,7 @@ class TestModelAgentWakeup:
         expected = dict(device='cpu', non_blocking=False) if level == 1 else dict(device='meta', non_blocking=True)
         assert all(event[3] == expected for event in moves)
 
-    def test_dp_kv_cache_wakeup_warms_before_releasing_forward_task(self):
+    def test_dp_kv_cache_wakeup_warms_before_releasing_forward_task(self, monkeypatch):
         from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, SleepWakeupState
 
         events = []
@@ -2467,7 +2467,14 @@ class TestModelAgentWakeup:
         model_agent = BaseModelAgent.__new__(BaseModelAgent)
         model_agent.state = SleepWakeupState()
         model_agent.state.is_sleeping = True
-        model_agent.dist_config = SimpleNamespace(dp=2)
+        model_agent.dist_config = SimpleNamespace(dp=2, world_size=2)
+        model_agent.dist_ctx = SimpleNamespace(cpu_group=object())
+
+        def confirm_ready(errors, local_error, group):
+            assert group is model_agent.dist_ctx.cpu_group and local_error is None
+            events.append('ready')
+
+        monkeypatch.setattr(torch.distributed, 'all_gather_object', confirm_ready)
         model_agent.memdecode_agent = None
         model_agent.patched_model = SimpleNamespace(get_model=lambda: object())
         model_agent.build_cache_engine = lambda: events.append('build_cache_engine')
@@ -2483,6 +2490,7 @@ class TestModelAgentWakeup:
         assert model_agent.state.to_wakeup.is_set()
         assert events == [
             'build_cache_engine',
+            'ready',
             ('warmup', True, False),
         ]
 
