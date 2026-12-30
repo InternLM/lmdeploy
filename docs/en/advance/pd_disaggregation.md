@@ -49,10 +49,12 @@ with the request.
 
 ## Sage2.1-Flash FP8 with DFlash2
 
-Use a separate eight-GPU Ray instance per role. On both instances use the same
-Sage2.1-Flash FP8 and DFlash2 checkpoints, with either `--dp 4 --tp 2 --ep 8`
-on both or `--dp 8 --tp 1 --ep 8` on both. Each DP rank exposes an API port.
-Register every port with the router as in the example below.
+Run one Ray instance per role with matching checkpoints, verification mode and parallelism.
+For a single eight-GPU node, use `--dp 4 --tp 1 --ep 4` on both instances.
+Set `CUDA_VISIBLE_DEVICES=0,1,2,3` for Prefill and `4,5,6,7` for Decode.
+Use separate `LMDEPLOY_DP_MASTER_PORT` values and non-overlapping API ports.
+For eight GPUs per role, use `--dp 4 --tp 2 --ep 8` or `--dp 8 --tp 1 --ep 8`.
+Register each DP rank with the router.
 
 For each worker set `ROLE` to `Prefill` or `Decode`, set `PORT` to that worker's
 first API port and set `TARGET` and `DRAFT` to the local checkpoint directories.
@@ -60,15 +62,17 @@ first API port and set `TARGET` and `DRAFT` to the local checkpoint directories.
 ```bash
 lmdeploy serve api_server "$TARGET" --model-name Sage2.1-Flash --backend pytorch \
   --server-port "$PORT" --role "$ROLE" --migration-backend Mooncake \
-  --distributed-executor-backend ray --dp 4 --tp 2 --ep 8 --moe-backend deepgemm_mega_moe \
+  --distributed-executor-backend ray --dp 4 --tp 1 --ep 4 --moe-backend deepgemm_mega_moe \
   --session-len 131072 --max-batch-size 16 --max-prefill-token-num 8192 \
   --enable-prefix-caching --prefix-cache-state-budget 16 --prefill-save-alignment 1024 \
   --speculative-algorithm dflash --speculative-draft-model "$DRAFT" \
   --speculative-num-draft-tokens 7 --enable-adaptive-verification --enable-abort-handling
 ```
 
-Omit `--enable-adaptive-verification` on both sides for fixed K=7. This path
-uses Mooncake TE and local prefix caching. Omit Store and decode checkpoint
+Omit `--enable-adaptive-verification` on both sides for fixed K=7.
+To enable target piecewise CUDA graphs, add `--piecewise-cudagraph-max-tokens 8192`
+on both sides. Pure decode steps keep full CUDA graphs.
+This path uses Mooncake TE and local prefix caching. Omit Store and decode checkpoint
 options from the MTP example. Prefill exports the conditional candidate IDs
 and probabilities for the first verification in the v4 handoff. With adaptive
 verification it also exports the selector features. Decode uses its local

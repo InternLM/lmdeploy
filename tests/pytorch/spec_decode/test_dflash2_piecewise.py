@@ -21,8 +21,8 @@ from lmdeploy.pytorch.models import glm5_next
 from lmdeploy.pytorch.spec_decode import config as spec_config
 
 
-def _dist(dp=4):
-    return DistConfig(dp=dp, ep=8, tp=8 // dp)
+def _dist(dp=4, ep=8):
+    return DistConfig(dp=dp, ep=ep, tp=ep // dp)
 
 
 def _cache():
@@ -114,14 +114,16 @@ def test_reject_unsupported_modes(config, owner, field, value, error):
     assert not config['cache_config'].dflash2_piecewise
 
 
-def test_four_gpu_pair_still_rejects_piecewise(config):
+def test_four_gpu_piecewise_requires_dp4(config):
     tp = config['dist_config'].attn_tp
     config['dist_config'] = DistConfig(dp=4 // tp, ep=4, tp=tp)
-    with pytest.raises(ValueError, match='piecewise'):
+    config['engine_config'] = replace(config['engine_config'], dp=4 // tp, ep=4, tp=tp)
+    with nullcontext() if tp == 1 else pytest.raises(ValueError, match='piecewise'):
         spec_config.build_specdecode_config(**config)
+    assert config['cache_config'].dflash2_piecewise == (tp == 1)
 
 
-def _runner(monkeypatch, cap=8192, prefill=8192, dp=4):
+def _runner(monkeypatch, cap=8192, prefill=8192, dp=4, ep=8):
     obj = object.__new__(runner.CUDAGraphRunner)
     model = glm5_next.Glm5NextForConditionalGeneration.__new__(glm5_next.Glm5NextForConditionalGeneration)
     torch.nn.Module.__init__(model)
@@ -131,7 +133,7 @@ def _runner(monkeypatch, cap=8192, prefill=8192, dp=4):
     obj.cache_config.max_prefill_token_num = prefill
     obj.cache_config.dflash2_piecewise = True
     obj._piecewise_graph_manager = runner._make_piecewise_graph_manager(
-        model, SimpleNamespace(dist_config=_dist(dp)), obj.cache_config,
+        model, SimpleNamespace(dist_config=_dist(dp, ep)), obj.cache_config,
         BackendConfig(eager_mode=False, piecewise_cudagraph_max_tokens=cap))
     obj.enable_graph = lambda **kw: True
     obj._forward_full_graph = lambda **kw: 'full'
@@ -567,7 +569,7 @@ def test_bucket_bind_overwrites_only_live_rows_and_clears_tail():
             assert not buffer[:, n:].any()
 
 
-@pytest.mark.parametrize('dp', [4, 8])
+@pytest.mark.parametrize('dp,ep', [(4, 4), (4, 8), (8, 8)])
 @pytest.mark.parametrize('enabled,skip,conflict', [
     (False, True, 'dp'),
     (True, False, 'adaptive'),
@@ -595,15 +597,15 @@ def test_bucket_bind_overwrites_only_live_rows_and_clears_tail():
     (False, False, None),
     (True, False, None),
 ])
-def test_consistent_dp_warmup_before_expert_traffic(monkeypatch, dp, enabled, skip, conflict):
+def test_consistent_dp_warmup_before_expert_traffic(monkeypatch, dp, ep, enabled, skip, conflict):
     from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 
     agent = object.__new__(BaseModelAgent)
     agent.rank = 1
     agent.backend_config = BackendConfig(eager_mode=False)
-    agent.dist_config = _dist(dp)
+    agent.dist_config = _dist(dp, ep)
     agent.dist_ctx = SimpleNamespace(cpu_group=object())
-    model, _ = _runner(monkeypatch, cap=128, dp=dp)
+    model, _ = _runner(monkeypatch, cap=128, dp=dp, ep=ep)
     agent.patched_model = model
     agent.cache_config = model.cache_config
     agent.cache_config.dflash2_piecewise = enabled
@@ -624,7 +626,7 @@ def test_consistent_dp_warmup_before_expert_traffic(monkeypatch, dp, enabled, sk
     agent.all_context = nullcontext
 
     def gather(plans, local, group):
-        assert group is agent.dist_ctx.cpu_group and len(plans) == 8
+        assert group is agent.dist_ctx.cpu_group and len(plans) == ep
         assert not events
         events.append('agreement')
         peer = local
@@ -661,7 +663,7 @@ def test_consistent_dp_warmup_before_expert_traffic(monkeypatch, dp, enabled, sk
             elif conflict == 'draft':
                 peer = replace(local, draft=([16, 1], None))
         tp = agent.dist_config.attn_tp
-        plans[:] = [local] * (8 - tp) + [peer] * tp
+        plans[:] = [local] * (ep - tp) + [peer] * tp
 
     def dummy(batch, rows=1, **kwargs):
         return SimpleNamespace(input_ids=torch.empty(batch, rows), build_dp_meta=lambda counts: None,
@@ -879,17 +881,19 @@ def test_cuda_replay_rebinds_outputs_and_releases_metadata():
 
 @pytest.mark.parametrize('peer', [
     dict(moe_backend='default'),
+    dict(role=EngineRole.Prefill),
     dict(max_batches=8),
     dict(num_spec_tokens=3),
     dict(prefill_capacity=4096),
     dict(piecewise=False),
     {},
 ])
-def test_check_dflash2_before_workspace_allocation(monkeypatch, peer):
+@pytest.mark.parametrize('ep', [4, 8])
+def test_check_dflash2_before_workspace_allocation(monkeypatch, peer, ep):
     from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 
     agent = object.__new__(BaseModelAgent)
-    agent.dist_config = _dist(8)
+    agent.dist_config = _dist(ep, ep)
     agent.dist_ctx = SimpleNamespace(cpu_group=object())
     agent.cache_config = _cache()
     agent.cache_config.max_prefill_token_num = 8192
@@ -906,10 +910,10 @@ def test_check_dflash2_before_workspace_allocation(monkeypatch, peer):
     agent._build_model = lambda: events.append('target')
 
     def gather(configs, local, group):
-        assert group is agent.dist_ctx.cpu_group and len(configs) == 8
+        assert group is agent.dist_ctx.cpu_group and len(configs) == ep
         assert local['prefill_capacity'] == 8192 and local['max_batches'] == 16
         events.append('agreement')
-        configs[:] = [local] * 7 + [dict(local, **peer)]
+        configs[:] = [local] * (ep - 1) + [dict(local, **peer)]
 
     monkeypatch.setattr(torch.distributed, 'all_gather_object', gather)
     monkeypatch.setattr(envs, 'skip_warmup', True)

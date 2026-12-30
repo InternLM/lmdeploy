@@ -296,11 +296,12 @@ AV requires CUDA, warmup, a `glm5_next` target with Gated Delta and an indexed s
 and a `DFlash2DraftModel`. Use `DCP=1` and equal MLP and attention TP sizes.
 For standalone TP, omit `mlp_tp_size` and `attn_tp_size` or set both to `tp`.
 DP/EP also requires `moe_tp_size == 1`. AV supports CUDA Graph replay and
-local prefix reuse for prefill checkpoints only. KV transfer, including Mooncake Store,
-microbatch overlap, ReplaySSM and routed-expert output are unsupported.
+local prefix reuse for prefill checkpoints only. [Disaggregated serving](pd_disaggregation.md)
+uses Mooncake TE. External KV connectors including Mooncake Store, microbatch overlap,
+ReplaySSM and routed-expert output are unsupported.
 
 To enable piecewise CUDA graphs (PCG) for the target with AV, keep the block size
-at 8 and use the DP4/TP2/EP8 example above or change it to `--dp 8 --tp 1 --ep 8`.
+at 8 and use DP4/TP1/EP4, DP4/TP2/EP8 or DP8/TP1/EP8.
 Add the same options on every replica.
 
 ```shell
@@ -392,13 +393,14 @@ Upgrading from publication-v1 starts with a cold remote cache; old objects are
 not deleted or repaired, and producers and consumers should run the same protocol version.
 
 For DP/EP, keep dense MLP TP equal to attention TP and use DCP1.
-Prefill microbatching, EPLB, ReplaySSM, quantized KV/draft/head, PD and live weight
-replacement are unsupported. The sampling and level-2 sleep restrictions above also apply to Flash.
+Prefill microbatching, EPLB, ReplaySSM, quantized KV/draft/head and live weight
+replacement are unsupported. [P/D disaggregation](pd_disaggregation.md) requires Mooncake TE
+without Store and the same layout on both roles. The sampling and level-2 sleep restrictions above also apply to Flash.
 
-DP4/TP2/EP8 and DP8/TP1/EP8 can use piecewise CUDA graphs for the target model.
+DP4/TP1/EP4, DP4/TP2/EP8 and DP8/TP1/EP8 can use piecewise CUDA graphs for the target model.
 For eight single-GPU replicas, set `--dp 8 --tp 1 --ep 8` with the Ray executor.
 Choose the default MoE backend or `deepgemm_mega_moe` and use local prefix caching
-without KV transfer or routed expert output.
+without external KV connectors or routed expert output.
 Replace the block size in the Flash example with `--speculative-dflash-block-size 8` (K=7).
 Set `--max-prefill-token-num 8192 --piecewise-cudagraph-max-tokens 8192` on every replica.
 Matching prefill and mixed rounds replay captured shapes. Other shapes run eagerly.

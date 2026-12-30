@@ -21,9 +21,10 @@ from lmdeploy.pytorch.strategies.ar_spec import ARSpecStrategyFactory
 from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraOutputs
 
 
-@pytest.mark.parametrize('dp,tp', [(4, 2), (8, 1)])
+@pytest.mark.parametrize('dp,tp', [(4, 1), (4, 2), (8, 1)])
+@pytest.mark.parametrize('pcg', [None, 8192])
 @pytest.mark.parametrize('adaptive', [False, True])
-def test_dflash2_pd_roles(monkeypatch, tmp_path, dp, tp, adaptive):
+def test_dflash2_pd_roles(monkeypatch, tmp_path, dp, tp, adaptive, pcg):
     from lmdeploy.pytorch.backends.cuda import attention
     from lmdeploy.pytorch.engine.config_builder import ConfigBuilder
 
@@ -45,7 +46,8 @@ def test_dflash2_pd_roles(monkeypatch, tmp_path, dp, tp, adaptive):
     draft.hf_config.to_dict = lambda: dict(architectures=draft.hf_config.architectures)
     schemas = {}
     for role in (EngineRole.Prefill, EngineRole.Decode):
-        engine = PytorchEngineConfig(dp=dp, ep=8, tp=tp, dp_rank=dp - 1, role=role, distributed_executor_backend='ray',
+        engine = PytorchEngineConfig(dp=dp, ep=dp * tp, tp=tp, dp_rank=dp - 1, role=role,
+                                     distributed_executor_backend='ray', piecewise_cudagraph_max_tokens=pcg,
                                      moe_backend='deepgemm_mega_moe', migration_backend=MigrationBackend.Mooncake,
                                      enable_prefix_caching=True, prefix_cache_state_budget=16, max_batch_size=16,
                                      prefill_save_alignment=1024)
@@ -54,13 +56,14 @@ def test_dflash2_pd_roles(monkeypatch, tmp_path, dp, tp, adaptive):
         result = ConfigBuilder.build_specdecode_config('target', spec, engine, cache, dist)
         assert result.enable_adaptive_verification == adaptive and result.cache_config.role == role
         assert result.dist_config == dist and dist.attn_tp == dist.mlp_tp == tp
-        assert dist.world_size == 8 and dist.dp_rank == dp - 1 and dist.moe_tp == 1
+        assert cache.dflash2_piecewise == (pcg is not None) and not result.cache_config.dflash2_piecewise
+        assert dist.world_size == dp * tp and dist.dp_rank == dp - 1 and dist.moe_tp == 1
         target.hf_config.to_dict = lambda path=role.name: dict(_name_or_path=path, model_type='glm5_next')
         schemas[role] = execution_schema(target, cache, tp, [], [], result)
         with pytest.raises(ValueError, match='Mooncake TE'):
             ConfigBuilder.build_specdecode_config('target', spec, engine, replace(cache, migration_backend=None), dist)
         # Isolate PD admission from MegaMoE's own topology restrictions.
-        small = replace(engine, dp=dp // 2, dp_rank=0, ep=4, moe_backend='default')
+        small = replace(engine, dp=2, tp=2, dp_rank=0, ep=4, moe_backend='default')
         with pytest.raises(ValueError, match='DFlash PD requires .*EP8'):
             ConfigBuilder.build_specdecode_config('target', spec, small, cache, ConfigBuilder.build_dist_config(small))
 
