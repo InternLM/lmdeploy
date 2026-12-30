@@ -214,6 +214,8 @@ class CacheConfig:
     migration_backend: MigrationBackend = MigrationBackend.DLSlime
     kv_transfer_config: KVTransferConfig | None = None
     requires_single_prefill: bool = False
+    # Only set on the target after validating the resolved DFlash2 pair.
+    dflash2_piecewise: bool = False
     swa_recovery_policy: Literal['hot_swa_plus_bounded_replay', 'always_bounded_replay', 'exact'] | None = None
     encoder_swa_bounded_replay: Literal['off', 'mask', 'compact'] | None = None
     decoder_swa_bounded_replay: Literal['off', 'mask', 'compact'] | None = None

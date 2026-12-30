@@ -1088,20 +1088,7 @@ class Engine(EngineBase):
         )
         logger.info('PyTorch engine wakeup requested: tags=%s, sleeping_tags=%s.',
                     wakeup_tags, sorted(self._sleeping_tags))
-        try:
-            self.executor.wakeup(wakeup_tags)
-        except BaseException:
-            dirty = False
-            get_state = getattr(self.executor, 'get_weight_update_state', None)
-            if callable(get_state):
-                dirty = bool(get_state()[0])
-            else:
-                agent = getattr(self.executor, 'model_agent', None)
-                if agent is not None and callable(getattr(agent, 'has_dirty_weight_update', None)):
-                    dirty = bool(agent.has_dirty_weight_update())
-            if dirty:
-                self._sleeping_tags.add('weights')
-            raise
+        self.executor.wakeup(wakeup_tags)
         if wakeup_tags is None or 'kv_cache' in wakeup_tags:
             self._refresh_hot_swa_capacity()
         if wakeup_tags is None:
