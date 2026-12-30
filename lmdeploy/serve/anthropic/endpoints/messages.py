@@ -9,7 +9,7 @@ import shortuuid
 from fastapi import APIRouter, Depends, Request
 
 from lmdeploy.serve.core.chat_runner import ChatRunner, ChatRunnerOptions
-from lmdeploy.serve.core.exceptions import RequestError
+from lmdeploy.serve.core.exceptions import ErrorCode, RequestError
 from lmdeploy.serve.core.pd import parse_pd_request
 from lmdeploy.serve.openai.protocol import ChatCompletionRequest
 from lmdeploy.serve.utils.server_utils import validate_json_request
@@ -138,6 +138,9 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
             res = await chat_runner.collect(raw_request)
         except RequestError as error:
             return create_request_error_response(error)
+        if res.finish_reason == 'abort':
+            return create_request_error_response(
+                RequestError(ErrorCode.REQUEST_CANCELLED, 'Request was aborted before completion.'))
 
         content_blocks = build_message_content_blocks(
             res.text,

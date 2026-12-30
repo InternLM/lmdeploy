@@ -1492,6 +1492,10 @@ def test_sdk_session_reuse_after_abort_and_suspended_abort_conflict():
         def _determine_gen_config(input_ids, gen_config=None):
             if gen_config.max_new_tokens is None:
                 gen_config.max_new_tokens = 16
+            if gen_config.stop_words and not gen_config.stop_token_ids:
+                gen_config.stop_token_ids = [
+                    tid for w in gen_config.stop_words for tid in ae.tokenizer.indexes_containing_token(w)
+                ]
             return gen_config
 
         ae._determine_gen_config = _determine_gen_config or GenerationConfig(max_new_tokens=4)
@@ -1606,6 +1610,10 @@ def test_suspended_input_scoring_replays_after_wakeup():
         def _determine_gen_config(input_ids, gen_config=None):
             if gen_config.max_new_tokens is None:
                 gen_config.max_new_tokens = 16
+            if gen_config.stop_words and not gen_config.stop_token_ids:
+                gen_config.stop_token_ids = [
+                    tid for w in gen_config.stop_words for tid in ae.tokenizer.indexes_containing_token(w)
+                ]
             return gen_config
 
         ae._determine_gen_config = _determine_gen_config
@@ -1634,6 +1642,7 @@ def test_suspended_input_scoring_replays_after_wakeup():
             tokenizer=ae.tokenizer,
             api_keys=None,
             is_speculative_decoding=False,
+            enable_abort_handling=True,
         )
         router = APIRouter()
         register_generate(router, ctx)
@@ -1770,6 +1779,10 @@ def test_concurrency_limit_full_middleware_stack_allows_suspend_wakeup_and_lifec
         def _determine_gen_config(input_ids, gen_config=None):
             if gen_config.max_new_tokens is None:
                 gen_config.max_new_tokens = 16
+            if gen_config.stop_words and not gen_config.stop_token_ids:
+                gen_config.stop_token_ids = [
+                    tid for w in gen_config.stop_words for tid in ae.tokenizer.indexes_containing_token(w)
+                ]
             return gen_config
 
         ae._determine_gen_config = _determine_gen_config
@@ -2001,6 +2014,10 @@ def test_pipeline_queued_session_abort_and_reuse_regression():
         def _determine_gen_config(input_ids, gen_config=None):
             if gen_config.max_new_tokens is None:
                 gen_config.max_new_tokens = 16
+            if gen_config.stop_words and not gen_config.stop_token_ids:
+                gen_config.stop_token_ids = [
+                    tid for w in gen_config.stop_words for tid in ae.tokenizer.indexes_containing_token(w)
+                ]
             return gen_config
 
         ae._determine_gen_config = _determine_gen_config
@@ -2094,3 +2111,402 @@ def test_pipeline_queued_session_abort_and_reuse_regression():
         assert len(backend_calls) == 1
     finally:
         loop_thread.close()
+
+
+def test_concurrency_limit_rechecks_cancel_epoch_vs_suspend_on_slot_admission(monkeypatch, tmp_path):
+    from lmdeploy.messages import PytorchEngineConfig
+    from lmdeploy.serve.managers.session_manager import SessionManager
+    from lmdeploy.serve.openai import api_server
+
+    async def run():
+        handle_pool = [_Handle() for _ in range(4)]
+        handle_iter = iter(handle_pool)
+        mgr = SessionManager()
+        mgr.build_request_handle_pool(SimpleNamespace(create_instance=lambda: next(handle_iter)), 4)
+
+        a_started = asyncio.Event()
+        release_a = asyncio.Event()
+        a_mode = {'suspend_on_release': False}
+        dispatches = []
+
+        @asynccontextmanager
+        async def safe_run(handle, *, session, input_ids, gen_config, stream_output=True, **kwargs):
+            dispatches.append((session.session_id, list(input_ids)))
+            tag = input_ids[0]
+
+            async def gen():
+                if tag == 101 and len(input_ids) == 1:
+                    a_started.set()
+                    yield EngineOutput(ResponseType.SUCCESS, [1])
+                    await release_a.wait()
+                    if a_mode['suspend_on_release']:
+                        yield EngineOutput(ResponseType.SUSPENDED, [])
+                    else:
+                        yield EngineOutput(ResponseType.CANCEL, [])
+                    return
+                yield EngineOutput(ResponseType.FINISH, [2, 3])
+
+            yield gen()
+
+        ae = _make_engine(handle_pool[0], safe_run, policy_version=0)
+        ae.session_mgr = mgr
+        ae.session_len = 64
+        ae.stop_words = []
+        ae.hf_gen_cfg = {}
+        ae.model_name = 'demo'
+        ae.backend = 'pytorch'
+        ae.backend_config = PytorchEngineConfig(session_len=64, max_batch_size=4)
+        ae.speculative_config = None
+        ae.chat_template = SimpleNamespace()
+        ae.tokenizer.model = SimpleNamespace(model='fake-tokenizer')
+        ae.request_logger = SimpleNamespace(log_prompt=lambda *a, **kw: None,
+                                            log_inputs=lambda *a, **kw: None,
+                                            log_response=lambda *a, **kw: None)
+
+        def _determine_gen_config(input_ids, gen_config=None):
+            if gen_config.max_new_tokens is None:
+                gen_config.max_new_tokens = 16
+            if gen_config.stop_words and not gen_config.stop_token_ids:
+                gen_config.stop_token_ids = [
+                    tid for w in gen_config.stop_words for tid in ae.tokenizer.indexes_containing_token(w)
+                ]
+            return gen_config
+
+        ae._determine_gen_config = _determine_gen_config
+
+        async def get_prompt_input(**kw):
+            text = kw['prompt'][0]['content']
+            code = {'req_a': 101, 'req_b': 102}[text]
+            return {'input_ids': [code], 'prompt': text}
+
+        ae.prompt_processor = SimpleNamespace(get_prompt_input=get_prompt_input)
+
+        async def engine_sleep(level=1, mode='cancel', weight_version=None):
+            if mode == 'suspend':
+                release_a.set()
+
+        ae.engine = SimpleNamespace(
+            sleep=AsyncMock(side_effect=engine_sleep),
+            wakeup=Mock(),
+            get_sleep_error=AsyncMock(return_value=None),
+            discard_routed_experts_keys=AsyncMock(),
+        )
+        ae.get_health_status = AsyncMock(return_value={'status': 'healthy', 'alive': True})
+        ae.get_schedule_metrics = Mock()
+        ae.close = Mock()
+
+        captured = {}
+        monkeypatch.setattr(api_server, 'get_task', Mock(return_value=('llm', Mock(return_value=ae))))
+        monkeypatch.setattr(api_server, 'create_lifespan_handler', lambda *a, **kw: None)
+        monkeypatch.setattr(api_server, 'APIServer', lambda config, draining: SimpleNamespace(
+            started=True, run=lambda: captured.setdefault('app', config.app)))
+
+        def fake_set_parsers(context, *args, **kw):
+            context.response_parser_cls = _Parser
+
+        monkeypatch.setattr(api_server, 'set_parsers', fake_set_parsers)
+
+        api_server.serve(
+            str(tmp_path),
+            backend='pytorch',
+            backend_config=ae.backend_config,
+            generation_config='lmdeploy',
+            max_concurrent_requests=1,
+        )
+        app = captured['app']
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+            # 1) Cancel + Wakeup complete while B is queued behind A: B must be rejected (499),
+            #    never reaching the backend under the new weights.
+            a_started.clear()
+            release_a.clear()
+            a_mode['suspend_on_release'] = False
+            req_a = asyncio.create_task(client.post(
+                '/v1/chat/completions',
+                json={'model': 'demo', 'messages': [{'role': 'user', 'content': 'req_a'}], 'stream': False},
+            ))
+            await asyncio.wait_for(a_started.wait(), timeout=2)
+
+            req_b = asyncio.create_task(client.post(
+                '/v1/chat/completions',
+                json={'model': 'demo', 'messages': [{'role': 'user', 'content': 'req_b'}], 'stream': False},
+            ))
+            await asyncio.sleep(0.05)
+            assert not req_b.done()
+
+            sleep_resp = await asyncio.wait_for(
+                client.post('/sleep', params={'level': 2, 'mode': 'cancel'}, json={}), timeout=2)
+            assert sleep_resp.status_code == 200
+            wake_resp = await asyncio.wait_for(client.post('/wakeup', json={}), timeout=2)
+            assert wake_resp.status_code == 200
+            release_a.set()
+
+            resp_a, resp_b = await asyncio.wait_for(asyncio.gather(req_a, req_b), timeout=3)
+            assert resp_a.status_code == 200
+            assert resp_b.status_code == 499
+            assert [ids for _, ids in dispatches] == [[101]]
+
+            # 2) Cancel sleep still active when A releases slot: B must be rejected with 503.
+            dispatches.clear()
+            a_started.clear()
+            release_a.clear()
+            req_a2 = asyncio.create_task(client.post(
+                '/v1/chat/completions',
+                json={'model': 'demo', 'messages': [{'role': 'user', 'content': 'req_a'}], 'stream': False},
+            ))
+            await asyncio.wait_for(a_started.wait(), timeout=2)
+            req_b2 = asyncio.create_task(client.post(
+                '/v1/chat/completions',
+                json={'model': 'demo', 'messages': [{'role': 'user', 'content': 'req_b'}], 'stream': False},
+            ))
+            await asyncio.sleep(0.05)
+            assert (await client.post('/sleep', params={'level': 2, 'mode': 'cancel'}, json={})).status_code == 200
+            release_a.set()
+            _, resp_b2 = await asyncio.wait_for(asyncio.gather(req_a2, req_b2), timeout=3)
+            assert resp_b2.status_code == 503
+            assert [ids for _, ids in dispatches] == [[101]]
+            assert (await client.post('/wakeup', json={})).status_code == 200
+
+            # 3) Suspend + Wakeup while B is queued behind A: epoch does not bump, so B succeeds.
+            dispatches.clear()
+            a_started.clear()
+            release_a.clear()
+            a_mode['suspend_on_release'] = True
+            req_a3 = asyncio.create_task(client.post(
+                '/v1/chat/completions',
+                json={'model': 'demo', 'messages': [{'role': 'user', 'content': 'req_a'}], 'stream': False},
+            ))
+            await asyncio.wait_for(a_started.wait(), timeout=2)
+            req_b3 = asyncio.create_task(client.post(
+                '/v1/chat/completions',
+                json={'model': 'demo', 'messages': [{'role': 'user', 'content': 'req_b'}], 'stream': False},
+            ))
+            await asyncio.sleep(0.05)
+            assert (await client.post('/sleep', params={'level': 2, 'mode': 'suspend'}, json={})).status_code == 200
+            assert (await client.post('/wakeup', params={'tags': ['weights']}, json={})).status_code == 200
+            assert (await client.post('/wakeup', params={'tags': ['kv_cache'], 'policy_version': 1},
+                                      json={})).status_code == 200
+            resp_a3, resp_b3 = await asyncio.wait_for(asyncio.gather(req_a3, req_b3), timeout=3)
+            assert resp_a3.status_code == 200 and resp_a3.json()['choices'][0]['message']['content'] == '123'
+            assert resp_b3.status_code == 200 and resp_b3.json()['choices'][0]['message']['content'] == '23'
+
+    asyncio.run(run())
+
+
+def test_parked_task_cancellation_restores_waiting_and_routed_metrics():
+    async def run():
+        stats = metrics_processor.scheduler_stats
+
+        def make_real_safe_run_engine(stream_fn, handle):
+            ae = AsyncEngine.__new__(AsyncEngine)
+            ae.tokenizer = _Tokenizer()
+            ae.num_spec_token = 0
+            ae.request_logger = SimpleNamespace(log_response=lambda *a, **kw: None)
+            ae.session_mgr = SimpleNamespace(remove=lambda s: None)
+            ae.epoch = 0
+            ae.policy_version = 0
+            ae._resume_event = asyncio.Event()
+            ae._resume_event.set()
+            ae.engine = SimpleNamespace(discard_routed_experts_keys=handle.discard_routed_experts_keys)
+            handle.async_stream_infer = stream_fn
+            return ae
+
+        # 1) Direct Task.cancel() while parked at _wait_for_resume restores waiting/routed to baseline
+        #    and records cancellation exactly once.
+        base_waiting = stats.num_api_waiting_reqs
+        base_routed = stats.num_api_routed_reqs
+        base_cancelled = stats.num_cancelled_reqs
+
+        handle = _Handle()
+        parked = asyncio.Event()
+        ae_ref = {}
+
+        async def parked_stream(session_id, **kwargs):
+            yield EngineOutput(ResponseType.SUCCESS, [1])
+            ae_ref['ae']._resume_event.clear()
+            yield EngineOutput(ResponseType.SUSPENDED, [], routed_experts='k-park')
+            parked.set()
+
+        ae = make_real_safe_run_engine(parked_stream, handle)
+        ae_ref['ae'] = ae
+        session = _make_session(handle)
+        task = asyncio.create_task(_collect(ae, _prep(
+            session, GenerationConfig(max_new_tokens=8, return_routed_experts=True))))
+        await asyncio.wait_for(parked.wait(), timeout=1)
+        await asyncio.sleep(0.02)
+        assert stats.num_api_waiting_reqs == base_waiting + 1
+        assert stats.num_api_routed_reqs == base_routed
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert stats.num_api_waiting_reqs == base_waiting
+        assert stats.num_api_routed_reqs == base_routed
+        assert stats.num_cancelled_reqs == base_cancelled + 1
+        assert handle.discarded == ['k-park']
+
+        # 2) Direct Task.cancel() INSIDE real safe_run records cancellation exactly once (no double count).
+        base_waiting = stats.num_api_waiting_reqs
+        base_routed = stats.num_api_routed_reqs
+        base_cancelled = stats.num_cancelled_reqs
+        in_stream = asyncio.Event()
+        never = asyncio.Event()
+
+        async def blocking_stream(session_id, **kwargs):
+            in_stream.set()
+            yield EngineOutput(ResponseType.SUCCESS, [1])
+            await never.wait()
+
+        handle2 = _Handle()
+        ae2 = make_real_safe_run_engine(blocking_stream, handle2)
+        task2 = asyncio.create_task(_collect(ae2, _prep(_make_session(handle2), GenerationConfig(max_new_tokens=8))))
+        await asyncio.wait_for(in_stream.wait(), timeout=1)
+        await asyncio.sleep(0.02)
+        task2.cancel()
+        await asyncio.wait_for(asyncio.gather(task2, return_exceptions=True), timeout=1)
+        assert stats.num_api_waiting_reqs == base_waiting
+        assert stats.num_api_routed_reqs == base_routed
+        assert stats.num_cancelled_reqs == base_cancelled + 1
+
+        # 3) Direct Task.cancel() during handle.trim_routed_experts (outside safe_run, suppressed by
+        #    request_handle) also records cancellation exactly once and restores waiting/routed.
+        base_waiting = stats.num_api_waiting_reqs
+        base_routed = stats.num_api_routed_reqs
+        base_cancelled = stats.num_cancelled_reqs
+        block_trim = asyncio.Event()
+        handle3 = _Handle(block_trim=block_trim)
+
+        async def trim_stream(session_id, **kwargs):
+            yield EngineOutput(ResponseType.SUCCESS, [1])
+            yield EngineOutput(ResponseType.FINISH, [7, 9], routed_experts='k-trim')
+
+        ae3 = make_real_safe_run_engine(trim_stream, handle3)
+        cfg3 = GenerationConfig(
+            max_new_tokens=8, return_routed_experts=True, include_stop_str_in_output=False, stop_token_ids=[9])
+        task3 = asyncio.create_task(_collect(ae3, _prep(_make_session(handle3), cfg3)))
+        await asyncio.wait_for(handle3.trim_started.wait(), timeout=1)
+        task3.cancel()
+        await asyncio.wait_for(asyncio.gather(task3, return_exceptions=True), timeout=1)
+        assert stats.num_api_waiting_reqs == base_waiting
+        assert stats.num_api_routed_reqs == base_routed
+        assert stats.num_cancelled_reqs == base_cancelled + 1
+        assert handle3.discarded == ['k-trim']
+
+    asyncio.run(run())
+
+
+def test_non_streaming_anthropic_messages_abort_returns_protocol_error():
+    from lmdeploy.messages import PytorchEngineConfig
+    from lmdeploy.serve.managers.session_manager import SessionManager
+
+    async def run():
+        handle = _Handle()
+        mgr = SessionManager()
+        mgr.build_request_handle_pool(SimpleNamespace(create_instance=lambda: handle), 2)
+
+        parked = asyncio.Event()
+        mode = {'kind': 'abort_parked'}
+
+        @asynccontextmanager
+        async def safe_run(h, *, session, input_ids, gen_config, **kwargs):
+            async def gen():
+                if mode['kind'] == 'abort_parked':
+                    yield EngineOutput(ResponseType.SUCCESS, [1, 2])
+                    ae._resume_event.clear()
+                    yield EngineOutput(ResponseType.SUSPENDED, [])
+                    parked.set()
+                else:
+                    yield EngineOutput(ResponseType.FINISH, [1, 9])
+
+            yield gen()
+
+        ae = _make_engine(handle, safe_run, policy_version=0)
+        ae.session_mgr = mgr
+        ae.session_len = 64
+        ae.stop_words = []
+        ae.hf_gen_cfg = {}
+        ae.model_name = 'demo'
+        ae.backend = 'pytorch'
+        ae.backend_config = PytorchEngineConfig(session_len=64, max_batch_size=2)
+        ae.request_logger = SimpleNamespace(log_prompt=lambda *a, **kw: None,
+                                            log_inputs=lambda *a, **kw: None,
+                                            log_response=lambda *a, **kw: None)
+
+        def _determine_gen_config(input_ids, gen_config=None):
+            if gen_config.max_new_tokens is None:
+                gen_config.max_new_tokens = 16
+            if gen_config.stop_words and not gen_config.stop_token_ids:
+                gen_config.stop_token_ids = [
+                    tid for w in gen_config.stop_words for tid in ae.tokenizer.indexes_containing_token(w)
+                ]
+            return gen_config
+
+        ae._determine_gen_config = _determine_gen_config
+
+        async def get_prompt_input(**kw):
+            return {'input_ids': [10], 'prompt': 'hi'}
+
+        ae.prompt_processor = SimpleNamespace(get_prompt_input=get_prompt_input)
+        ae.engine = SimpleNamespace(
+            sleep=AsyncMock(),
+            wakeup=Mock(),
+            get_sleep_error=AsyncMock(return_value=None),
+            discard_routed_experts_keys=AsyncMock(),
+        )
+        ae.get_health_status = AsyncMock(return_value={'alive': True})
+        ae.get_schedule_metrics = Mock()
+
+        app = FastAPI()
+        ctx = SimpleNamespace(
+            async_engine=ae,
+            engine_config=ae.backend_config,
+            default_gen_config={},
+            session_manager=mgr,
+            create_session=lambda sid=None: mgr.get(sid),
+            response_parser_cls=_Parser,
+            model_names=['demo'],
+            tokenizer=ae.tokenizer,
+            api_keys=None,
+            is_speculative_decoding=False,
+            enable_abort_handling=True,
+        )
+        router = APIRouter()
+        anthropic_messages.register(router, ctx)
+        register_management(router, ctx)
+        app.include_router(router)
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+            anth_headers = {'anthropic-version': '2023-06-01'}
+            # 1) Parked non-streaming /v1/messages explicitly aborted via /abort_request(abort_all=true)
+            #    must return an Anthropic protocol error (499), NOT HTTP 200 stop_reason='stop_sequence'.
+            req_task = asyncio.create_task(client.post('/v1/messages', headers=anth_headers, json={
+                'model': 'demo',
+                'max_tokens': 16,
+                'messages': [{'role': 'user', 'content': 'hi'}],
+                'stream': False,
+                'return_token_ids': True,
+            }))
+            await asyncio.wait_for(parked.wait(), timeout=2)
+            abort_resp = await asyncio.wait_for(
+                client.post('/abort_request', json={'abort_all': True}), timeout=2)
+            assert abort_resp.status_code == 200
+            msg_resp = await asyncio.wait_for(req_task, timeout=2)
+            assert msg_resp.status_code == 499
+            body = msg_resp.json()
+            assert body['type'] == 'error' and 'aborted' in body['error']['message'].lower()
+
+            # 2) Genuine stop_sequence still returns HTTP 200 with stop_reason='stop_sequence'.
+            ae._resume_event.set()
+            mode['kind'] = 'genuine_stop'
+            ok_resp = await asyncio.wait_for(client.post('/v1/messages', headers=anth_headers, json={
+                'model': 'demo',
+                'max_tokens': 16,
+                'messages': [{'role': 'user', 'content': 'hi'}],
+                'stop_sequences': ['</s>'],
+                'stream': False,
+            }), timeout=2)
+            assert ok_resp.status_code == 200
+            ok_body = ok_resp.json()
+            assert ok_body['stop_reason'] == 'stop_sequence'
+            assert ok_body['stop_sequence'] == '</s>'
+
+    asyncio.run(run())

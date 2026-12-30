@@ -211,12 +211,16 @@ class ConcurrencyLimitMiddleware:
         app: ASGIApp,
         max_concurrent_requests: int,
         limited_routes: frozenset[tuple[str, str]] | None = None,
+        is_sleeping=None,
+        get_cancel_epoch=None,
     ):
         self.app = app
         self.max_concurrent_requests = max_concurrent_requests
         self.limited_routes = (
             limited_routes if limited_routes is not None else type(self).DEFAULT_LIMITED_ROUTES
         )
+        self.is_sleeping = is_sleeping
+        self.get_cancel_epoch = get_cancel_epoch
         self._semaphore: asyncio.Semaphore | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
 
@@ -239,11 +243,36 @@ class ConcurrencyLimitMiddleware:
         if scope['type'] != 'http' or scope.get('method') == 'OPTIONS':
             await self.app(scope, receive, send)
             return
-        key = (scope.get('method', ''), self._normalize_path(scope))
+        path = self._normalize_path(scope)
+        key = (scope.get('method', ''), path)
         if key not in self.limited_routes:
             await self.app(scope, receive, send)
             return
+        entered_epoch = self.get_cancel_epoch() if self.get_cancel_epoch is not None else None
         async with self._get_semaphore():
+            if self.is_sleeping is not None and self.is_sleeping():
+                response = protocol_error_response(
+                    path,
+                    RequestError(
+                        ErrorCode.ENGINE_UNAVAILABLE,
+                        'Engine is sleeping; call POST /wakeup before inference '
+                        '(e.g. tags=weights&tags=kv_cache).',
+                    ),
+                )
+                await response(scope, receive, send)
+                return
+            if self.get_cancel_epoch is not None:
+                current_epoch = self.get_cancel_epoch()
+                if entered_epoch is not None and current_epoch != entered_epoch:
+                    response = protocol_error_response(
+                        path,
+                        RequestError(
+                            ErrorCode.REQUEST_CANCELLED,
+                            'Request was cancelled while waiting for a server slot.',
+                        ),
+                    )
+                    await response(scope, receive, send)
+                    return
             await self.app(scope, receive, send)
 
 
@@ -540,11 +569,22 @@ def serve(model_path: str,
                               validation_exception_handler)
     mount_metrics(app, backend_config is not None and backend_config.enable_metrics)
 
+    def is_engine_sleeping() -> bool:
+        eng = server_context.async_engine
+        return eng is not None and eng.is_sleeping and getattr(eng, '_sleep_mode', None) != 'suspend'
+
+    def get_cancel_epoch() -> int | None:
+        eng = server_context.async_engine
+        return getattr(eng, 'epoch', None) if eng is not None else None
+
     # Bound concurrent inference requests innermost so CORS, auth, task, and
-    # sleeping guards run before waiting on the inference semaphore.
+    # sleeping guards run before waiting on the inference semaphore, while
+    # rechecking sleep/cancellation epoch upon slot admission.
     if max_concurrent_requests is not None:
         app.add_middleware(ConcurrencyLimitMiddleware,
-                           max_concurrent_requests=max_concurrent_requests)
+                           max_concurrent_requests=max_concurrent_requests,
+                           is_sleeping=is_engine_sleeping,
+                           get_cancel_epoch=get_cancel_epoch)
 
     if allow_origins:
         app.add_middleware(
@@ -561,10 +601,6 @@ def serve(model_path: str,
 
     if api_keys is not None and (tokens := [key for key in api_keys if key]):
         app.add_middleware(AuthenticationMiddleware, tokens=tokens)
-
-    def is_engine_sleeping() -> bool:
-        eng = server_context.async_engine
-        return eng is not None and eng.is_sleeping and getattr(eng, '_sleep_mode', None) != 'suspend'
 
     app.add_middleware(EngineSleepingMiddleware,
                        is_sleeping=is_engine_sleeping)
