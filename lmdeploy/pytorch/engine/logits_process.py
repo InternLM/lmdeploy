@@ -61,9 +61,18 @@ def _process_bad_words_(scores: torch.Tensor,
 
 
 def _process_repetition_penalty_(scores: torch.Tensor, input_ids: torch.Tensor, penalty: torch.Tensor):
-    """Process repetition penalty."""
+    """Process repetition penalty.
+
+    ``input_ids`` are right-aligned, negative ids are padding.
+    """
+    if input_ids.size(1) == 0:
+        return scores
+    # Point the padding of a row at its last id, so that all writes to one index carry the same value.
+    # The last id is padding only in rows without any history, these are not penalized.
+    last_ids = input_ids[:, -1:]
+    input_ids = input_ids.where(input_ids >= 0, last_ids).clamp(min=0)
     score = torch.gather(scores, 1, input_ids)
-    penalty = penalty.to(score.dtype)
+    penalty = penalty.to(score.dtype).where(last_ids[:, 0] >= 0, 1)
     score = torch.where(score < 0, score * penalty[:, None], score / penalty[:, None])
     scores.scatter_(1, input_ids, score)
     return scores
@@ -124,8 +133,8 @@ def ngram(
     Parameters
     ----------
     token_ids : torch.Tensor
-        Input token IDs of shape (batch_size, seq_len).
-        Values are typically ≥0 (0 may represent padding/special tokens).
+        Input token IDs of shape (batch_size, seq_len), right-aligned.
+        Negative values are padding and never match.
     n : torch.Tensor
         Effective n-gram length for each batch element, shape (batch_size,).
         When `same_n=False`, positions beyond `n` in the last `max_n` tokens are masked.
@@ -139,7 +148,7 @@ def ngram(
     Returns
     -------
     matched_mask : torch.Tensor
-        Boolean mask of shape (batch_size, seq_len - max_n + 1) indicating
+        Boolean mask of shape (batch_size, num_windows) indicating
         which sliding windows match the target n-gram.
     found : torch.Tensor
         Boolean tensor of shape (batch_size,) indicating whether each batch
@@ -147,22 +156,26 @@ def ngram(
     """
 
     batch_size, seq_len = token_ids.size()
-    if seq_len < max_n:
+    # we would set n=None if n shared same value. Read lmdeploy/pytorch/strategies/ar/sampling.py for more details
+    same_n = n is None
+    if seq_len == 0 or (same_n and seq_len < max_n):
         # Not enough tokens to form a single n-gram
         matched_mask = torch.zeros((batch_size, 0), dtype=torch.bool, device=token_ids.device)
         found = torch.zeros((batch_size, ), dtype=torch.bool, device=token_ids.device)
         return matched_mask, found
-    # token_ids could be 0, so we add 2 to avoid div 0
+    # the target n-gram must not contain padding
+    has_ngram = (token_ids >= 0).sum(-1) >= (max_n if same_n else n)
+    # token_ids could be 0, so we add 2 to avoid div 0. Padding (-1) becomes 0, which no token maps to.
     token_ids = (token_ids + 2).to(torch.float32).log2()
 
     # Trim to max_window_size
     if seq_len >= max_window_size:
         token_ids = token_ids[:, -max_window_size:]
-    max_window_size = token_ids.size(1)
+    if not same_n:
+        # every position needs a full window, otherwise a large max_n hides the matches of rows with a smaller n
+        token_ids = torch.nn.functional.pad(token_ids, (max_n - 1, 0))
 
     # normalize ids
-    # we would set n=None if n shared same value. Read lmdeploy/pytorch/strategies/ar/sampling.py for more details
-    same_n = n is None
     norm = token_ids[:, -max_n:]
     if not same_n:
         # fill 0 for n < max_n
@@ -192,7 +205,7 @@ def ngram(
 
     # threshold
     count = matched_mask.sum(-1)
-    found = (count >= threshold) & (threshold > 0)
+    found = (count >= threshold) & (threshold > 0) & has_ngram
 
     return matched_mask, found
 
@@ -241,6 +254,34 @@ class SamplingInputsDelta:
     num_ignore_eos: torch.Tensor = None
     random_offsets: torch.Tensor = None
     all_ids: None | torch.Tensor = None
+    # right-aligned generated tokens padded with -1, used by repetition penalty and n-gram filter
+    generated_ids: None | torch.Tensor = None
+
+
+def _reconcile_generated_ids(scheduler_ids: torch.Tensor | None,
+                             delta_ids: torch.Tensor | None) -> torch.Tensor | None:
+    """Pick the generated ids of the next step, keeping them bounded.
+
+    The scheduler builds its history before the previous step's tokens reach the sequences, so it is one token
+    behind the device-side ``delta_ids``, which is fresher but never shrinks. Keep the freshness and drop the surplus:
+    at most one more column than the scheduler history (that column holds the latest token, also when the scheduler
+    history is empty), right-aligned. When the scheduler is not behind (a prefill ran in between), the extra column is
+    padding, which the processors ignore.
+
+    - ``delta_ids is None``: the strategy opted out (ARSpec, DLLM), the scheduler's history is used as is.
+    - ``scheduler_ids is None``: no request in the batch needs the history, drop it.
+
+    The result may be a view of ``delta_ids``. It is only read for this step; ``step_sampling_delta`` re-materializes
+    it with ``torch.cat``, so the wide backing allocation is not carried over.
+    """
+    if delta_ids is None:
+        return scheduler_ids
+    if scheduler_ids is None:
+        return None
+    max_width = scheduler_ids.size(1) + 1
+    if delta_ids.size(1) > max_width:
+        delta_ids = delta_ids[:, -max_width:]
+    return delta_ids
 
 
 @dataclass
@@ -273,7 +314,7 @@ class SamplingInputs:
     session_to_cleanup: None | list[int] = None
     # Worker-side identity for speculative proposal rows; immutable within a step loop.
     sequence_ids: torch.LongTensor | None = None
-    # for repetition_penalty and ngram
+    # for repetition_penalty and ngram, right-aligned and padded with -1
     generated_ids: torch.Tensor | None = None
     generated_ids_cpu: np.ndarray | None = None
 
@@ -343,11 +384,16 @@ class SamplingInputs:
 
     def update_delta(self, delta: SamplingInputsDelta):
         """Update from delta."""
+        # read before it is overwritten: the scheduler's history is rebuilt every step
+        scheduler_generated_ids = self.generated_ids
         for f in fields(delta):
             k = f.name
             v = getattr(delta, k)
+            if k == 'generated_ids':
+                continue
             if v is not None:
                 setattr(self, k, v)
+        self.generated_ids = _reconcile_generated_ids(scheduler_generated_ids, delta.generated_ids)
 
 
 def _apply_custom_logits_processors(batched_logits_processors, all_ids, logits):

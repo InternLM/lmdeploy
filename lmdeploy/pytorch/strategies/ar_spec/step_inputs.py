@@ -144,6 +144,8 @@ class ARSpecStepInputs(StepInputs):
 
         # advance sampling state
         stopping_criteria = stopping_criteria.clone()
+        # A step may accept several draft tokens; let the scheduler provide generated ids.
+        sampling_delta.generated_ids = None
         output_ids = extra_inputs.output_token_ids if imported_decode else next_token_ids
         if output_ids is None:
             output_ids = next_token_ids
@@ -199,6 +201,8 @@ class ARSpecStepInputs(StepInputs):
 
         # advance sampling state
         self.stopping_criteria = stopping_criteria.clone()
+        if sampling_delta is not None:
+            sampling_delta.generated_ids = None
         output_ids = extra_inputs.output_token_ids
         if output_ids is None:
             output_ids = next_token_ids
