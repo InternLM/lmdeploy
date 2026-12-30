@@ -40,7 +40,10 @@ def series(name, values, *, role='hybrid', worker=0, **labels):
 def replay(tmp_path, inputs, checks):
     tests = []
     for expr, value in checks:
-        samples = [] if value is None else [dict(labels='{}', value=value)]
+        if isinstance(value, dict):
+            samples = [dict(labels=k, value=v) for k, v in value.items()]
+        else:
+            samples = [] if value is None else [dict(labels='{}', value=value)]
         tests.append(dict(expr=expr, eval_time='1m', exp_samples=samples))
     test = dict(interval='5s', input_series=inputs, promql_expr_test=tests)
     path = tmp_path / 'window.yml'
@@ -91,6 +94,38 @@ def test_kv_uses_all_healthy_workers_during_upgrade(tmp_path, used, capacity, st
             engine = '1' if worker and status == 'mismatched' else '0'
             inputs.append(series('kv_cache_blocks', f'{size}x12', worker=worker, kind='capacity', engine=engine))
     replay(tmp_path, inputs, [(f'sum({panel_expr(21)})', expected)])
+
+
+@pytest.mark.skipif(not PROMTOOL, reason='promtool is optional')
+def test_cold_length_buckets_do_not_fabricate_long_requests(tmp_path):
+    # 1,000 old requests of length 200. Only 100 requests of length 10 arrived in this window.
+    inputs = [series('request_generation_tokens_sum', '200000x5 201000x6'),
+              series('request_generation_tokens_count', '1000x5 1100x6')]
+    counts = {}
+    for le in ['5', '10', '100', '200', '+Inf']:
+        base = 1000 if float(le) >= 200 else 0
+        added = 100 if float(le) >= 10 else 0
+        inputs.append(series('request_generation_tokens_bucket', f'{base}x5 {base + added}x6', le=le))
+        counts['{le="' + le + '"}'] = added
+    replay(tmp_path, inputs, [(panel_expr(42), 10), (panel_expr(42, 3), 9.75), (panel_expr(42, 4), 9.95),
+                              (panel_expr(44), counts)])
+
+
+@pytest.mark.skipif(not PROMTOOL, reason='promtool is optional')
+@pytest.mark.parametrize('fine', ['absent', 'new', 'partial'])
+def test_queue_percentiles_exclude_incompatible_buckets(tmp_path, fine):
+    inputs = []
+    for worker in (0, 1):
+        inputs += [series('request_queue_time_seconds_sum', '2x5 2.5x6', worker=worker),
+                   series('request_queue_time_seconds_count', '100x5 200x6', worker=worker)]
+        for le in ['0.3', '0.5', '1', '+Inf']:
+            inputs.append(series('request_queue_time_seconds_bucket', '100x5 200x6', worker=worker, le=le))
+    if fine != 'absent':
+        for le in ['0.001', '0.002', '0.005', '0.01', '0.02', '0.05', '0.1', '0.2']:
+            start = '_ _ _ _ 100x1' if fine == 'partial' else '100x5'
+            end = 200 if float(le) >= .005 else 100
+            inputs.append(series('request_queue_time_seconds_bucket', f'{start} {end}x6', worker=1, le=le))
+    replay(tmp_path, inputs, [(panel_expr(14), .005), (panel_expr(14, 4), .00497 if fine == 'new' else None)])
 
 
 def test_provisioned_dashboard():

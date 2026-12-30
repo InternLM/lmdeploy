@@ -240,8 +240,10 @@ scrape_configs:
   Unreachable targets and scheduler snapshots older than 45 seconds are excluded from rankings.
 - **KV Cache Usage** uses total used blocks divided by total capacity for each role. During upgrades, if any
   healthy worker lacks a valid pair of block counts, the role shows mean utilization across all healthy workers.
-- **Rate Window** controls rolling rates, means and percentiles. The length heatmaps show estimated counts
-  per bucket. Missing samples leave gaps. MTP needs speculative decoding.
+- **Rate Window** controls rolling rates, means and percentiles. Length heatmaps show observed request
+  counts per bucket. Empty windows leave gaps. MTP needs speculative decoding.
+- **Request Queue Time** includes both old and new workers in the mean. Percentiles use only workers with
+  fine buckets starting at 1 ms throughout the window. They can cover fewer workers during a rolling upgrade.
 - **External KV Tokens · Decode** separates queries and matches. PD admission and completion can occur in
   different windows. These counters may also include Store traffic. Their ratio cannot measure PD success.
 - Means and token ratios use observed increments within the window. Counters that restart use

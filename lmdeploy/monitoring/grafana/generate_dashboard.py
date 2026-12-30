@@ -44,10 +44,9 @@ def aggregate(expr, by='', op='sum'):
     return (f'{op} by ({by})' if by else op) + f'({expr})'
 
 
-def rate(name, role=ALL, extra='', by='', *, count=False):
-    """Apply rate or increase before aggregation to handle per-DP resets."""
-    fn = 'increase' if count else 'rate'
-    return aggregate(f'{fn}({selector(name, role, extra)}[$window])', by)
+def rate(name, role=ALL, extra='', by=''):
+    """Apply rate before aggregation for per-second throughput."""
+    return aggregate(f'rate({selector(name, role, extra)}[$window])', by)
 
 
 def observed_delta(name, role, extra='', by=''):
@@ -66,10 +65,36 @@ def ratio(numerator, denominator):
     return f'({numerator}) / (({denominator}) > 0)'
 
 
-def quantile(name, role, p, extra='', by=''):
-    """Estimate percentile p on a 0–100 scale from pooled bucket rates."""
-    buckets = rate(name + '_bucket', role, extra, 'le,' + by if by else 'le')
-    return f'histogram_quantile({p / 100}, {buckets})'
+def delta(samples):
+    """Observed last minus first on a monotonic window, without
+    extrapolation."""
+    return f'(max_over_time({samples}) - min_over_time({samples}))'
+
+
+def complete_group(samples):
+    """Require at least two scrapes and equal coverage across a worker's
+    series."""
+    counts = f'count_over_time({samples})'
+    low = aggregate(counts, GROUP_KEYS, 'min')
+    high = aggregate(counts, GROUP_KEYS, 'max')
+    return f'(({low} >= 2) == {high}) unless on ({GROUP_KEYS}) (resets({samples}) > 0)'
+
+
+def bucket_counts(name, role):
+    """Accumulate measured bucket changes on compatible workers."""
+    samples = selector(name + '_bucket', role) + '[$window]'
+    valid = complete_group(samples)
+    if name == 'request_queue_time_seconds':
+        # Legacy workers have no buckets below 300 ms. An upgrade midway
+        # through a window is excluded by the equal-coverage check above.
+        fine = selector(name + '_bucket', role, 'le="0.001"')
+        valid = f'({valid}) and on ({GROUP_KEYS}) count_over_time({fine}[$window])'
+    return aggregate(f'{delta(samples)} and on ({GROUP_KEYS}) ({valid})', 'le')
+
+
+def quantile(name, role, p):
+    """Estimate a percentile from pooled observed bucket counts."""
+    return f'histogram_quantile({p / 100}, {bucket_counts(name, role)})'
 
 
 def mean(name, role, extra=''):
@@ -302,23 +327,24 @@ class Dashboard:
         """Add an instant value tile that occupies a sixth of the row."""
         self.panel(pid, title, expr, unit, kind='stat', w=4, h=4, **kwargs)
 
-    def latency(self, pid, title, name, role, extra='', unit='s', **kwargs):
+    def latency(self, pid, title, name, role, unit='s', **kwargs):
         """Plot the histogram mean alongside P50, P90, P95 and P99."""
-        curves = [('Avg', mean(name, role, extra))]
-        curves.extend((f'P{p}', quantile(name, role, p, extra)) for p in (50, 90, 95, 99))
+        curves = [('Avg', mean(name, role))]
+        suffix = ' · fine buckets' if name == 'request_queue_time_seconds' else ''
+        curves.extend((f'P{p}{suffix}', quantile(name, role, p)) for p in (50, 90, 95, 99))
         self.panel(pid, title, curves, unit, **kwargs)
 
-    def heatmap(self, pid, title, name, role, extra='', unit='s'):
+    def heatmap(self, pid, title, name, role, unit='s'):
         """Show rolling sample counts by bucket with units on the y-axis."""
-        expr = rate(name + '_bucket', role, extra, 'le', count=True)
+        expr = bucket_counts(name, role)
         self.panel(
             pid,
             title,
             [('{{le}}', expr)],
             unit,
             kind='heatmap',
-            desc='Each cell shows the estimated sample count in a bucket over the rolling window. '
-            'Grafana subtracts adjacent cumulative buckets. Empty cells have no samples.',
+            desc='Observed requests per bucket over the rolling window. Grafana subtracts adjacent cumulative '
+            'buckets. Workers with resets or incomplete bucket coverage are excluded.',
         )
 
     def save(self):
@@ -362,7 +388,8 @@ def latency(d):
     d.latency(13, 'Worker E2E Latency', 'e2e_request_latency_seconds', OUTPUT,
               desc='Dispatch to final response on this worker. Separate Prefill work and router time are excluded.')
     d.latency(14, 'Request Queue Time', 'request_queue_time_seconds', INPUT,
-              desc='Time from queue admission to first scheduling on input workers.')
+              desc='Admission to first scheduling on input workers. Avg includes all versions. '
+              'Percentiles require fine buckets starting at 1 ms throughout the window.')
     d.latency(15, 'Prefill Time', 'request_prefill_time_seconds', INPUT,
               desc='First scheduling to the first generated token. Includes any preemptions during prefill.')
     d.latency(16, 'Decode Time', 'request_decode_time_seconds', OUTPUT,

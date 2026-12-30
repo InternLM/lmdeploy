@@ -255,7 +255,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)((max_over_time(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) - min_over_time(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) > 0))))",
           "legendFormat": "",
           "editorMode": "code",
           "instant": true,
@@ -320,7 +320,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)((max_over_time(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) - min_over_time(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) > 0))))",
           "legendFormat": "",
           "editorMode": "code",
           "instant": true,
@@ -607,7 +607,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)((max_over_time(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) - min_over_time(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -620,7 +620,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)((max_over_time(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) - min_over_time(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -633,7 +633,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)((max_over_time(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) - min_over_time(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -646,7 +646,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)((max_over_time(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) - min_over_time(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:time_to_first_token_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -831,7 +831,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)((max_over_time(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) - min_over_time(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -844,7 +844,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)((max_over_time(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) - min_over_time(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -857,7 +857,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)((max_over_time(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) - min_over_time(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -870,7 +870,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)((max_over_time(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) - min_over_time(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_tpot_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -1055,7 +1055,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)((max_over_time(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) - min_over_time(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -1068,7 +1068,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)((max_over_time(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) - min_over_time(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -1081,7 +1081,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)((max_over_time(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) - min_over_time(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -1094,7 +1094,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)((max_over_time(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) - min_over_time(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:e2e_request_latency_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -1258,7 +1258,7 @@
       "id": 14,
       "type": "timeseries",
       "title": "Request Queue Time",
-      "description": "Time from queue admission to first scheduling on input workers.",
+      "description": "Admission to first scheduling on input workers. Avg includes all versions. Percentiles require fine buckets starting at 1 ms throughout the window.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1279,8 +1279,8 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
-          "legendFormat": "P50",
+          "expr": "histogram_quantile(0.5, sum by (le)((max_over_time(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) - min_over_time(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) ((((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) > 0)) and on (pd_group,pd_role,job,instance,model_name,engine) count_over_time(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",le=\"0.001\"}[$window]))))",
+          "legendFormat": "P50 · fine buckets",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -1292,8 +1292,8 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
-          "legendFormat": "P90",
+          "expr": "histogram_quantile(0.9, sum by (le)((max_over_time(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) - min_over_time(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) ((((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) > 0)) and on (pd_group,pd_role,job,instance,model_name,engine) count_over_time(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",le=\"0.001\"}[$window]))))",
+          "legendFormat": "P90 · fine buckets",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -1305,8 +1305,8 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
-          "legendFormat": "P95",
+          "expr": "histogram_quantile(0.95, sum by (le)((max_over_time(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) - min_over_time(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) ((((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) > 0)) and on (pd_group,pd_role,job,instance,model_name,engine) count_over_time(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",le=\"0.001\"}[$window]))))",
+          "legendFormat": "P95 · fine buckets",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -1318,8 +1318,8 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
-          "legendFormat": "P99",
+          "expr": "histogram_quantile(0.99, sum by (le)((max_over_time(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) - min_over_time(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) ((((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) > 0)) and on (pd_group,pd_role,job,instance,model_name,engine) count_over_time(lmdeploy:request_queue_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\",le=\"0.001\"}[$window]))))",
+          "legendFormat": "P99 · fine buckets",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -1396,84 +1396,6 @@
                 "value": 1
               }
             ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "P50"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "blue"
-                }
-              },
-              {
-                "id": "custom.lineWidth",
-                "value": 1
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "P90"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "purple"
-                }
-              },
-              {
-                "id": "custom.lineWidth",
-                "value": 1
-              },
-              {
-                "id": "custom.lineStyle",
-                "value": {
-                  "fill": "dash",
-                  "dash": [
-                    6,
-                    4
-                  ]
-                }
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "P95"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "orange"
-                }
-              }
-            ]
-          },
-          {
-            "matcher": {
-              "id": "byName",
-              "options": "P99"
-            },
-            "properties": [
-              {
-                "id": "color",
-                "value": {
-                  "mode": "fixed",
-                  "fixedColor": "red"
-                }
-              }
-            ]
           }
         ]
       }
@@ -1503,7 +1425,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)((max_over_time(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) - min_over_time(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -1516,7 +1438,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)((max_over_time(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) - min_over_time(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -1529,7 +1451,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)((max_over_time(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) - min_over_time(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -1542,7 +1464,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)((max_over_time(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) - min_over_time(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_prefill_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -1727,7 +1649,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)((max_over_time(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) - min_over_time(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -1740,7 +1662,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)((max_over_time(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) - min_over_time(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -1753,7 +1675,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)((max_over_time(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) - min_over_time(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -1766,7 +1688,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)((max_over_time(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) - min_over_time(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_decode_time_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -1951,7 +1873,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)((max_over_time(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) - min_over_time(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -1964,7 +1886,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)((max_over_time(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) - min_over_time(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -1977,7 +1899,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)((max_over_time(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) - min_over_time(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -1990,7 +1912,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)((max_over_time(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) - min_over_time(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:api_handle_wait_seconds_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -3512,7 +3434,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)((max_over_time(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) - min_over_time(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -3525,7 +3447,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)((max_over_time(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) - min_over_time(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -3538,7 +3460,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)((max_over_time(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) - min_over_time(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -3551,7 +3473,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)((max_over_time(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) - min_over_time(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -3715,7 +3637,7 @@
       "id": 43,
       "type": "heatmap",
       "title": "Input Length Distribution",
-      "description": "Each cell shows the estimated sample count in a bucket over the rolling window. Grafana subtracts adjacent cumulative buckets. Empty cells have no samples.",
+      "description": "Observed requests per bucket over the rolling window. Grafana subtracts adjacent cumulative buckets. Workers with resets or incomplete bucket coverage are excluded.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -3723,7 +3645,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (le)(increase(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))",
+          "expr": "sum by (le)((max_over_time(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) - min_over_time(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_prompt_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]) > 0)))",
           "legendFormat": "{{le}}",
           "editorMode": "code",
           "instant": false,
@@ -3811,7 +3733,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)((max_over_time(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) - min_over_time(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -3824,7 +3746,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)((max_over_time(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) - min_over_time(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -3837,7 +3759,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)((max_over_time(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) - min_over_time(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -3850,7 +3772,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)((max_over_time(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) - min_over_time(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
@@ -4014,7 +3936,7 @@
       "id": 44,
       "type": "heatmap",
       "title": "Output Length Distribution",
-      "description": "Each cell shows the estimated sample count in a bucket over the rolling window. Grafana subtracts adjacent cumulative buckets. Empty cells have no samples.",
+      "description": "Observed requests per bucket over the rolling window. Grafana subtracts adjacent cumulative buckets. Workers with resets or incomplete bucket coverage are excluded.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4022,7 +3944,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (le)(increase(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))",
+          "expr": "sum by (le)((max_over_time(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) - min_over_time(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:request_generation_tokens_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) > 0)))",
           "legendFormat": "{{le}}",
           "editorMode": "code",
           "instant": false,
@@ -4350,7 +4272,7 @@
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.5, sum by (le)(rate(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.5, sum by (le)((max_over_time(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) - min_over_time(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P50",
           "editorMode": "code",
           "instant": false,
@@ -4363,7 +4285,7 @@
         },
         {
           "refId": "C",
-          "expr": "histogram_quantile(0.9, sum by (le)(rate(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.9, sum by (le)((max_over_time(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) - min_over_time(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P90",
           "editorMode": "code",
           "instant": false,
@@ -4376,7 +4298,7 @@
         },
         {
           "refId": "D",
-          "expr": "histogram_quantile(0.95, sum by (le)(rate(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.95, sum by (le)((max_over_time(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) - min_over_time(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P95",
           "editorMode": "code",
           "instant": false,
@@ -4389,7 +4311,7 @@
         },
         {
           "refId": "E",
-          "expr": "histogram_quantile(0.99, sum by (le)(rate(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])))",
+          "expr": "histogram_quantile(0.99, sum by (le)((max_over_time(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) - min_over_time(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) and on (pd_group,pd_role,job,instance,model_name,engine) (((min by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window])) >= 2) == max by (pd_group,pd_role,job,instance,model_name,engine)(count_over_time(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]))) unless on (pd_group,pd_role,job,instance,model_name,engine) (resets(lmdeploy:iter_token_latency_bucket{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\"}[$window]) > 0))))",
           "legendFormat": "P99",
           "editorMode": "code",
           "instant": false,
