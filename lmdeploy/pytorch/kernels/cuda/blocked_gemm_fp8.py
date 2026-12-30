@@ -292,40 +292,32 @@ def _gemm_fp8_tma_kernel(
     as_ptrs = a_scale_ptr + offs_am * stride_asm
     bs_ptrs = b_scale_ptr + offs_bsn * stride_bsn
 
-    acc_scale = tl.load(as_ptrs) * tl.load(bs_ptrs)
-    acc_ratio = 1 / acc_scale
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     off_m = pid_m * BLOCK_M
     off_n = pid_n * BLOCK_N
     off_k = 0
     for k in range(0, tl.cdiv(K, BLOCK_K)):
         # load scales
-        k_start = (k + 1) * BLOCK_K
+        k_start = k * BLOCK_K
         offs_ksa = k_start // group_ak
         offs_ksb = k_start // group_bk
-        a_scale = tl.load(as_ptrs + offs_ksa * stride_ask, mask=k_start < K, other=1.0)
-        b_scale = tl.load(bs_ptrs + offs_ksb * stride_bsk, mask=k_start < K, other=1.0)
+        a_scale = tl.load(as_ptrs + offs_ksa * stride_ask)
+        b_scale = tl.load(bs_ptrs + offs_ksb * stride_bsk)
 
         # load ab
         a = desc_a.load([off_m, off_k])
         b = desc_b.load([off_n, off_k]).T
 
-        # mma
-        accumulator = tl.dot(a, b, acc=accumulator * acc_ratio[:, None])
-
-        # update scales and ratio
-        new_acc_scale = a_scale * b_scale
-        acc_ratio = acc_scale / new_acc_scale
-        acc_scale = new_acc_scale
+        # Scale each K block directly so a zero scale contributes zero.
+        accumulator += tl.dot(a, b) * (a_scale * b_scale)[:, None]
 
         off_k += BLOCK_K
-    c = accumulator * (acc_ratio * acc_scale)[:, None]
 
     offs_cm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_cn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     c_ptrs = C + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
     c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
-    tl.store(c_ptrs, c, mask=c_mask)
+    tl.store(c_ptrs, accumulator, mask=c_mask)
 
 
 @triton.autotune(configs=[
@@ -388,38 +380,30 @@ def _gemm_fp8_kernel(
     as_ptrs = a_scale_ptr + offs_am * stride_asm
     bs_ptrs = b_scale_ptr + offs_bsn * stride_bsn
 
-    acc_scale = tl.load(as_ptrs) * tl.load(bs_ptrs)
-    acc_ratio = 1 / acc_scale
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k in range(0, tl.cdiv(K, BLOCK_K)):
         # load scales
-        k_start = (k + 1) * BLOCK_K
+        k_start = k * BLOCK_K
         offs_ksa = k_start // group_ak
         offs_ksb = k_start // group_bk
-        a_scale = tl.load(as_ptrs + offs_ksa * stride_ask, mask=k_start < K, other=1.0)
-        b_scale = tl.load(bs_ptrs + offs_ksb * stride_bsk, mask=k_start < K, other=1.0)
+        a_scale = tl.load(as_ptrs + offs_ksa * stride_ask)
+        b_scale = tl.load(bs_ptrs + offs_ksb * stride_bsk)
 
         # load ab
         a = tl.load(a_ptrs, mask=offs_k[None, :] < K - k * BLOCK_K, other=0.0)
         b = tl.load(b_ptrs, mask=offs_k[:, None] < K - k * BLOCK_K, other=0.0)
 
-        # mma
-        accumulator = tl.dot(a, b, acc=accumulator * acc_ratio[:, None])
-
-        # update scales and ratio
-        new_acc_scale = a_scale * b_scale
-        acc_ratio = acc_scale / new_acc_scale
-        acc_scale = new_acc_scale
+        # Scale each K block directly so a zero scale contributes zero.
+        accumulator += tl.dot(a, b) * (a_scale * b_scale)[:, None]
 
         a_ptrs += BLOCK_K * stride_ak
         b_ptrs += BLOCK_K * stride_bk
-    c = accumulator * (acc_ratio * acc_scale)[:, None]
 
     offs_cm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_cn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     c_ptrs = C + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
     c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
-    tl.store(c_ptrs, c, mask=c_mask)
+    tl.store(c_ptrs, accumulator, mask=c_mask)
 
 
 def blocked_gemm_fp8(A: Tensor,
