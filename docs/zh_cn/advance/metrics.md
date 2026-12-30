@@ -167,23 +167,35 @@ http://$host_ip:$api_server_port2
 
 2. **修改 Prometheus 配置**
 
-当 DP > 1 时，LMDeploy 会为每个 DP Rank 启动一个 API 服务。如果你想监控其中某个 API 服务，例如：`http://$host_ip:$api_server_port1`，请修改配置文件 `lmdeploy/monitoring/prometheus.yaml` 如下所示。
+用实际对外提供服务的地址抓取每个 worker，每个地址只抓取一次。同一部署的所有 worker 使用相同的 `pd_group`。
+混合部署设置 `pd_role: hybrid`，分离部署根据角色设置为 `prefill` 或 `decode`。`pd_instance` 表示角色内的 DP 编号。
+升级已有环境时，请先补充这些目标标签并重新加载 Prometheus 配置，再导入看板。
 
-> 注意：这里应使用实际主机的 IP 地址而非 127.0.0.1，因为当 DP > 1 时，LMDeploy 是通过实际主机 IP 启动 API 服务的。
-
-```
+```yaml
 global:
   scrape_interval: 5s
   evaluation_interval: 30s
 
 scrape_configs:
   - job_name: lmdeploy
+    scrape_protocols: [PrometheusText0.0.4]
     static_configs:
-      - targets:
-          - '$host_ip:$api_server_port1' # <= 修改此处
+      - targets: ['$host_ip:$api_server_port1']
+        labels: {pd_group: prod, pd_role: hybrid, pd_instance: dp0}
+      - targets: ['$host_ip:$api_server_port2']
+        labels: {pd_group: prod, pd_role: hybrid, pd_instance: dp1}
 ```
 
 3. **进入监控目录并执行上述相同步骤**
+
+### 看板使用方法
+
+- 先选择部署和模型。`DP Instance` 按抓取地址过滤所有面板，分离部署可同时选择两种角色。
+  TTFT 和输入吞吐统计输入侧，TPOT 和输出吞吐统计输出侧。Worker E2E 不包含路由和其他 worker 耗时。
+- `Ranking Pool` 只影响排行榜。点击条形图查看单实例历史。榜单排除抓取失败或调度数据超过 45 秒未更新的实例。
+- `Rate Window` 控制速率、均值和分位数的滚动窗口。长度热力图展示每个桶的估计样本数。缺少样本时曲线留空。
+  Decode 接收命中率仅用于分离部署，MTP 需要开启投机解码。旧版本未提供的指标也会留空。
+- 修改 `lmdeploy/monitoring/grafana/generate_dashboard.py` 后，用 Python 执行该脚本重新生成看板 JSON。
 
 ## 故障排除
 
@@ -202,8 +214,10 @@ global:
 
 scrape_configs:
   - job_name: lmdeploy
+    scrape_protocols: [PrometheusText0.0.4]
     static_configs:
-      - targets:
+      - labels: {pd_group: local, pd_role: hybrid, pd_instance: dp0}
+        targets:
           - '127.0.0.1:23333' # <= 修改此处的 LMDeploy 服务端口 23333，需与实际运行端口一致
 ```
 

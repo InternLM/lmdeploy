@@ -179,23 +179,39 @@ http://$host_ip:$api_server_port2
 
 2. **Modify the Prometheus configuration**
 
-When `DP > 1`, LMDeploy will launch one API server for each DP rank. If you want to monitor a specific API server, e.g. `http://$host_ip:$api_server_port1`, modify the configuration file `lmdeploy/monitoring/prometheus.yaml` as follows.
+Scrape each worker once using its advertised address. Set the same `pd_group` for all workers in one
+deployment. Use `pd_role: hybrid` for colocated inference. For split inference assign `prefill` or
+`decode` to each endpoint. Use `pd_instance` for the rank within its role. When upgrading an existing
+Prometheus job, add these target labels and reload the configuration before importing the dashboard.
 
-> Note that you should use the actual host machine IP instead of `127.0.0.1` here, since LMDeploy starts the API server using the actual host IP when `DP > 1`
-
-```
+```yaml
 global:
   scrape_interval: 5s
   evaluation_interval: 30s
 
 scrape_configs:
   - job_name: lmdeploy
+    scrape_protocols: [PrometheusText0.0.4]
     static_configs:
-      - targets:
-          - '$host_ip:$api_server_port1' # <= Modify this
+      - targets: ['$host_ip:$api_server_port1']
+        labels: {pd_group: prod, pd_role: hybrid, pd_instance: dp0}
+      - targets: ['$host_ip:$api_server_port2']
+        labels: {pd_group: prod, pd_role: hybrid, pd_instance: dp1}
 ```
 
 3. **Navigate to the monitoring folder and perform the same steps as described above**
+
+### Reading the dashboard
+
+- Choose a deployment and model. **DP Instance** filters every panel by scrape address. Select both roles
+  for split inference. TTFT and prompt throughput use input workers. TPOT and output throughput use output workers.
+  Worker E2E excludes routing and time on other workers.
+- **Ranking Pool** narrows the top and bottom lists. Click a bar to open the selected instance's history.
+  Unreachable targets and scheduler snapshots older than 45 seconds are excluded from rankings.
+- **Rate Window** controls rolling rates, means and percentiles. The length heatmaps show estimated counts
+  per bucket. Missing samples leave gaps. Decode receive ratios require split inference and MTP needs speculative
+  decoding. Metrics unavailable on older workers also leave gaps.
+- Edit `lmdeploy/monitoring/grafana/generate_dashboard.py` and run it with Python to regenerate the provisioned JSON.
 
 ## Troubleshooting
 
@@ -214,8 +230,10 @@ global:
 
 scrape_configs:
   - job_name: lmdeploy
+    scrape_protocols: [PrometheusText0.0.4]
     static_configs:
-      - targets:
+      - labels: {pd_group: local, pd_role: hybrid, pd_instance: dp0}
+        targets:
           - '127.0.0.1:23333' # <= Modify this LMDeploy server port 23333, need to match the running server port
 ```
 
