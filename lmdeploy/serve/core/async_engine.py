@@ -861,7 +861,7 @@ class AsyncEngine:
                 logger.debug(f'[generate] session {session_id} started')
                 hit_stop_token = 0
                 req_stats = RequestStats(prompt_tokens=input_len)
-                req_stats.pd_import = pd_receive
+                req_stats.pd_import = migration is not None
                 # We use this as default outputs in case the async_stream_infer of the Engine yields empty generator.
                 outputs = EngineOutput(ResponseType.INTERNAL_ENGINE_ERROR, [])
                 observe_output = request.trace.observe if request.trace is not None else None

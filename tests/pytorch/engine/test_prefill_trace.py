@@ -221,3 +221,14 @@ def test_native_output_retains_summary_until_api_read(monkeypatch, enabled, term
         assert seq.resp.prefill_summary.computed_input_tokens == 80
     else:
         assert seq.resp.prefill_summary is None
+
+
+def test_legacy_pd_import_preserves_first_timestamp_before_coalescing():
+    loop = EngineLoop.__new__(EngineLoop)
+    loop.resp_queue = asyncio.Queue()
+    loop.update_running_migration = Mock()
+    seq = NS(session_id=7, resp=NS(first_token_timestamp=0), engine_events=[],
+             migration_request=NS(remote_token_id=8))
+    asyncio.run(loop._migration_loop_get_outputs([seq]))
+    metrics = loop.resp_queue.get_nowait()[7].req_metrics
+    assert metrics.token_timestamp == metrics.first_token_timestamp == seq.resp.first_token_timestamp > 0
