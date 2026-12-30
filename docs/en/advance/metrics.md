@@ -74,21 +74,8 @@ sum by (model_name) (rate(lmdeploy:request_tpot_decode_seconds_total[5m]))
 sum by (model_name) (rate(lmdeploy:request_tpot_tokens_total[5m]))
 ```
 
-The first query excludes short requests. The TPOT mean and percentiles in `vllm bench serve` also exclude them,
-while its goodput calculation treats their TPOT as zero.
-To match the short-request convention of the vLLM V1 server mean, count requests with zero or one token as
-zero seconds. This changes only the denominator of the mean. Histogram percentiles still exclude short requests.
-Use the same worker filters throughout.
-
-```promql
-sum by (model_name) (rate(lmdeploy:request_tpot_seconds_sum[5m]))
-/
-(
-  sum by (model_name) (rate(lmdeploy:request_tpot_seconds_count[5m]))
-  +
-  sum by (model_name) (rate(lmdeploy:request_tpot_skipped_total{reason="too_short"}[5m]))
-)
-```
+Requests with zero or one output token have no inter-token interval. They are excluded from TPOT means and
+percentiles and counted in `lmdeploy:request_tpot_skipped_total{reason="too_short"}`.
 
 - PyTorch measures Decode from the first to the last token and Inference from the first schedule to the last token.
   A single token has zero Decode time. Scoring uses engine completion for Prefill and falls back to API

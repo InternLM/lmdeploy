@@ -66,19 +66,8 @@ sum by (model_name) (rate(lmdeploy:request_tpot_decode_seconds_total[5m]))
 sum by (model_name) (rate(lmdeploy:request_tpot_tokens_total[5m]))
 ```
 
-第一个查询与 `vllm bench serve` 的 TPOT 均值和分位数一样，排除短请求。该基准在计算 goodput 时将短请求的 TPOT 视为零。
-要对齐 vLLM V1 服务端均值对短请求的处理，可以将输出零个或一个 Token 的请求按零秒计入，只增加分母。
-这只调整均值，直方图分位数仍然排除短请求。以下表达式的三项应使用相同的实例筛选条件。
-
-```promql
-sum by (model_name) (rate(lmdeploy:request_tpot_seconds_sum[5m]))
-/
-(
-  sum by (model_name) (rate(lmdeploy:request_tpot_seconds_count[5m]))
-  +
-  sum by (model_name) (rate(lmdeploy:request_tpot_skipped_total{reason="too_short"}[5m]))
-)
-```
+输出零个或一个 Token 的请求没有可计算的 Token 间隔，因此不参与 TPOT 均值和分位数统计。
+这类请求计入 `lmdeploy:request_tpot_skipped_total{reason="too_short"}`。
 
 - PyTorch 的 Decode 从首个 Token 计到末个 Token，Inference 从首次调度计到末个 Token。单 Token 请求的 Decode 耗时为零。仅评分时，Prefill 计到引擎完成时间，缺失时使用 API 完成时间。
 - 首批合并了多个 Token 且缺少有效的首 Token 时间时，跳过 Prefill、Decode 和 TPOT。若末 Token 和首次调度时间有效，仍可统计 Inference。
