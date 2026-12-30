@@ -907,6 +907,18 @@ class EngineEvent:
 
 
 @dataclass
+class SchedulerPressure:
+    """PyTorch scheduler snapshot in logical GPU blocks and seconds."""
+
+    capacity: int
+    allocated: int
+    used: int
+    preemptions: int
+    oldest_waiting_seconds: float
+    scheduler_id: str | None = None
+
+
+@dataclass
 class ScheduleMetrics:
     active_seqs: int = 0
     waiting_seqs: int = 0
@@ -928,6 +940,7 @@ class ScheduleMetrics:
     pd_queued_seqs: int = 0
     pd_receiving_seqs: int = 0
     pd_ready_seqs: int = 0
+    pressure: SchedulerPressure | None = None
 
 
 @dataclass
