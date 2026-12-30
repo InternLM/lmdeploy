@@ -27,7 +27,11 @@ class PDWorkerRuntime:
         if draft is not None:
             groups['draft'] = draft.gpu_allocation.pools
             plans.append(draft.block_cache_plan)
-        if state.compact_plan is not None:
+        if state.compact_plan is not None and state.compact_plan.pd_replay:
+            # The model reads and writes this packed prompt pool in place. History,
+            # cursors and shared prefix/Store units stay private to each worker.
+            groups['state'] = state.auxiliary_allocation.pools[:1]
+        elif state.compact_plan is not None:
             groups['state'] = state.unit_allocation.pools
             groups['auxiliary'] = state.auxiliary_allocation.pools
         else:
@@ -79,7 +83,10 @@ class PDWorkerRuntime:
                 if handoff.cache_schema != self.schema or handoff.block_size != self.cache_config.block_size:
                     raise ValueError('PD handoff does not match the connected cache schema.')
                 compact = any(pool.group == 'state' for pool in self.pool_infos)
-                handoff.validate_state_layout(self.attn_tp, compact=compact)
+                replay = compact and getattr(self.cache_config, 'enable_replayssm', False)
+                handoff.validate_state_layout(self.attn_tp, compact=compact, replay=replay)
+                if replay and (not receive.state_id or receive.state_id != receive.auxiliary_id):
+                    raise ValueError('ReplaySSM PD requires the destination request slot on every rank.')
                 pairs = receive.block_pairs
                 if self.pages_per_block != 1:
                     pairs = [(src * self.pages_per_block + page, dst * self.pages_per_block + page)

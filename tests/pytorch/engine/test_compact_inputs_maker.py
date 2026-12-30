@@ -59,19 +59,20 @@ def _maker(width=4, budget=256, requests=2, *, prefix=False, block_size=16, chec
 
 
 @pytest.mark.parametrize('width', [1, 6])
-def test_remote_prefill_initializes_decode_with_exact_loaded_state_and_drafts(width):
+@pytest.mark.parametrize('replay', [False, True])
+def test_remote_prefill_initializes_decode_with_exact_loaded_state_and_drafts(width, replay):
     from lmdeploy.pytorch.disagg.conn.protocol import MigrationProtocol, MigrationRequest, PDHandoff
     from lmdeploy.pytorch.disagg.messages import PDTransferResult
     from lmdeploy.pytorch.strategies.ar_spec.sequence import ARSpecSequenceStrategy
 
-    maker = _maker(width, requests=1, prefix=True, checkpoint_budget=1)
+    maker = _maker(width, requests=1, prefix=True, checkpoint_budget=1, auxiliary=replay)
     maker.config.role = EngineRole.Decode
     if width > 1:
         maker.scheduler.seq_meta.strategy = ARSpecSequenceStrategy()
     handoff = PDHandoff(transfer_id='transfer', engine_epoch='prefill', cache_schema='model', prompt_digest='digest',
                         prompt_token_count=32, valid_token_count=32, first_token_id=100,
                         draft_token_ids=list(range(101, 100 + width)), random_seed=42, random_offset=33,
-                        block_size=16, block_ids=[10, 11], state_ids=[7], auxiliary_id=1)
+                        block_size=16, block_ids=[10, 11], state_ids=[1 if replay else 7], auxiliary_id=1)
     migration = MigrationRequest(protocol=MigrationProtocol.RDMA, remote_engine_id='prefill', remote_session_id=1,
                                  handoff=handoff)
     seq = maker.scheduler.add_session(1).add_sequence(list(range(32)), migration_request=migration)
@@ -82,7 +83,8 @@ def test_remote_prefill_initializes_decode_with_exact_loaded_state_and_drafts(wi
     seq.state.activate()
     owner = maker.compact_state_manager
     bank = owner.bank_for(seq)
-    loaded_id = bank.unit_ids[0]
+    loaded_id = bank.auxiliary_id if replay else bank.unit_ids[0]
+    assert maker.scheduler.pd_coordinator.receives[seq.seq_id].request.state_id == loaded_id
     assert maker.scheduler.pd_coordinator.finish_receive(
         seq, PDTransferResult(transfer_id='transfer', status='completed')) == 'ready'
     seq.state.deactivate()
@@ -94,7 +96,12 @@ def test_remote_prefill_initializes_decode_with_exact_loaded_state_and_drafts(wi
     assert inputs.history_lengths.tolist() == [32]
     assert inputs.seq_length.tolist() == [width]
     assert inputs.ssm_prefill_meta is None
-    assert inputs.ssm_source_state_ids.tolist() == [loaded_id]
+    if replay:
+        assert inputs.ssm_source_state_ids is None
+        assert inputs.state_offsets.tolist() == [bank.auxiliary_id]
+        assert inputs.ssm_state_meta.runtime_is_auxiliary
+    else:
+        assert inputs.ssm_source_state_ids.tolist() == [loaded_id]
     assert inputs.ssm_state_meta.output_state_ids.shape == (1, width)
     assert carrier.pd_first_token_ids == (100,)
     assert bank.loaded_input is None and seq.num_new_tokens == 1

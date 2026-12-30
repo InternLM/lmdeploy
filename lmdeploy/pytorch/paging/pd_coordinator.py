@@ -107,7 +107,9 @@ class PDCoordinator:
     def validate_receive(self, seq, cache_schema, *, attn_tp=1):
         """Reject handoffs that mismatch the prompt or execution schema."""
         handoff = seq.migration_request.handoff
-        handoff.validate_state_layout(attn_tp, compact=isinstance(self.state_manager, SSMStateManager))
+        compact = isinstance(self.state_manager, SSMStateManager)
+        handoff.validate_state_layout(attn_tp, compact=compact,
+                                      replay=compact and self.state_manager.capacity.runtime_is_auxiliary)
         if (handoff.cache_schema != cache_schema or handoff.block_size != seq.block_size
                 or handoff.prompt_token_count != seq.num_valid_ids
                 or (handoff.mrope_position_delta is not None) != seq._seq_meta.use_mrope
@@ -132,8 +134,9 @@ class PDCoordinator:
         if handoff.valid_token_count and seq.logical_state >= 0:
             if isinstance(self.state_manager, SSMStateManager):
                 bank = self.state_manager.bank_for(seq)
-                access = self.state_manager.submit_load(bank, handoff.valid_token_count)
-                state_id, auxiliary_id = bank.unit_ids[0], bank.auxiliary_id
+                access = self.state_manager.submit_load(bank, handoff.valid_token_count, pd_receive=True)
+                auxiliary_id = bank.auxiliary_id
+                state_id = auxiliary_id if self.state_manager.capacity.runtime_is_auxiliary else bank.unit_ids[0]
             else:
                 legacy_id = seq.logical_state
                 self.state_manager.retain_state(legacy_id)
@@ -249,17 +252,19 @@ class PDCoordinator:
                                                   if seq._seq_meta.use_mrope else None),
                             state_ids=state_ids if compact and boundary else [], auxiliary_id=auxiliary,
                             legacy_state_id=legacy)
-        handoff.validate_state_layout(attn_tp, compact=compact)
+        replay = compact and self.state_manager.capacity.runtime_is_auxiliary
+        handoff.validate_state_layout(attn_tp, compact=compact, replay=replay)
         access = None
         if auxiliary is not None:
             bank = self.state_manager.bank_for(seq)
             access = self.state_manager.submit_export(bank)
-            valid_ids = set(bank.unit_ids)
-            if bank.input_ref is not None:
-                valid_ids.add(bank.input_ref.unit_id)
-            if not set(state_ids).issubset(valid_ids):
-                self.state_manager.complete(access)
-                raise ValueError('Worker export state is not owned by the frozen request bank.')
+            if not replay:
+                valid_ids = set(bank.unit_ids)
+                if bank.input_ref is not None:
+                    valid_ids.add(bank.input_ref.unit_id)
+                if not set(state_ids).issubset(valid_ids):
+                    self.state_manager.complete(access)
+                    raise ValueError('Worker export state is not owned by the frozen request bank.')
         elif legacy is not None:
             self.state_manager.retain_state(legacy)
         self.block_manager.pin_logical_blocks(blocks)

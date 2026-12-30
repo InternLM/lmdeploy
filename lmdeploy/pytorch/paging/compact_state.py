@@ -495,14 +495,12 @@ class SSMStateManager:
             bank.accesses.add(access)
         return self._register_access(access)
 
-    def submit_load(self, bank: StateBank, boundary: int) -> StateAccess:
-        """Lease one private destination until actual all-rank Store
-        completion.
+    def submit_load(self, bank: StateBank, boundary: int, *, pd_receive: bool = False) -> StateAccess:
+        """Lease the destination until actual all-rank I/O completion.
 
-        Native admission already owns its destination. Auxiliary Replay leases a shared exact-boundary unit,
-        retaining it as the request input until prefill completes. A pending load excludes all model plans, even
-        on the same stream: Store
-        writes are asynchronous and cannot use model stream ordering as proof.
+        Native admission already owns its destination. Auxiliary Replay leases a shared exact-boundary unit, retaining
+        it as the request input until prefill completes. A PD receive writes the private runtime slot directly and
+        leases no shared unit. Pending loads exclude all model plans.
         """
         self._check_bank(bank)
         if type(boundary) is not int or boundary <= 0:
@@ -510,6 +508,11 @@ class SSMStateManager:
         if (bank.accesses or bank.input_ref is not None or bank.pending_checkpoint is not None
                 or bank.loaded_input is not None):
             raise ValueError('A compact load requires an idle, unbound request bank.')
+        if pd_receive and self.capacity.runtime_is_auxiliary:
+            access = StateAccess((), (), (bank,), bank.stream, (), _load_boundary=boundary)
+            bank.accesses.add(access)
+            bank.pending_load = access
+            return self._register_access(access)
         if self.capacity.runtime_is_auxiliary:
             if not self.get_num_free_optional():
                 raise RuntimeError('No unit available for a shared Store load destination.')
@@ -711,7 +714,7 @@ class SSMStateManager:
                 # A partial object is not a model input. Paging must discard
                 # the bank and rematch/recompute after this terminal result.
                 bank.failed = True
-            elif not bank.closing and not bank.failed:
+            elif access._writes and not bank.closing and not bank.failed:
                 bank.loaded_input = (access._writes[0].unit_id, access._load_boundary)
         if access._store_reference is not None and not access._store_reference.active:
             self._store_refs -= 1
