@@ -37,6 +37,7 @@ class PrefillTrace:
     external_cached: int = 0
     external_start: int = 0
     external_end: int = 0
+    retained_local: tuple[int, int] | None = None
     wait: float = 0.0
     max_wait: float = 0.0
     preemption_wait: float = 0.0
@@ -78,10 +79,17 @@ class PrefillTrace:
         if not self.dispatched:
             # Observe committed ownership only. Tentative matches, lookup hits,
             # failed loads and retained history outside this input are excluded.
-            self.external_cached = max(0, min(start, self.external_end, seq.input_end_pos)
+            end = min(start, seq.input_end_pos)
+            cached = min(seq.cached_tokens, max(0, end - seq.input_start_pos))
+            self.external_cached = max(0, min(end, self.external_end)
                                        - max(self.external_start, seq.input_start_pos))
-            self.external_cached = min(self.external_cached, seq.cached_tokens)
-            self.local_cached = max(0, seq.cached_tokens - self.external_cached)
+            self.external_cached = min(self.external_cached, cached)
+            self.local_cached = cached - self.external_cached
+            if self.retained_local is not None:
+                # A retry matches only the suffix after the retained blocks.
+                # Clip to this input and exclude any overlap with a fresh match.
+                left, right = self.retained_local
+                self.local_cached += max(0, min(right, end - cached) - max(left, seq.input_start_pos))
         if self.pending == 0 and self.completed_at is not None:
             gap = max(0.0, now - self.completed_at)
             self.wait += gap

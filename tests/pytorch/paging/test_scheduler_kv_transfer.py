@@ -701,6 +701,8 @@ def test_soft_reservation_blocks_new_load_until_capacity_is_released():
 
 @pytest.mark.parametrize('recompute', [False, True])
 def test_failed_async_load_preserves_local_prefix_and_releases_remote_tail(recompute):
+    from lmdeploy.pytorch.trace import PrefillTrace
+
     connector = _AsyncLookupConnector([(4, True), (0, False)])
     scheduler = _make_async_lookup_scheduler(connector)
     tokens = torch.arange(13)
@@ -709,6 +711,7 @@ def test_failed_async_load_preserves_local_prefix_and_releases_remote_tail(recom
     scheduler.block_trie.allocate(cached)
     cached.state.stop()
     seq = scheduler.add_session(80).add_sequence(tokens)
+    seq.prefill_trace = trace = PrefillTrace()
     seq.prefix_cache.suppress_match_stats = recompute
     scheduler.schedule(is_prefill=True)
     connector.failed_ids.add(seq.seq_id)
@@ -731,6 +734,13 @@ def test_failed_async_load_preserves_local_prefix_and_releases_remote_tail(recom
     assert scheduler.block_trie.stats.num_hit_tokens == (0 if recompute else 8)
     assert scheduler.schedule_metrics.external_prefix_cache_queries == (0 if recompute else 10)
     assert scheduler.schedule_metrics.external_prefix_cache_hits == (0 if recompute else 4)
+    if not recompute:
+        record = trace.dispatch(seq, seq.num_history_ids, seq.num_token_ids, now=1)
+        trace.complete(*record[1:], now=2)
+        trace.accept()
+        assert trace.summary.local_cached_tokens == 8
+        assert trace.summary.external_cached_tokens == 0
+        assert trace.summary.computed_input_tokens == 5
 
 
 def test_async_load_soft_reservation_shrinks_across_chunks():

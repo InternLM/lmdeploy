@@ -48,6 +48,18 @@ def test_completed_prompt_sources_and_replay(pd_import):
     assert sample('prefill_recomputed_tokens_total') == (0 if pd_import else 50)
 
 
+@pytest.mark.parametrize('start, matched, expected', [(8, 0, 4), (12, 4, 8), (8, 4, 4), (4, 0, 0), (0, 0, 0)])
+def test_retained_prefix_is_clipped_on_retry(start, matched, expected):
+    trace = PrefillTrace(retained_local=(0, 8))
+    seq = SimpleNamespace(input_start_pos=4, input_end_pos=13, cached_tokens=matched)
+    record = trace.dispatch(seq, start, 13 - start, now=1)
+    trace.complete(*record[1:], now=2)
+    trace.accept()
+    assert trace.summary.local_cached_tokens == expected
+    assert trace.summary.external_cached_tokens == 0
+    assert trace.summary.computed_input_tokens == 9 - expected
+
+
 def test_missing_summary_does_not_invent_misses():
     logger = PrometheusStatLogger('test-model', max_model_len=1024)
     stats = RequestStats(arrival_time=1, prompt_tokens=1000)
