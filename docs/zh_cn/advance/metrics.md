@@ -60,6 +60,30 @@ sum by (model_name) (rate(lmdeploy:external_prefix_cache_queries_total[5m]))
 前缀缓存命中指标统计请求首次被调度时实际跳过的 prompt token。Turbomind 目前仅在 DP 1 时报告调度指标，
 尚不支持 DP 大于 1 时的逐 rank Turbomind 指标。
 
+## 请求时延
+
+使用 `lmdeploy:request_tpot_seconds` 查看已完成请求的平均每个输出 Token 耗时（TPOT）分布。
+每个请求贡献一个样本，取引擎首末 Token 的时间差，除以输出 Token 数减一。空的结束消息不延长计时。
+以下两个表达式分别计算请求等权均值和 Token 加权均值。PD 分离部署时均选择 Decode 实例。
+
+```promql
+sum by (model_name) (rate(lmdeploy:request_tpot_seconds_sum[5m]))
+/
+sum by (model_name) (rate(lmdeploy:request_tpot_seconds_count[5m]))
+```
+
+```promql
+sum by (model_name) (rate(lmdeploy:request_tpot_decode_seconds_total[5m]))
+/
+sum by (model_name) (rate(lmdeploy:request_tpot_tokens_total[5m]))
+```
+
+- `lmdeploy:request_tpot_skipped_total` 按原因统计输出过短、时间边界缺失或时间戳异常的请求。
+- `lmdeploy:iter_token_latency` 统计引擎相邻非空输出的时间间隔。`lmdeploy:time_per_output_token_seconds` 将该间隔除以本次输出的新增 Token 数。投机解码一次可能输出多个 Token。
+- Worker TTFT 从获取请求句柄并下发任务开始，到 API 进程收到首个非空输出结束。Worker E2E 从同一起点计时到最终响应。客户端观测值还受到路由和网络传输影响。
+- Decode 在 KV 就绪后用本地时钟记录导入的首个 Token。导入请求跳过本地排队、预填充和推理时延直方图，这些阶段请查看 Prefill 实例。
+- `lmdeploy:request_timing_invalid_total` 记录各阶段剔除的异常样本。排队时延新增了 300 毫秒以下的分桶，滚动升级期间请分开计算不同分桶版本的分位数。
+
 ## 独立监控端口
 
 使用 `--monitoring-port`，可在每个 API 进程内通过独立线程提供 `/health` 和

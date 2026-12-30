@@ -335,6 +335,18 @@ class DistContext:
         # cpu group
         context.cpu_group = dist.new_group(ranks=list(range(world_size)), timeout=timeout, backend=cpu_backend)
 
+        # All workers must agree before any rank can create or skip a TP subgroup.
+        # In particular, TP1 and TP2 frontends can share the same EP world size.
+        topology = dict(dp=dist_config.dp, ep=dist_config.ep, dcp=dist_config.dcp,
+                        attn_tp=dist_config.attn_tp, mlp_tp=dist_config.mlp_tp,
+                        moe_tp=dist_config.moe_tp, ccl_backend=ccl_backend)
+        topologies = [None] * world_size
+        dist.all_gather_object(topologies, topology, group=context.cpu_group)
+        if any(peer != topology for peer in topologies):
+            dist.destroy_process_group(context.cpu_group)
+            raise RuntimeError('Workers must agree on parallel topology before building subgroups. '
+                               f'Topologies by rank: {topologies}')
+
         # tp
         _build_tp_group(context, timeout, cpu_backend=cpu_backend, ccl_backend=ccl_backend)
 

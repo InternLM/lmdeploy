@@ -40,12 +40,16 @@ def _export_states(Pool, Final, Checkpoint, Sources, Destinations, CheckpointIds
                         tl.store(Pool + cp.to(tl.int64) * unit_stride + lanes, value, lanes < INNER)
 
 
-def _indexed_prefill(kernel, q, k, v, gate, beta, pool, sources, destinations, meta, a_log, dt_bias, lower_bound):
+def _indexed_prefill(kernel, q, k, v, gate, beta, pool, sources, destinations, meta, a_log, dt_bias, lower_bound,
+                     *, out=None):
     if q.size(1) == 0:
         return torch.empty_like(gate)
     # Snapshot every input before exporting any writable or aliased unit.
     initial = _state_select(pool.unsqueeze(1), sources, torch.zeros_like(sources))
-    out, final, checkpoint = kernel(q, k, v, gate, beta, initial, meta, a_log, dt_bias, lower_bound)
+    if out is None:
+        out, final, checkpoint = kernel(q, k, v, gate, beta, initial, meta, a_log, dt_bias, lower_bound)
+    else:
+        out, final, checkpoint = kernel(q, k, v, gate, beta, initial, meta, a_log, dt_bias, lower_bound, out=out)
     inner = q.size(2) * q.size(3)**2
     _export_states[(sources.numel(), triton.cdiv(inner, 1024))](
         pool, final, checkpoint, sources, destinations.contiguous(), meta.checkpoint_ids,
@@ -91,9 +95,10 @@ def load_flashkda_prefill(library: str = ''):
     forward = torch.ops._flashkda_C.fwd.default
     get_logger('lmdeploy').info('Loaded SM90 FlashKDA prefill operators from %s.', library)
 
-    def kernel(q, k, v, gate, beta, initial, meta, a_log, dt_bias, lower_bound):
+    def kernel(q, k, v, gate, beta, initial, meta, a_log, dt_bias, lower_bound, *, out=None):
         _, tokens, heads, dim = q.shape
-        out = torch.empty_like(gate)
+        if out is None:
+            out = torch.empty_like(gate)
         final = torch.empty_like(initial)
         checkpoint = (torch.empty_like(initial)
                       if meta.checkpoint_ids is not None and meta.needs_interior_checkpoint else None)

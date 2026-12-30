@@ -226,6 +226,22 @@ Generic adapters reject non-strided tensors, unsupported views, and outputs
 that alias boundary inputs. Alias-preserving behavior belongs to an
 operator-owned adapter, not the generic tracer.
 
+An operator can opt into `replay_out_kwarg` to write a tensor directly into
+its bridge on replay. Capture always runs the original operation. Before
+publishing the step, the tracer checks for overlapping storage ranges, even
+when two imported views have different base pointers. At most one keyword
+can be exempted from this check via `validated_replay_kwarg`. Its adapter
+must check that input on every replay in `validate_replay_output`.
+Any other rebound or opaque input disables direct writes. The plan caches argument positions and references. Resolved
+request values and the outcome of the check belong to that invocation.
+
+Mega MoE uses a matching contiguous output only for an unsplit exact bucket.
+Indexed KDA allows only the metadata argument to change. It checks live
+state and checkpoint tables for exact prefills of at least 4096 rows with a
+provider that supports output buffers. Any other rebound argument disables
+direct writes. The fallback copies the result and clears any padding. Both
+paths export state using the current request's indices.
+
 ## Bridge Lifetime And Reuse
 
 Every graph-visible eager output needs a stable address. A normal bridge stays
@@ -260,6 +276,12 @@ The initial runtime uses a fixed 512-token stride up to the configured
 `piecewise_cudagraph_max_tokens` cutoff. All candidate buckets are captured at
 startup and retained; there is no runtime capture or eviction. The cutoff is
 execution policy, not scheduler or paging capacity.
+
+DFlash2 uses a separate set of exact token counts. It includes common short
+batches, powers of two starting at 512, and the effective cap. An unmatched
+size stays eager. DFlash2 EP8 workers check topology and Mega MoE workspace
+sizes before model construction. They check the effective capture plan again
+after cache sizing, including when warmup is skipped.
 
 Current static eligibility requires:
 
