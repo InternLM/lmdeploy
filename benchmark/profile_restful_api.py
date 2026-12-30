@@ -915,7 +915,7 @@ async def get_request(
     input_requests: list[DatasetRow],
     request_rate: float,
 ) -> AsyncGenerator[DatasetRow, None]:
-    """Send the first request immediately and sample delays only between arrivals."""
+    """Yield the first request immediately and delay only between requests."""
     for index, request in enumerate(input_requests):
         if index > 0 and request_rate != float('inf'):
             interval = np.random.exponential(1.0 / request_rate)
