@@ -225,7 +225,7 @@ class PrometheusStatLogger(StatLoggerBase):
 
         self.gauge_scheduler_api_routed = prometheus_client.Gauge(
             name='lmdeploy:num_api_requests_routed',
-            documentation='Number of requests routed to request handles.',
+            documentation='Number of checked-out ordinary and PD receive handles.',
             labelnames=labelnames).labels(*labelvalues)
 
         self.gauge_scheduler_api_waiting = prometheus_client.Gauge(
@@ -531,8 +531,6 @@ class PrometheusStatLogger(StatLoggerBase):
         """Report schedule metrics to prometheus."""
         self.gauge_scheduler_succeeded.set(stats.num_succeeded_reqs)
         self.gauge_scheduler_failed.set(stats.num_failed_reqs)
-        self.gauge_scheduler_api_routed.set(stats.num_api_routed_reqs)
-        self.gauge_scheduler_api_waiting.set(stats.num_api_waiting_reqs)
         self.gauge_scheduler_running.set(stats.num_running_reqs)
         self.gauge_scheduler_waiting.set(stats.num_waiting_reqs)
         self.gauge_pd_queued.set(stats.num_pd_queued_reqs)

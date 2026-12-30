@@ -306,7 +306,9 @@ After refreshing, you should be able to see data on the dashboard.
 Closing a stream after its final response keeps the original outcome. In split deployments,
 count completions on Decode for output throughput and inspect Prefill failures separately.
 
-- `lmdeploy:api_handle_waiters` and `lmdeploy:api_handle_oldest_wait_seconds` show pending handle acquisitions.
+- `lmdeploy:num_api_requests_routed` counts checked-out handles until return, including scoring, pooling and PD receives.
+  `lmdeploy:num_api_requests_waiting` and `lmdeploy:api_handle_waiters` count requests waiting for an ordinary handle.
+  `lmdeploy:api_handle_oldest_wait_seconds` measures the age of the oldest waiter.
   `lmdeploy:api_handle_wait_seconds` measures successful acquisitions before engine queueing.
   PD receive handles bypass this queue. Their admission limit is tracked by `lmdeploy:pd_handle_rejections_total`.
 - `lmdeploy:serving` is zero during sleep or drain. An awake worker can still stall.

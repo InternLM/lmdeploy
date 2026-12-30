@@ -285,7 +285,9 @@ python3 benchmark/profile_restful_api.py --backend lmdeploy --num-prompts 5000 -
 `error`（报错）、`abort`（引擎中止或会话过期）和 `cancel`（调用方取消）。
 收到最终响应后关闭流不会重复计数。PD 分离部署时，使用 Decode 的完成数计算输出请求吞吐，单独观察 Prefill 失败数。
 
-- `lmdeploy:api_handle_waiters` 和 `lmdeploy:api_handle_oldest_wait_seconds` 记录等待请求句柄的数量及最长等待时间。
+- `lmdeploy:num_api_requests_routed` 统计已借出且尚未归还的句柄，包括评分、池化和 PD 接收使用的句柄。
+  `lmdeploy:num_api_requests_waiting` 和 `lmdeploy:api_handle_waiters` 统计等待普通句柄的请求数。
+  `lmdeploy:api_handle_oldest_wait_seconds` 记录其中最长的等待时间。
   `lmdeploy:api_handle_wait_seconds` 统计成功获取句柄的耗时，发生在引擎排队之前。PD 接收句柄跳过此队列，使用
   `lmdeploy:pd_handle_rejections_total` 观察触发接收上限的请求。
 - 休眠或排空时 `lmdeploy:serving` 为 0。判断服务是否仍在工作，请结合调度快照时间

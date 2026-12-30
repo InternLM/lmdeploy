@@ -478,8 +478,7 @@ class EngineIntegrationTests(RecordTestCase):
         ns['RequestStats'] = lambda **kw: NS(**kw)
         ns['IterationStats'] = lambda: NS()
         ns['metrics_processor'] = NS(enable_metrics=False, **{name: lambda *a: None for name in (
-            'increase_total_requests', 'increase_api_routed_requests', 'increase_failed_requests',
-            'increase_succeeded_requests', 'decrease_api_routed_requests', 'queue_update')})
+            'increase_total_requests', 'increase_failed_requests', 'increase_succeeded_requests', 'queue_update')})
         class Handle:
             cancelled = False
             async def async_stream_infer(self, session_id, **kw):

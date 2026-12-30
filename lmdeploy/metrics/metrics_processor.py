@@ -41,8 +41,14 @@ class MetricsProcessor:
         if log:
             log.metrics_failures[stage].inc()
 
+    def set_dispatched_handles(self, count: int):
+        """Track pool occupancy independently of generation outcomes."""
+        self.scheduler_stats.num_api_routed_reqs = count
+        if log := self._prometheus():
+            log.gauge_scheduler_api_routed.set(count)
+
     @contextmanager
-    def handle_wait(self):
+    def handle_wait(self, *, blocked: bool):
         """Track successful acquisition latency and remove cancelled
         waiters."""
         log = self._prometheus()
@@ -51,14 +57,22 @@ class MetricsProcessor:
             return
         ticket = object()
         started = time.monotonic()
-        self._handle_waiters[ticket] = started
-        log.handle_waiters.inc()
+        if blocked:
+            self._handle_waiters[ticket] = started
+            self._update_waiters(log)
         try:
             yield
             log.handle_time.observe(time.monotonic() - started)
         finally:
-            self._handle_waiters.pop(ticket)
-            log.handle_waiters.dec()
+            if blocked:
+                self._handle_waiters.pop(ticket)
+                self._update_waiters(log)
+
+    def _update_waiters(self, log):
+        count = len(self._handle_waiters)
+        self.scheduler_stats.num_api_waiting_reqs = count
+        log.handle_waiters.set(count)
+        log.gauge_scheduler_api_waiting.set(count)
 
     def reject_pd_handle(self):
         """Count requests rejected at the pending PD receive limit."""
@@ -169,14 +183,6 @@ class MetricsProcessor:
             return
         if log := self._prometheus():
             log.requests_finished[failure_type].inc()
-
-    def increase_api_routed_requests(self):
-        """Increase API routed requests."""
-        self.scheduler_stats.num_api_routed_reqs += 1
-
-    def decrease_api_routed_requests(self):
-        """Decrease API routed requests."""
-        self.scheduler_stats.num_api_routed_reqs -= 1
 
 
 metrics_processor = MetricsProcessor()

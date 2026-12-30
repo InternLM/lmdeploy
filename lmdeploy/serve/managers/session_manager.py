@@ -186,6 +186,8 @@ class RequestHandlePool:
                 raise RequestError(ErrorCode.ENGINE_UNAVAILABLE, 'PD request handle limit exceeded.')
             handle = self.engine.create_instance()
             self.pd_handles[id(handle)] = handle
+            if metrics_processor.enable_metrics:
+                metrics_processor.set_dispatched_handles(self.num_dispatched)
             return handle
         # Lazy initialization: create pool on first use
         if self.pool is None:
@@ -195,15 +197,17 @@ class RequestHandlePool:
 
         if not metrics_processor.enable_metrics:
             return await self.pool.get()
-        with metrics_processor.handle_wait():
-            return await self.pool.get()
+        with metrics_processor.handle_wait(blocked=self.pool.empty()):
+            handle = await self.pool.get()
+        metrics_processor.set_dispatched_handles(self.num_dispatched)
+        return handle
 
     def put(self, handle):
         """Put a handle back to the pool."""
-        if self.pd_handles.pop(id(handle), None) is not None:
-            return
-        if handle is not None and self.pool is not None:
+        if self.pd_handles.pop(id(handle), None) is None and handle is not None and self.pool is not None:
             self.pool.put_nowait(handle)
+        if metrics_processor.enable_metrics:
+            metrics_processor.set_dispatched_handles(self.num_dispatched)
 
     @property
     def num_dispatched(self) -> int:
@@ -215,6 +219,8 @@ class RequestHandlePool:
         self.handles = []
         self.pd_handles.clear()
         self.pool = None
+        if metrics_processor.enable_metrics:
+            metrics_processor.set_dispatched_handles(0)
 
 
 class SessionManager:

@@ -374,9 +374,12 @@ def test_native_stop_trims_routed_experts_to_visible_tokens(terminal, include_st
 def test_generation_outcome_is_settled_once(monkeypatch, exit_at):
     from lmdeploy.metrics.metrics_processor import metrics_processor
     from lmdeploy.metrics.stats import SchedulerStats
+    from lmdeploy.serve.managers.session_manager import RequestHandlePool
 
     stats = SchedulerStats()
     monkeypatch.setattr(metrics_processor, 'scheduler_stats', stats)
+    monkeypatch.setattr(metrics_processor, 'enable_metrics', True)
+    pool = RequestHandlePool(SimpleNamespace(create_instance=object), 1)
 
     @asynccontextmanager
     async def request_handle():
@@ -384,7 +387,11 @@ def test_generation_outcome_is_settled_once(monkeypatch, exit_at):
             raise asyncio.CancelledError
         if exit_at == 'rejected':
             raise RuntimeError('handle unavailable')
-        yield object()
+        handle = await pool.get()
+        try:
+            yield handle
+        finally:
+            pool.put(handle)
 
     @asynccontextmanager
     async def safe_run(*args, **kwargs):
@@ -416,6 +423,7 @@ def test_generation_outcome_is_settled_once(monkeypatch, exit_at):
                     if chunk.finish_reason:
                         break
                 assert stats.num_succeeded_reqs == 1
+                assert stats.num_api_routed_reqs == pool.num_dispatched == 1
             await stream.aclose()
 
     asyncio.run(run())

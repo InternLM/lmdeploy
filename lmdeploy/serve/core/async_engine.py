@@ -796,7 +796,6 @@ class AsyncEngine:
         pd_receive = migration is not None and migration.handoff is not None
         handle_scope = session.request_handle(pd_receive=True) if pd_receive else session.request_handle()
         outcome_recorded = False
-        dispatched = False
 
         def finish(outcome):
             nonlocal outcome_recorded
@@ -804,8 +803,6 @@ class AsyncEngine:
             if outcome_recorded:
                 return
             outcome_recorded = True
-            if dispatched:
-                metrics_processor.decrease_api_routed_requests()
             if outcome == 'success':
                 metrics_processor.increase_succeeded_requests()
             else:
@@ -886,8 +883,6 @@ class AsyncEngine:
                                      gen_config=gen_config,
                                      adapter_name=adapter_name,
                                      stream_output=stream_response) as gen:
-                metrics_processor.increase_api_routed_requests()
-                dispatched = True
                 # The engine has accepted multimodal data; avoid retaining preprocessed tensors here.
                 prompt_input.pop('multimodal', None)
                 logger.debug(f'[generate] session {session_id} started')
