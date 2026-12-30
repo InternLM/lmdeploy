@@ -113,13 +113,13 @@ class PrefillTrace:
         self.max_tokens = max(self.max_tokens, count)
         self.completed_at = now
 
-    def accept(self):
+    def accept(self, *, pd_import=False):
         """Freeze only when the engine accepts the final prefill output."""
         if self.invalid or self.summary is not None or self.pending or not self.chunks:
             return
         try:
             self.summary = PrefillMetrics(
-                chunk_count=self.chunks, computed_tokens=self.tokens,
+                pd_import=pd_import, chunk_count=self.chunks, computed_tokens=self.tokens,
                 computed_input_tokens=self.input_tokens, recomputed_tokens=self.recomputed,
                 min_chunk_tokens=self.min_tokens, max_chunk_tokens=self.max_tokens,
                 local_cached_tokens=self.local_cached, external_cached_tokens=self.external_cached,

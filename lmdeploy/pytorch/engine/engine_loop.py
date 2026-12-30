@@ -487,10 +487,10 @@ class EngineLoop:
             # The service may complete a content stop before native FINISH.
             # Retain the summary on the response until its first API read, so
             # coalesced SUCCESS outputs cannot discard it.
-            prefill_trace = msg.prefill_trace if TRACE_ENABLED else None
+            prefill_trace = msg.prefill_trace if TRACE_ENABLED or self.config.enable_metrics else None
             if prefill_trace is not None:
                 if model_inputs is not None and not model_inputs.is_decoding:
-                    prefill_trace.accept()
+                    prefill_trace.accept(pd_import=self.config.role == EngineRole.Decode)
                 if prefill_trace.summary is not None and not prefill_trace.published:
                     msg.resp.prefill_summary = prefill_trace.summary
                     prefill_trace.published = True

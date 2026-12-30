@@ -231,6 +231,7 @@ class SequenceMeta:
     store_checkpoint_interval: int = 0
     prefix_cache_checkpoint_block_size: int = 0
     prefix_cache_token_lookahead: int = 0
+    enable_metrics: bool = False
 
 
 class SequenceManager:
@@ -715,7 +716,7 @@ class SchedulerSequence:
 
     def reset_prefill_trace(self):
         """Start an independent summary for each input turn."""
-        if TRACE_ENABLED:
+        if TRACE_ENABLED or self._seq_meta.enable_metrics:
             from lmdeploy.pytorch.trace import PrefillTrace
             self.prefill_trace = PrefillTrace()
         else:

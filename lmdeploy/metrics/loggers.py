@@ -386,6 +386,17 @@ class PrometheusStatLogger(StatLoggerBase):
         # last seen value and inc the counter only by the delta to avoid
         # double-counting across polls.
         self._last_num_evicted_blocks = 0
+        sources = prometheus_client.Counter(
+            'lmdeploy:prompt_tokens_by_source_total', 'Completed prompt tokens by source at initial dispatch.',
+            labelnames + ['source'])
+        self.prompt_sources = {source: sources.labels(*labelvalues, source)
+                               for source in ('local', 'external', 'uncached')}
+        self.prefill_computed = prometheus_client.Counter(
+            'lmdeploy:prefill_computed_tokens_total', 'Executed prefill positions including repeated work.',
+            labelnames).labels(*labelvalues)
+        self.prefill_recomputed = prometheus_client.Counter(
+            'lmdeploy:prefill_recomputed_tokens_total', 'Prefill positions executed again after rollback.',
+            labelnames).labels(*labelvalues)
 
         self.histogram_iteration_tokens = \
             prometheus_client.Histogram(
@@ -531,6 +542,18 @@ class PrometheusStatLogger(StatLoggerBase):
         if stats.prompt_tokens > 0:
             self.histogram_cache_hit_ratio_request.observe(stats.cached_tokens / stats.prompt_tokens)
         self.counter_cached_tokens_total.inc(stats.cached_tokens)
+        prefill = stats.prefill
+        if prefill is None or prefill.pd_import:
+            return
+        self.prefill_computed.inc(prefill.computed_tokens)
+        self.prefill_recomputed.inc(prefill.recomputed_tokens)
+        local = prefill.local_cached_tokens
+        external = prefill.external_cached_tokens
+        uncached = stats.prompt_tokens - local - external
+        if min(local, external, uncached) >= 0:
+            self.prompt_sources['local'].inc(local)
+            self.prompt_sources['external'].inc(external)
+            self.prompt_sources['uncached'].inc(uncached)
 
     @staticmethod
     def _get_counter_value(counter) -> float:
