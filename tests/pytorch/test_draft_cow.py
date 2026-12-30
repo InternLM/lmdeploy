@@ -448,3 +448,66 @@ def test_dflash_swa_repeated_prompt_hits_64_token_checkpoint_local_and_store(mon
     hit = w.lookup(2113, hashes, recompute_blocks=s2.prefix_cache.recompute_overlap.recompute_blocks)
     assert hit == 2112
     assert w.lookup(2113, hashes, recompute_blocks=1) == 0
+
+
+def test_eviction_skips_store_retained_checkpoint_in_prefill_and_decode():
+    """F27: Eviction skips oldest Store-held checkpoint instead of evicting
+    it."""
+    from dataclasses import replace
+
+    maker, trie, add = _prefix_fixture(8)
+    owner, cache = enable(maker)
+    owner.capacity = replace(owner.capacity, store_budget=2)
+
+    def run_prefill(seqs, steps, tags):
+        packet = _prefix_packet(maker, seqs, steps)
+        maker._bind_compact_state(packet)
+        x = packet['inputs'].to_device('cpu')
+        write(cache, x, tags)
+        tid = packet['cache_inputs'].ssm_state_access_id
+        maker.state_checkpoints.publish_forward(tid)
+        finish(maker, tid)
+
+    # Publish 8 disjoint 2048-token checkpoints (0 free window slots, 16 free pages).
+    for k in range(8):
+        seq = add([k * 10000 + i for i in range(2048)])
+        run_prefill([seq], (2048,), [k + 1])
+        owner.free(seq)
+        maker.scheduler.block_manager.free(seq)
+    nodes = sorted(maker.state_checkpoints._index.unique_nodes(), key=lambda n: n.state_checkpoint.last_access_time)
+    assert len(nodes) == 8 and len(owner.draft_pages.free) == 16
+    oldest = nodes[0]
+    # Hold the oldest checkpoint via an independent Store save ticket (no trie pin).
+    store_ref = owner.retain(oldest.state_checkpoint.state_reference, 'store')
+    store_access = owner.submit_save(store_ref, 1)
+
+    # Prefill save needs 32 pages + 1 window slot: must skip oldest and evict only 1 entry.
+    ninth = add([999999 + i for i in range(2048)])
+    assert maker.state_checkpoints.reserve_save(ninth, step=2048) >= 0
+    assert oldest.state_checkpoint is not None
+    assert len(list(maker.state_checkpoints._index.unique_nodes())) == 7
+    maker.state_checkpoints.discard_save(ninth)
+
+    # Equivalent decode snapshot loop must also skip oldest and evict only 1 entry.
+    # Re-fill the 8th slot so all 8 slots are occupied again.
+    run_prefill([ninth], (2048,), [9])
+    owner.free(ninth)
+    maker.scheduler.block_manager.free(ninth)
+    assert len(list(maker.state_checkpoints._index.unique_nodes())) == 8
+
+    tenth = add([888888 + i for i in range(2048)])
+    bank = owner.bank_for(tenth)
+    owner.promote_to_decode(bank)
+    access = owner.submit_decode((bank,))
+    ref = maker.state_checkpoints.reserve_decode_snapshot(tenth, 2048, access_id=access.access_id)
+    assert ref is not None
+    assert oldest.state_checkpoint is not None
+    assert len(list(maker.state_checkpoints._index.unique_nodes())) == 7
+    owner.release_reference(ref)
+    owner.complete(access)
+    owner.free(tenth)
+    maker.scheduler.block_manager.free(tenth)
+    owner.complete(store_access)
+    owner.release_reference(store_ref)
+    maker.state_checkpoints.evict(8)
+    assert not owner.draft_pages.refs and len(set(owner.draft_pages.free)) == 8 * PAGES
