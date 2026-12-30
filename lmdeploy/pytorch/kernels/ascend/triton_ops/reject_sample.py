@@ -6,39 +6,13 @@
 #   vllm-ascend: vllm_ascend/ops/triton/reject_sample.py
 #   (Apache-2.0, Copyright (c) 2025 Huawei Technologies Co., Ltd.)
 #
-# PyTorch fallbacks adapted from:
-#   vllm-ascend: vllm_ascend/sample/rejection_sampler.py
-#   (Apache-2.0, Copyright (c) 2025 Huawei Technologies Co., Ltd.)
-#
-# Interface wrapper designed for lmdeploy's rejection_sample signature.
 # mypy: ignore-errors
-
-import os
 
 import torch
 
 from lmdeploy.pytorch.kernels.default.random import rejection_uniform
 
 PLACEHOLDER_TOKEN_ID = -1
-
-# ---------------------------------------------------------------------------
-# Backend selection.
-#
-# Which implementation runs (Triton kernels vs. PyTorch) is chosen by an
-# environment variable, NOT by whether Triton happens to be importable:
-#
-#   DLINFER_ASCEND_REJECT_SAMPLE_USE_TRITON = "1"  (default) -> Triton kernels
-#                                           = "0"            -> PyTorch
-#
-# The PyTorch fallback delegates to LMDeploy's portable rejection sampler.
-# ---------------------------------------------------------------------------
-_USE_TRITON_ENV = 'DLINFER_ASCEND_REJECT_SAMPLE_USE_TRITON'
-
-
-def _reject_sample_use_triton() -> bool:
-    """Return True iff the Triton backend is selected via env var."""
-    return os.environ.get(_USE_TRITON_ENV, '1') == '1'
-
 
 # ---------------------------------------------------------------------------
 # Try to load Triton and the Ascend CANN get_element extension.
@@ -262,27 +236,6 @@ if _TRITON_AVAILABLE:
         tl.store(output_token_ids_ptr + req_idx * (max_spec_len + 1) + pos, global_id)
 
 
-def _rejection_sample_torch(target_logits, draft_token_ids, bonus_token_ids, sampling_inputs, draft_probs=None):
-    from lmdeploy.pytorch.backends.default.rejection_sampling import DefaultRejectionSamplingImpl
-
-    sampler = DefaultRejectionSamplingImpl()
-    if sampling_inputs.max_top_k == 1 or draft_token_ids.size(1) == 0:
-        target_ids = torch.cat((target_logits.argmax(dim=-1), bonus_token_ids[:, None]), dim=-1)
-        return sampler.forward_greedy(target_ids, draft_token_ids)
-
-    is_greedy = None
-    if sampling_inputs.top_k is not None:
-        is_greedy = sampling_inputs.top_k == 1
-        if torch.is_tensor(is_greedy):
-            is_greedy = is_greedy.to(device=target_logits.device, dtype=torch.bool)
-        else:
-            is_greedy = torch.full((target_logits.size(0),), is_greedy, dtype=torch.bool, device=target_logits.device)
-
-    return sampler.forward(target_logits, draft_token_ids, bonus_token_ids,
-                           is_greedy=is_greedy, random_seeds=sampling_inputs.random_seeds,
-                           random_offsets=sampling_inputs.random_offsets, draft_probs=draft_probs)
-
-
 # ---------------------------------------------------------------------------
 # Internal driver  (mirrors vllm-ascend rejection_sample logic)
 # ---------------------------------------------------------------------------
@@ -409,28 +362,9 @@ def rejection_sample(
     sampling_inputs,  # lmdeploy SamplingInputs
     draft_probs=None,  # [batch_size, num_spec_tokens, vocab_size] or None
 ):
-    """Rejection sampler for lmdeploy speculative decoding on Ascend NPU.
-
-    Replaces the NVIDIA-Triton-based rejection_sample with kernels and
-    vectorised PyTorch ops that run correctly on Ascend.
-
-    Returns: (output_token_ids, num_rejected_tokens, last_token_ids)
-    """
-    # ---- Backend selection via env var (NOT Triton availability) ----------
-    if not _reject_sample_use_triton():
-        return _rejection_sample_torch(
-            target_logits,
-            draft_token_ids,
-            bonus_token_ids,
-            sampling_inputs,
-            draft_probs=draft_probs,
-        )
+    """Run rejection sampling with Ascend Triton kernels."""
     if not _TRITON_AVAILABLE:
-        raise RuntimeError(
-            f'{_USE_TRITON_ENV} selects the Triton rejection-sampling backend, '
-            'but Triton (or the Ascend CANN get_element extension) is unavailable. '
-            f'Set {_USE_TRITON_ENV}=0 to use the PyTorch backend.'
-        )
+        raise RuntimeError('Ascend Triton rejection sampling requires Triton with the CANN get_element extension.')
 
     batch_size, num_spec_tokens, vocab_size = target_logits.shape
     device = target_logits.device
