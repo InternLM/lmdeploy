@@ -156,16 +156,17 @@ class AscendTransferBackend(TransferBackend):
         # Fail fast if torch_npu is unavailable: this backend is only built on
         # Ascend, where torch_npu is a required dependency.
         import torch_npu  # noqa: F401  registers torch.npu
-        # Startup gate: without fabric memory a multi-worker deployment can
-        # place objects in a peer's segment and every such load fails, so
-        # refuse to start instead of serving silently-broken KV loads.
+        # A3 uses HIXL fabric memory (ASCEND_ENABLE_USE_FABRIC_MEM=1).
+        # A2/910B uses the Ascend direct/RoCE path (HCCL_INTRA_ROCE_ENABLE=1)
+        # with an external TransferEngine and buffer registration instead.
         fabric = os.getenv(ASCEND_FABRIC_MEM_ENV, '0')
         if fabric != '1':
-            raise RuntimeError(
-                f'{ASCEND_FABRIC_MEM_ENV}=1 is required for the Ascend Mooncake Store connector '
-                f'(got {fabric!r}): cross-process KV transfers need HIXL fabric memory.')
+            logger.warning(
+                f'{ASCEND_FABRIC_MEM_ENV}={fabric!r}: using the Ascend direct '
+                '(non-fabric/RoCE) Mooncake path. Set ASCEND_ENABLE_USE_FABRIC_MEM=1 '
+                'only on A3 (HIXL fabric memory).')
         self._transfer_engine: Any | None = None
-        self.use_fabric_mem = True
+        self.use_fabric_mem = (fabric == '1')
         self._store_device: int | None = None
 
     def _get_transfer_engine(self, local_hostname: str, device_name: str) -> Any:
