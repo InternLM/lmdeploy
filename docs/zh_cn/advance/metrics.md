@@ -49,8 +49,9 @@ sum by (model_name) (rate(lmdeploy:external_prefix_cache_queries_total[5m]))
 ## 请求时延
 
 使用 `lmdeploy:request_tpot_seconds` 查看已完成请求的平均每个输出 Token 耗时（TPOT）分布。
-每个请求贡献一个样本，取引擎首末 Token 的时间差，除以输出 Token 数减一。空的结束消息不延长计时。
-以下两个表达式分别计算请求等权均值和 Token 加权均值。PD 分离部署时均选择 Decode 实例。
+每个生成至少两个 Token 且计时有效的已完成请求贡献一个样本，取首末非空输出的时间差，除以输出 Token 数减一。
+空的结束消息不延长计时。引擎统计可能包含 API 用量中省略的停止 Token。
+以下两个表达式分别按请求等权和按首个 Token 之后的 Token 数加权。PD 分离部署时，所有 TPOT 查询都应通过采集标签限定到 Decode 实例。
 
 ```promql
 sum by (model_name) (rate(lmdeploy:request_tpot_seconds_sum[5m]))
@@ -64,8 +65,25 @@ sum by (model_name) (rate(lmdeploy:request_tpot_decode_seconds_total[5m]))
 sum by (model_name) (rate(lmdeploy:request_tpot_tokens_total[5m]))
 ```
 
+第一个查询与 `vllm bench serve` 的 TPOT 均值和分位数一样，排除短请求。该基准在计算 goodput 时将短请求的 TPOT 视为零。
+要对齐 vLLM V1 服务端均值对短请求的处理，可以将输出零个或一个 Token 的请求按零秒计入，只增加分母。
+这只调整均值，直方图分位数仍然排除短请求。以下表达式的三项应使用相同的实例筛选条件。
+
+```promql
+sum by (model_name) (rate(lmdeploy:request_tpot_seconds_sum[5m]))
+/
+(
+  sum by (model_name) (rate(lmdeploy:request_tpot_seconds_count[5m]))
+  +
+  sum by (model_name) (rate(lmdeploy:request_tpot_skipped_total{reason="too_short"}[5m]))
+)
+```
+
+- PyTorch 的 Decode 从首个 Token 计到末个 Token，Inference 从首次调度计到末个 Token。单 Token 请求的 Decode 耗时为零。仅评分时，Prefill 计到引擎完成时间，缺失时使用 API 完成时间。
+- 首批合并了多个 Token 且缺少有效的首 Token 时间时，跳过 Prefill、Decode 和 TPOT。若末 Token 和首次调度时间有效，仍可统计 Inference。
+- PyTorch 使用墙钟时间。TurboMind 在 Python 读取输出时打点，测得的间隔可能包含交付延迟。
 - `lmdeploy:request_tpot_skipped_total` 按原因统计输出过短、时间边界缺失或时间戳异常的请求。
-- `lmdeploy:iter_token_latency` 统计引擎相邻非空输出的时间间隔。`lmdeploy:time_per_output_token_seconds` 将该间隔除以本次输出的新增 Token 数。投机解码一次可能输出多个 Token。
+- `lmdeploy:iter_token_latency` 统计 API 观察到的相邻非空输出的时间间隔。`lmdeploy:time_per_output_token_seconds` 将该间隔除以本次输出的新增 Token 数。一次输出可能包含多个投机解码 Token，也可能合并了多次迭代。
 - Worker TTFT 从获取请求句柄并下发任务开始，到 API 进程收到首个非空输出结束。Worker E2E 从同一起点计时到最终响应。客户端观测值还受到路由和网络传输影响。
 - Decode 在 KV 就绪后用本地时钟记录导入的首个 Token。导入请求跳过本地排队、预填充和推理时延直方图，这些阶段请查看 Prefill 实例。
 - `lmdeploy:request_timing_invalid_total` 记录各阶段剔除的异常样本。排队时延新增了 300 毫秒以下的分桶，滚动升级期间请分开计算不同分桶版本的分位数。
