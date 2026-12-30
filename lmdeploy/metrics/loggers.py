@@ -181,6 +181,35 @@ class PrometheusStatLogger(StatLoggerBase):
         #
         # Scheduler stats
         #
+        self.requests_started = prometheus_client.Counter(
+            'lmdeploy:requests_started_total', 'Generation attempts including preprocessing failures.',
+            labelnames).labels(*labelvalues)
+        finished = prometheus_client.Counter(
+            'lmdeploy:requests_finished_total', 'Generation attempts by terminal outcome.',
+            labelnames + ['outcome'])
+        self.requests_finished = {key: finished.labels(*labelvalues, key)
+                                  for key in ('success', 'cancel', 'abort', 'error')}
+        self.handle_waiters = prometheus_client.Gauge(
+            'lmdeploy:api_handle_waiters', 'Pending ordinary API handle acquisitions.',
+            labelnames).labels(*labelvalues)
+        self.oldest_handle = prometheus_client.Gauge(
+            'lmdeploy:api_handle_oldest_wait_seconds', 'Age of the oldest pending API handle acquisition.',
+            labelnames).labels(*labelvalues)
+        self.handle_time = prometheus_client.Histogram(
+            'lmdeploy:api_handle_wait_seconds', 'Successful ordinary API handle acquisition time.',
+            labelnames, buckets=(.0001, .0005, .001, .002, .005, .01, .02, .05, .1, .2, .5, 1, 2, 5, 10, 30,
+                                 60, 120, 300, 600, 1800)).labels(*labelvalues)
+        self.pd_handle_rejections = prometheus_client.Counter(
+            'lmdeploy:pd_handle_rejections_total', 'PD requests rejected before admission due to handle limit.',
+            labelnames).labels(*labelvalues)
+        self.metrics_queue_depth = prometheus_client.Gauge(
+            'lmdeploy:metrics_queue_depth', 'Pending output batches for telemetry.',
+            labelnames).labels(*labelvalues)
+        failures = prometheus_client.Counter(
+            'lmdeploy:metrics_update_failures_total', 'Failed metrics updates.', labelnames + ['stage'])
+        self.metrics_failures = {stage: failures.labels(*labelvalues, stage) for stage in ('schedule', 'output')}
+        self.serving = prometheus_client.Gauge(
+            'lmdeploy:serving', 'Worker is neither sleeping nor draining.', labelnames).labels(*labelvalues)
         self.gauge_scheduler_last_update = prometheus_client.Gauge(
             name='lmdeploy:scheduler_last_update_timestamp_seconds',
             documentation='Unix timestamp of the last scheduler metrics update; zero until the first update.',
