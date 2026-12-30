@@ -261,3 +261,122 @@ def test_av_keeps_proposal_denominator_on_trimmed_and_anchor_only_steps():
     for pos, count in enumerate([1, 1, 0, 0, 0, 0, 0]):
         assert _get_sample_value('lmdeploy:spec_decode_num_draft_tokens_per_pos_total',
                                  labels | {'position': str(pos)}) == count
+
+
+def _record_output(logger, request, timestamp, tokens, received, *, finish=False, first=0.0):
+    status = ResponseType.FINISH if finish else ResponseType.SUCCESS
+    metrics = RequestMetrics(token_timestamp=timestamp, first_token_timestamp=first)
+    output = EngineOutput(status, list(range(tokens)), req_metrics=metrics)
+    iteration = IterationStats()
+    iteration.iteration_timestamp = received
+    iteration.update_from_output(output, request)
+    logger.record_iteration(iteration)
+    if finish:
+        logger.record_finish(request)
+    return iteration
+
+
+def test_mtp_latency_weighting_and_delivery_delay():
+    logger = PrometheusStatLogger('test-model', max_model_len=64, dp_rank=0)
+    labels = {'model_name': 'test-model', 'engine': '0'}
+
+    def sample(name):
+        return _get_sample_value('lmdeploy:' + name, labels)
+
+    # Two 40 ms iterations emit one and six tokens. Delivery delays vary.
+    req = RequestStats(arrival_time=9)
+    first = _record_output(logger, req, 10, 1, 10.005)
+    assert first.ttft == pytest.approx(1.005)
+    assert first.itl is None and first.tpot is None
+    _record_output(logger, req, 10.040, 1, 10.052)
+    _record_output(logger, req, 10.080, 6, 10.085)
+    assert sample('request_tpot_seconds_count') == 0
+    # Empty terminal notifications must not move the last token boundary.
+    _record_output(logger, req, 10.090, 0, 10.150, finish=True)
+    assert sample('iter_token_latency_count') == 2
+    assert sample('iter_token_latency_sum') == pytest.approx(.080)
+    assert sample('time_per_output_token_seconds_count') == 2
+    assert sample('time_per_output_token_seconds_sum') == pytest.approx(.040 + .040 / 6)
+    assert sample('request_tpot_seconds_count') == 1
+    assert sample('request_tpot_seconds_sum') == pytest.approx(.080 / 7)
+    assert req.e2e_latency == pytest.approx(1.150)
+
+    # A short second request makes the request and token means differ.
+    req = RequestStats(arrival_time=19)
+    _record_output(logger, req, 20, 1, 20.005)
+    _record_output(logger, req, 20.020, 1, 20.060, finish=True)
+    assert sample('request_tpot_seconds_count') == 2
+    assert sample('request_tpot_seconds_sum') == pytest.approx(.080 / 7 + .020)
+    assert sample('request_tpot_decode_seconds_total') == pytest.approx(.100)
+    assert sample('request_tpot_tokens_total') == 8
+
+
+def test_request_tpot_coalesced_output_and_unmeasurable_requests():
+    logger = PrometheusStatLogger('test-model', max_model_len=64, dp_rank=0)
+    labels = {'model_name': 'test-model', 'engine': '0'}
+    for tokens in (0, 1, 4):
+        _record_output(logger, RequestStats(arrival_time=1), 2, tokens, 3, finish=True)
+    for timestamp in (0., float('nan'), float('inf'), 1.5):
+        req = RequestStats(arrival_time=1)
+        _record_output(logger, req, 2, 1, 2.1)
+        last = _record_output(logger, req, timestamp, 2, 3, finish=True)
+        assert last.itl is None and last.tpot is None
+    assert _get_sample_value('lmdeploy:request_tpot_seconds_count', labels) == 0
+    _record_output(logger, RequestStats(arrival_time=1), 2.030, 4, 3, finish=True, first=2)
+    assert _get_sample_value('lmdeploy:request_tpot_seconds_count', labels) == 1
+    assert _get_sample_value('lmdeploy:request_tpot_seconds_sum', labels) == pytest.approx(.010)
+    assert _get_sample_value('lmdeploy:request_tpot_decode_seconds_total', labels) == pytest.approx(.030)
+    assert _get_sample_value('lmdeploy:request_tpot_tokens_total', labels) == 3
+
+
+@pytest.mark.parametrize('pd_import', [False, True])
+def test_missing_schedule_does_not_poison_latency(pd_import):
+    logger = PrometheusStatLogger('test-model', max_model_len=64)
+    req = RequestStats(arrival_time=100, prompt_tokens=8)
+    req.pd_import = pd_import
+    req.queued_time = 100.1
+    _record_output(logger, req, 101.1, 3, 102, finish=True, first=101)
+    for phase in ('queue', 'prefill', 'inference'):
+        assert _get_sample_value(f'lmdeploy:request_{phase}_time_seconds_count', {}) == 0
+    assert _get_sample_value('lmdeploy:e2e_request_latency_seconds_sum', {}) == 2
+    assert _get_sample_value('lmdeploy:request_decode_time_seconds_sum', {}) == 1
+    assert _get_sample_value('lmdeploy:request_tpot_seconds_sum', {}) == pytest.approx(.05)
+    assert _get_sample_value('lmdeploy:request_prompt_tokens_sum', {}) == 8
+    invalid = prometheus_client.REGISTRY.get_sample_value('lmdeploy:request_timing_invalid_total', dict(
+        model_name='test-model', engine='0', phase='queue', reason='missing'))
+    assert invalid == (0 if pd_import else 1)
+
+
+def test_phase_validation_and_short_queue_buckets():
+    logger = PrometheusStatLogger('test-model', max_model_len=64)
+    for scheduled in (1.002, .1, float('nan')):
+        req = RequestStats(arrival_time=.5)
+        req.queued_time, req.scheduled_time = 1, scheduled
+        _record_output(logger, req, 2, 1, 2.1, finish=True)
+    assert _get_sample_value('lmdeploy:request_queue_time_seconds_count', {}) == 1
+    assert _get_sample_value('lmdeploy:request_queue_time_seconds_bucket', {'le': '0.005'}) == 1
+    assert _get_sample_value('lmdeploy:request_tpot_skipped_total', {'reason': 'too_short'}) == 3
+    assert _get_sample_value('lmdeploy:e2e_request_latency_seconds_count', {}) == 3
+
+
+def test_first_queue_interval_survives_preemption():
+    from lmdeploy.messages import EngineEvent, EventType
+
+    req = RequestStats(arrival_time=1)
+    for start in (2, 5):
+        req.update_from_events([EngineEvent(EventType.QUEUED, start), EngineEvent(EventType.SCHEDULED, start + .5)])
+    assert (req.queued_time, req.scheduled_time) == (2, 2.5)
+
+
+def test_bad_first_timestamp_does_not_substitute_delivery_time():
+    logger = PrometheusStatLogger('test-model', max_model_len=64)
+    req = RequestStats(arrival_time=1)
+    req.queued_time, req.scheduled_time = 1.1, 1.2
+    _record_output(logger, req, float('nan'), 1, 2)
+    _record_output(logger, req, 2.1, 2, 2.2)
+    _record_output(logger, req, 2.2, 0, 2.3, finish=True)
+    assert _get_sample_value('lmdeploy:request_tpot_skipped_total', {'reason': 'invalid_time'}) == 1
+    assert _get_sample_value('lmdeploy:request_prefill_time_seconds_count', {}) == 0
+    assert _get_sample_value('lmdeploy:request_decode_time_seconds_count', {}) == 0
+    assert _get_sample_value('lmdeploy:request_prompt_tokens_count', {}) == 1
+    assert _get_sample_value('lmdeploy:e2e_request_latency_seconds_count', {}) == 1
