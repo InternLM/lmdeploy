@@ -876,7 +876,7 @@ class ModelConfig:
             replayssm_buffer_len=replayssm_buffer_len,
             device_type=device_type,
         )
-        fp32_lm_head = bool(model_config.fp32_lm_head)
+        fp32_lm_head = bool(getattr(model_config, 'fp32_lm_head', False))
         if hf_overrides is not None:
             logger.warning(f'Overriding HF config with {hf_overrides}')
             fp32_lm_head = bool(hf_overrides.get('fp32_lm_head', fp32_lm_head))
