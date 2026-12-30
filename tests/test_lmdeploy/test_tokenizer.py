@@ -63,3 +63,36 @@ def test_glm4_special_token():
 def test_check_transformers_version(model_path):
     tokenizer = HuggingFaceTokenizer(model_path, trust_remote_code=True)
     assert tokenizer is not None
+
+
+def _byte_level_tokenizer():
+    import json
+
+    from tokenizers import Tokenizer as BackendTokenizer
+    from tokenizers import decoders, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    vocab = {c: i for i, c in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}
+    backend = BackendTokenizer(models.BPE(vocab, []))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.decoder = decoders.ByteLevel()
+    data = json.loads(backend.to_str())
+    data['decoder'].update(add_prefix_space=False, trim_offsets=False, use_regex=False)
+    tokenizer = object.__new__(HuggingFaceTokenizer)
+    tokenizer.model = PreTrainedTokenizerFast(tokenizer_object=BackendTokenizer.from_str(json.dumps(data)),
+                                              clean_up_tokenization_spaces=False)
+    return tokenizer
+
+
+@pytest.mark.parametrize('interval', [1, 2, 4, 100])
+def test_detokenize_final_releases_text_before_unfinished_utf8(interval):
+    tokenizer = _byte_level_tokenizer()
+    # Generation stops one byte into the last 3-byte character, e.g. at max_tokens.
+    ids = tokenizer.encode('Answer: 你好世界', add_bos=False, add_special_tokens=False)[:-2]
+    state = DetokenizeState()
+    output = ''
+    for i in range(0, len(ids), interval):
+        decoded, state = tokenizer.detokenize_incrementally(ids[:i + interval], state,
+                                                            final=i + interval >= len(ids))
+        output += decoded
+    assert output == 'Answer: 你好世'

@@ -361,3 +361,73 @@ def test_native_stop_trims_routed_experts_to_visible_tokens(terminal, include_st
     actual = stored[last.routed_experts] if use_ref else last.routed_experts
     assert actual == backend_routes[:expected_rows]
     assert trimmed == ([('batch-key', expected_rows)] if use_ref and stop and not include_stop else [])
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('split, terminal', [
+    (None, []),  # The whole output arrives in the finishing batch.
+    (4, []),  # Only the last few IDs arrive with the finishing batch.
+    (None, None),  # TurboMind style: an empty finishing batch follows the last IDs.
+    (None, [99]),  # The batch ends in an engine stop token.
+])
+def test_final_batch_releases_text_before_unfinished_utf8(stream, split, terminal):
+    import json
+
+    from tokenizers import Tokenizer as BackendTokenizer
+    from tokenizers import decoders, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    from lmdeploy.tokenizer import HuggingFaceTokenizer
+
+    vocab = {c: i for i, c in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}
+    backend = BackendTokenizer(models.BPE(vocab, []))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.decoder = decoders.ByteLevel()
+    data = json.loads(backend.to_str())
+    data['decoder'].update(add_prefix_space=False, trim_offsets=False, use_regex=False)
+    tokenizer = object.__new__(HuggingFaceTokenizer)
+    tokenizer.model = PreTrainedTokenizerFast(tokenizer_object=BackendTokenizer.from_str(json.dumps(data)),
+                                              clean_up_tokenization_spaces=False)
+    # max_tokens cuts the output one byte into the last 3-byte character.
+    ids = tokenizer.encode('Answer: 你好世界', add_bos=False, add_special_tokens=False)[:-2]
+    batches = [ids[:split], ids[split:]] if split else [ids]
+
+    @asynccontextmanager
+    async def request_handle():
+        yield object()
+
+    @asynccontextmanager
+    async def safe_run(*args, **kwargs):
+        async def generate():
+            for i, batch in enumerate(batches):
+                last = i == len(batches) - 1 and terminal is not None
+                yield EngineOutput(ResponseType.FINISH if last else ResponseType.SUCCESS, batch + (terminal or []))
+            if terminal is None:
+                yield EngineOutput(ResponseType.FINISH, [])
+        yield generate()
+
+    session = SimpleNamespace(session_id=0, epoch=None, request_handle=request_handle)
+    engine = AsyncEngine.__new__(AsyncEngine)
+    engine.session_mgr = SimpleNamespace(remove=lambda session: None)
+    engine.tokenizer = tokenizer
+    engine.num_spec_token = 0
+    engine.safe_run = safe_run
+    engine.request_logger = SimpleNamespace(log_response=lambda *args: None)
+    config = GenerationConfig(max_new_tokens=len(ids), stop_token_ids=[99])
+    preprocessed = PreprocessedRequest(session=session, inputs={'input_ids': [0]}, input_token_len=1,
+                                       gen_config=config, adapter_name=None)
+    runner = ChatRunner(request=ChatCompletionRequest(model='fake', messages=[], stream=stream),
+                        response_parser=Parser(), gen_config=config, session=session,
+                        result_generator=engine.generate(preprocessed), session_manager=engine.session_mgr)
+
+    async def run():
+        if stream:
+            chunks = [chunk async for chunk in runner.stream()]
+            return chunks[-1], ''.join(chunk.delta_message.content or '' for chunk in chunks)
+        result = await runner.collect()
+        return result, result.text
+
+    result, text = asyncio.run(run())
+    # Only the unfinished bytes of the cut character are dropped.
+    assert text == 'Answer: 你好世'
+    assert result.finish_reason == ('stop' if terminal else 'length')

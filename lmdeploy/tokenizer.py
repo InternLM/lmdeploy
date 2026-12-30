@@ -303,7 +303,8 @@ class HuggingFaceTokenizer:
                                  all_input_ids: Sequence[int],
                                  state: DetokenizeState,
                                  skip_special_tokens: bool = True,
-                                 spaces_between_special_tokens: bool = True):
+                                 spaces_between_special_tokens: bool = True,
+                                 final: bool = False):
         """Incrementally detokenize the input indexes.
 
         Args:
@@ -315,6 +316,8 @@ class HuggingFaceTokenizer:
                 in the decoding. Default to be True.
             spaces_between_special_tokens: Whether or not to add spaces
                 between special tokens. Default to be True.
+            final: No more ids will follow. Release text held back for a
+                possibly unfinished UTF-8 sequence. Default to be False.
 
         Returns:
             tuple[str, DetokenizeState]: decoding output string of the current
@@ -365,6 +368,11 @@ class HuggingFaceTokenizer:
             # Release complete characters while leaving the undecided bytes for the next step.
             delta = new_text[start:-withheld]
             emitted += len(delta)
+        elif withheld and final and len(new_text) > len(prefix_text):
+            # Nothing can complete the tail now: release the held-back text, dropping only the undecodable bytes.
+            delta = new_text[start:].rstrip('\ufffd')
+            prefix_offset = read_offset
+            read_offset = len(output_tokens)
         elif not withheld and len(new_text) > len(prefix_text):
             delta = new_text[start:]
             prefix_offset = read_offset
@@ -441,7 +449,8 @@ class GptOssTokenizer(HuggingFaceTokenizer):
                                  all_input_ids: Sequence[int],
                                  state: DetokenizeState,
                                  skip_special_tokens: bool = True,
-                                 spaces_between_special_tokens: bool = True):
+                                 spaces_between_special_tokens: bool = True,
+                                 final: bool = False):
         if not hasattr(state, 'stream'):
             state.stream = self.parser()
 
@@ -567,7 +576,8 @@ class Tokenizer:
                                  all_input_ids: Sequence[int],
                                  state: DetokenizeState,
                                  skip_special_tokens: bool = True,
-                                 spaces_between_special_tokens: bool = True):
+                                 spaces_between_special_tokens: bool = True,
+                                 final: bool = False):
         """Incrementally detokenize the input indexes.
 
         Args:
@@ -579,6 +589,8 @@ class Tokenizer:
                 in the decoding. Default to be True.
             spaces_between_special_tokens: Whether or not to add spaces
                 between special tokens. Default to be True.
+            final: No more ids will follow. Release text held back for a
+                possibly unfinished UTF-8 sequence. Default to be False.
 
         Returns:
             tuple[str, DetokenizeState]: decoding output string of the current
@@ -587,7 +599,8 @@ class Tokenizer:
         return self.model.detokenize_incrementally(all_input_ids,
                                                    state=state,
                                                    skip_special_tokens=skip_special_tokens,
-                                                   spaces_between_special_tokens=spaces_between_special_tokens)
+                                                   spaces_between_special_tokens=spaces_between_special_tokens,
+                                                   final=final)
 
     def __call__(self, s: str | Sequence[str]):
         """Tokenize prompts.
