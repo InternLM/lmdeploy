@@ -267,3 +267,19 @@ python3 benchmark/profile_restful_api.py --backend lmdeploy --num-prompts 5000 -
 ```
 
 After refreshing, you should be able to see data on the dashboard.
+
+## Request outcomes and API queueing
+
+`lmdeploy:requests_started_total` counts generation attempts, including preprocessing failures.
+`lmdeploy:requests_finished_total` has one terminal `outcome` per attempt. The values are `success`,
+`error`, `abort` (engine cancellation or a stale session) and `cancel` (caller cancellation).
+Closing a stream after its final response keeps the original outcome. In split deployments,
+count completions on Decode for output throughput and inspect Prefill failures separately.
+
+- `lmdeploy:api_handle_waiters` and `lmdeploy:api_handle_oldest_wait_seconds` show pending handle acquisitions.
+  `lmdeploy:api_handle_wait_seconds` measures successful acquisitions before engine queueing.
+  PD receive handles bypass this queue. Their admission limit is tracked by `lmdeploy:pd_handle_rejections_total`.
+- `lmdeploy:serving` is zero during sleep or drain. An awake worker can still stall.
+  Check `lmdeploy:scheduler_last_update_timestamp_seconds` alongside the scrape target's `up` value.
+- `lmdeploy:metrics_update_failures_total` separates scheduler polling failures from output processing failures.
+  `lmdeploy:metrics_queue_depth` samples the pending output batches at the scheduler poll.
