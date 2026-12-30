@@ -218,6 +218,12 @@ class Qwen3_5MTPModel(nn.Module, CudaGraphMixin):
             # TODO support later
             self.enable_return_routed_experts = False
 
+    def weight_coverage_exclusions(self):
+        quant = self.ctx_mgr.build_ctx.quant_config
+        if type(self) is not Qwen3_5MTPModel or (quant is not None and quant.quant_method is not None):
+            return None
+        return ()
+
     def forward(
         self,
         input_ids: torch.Tensor,
