@@ -181,7 +181,7 @@
     {
       "id": 2,
       "type": "stat",
-      "title": "Worker Completion RPS",
+      "title": "Worker RPS",
       "description": "Engine FINISH events per second on Decode or Hybrid. API delivery can still fail afterwards.",
       "datasource": {
         "type": "prometheus",

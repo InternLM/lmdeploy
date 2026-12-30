@@ -235,7 +235,7 @@ scrape_configs:
 
 - Choose a deployment and model. **DP Instance** filters every panel by scrape address. Select both roles
   for split inference. TTFT and prompt throughput use input workers. TPOT and output throughput use output workers.
-  Worker E2E excludes routing and time on other workers. **Worker Completion RPS** counts engine FINISH events.
+  Worker E2E excludes routing and time on other workers. **Worker RPS** counts engine FINISH events.
 - **Ranking Pool** narrows the top and bottom lists. Click a bar to open the selected instance's history.
   Unreachable targets and scheduler snapshots older than 45 seconds are excluded from rankings.
 - **KV Cache Usage** uses total used blocks divided by total capacity for each role. During upgrades, if any

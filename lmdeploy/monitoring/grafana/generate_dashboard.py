@@ -382,7 +382,7 @@ def overview(d):
     d.row(1, '01   Service Overview')
     # Both versions expose FINISH, even during a rolling upgrade.
     completed = rate('request_success_total', OUTPUT, 'finished_reason="ResponseType.FINISH"')
-    d.stat(2, 'Worker Completion RPS', completed, 'reqps',
+    d.stat(2, 'Worker RPS', completed, 'reqps',
            desc='Engine FINISH events per second on Decode or Hybrid. API delivery can still fail afterwards.')
     d.stat(3, 'TTFT (P99)', quantile(TTFT, INPUT, 99), 's', desc='Worker time to first token on input workers.')
     d.stat(4, 'TPOT (P99)', quantile(TPOT, OUTPUT, 99), 's',
