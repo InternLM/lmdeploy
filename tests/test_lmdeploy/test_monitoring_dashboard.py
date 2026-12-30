@@ -121,3 +121,21 @@ def test_promql_replay(tmp_path, size):
     test = dict(interval='1m', input_series=inputs, promql_expr_test=checks)
     path.write_text(yaml.safe_dump(dict(fuzzy_compare=True, tests=[test])))
     subprocess.run([PROMTOOL, 'test', 'rules', path], check=True)
+
+
+@pytest.mark.skipif(not PROMTOOL, reason='promtool is optional')
+def test_conditional_hit_rate_after_cold_start_and_reset(tmp_path):
+    labels = '{pd_group="split",pd_role="prefill",instance="host:0",model_name="model"}'
+    expr = render(PANELS[22]['targets'][2]['expr'])
+    cases = []
+    # A cold numerator and a warm denominator have different rate() extrapolation factors.
+    # After a restart, both counters must include the work performed before the reset.
+    for queries, hits, expected in [('1000 1100 1200 1300 1400', '0 50 100 150 200', .5),
+                                    ('1000 1100 1200 100 200', '400 450 500 50 100', .5)]:
+        inputs = [dict(series='lmdeploy:external_prefix_cache_queries_total' + labels, values=queries),
+                  dict(series='lmdeploy:external_prefix_cache_hits_total' + labels, values=hits)]
+        check = dict(expr=expr, eval_time='4m30s', exp_samples=[dict(labels='{}', value=expected)])
+        cases.append(dict(interval='1m', input_series=inputs, promql_expr_test=[check]))
+    path = tmp_path / 'cache.yml'
+    path.write_text(yaml.safe_dump(dict(tests=cases)))
+    subprocess.run([PROMTOOL, 'test', 'rules', path], check=True)

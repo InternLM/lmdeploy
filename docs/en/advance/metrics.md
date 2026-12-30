@@ -211,6 +211,9 @@ scrape_configs:
 - **Rate Window** controls rolling rates, means and percentiles. The length heatmaps show estimated counts
   per bucket. Missing samples leave gaps. Decode receive ratios require split inference and MTP needs speculative
   decoding. Metrics unavailable on older workers also leave gaps.
+- Means and token ratios use observed increments within the window. Counters that restart use
+  `increase()` for that window. Per-second rates use Prometheus extrapolation, so dividing two displayed
+  rates can give a different result on a cold start or after a missed scrape.
 - Edit `lmdeploy/monitoring/grafana/generate_dashboard.py` and run it with Python to regenerate the provisioned JSON.
 
 ## Troubleshooting
