@@ -108,3 +108,16 @@ def requires_cuda_peer_visibility(dist_config, moe_backend: str, model_config: A
         if size > 1 and policy is not None and any(policy):
             return True
     return False
+
+
+def requires_ep_device_binding(dist_config, moe_backend: str, model_config: Any = None) -> bool:
+    """Return whether ``ep_gpu_group`` must bind to the current CUDA device."""
+    if int(getattr(dist_config, 'ep', 1) or 1) <= 1:
+        return False
+    if moe_backend == 'deepgemm_mega_moe':
+        return True
+    if model_config is None and not _is_deepseek_v41_config(dist_config, None):
+        v41_moe = str(os.environ.get('LMDEPLOY_V41_MOE_BACKEND', envs.v41_moe_backend)).strip().lower()
+        return (v41_moe in ('mega_moe', 'deepgemm_mega_moe')
+                and not getattr(dist_config, 'enable_deterministic', False))
+    return requires_cuda_peer_visibility(dist_config, moe_backend, model_config=model_config)

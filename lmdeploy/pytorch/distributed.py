@@ -287,9 +287,13 @@ class DistContext:
         ranks = range(world_size)
         ep_gpu_groups = []
         # Keep the original signature for older torch versions and other backends.
-        group_kwargs = {'device_id': device_id} if device_id is not None else {}
         for start in range(0, world_size, ep):
             ep_ranks = ranks[start:start + ep]
+            group_kwargs = (
+                {'device_id': device_id}
+                if (device_id is not None and context.rank in ep_ranks)
+                else {}
+            )
             group = dist.new_group(ranks=ep_ranks, timeout=timeout, backend=ccl_backend, **group_kwargs)
             ep_gpu_groups.append(group)
         ep_gpu_group = ep_gpu_groups[ep_group_id]

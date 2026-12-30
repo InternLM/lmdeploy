@@ -610,6 +610,7 @@ class BaseModelAgent:
         # disaggregated weight-update process groups, keyed by group_name
         self._pending_weight_group: str | None = None
         self._pending_weight_group_mutated = False
+        self._pending_weight_group_pre_commit = False
         self._model_update_group: dict[str, dist.ProcessGroup] = {}
 
         # microbatch
@@ -2464,6 +2465,7 @@ class BaseModelAgent:
         self._pending_offloaded_restore = False
         self._pending_weight_group = None
         self._pending_weight_group_mutated = False
+        self._pending_weight_group_pre_commit = False
         self._weight_update_mutated = False
 
     def has_dirty_weight_update(self) -> bool:
@@ -2518,7 +2520,10 @@ class BaseModelAgent:
     def _load_updated_weight_bucket(self, weights: list[tuple[str, torch.Tensor]], op_name: str):
         """Load one externally supplied bucket into the target and draft
         models."""
-        self._begin_rl_store_weight_update()
+        if weights:
+            self._begin_rl_store_weight_update()
+        else:
+            self._check_rl_store_weights_update()
         model = self.patched_model.get_model() if self.patched_model is not None else None
         spec_model = self.spec_agent.get_model()
         main_weights, draft_weights = self._split_updated_weights(weights)
@@ -2738,6 +2743,7 @@ class BaseModelAgent:
         abort_on_error: bool = True,
         from_ipc: bool = False,
         from_update_params: bool = False,
+        require_writes: bool = False,
     ):
         """Vote load readiness, finalize module weights uniformly, refresh
         graphs, and commit."""
@@ -2799,6 +2805,10 @@ class BaseModelAgent:
             )
             if dirty_error is not None:
                 raise RuntimeError(dirty_error)
+            if versioned and require_writes:
+                msg = ('Checkpoint-engine refresh wrote no weights'
+                       if from_ipc else 'Cannot commit a Store refresh without distributed weights')
+                raise ValueError(msg)
             if from_update_params and (callable(getattr(model, 'begin_weight_update', None))
                                        or hasattr(model, '_weights_materialized')):
                 self._validate_empty_weight_round(model)
@@ -2829,7 +2839,7 @@ class BaseModelAgent:
             if not versioned:
                 peer_error = self._gather_first_rank_error(local_error)
 
-        if versioned and from_update_params and empty_round and peer_error is None:
+        if versioned and empty_round and peer_error is None:
             peer_error = self._gather_first_rank_error(local_error)
             if peer_error is None:
                 self._rl_store_needs_commit = self._pre_update_rl_store_needs_commit
@@ -3055,6 +3065,7 @@ class BaseModelAgent:
                         fail_prefix='Checkpoint-engine weight update',
                         abort_on_error=False,
                         from_ipc=True,
+                        require_writes=True,
                     )
                 torch.cuda.empty_cache()
                 return True, 'Succeeded to update weights from checkpoint-engine IPC.'
@@ -3341,7 +3352,12 @@ class BaseModelAgent:
             prev_pending_group == group_name and getattr(self, '_pending_weight_group_mutated', True)
         )
         pending = getattr(self, '_rl_store_needs_commit', False)
-        self._pre_update_rl_store_needs_commit = pending
+        if prev_pending_group == group_name:
+            pre_round_commit = getattr(self, '_pending_weight_group_pre_commit', pending)
+        else:
+            pre_round_commit = pending
+            self._pending_weight_group_pre_commit = pending
+        self._pre_update_rl_store_needs_commit = pre_round_commit
         entered_model_update = False
         with self.all_context():
             try:
@@ -3371,7 +3387,7 @@ class BaseModelAgent:
                         raise ValueError('weight_version must be a non-empty string or None')
                     self._check_rl_store_weights_update()
                     if (request.finished and not weights and self._rl_store_versioning_enabled()
-                            and getattr(self, '_pending_weight_group', None) != group_name):
+                            and not self._weight_update_mutated):
                         raise ValueError('Cannot commit a Store refresh without distributed weights')
                     if (request.finished and not weights
                             and getattr(self, '_weight_update_dirty', False)
@@ -3396,6 +3412,7 @@ class BaseModelAgent:
                         local_error=local_error,
                         local_exc=local_exc,
                         abort_on_error=False,
+                        require_writes=True,
                     )
                 else:
                     self._vote_intermediate_bucket(local_error)
@@ -3413,6 +3430,7 @@ class BaseModelAgent:
                 if getattr(self, '_pending_weight_group', None) == group_name:
                     self._pending_weight_group = None
                     self._pending_weight_group_mutated = False
+                    self._pending_weight_group_pre_commit = False
                 if not self._weight_update_mutated:
                     self._rl_store_needs_commit = getattr(self, '_pre_update_rl_store_needs_commit', pending)
                     return WeightUpdateRejected(False, f'Failed to update parameter online: {e}')
@@ -3421,11 +3439,13 @@ class BaseModelAgent:
                 logger.exception(msg)
                 self._pending_weight_group = None
                 self._pending_weight_group_mutated = False
+                self._pending_weight_group_pre_commit = False
                 return False, msg
             finally:
                 if request.finished and getattr(self, '_pending_weight_group', None) == group_name:
                     self._pending_weight_group = None
                     self._pending_weight_group_mutated = False
+                    self._pending_weight_group_pre_commit = False
 
     def destroy_weights_update_group(self, request: DestroyWeightsUpdateGroupRequest):
         """Destroy a previously initialized weights-update process group."""
@@ -3435,15 +3455,19 @@ class BaseModelAgent:
             return False, f'group {group_name!r} not initialized'
         was_pending = getattr(self, '_pending_weight_group', None) == group_name
         was_mutated = was_pending and getattr(self, '_pending_weight_group_mutated', True)
+        pre_commit = getattr(self, '_pending_weight_group_pre_commit', None) if was_pending else None
         try:
             dist.destroy_process_group(pg)
             self._model_update_group.pop(group_name)
             if was_pending:
                 self._pending_weight_group = None
                 self._pending_weight_group_mutated = False
+                self._pending_weight_group_pre_commit = False
                 self._weight_update_mutated = was_mutated
                 self._abort_updated_models()
                 self._weight_update_mutated = False
+                if not was_mutated and pre_commit is not None:
+                    self._rl_store_needs_commit = pre_commit
             msg = f'Succeeded to destroy group {group_name!r}.'
             if was_pending and not was_mutated:
                 self._rl_store_needs_commit = getattr(self, '_pre_update_rl_store_needs_commit', False)
@@ -3453,6 +3477,7 @@ class BaseModelAgent:
             if was_pending:
                 self._pending_weight_group = None
                 self._pending_weight_group_mutated = False
+                self._pending_weight_group_pre_commit = False
                 if was_mutated:
                     self._weight_update_mutated = True
                     self._abort_updated_models()
@@ -3546,6 +3571,7 @@ class BaseModelAgent:
     def _rebuild_models_after_level2_sleep(self):
         """Rebuild models, cache bindings, and graph runners in that order."""
         previous = self.patched_model.get_model()
+        prev_invalidated = set(getattr(previous, '_online_engram_invalidated_layers', ()))
         retained = getattr(previous, 'retained_cpu_engram', None)
         stores = retained() if callable(retained) else {}
         self._engram_mutated_online = any(store._mutated_online for store in stores.values())
@@ -3568,6 +3594,8 @@ class BaseModelAgent:
             rebuilt_model = (
                 self.patched_model.get_model() if hasattr(self.patched_model, 'get_model') else self.patched_model
             )
+            if prev_invalidated and hasattr(rebuilt_model, '_online_engram_invalidated_layers'):
+                rebuilt_model._online_engram_invalidated_layers.update(prev_invalidated)
             engram_ready = bool(stores) and rebuilt_model.restore_cpu_engram(stores)
             load_ext = getattr(rebuilt_model, 'load_external_weights', None)
             if load_ext is not None and not engram_ready and _should_reload_engram_on_wakeup():
@@ -3667,6 +3695,8 @@ class BaseModelAgent:
         need_weight_restore = pending_repack or getattr(self, '_pending_offloaded_restore', False)
         if 'kv_cache' in tags and getattr(self, '_rl_store_needs_commit', False) and not pending_repack:
             raise RuntimeError('RL Store KV wakeup requires a successful full weight commit')
+        if 'kv_cache' in tags and not need_weight_restore and self.has_dirty_weight_update():
+            raise RuntimeError('Cannot resume inference with an unfinished or dirty weight update.')
 
         # The management API may already have consumed the weights tag on
         # receipt of the final bucket. Finish GPU transfer/repack before opening KV.
@@ -3693,6 +3723,8 @@ class BaseModelAgent:
         if 'kv_cache' in tags:
             if getattr(self, '_rl_store_needs_commit', False):
                 raise RuntimeError('RL Store KV wakeup requires a successful full weight commit')
+            if self.has_dirty_weight_update():
+                raise RuntimeError('Cannot resume inference with an unfinished or dirty weight update.')
             mega_moe = getattr(self.patched_model.get_model(), 'mega_moe', None)
             if mega_moe is not None:
                 mega_moe.restore_workspaces()
