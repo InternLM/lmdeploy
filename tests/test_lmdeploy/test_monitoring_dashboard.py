@@ -47,6 +47,17 @@ def test_provisioned_dashboard():
             assert panel['targets'][0]['format'] == 'heatmap'
 
 
+def test_request_tpot_is_separate_from_inter_output_latency():
+    for pid in (4, 12):
+        for target in PANELS[pid]['targets']:
+            assert 'lmdeploy:request_tpot_seconds_' in target['expr']
+    mean, weighted = PANELS[18]['targets']
+    assert 'lmdeploy:request_tpot_seconds_count' in mean['expr']
+    assert 'lmdeploy:request_tpot_decode_seconds_total' in weighted['expr']
+    assert 'lmdeploy:request_tpot_tokens_total' in weighted['expr']
+    assert all('lmdeploy:iter_token_latency_' in t['expr'] for t in PANELS[48]['targets'])
+
+
 def test_role_separation_and_trends():
     for ids, role in [([3, 5, 11, 14, 15, 22, 26, 41, 43], 'prefill|hybrid'),
                       ([2, 4, 6, 12, 13, 16, 18, 42, 44, 45, 46, 47], 'decode|hybrid'), ([25], 'decode')]:

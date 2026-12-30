@@ -312,7 +312,7 @@
       "id": 4,
       "type": "stat",
       "title": "TPOT (P99)",
-      "description": "Time per output token across completed requests.",
+      "description": "P99 across completed requests with at least two generated tokens and valid timing.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -809,8 +809,8 @@
     {
       "id": 12,
       "type": "timeseries",
-      "title": "Time per Output Token",
-      "description": "One sample per completed request. Divide first-to-last output time by output length minus one.",
+      "title": "Time per Output Token (TPOT)",
+      "description": "One sample per completed request with at least two generated tokens and valid timing. Divide the time from the first to the last token by the output length minus one.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1706,7 +1706,7 @@
       "id": 16,
       "type": "timeseries",
       "title": "Decode Time",
-      "description": "First output to completion on the output worker, including terminal delivery.",
+      "description": "First to last generated token on the output worker. Older workers include terminal delivery.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -2818,7 +2818,7 @@
       "id": 31,
       "type": "timeseries",
       "title": "Token Throughput",
-      "description": "Prompt tokens on input workers and generated tokens on output workers. Recomputed tokens show extra prefill work after eviction.",
+      "description": "Prompt tokens on input workers and generated tokens on output workers. Initial prefill includes repeated work up to the first accepted prefill output. Replay is a subset and excludes later Decode preemptions.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -2853,7 +2853,7 @@
         {
           "refId": "C",
           "expr": "sum(rate(lmdeploy:prefill_computed_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))",
-          "legendFormat": "Prefill compute",
+          "legendFormat": "Initial prefill",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -2866,7 +2866,7 @@
         {
           "refId": "D",
           "expr": "sum(rate(lmdeploy:prefill_recomputed_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))",
-          "legendFormat": "Recomputed",
+          "legendFormat": "Initial prefill replay",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -4316,8 +4316,8 @@
     {
       "id": 48,
       "type": "timeseries",
-      "title": "Time Between Outputs",
-      "description": "Time between nonempty engine outputs. Each output can contain multiple tokens.",
+      "title": "Inter-Token Latency (ITL)",
+      "description": "Time between successive nonempty outputs seen by the API. An output can contain multiple tokens or merged iterations.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"

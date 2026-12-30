@@ -344,7 +344,8 @@ def overview(d):
     success = aggregate(f'rate({completed}[$window]) or on ({GROUP_KEYS}) rate({legacy}[$window])')
     d.stat(2, 'Success RPS', success, 'reqps', desc='Completions per second on Decode or Hybrid workers.')
     d.stat(3, 'TTFT (P99)', quantile(TTFT, INPUT, 99), 's', desc='Worker time to first token on input workers.')
-    d.stat(4, 'TPOT (P99)', quantile(TPOT, OUTPUT, 99), 's', desc='Time per output token across completed requests.')
+    d.stat(4, 'TPOT (P99)', quantile(TPOT, OUTPUT, 99), 's',
+           desc='P99 across completed requests with at least two generated tokens and valid timing.')
     d.stat(5, 'Input TPS', rate('prompt_tokens_total', INPUT), TOKENS, desc='Prompt tokens including cached tokens.')
     d.stat(6, 'Output TPS', rate('generation_tokens_total', OUTPUT), TOKENS, desc='Generated tokens per second.')
     d.stat(7, 'Max KV Use', aggregate(healthy(selector(KV), ALL), op='max'), PERCENT,
@@ -356,8 +357,9 @@ def latency(d):
     d.row(10, '02   Request Latency')
     d.latency(11, 'Time to First Token', TTFT, INPUT,
               desc='Dispatch to the first nonempty output received by the API process. Excludes API handle wait.')
-    d.latency(12, 'Time per Output Token', TPOT, OUTPUT,
-              desc='One sample per completed request. Divide first-to-last output time by output length minus one.')
+    d.latency(12, 'Time per Output Token (TPOT)', TPOT, OUTPUT,
+              desc='One sample per completed request with at least two generated tokens and valid timing. '
+              'Divide the time from the first to the last token by the output length minus one.')
     d.latency(13, 'Worker E2E Latency', 'e2e_request_latency_seconds', OUTPUT,
               desc='Dispatch to final response on this worker. Separate Prefill work and router time are excluded.')
     d.latency(14, 'Request Queue Time', 'request_queue_time_seconds', INPUT,
@@ -365,7 +367,7 @@ def latency(d):
     d.latency(15, 'Prefill Time', 'request_prefill_time_seconds', INPUT,
               desc='First scheduling to the first generated token. Includes any preemptions during prefill.')
     d.latency(16, 'Decode Time', 'request_decode_time_seconds', OUTPUT,
-              desc='First output to completion on the output worker, including terminal delivery.')
+              desc='First to last generated token on the output worker. Older workers include terminal delivery.')
     d.latency(17, 'API Handle Wait', 'api_handle_wait_seconds', INPUT,
               desc='Time spent acquiring an API handle before engine dispatch. PD receives use separate handles.')
     weighted = ratio(observed_delta('request_tpot_decode_seconds_total', OUTPUT),
@@ -429,10 +431,12 @@ def load(d):
     d.row(30, '04   Throughput and Scheduling')
     d.panel(31, 'Token Throughput', [('Input', rate('prompt_tokens_total', INPUT)),
                                      ('Output', rate('generation_tokens_total', OUTPUT)),
-                                     ('Prefill compute', rate('prefill_computed_tokens_total', INPUT)),
-                                     ('Recomputed', rate('prefill_recomputed_tokens_total', INPUT))], TOKENS,
+                                     ('Initial prefill', rate('prefill_computed_tokens_total', INPUT)),
+                                     ('Initial prefill replay', rate('prefill_recomputed_tokens_total', INPUT))],
+            TOKENS,
             desc='Prompt tokens on input workers and generated tokens on output workers. '
-            'Recomputed tokens show extra prefill work after eviction.')
+            'Initial prefill includes repeated work up to the first accepted prefill output. '
+            'Replay is a subset and excludes later Decode preemptions.')
     d.panel(32, 'Completed Requests', [(ROLE, rate('request_generation_tokens_count', by='pd_role'))], 'reqps',
             desc='Worker completions per second. One split request can complete on both Prefill and Decode.')
     for pid, title, name in ((33, 'Running', 'num_requests_running'), (34, 'Waiting', 'num_requests_waiting')):
@@ -469,8 +473,9 @@ def profile(d):
     verified = observed_delta('spec_decode_num_draft_tokens_per_pos_total', OUTPUT, by='position')
     d.panel(47, 'MTP Acceptance by Position', [('Position {{position}}', ratio(by_pos, verified))], PERCENT,
             desc='Each position uses its own verified draft count. Unverified positions have no samples.')
-    d.latency(48, 'Time Between Outputs', 'iter_token_latency', OUTPUT,
-              desc='Time between nonempty engine outputs. Each output can contain multiple tokens.')
+    d.latency(48, 'Inter-Token Latency (ITL)', 'iter_token_latency', OUTPUT,
+              desc='Time between successive nonempty outputs seen by the API. '
+              'An output can contain multiple tokens or merged iterations.')
 
 
 def health(d):
