@@ -9,8 +9,8 @@ class CandidateProposal:
     """Worker-owned compact q, with token/position identity for stale-row
     checks.
 
-    Never sent back to the CPU scheduler. Every row operation must match the operation on draft IDs. Clones own storage
-    rather than aliasing graph scratch.
+    Only PD exports copy the compact distribution to the scheduler. Row operations must match the draft IDs. Clones own
+    storage rather than aliasing graph scratch.
     """
     candidate_ids: torch.Tensor
     candidate_probs: torch.Tensor

@@ -194,6 +194,7 @@ class PDCoordinator:
                                  mode=UpdateTokenMode.PREFILL, model_meta=handoff.model_meta)
             seq.sampling_param.random_seed = handoff.random_seed
             seq.remote_prefill_cached_tokens = handoff.prefill_cached_tokens
+            seq.pd_proposal = handoff.proposal
             seq.pd_decode_pending = True
             seq.migration_request = None
             seq.kv_token_limit = None
@@ -219,7 +220,7 @@ class PDCoordinator:
         del self.receives[receive.sequence.seq_id]
 
     def publish(self, seq, cache_schema, state_ids, *, attn_tp=1,
-                draft_token_ids=(), first_token_logprobs=None) -> PDHandoff:
+                draft_token_ids=(), first_token_logprobs=None, proposal=None) -> PDHandoff:
         """Pin the completed prompt cache and publish its decode handoff.
 
         Repeated calls for the same sequence return its existing handoff without acquiring additional holds. Compact
@@ -242,6 +243,7 @@ class PDCoordinator:
                             prefill_cached_tokens=seq.cached_tokens,
                             valid_token_count=boundary, block_size=seq.block_size, block_ids=physical,
                             first_token_id=int(seq.generated_ids[0]), draft_token_ids=list(draft_token_ids),
+                            proposal=proposal,
                             random_seed=seq.sampling_param.random_seed, random_offset=seq.num_valid_ids,
                             first_token_logprobs=first_token_logprobs, model_meta=seq.model_meta,
                             multimodal_spans=list(seq.get_prefix_cache_multimodal_identity(0, boundary)),

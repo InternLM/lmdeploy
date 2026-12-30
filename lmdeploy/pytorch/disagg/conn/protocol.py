@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import enum
+import math
 from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
@@ -71,6 +72,9 @@ class DistServeKVTransferEndpointInfo(BaseModel):
     cache_pools: tuple[DistServeCachePoolInfo, ...] | None = None
     version: int = 1
     cache_schema: str = ''
+    # Older v2 workers omit the shard and engine identity.
+    tp_rank: int | None = Field(default=None, ge=0)
+    engine_epoch: str | None = None
 
 
 class DistServeInitResponse(BaseModel):
@@ -95,6 +99,30 @@ class DistServeConnectionResponse(BaseModel):
     status: DistServeConnectionStatus
 
 
+class PDProposal(BaseModel):
+    """Conditional DFlash2 distributions for the first Decode verification."""
+
+    candidate_ids: list[list[int]]
+    candidate_probs: list[list[float]]
+    features: list[float] | None = None
+
+    def validate_for(self, drafts, top_k, vocab_size, adaptive):
+        if len(self.candidate_ids) != len(drafts) or len(self.candidate_probs) != len(drafts):
+            raise ValueError('PD proposal length mismatch.')
+        # The selector clips log odds before converting to the wire format.
+        if adaptive != (self.features is not None) or (adaptive and (
+                len(self.features) != len(drafts) or any(not -40 <= x <= 40 for x in self.features))):
+            raise ValueError('Invalid PD adaptive features.')
+        # q is restored as float32. A positive JSON number can underflow to zero.
+        min_positive = 2**-149
+        for token, ids, probs in zip(drafts, self.candidate_ids, self.candidate_probs):
+            if (len(ids) != top_k or len(probs) != top_k or len(set(ids)) != top_k
+                    or any(i < 0 or i >= vocab_size for i in ids)
+                    or any(not 0 <= p <= 1 for p in probs) or not math.isclose(sum(probs), 1., abs_tol=1e-5)
+                    or token not in ids or probs[ids.index(token)] < min_positive):
+                raise ValueError('Invalid PD conditional proposal.')
+
+
 class PDHandoff(BaseModel):
     """One immutable export, valid only within its source engine incarnation.
 
@@ -116,6 +144,7 @@ class PDHandoff(BaseModel):
     valid_token_count: int = Field(ge=0)
     first_token_id: int = Field(ge=0)
     draft_token_ids: list[int] = Field(default_factory=list)
+    proposal: PDProposal | None = None
     random_seed: int
     random_offset: int = Field(ge=0)
     # Preserve engine rows as (values, token IDs); response assembly converts them to dictionaries.
@@ -131,6 +160,10 @@ class PDHandoff(BaseModel):
     state_ids: list[int] = Field(default_factory=list)
     auxiliary_id: int | None = None
     legacy_state_id: int | None = None
+
+    def first_token_finishes(self, sampling_param) -> bool:
+        """Use the same stopping decision for admission and delivery."""
+        return sampling_param.max_new_tokens <= 1 or self.first_token_id in sampling_param.stop_words
 
     def validate_state_layout(self, attn_tp: int, *, compact: bool):
         """Require a complete state description before acquiring transfer

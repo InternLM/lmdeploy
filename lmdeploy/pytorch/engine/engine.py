@@ -608,6 +608,17 @@ class Engine(EngineBase):
                             num_drafts = self.engine_strategy.get_num_decode_tokens() - 1
                             if len(migration_request.handoff.draft_token_ids) != num_drafts:
                                 raise ValueError('PD draft count does not match the decode strategy.')
+                            handoff = migration_request.handoff
+                            if self._is_dflash2():
+                                if handoff.proposal is None or handoff.first_token_id >= self.model_config.vocab_size:
+                                    raise ValueError('PD requires a DFlash2 proposal and valid anchor.')
+                                spec = self.specdecode_config
+                                top_k = spec.model_config.hf_config.dflash_config['selector_top_k']
+                                handoff.proposal.validate_for(
+                                    handoff.draft_token_ids, top_k, self.model_config.vocab_size,
+                                    spec.enable_adaptive_verification)
+                            elif handoff.proposal is not None:
+                                raise ValueError('Unexpected DFlash2 proposal.')
                             self._engine_loop.start_pd_receive(msg)
                         except (ValueError, RuntimeError) as error:
                             scheduler.end_session(session_id)

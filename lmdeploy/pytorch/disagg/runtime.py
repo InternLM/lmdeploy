@@ -6,7 +6,7 @@ from time import perf_counter
 from lmdeploy.pytorch.disagg.backend.mooncake import MooncakeBackend
 from lmdeploy.pytorch.disagg.conn.protocol import DistServeKVTransferEndpointInfo
 from lmdeploy.pytorch.disagg.messages import DistServeRegisterMRMessage, MigrationAssignment, PDTransferResult
-from lmdeploy.pytorch.disagg.schema import describe_pd_pools, execution_schema, validate_pd_peer
+from lmdeploy.pytorch.disagg.schema import describe_pd_pools, execution_schema, validate_pd_group, validate_pd_peer
 from lmdeploy.pytorch.engine.cache_engine.migration import build_cache_pool_assignments
 from lmdeploy.utils import get_logger
 
@@ -25,6 +25,8 @@ class PDWorkerRuntime:
         groups = dict(target=target.gpu_allocation.pools)
         plans = [target.block_cache_plan]
         if draft is not None:
+            if draft.block_cache_plan.kernel_blocks_per_logical_block != self.pages_per_block:
+                raise ValueError('PD target and draft need the same number of pages per logical block.')
             groups['draft'] = draft.gpu_allocation.pools
             plans.append(draft.block_cache_plan)
         if state.compact_plan is not None:
@@ -44,6 +46,7 @@ class PDWorkerRuntime:
         """Register local cache pools and return the worker's transfer
         endpoint."""
         request = request.model_copy(update=dict(rank=self.rank))
+        self.remote_endpoints.pop(request.remote_engine_id, None)
         self.backend.p2p_initialize(request)
         for key, pool in enumerate(self.pools):
             if pool.nbytes:
@@ -53,12 +56,14 @@ class PDWorkerRuntime:
         self.local_endpoint = DistServeKVTransferEndpointInfo(
             protocol=request.protocol, endpoint_info=json.dumps(
                 self.backend.endpoint_info(request.remote_engine_id, request.protocol)),
-            version=2, cache_schema=self.schema, cache_pools=self.pool_infos)
+            version=2, cache_schema=self.schema, cache_pools=self.pool_infos,
+            tp_rank=self.tp_rank, engine_epoch=request.local_engine_config.engine_epoch)
         return self.local_endpoint
 
     def p2p_connect(self, remote_engine_id, endpoints):
         """Validate and connect to the peer endpoint for this attention TP
         rank."""
+        validate_pd_group(endpoints, self.attn_tp, self.local_endpoint.cache_schema)
         remote = endpoints[self.tp_rank]
         validate_pd_peer(self.local_endpoint, remote)
         self.backend.p2p_connect(remote_engine_id, remote)
@@ -75,7 +80,9 @@ class PDWorkerRuntime:
             handoff = receive.handoff
             begin = perf_counter()
             try:
-                remote = self.remote_endpoints[receive.remote_engine_id]
+                remote = self.remote_endpoints.get(receive.remote_engine_id)
+                if remote is None:
+                    raise ValueError('PD peer is not connected.')
                 if handoff.cache_schema != self.schema or handoff.block_size != self.cache_config.block_size:
                     raise ValueError('PD handoff does not match the connected cache schema.')
                 compact = any(pool.group == 'state' for pool in self.pool_infos)
@@ -104,7 +111,7 @@ class PDWorkerRuntime:
             prepared = perf_counter()
             result = await self.backend.p2p_migrate(MigrationAssignment(
                 protocol=batch.protocol, remote_engine_id=receive.remote_engine_id, batch=plan,
-                transfer_id=handoff.transfer_id, deadline=receive.deadline))
+                transfer_id=handoff.transfer_id, remote_engine_epoch=handoff.engine_epoch, deadline=receive.deadline))
             logger.info('PD %s: %d segments, %d bytes, plan %.3f ms, transfer %.3f ms, %s',
                          handoff.transfer_id, sum(t.num_segments for t in plan), sum(t.length for t in plan),
                          (prepared - begin) * 1000, (perf_counter() - prepared) * 1000, result.status)

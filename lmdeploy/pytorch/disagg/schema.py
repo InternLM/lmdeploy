@@ -28,6 +28,8 @@ def execution_schema(model_config, cache_config, attn_tp, block_plans, state_spe
         draft.pop('_name_or_path', None)
         contract['mtp'] = dict(model=draft, method=spec_config.method, width=spec_config.num_speculative_tokens,
                                dtype=str(spec_config.model_config.dtype))
+        if spec_config.method == 'dflash':
+            contract['mtp']['adaptive'] = spec_config.enable_adaptive_verification
     encoded = json.dumps(contract, sort_keys=True, separators=(',', ':'), default=str).encode()
     return hashlib.sha256(encoded).hexdigest()
 
@@ -45,6 +47,24 @@ def describe_pd_pools(groups: Mapping[str, Sequence['CachePool']]) -> tuple[Dist
                                                  element_size=tensor.element_size(), entry_axis=pool.entry_axis,
                                                  group=group))
     return tuple(result)
+
+
+def validate_pd_group(endpoints: Sequence[DistServeKVTransferEndpointInfo], attn_tp: int, schema: str):
+    """Validate the whole replica before connecting any shard.
+
+    Older workers may omit the TP rank and engine epoch on every endpoint.
+    """
+    if len(endpoints) != attn_tp or not endpoints:
+        raise ValueError('PD needs one remote endpoint per attention TP rank.')
+    ranks = [ep.tp_rank for ep in endpoints]
+    if any(rank is not None for rank in ranks) and ranks != list(range(attn_tp)):
+        raise ValueError('PD attention TP rank mismatch.')
+    if not schema or any(ep.version != 2 or ep.cache_schema != schema for ep in endpoints):
+        raise ValueError('PD endpoint version or cache schema mismatch.')
+    epoch = endpoints[0].engine_epoch
+    if any(ep.engine_epoch != epoch for ep in endpoints):
+        raise ValueError('PD endpoints belong to different engine incarnations.')
+    return epoch
 
 
 def validate_pd_peer(local: DistServeKVTransferEndpointInfo, remote: DistServeKVTransferEndpointInfo) -> None:

@@ -7,15 +7,18 @@ from ..base.engine import EngineStrategy
 class ARSpecEngineStrategy(EngineStrategy):
     """AR Engine Strategy."""
 
-    def __init__(self, scheduler_config: SchedulerConfig, cache_config: CacheConfig, num_spec_tokens: int) -> None:
+    def __init__(self, scheduler_config: SchedulerConfig, cache_config: CacheConfig, num_spec_tokens: int,
+                 *, draft_uses_anchor: bool = False) -> None:
         self.scheduler_config = scheduler_config
         self.cache_config = cache_config
         self.num_spec_tokens = num_spec_tokens
+        self.draft_uses_anchor = draft_uses_anchor
 
     def get_prealloc_size(self, is_decoding: bool):
         """Get prealloc_size."""
         if not is_decoding:
-            return self.num_spec_tokens
+            # P writes the full DFlash query [anchor, mask, ...] after the prompt.
+            return self.get_num_decode_tokens() if self.draft_uses_anchor else self.num_spec_tokens
         prealloc = self.scheduler_config.prefill_interval * self.get_num_decode_tokens()
         return max(prealloc, self.get_num_required_tokens())
 

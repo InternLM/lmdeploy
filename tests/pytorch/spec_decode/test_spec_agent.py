@@ -826,7 +826,7 @@ def test_spec_model_agent_warmup_adds_dp_meta_for_draft_capture(monkeypatch):
 
     agent._forward_impl = forward_impl
 
-    agent.specdecode_config = SimpleNamespace(enable_adaptive_verification=False)
+    agent.packed_verification = None
     agent.warmup(max_batches=4, target_model_config=SimpleNamespace())
 
     assert barrier_calls == [cpu_group]
@@ -858,6 +858,33 @@ def test_spec_model_agent_warmup_adds_dp_meta_for_draft_capture(monkeypatch):
             'global_is_decoding': True,
         },
     ]
+
+
+@pytest.mark.parametrize('role', [EngineRole.Prefill, EngineRole.Decode, EngineRole.Hybrid])
+@pytest.mark.parametrize('adaptive', [False, True])
+def test_dflash2_pd_only_verifiers_reserve_dense_scratch(monkeypatch, role, adaptive):
+    from lmdeploy.pytorch.config import CacheConfig, DistConfig, SpecDecodeConfig
+    from lmdeploy.pytorch.spec_decode import spec_agent
+
+    dist = DistConfig()
+    cache = CacheConfig(2, 64, 0, 8, role=role)
+    spec = SpecDecodeConfig('draft', 'dflash', cache_config=cache, num_speculative_tokens=7,
+                            model_config=SimpleNamespace(vocab_size=16), dist_config=dist,
+                            enable_adaptive_verification=adaptive)
+    proposer = Mock()
+    monkeypatch.setattr(spec_agent, 'build_specdecode_proposer', lambda *a, **kw: proposer)
+    monkeypatch.setattr(spec_agent, 'RejectionSampler', Mock())
+    monkeypatch.setattr('lmdeploy.pytorch.distributed.get_tp_world_rank', lambda _: (1, 0))
+    agent = SpecModelAgent(spec, Mock(eager_mode=True), Mock(), Mock(), Mock(),
+                           SimpleNamespace(rank=0, dist_config=dist), device='cpu')
+    agent.draft_context = nullcontext
+    agent.build_model(empty_init=False)
+    assert (agent.packed_verification is not None) == (adaptive and role != EngineRole.Prefill)
+    assert agent.specdecode_config.enable_adaptive_verification == adaptive
+    if role == EngineRole.Prefill:
+        assert agent._draft_probs_scratch is None
+    else:
+        assert agent._draft_probs_scratch.shape == (2, 7, 16)
 
 
 def test_dflash_diffusion_warmup_materializes_context_and_captures_only_block_queries(monkeypatch):
@@ -932,7 +959,7 @@ def test_dflash_diffusion_warmup_materializes_context_and_captures_only_block_qu
     agent._forward_impl = lambda inputs: forward_graph_keys.append(
         (inputs.seq_length.numel(), inputs.max_q_seqlen, inputs.dp_meta)) or {}
 
-    agent.specdecode_config = SimpleNamespace(enable_adaptive_verification=False)
+    agent.packed_verification = None
     agent.warmup(max_batches=4, target_model_config=SimpleNamespace(hidden_size=4))
 
     assert inputs_strategy.calls == [(1, False, 8, 8), (4, True, 4, 8), (2, True, 4, 8)]

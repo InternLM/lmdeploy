@@ -369,10 +369,11 @@ AV 需要 CUDA 和预热，主模型须为使用 Gated Delta 和索引式状态�
 仅使用 TP 时，可省略 `mlp_tp_size` 和 `attn_tp_size`，或将两者都设为 `tp`。
 DP/EP 部署还须满足 `moe_tp_size == 1`。
 AV 支持 CUDA Graph 回放，仅允许通过预填充检查点复用本地前缀。
-暂不支持 KV 传输（包括 Mooncake Store）、微批重叠执行、ReplaySSM 和路由专家输出。
+[P/D 分离](pd_disaggregation.md)使用 Mooncake TE。暂不支持外部 KV 连接器
+（包括 Mooncake Store）、微批重叠执行、ReplaySSM 和路由专家输出。
 
 若要为启用 AV 的主模型开启分段 CUDA 图（PCG），请保持草稿块大小为 8，
-沿用上例的 DP4/TP2/EP8，或改为 `--dp 8 --tp 1 --ep 8`。
+并选择 DP4/TP1/EP4、DP4/TP2/EP8 或 DP8/TP1/EP8。
 为每个副本添加相同的参数。
 
 ```shell
@@ -454,13 +455,14 @@ Compact Store 会自动隔离 `store_routed_experts` ON/OFF 的命名空间。
 producer 和 consumer 应使用相同协议版本。
 
 使用 DP/EP 时，dense MLP TP 必须等于 attention TP，DCP 保持为 1。
-不支持 prefill microbatch、EPLB、ReplaySSM、KV/draft/head 量化、PD 和在线换权重。
+不支持 prefill microbatch、EPLB、ReplaySSM、KV/draft/head 量化和在线换权重。
+[P/D 分离](pd_disaggregation.md)要求两端使用相同布局，启用 Mooncake TE 并关闭 Store。
 上文的采样策略及 level-2 sleep 限制也适用于 Flash。
 
-DP4/TP2/EP8 和 DP8/TP1/EP8 可为主模型开启分段 CUDA 图。
+DP4/TP1/EP4、DP4/TP2/EP8 和 DP8/TP1/EP8 可为主模型开启分段 CUDA 图。
 单机八卡、每副本一卡时，使用 Ray 执行器及 `--dp 8 --tp 1 --ep 8`。
 使用默认 MoE 后端或 `deepgemm_mega_moe`，开启本地前缀缓存，
-关闭 KV 传输和路由专家输出。
+关闭外部 KV 连接器和路由专家输出。
 将 Flash 示例中的草稿块大小改为 `--speculative-dflash-block-size 8`（K=7），
 并为所有副本设置 `--max-prefill-token-num 8192 --piecewise-cudagraph-max-tokens 8192`。
 纯 Prefill 和混合轮中，命中已捕获尺寸时回放分段图，其他尺寸走 eager。

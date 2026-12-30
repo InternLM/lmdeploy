@@ -7,9 +7,10 @@ if TYPE_CHECKING:
     from ..config import DistConfig
 
 
-def is_dflash2_ep8_topology(dist_config: DistConfig) -> bool:
-    """EP8 layouts with one local attention group per DP replica."""
-    return (dist_config.dp, dist_config.ep, dist_config.attn_tp) in ((4, 8, 2), (8, 8, 1))
+def is_dflash2_pcg_topology(dist_config: DistConfig) -> bool:
+    """DP/TP/EP layouts supported by both DFlash2 PD and target piecewise
+    graphs."""
+    return (dist_config.dp, dist_config.attn_tp, dist_config.ep) in ((4, 1, 4), (4, 2, 8), (8, 1, 8))
 
 
 def get_dflash2_piecewise_token_sizes(cap: int, *, dp: int = 4) -> tuple[int, ...]:
@@ -285,8 +286,6 @@ def _validate_dflash2_mlp_tp(dist_config):
 
 def validate_adaptive_verification_config(engine_config, cache_config, dist_config):
     """Check AV serving constraints before loading the draft checkpoint."""
-    from ..disagg.config import EngineRole
-
     distributed = dist_config.dp != 1 or dist_config.ep != 1
     _validate_dflash2_mlp_tp(dist_config)
     # DistConfig normalizes single-replica layer overrides to TP. Reject
@@ -302,10 +301,9 @@ def validate_adaptive_verification_config(engine_config, cache_config, dist_conf
     transfer = cache_config.kv_transfer_config
     if (engine_config.device_type != 'cuda' or engine_config.enable_microbatch
             or engine_config.enable_return_routed_experts or engine_config.enable_replayssm
-            or (transfer is not None and transfer.is_kv_transfer_instance)
-            or cache_config.role != EngineRole.Hybrid):
-        raise ValueError('DFlash2 adaptive verification requires CUDA and hybrid serving. Microbatch, '
-                         'routed-expert output, ReplaySSM and KV transfer are unsupported.')
+            or (transfer is not None and transfer.is_kv_transfer_instance)):
+        raise ValueError('DFlash2 adaptive verification requires CUDA. Microbatch, '
+                         'routed-expert output, ReplaySSM and external KV transfer connectors are unsupported.')
 
 
 def validate_packed_dflash2_target(model_config, specdecode_config):
@@ -332,7 +330,7 @@ def validate_dflash2_dist_config(target_config: Any, draft_config: Any, dist_con
             or target_config.enable_replayssm or draft_config.states_shapes):
         raise ValueError('DFlash2 DP/EP requires a compact GLM-5.3-Flash target and stateless DFlash2 draft.')
     topology = dist_config.dp, dist_config.ep, dist_config.attn_tp
-    if topology not in ((2, 4, 2), (4, 4, 1)) and not is_dflash2_ep8_topology(dist_config):
+    if topology != (2, 4, 2) and not is_dflash2_pcg_topology(dist_config):
         raise ValueError('DFlash2 DP/EP currently supports DP2/EP4/TP2, DP4/EP4/TP1, '
                          'DP4/EP8/TP2 or DP8/EP8/TP1.')
     _validate_dflash2_mlp_tp(dist_config)

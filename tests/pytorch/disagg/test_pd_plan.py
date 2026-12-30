@@ -1,8 +1,14 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
 import pytest
 import torch
 
-from lmdeploy.pytorch.disagg.conn.protocol import DistServeCachePoolInfo
+from lmdeploy.pytorch.disagg.conn.protocol import DistServeCachePoolInfo, MigrationProtocol, PDHandoff
+from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch, PDReceiveRequest, PDTransferResult
+from lmdeploy.pytorch.disagg.runtime import PDWorkerRuntime
 from lmdeploy.pytorch.disagg.schema import describe_pd_pools
 from lmdeploy.pytorch.engine.cache_engine.layout import CachePool
 from lmdeploy.pytorch.engine.cache_engine.migration import build_cache_pool_assignments
@@ -117,3 +123,78 @@ def test_packed_plan_shares_target_and_draft_only_when_identical():
     groups['draft'] = [(i, i) for i in range(16)]
     plan = build_cache_pool_assignments(pools, pools, (), group_pairs=groups, pack_runs=True)
     assert [task.num_segments for task in plan] == [32, 1, 1]
+
+
+@pytest.mark.parametrize('tp', [2, 1], ids=['dp4', 'dp8'])
+@pytest.mark.parametrize('pages', [1, 4])
+@pytest.mark.parametrize('cached', [False, True])
+def test_dflash2_worker_plan_copies_rank_local_kv_and_state(tp, pages, cached):
+    # Run the plan against real CPU storage, including the bytes that must stay untouched.
+    pairs = [] if cached else [(3, 0), (4, 1), (1, 3)]
+    handoff = PDHandoff(transfer_id='x', engine_epoch='p', cache_schema='schema', prompt_digest='x',
+                        prompt_token_count=12, valid_token_count=12, first_token_id=8, random_seed=42,
+                        random_offset=13, block_size=4, block_ids=[3, 4, 1], state_ids=[2, 4][:tp], auxiliary_id=3)
+    receive = PDReceiveRequest(remote_engine_id='p', handoff=handoff, block_pairs=pairs, state_id=1, auxiliary_id=2)
+    batch = MigrationExecutionBatch(protocol=MigrationProtocol.RDMA, receives=[receive])
+    widths = dict(target=pages, draft=pages, state=1, auxiliary=1)
+
+    def endpoint(rank, tensors):
+        pools = describe_pd_pools({name: [CachePool(t.flatten(1, 2), 1)] for name, t in zip(widths, tensors)})
+        return SimpleNamespace(version=2, cache_schema='schema', cache_pools=pools, tp_rank=rank, engine_epoch='p')
+
+    for rank in range(8):
+        local = rank % tp
+        src = [(torch.arange(36 * w, dtype=torch.int32) + 1000 * (rank * 4 + i)).view(2, 6, w, 3)
+               for i, w in enumerate(widths.values())]
+        dst = [torch.full_like(t[:, :5], -1).contiguous() for t in src]
+        runtime = PDWorkerRuntime.__new__(PDWorkerRuntime)
+        runtime.rank, runtime.attn_tp, runtime.tp_rank = rank, tp, local
+        runtime.schema, runtime.pages_per_block = 'schema', pages
+        runtime.cache_config = SimpleNamespace(block_size=4)
+        runtime.local_endpoint = endpoint(local, dst)
+        runtime.pool_infos = runtime.local_endpoint.cache_pools
+        runtime.remote_endpoints = {}
+        completed = PDTransferResult(transfer_id='x', status='completed')
+        runtime.backend = Mock(p2p_migrate=AsyncMock(return_value=completed))
+        result, = asyncio.run(runtime.migrate(batch))
+        assert result.status == 'failed_drained' and 'not connected' in result.error
+        runtime.backend.p2p_migrate.assert_not_called()
+        endpoints = [endpoint(i, src) for i in range(tp)]
+        with pytest.raises(ValueError, match='attention TP'):
+            runtime.p2p_connect('p', endpoints[:1] if tp == 2 else endpoints * 2)
+        if tp > 1:
+            # Reject a bad sibling even if our own endpoint matches.
+            for invalid in (endpoints[::-1], [endpoints[local]] * tp):
+                with pytest.raises(ValueError, match='rank mismatch'):
+                    runtime.p2p_connect('p', invalid)
+            for field, value, reason in [('tp_rank', None, 'rank'), ('cache_schema', 'other', 'schema'),
+                                         ('version', 1, 'version'), ('engine_epoch', 'old', 'incarnation')]:
+                incompatible = [endpoint(i, src) for i in range(tp)]
+                setattr(incompatible[1 - local], field, value)
+                with pytest.raises(ValueError, match=reason):
+                    runtime.p2p_connect('p', incompatible)
+        runtime.backend.p2p_connect.assert_not_called()
+        runtime.p2p_connect('p', endpoints)
+        assert runtime.remote_endpoints['p'] is endpoints[local]
+        result, = asyncio.run(runtime.migrate(batch))
+        assert result is completed
+        plan = runtime.backend.p2p_migrate.call_args.args[0]
+        assert plan.remote_engine_epoch == handoff.engine_epoch
+        assert len(plan.batch) == (4 if cached else 12)
+        for task in plan.batch:
+            remote = src[task.mr_key].view(torch.uint8).flatten()
+            target = dst[task.mr_key].view(torch.uint8).flatten()
+            target.narrow(0, task.source_offset, task.length).copy_(remote.narrow(0, task.target_offset, task.length))
+        for source, actual, entries in zip(src, dst, (pairs, pairs, [(handoff.state_ids[local], 1)], [(3, 2)])):
+            expected = torch.full_like(actual, -1)
+            for old, new in entries:
+                expected[:, new] = source[:, old]
+            assert torch.equal(actual, expected), (rank, entries)
+
+
+def test_pd_rejects_different_draft_page_geometry():
+    target = SimpleNamespace(rank=0, tp_rank=0, cache_config=None, gpu_allocation=SimpleNamespace(pools=()),
+                             block_cache_plan=SimpleNamespace(kernel_blocks_per_logical_block=2))
+    draft = SimpleNamespace(block_cache_plan=SimpleNamespace(kernel_blocks_per_logical_block=1))
+    with pytest.raises(ValueError, match='pages per logical block'):
+        PDWorkerRuntime(target, draft, None, None, SimpleNamespace(attn_tp=1), None)

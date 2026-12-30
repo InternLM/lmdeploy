@@ -668,16 +668,18 @@ class BaseModelAgent:
                            draft=draft,
                            capture_dp_plan=capture_dp_plan)
 
-    def _is_dflash2_ep8(self) -> bool:
-        from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2, is_dflash2_ep8_topology
+    def _requires_dflash2_rank_agreement(self) -> bool:
+        """Include ranks with PCG disabled so inconsistent options fail before
+        capture."""
+        from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2, is_dflash2_pcg_topology
 
-        return (is_dflash2_ep8_topology(self.dist_config) and self.spec_agent.method == 'dflash'
+        return (is_dflash2_pcg_topology(self.dist_config) and self.spec_agent.method == 'dflash'
                 and is_dflash2(self.spec_agent.model_config.hf_config))
 
     def _get_warmup_plan(self) -> _WarmupPlan | None:
         """Agree on all EP steps before any rank can skip or start warmup."""
         cfg = self.dist_config
-        if not self._is_dflash2_ep8():
+        if not self._requires_dflash2_rank_agreement():
             return None if _envs.skip_warmup else self._build_warmup_plan(include_draft=False)
 
         # Independent DP frontends can disagree. Even a skipped rank or a
@@ -1390,6 +1392,10 @@ class BaseModelAgent:
         elif not inputs.is_dummy and inputs.ssm_state_meta is not None:
             raise ValueError('Compact model work requires an owner access identity on every dispatch.')
 
+        if (cache_inputs is not None and cache_inputs.pd_first_token_ids is not None
+                and self.need_output and getattr(extra_inputs, 'pd_candidate_ids', None) is not None):
+            extra_inputs.restore_pd(inputs, sampling_inputs.sequence_ids, self.spec_agent.packed_verification)
+
         plan = None
         if self.spec_agent.packed_verification is not None:
             plan, inputs = await self.spec_agent.prepare_verification(
@@ -1438,11 +1444,22 @@ class BaseModelAgent:
             mtp_cache_engine = self.spec_agent.cache_engine
             if mtp_cache_engine is not None and cache_inputs.kv_restore_plan is not None:
                 mtp_cache_engine.copy_logical_blocks(cache_inputs.kv_restore_plan)
-        output = await self._async_model_forward(
-            inputs,
-            return_logits=return_logits or return_ce_loss,
-            cache_inputs=cache_inputs,
-        )
+        # All DP participants must still enter the padded draft query if
+        # even one peer finishes a prompt. Only skip the unused token path
+        # when the existing collective plan rules out a query everywhere.
+        block_plan = inputs.dp_meta.block_plan if inputs.dp_meta is not None else None
+        context_only = (block_plan is not None and not block_plan.run_query
+                        and self.cache_config.role == EngineRole.Prefill and self.spec_agent.method == 'dflash'
+                        and (inputs.is_dummy or (inputs.is_chunk and not inputs.is_last_chunk))
+                        and not (prefill_input_logprobs or return_ce_loss or return_routed_experts))
+        if context_only:
+            output = await self.async_forward(inputs, cache_inputs=cache_inputs)
+        else:
+            output = await self._async_model_forward(
+                inputs,
+                return_logits=return_logits or return_ce_loss,
+                cache_inputs=cache_inputs,
+            )
 
         plan_graph = getattr(self, '_dp_plan_graph', None)
         if plan_graph is not None:
@@ -1500,13 +1517,23 @@ class BaseModelAgent:
 
             return
 
-        logits = output['logits'][0]  # [bs, seq, prob] -> [seq, prob]
-        seq_length = output.get('seq_length', inputs.seq_length)
-        last_logits = self._slice_outs(logits, seq_length)
-        extra_inputs = self.agent_strategy.slice_extra_inputs(extra_inputs, inputs, output)
         model_metas = output.get('model_metas')
+        if not context_only:
+            logits = output['logits'][0]  # [bs, seq, prob] -> [seq, prob]
+            seq_length = output.get('seq_length', inputs.seq_length)
+            last_logits = self._slice_outs(logits, seq_length)
+            extra_inputs = self.agent_strategy.slice_extra_inputs(extra_inputs, inputs, output)
 
-        if self.need_output:
+        if context_only:
+            # Keep the normal cache-copy, cursor and all-rank completion path
+            # below. No sampled IDs or proposal need to cross the host boundary.
+            batched_output = None
+            if not inputs.is_dummy:
+                _, output = self.spec_agent.update_main_model_outputs(output, inputs)
+                extra_inputs.target_hidden_states = output['hidden_states']
+                with self.spec_agent.draft_context():
+                    self.spec_agent.proposer.materialize_context(inputs, extra_inputs, self.spec_agent.cache_engine)
+        elif self.need_output:
             logger.debug(f'<ForwardTask> rank[{rank}]: Sampling.')
 
             (
@@ -1584,6 +1611,10 @@ class BaseModelAgent:
             batched_output.ssm_state_access_id = ssm_state_access_id
             batched_output.pd_forward_id = pd_forward_id
             if pd_export:
+                if self.need_output and getattr(extra_inputs, 'proposal', None) is not None:
+                    extra_outputs.pd_candidate_ids = extra_inputs.proposal.candidate_ids
+                    extra_outputs.pd_candidate_probs = extra_inputs.proposal.candidate_probs
+                    extra_outputs.pd_features = extra_inputs.draft_features
                 ids = (inputs.ssm_state_meta.output_state_ids[:, 0] if inputs.ssm_state_meta is not None
                        else torch.empty(0, dtype=torch.long, device=self.device))
                 batched_output.pd_state_ids = ids.unsqueeze(0)
@@ -1870,6 +1901,7 @@ class BaseModelAgent:
         cache = self.cache_config
         backend = self.backend_config.moe_backend
         local = dict(dp=self.dist_config.dp,
+                     role=cache.role,
                      moe_backend=backend,
                      max_batches=cache.max_batches,
                      num_spec_tokens=self.spec_agent.num_spec_tokens,
@@ -1883,7 +1915,7 @@ class BaseModelAgent:
     def build_model(self):
         """Build model api."""
         with self.all_context():
-            if self._is_dflash2_ep8():
+            if self._requires_dflash2_rank_agreement():
                 self._check_dflash2_build()
             self._build_model()
             self.spec_agent.build_model(self.misc_config.empty_init,

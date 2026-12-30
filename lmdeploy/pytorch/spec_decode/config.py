@@ -5,7 +5,7 @@ import os
 
 from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig
 from lmdeploy.pytorch.config import CacheConfig, DistConfig, SpecDecodeConfig
-from lmdeploy.pytorch.disagg.config import EngineRole
+from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.transformers import config_from_pretrained
 from lmdeploy.utils import get_model
 
@@ -84,12 +84,21 @@ def build_specdecode_config(target_model,
             paired_store = (cache_config.use_mooncake_store
                             and (speculative_config.method == 'dspark'
                                  or is_dflash2(specdecode_config.model_config.hf_config)))
-            if (transfer is not None and transfer.is_kv_transfer_instance and not paired_store
-                    or cache_config.role != EngineRole.Hybrid):
-                raise ValueError('DFlash-family DP/EP does not support KV transfer or PD.')
+            if transfer is not None and transfer.is_kv_transfer_instance and not paired_store:
+                raise ValueError('DFlash-family DP/EP does not support this KV transfer.')
     if specdecode_config is not None and speculative_config.method == 'dflash':
-        from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2, is_dflash2_ep8_topology
+        from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2, is_dflash2_pcg_topology
         draft_hf = specdecode_config.model_config.hf_config
+        if cache_config.role != EngineRole.Hybrid:
+            if not is_dflash2(draft_hf):
+                raise ValueError('DFlash v1 does not support PD.')
+            if (cache_config.migration_backend != MigrationBackend.Mooncake
+                    or not is_dflash2_pcg_topology(dist_config)
+                    or cache_config.use_mooncake_store):
+                raise ValueError('DFlash PD requires DFlash2, Mooncake TE without Store and '
+                                 'DP4/TP1/EP4, DP4/TP2/EP8 or DP8/TP1/EP8.')
+            # Only Decode needs the DFlash2 verifier and its scratch buffers.
+            specdecode_config.cache_config.role = cache_config.role
         adaptive = speculative_config.enable_adaptive_verification
         if adaptive and not is_dflash2(draft_hf):
             raise ValueError('Adaptive verification requires a DFlash2DraftModel checkpoint.')
@@ -103,9 +112,8 @@ def build_specdecode_config(target_model,
                 raise ValueError('DFlash2 requires verified draft FA3; target DSA is independent.')
             transfer = cache_config.kv_transfer_config
             transfer_enabled = transfer is not None and transfer.is_kv_transfer_instance
-            if (transfer_enabled and not cache_config.use_mooncake_store
-                    or cache_config.role != EngineRole.Hybrid):
-                raise ValueError('DFlash2 PD disaggregation is not supported.')
+            if transfer_enabled and not cache_config.use_mooncake_store:
+                raise ValueError('DFlash2 requires paired Store for external KV transfer.')
             if (dist_config.dp > 1 or dist_config.ep > 1
                     or cache_config.enable_prefix_caching or cache_config.use_mooncake_store):
                 # Model/topology compatibility was checked with the resolved
@@ -122,12 +130,12 @@ def build_specdecode_config(target_model,
                             or engine_config.enable_return_routed_experts
                             or engine_config.moe_backend not in ('default', 'deepgemm_mega_moe')
                             or not cache_config.enable_prefix_caching or transfer_enabled
-                            or not is_dflash2_ep8_topology(dist_config)
+                            or not is_dflash2_pcg_topology(dist_config)
                             or dist_config.dcp != 1 or dist_config.moe_tp != 1
                             or speculative_config.num_speculative_tokens != 7):
                         raise ValueError('DFlash2 piecewise CUDA Graph requires CUDA graph mode, '
-                                         'DP4/TP2/EP8 or DP8/TP1/EP8, '
+                                         'DP4/TP1/EP4, DP4/TP2/EP8 or DP8/TP1/EP8, '
                                          'DCP1, MoE TP1, default or Mega MoE, K=7 and local prefix caching without '
-                                         'KV transfer or routed-expert output.')
+                                         'external KV connectors or routed-expert output.')
                     cache_config.dflash2_piecewise = True
     return specdecode_config

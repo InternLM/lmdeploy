@@ -20,6 +20,7 @@ from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.long_context import (
+    get_last_prefill_save_step,
     get_long_context_chunk_capacity,
     get_long_context_chunk_limit,
     has_long_context_multimodal,
@@ -400,6 +401,7 @@ class _ForwardInputsTask:
                                  maker.model_agent_strategy.make_extra_inputs(imported, inputs), cache_inputs=carrier)
             for seq in imported:
                 seq.pd_decode_pending = False
+                seq.pd_proposal = None
         elif maker.long_context_chunker.enabled():
             seq = maker.long_context_chunker.seq
             if seq._seq_meta.store_checkpoint_interval:
@@ -1305,7 +1307,16 @@ class InputsMakerAsync:
                     plan = plan_long_context_chunk(seq, end - seq.num_history_ids, include_multimodals=False)
                     if plan.chunk_end != end:
                         raise ValueError('Compact checkpoint planning disagrees with the scheduled forward end.')
-                    planned_steps.append(plan.checkpoint_step)
+                    step = plan.checkpoint_step
+                    # A long DFlash2 prompt on P can otherwise evict a whole
+                    # working set one chunk at a time. Leave the last free unit
+                    # for the turn boundary, even when a short tail follows it.
+                    if (step and not plan.is_last_chunk and seq.pd_prompt_tokens is not None
+                            and getattr(self.engine_strategy, 'draft_uses_anchor', False)
+                            and self.compact_state_manager.get_num_free_optional() <= 1
+                            and step < (get_last_prefill_save_step(seq) or 0)):
+                        step = 0
+                    planned_steps.append(step)
                 else:
                     planned_steps.append(end)
             steps = tuple(planned_steps)

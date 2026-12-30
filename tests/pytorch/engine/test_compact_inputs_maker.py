@@ -58,7 +58,7 @@ def _maker(width=4, budget=256, requests=2, *, prefix=False, block_size=16, chec
         config=config, compact_state_manager=scheduler.state_manager if compact else None)
 
 
-@pytest.mark.parametrize('width', [1, 6])
+@pytest.mark.parametrize('width', [1, 6, 8])
 def test_remote_prefill_initializes_decode_with_exact_loaded_state_and_drafts(width):
     from lmdeploy.pytorch.disagg.conn.protocol import MigrationProtocol, MigrationRequest, PDHandoff
     from lmdeploy.pytorch.disagg.messages import PDTransferResult
@@ -72,6 +72,13 @@ def test_remote_prefill_initializes_decode_with_exact_loaded_state_and_drafts(wi
                         prompt_token_count=32, valid_token_count=32, first_token_id=100,
                         draft_token_ids=list(range(101, 100 + width)), random_seed=42, random_offset=33,
                         block_size=16, block_ids=[10, 11], state_ids=[7], auxiliary_id=1)
+    if width == 8:
+        from lmdeploy.pytorch.disagg.conn.protocol import PDProposal
+        from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecModelAgentStrategy
+        maker.scheduler.seq_meta.strategy = ARSpecSequenceStrategy(prefill_input_shift=0)
+        maker.model_agent_strategy = ARSpecModelAgentStrategy(7)
+        handoff.proposal = PDProposal(candidate_ids=[[i, 0] for i in handoff.draft_token_ids],
+                                      candidate_probs=[[.75, .25]] * 7, features=[1.] * 7)
     migration = MigrationRequest(protocol=MigrationProtocol.RDMA, remote_engine_id='prefill', remote_session_id=1,
                                  handoff=handoff)
     seq = maker.scheduler.add_session(1).add_sequence(list(range(32)), migration_request=migration)
@@ -97,6 +104,12 @@ def test_remote_prefill_initializes_decode_with_exact_loaded_state_and_drafts(wi
     assert inputs.ssm_source_state_ids.tolist() == [loaded_id]
     assert inputs.ssm_state_meta.output_state_ids.shape == (1, width)
     assert carrier.pd_first_token_ids == (100,)
+    if width == 8:
+        extra = packet['extra_inputs']
+        assert extra.pd_candidate_ids[0, :, 0].tolist() == handoff.draft_token_ids
+        assert extra.pd_candidate_probs[0].tolist() == handoff.proposal.candidate_probs
+        assert extra.draft_features[0].tolist() == handoff.proposal.features
+        assert seq.pd_proposal is None
     assert bank.loaded_input is None and seq.num_new_tokens == 1
     assert seq.sampling_param.random_seed == 42
     assert seq.generated_ids.tolist() == [100]
@@ -2392,3 +2405,46 @@ def test_replay_native_8k_hit_finishes_16k_in_one_prefill(auxiliary, width):
     maker.state_checkpoints.publish_forward(ticket)
     maker.compact_state_manager.acknowledge(ticket, consumed_inputs=(True,))
     maker.state_checkpoints.complete_forward(ticket)
+
+
+@pytest.mark.parametrize('tail', [1, 64, 65])
+def test_dflash2_pd_keeps_and_reuses_last_checkpoint_under_pressure(tail):
+    from lmdeploy.pytorch.config import SpecDecodeConfig
+    from lmdeploy.pytorch.strategies.ar_spec import ARSpecStrategyFactory
+
+    maker = _maker(1, budget=1024, requests=1, prefix=True, block_size=64, checkpoint_budget=2, save_alignment=1024)
+    maker.config.role = EngineRole.Prefill
+    scheduler = maker.scheduler
+    scheduler.cache_config.role = EngineRole.Prefill
+    spec = SpecDecodeConfig(model='draft', method='dflash', num_speculative_tokens=7,
+                            cache_config=scheduler.cache_config)
+    factory = ARSpecStrategyFactory(SimpleNamespace(bos_token_id=0), spec)
+    scheduler.seq_meta.strategy = factory.build_sequence_strategy()
+    maker.engine_strategy = factory.build_engine_strategy(scheduler.cache_config, scheduler.scheduler_config)
+    seq = scheduler.add_session(0).add_sequence(list(range(3072 + tail)))
+    seq.prepare_pd_prefill()
+    # Save one opportunistic chunk, skip the next, then keep the last
+    # aligned checkpoint even though it precedes the short final tail.
+    for step in (1024, 0, 3072, 0):
+        packet = maker._make_forward_inputs(True)
+        assert seq.prefix_cache.pending_save.step == step
+        maker.scheduler.activate_seqs([seq])
+        maker.update_running_seqs([seq], packet['inputs'])
+        ticket = packet['cache_inputs'].ssm_state_access_id
+        maker.state_checkpoints.publish_forward(ticket)
+        maker.compact_state_manager.acknowledge(ticket)
+        maker.state_checkpoints.complete_forward(ticket)
+
+    scheduler.end_session(0)
+    tokens = list(range(3072 + tail))
+    tokens[3072] += 42
+    hit = scheduler.add_session(1).add_sequence(tokens)
+    hit.prepare_pd_prefill()
+    assert scheduler.schedule(is_prefill=True).running == [hit]
+    assert hit.num_history_ids == 3072 and hit.num_token_ids == tail
+    assert hit.prefix_cache.restore.is_selected
+    tokens[0] += 1
+    miss = scheduler.add_session(2).add_sequence(tokens)
+    scheduler.block_trie.match(miss)
+    assert miss.num_history_ids == 0 and not miss.prefix_cache.restore.is_selected
+    _finish_store_maker(maker)
