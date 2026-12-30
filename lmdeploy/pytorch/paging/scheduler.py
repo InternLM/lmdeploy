@@ -747,12 +747,10 @@ class Scheduler:
                     raise RuntimeError('PD receive lost its reserved decode state capacity.')
         return running
 
-    def _get_request_cache_usage(self, total_blocks: int):
+    def _get_request_cache_blocks(self) -> int:
         """Return GPU KV blocks referenced by requests, counted once."""
-        if total_blocks == 0:
-            return 0.0
-
-        num_logical_blocks = total_blocks + self.block_manager.num_cpu_blocks
+        # Logical IDs span the full address space, including the reserved GPU range.
+        num_logical_blocks = self.block_manager.num_gpu_blocks + self.block_manager.num_cpu_blocks
         request_block_mask = np.zeros(num_logical_blocks, dtype=np.bool_)
         seen_prefix_anchors = set()
         block_size = self.cache_config.block_size
@@ -787,16 +785,14 @@ class Scheduler:
             request_block_mask[logical_blocks] = True
 
         logical_block_ids = np.flatnonzero(request_block_mask)
-        num_request_gpu_blocks = self.block_manager.allocator.count_gpu_blocks(logical_block_ids)
-        return float(num_request_gpu_blocks) / total_blocks
+        return self.block_manager.allocator.count_gpu_blocks(logical_block_ids)
 
     @property
     def schedule_metrics(self):
-        total_blocks = self.block_manager.num_gpu_blocks
-        free_blocks = self.block_manager.get_num_free_gpu_blocks()
-        cache_usage = 1.0 - free_blocks / total_blocks if total_blocks else 0.0
-        if _envs.enable_request_cache_usage_metric:
-            cache_usage = self._get_request_cache_usage(total_blocks)
+        capacity = self.block_manager.num_gpu_blocks - self.cache_config.num_reserved_gpu_blocks
+        allocated = capacity - self.block_manager.get_num_free_gpu_blocks()
+        used = self._get_request_cache_blocks() if capacity and _envs.enable_request_cache_usage_metric else allocated
+        cache_usage = used / capacity if capacity else 0.0
         external_stats = self.kv_load_coordinator.prefix_cache_stats
         external_prefix_cache_queries = (
             external_stats.num_query_tokens + self.pd_coordinator.external_prefix_cache_queries)
@@ -818,9 +814,9 @@ class Scheduler:
         queue = self.seq_manager.get_sequences(MessageStatus.WAITING)
         oldest = next(iter(queue.values()), None)
         pressure = SchedulerPressure(
-            capacity=total_blocks,
-            allocated=total_blocks - free_blocks,
-            used=round(cache_usage * total_blocks),
+            capacity=capacity,
+            allocated=allocated,
+            used=used,
             preemptions=self._num_preemptions,
             oldest_waiting_seconds=time.monotonic() - oldest.waiting_since if oldest is not None else 0.0,
             scheduler_id=self._scheduler_id,

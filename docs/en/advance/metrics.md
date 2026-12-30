@@ -10,9 +10,10 @@ instead, including blocks retained for prefix reuse.
 
 ## Scheduler progress and PyTorch queue pressure
 
-- `lmdeploy:kv_cache_blocks` reports logical GPU block counts. `kind="capacity"` is the total and
-  `kind="allocated"` includes blocks retained for reuse. `kind="used"` follows the same configuration as
-  `gpu_cache_usage_perc`. Divide the sum of used blocks by the sum of capacity for workers of different sizes.
+- `lmdeploy:kv_cache_blocks` excludes GPU blocks reserved for padding. `kind="capacity"` is the number
+  available to the allocator. `kind="allocated"` includes blocks retained for reuse. `kind="used"` counts
+  unique blocks referenced by active requests, or all allocated blocks when request-only accounting is disabled.
+  `lmdeploy:gpu_cache_usage_perc` is used divided by capacity. Across workers divide total used by total capacity.
 - `lmdeploy:preemptions_total` counts ready or running sequences returned to the waiting queue.
   Repeated preemptions count separately. Cleanup of finished or already waiting sequences does not
   increment it. `lmdeploy:evicted_blocks_total` counts prefix cache blocks evicted.

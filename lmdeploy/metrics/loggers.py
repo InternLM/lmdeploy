@@ -236,7 +236,8 @@ class PrometheusStatLogger(StatLoggerBase):
             labelnames=labelnames).labels(*labelvalues)
 
         self.gauge_kv_blocks = prometheus_client.Gauge(
-            'lmdeploy:kv_cache_blocks', 'Logical GPU blocks by accounting method.', labelnames + ['kind'])
+            'lmdeploy:kv_cache_blocks', 'GPU KV blocks by accounting method, excluding reserved blocks.',
+            labelnames + ['kind'])
         self.gauge_oldest_wait = prometheus_client.Gauge(
             'lmdeploy:oldest_waiting_seconds', 'Age of the oldest ordinary scheduler queue entry.', labelnames)
         self.gauge_last_progress = prometheus_client.Gauge(

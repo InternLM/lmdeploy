@@ -9,8 +9,9 @@ LMDeploy 通过 Prometheus 暴露监控指标，并通过 Grafana 提供可视�
 
 ## 调度进度与 PyTorch 队列压力
 
-- `lmdeploy:kv_cache_blocks` 展示逻辑 GPU 块数。`kind="capacity"` 表示总量，`kind="allocated"` 包含为复用保留的块，
-  `kind="used"` 与 `gpu_cache_usage_perc` 的配置一致。不同容量的实例汇总时，用已使用块总和除以容量总和。
+- `lmdeploy:kv_cache_blocks` 排除为填充预留的 GPU 块。`kind="capacity"` 表示可分配的总容量。
+  `kind="allocated"` 包含为复用保留的块，`kind="used"` 统计活跃请求引用的去重块数，关闭仅统计请求的配置时等于已分配块数。
+  `lmdeploy:gpu_cache_usage_perc` 为已使用块数除以可分配总容量。跨实例汇总时，使用已使用块总和除以容量总和。
 - `lmdeploy:preemptions_total` 统计就绪或运行中的序列被抢占后退回等待队列的次数。同一序列多次抢占分别计数。
   清理已结束或已在等待队列中的序列不计入该指标。
   `lmdeploy:evicted_blocks_total` 统计淘汰的前缀缓存块数。
