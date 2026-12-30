@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.16)
+find_package(ASC REQUIRED)
+project(vocab_restore LANGUAGES ASC CXX)
+add_library(vocab_restore SHARED restore.asc)
+target_compile_options(vocab_restore PRIVATE $<$<COMPILE_LANGUAGE:ASC>:--npu-arch=dav-2201>)
