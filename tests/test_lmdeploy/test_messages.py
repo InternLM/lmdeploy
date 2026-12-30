@@ -1,4 +1,5 @@
 
+import numpy as np
 import pytest
 from pydantic import ValidationError
 
@@ -29,6 +30,61 @@ def test_zero_temperature_remains_greedy_with_top_k_disabled():
     sampling = SamplingParam.from_gen_config(GenerationConfig(do_sample=True, top_k=-1, temperature=0))
     assert sampling.top_k == 1
     assert sampling.temperature == 1.0
+
+
+@pytest.mark.parametrize('repetition_penalty', [
+    float('nan'), float('inf'), float('-inf'), 0, 0.0, -0.5, True, False, None, '1.0', 10**400,
+])
+def test_generation_config_rejects_invalid_repetition_penalty(repetition_penalty):
+    with pytest.raises(ValueError, match='repetition_penalty'):
+        GenerationConfig(repetition_penalty=repetition_penalty)
+
+
+@pytest.mark.parametrize('repetition_penalty', [0.5, 1, 1.0, 1.2])
+def test_generation_config_accepts_valid_repetition_penalty(repetition_penalty):
+    cfg = GenerationConfig(repetition_penalty=repetition_penalty)
+    assert cfg.repetition_penalty == repetition_penalty
+
+
+def test_sampling_param_preserves_numpy_scalars():
+    cfg = GenerationConfig(do_sample=True, top_k=20, top_p=np.float32(0.9), min_p=np.float32(0.1),
+                           temperature=np.float32(0.8), repetition_penalty=np.float32(1.2))
+    sampling = SamplingParam.from_gen_config(cfg)
+    assert sampling.top_p == cfg.top_p
+    assert sampling.min_p == cfg.min_p
+    assert sampling.temperature == cfg.temperature
+    assert sampling.repetition_penalty == cfg.repetition_penalty
+
+
+@pytest.mark.parametrize(
+    ('field_name', 'invalid_value', 'expected_default'),
+    [
+        ('repetition_penalty', float('nan'), 1.0),
+        ('repetition_penalty', float('inf'), 1.0),
+        ('repetition_penalty', float('-inf'), 1.0),
+        ('repetition_penalty', 0.0, 1.0),
+        ('repetition_penalty', -1.0, 1.0),
+        ('repetition_penalty', True, 1.0),
+        ('repetition_penalty', '1.2', 1.0),
+        ('top_p', float('nan'), 1.0),
+        ('top_p', float('inf'), 1.0),
+        ('top_p', False, 1.0),
+        ('min_p', float('nan'), 0.0),
+        ('min_p', float('-inf'), 0.0),
+        ('min_p', True, 0.0),
+        ('temperature', float('nan'), 1.0),
+        ('temperature', float('inf'), 1.0),
+        ('temperature', -0.5, 1.0),
+        ('temperature', False, 1.0),
+    ],
+)
+def test_sampling_param_sanitizes_non_finite_and_invalid_values(field_name, invalid_value, expected_default):
+    cfg = GenerationConfig(do_sample=True, top_k=20)
+    setattr(cfg, field_name, invalid_value)
+    sampling = SamplingParam.from_gen_config(cfg)
+    assert getattr(sampling, field_name) == expected_default
+    if field_name == 'temperature':
+        assert sampling.top_k == 20
 
 
 @pytest.mark.parametrize('top_k', [-2, -10])

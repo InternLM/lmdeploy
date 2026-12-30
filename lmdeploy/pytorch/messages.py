@@ -8,7 +8,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from lmdeploy.messages import EngineEvent, EventType, GenerationConfig, LogitsProcessor
+from lmdeploy.messages import EngineEvent, EventType, GenerationConfig, LogitsProcessor, _is_finite_real
 from lmdeploy.pytorch.disagg.conn.protocol import MigrationRequest
 from lmdeploy.pytorch.multimodal.data_type import MultiModalInputs, make_multimodal_content_hash
 
@@ -113,25 +113,21 @@ class SamplingParam:
                                ' with max_new_tokens=0')
         if gen_config.output_last_hidden_state is not None:
             logger.warning('Pytorch Engine does not support output last hidden states.')
-        if top_p < 0 or top_p > 1.0:
-            logger.warning('`top_p` has to be a float > 0 and < 1'
-                           f' but is {top_p}')
+        if not _is_finite_real(top_p) or not 0 <= top_p <= 1:
+            logger.warning('`top_p` must be in [0, 1], but is %s', top_p)
             top_p = 1.0
-        if min_p < 0 or min_p > 1.0:
-            logger.warning('`min_p` has to be a float > 0 and < 1'
-                           f' but is {min_p}')
+        if not _is_finite_real(min_p) or not 0 <= min_p <= 1:
+            logger.warning('`min_p` must be in [0, 1], but is %s', min_p)
             min_p = 0.0
-        if temperature == 0:
+        if not _is_finite_real(temperature) or temperature < 0:
+            logger.warning('`temperature` must be finite and non-negative, but is %s', temperature)
+            temperature = 1.0
+        elif temperature == 0:
             logger.warning('`temperature` is 0, set top_k=1.')
             temperature = 1.0
             top_k = 1
-        if temperature < 0:
-            logger.warning('`temperature` has to be a strictly'
-                           f' positive value, but is {temperature}')
-            temperature = 1.0
-        if repetition_penalty <= 0:
-            logger.warning('`repetition_penalty` has to be a strictly'
-                           f' positive value, but is {repetition_penalty}')
+        if not _is_finite_real(repetition_penalty) or repetition_penalty <= 0:
+            logger.warning('`repetition_penalty` must be finite and positive, but is %s', repetition_penalty)
             repetition_penalty = 1.0
         if max_new_tokens < 0:
             logger.warning('`max_new_tokens` has to be a strictly'
