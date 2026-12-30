@@ -2769,17 +2769,10 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             for layer_idx in range(args.n_layers)
         ])
         self.norm = RMSNorm(args.dim, args.norm_eps, dtype=self.dtype, device=self.device)
-        fp32_head_env = (
-            envs.env_to_bool('LMDEPLOY_V41_FP32_LM_HEAD', False)
-            if 'LMDEPLOY_V41_FP32_LM_HEAD' in os.environ
-            else envs.v41_fp32_lm_head
+        cfg_fp32_lm_head = getattr(
+            config, 'fp32_lm_head', getattr(getattr(config, 'text_config', config), 'fp32_lm_head', False)
         )
-        use_fp32_lm_head = bool(
-            getattr(build_ctx, 'fp32_lm_head', False)
-            or getattr(config, 'fp32_lm_head', False)
-            or getattr(getattr(config, 'text_config', config), 'fp32_lm_head', False)
-            or fp32_head_env
-        )
+        use_fp32_lm_head = bool(getattr(build_ctx, 'fp32_lm_head', False) or cfg_fp32_lm_head)
         head_dtype = torch.float32 if use_fp32_lm_head else self.dtype
         self.head = self.build_lm_head(
             args.dim,

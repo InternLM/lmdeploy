@@ -8,7 +8,13 @@ from typing import Any, Literal
 
 import torch
 
-from lmdeploy.messages import KVTransferConfig, PytorchEngineConfig, QuantPolicy
+from lmdeploy.messages import (
+    _TRACKED_CACHE_DEFAULTS,
+    KVTransferConfig,
+    PytorchEngineConfig,
+    QuantPolicy,
+    _UnsetInt,
+)
 from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.utils import maybe_register_config_serialize_by_value
@@ -188,12 +194,12 @@ class CacheConfig:
     num_state_caches: int = None
     # Internal geometry derived from the model/backend state layout at startup.
     compact_state_capacity: 'SSMStateCapacity | None' = None
-    prefix_cache_state_budget: int = 0
+    prefix_cache_state_budget: int = _UnsetInt(0)
     prefix_cache_decode_state_interval: int = 0
     prefix_cache_decode_save_first: bool = False
     prefix_cache_decode_store_last_only: bool = field(default=False, kw_only=True)
-    prefill_save_alignment: int = 1024
-    prefill_save_last_only: bool = False
+    prefill_save_alignment: int = _UnsetInt(1024)
+    prefill_save_last_only: bool | None = None
     mooncake_state_save_slots: int = 8
     # Model-owned checkpoint validity constraint, independent of prefill chunking.
     prefix_cache_block_aligned: bool = False
@@ -221,7 +227,7 @@ class CacheConfig:
     decoder_swa_bounded_replay: Literal['off', 'mask', 'compact'] | None = None
     hot_swa_pool_backend: Literal['host', 'hbm'] | None = None
     hot_swa_pool_slots: int | None = None
-    hot_swa_ttl_sec: float = 180.0
+    hot_swa_ttl_sec: float | None = None
     swa_alignment: int = 0
     swa_window_size: int = 0
     swa_require_exact: bool = False
@@ -261,6 +267,19 @@ class CacheConfig:
         if self.store_state_specs is not None:
             return bool(self.store_state_specs)
         return bool(self.states_shapes) and not self.bounded_swa
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in _TRACKED_CACHE_DEFAULTS:
+            unset = self.__dict__.get('_unset_cache_fields')
+            if unset is None:
+                unset = set()
+                object.__setattr__(self, '_unset_cache_fields', unset)
+            if isinstance(value, _UnsetInt) or value is None:
+                unset.add(name)
+                value = _TRACKED_CACHE_DEFAULTS[name]
+            else:
+                unset.discard(name)
+        object.__setattr__(self, name, value)
 
     def __post_init__(self):
         """Post init."""
@@ -857,10 +876,10 @@ class ModelConfig:
             replayssm_buffer_len=replayssm_buffer_len,
             device_type=device_type,
         )
-        fp32_lm_head = False
+        fp32_lm_head = bool(model_config.fp32_lm_head)
         if hf_overrides is not None:
             logger.warning(f'Overriding HF config with {hf_overrides}')
-            fp32_lm_head = hf_overrides.get('fp32_lm_head', False)
+            fp32_lm_head = bool(hf_overrides.get('fp32_lm_head', fp32_lm_head))
             override_hf_config(model_config.hf_config, hf_overrides)
 
         if online_dspark:

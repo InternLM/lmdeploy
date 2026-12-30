@@ -3434,7 +3434,6 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         # A06: centralized V4.1/Engram env attributes exist in envs.py.
         for attr in (
             'v41_fp8_b32_gemv',
-            'v41_fp32_lm_head',
             'v41_engram_frozen',
             'v41_cudagraph_warmup_max_len',
             'engram_placement',
@@ -3444,6 +3443,7 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
             'engram_load_on_empty_init',
         ):
             assert hasattr(envs, attr), f'Missing envs.{attr}'
+        assert not hasattr(envs, 'v41_fp32_lm_head')
 
         # Configurations: prefix_cache_block_aligned, dynamic engram history width (skipped when no Engram), fp32 head.
         cfg_no_eng = _make_tiny_v41_config(num_layers=4, quantized=False)
@@ -3454,13 +3454,12 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         assert 'v41_engram_history' not in spec_names
         assert mcfg_no_eng.fp32_lm_head is False
 
-        monkeypatch.setenv('LMDEPLOY_V41_FP32_LM_HEAD', '1')
         cfg_eng5 = _make_engram_v41_config(engram_layer_ids=[1])
         cfg_eng5.text_config.engram_max_ngram_size = 5
         mcfg_eng5 = DeepseekV41ModelConfigBuilder.build(cfg_eng5)
         specs5 = {s.name: s for s in mcfg_eng5.state_cache_specs}
         assert specs5['v41_engram_history'].shape == (4,)
-        assert mcfg_eng5.fp32_lm_head is True
+        assert mcfg_eng5.fp32_lm_head is False
 
         from types import SimpleNamespace
 
@@ -3474,9 +3473,48 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         bm_ctx = _build_ctx_for_config(cfg_no_eng, enable_return_routed_experts=False)
         with build_model_context(bm_ctx):
             m_meta = DeepseekV41ForCausalLM(cfg_no_eng, StepContextManager(bm_ctx), dtype=torch.bfloat16, device='meta')
-        assert m_meta.head.weight.dtype == torch.float32
+        assert m_meta.head.weight.dtype == torch.bfloat16
         assert m_meta.layers[0].ffn.gate.router_gemm is None
         assert m_meta.layers[1].attn.compressor.router_gemm is None
+
+        # Existing hf_overrides={'fp32_lm_head': ...} path drives model.head.weight.dtype without env override.
+        from lmdeploy.pytorch.config import ModelConfig
+
+        monkeypatch.setenv('LMDEPLOY_V41_FP32_LM_HEAD', '1')
+        monkeypatch.setattr('lmdeploy.pytorch.config.is_bf16_supported', lambda *a, **kw: True)
+        monkeypatch.setattr(
+            'lmdeploy.pytorch.transformers.config_from_pretrained',
+            lambda *a, **kw: _make_tiny_v41_config(num_layers=4, quantized=False),
+        )
+        mcfg_fp32 = ModelConfig.from_pretrained(
+            'dummy-v41',
+            dtype='bfloat16',
+            hf_overrides={'fp32_lm_head': True},
+            device_type='cuda',
+        )
+        assert mcfg_fp32.fp32_lm_head is True
+        bm_fp32 = _build_ctx_for_config(mcfg_fp32.hf_config, enable_return_routed_experts=False)
+        bm_fp32.fp32_lm_head = mcfg_fp32.fp32_lm_head
+        with build_model_context(bm_fp32):
+            m_fp32 = DeepseekV41ForCausalLM(
+                mcfg_fp32.hf_config, StepContextManager(bm_fp32), dtype=torch.bfloat16, device='meta'
+            )
+        assert m_fp32.head.weight.dtype == torch.float32
+
+        mcfg_bf16 = ModelConfig.from_pretrained(
+            'dummy-v41',
+            dtype='bfloat16',
+            hf_overrides={'fp32_lm_head': False},
+            device_type='cuda',
+        )
+        assert mcfg_bf16.fp32_lm_head is False
+        bm_bf16 = _build_ctx_for_config(mcfg_bf16.hf_config, enable_return_routed_experts=False)
+        bm_bf16.fp32_lm_head = mcfg_bf16.fp32_lm_head
+        with build_model_context(bm_bf16):
+            m_bf16 = DeepseekV41ForCausalLM(
+                mcfg_bf16.hf_config, StepContextManager(bm_bf16), dtype=torch.bfloat16, device='meta'
+            )
+        assert m_bf16.head.weight.dtype == torch.bfloat16
 
     def test_replay_guards_r12_chunk_prefix_mooncake_and_cudagraph_warmup_variants(self, monkeypatch):
         """R12, C03, C05: replay guards for global R3, non-final chunks, prefix
@@ -4128,11 +4166,71 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         monkeypatch.delenv('LMDEPLOY_V41_PREFILL_SAVE_ALIGNMENT', raising=False)
         ccfg = CacheConfig(max_batches=4, block_size=64, num_cpu_blocks=4, num_gpu_blocks=16, window_size=-1)
         ccfg.enable_prefix_caching = True
-        ccfg.prefix_cache_state_budget = 0
         mcfg.update_cache_config_func(ccfg)
         assert ccfg.prefix_cache_state_budget == V41_DEFAULT_PREFIX_CACHE_STATE_BUDGET == 1024
         assert ccfg.prefill_save_last_only is True
         assert ccfg.prefill_save_alignment == V41_DEFAULT_PREFILL_SAVE_ALIGNMENT == 128
+
+        # Explicit checkpoint settings (0 / 1024 / False) are preserved across direct, engine, and CLI construction.
+        import argparse
+
+        from lmdeploy.cli.utils import ArgumentHelper
+        from lmdeploy.messages import PytorchEngineConfig
+        from lmdeploy.pytorch.engine.config_builder import ConfigBuilder
+
+        ccfg_explicit = CacheConfig(
+            max_batches=4,
+            block_size=64,
+            num_cpu_blocks=4,
+            num_gpu_blocks=16,
+            window_size=-1,
+            enable_prefix_caching=True,
+            prefix_cache_state_budget=0,
+            prefill_save_alignment=1024,
+            prefill_save_last_only=False,
+        )
+        mcfg.update_cache_config_func(ccfg_explicit)
+        assert ccfg_explicit.prefix_cache_state_budget == 0
+        assert ccfg_explicit.prefill_save_alignment == 1024
+        assert ccfg_explicit.prefill_save_last_only is False
+
+        eng_explicit = PytorchEngineConfig(
+            max_batch_size=4,
+            enable_prefix_caching=True,
+            prefix_cache_state_budget=0,
+            prefill_save_alignment=1024,
+            prefill_save_last_only=False,
+        )
+        ccfg_from_eng = ConfigBuilder.build_cache_config(eng_explicit)
+        mcfg.update_cache_config_func(ccfg_from_eng)
+        assert ccfg_from_eng.prefix_cache_state_budget == 0
+        assert ccfg_from_eng.prefill_save_alignment == 1024
+        assert ccfg_from_eng.prefill_save_last_only is False
+
+        parser = argparse.ArgumentParser()
+        ArgumentHelper.prefix_cache_state_budget(parser)
+        ArgumentHelper.prefill_save_alignment(parser)
+        ArgumentHelper.prefill_save_last_only(parser)
+        cli_default_cc = ConfigBuilder.build_cache_config(
+            PytorchEngineConfig(max_batch_size=4, enable_prefix_caching=True, **vars(parser.parse_args([])))
+        )
+        mcfg.update_cache_config_func(cli_default_cc)
+        assert cli_default_cc.prefix_cache_state_budget == 1024
+        assert cli_default_cc.prefill_save_alignment == 128
+        assert cli_default_cc.prefill_save_last_only is True
+
+        cli_explicit_args = parser.parse_args([
+            '--prefix-cache-state-budget', '0',
+            '--prefill-save-alignment', '1024',
+            '--no-prefill-save-last-only',
+        ])
+        cli_explicit_cc = ConfigBuilder.build_cache_config(
+            PytorchEngineConfig(max_batch_size=4, enable_prefix_caching=True, **vars(cli_explicit_args))
+        )
+        mcfg.update_cache_config_func(cli_explicit_cc)
+        assert cli_explicit_cc.prefix_cache_state_budget == 0
+        assert cli_explicit_cc.prefill_save_alignment == 1024
+        assert cli_explicit_cc.prefill_save_last_only is False
 
         # Explicit non-zero budget & custom alignment are preserved; odd block_size or alignment rejected.
         ccfg2 = CacheConfig(max_batches=4, block_size=64, num_cpu_blocks=4, num_gpu_blocks=16, window_size=-1)

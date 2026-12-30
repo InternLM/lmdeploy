@@ -628,15 +628,16 @@ class ArgumentHelper:
             parser.add_argument(f'--{side}-swa-bounded-replay', choices=['off', 'mask', 'compact'], default=None)
         parser.add_argument('--hot-swa-pool-backend', choices=['host', 'hbm'], default=None)
         parser.add_argument('--hot-swa-pool-slots', type=int, default=None)
-        parser.add_argument('--hot-swa-ttl-sec', type=float, default=180.0)
+        parser.add_argument('--hot-swa-ttl-sec', type=float, default=None)
 
     @staticmethod
     def prefix_cache_state_budget(parser):
         """Add argument prefix_cache_state_budget to parser."""
+        from lmdeploy.messages import _UnsetInt
 
         return parser.add_argument('--prefix-cache-state-budget',
                                    type=int,
-                                   default=0,
+                                   default=_UnsetInt(0),
                                    help='Extra SSM state-cache slots budgeted for prefix-cache checkpoints. '
                                    '0 adds no extra slots, but checkpoints may borrow idle runtime state slots. '
                                    'Only used by the PyTorch engine.')
@@ -676,9 +677,11 @@ class ArgumentHelper:
     @staticmethod
     def prefill_save_alignment(parser):
         """Add the shared prefill state-checkpoint alignment."""
+        from lmdeploy.messages import _UnsetInt
+
         return parser.add_argument('--prefill-save-alignment',
                                    type=int,
-                                   default=1024,
+                                   default=_UnsetInt(1024),
                                    help='Token alignment for linear-attention prefill state checkpoints, shared by '
                                    'local prefix caching and Mooncake Store. Also aligns the first decode checkpoint '
                                    'with --prefix-cache-decode-save-first. Must be a positive multiple of actual cache '
@@ -690,7 +693,8 @@ class ArgumentHelper:
     def prefill_save_last_only(parser):
         """Add the final prefill checkpoint policy."""
         return parser.add_argument('--prefill-save-last-only',
-                                   action='store_true',
+                                   action=argparse.BooleanOptionalAction,
+                                   default=None,
                                    help='Save local prefix checkpoints and Mooncake caches only at the last safe '
                                    'prefill-save-alignment boundary before the end of each prefill. '
                                    'Leaves at least one input token for prefix reuse. '

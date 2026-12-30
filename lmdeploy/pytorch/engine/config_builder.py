@@ -108,6 +108,9 @@ class ConfigBuilder:
             # reserve 1 blocks for dummy input and padding
             num_reserved_gpu_blocks=1,
             kv_transfer_config=copy.deepcopy(engine_config.kv_transfer_config))
+        unset_fields = getattr(engine_config, '_unset_cache_fields', None)
+        if unset_fields is not None:
+            object.__setattr__(cache_config, '_unset_cache_fields', set(unset_fields))
         if model_config is not None and (model_config.state_cache_specs or not model_config.states_shapes):
             cache_config.bind_store_state_specs(model_config.state_cache_specs)
         return cache_config

@@ -334,7 +334,6 @@ with set_envs():
     v41_decoder_replay_cudagraph = env_to_bool('LMDEPLOY_V41_DECODER_REPLAY_CUDAGRAPH', True)
     # DeepSeek-V4.1 GEMV / LM-head / Engram / Prefix-cache / CUDA-graph controls.
     v41_fp8_b32_gemv = env_to_bool('LMDEPLOY_V41_FP8_B32_GEMV', True)
-    v41_fp32_lm_head = env_to_bool('LMDEPLOY_V41_FP32_LM_HEAD', False)
     v41_engram_frozen = env_to_bool('LMDEPLOY_V41_ENGRAM_FROZEN', True)
     v41_prefix_cache_state_budget = max(0, env_to_int('LMDEPLOY_V41_PREFIX_CACHE_STATE_BUDGET', 1024))
     v41_prefill_save_last_only = env_to_bool('LMDEPLOY_V41_PREFILL_SAVE_LAST_ONLY', True)

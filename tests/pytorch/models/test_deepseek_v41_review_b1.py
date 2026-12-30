@@ -533,9 +533,14 @@ def test_force_exact_swa_metadata_controls_paged_prefill_and_swa_fp8(monkeypatch
     assert runner._should_use_paged_prefill(replay_meta, q_3d, index_out) is False
     assert runner._deterministic_swa_fp8_enabled(replay_meta) is True
 
-    # Explicit env overrides still take precedence.
+    # Exact/deterministic requirements take precedence over LMDEPLOY_V41_DETERMINISTIC_SWA_FP8=0,
+    # while non-exact prefill still respects the env toggle.
     monkeypatch.setenv('LMDEPLOY_V41_DETERMINISTIC_SWA_FP8', '0')
-    assert runner._deterministic_swa_fp8_enabled(exact_meta) is False
+    assert runner._deterministic_swa_fp8_enabled(exact_meta) is True
+    assert runner._deterministic_swa_fp8_enabled(base_meta) is False
+    runner.deterministic = True
+    assert runner._deterministic_swa_fp8_enabled(base_meta) is True
+    runner.deterministic = False
     monkeypatch.setenv('LMDEPLOY_V41_DETERMINISTIC_SWA_FP8', '1')
     assert runner._deterministic_swa_fp8_enabled(base_meta) is True
 

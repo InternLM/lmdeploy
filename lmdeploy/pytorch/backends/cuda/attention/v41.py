@@ -1731,12 +1731,14 @@ class V41AttentionRunner:
     def _deterministic_swa_fp8_enabled(self, meta=None) -> bool:
         """Return whether flatten prefill should quantize current-chunk SWA KV
         to match the ring buffer FP8 format."""
+        if self.deterministic or getattr(meta, 'force_exact_swa', False):
+            return True
         raw = os.environ.get('LMDEPLOY_V41_DETERMINISTIC_SWA_FP8', '').strip().lower()
         if raw in ('1', 'true', 'on', 'yes'):
             return True
         if raw in ('0', 'false', 'off', 'no'):
             return False
-        return bool(self.deterministic or getattr(meta, 'force_exact_swa', False))
+        return False
 
     def _forward_prefill(
         self,

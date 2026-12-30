@@ -45,9 +45,16 @@ def _maker(scheduler):
 
 
 def _prefill(maker, seq):
-    inputs = SimpleNamespace(is_dummy=False, is_chunk=False, is_first_chunk=True, is_last_chunk=True,
-                             seq_length=torch.tensor([seq.num_token_ids]), swa_seed_replica=False,
-                             log_info=lambda: 'test prefill')
+    inputs = SimpleNamespace(
+        is_decoding=False,
+        is_dummy=False,
+        is_chunk=False,
+        is_first_chunk=True,
+        is_last_chunk=True,
+        seq_length=torch.tensor([seq.num_token_ids]),
+        swa_seed_replica=False,
+        log_info=lambda: 'test prefill',
+    )
     maker._set_swa_prefill(inputs, [seq])
     return inputs
 
