@@ -1061,10 +1061,11 @@ class XmlToolParser(ToolParser):
         schema_type, allows_null, literals = self._resolve_schema_coercion(schema, root_schema, budget=budget)
         try:
             stripped = raw_value.strip()
-            if stripped.lower() == 'null':
-                # Lowercase null is the JSON literal. Other spellings can be
-                # distinct string choices, e.g. enum: ["NULL", null]. Preserve
-                # them unless the string interpretation is ruled out.
+            if stripped.lower() == 'null' or stripped == 'None':
+                # Lowercase null is the JSON literal. Other spellings, such as
+                # the Python None that chat templates write, can be distinct
+                # string choices, e.g. enum: ["NULL", null]. Preserve them
+                # unless the string interpretation is ruled out.
                 if not allows_null:
                     return raw_value
                 if (stripped != 'null'
