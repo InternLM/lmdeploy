@@ -1,8 +1,9 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import enum
+import math
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 import torch
@@ -801,6 +802,7 @@ class Response:
     index: int = 0
     routed_experts: Any = None
     cached_tokens: int = 0
+    timing: dict[str, Any] | None = None
     error_code: str | None = None
     error_message: str | None = None
 
@@ -947,6 +949,59 @@ class RequestMetrics:
     # Keep absent summaries out of per-token pickle payloads. The first API
     # read after an accepted prefill attaches the summary only once.
     prefill: PrefillMetrics | None = field(default=None, init=False)
+
+
+def _elapsed(start: float | None, end: float | None) -> float | None:
+    if start is None or end is None:
+        return None
+    if not (math.isfinite(start) and math.isfinite(end)) or start <= 0 or end < start:
+        return None
+    return end - start
+
+
+def request_timing(metrics: RequestMetrics | None, generated_tokens: int) -> dict[str, Any] | None:
+    """Host-side timing summary of one finished request, in seconds.
+
+    Derived from the engine's own token timestamps and events: queue wait (first QUEUED to first SCHEDULED), prefill
+    (first SCHEDULED to first token), decode (first to last token), per-token decode time, external store lookup and KV
+    load, plus the prefill summary and token counters. Wall-clock timestamps are only compared within one engine
+    process.
+    """
+    if metrics is None:
+        return None
+    queued = scheduled = lookup_start = kv_start = None
+    lookup_s = kv_load_s = 0.0
+    for event in metrics.engine_events:
+        stamp = event.timestamp if math.isfinite(event.timestamp) and event.timestamp > 0 else None
+        name = event.type.name
+        if name == 'QUEUED' and queued is None:
+            queued = stamp
+        elif name == 'SCHEDULED' and scheduled is None:
+            scheduled = stamp
+        elif name == 'KV_LOOKUP_STARTED':
+            lookup_start = stamp
+        elif name in ('KV_LOOKUP_FINISHED', 'KV_LOOKUP_CANCELLED'):
+            lookup_s += _elapsed(lookup_start, stamp) or 0.0
+            lookup_start = None
+        elif name == 'KV_LOAD_STARTED':
+            kv_start = stamp
+        elif name in ('KV_LOAD_FINISHED', 'KV_LOAD_FAILED', 'KV_LOAD_CANCELLED'):
+            kv_load_s += _elapsed(kv_start, stamp) or 0.0
+            kv_start = None
+    first = metrics.first_token_timestamp if math.isfinite(metrics.first_token_timestamp) else None
+    last = metrics.token_timestamp if math.isfinite(metrics.token_timestamp) else None
+    decode_s = _elapsed(first, last)
+    return {
+        'queue_s': _elapsed(queued, scheduled),
+        'prefill_s': _elapsed(scheduled, first),
+        'decode_s': decode_s,
+        'tpot_s': decode_s / (generated_tokens - 1) if decode_s is not None and generated_tokens > 1 else None,
+        'lookup_s': lookup_s,
+        'kv_load_s': kv_load_s,
+        'generated_tokens': generated_tokens,
+        'cached_tokens': metrics.cached_tokens,
+        'prefill': asdict(metrics.prefill) if metrics.prefill is not None else None,
+    }
 
 
 @dataclass

@@ -185,7 +185,9 @@ def register(router: APIRouter, server_context) -> None:
                 input_top_logprobs=input_top_logprobs,
                 prompt_tokens=res.input_token_len,
                 routed_experts=routed_experts,
-                completion_tokens=res.generate_token_len)
+                completion_tokens=res.generate_token_len,
+                timing=getattr(res, 'timing', None)
+                if res.finish_reason is not None and request.return_timing else None)
 
             return GenerateReqOutput(text=text, output_ids=output_ids, meta_info=meta,
                                      prompt_token_ids=prompt_token_ids)

@@ -477,7 +477,7 @@ class EngineLoop:
                 spec_info = dict(num_draft_tokens=proposed, num_accepted_tokens=accepted)
                 if verified_lengths is not None:
                     spec_info['num_verified_tokens'] = int(verified_lengths[idx])
-            if TRACE_ENABLED and len(token_ids) and not msg.resp.first_token_timestamp:
+            if len(token_ids) and not msg.resp.first_token_timestamp:
                 msg.resp.first_token_timestamp = new_token_timestamp
             cached_tokens = msg.cached_tokens
             if msg.remote_prefill_cached_tokens is not None:
