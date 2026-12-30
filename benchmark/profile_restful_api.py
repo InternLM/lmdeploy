@@ -303,6 +303,9 @@ async def async_request_openai_chat_completions(
                                 pass
                             else:
                                 data = json.loads(chunk)
+                                # A request can fail after the server has started an HTTP 200 stream.
+                                if data.get('error') is not None or data.get('object') == 'error':
+                                    raise RuntimeError(f'Chat completion stream failed: {chunk}')
 
                                 # Check if this chunk contains content
                                 delta = data.get('choices', [{}])[0].get('delta', {})
