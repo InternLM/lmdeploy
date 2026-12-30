@@ -35,6 +35,10 @@ from lmdeploy.pytorch.kernels.cuda.v41_router import (
 from lmdeploy.pytorch.nn import rms_scale
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+requires_sm89 = pytest.mark.skipif(
+    not (torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 9)),
+    reason='SM89+ FP8 (fp8e4nv) CUDA device required',
+)
 
 
 @contextmanager
@@ -345,6 +349,7 @@ def test_hc_mixes_prefill_cuda_graph_zero_sync():
 # ---------------------------------------------------------------------------
 
 
+@requires_sm89
 def test_v41_decode_zero_copy_window_and_comp_cache(monkeypatch: pytest.MonkeyPatch):
     torch.manual_seed(600)
     w_size = 128
@@ -790,6 +795,7 @@ def test_indexer_pre_shard_interleaved_projections(monkeypatch):
     assert runner.get_prefill_tp_shard_spec(259, meta, x.device) is None
 
 
+@requires_sm89
 def test_block32_opt_in_large_m_matches_quantized_reference(monkeypatch):
     from lmdeploy.pytorch.backends.cuda.blockedf8_modules import Block32BF16DequantLinearBlockedF8Impl
     from lmdeploy.pytorch.kernels.cuda.blocked_gemm_fp8 import quant_fp8

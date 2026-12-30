@@ -259,7 +259,7 @@ class MooncakeStoreScheduler:
         recompute_tokens = recompute_blocks * block_size
         lookup_alignment = self._cache_config.lookup_alignment
         max_hit_tokens = max(0, token_len - recompute_tokens) // lookup_alignment * lookup_alignment
-        if self._cache_config.bounded_swa:
+        if getattr(self._cache_config, 'bounded_swa', False):
             # Cap the reusable part before adding the draft verification margin.
             max_hit_tokens = bounded_store_step(request, self._cache_config, max_hit_tokens)
         retry_limit = self._retry_limits.get(int(request.seq_id))
@@ -290,7 +290,7 @@ class MooncakeStoreScheduler:
         paging aligns the actual load range before calling
         ``update_state_after_alloc``.
         """
-        if self._cache_config.bounded_swa:
+        if getattr(self._cache_config, 'bounded_swa', False):
             num_computed_tokens = max(num_computed_tokens, getattr(request.prefix_cache, 'swa_write_floor', 0))
         token_len, recompute_blocks = self._lookup_range(request, num_computed_tokens)
         req_id = int(request.seq_id)
@@ -308,7 +308,7 @@ class MooncakeStoreScheduler:
             # that result while it still extends the local prefix. Once local KV
             # catches up, discard the stale plan and lookup the current (possibly
             # longer) request prefix below.
-            if self._cache_config.bounded_swa:
+            if getattr(self._cache_config, 'bounded_swa', False):
                 limit = token_len - recompute_blocks * block_size
                 step = bounded_store_step(request, self._cache_config, min(plan.remote_token_len, limit))
                 if step != plan.remote_token_len:
@@ -366,7 +366,7 @@ class MooncakeStoreScheduler:
             if (predecessor and predecessor % lookup_alignment == 0
                     and request.is_prefix_cache_boundary_safe(predecessor)):
                 request.prefix_cache.store_prefill_predecessor = predecessor
-        elif self._cache_config.bounded_swa:
+        elif getattr(self._cache_config, 'bounded_swa', False):
             limit = token_len - recompute_blocks * block_size
             remote_token_len = bounded_store_step(request, self._cache_config, min(remote_token_len, limit))
         else:
@@ -450,7 +450,7 @@ class MooncakeStoreScheduler:
         if (local_token_len < 0 or local_token_len % block_size != 0
                 or remote_token_len % block_size != 0):
             raise ValueError('Mooncake load token bounds must be non-negative and block aligned')
-        if self._cache_config.bounded_swa and (
+        if getattr(self._cache_config, 'bounded_swa', False) and (
             remote_token_len % self._cache_config.lookup_alignment
             or local_token_len < getattr(request.prefix_cache, 'swa_write_floor', 0)
         ):
@@ -533,7 +533,7 @@ class MooncakeStoreScheduler:
         lookahead = self._cache_config.prefix_cache_token_lookahead
         # A terminal suffix has no later checkpoint at which to retry. Its
         # logical leases provide backpressure until the sender completes.
-        terminal_blocks = step_input.is_decode_checkpoint and self._cache_config.bounded_swa
+        terminal_blocks = step_input.is_decode_checkpoint and getattr(self._cache_config, 'bounded_swa', False)
         save_requests = []
         for index, (request, token_len, request_blocks, request_logical_blocks) in enumerate(zip(
                 running, token_lens, block_ids, logical_block_ids, strict=True)):
@@ -1068,7 +1068,7 @@ class MooncakeStoreScheduler:
                     # Hybrid runtime state may be partially overwritten. Paging
                     # releases the whole request and retries local matching.
                     self._next_save_block[req_id] = (
-                        0 if self._is_hybrid or self._cache_config.bounded_swa
+                        0 if self._is_hybrid or getattr(self._cache_config, 'bounded_swa', False)
                         else request.remote_block_count - len(request.block_ids)
                     )
             else:

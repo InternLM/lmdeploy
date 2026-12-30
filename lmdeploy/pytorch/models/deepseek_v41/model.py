@@ -6504,7 +6504,9 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                 self._loaded_external_keys.update((weight_name, scale_name))
                 continue
             # An incomplete online pair must fail validation, never fall back to stale bytes.
-            if getattr(store, '_mutated_online', False):
+            if (getattr(store, '_mutated_online', False)
+                    and (store._weight_populated != store._scale_populated
+                         or layer.layer_id not in getattr(self, '_online_engram_invalidated_layers', ()))):
                 continue
             prefix = f'layers.{layer.layer_id}.engram.embed'
             layer.engram.load_embed_from_source(

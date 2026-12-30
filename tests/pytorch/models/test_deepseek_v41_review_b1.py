@@ -16,6 +16,10 @@ import pytest
 import torch
 
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+sm89 = pytest.mark.skipif(
+    not (torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 9)),
+    reason='SM89+ FP8 (fp8e4nv) required',
+)
 
 
 # ---------------------------------------------------------------------------
@@ -163,7 +167,7 @@ def test_mega_moe_dp_max_rows_ep_never_shrinks_below_padded_rows(monkeypatch):
     assert used_prefill == [24]
 
 
-@cuda
+@sm89
 def test_mega_moe_cuda_graph_warmup_and_replay_preserves_routed_tokens(monkeypatch):
     """Capture MegaMoE staging in a real CUDA graph during is_dummy=True
     warmup, then replay real tokens and verify routed expert weights/ids are
@@ -295,7 +299,7 @@ def test_cuda_graph_runner_update_inputs_skips_sync_tp_size_when_model_rejects_g
 # ---------------------------------------------------------------------------
 
 
-@cuda
+@sm89
 def test_flatten_v4_kv_negative_phys_block_writes_zeros():
     from lmdeploy.pytorch.consts import V4_PACKED_TOKEN_DIM
     from lmdeploy.pytorch.kernels.cuda.v4_flatten_kv import flatten_v4_kv
@@ -350,7 +354,7 @@ def test_flatten_v4_kv_negative_phys_block_writes_zeros():
 # ---------------------------------------------------------------------------
 
 
-@cuda
+@sm89
 @pytest.mark.parametrize('via_env', [False, True])
 def test_deterministic_swa_prefill_chunked_128_plus_1_matches_unchunked_129(monkeypatch, via_env):
     from lmdeploy.pytorch.backends.cuda.attention.v41 import (
