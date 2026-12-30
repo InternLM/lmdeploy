@@ -322,6 +322,12 @@ class ChatRunner:
                         is_last_delta=is_last_delta,
                         stop_sequence=stop_sequence if is_last_delta else None,
                     )
+        except Exception:
+            # Closing an unfinished engine stream after a parser or validation
+            # failure must not look like a client disconnect.
+            if hasattr(self.session, 'output_error'):
+                self.session.output_error = True
+            raise
         finally:
             await self.close()
 

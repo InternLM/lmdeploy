@@ -189,9 +189,11 @@ def update_cache_config(cache_config, *, state_specs=None, force_exact=False, ho
         raise ValueError(f'Invalid hot_swa_pool_backend={backend!r}.')
     cfg.hot_swa_pool_backend = backend
     slots = int(_option(cfg, 'hot_swa_pool_slots', 1024 if backend == 'host' else 256))
-    ttl = getattr(cfg, 'hot_swa_ttl_sec', 180.0)
-    if ttl == 180.0:
+    ttl = getattr(cfg, 'hot_swa_ttl_sec', None)
+    if ttl is None:
         ttl = envs.env_to_float('LMDEPLOY_V41_HOT_SWA_TTL_SEC', envs.v41_hot_swa_ttl_sec)
+    else:
+        ttl = float(ttl)
     if slots < 0 or not math.isfinite(ttl) or ttl < 0:
         raise ValueError('Hot SWA pool slots and TTL must be nonnegative and finite.')
     cfg.hot_swa_ttl_sec = ttl
@@ -206,14 +208,23 @@ def update_cache_config(cache_config, *, state_specs=None, force_exact=False, ho
     elif getattr(cfg, 'store_state_specs', None) == ():
         # Anonymous legacy layouts have no declarations to bind.
         cfg.store_state_specs = None
+    unset_fields = getattr(cfg, '_unset_cache_fields', None)
+
+    def _is_unset(field_name: str) -> bool:
+        if unset_fields is not None:
+            return field_name in unset_fields
+        return field_name not in getattr(cfg, '__dict__', {})
+
     if not exact:
         cfg.prefix_cache_state_budget = 0
     prefill_align = getattr(cfg, 'prefill_save_alignment', None)
     if prefill_align is not None:
-        if getattr(cfg, 'enable_prefix_caching', False) and prefill_align == 1024:
+        if getattr(cfg, 'enable_prefix_caching', False) and _is_unset('prefill_save_alignment'):
             prefill_align = envs.env_to_int(
                 'LMDEPLOY_V41_PREFILL_SAVE_ALIGNMENT', envs.v41_prefill_save_alignment)
             cfg.prefill_save_alignment = prefill_align
+            if unset_fields is not None:
+                unset_fields.add('prefill_save_alignment')
         if prefill_align <= 0 or prefill_align % V41_SWA_ALIGNMENT:
             raise ValueError('DeepSeek-V4.1 requires even prefill_save_alignment in blocks (multiple of 128 tokens).')
     if exact and getattr(cfg, 'prefix_cache_decode_state_interval', 0) % V41_SWA_ALIGNMENT:
@@ -240,7 +251,7 @@ def update_cache_config(cache_config, *, state_specs=None, force_exact=False, ho
     if cache_config.block_size % 2 != 0:
         raise ValueError(f'DeepSeek-V4.1 r2 state caches require even block_size, got {cache_config.block_size}.')
     if exact and getattr(cache_config, 'enable_prefix_caching', False):
-        if getattr(cache_config, 'prefix_cache_state_budget', 0) == 0:
+        if _is_unset('prefix_cache_state_budget'):
             default_budget = (
                 max(
                     0,
@@ -253,23 +264,27 @@ def update_cache_config(cache_config, *, state_specs=None, force_exact=False, ho
             )
             if default_budget > 0:
                 logger.info(
-                    'DeepSeek-V4.1 prefix caching enabled with prefix_cache_state_budget=0; '
+                    'DeepSeek-V4.1 prefix caching enabled without explicit prefix_cache_state_budget; '
                     'defaulting prefix_cache_state_budget=%d so SWA/r2/Engram state checkpoints remain active.',
                     default_budget,
                 )
                 cache_config.prefix_cache_state_budget = default_budget
-        if getattr(cache_config, 'prefill_save_last_only', False) is False:
+                if unset_fields is not None:
+                    unset_fields.add('prefix_cache_state_budget')
+        if _is_unset('prefill_save_last_only'):
             default_last_only = (
                 envs.env_to_bool('LMDEPLOY_V41_PREFILL_SAVE_LAST_ONLY', True)
                 if 'LMDEPLOY_V41_PREFILL_SAVE_LAST_ONLY' in os.environ
                 else bool(envs.v41_prefill_save_last_only)
             )
+            cache_config.prefill_save_last_only = bool(default_last_only)
             if default_last_only:
                 logger.info(
                     'DeepSeek-V4.1 prefix caching: defaulting prefill_save_last_only=True '
                     'to prevent multi-chunk state-checkpoint eviction thrashing.'
                 )
-                cache_config.prefill_save_last_only = True
+            if unset_fields is not None:
+                unset_fields.add('prefill_save_last_only')
 
 
 class DeepseekV41ModelConfigBuilder(AutoModelConfigBuilder):
@@ -355,13 +370,8 @@ class DeepseekV41ModelConfigBuilder(AutoModelConfigBuilder):
         # Backward-compat bridge to keep scheduler.is_ssm enabled.
         config.states_shapes = [(tuple(spec.shape), spec.dtype) for spec in state_specs]
         config.block_size = V41_BLOCK_SIZE
-        fp32_head_env = (
-            envs.env_to_bool('LMDEPLOY_V41_FP32_LM_HEAD', False)
-            if 'LMDEPLOY_V41_FP32_LM_HEAD' in os.environ
-            else envs.v41_fp32_lm_head
-        )
         config.fp32_lm_head = bool(
-            getattr(hf_config, 'fp32_lm_head', getattr(text_config, 'fp32_lm_head', False)) or fp32_head_env
+            getattr(hf_config, 'fp32_lm_head', getattr(text_config, 'fp32_lm_head', False))
         )
         dist_config = kwargs.get('dist_config')
         device_type = kwargs.get('device_type') or 'cuda'

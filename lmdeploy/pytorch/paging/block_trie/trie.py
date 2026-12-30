@@ -159,8 +159,9 @@ class BlockTrie:
         self.swa_config = cache_config if getattr(cache_config, 'swa_alignment', 0) else None
         self.hot_swa = None
         if enabled and self.swa_config is not None and cache_config.bounded_swa:
+            ttl_sec = 180.0 if cache_config.hot_swa_ttl_sec is None else cache_config.hot_swa_ttl_sec
             self.hot_swa = HotSWALifecycle(self, checkpoint_state_manager, cache_config.hot_swa_pool_slots or 0,
-                                           cache_config.hot_swa_ttl_sec)
+                                           ttl_sec)
             self._preserve_writable_blocks = True
         self._use_checkpoints = checkpoint_state_manager is not None and self.hot_swa is None
 

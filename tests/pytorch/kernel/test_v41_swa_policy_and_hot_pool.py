@@ -91,6 +91,21 @@ def test_cli_and_env(monkeypatch):
     assert all(getattr(cfg, k) == v for k, v in vars(args).items())
     assert cfg._decoder_swa_replay_explicit
 
+    # Explicit --hot-swa-ttl-sec 180 overrides LMDEPLOY_V41_HOT_SWA_TTL_SEC=0; omitting TTL consults env.
+    monkeypatch.setenv('LMDEPLOY_V41_HOT_SWA_TTL_SEC', '0')
+    args_explicit_180 = parser.parse_args(['--swa-recovery-policy', HOT, '--hot-swa-ttl-sec', '180'])
+    cfg_explicit_180 = ConfigBuilder.build_cache_config(
+        PytorchEngineConfig(max_batch_size=4, **vars(args_explicit_180))
+    )
+    update_cache_config(cfg_explicit_180)
+    assert cfg_explicit_180.hot_swa_ttl_sec == 180.0
+    args_omitted_ttl = parser.parse_args(['--swa-recovery-policy', HOT])
+    cfg_omitted_ttl = ConfigBuilder.build_cache_config(
+        PytorchEngineConfig(max_batch_size=4, **vars(args_omitted_ttl))
+    )
+    update_cache_config(cfg_omitted_ttl)
+    assert cfg_omitted_ttl.hot_swa_ttl_sec == 0.0
+
 
 @pytest.mark.parametrize('flag', ['enable_return_routed_experts', 'enable_deterministic'])
 def test_exact_guard_and_test_override(flag, monkeypatch):

@@ -241,6 +241,7 @@ class Engine(EngineBase):
                                         cache_config=cache_config,
                                         seq_strategy=self.seq_strategy,
                                         sampling_strategy=self.sampling_strategy)
+        self.seq_meta.enable_metrics = engine_config.enable_metrics
         scheduler_connector = build_kv_connector(
             KVConnectorRole.SCHEDULER,
             cache_config,

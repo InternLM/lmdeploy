@@ -95,13 +95,18 @@ def test_engine_and_runner_preserve_actual_stop_sequence(stream, include_stop, t
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('include_stop', [False, True])
 @pytest.mark.parametrize('batches', [
+    [[2, 3, 4, 5, 6, 2], [3]],  # The accepted stop ends exactly at a batch boundary.
     [[2, 3, 4, 5, 6, 2, 3, 7]],
     [[2], [3, 4], [5, 6, 2], [3, 7]],
     [[2, 3, 4, 5], [6, 2], [3, 7]],  # A clean batch ends in STOP, and the next batch begins with _HERE.
     [[2, 3, 4, 5, 6, 2, 3, 8]],  # The text stop finishes before the engine stop in the same MTP batch.
 ])
 @pytest.mark.parametrize('min_new_tokens', [None, 6])
-def test_stop_in_content_after_reasoning(stream, include_stop, batches, min_new_tokens):
+def test_stop_in_content_after_reasoning(stream, include_stop, batches, min_new_tokens, monkeypatch):
+    from lmdeploy.serve.core.async_engine import metrics_processor
+
+    updates = []
+    monkeypatch.setattr(metrics_processor, 'queue_update', updates.append)
     # O12: the model quotes the same stop word in reasoning and in the answer.
     # IDs 4 and 5 have the same spelling, but only 4 changes the channel.
     decoded_batches = []
@@ -140,7 +145,7 @@ def test_stop_in_content_after_reasoning(stream, include_stop, batches, min_new_
         async def generate():
             for index, ids in enumerate(batches):
                 status = ResponseType.FINISH if ids[-1] == 8 else ResponseType.SUCCESS
-                metrics = RequestMetrics(token_timestamp=1.0)
+                metrics = RequestMetrics(token_timestamp=2.0 + index, first_token_timestamp=1.0)
                 if index == 0:
                     metrics.prefill = prefill
                 yield EngineOutput(status, ids, logprobs=[{i: -0.1} for i in ids], req_metrics=metrics)
@@ -186,6 +191,20 @@ def test_stop_in_content_after_reasoning(stream, include_stop, batches, min_new_
     assert last.generate_token_len == len(ids)
     assert (last.finish_reason, last.stop_sequence) == ('stop', 'STOP_HERE')
     assert prep.trace.prefill_metrics == asdict(prefill)
+    assert len(updates) == len(batches)
+    for output, stats, iteration, _ in updates:
+        iteration.update_from_output(output, stats)
+    assert output.status == stats.finish_reason == ResponseType.FINISH
+    assert stats.generation_tokens == len(ids)
+    assert stats.first_token_time == 1.0
+    assert updates[0][0].req_metrics.prefill is prefill
+    if batches[-1][-1] == 3:
+        assert stats.token_generation_interval == 2.0
+        assert iteration.itl == 1.0
+    else:
+        assert stats.lastest_token_time == 0.0
+        assert stats.token_generation_interval is None
+        assert iteration.itl is None
     assert cancelled == ([] if batches[-1][-1] == 8 else [1])
     if [6, 2] in batches:
         assert [6, 2] in decoded_batches
@@ -228,10 +247,13 @@ def test_min_new_tokens_keeps_prefix_without_replaying_an_earlier_match():
 @pytest.mark.parametrize('use_ref', [False, True])
 @pytest.mark.parametrize('start', [0, 2, 3, 4, 7, 8])
 def test_content_stop_collects_only_accepted_routed_experts(terminal, use_ref, start, monkeypatch):
+    from lmdeploy.metrics.stats import SchedulerStats
     from lmdeploy.serve.core.async_engine import metrics_processor
 
     updates = []
     monkeypatch.setattr(metrics_processor, 'queue_update', lambda item: updates.append(item[0]))
+    stats = SchedulerStats()
+    monkeypatch.setattr(metrics_processor, 'scheduler_stats', stats)
     experts = 'batch-key' if use_ref else list(range(start, 7))
     cancelled = []
     trimmed = []
@@ -284,9 +306,13 @@ def test_content_stop_collects_only_accepted_routed_experts(terminal, use_ref, s
         with pytest.raises(RequestError):
             asyncio.run(runner.collect())
         assert runner._closed
+        assert stats.num_total_reqs == stats.num_errored_reqs == 1
+        assert stats.num_api_routed_reqs == stats.num_api_waiting_reqs == 0
         return
 
     result = asyncio.run(runner.collect())
+    assert stats.num_total_reqs == stats.num_succeeded_reqs == 1
+    assert stats.num_api_routed_reqs == stats.num_api_waiting_reqs == 0
     assert (result.finish_reason, result.stop_sequence, result.text) == ('stop', 'answer 6', None)
     assert result.token_ids == [1, 6]
     assert result.generate_token_len == 2
@@ -361,3 +387,117 @@ def test_native_stop_trims_routed_experts_to_visible_tokens(terminal, include_st
     actual = stored[last.routed_experts] if use_ref else last.routed_experts
     assert actual == backend_routes[:expected_rows]
     assert trimmed == ([('batch-key', expected_rows)] if use_ref and stop and not include_stop else [])
+
+
+@pytest.mark.parametrize('exit_at', ['waiting', 'rejected', 'streaming', 'last_content', 'terminal'])
+def test_generation_outcome_is_settled_once(monkeypatch, exit_at):
+    from lmdeploy.metrics.metrics_processor import metrics_processor
+    from lmdeploy.metrics.stats import SchedulerStats
+    from lmdeploy.serve.managers.session_manager import RequestHandlePool
+
+    stats = SchedulerStats()
+    monkeypatch.setattr(metrics_processor, 'scheduler_stats', stats)
+    monkeypatch.setattr(metrics_processor, 'enable_metrics', True)
+    pool = RequestHandlePool(SimpleNamespace(create_instance=object), 1)
+
+    @asynccontextmanager
+    async def request_handle():
+        if exit_at == 'waiting':
+            raise asyncio.CancelledError
+        if exit_at == 'rejected':
+            raise RuntimeError('handle unavailable')
+        handle = await pool.get()
+        try:
+            yield handle
+        finally:
+            pool.put(handle)
+
+    @asynccontextmanager
+    async def safe_run(*args, **kwargs):
+        async def stream():
+            yield EngineOutput(ResponseType.SUCCESS, [1])
+            yield EngineOutput(ResponseType.FINISH, [1])
+        yield stream()
+
+    session = SimpleNamespace(session_id=7, epoch=None, request_handle=request_handle)
+    engine = AsyncEngine.__new__(AsyncEngine)
+    engine.session_mgr = SimpleNamespace(remove=lambda session: None)
+    engine.tokenizer = Tokenizer()
+    engine.safe_run = safe_run
+    engine.request_logger = SimpleNamespace(log_response=lambda *args: None)
+    engine.num_spec_token = 0
+    request = PreprocessedRequest(session=session, inputs={'input_ids': [0]}, input_token_len=1,
+                                  gen_config=GenerationConfig(stop_token_ids=[6]), adapter_name=None)
+
+    async def run():
+        stream = engine.generate(request)
+        if exit_at in ('waiting', 'rejected'):
+            with pytest.raises(asyncio.CancelledError if exit_at == 'waiting' else RuntimeError):
+                await anext(stream)
+        else:
+            await anext(stream)
+            assert stats.num_api_routed_reqs == 1
+            if exit_at in ('last_content', 'terminal'):
+                assert (await anext(stream)).finish_reason is None
+                if exit_at == 'terminal':
+                    assert (await anext(stream)).finish_reason == 'length'
+                assert stats.num_succeeded_reqs == 1
+                assert stats.num_api_routed_reqs == pool.num_dispatched == 1
+            await stream.aclose()
+
+    asyncio.run(run())
+    assert stats.num_api_routed_reqs == stats.num_api_waiting_reqs == 0
+    assert stats.num_total_reqs == stats.num_completed_reqs == 1
+    assert stats.num_succeeded_reqs == (exit_at in ('last_content', 'terminal'))
+    assert stats.num_cancelled_reqs == (exit_at in ('waiting', 'streaming'))
+    assert stats.num_errored_reqs == (exit_at == 'rejected')
+
+
+@pytest.mark.parametrize('streaming', [True, False])
+def test_parser_error_only_fails_unfinished_generation(monkeypatch, streaming):
+    from lmdeploy.metrics.metrics_processor import metrics_processor
+    from lmdeploy.metrics.stats import SchedulerStats
+    from lmdeploy.serve.managers.session_manager import SessionManager
+
+    class BrokenParser(Parser):
+        def stream_chunk(self, *args, **kwargs):
+            raise ValueError('bad tool')
+
+        def parse_complete(self, *args, **kwargs):
+            raise ValueError('bad tool')
+
+    class Handle:
+        async def async_stream_infer(self, *args, **kwargs):
+            yield EngineOutput(ResponseType.SUCCESS, [1])
+            yield EngineOutput(ResponseType.FINISH, [6])
+
+        async def async_cancel(self, session_id):
+            pass
+
+    stats = SchedulerStats()
+    monkeypatch.setattr(metrics_processor, 'scheduler_stats', stats)
+    engine = AsyncEngine.__new__(AsyncEngine)
+    engine.session_mgr = SessionManager()
+    engine.session_mgr.build_request_handle_pool(SimpleNamespace(create_instance=Handle), 1)
+    engine.tokenizer = Tokenizer()
+    engine.num_spec_token = 0
+    engine.request_logger = SimpleNamespace(log_response=lambda *args: None)
+    config = GenerationConfig(stop_token_ids=[6])
+    session = engine.session_mgr.get()
+    prepared = PreprocessedRequest(session, {'input_ids': [0]}, 1, config, None)
+    runner = ChatRunner(ChatCompletionRequest(model='test', messages=[]), BrokenParser(), config,
+                        session, engine.generate(prepared), engine.session_mgr)
+
+    async def run():
+        with pytest.raises(RequestError, match='bad tool'):
+            if streaming:
+                await anext(runner.stream())
+            else:
+                await runner.collect()
+
+    asyncio.run(run())
+    assert stats.num_completed_reqs == stats.num_total_reqs == 1
+    assert stats.num_errored_reqs == streaming
+    assert stats.num_succeeded_reqs == (not streaming)
+    assert stats.num_cancelled_reqs == 0
+    assert engine.session_mgr.request_handle_pool.num_dispatched == 0

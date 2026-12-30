@@ -17,11 +17,14 @@ from lmdeploy.pytorch.messages import MessageStatus
 from lmdeploy.pytorch.trace import PrefillTrace, begin_prefill
 
 
-@pytest.mark.parametrize('enabled', [False, True])
-def test_prefill_summary_stays_on_host_and_completes_before_response(monkeypatch, enabled):
-    monkeypatch.setattr('lmdeploy.pytorch.engine.inputs_maker.TRACE_ENABLED', enabled)
+@pytest.mark.parametrize('tracing', [False, True])
+@pytest.mark.parametrize('metrics', [False, True])
+def test_prefill_summary_stays_on_host_and_completes_before_response(monkeypatch, tracing, metrics):
+    monkeypatch.setattr('lmdeploy.pytorch.engine.inputs_maker.TRACE_ENABLED', tracing)
+    enabled = tracing or metrics
     state = PrefillTrace() if enabled else None
-    seq = NS(input_start_pos=0, input_end_pos=96, cached_tokens=16, prefill_trace=state, pd_prompt_tokens=None)
+    seq = NS(input_start_pos=0, input_end_pos=96, cached_tokens=0, prefill_trace=state, pd_prompt_tokens=None,
+             prompt_cache_pending=True, num_history_ids=16, num_token_ids=80)
     inputs = NS(seq_length=torch.tensor([80]), history_lengths=torch.tensor([16]),
                 is_decoding=False, is_chunk=False, is_last_chunk=False, is_dummy=False, ssm_prefill_meta=None)
     sent = []
@@ -31,13 +34,14 @@ def test_prefill_summary_stays_on_host_and_completes_before_response(monkeypatch
         assert state is None or state.summary is None
 
     maker = InputsMakerAsync.__new__(InputsMakerAsync)
-    maker.config = NS(enable_decode_checkpoints=False)
+    maker.config = NS(enable_decode_checkpoints=False, enable_metrics=metrics)
     maker.scheduler = NS(resume_completed_migrations=lambda: None, tick=lambda: None)
     maker.executor = NS(forward_async=forward)
     maker.do_prefill = lambda: True
     maker._make_forward_inputs = lambda *args: dict(running=[seq], inputs=inputs, delta=None, cache_inputs=None)
     payload, running = asyncio.run(maker.send_next_inputs())
     assert running == [seq]
+    assert seq.cached_tokens == 16
     assert 'prefill_trace' not in sent[0]
     assert ('prefill_trace' in payload) == enabled
 
@@ -59,6 +63,27 @@ def test_prefill_summary_stays_on_host_and_completes_before_response(monkeypatch
     loop._finish_forward_output = make_output
     asyncio.run(loop._main_loop_get_outputs(running, payload))
     assert 'prefill_trace' not in sent[0]  # Executor can retain its original dict.
+
+
+@pytest.mark.parametrize('observe', [False, True])
+@pytest.mark.parametrize('remote, migrating', [(None, False), (0, False), (None, True)])
+def test_initial_usage_excludes_history_replays_and_pd_imports(observe, remote, migrating):
+    seq = NS(input_start_pos=8, input_end_pos=32, cached_tokens=4, num_history_ids=16, num_token_ids=16,
+             prompt_cache_pending=True, prefill_trace=PrefillTrace() if observe else None,
+             remote_prefill_cached_tokens=remote, migration_request=object() if migrating else None)
+    inputs = NS(is_decoding=False, is_dummy=True, seq_length=torch.tensor([8]), history_lengths=torch.tensor([16]))
+    assert begin_prefill([seq], inputs, observe=observe) is None
+    assert seq.prompt_cache_pending
+    inputs.is_dummy = False
+    begin_prefill([seq], inputs, observe=observe)
+    expected = 4 if remote is not None or migrating else 8
+    assert seq.cached_tokens == expected
+    for start in (24, 0):
+        seq.num_history_ids = start
+        inputs.history_lengths = torch.tensor([start])
+        begin_prefill([seq], inputs, observe=observe)
+        assert seq.cached_tokens == expected
+    assert seq.remote_prefill_cached_tokens == remote
 
 
 @pytest.mark.parametrize('error', [RuntimeError, asyncio.CancelledError])
@@ -221,3 +246,14 @@ def test_native_output_retains_summary_until_api_read(monkeypatch, enabled, term
         assert seq.resp.prefill_summary.computed_input_tokens == 80
     else:
         assert seq.resp.prefill_summary is None
+
+
+def test_legacy_pd_import_preserves_first_timestamp_before_coalescing():
+    loop = EngineLoop.__new__(EngineLoop)
+    loop.resp_queue = asyncio.Queue()
+    loop.update_running_migration = Mock()
+    seq = NS(session_id=7, resp=NS(first_token_timestamp=0), engine_events=[],
+             migration_request=NS(remote_token_id=8))
+    asyncio.run(loop._migration_loop_get_outputs([seq]))
+    metrics = loop.resp_queue.get_nowait()[7].req_metrics
+    assert metrics.token_timestamp == metrics.first_token_timestamp == seq.resp.first_token_timestamp > 0

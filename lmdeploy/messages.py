@@ -489,6 +489,17 @@ def validate_sm90_mega_moe_topology(dp: int, ep: int, tp: int, device_type: str 
         raise ValueError('SM90 MegaMoE requires moe_tp_size=1 for unsharded routed experts.')
 
 
+class _UnsetInt(int):
+    """Integer default sentinel equal to its base int until resolved."""
+
+
+_TRACKED_CACHE_DEFAULTS: dict[str, Any] = {
+    'prefix_cache_state_budget': 0,
+    'prefill_save_alignment': 1024,
+    'prefill_save_last_only': False,
+}
+
+
 @dataclass
 class PytorchEngineConfig:
     """PyTorch Engine Config.
@@ -642,12 +653,12 @@ class PytorchEngineConfig:
     cudagraph_capture_batch_sizes: list[int] | None = None
     thread_safe: bool = False
     enable_prefix_caching: bool = False
-    prefix_cache_state_budget: int = 0
+    prefix_cache_state_budget: int = _UnsetInt(0)
     prefix_cache_decode_state_interval: int = 0
     prefix_cache_decode_save_first: bool = False
     prefix_cache_decode_store_last_only: bool = field(default=False, kw_only=True)
-    prefill_save_alignment: int = 1024
-    prefill_save_last_only: bool = False
+    prefill_save_alignment: int = _UnsetInt(1024)
+    prefill_save_last_only: bool | None = None
     mooncake_state_save_slots: int = 8
     enable_replayssm: bool = False
     replayssm_buffer_len: int = 16
@@ -690,8 +701,21 @@ class PytorchEngineConfig:
     decoder_swa_bounded_replay: Literal['off', 'mask', 'compact'] | None = None
     hot_swa_pool_backend: Literal['host', 'hbm'] | None = None
     hot_swa_pool_slots: int | None = None
-    hot_swa_ttl_sec: float = 180.0
+    hot_swa_ttl_sec: float | None = None
     enable_deterministic: bool = False
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in _TRACKED_CACHE_DEFAULTS:
+            unset = self.__dict__.get('_unset_cache_fields')
+            if unset is None:
+                unset = set()
+                object.__setattr__(self, '_unset_cache_fields', unset)
+            if isinstance(value, _UnsetInt) or value is None:
+                unset.add(name)
+                value = _TRACKED_CACHE_DEFAULTS[name]
+            else:
+                unset.discard(name)
+        object.__setattr__(self, name, value)
 
     def __post_init__(self):
         """Check input validation."""
