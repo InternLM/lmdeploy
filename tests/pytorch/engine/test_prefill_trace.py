@@ -17,9 +17,11 @@ from lmdeploy.pytorch.messages import MessageStatus
 from lmdeploy.pytorch.trace import PrefillTrace, begin_prefill
 
 
-@pytest.mark.parametrize('enabled', [False, True])
-def test_prefill_summary_stays_on_host_and_completes_before_response(monkeypatch, enabled):
-    monkeypatch.setattr('lmdeploy.pytorch.engine.inputs_maker.TRACE_ENABLED', enabled)
+@pytest.mark.parametrize('tracing', [False, True])
+@pytest.mark.parametrize('metrics', [False, True])
+def test_prefill_summary_stays_on_host_and_completes_before_response(monkeypatch, tracing, metrics):
+    monkeypatch.setattr('lmdeploy.pytorch.engine.inputs_maker.TRACE_ENABLED', tracing)
+    enabled = tracing or metrics
     state = PrefillTrace() if enabled else None
     seq = NS(input_start_pos=0, input_end_pos=96, cached_tokens=16, prefill_trace=state, pd_prompt_tokens=None)
     inputs = NS(seq_length=torch.tensor([80]), history_lengths=torch.tensor([16]),
@@ -31,7 +33,7 @@ def test_prefill_summary_stays_on_host_and_completes_before_response(monkeypatch
         assert state is None or state.summary is None
 
     maker = InputsMakerAsync.__new__(InputsMakerAsync)
-    maker.config = NS(enable_decode_checkpoints=False)
+    maker.config = NS(enable_decode_checkpoints=False, enable_metrics=metrics)
     maker.scheduler = NS(resume_completed_migrations=lambda: None, tick=lambda: None)
     maker.executor = NS(forward_async=forward)
     maker.do_prefill = lambda: True
