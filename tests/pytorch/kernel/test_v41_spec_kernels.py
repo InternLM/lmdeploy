@@ -46,10 +46,12 @@ WINDOW_SIZE = 128
 PACKED_DIM = 584
 
 _HAS_CUDA = torch.cuda.is_available()
+_IS_SM89_PLUS = _HAS_CUDA and torch.cuda.get_device_capability() >= (8, 9)
 _IS_SM90_PLUS = _HAS_CUDA and torch.cuda.get_device_capability()[0] >= 9
 _HAS_CUTE = _HAS_CUDA and is_v41_sparse_mla_cute_available()
 
 requires_cuda = pytest.mark.skipif(not _HAS_CUDA, reason='CUDA device required')
+requires_sm89 = pytest.mark.skipif(not _IS_SM89_PLUS, reason='SM89+ FP8 (fp8e4nv) CUDA device required')
 requires_sm90 = pytest.mark.skipif(not _IS_SM90_PLUS, reason='SM90+ CUDA device required')
 requires_cute = pytest.mark.skipif(not _HAS_CUTE, reason='cutlass.cute on SM80+ CUDA required')
 
@@ -784,7 +786,7 @@ def test_prefill_mandatory_flatten_snapshot_pack_ordering(monkeypatch: pytest.Mo
     assert torch.equal(snap_c, flat_pre[:, WINDOW_SIZE * 576:].view(2, WINDOW_SIZE, 8))
 
 
-@requires_cuda
+@requires_sm89
 @pytest.mark.parametrize('ring_cap', [128, 136, 144])
 @pytest.mark.parametrize('accepted_all', [0, 1, 2, 3, 4, 5, 6])
 def test_v41_spec_rollback_bitwise_exact_all_three_caches(ring_cap: int, accepted_all: int):
@@ -1079,7 +1081,7 @@ def test_v41_attention_runner_verify_cuda_graph_zero_sync(num_heads: int):
     assert torch.equal(out_g, ref)
 
 
-@requires_cuda
+@requires_sm89
 def test_v41_spec_rollback_packed_state_cache_layout():
     """PackedStateCacheLayout permuted [L, S, R, 584] views work in rollback,
     scratch copy, and CG."""
@@ -1232,7 +1234,7 @@ def test_v41_spec_rollback_packed_state_cache_layout():
     assert torch.equal(tx_g.engram_before_history[valid_b], tx_ref.engram_before_history[valid_b])
 
 
-@requires_cuda
+@requires_sm89
 def test_dual_pack_window_and_tiled_scratch_copy_parity():
     """Fused dual-dst pack_window_tokens_fp8 and ROWS_PER_CTA=4 scratch copy
     match reference bitwise."""

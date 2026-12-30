@@ -328,10 +328,17 @@ def test_gpu_copy_only_transfers_valid_shard(monkeypatch):
     source = torch.arange(8 * 64).view(8, 64).to(torch.uint8)
     transfers = []
     original = torch.Tensor.copy_
+    in_copy = False
 
     def transfer(dst, src, *args, **kwargs):
-        transfers.append((src.data_ptr(), src.shape))
-        return original(dst, src, *args, **kwargs)
+        nonlocal in_copy
+        if not in_copy:
+            transfers.append((src.data_ptr(), tuple(src.shape)))
+        in_copy = True
+        try:
+            return original(dst, src, *args, **kwargs)
+        finally:
+            in_copy = False
 
     with patch.object(torch.Tensor, 'copy_', transfer), patch.object(torch.Tensor, 'to', side_effect=AssertionError):
         eng.load_online_embed_tensor('weight', source)

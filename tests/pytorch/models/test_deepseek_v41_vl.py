@@ -24,6 +24,9 @@ from tests.pytorch.models.test_deepseek_v41_model import (
 )
 from tests.pytorch.models.test_deepseek_v41_model import TestDeepseekV41TinyForward as _TinyFwd
 
+HAS_SM89 = HAS_CUDA and torch.cuda.get_device_capability() >= (8, 9)
+requires_sm89 = pytest.mark.skipif(not HAS_SM89, reason='SM89+ FP8 (fp8e4nv) required')
+
 
 def _make_tiny_vl_config(*, engram_layer_ids: list[int] | None = None, hidden_size: int = 256):
     cfg = _make_engram_v41_config(
@@ -736,6 +739,7 @@ class TestDeepseekV41VLForward:
         res = V41InputProcessor(cfg, dtype=torch.bfloat16).preprocess_input(expanded, raw_mm)
         return res.input_ids, token_types, res.input_multimodals
 
+    @requires_sm89
     def test_vl_forward_bias_vl_engram_isolation_chunked_and_mixed(self, tmp_path, monkeypatch):
         """Verify VL forward, bias_vl sensitivity, Engram isolation, mid-image
         chunked prefill, and mixed batch."""
@@ -925,7 +929,7 @@ class TestDeepseekV41VLForward:
             _close_model_engram_tables(model)
 
 
-@pytest.mark.skipif(not HAS_CUDA, reason='CUDA required')
+@requires_sm89
 @torch.inference_mode()
 def test_vl_bounded_replay_no_cuda_host_sync(monkeypatch):
     """Run the real vision encoder, aligner, and masked owner writes with

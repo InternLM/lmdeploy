@@ -6329,6 +6329,8 @@ def test_v41_prefill_sp_tp2(tmp_path, backend):
     if backend == 'nccl':
         if torch.cuda.device_count() < 2 or not torch.distributed.is_nccl_available():
             pytest.skip('Two CUDA devices and NCCL required')
+        if torch.cuda.get_device_capability() < (8, 9):
+            pytest.skip('SM89+ FP8 (fp8e4nv) required for NCCL GPU V4.1 forward')
         _write_tiny_engram_ckpt(tmp_path, _make_engram_v41_config(engram_layer_ids=[1]))
     torch.multiprocessing.spawn(_sp_tp2_worker, args=((tmp_path / 'sp-init').as_uri(), backend, tmp_path),
                                 nprocs=2, join=True)
