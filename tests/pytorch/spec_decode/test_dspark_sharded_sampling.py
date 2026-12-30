@@ -69,7 +69,7 @@ def _check_group(rank, world, uri):
                                                       return_draft_probs=True, draft_probs_out=out,
                                                       sync_output=metadata)
             assert metadata['draft_tokens_tp_synced'] is True
-            assert gather.call_count == 1 and reduce.call_count == k + 2
+            assert gather.call_count == 1 and reduce.call_count == 2 * k + 2
         peers = [torch.empty_like(tokens) for _ in range(world)]
         dist.all_gather(peers, tokens)
         assert all(torch.equal(peer, tokens) for peer in peers)

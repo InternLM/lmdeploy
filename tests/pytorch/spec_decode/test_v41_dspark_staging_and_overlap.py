@@ -964,9 +964,17 @@ def transfer_agent(monkeypatch):
         assert kwargs.pop('pin_memory') and kwargs['device'] == 'cpu'
         return empty(*args, **kwargs)
 
+    in_copy = False
+
     def capture_copy(dst, src, non_blocking=False):
-        copies.append((src, non_blocking))
-        return copy(dst, src)
+        nonlocal in_copy
+        if not in_copy:
+            copies.append((src, non_blocking))
+        in_copy = True
+        try:
+            return copy(dst, src)
+        finally:
+            in_copy = False
 
     monkeypatch.setattr(torch.cuda, 'Event', mock_event)
     monkeypatch.setattr(torch.cuda, 'stream', lambda stream: nullcontext())
@@ -1087,9 +1095,17 @@ def test_confidence_copy_stream_does_not_overwrite_busy_slots(monkeypatch):
     producer, copies, recorded = object(), [], []
     copy = torch.Tensor.copy_
 
+    in_copy = False
+
     def capture(dst, src, non_blocking=False):
-        copies.append((dst, src, non_blocking))
-        return copy(dst, src)
+        nonlocal in_copy
+        if not in_copy:
+            copies.append((dst, src, non_blocking))
+        in_copy = True
+        try:
+            return copy(dst, src)
+        finally:
+            in_copy = False
 
     monkeypatch.setattr(torch.cuda, 'current_stream', lambda device: producer)
     monkeypatch.setattr(torch.cuda, 'stream', lambda stream: nullcontext())

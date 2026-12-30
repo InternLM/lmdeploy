@@ -440,7 +440,10 @@ def test_prefix_cache_validation_coupled_state_and_weight_routing():
     assert updated.verification_layout is None
 
 
-@pytest.mark.skipif(not HAS_CUDA, reason='CUDA GPU required.')
+@pytest.mark.skipif(
+    not HAS_CUDA or torch.cuda.get_device_capability() < (8, 9),
+    reason='SM89+ FP8 (fp8e4nv) CUDA GPU required.',
+)
 def test_cuda_state_cache_engine_prefix_restore_and_real_rejection_impl():
     from lmdeploy.pytorch.backends.cuda.rejection_sampling import CudaRejectionSamplingImpl
     from lmdeploy.pytorch.engine.cache_engine.state import StateCacheEngine
