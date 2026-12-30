@@ -93,9 +93,12 @@ def test_promql_replay(tmp_path, size):
         add('lmdeploy:num_requests_waiting', tags, '3x5')
         add('lmdeploy:num_requests_running', tags, '4x5')
         add('lmdeploy:requests_finished_total', tags + ',outcome="success"', '0+60x5' if i < size else '0x5')
+        # A worker exposing both contracts must be counted once.
+        if i == 0:
+            add('lmdeploy:request_success_total', tags + ',finished_reason="ResponseType.FINISH"', '0+60x5')
     for role, group in [('prefill', 'split'), ('hybrid', 'single')]:
         tags = f'pd_group="{group}",pd_role="{role}",job="worker",instance="other",model_name="model"'
-        add('lmdeploy:requests_finished_total', tags + ',outcome="success"', '0+600x5')
+        add('lmdeploy:request_success_total', tags + ',finished_reason="ResponseType.FINISH"', '0+600x5')
         add('lmdeploy:external_prefix_cache_queries_total', tags, '0+400x5')
         add('lmdeploy:external_prefix_cache_hits_total', tags, '0+200x5')
         add('lmdeploy:request_prompt_tokens_sum', tags, '0+1000x5')

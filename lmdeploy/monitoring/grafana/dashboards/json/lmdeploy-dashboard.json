@@ -190,7 +190,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\",outcome=\"success\"}[$window]))",
+          "expr": "sum(rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\",outcome=\"success\"}[$window]) or on (pd_group,pd_role,job,instance,model_name,engine) rate(lmdeploy:request_success_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\",finished_reason=\"ResponseType.FINISH\"}[$window]))",
           "legendFormat": "",
           "editorMode": "code",
           "instant": true,
@@ -2852,7 +2852,20 @@
         },
         {
           "refId": "C",
-          "expr": "sum(rate(lmdeploy:prefill_recomputed_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}[$window]))",
+          "expr": "sum(rate(lmdeploy:prefill_computed_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))",
+          "legendFormat": "Prefill compute",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "D",
+          "expr": "sum(rate(lmdeploy:prefill_recomputed_tokens_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|hybrid\"}[$window]))",
           "legendFormat": "Recomputed",
           "editorMode": "code",
           "instant": false,
@@ -4640,8 +4653,8 @@
     {
       "id": 52,
       "type": "timeseries",
-      "title": "Oldest Scheduler Update",
-      "description": "Age of the oldest scheduler snapshot per role. A rising value can indicate stalled collection.",
+      "title": "Scheduler Freshness",
+      "description": "Oldest snapshot and last observed scheduler tick change per role. Idle workers can stop ticking. Check waiting requests before interpreting a gap as a stall.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4650,7 +4663,20 @@
         {
           "refId": "A",
           "expr": "max by (pd_role)(time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
-          "legendFormat": "{{pd_role}}",
+          "legendFormat": "Poll · {{pd_role}}",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "max by (pd_role)(time() - lmdeploy:scheduler_last_progress_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
+          "legendFormat": "Progress · {{pd_role}}",
           "editorMode": "code",
           "instant": false,
           "range": true,

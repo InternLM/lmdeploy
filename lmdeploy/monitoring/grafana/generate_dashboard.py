@@ -327,7 +327,10 @@ ROLE = '{{pd_role}}'
 def overview(d):
     """Show service totals once per stage in split deployments."""
     d.row(1, '01   Service Overview')
-    success = rate('requests_finished_total', OUTPUT, 'outcome="success"')
+    # Select one completion counter per worker during rolling upgrades.
+    completed = selector('requests_finished_total', OUTPUT, 'outcome="success"')
+    legacy = selector('request_success_total', OUTPUT, 'finished_reason="ResponseType.FINISH"')
+    success = aggregate(f'rate({completed}[$window]) or on ({GROUP_KEYS}) rate({legacy}[$window])')
     d.stat(2, 'Success RPS', success, 'reqps', desc='Completions per second on Decode or Hybrid workers.')
     d.stat(3, 'TTFT (P99)', quantile(TTFT, INPUT, 99), 's', desc='Worker time to first token on input workers.')
     d.stat(4, 'TPOT (P99)', quantile(TPOT, OUTPUT, 99), 's', desc='Time per output token across completed requests.')
@@ -411,7 +414,8 @@ def load(d):
     d.row(30, '04   Throughput and Scheduling')
     d.panel(31, 'Token Throughput', [('Input', rate('prompt_tokens_total', INPUT)),
                                      ('Output', rate('generation_tokens_total', OUTPUT)),
-                                     ('Recomputed', rate('prefill_recomputed_tokens_total'))], TOKENS,
+                                     ('Prefill compute', rate('prefill_computed_tokens_total', INPUT)),
+                                     ('Recomputed', rate('prefill_recomputed_tokens_total', INPUT))], TOKENS,
             desc='Prompt tokens on input workers and generated tokens on output workers. '
             'Recomputed tokens show extra prefill work after eviction.')
     d.panel(32, 'Completed Requests', [(ROLE, rate('request_generation_tokens_count', by='pd_role'))], 'reqps',
@@ -464,8 +468,11 @@ def health(d):
             desc='Reachable and configured scrape targets in the deployment. '
             'Serving counts workers accepting requests for the model.')
     age = 'time() - ' + selector('scheduler_last_update_timestamp_seconds')
-    d.panel(52, 'Oldest Scheduler Update', [(ROLE, aggregate(age, 'pd_role', 'max'))], 's',
-            desc='Age of the oldest scheduler snapshot per role. A rising value can indicate stalled collection.')
+    progress = 'time() - ' + selector('scheduler_last_progress_timestamp_seconds')
+    d.panel(52, 'Scheduler Freshness', [('Poll · ' + ROLE, aggregate(age, 'pd_role', 'max')),
+                                        ('Progress · ' + ROLE, aggregate(progress, 'pd_role', 'max'))], 's',
+            desc='Oldest snapshot and last observed scheduler tick change per role. Idle workers can stop ticking. '
+            'Check waiting requests before interpreting a gap as a stall.')
     failures = rate('requests_finished_total', extra='outcome!="success"', by='pd_role,outcome')
     d.panel(53, 'Unsuccessful Requests', [(ROLE + ' · {{outcome}}', failures)], 'reqps',
             desc='Errors, engine aborts and caller cancellations per second at each worker stage.')
