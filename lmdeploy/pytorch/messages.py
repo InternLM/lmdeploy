@@ -538,8 +538,13 @@ class HistoryRouterExperts(_HistoryDataBase):
         """
         return None
 
-    def _get_pad_width(self, reserve_size: int):
-        """Get pad width for multi-dimensional array."""
+    def _get_pad_width(self, reserve_size: int) -> tuple[tuple[int, int], ...]:
+        """Limit full-history copies when decoding long MoE sequences."""
+        # Keep the requested minimum, with a growth target of 1/8 in
+        # whole allocation units, capped at 512 rows (384 KiB for
+        # 48 layers, top-8, uint16).
+        growth = min(len(self) // 8, 512)
+        reserve_size = max(reserve_size, growth // self.ALLOC_SIZE * self.ALLOC_SIZE)
         return ((0, reserve_size), (0, 0), (0, 0))
 
 
