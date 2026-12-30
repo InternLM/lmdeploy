@@ -33,7 +33,8 @@ class SchedulerStats:
         num_cancelled_reqs: the number of cancelled requests since server start.
         num_aborted_reqs: the number of aborted requests since server start.
         num_errored_reqs: the number of requests that end with errors since server start.
-        num_api_routed_reqs: the number of requests routed to request handles.
+        num_api_routed_reqs: checked-out ordinary and PD receive handles.
+        num_api_waiting_reqs: requests waiting for an ordinary handle.
 
         # Engine core
         num_running_reqs: Engine core, currently executing requests.
@@ -58,6 +59,7 @@ class SchedulerStats:
     num_aborted_reqs: int = 0
     num_errored_reqs: int = 0
     num_api_routed_reqs: int = 0
+    num_api_waiting_reqs: int = 0
 
     # engine core
     num_running_reqs: int = 0
@@ -88,11 +90,6 @@ class SchedulerStats:
     @property
     def num_uncompleted_reqs(self) -> int:
         return self.num_total_reqs - self.num_completed_reqs
-
-    @property
-    def num_api_waiting_reqs(self) -> int:
-        """The number of requests waiting for free request handles."""
-        return self.num_uncompleted_reqs - self.num_api_routed_reqs
 
     def __repr__(self):
         return ('SchedulerStats(\n'

@@ -290,3 +290,21 @@ python3 benchmark/profile_restful_api.py --backend lmdeploy --num-prompts 5000 -
 ```
 
 刷新后仪表盘应显示数据。
+
+## 请求结果与 API 排队
+
+`lmdeploy:requests_started_total` 统计生成请求，包含预处理失败的请求。
+`lmdeploy:requests_finished_total` 按 `outcome` 统计终态，每个请求只结算一次。取值为 `success`（成功）、
+`error`（报错）、`abort`（引擎中止或会话过期）和 `cancel`（调用方取消）。
+引擎返回 FINISH 后即完成生成，即使调用方在收到最终 API 响应前断开连接。FINISH 前的流式解析或工具校验失败计为错误。
+生成完成后发生的解析和 HTTP 或 SSE 交付失败不改变生成结果。PD 分离部署时，使用 Decode 的完成数计算输出请求吞吐，单独观察 Prefill 失败数。
+
+- `lmdeploy:num_api_requests_routed` 统计已借出且尚未归还的句柄，包括评分、池化和 PD 接收使用的句柄。
+  `lmdeploy:num_api_requests_waiting` 和 `lmdeploy:api_handle_waiters` 统计等待普通句柄的请求数。
+  `lmdeploy:api_handle_oldest_wait_seconds` 记录其中最长的等待时间。
+  `lmdeploy:api_handle_wait_seconds` 统计成功获取句柄的耗时，发生在引擎排队之前。PD 接收句柄跳过此队列，使用
+  `lmdeploy:pd_handle_rejections_total` 观察触发接收上限的请求。
+- 休眠或排空时 `lmdeploy:serving` 为 0。判断服务是否仍在工作，请结合调度快照时间
+  `lmdeploy:scheduler_last_update_timestamp_seconds` 和抓取状态 `up`。
+- `lmdeploy:metrics_update_failures_total` 分开统计调度采集和输出处理失败。`lmdeploy:metrics_queue_depth` 记录待处理的输出批次数。
+  调度采集阻塞时，仍可在抓取时读取队列深度、句柄等待情况和服务状态。
