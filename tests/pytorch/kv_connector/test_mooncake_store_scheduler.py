@@ -369,6 +369,30 @@ def test_hybrid_lookup_respects_prompt_and_logprob_limits(prompt_len, logprob_st
     paging.shutdown()
 
 
+@pytest.mark.parametrize(('out_ce_loss', 'out_logits', 'expected'), [
+    (False, False, 12),
+    (True, False, 0),
+    (False, True, 0),
+])
+def test_store_lookup_requires_full_prompt_for_scoring(out_ce_loss, out_logits, expected):
+    config = replace(_cache_config('kv_consumer'), enable_prefix_caching=False)
+    connector = MooncakeStoreConnector(KVConnectorRole.SCHEDULER, config)
+    consumer = connector.connector_scheduler
+    paging = Scheduler(SchedulerConfig(max_batches=1, max_session_len=64), config,
+                       seq_meta=SequenceMeta(4, strategy=ARSequenceStrategy()), kv_connector=connector)
+    try:
+        request = paging.add_session(0).add_sequence(range(13))
+        request.sampling_param.out_ce_loss = out_ce_loss
+        request.sampling_param.out_logits = out_logits
+        consumer.client.lookup = Mock(return_value=12)
+
+        assert consumer.get_num_new_matched_tokens(request, 0) == (expected, expected > 0)
+        if not expected:
+            consumer.client.lookup.assert_not_called()
+    finally:
+        paging.shutdown()
+
+
 def test_hybrid_lookup_retains_exact_plan_until_local_prefix_catches_up():
     consumer = MooncakeStoreScheduler(_hybrid_cache_config('kv_consumer'))
     request = _request(range(25))
