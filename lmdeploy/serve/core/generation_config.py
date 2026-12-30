@@ -65,7 +65,8 @@ def _load_hf_generation_config(path: str, trust_remote_code: bool) -> dict[str, 
         # Keep explicit values, even when they match Transformers defaults.
         # Instantiating GenerationConfig also adds defaults for absent fields.
         with open(config_file, encoding='utf-8') as f:
-            return json.load(f)
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return {}
 
@@ -131,11 +132,11 @@ def build_generation_config(
     """Build ``GenerationConfig`` from merged sampling defaults and request
     values."""
     request_gen_config = extract_request_gen_config(request)
-    for key in extra_kwargs:
-        request_gen_config.pop(key, None)
     merged = merge_gen_config(request_gen_config, _filter_gen_config(default_gen_config))
     merged.pop('max_new_tokens', None)
     merged.pop('do_sample', None)
+    for key in extra_kwargs:
+        merged.pop(key, None)
     return GenerationConfig(
         max_new_tokens=max_new_tokens,
         do_sample=True,
