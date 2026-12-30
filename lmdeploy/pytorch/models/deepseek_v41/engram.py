@@ -29,6 +29,7 @@ from .engram_loader import (
     ShmTableHandle,
     _check_cuda_free_memory,
     _parse_env_bool,
+    _peer_vote_ok,
     _read_env_setting,
     _resolve_chunk_bytes,
     allocate_and_connect_peer_shard,
@@ -814,6 +815,7 @@ class EngramTableStore:
         if self.placement == 'gpu' and self._offloaded_weight is not None and self._offloaded_peer_meta is not None:
             assert self._offloaded_scale is not None
             peer_gpu_pg, peer_cpu_pg, peer_rank, peer_ws, part_rows = self._offloaded_peer_meta
+            peer_sync_pg = peer_cpu_pg if peer_cpu_pg is not None else peer_gpu_pg
             scale_cols = self.head_dim // self.block_size
             w_buf, s_buf, peer_handle = allocate_and_connect_peer_shard(
                 part_rows,
@@ -825,10 +827,18 @@ class EngramTableStore:
                 peer_rank,
                 peer_ws,
             )
+            copy_exc: Exception | None = None
             try:
-                w_buf.copy_(self._offloaded_weight, non_blocking=False)
-                s_buf.copy_(self._offloaded_scale, non_blocking=False)
-                torch.cuda.synchronize(self.device)
+                try:
+                    w_buf.copy_(self._offloaded_weight, non_blocking=False)
+                    s_buf.copy_(self._offloaded_scale, non_blocking=False)
+                    torch.cuda.synchronize(self.device)
+                except Exception as exc:
+                    copy_exc = exc
+                if not _peer_vote_ok(copy_exc is None, peer_sync_pg, self.device):
+                    if copy_exc is not None:
+                        raise copy_exc
+                    raise RuntimeError('Peer rank failed restoring offloaded GPU Engram shard.')
                 peer_handle.barrier()
             except BaseException:
                 w_buf = None  # type: ignore[assignment]
@@ -1280,9 +1290,20 @@ class V41Engram(nn.Module):
                     peer_rank,
                     peer_ws,
                 )
-                w_buf.zero_()
-                s_buf.zero_()
-                torch.cuda.synchronize(target_dev)
+                zero_exc: Exception | None = None
+                try:
+                    w_buf.zero_()
+                    s_buf.zero_()
+                    torch.cuda.synchronize(target_dev)
+                except Exception as exc:
+                    zero_exc = exc
+                if not _peer_vote_ok(zero_exc is None, peer_sync_pg, target_dev):
+                    w_buf = None  # type: ignore[assignment]
+                    s_buf = None  # type: ignore[assignment]
+                    new_peer_hdl.close(barrier=False)
+                    if zero_exc is not None:
+                        raise zero_exc
+                    raise RuntimeError('Peer rank failed initializing online GPU Engram shard.')
                 new_peer_hdl.barrier()
                 self.store.set_tables(
                     w_buf,

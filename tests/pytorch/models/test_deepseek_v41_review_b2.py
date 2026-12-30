@@ -904,3 +904,123 @@ def test_failed_offloaded_weight_restore_keeps_kv_wakeup_blocked(monkeypatch):
         engine._wakeup(['kv_cache'])
     engine._unblock_new_inputs.assert_not_called()
     assert 'kv_cache' in engine._sleeping_tags
+
+
+def _exercise_engram_wakeup_and_peer_ipc_vote(rank, rendezvous):
+    """Verify _peer_vote_ok aborts peers on single-rank Engram failures."""
+    import ctypes
+
+    from lmdeploy.pytorch.models.deepseek_v41 import engram as engram_mod
+    from lmdeploy.pytorch.models.deepseek_v41.engram import EngramTableStore
+    from lmdeploy.pytorch.models.deepseek_v41.engram_loader import PeerTableHandle
+
+    dist.init_process_group('gloo', init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=5))
+    try:
+        # 1. Single-rank shard-copy sync failure during on_wakeup_sync must not hang peer in barrier().
+        store = EngramTableStore(num_embeddings=8, head_dim=64, block_size=32, placement='gpu', device='cpu')
+        store._offloaded_weight = torch.ones((4, 64), dtype=torch.uint8)
+        store._offloaded_scale = torch.ones((4, 2), dtype=torch.uint8)
+        store._offloaded_peer_meta = (dist.group.WORLD, dist.group.WORLD, rank, 2, 4)
+
+        barrier_calls = 0
+        handle = PeerTableHandle(
+            storage=None,
+            symm_hdl=None,
+            w_ptrs=torch.zeros(2, dtype=torch.int64),
+            s_ptrs=torch.zeros(2, dtype=torch.int64),
+            starts=torch.zeros(2, dtype=torch.int64),
+            peer_gpu_pg=dist.group.WORLD,
+            peer_cpu_pg=dist.group.WORLD,
+            peer_rank=rank,
+            peer_world_size=2,
+            part_rows=4,
+            device=torch.device('cpu'),
+        )
+
+        def _counting_barrier():
+            nonlocal barrier_calls
+            barrier_calls += 1
+
+        handle.barrier = _counting_barrier
+
+        def _fake_alloc(*_args, **_kwargs):
+            return torch.zeros((4, 64), dtype=torch.uint8), torch.zeros((4, 2), dtype=torch.uint8), handle
+
+        def _fake_sync(_dev=None):
+            if rank == 1:
+                raise RuntimeError('injected sync failure')
+
+        with (
+            patch.object(engram_mod, 'allocate_and_connect_peer_shard', _fake_alloc),
+            patch.object(torch.cuda, 'synchronize', _fake_sync),
+        ):
+            expected = 'injected sync failure' if rank == 1 else 'Peer rank failed restoring offloaded GPU Engram shard'
+            with pytest.raises(RuntimeError, match=expected):
+                store.on_wakeup_sync()
+        assert barrier_calls == 0
+        assert handle._closed
+        assert store._offloaded_weight is not None and store._offloaded_scale is not None
+
+        # 2. Single-rank cudaMalloc failure in allocate_and_connect_peer_shard must not enter IPC all_gather_object.
+        freed: list[int] = []
+        ipc_gather_calls = 0
+        orig_all_gather_object = dist.all_gather_object
+
+        def _spy_all_gather_object(out, obj, group=None):
+            nonlocal ipc_gather_calls
+            if isinstance(obj, tuple):
+                ipc_gather_calls += 1
+            return orig_all_gather_object(out, obj, group=group)
+
+        class _FakeCudart:
+
+            def cudaMalloc(self, ptr_ref, _size):
+                if rank == 1:
+                    return 2
+                ptr_ref._obj.value = 0x1234
+                return 0
+
+            def cudaIpcGetMemHandle(self, _buf, _ptr):
+                return 0
+
+            def cudaFree(self, ptr):
+                val = int(ptr.value) if isinstance(ptr, ctypes.c_void_p) else int(ptr)
+                freed.append(val)
+                return 0
+
+        with (
+            patch.object(engram_loader, '_load_cudart', lambda: _FakeCudart()),
+            patch.object(dist, 'all_gather_object', _spy_all_gather_object),
+        ):
+            expected_ipc = (
+                r'cudaMalloc\(\d+\) failed with rc=2'
+                if rank == 1 else 'Peer rank failed CUDA IPC buffer allocation'
+            )
+            with pytest.raises(RuntimeError, match=expected_ipc):
+                engram_loader.allocate_and_connect_peer_shard(
+                    part_rows=4,
+                    head_dim=64,
+                    scale_cols=2,
+                    device=torch.device('cpu'),
+                    peer_gpu_pg=dist.group.WORLD,
+                    peer_cpu_pg=dist.group.WORLD,
+                    rank=rank,
+                    world_size=2,
+                )
+        assert ipc_gather_calls == 0
+        assert freed == ([0x1234] if rank == 0 else [])
+    finally:
+        dist.destroy_process_group()
+
+
+def test_engram_wakeup_and_peer_ipc_vote_before_collectives(tmp_path):
+    """2-rank Gloo test for Engram wakeup and CUDA IPC peer votes."""
+    import torch.multiprocessing as mp
+
+    if not dist.is_gloo_available():
+        pytest.skip('requires Gloo')
+    mp.spawn(
+        _exercise_engram_wakeup_and_peer_ipc_vote,
+        args=((tmp_path / 'gloo_engram_vote').as_uri(),),
+        nprocs=2,
+    )
