@@ -47,6 +47,127 @@ def test_prometheus_stat_logger_records_specdecode_metrics():
     assert _get_sample_value('lmdeploy:spec_decode_per_position_accept_rate', position_labels) == 0
 
 
+def test_generation_outcomes(monkeypatch):
+
+    from lmdeploy.metrics.metrics_processor import metrics_processor as processor
+
+    logger = PrometheusStatLogger('test-model', max_model_len=64)
+    monkeypatch.setattr(processor, 'stat_loggers', [logger])
+    monkeypatch.setattr(processor, 'enable_metrics', True)
+    monkeypatch.setattr(processor, 'scheduler_stats', SchedulerStats())
+    assert _get_sample_value('lmdeploy:metrics_update_failures_total', {'stage': 'schedule'}) == 0
+    processor.record_failure('schedule')
+    assert _get_sample_value('lmdeploy:metrics_update_failures_total', {'stage': 'schedule'}) == 1
+    processor.reject_pd_handle()
+    assert _get_sample_value('lmdeploy:pd_handle_rejections_total', {}) == 1
+    for outcome in ('success', 'error', 'cancel', 'abort'):
+        processor.increase_total_requests()
+        if outcome == 'success':
+            processor.increase_succeeded_requests()
+        else:
+            processor.increase_failed_requests(outcome)
+        assert _get_sample_value('lmdeploy:requests_finished_total', {'outcome': outcome}) == 1
+    assert _get_sample_value('lmdeploy:requests_started_total', {}) == 4
+
+
+def test_handle_pool_counts_without_generation(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from lmdeploy.metrics.metrics_processor import metrics_processor as processor
+    from lmdeploy.serve.managers.session_manager import RequestHandlePool
+
+    logger = PrometheusStatLogger('test-model', max_model_len=64)
+    stats = SchedulerStats()
+    monkeypatch.setattr(processor, 'stat_loggers', [logger])
+    monkeypatch.setattr(processor, 'enable_metrics', True)
+    monkeypatch.setattr(processor, 'scheduler_stats', stats)
+    pool = RequestHandlePool(SimpleNamespace(create_instance=object), 1)
+
+    def check(routed, waiting):
+        assert stats.num_api_routed_reqs == pool.num_dispatched == routed
+        assert stats.num_api_waiting_reqs == waiting
+        assert _get_sample_value('lmdeploy:num_api_requests_routed', {}) == routed
+        assert _get_sample_value('lmdeploy:num_api_requests_waiting', {}) == waiting
+        assert _get_sample_value('lmdeploy:api_handle_waiters', {}) == waiting
+
+    async def run():
+        handle = await pool.get()
+        check(1, 0)
+        pending = asyncio.create_task(pool.get())
+        await asyncio.sleep(0)
+        check(1, 1)
+        receiver = await pool.get(pd_receive=True)
+        check(2, 1)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        check(2, 0)
+        pool.put(handle)
+        check(1, 0)
+        pool.put(receiver)
+        check(0, 0)
+
+    asyncio.run(run())
+    assert _get_sample_value('lmdeploy:api_handle_wait_seconds_count', {}) == 1
+    assert _get_sample_value('lmdeploy:requests_started_total', {}) == 0
+
+
+def test_api_gauges_during_stalled_scheduler_poll(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from lmdeploy.metrics.metrics_processor import metrics_processor as processor
+    from lmdeploy.serve.openai import api_server as api
+
+    logger = PrometheusStatLogger('test-model', max_model_len=64)
+    monkeypatch.setattr(processor, 'stat_loggers', [logger])
+    monkeypatch.setattr(processor, 'enable_metrics', False)
+    monkeypatch.setattr(processor, 'metrics_queue', None)
+    monkeypatch.setattr(api, 'register_to_proxy', Mock())
+    monkeypatch.setattr(api, 'EngineHealthMonitor', Mock(return_value=Mock(stop=AsyncMock())))
+    monkeypatch.setattr(api, 'asyncio', Mock(wraps=asyncio, sleep=AsyncMock()))
+    context = api.ServerContext()
+
+    async def run():
+        polling = asyncio.Event()
+
+        async def stalled():
+            polling.set()
+            await asyncio.Event().wait()
+
+        engine = SimpleNamespace(start_loop=Mock(), close=Mock(), is_sleeping=False,
+                                 get_schedule_metrics=stalled)
+        lifespan = api.create_lifespan_handler(SimpleNamespace(enable_metrics=True), engine, context)
+        async with lifespan(None):
+            assert _get_sample_value('lmdeploy:serving', {}) == 1
+            await asyncio.wait_for(polling.wait(), timeout=2)
+            engine.is_sleeping = True
+            assert _get_sample_value('lmdeploy:serving', {}) == 0
+            engine.is_sleeping = False
+            context.draining.set()
+            assert _get_sample_value('lmdeploy:serving', {}) == 0
+            context.draining.clear()
+            assert _get_sample_value('lmdeploy:serving', {}) == 1
+
+            with patch('lmdeploy.metrics.metrics_processor.time') as clock:
+                clock.monotonic.return_value = 10
+                with processor.handle_wait(blocked=True):
+                    clock.monotonic.return_value = 14
+                    assert _get_sample_value('lmdeploy:api_handle_oldest_wait_seconds', {}) == 4
+                    processor.queue_update(())
+                    assert _get_sample_value('lmdeploy:metrics_queue_depth', {}) == 1
+                    processor.metrics_queue.get_nowait()
+                    processor.metrics_queue.task_done()
+            assert _get_sample_value('lmdeploy:metrics_queue_depth', {}) == 0
+            assert _get_sample_value('lmdeploy:api_handle_oldest_wait_seconds', {}) == 0
+            assert _get_sample_value('lmdeploy:scheduler_last_update_timestamp_seconds', {}) == 0
+        assert _get_sample_value('lmdeploy:serving', {}) == 0
+
+    asyncio.run(run())
+
+
 def test_scheduler_timestamp_advances_only_on_updates(monkeypatch):
     import importlib
     from types import SimpleNamespace
@@ -285,6 +406,7 @@ def test_mtp_latency_weighting_and_delivery_delay():
 
     # Two 40 ms iterations emit one and six tokens. Delivery delays vary.
     req = RequestStats(arrival_time=9)
+    req.queued_time, req.scheduled_time = 9.3, 9.5
     first = _record_output(logger, req, 10, 1, 10.005)
     assert first.ttft == pytest.approx(1.005)
     assert first.itl is None and first.tpot is None
@@ -299,6 +421,10 @@ def test_mtp_latency_weighting_and_delivery_delay():
     assert sample('time_per_output_token_seconds_sum') == pytest.approx(.040 + .040 / 6)
     assert sample('request_tpot_seconds_count') == 1
     assert sample('request_tpot_seconds_sum') == pytest.approx(.080 / 7)
+    assert sample('request_decode_time_seconds_sum') == pytest.approx(.080)
+    assert sample('request_inference_time_seconds_sum') == pytest.approx(.580)
+    assert req.decode_time_interval == pytest.approx(.080)
+    assert req.inference_time_interval == pytest.approx(.580)
     assert req.e2e_latency == pytest.approx(1.150)
 
     # A short second request makes the request and token means differ.
@@ -335,11 +461,13 @@ def test_missing_schedule_does_not_poison_latency(pd_import):
     req = RequestStats(arrival_time=100, prompt_tokens=8)
     req.pd_import = pd_import
     req.queued_time = 100.1
+    if pd_import:
+        req.scheduled_time = 100.5  # Local replay after KV import.
     _record_output(logger, req, 101.1, 3, 102, finish=True, first=101)
     for phase in ('queue', 'prefill', 'inference'):
         assert _get_sample_value(f'lmdeploy:request_{phase}_time_seconds_count', {}) == 0
     assert _get_sample_value('lmdeploy:e2e_request_latency_seconds_sum', {}) == 2
-    assert _get_sample_value('lmdeploy:request_decode_time_seconds_sum', {}) == 1
+    assert _get_sample_value('lmdeploy:request_decode_time_seconds_sum', {}) == pytest.approx(.1)
     assert _get_sample_value('lmdeploy:request_tpot_seconds_sum', {}) == pytest.approx(.05)
     assert _get_sample_value('lmdeploy:request_prompt_tokens_sum', {}) == 8
     invalid = prometheus_client.REGISTRY.get_sample_value('lmdeploy:request_timing_invalid_total', dict(
@@ -356,6 +484,7 @@ def test_phase_validation_and_short_queue_buckets():
     assert _get_sample_value('lmdeploy:request_queue_time_seconds_count', {}) == 1
     assert _get_sample_value('lmdeploy:request_queue_time_seconds_bucket', {'le': '0.005'}) == 1
     assert _get_sample_value('lmdeploy:request_tpot_skipped_total', {'reason': 'too_short'}) == 3
+    assert _get_sample_value('lmdeploy:request_decode_time_seconds_sum', {}) == 0
     assert _get_sample_value('lmdeploy:e2e_request_latency_seconds_count', {}) == 3
 
 
@@ -380,3 +509,61 @@ def test_bad_first_timestamp_does_not_substitute_delivery_time():
     assert _get_sample_value('lmdeploy:request_decode_time_seconds_count', {}) == 0
     assert _get_sample_value('lmdeploy:request_prompt_tokens_count', {}) == 1
     assert _get_sample_value('lmdeploy:e2e_request_latency_seconds_count', {}) == 1
+
+
+@pytest.mark.parametrize('first, reason', [
+    (0, 'missing_boundary'), (3, 'invalid_time'), (float('nan'), 'invalid_time'), (float('inf'), 'invalid_time'),
+])
+def test_coalesced_output_needs_valid_first_token_for_phase_split(first, reason):
+    logger = PrometheusStatLogger('test-model', max_model_len=64)
+    req = RequestStats(arrival_time=1)
+    req.queued_time, req.scheduled_time = 1.1, 1.2
+    _record_output(logger, req, 2, 4, 2.3, first=first, finish=True)
+    assert _get_sample_value('lmdeploy:request_tpot_skipped_total', {'reason': reason}) == 1
+    assert _get_sample_value('lmdeploy:request_prefill_time_seconds_count', {}) == 0
+    assert _get_sample_value('lmdeploy:request_decode_time_seconds_count', {}) == 0
+    assert _get_sample_value('lmdeploy:request_inference_time_seconds_sum', {}) == pytest.approx(.8)
+    assert _get_sample_value('lmdeploy:e2e_request_latency_seconds_sum', {}) == pytest.approx(1.3)
+
+
+@pytest.mark.parametrize('timestamp, expected', [
+    (2, .8), (0, 1.1), (-1, 1.1), (float('nan'), 1.1), (float('inf'), 1.1),
+])
+def test_scoring_uses_engine_completion_for_prefill_only(timestamp, expected):
+    logger = PrometheusStatLogger('test-model', max_model_len=64)
+    req = RequestStats(arrival_time=1)
+    req.queued_time, req.scheduled_time = 1.1, 1.2
+    _record_output(logger, req, timestamp, 0, 2.3, finish=True)
+    assert _get_sample_value('lmdeploy:request_prefill_time_seconds_sum', {}) == pytest.approx(expected)
+    assert _get_sample_value('lmdeploy:request_inference_time_seconds_sum', {}) == pytest.approx(expected)
+    assert _get_sample_value('lmdeploy:request_decode_time_seconds_sum', {}) == 0
+    assert _get_sample_value('lmdeploy:request_tpot_seconds_count', {}) == 0
+    assert _get_sample_value('lmdeploy:e2e_request_latency_seconds_sum', {}) == pytest.approx(1.3)
+
+
+def test_empty_finish_without_metrics_does_not_lose_the_request():
+    logger = PrometheusStatLogger('test-model', max_model_len=64)
+    req = RequestStats(arrival_time=1)
+    _record_output(logger, req, 2, 1, 2.01)
+    _record_output(logger, req, 2.04, 2, 2.05)
+    terminal = IterationStats()
+    terminal.iteration_timestamp = 2.3
+    terminal.update_from_output(EngineOutput(ResponseType.FINISH, []), req)
+    logger.record_finish(req)
+    assert _get_sample_value('lmdeploy:request_decode_time_seconds_sum', {}) == pytest.approx(.04)
+    assert _get_sample_value('lmdeploy:request_tpot_seconds_sum', {}) == pytest.approx(.02)
+    assert _get_sample_value('lmdeploy:e2e_request_latency_seconds_sum', {}) == pytest.approx(1.3)
+
+
+def test_missing_last_boundary_keeps_prefill_and_token_counts():
+    logger = PrometheusStatLogger('test-model', max_model_len=64)
+    req = RequestStats(arrival_time=1, prompt_tokens=8)
+    req.queued_time, req.scheduled_time = 1.1, 1.2
+    _record_output(logger, req, 0, 3, 2.3, first=2, finish=True)
+    assert _get_sample_value('lmdeploy:request_prefill_time_seconds_sum', {}) == pytest.approx(.8)
+    assert _get_sample_value('lmdeploy:request_queue_time_seconds_sum', {}) == pytest.approx(.1)
+    for phase in ('decode', 'inference'):
+        assert _get_sample_value(f'lmdeploy:request_{phase}_time_seconds_count', {}) == 0
+    assert _get_sample_value('lmdeploy:request_tpot_seconds_count', {}) == 0
+    assert _get_sample_value('lmdeploy:request_generation_tokens_sum', {}) == 3
+    assert _get_sample_value('lmdeploy:e2e_request_latency_seconds_sum', {}) == pytest.approx(1.3)

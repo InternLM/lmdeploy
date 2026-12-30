@@ -1,5 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
+import time
+from collections.abc import Callable
+from contextlib import contextmanager
 
 from lmdeploy.messages import ResponseType, ScheduleMetrics
 from lmdeploy.pytorch.utils import singleton
@@ -21,12 +24,76 @@ class MetricsProcessor:
         self.stat_loggers = []
         self.metrics_queue: asyncio.Queue = None
         self.metrics_handler: asyncio.Task = None
+        self._handle_waiters = {}
+        self._oldest_wait_start = None
 
-    def start_metrics_handler(self, enable_metrics: bool):
+    def _prometheus(self):
+        if self.enable_metrics:
+            from .loggers import PrometheusStatLogger
+            return next((log for log in self.stat_loggers if isinstance(log, PrometheusStatLogger)), None)
+
+    def _oldest_wait_seconds(self):
+        # Scrapes can run on another thread. Only the API loop reads the waiter map.
+        started = self._oldest_wait_start
+        return time.monotonic() - started if started is not None else 0
+
+    def record_failure(self, stage):
+        """Count metrics collection failures by processing stage."""
+        log = self._prometheus()
+        if log:
+            log.metrics_failures[stage].inc()
+
+    def set_dispatched_handles(self, count: int):
+        """Track pool occupancy independently of generation outcomes."""
+        self.scheduler_stats.num_api_routed_reqs = count
+        if log := self._prometheus():
+            log.gauge_scheduler_api_routed.set(count)
+
+    @contextmanager
+    def handle_wait(self, *, blocked: bool):
+        """Track successful acquisition latency and remove cancelled
+        waiters."""
+        log = self._prometheus()
+        if not log:
+            yield
+            return
+        ticket = object()
+        started = time.monotonic()
+        if blocked:
+            self._handle_waiters[ticket] = started
+            self._update_waiters(log)
+        try:
+            yield
+            log.handle_time.observe(time.monotonic() - started)
+        finally:
+            if blocked:
+                self._handle_waiters.pop(ticket)
+                self._update_waiters(log)
+
+    def _update_waiters(self, log):
+        count = len(self._handle_waiters)
+        self._oldest_wait_start = next(iter(self._handle_waiters.values()), None)
+        self.scheduler_stats.num_api_waiting_reqs = count
+        log.handle_waiters.set(count)
+        log.gauge_scheduler_api_waiting.set(count)
+
+    def reject_pd_handle(self):
+        """Count requests rejected at the pending PD receive limit."""
+        log = self._prometheus()
+        if log:
+            log.pd_handle_rejections.inc()
+
+    def start_metrics_handler(self, enable_metrics: bool, *, is_serving: Callable[[], bool] | None = None):
         """Start metrics handler."""
         self.enable_metrics = enable_metrics
         if enable_metrics and self.metrics_handler is None:
             self.metrics_queue = asyncio.Queue()
+            # API-local gauges must stay current even if the scheduler RPC never returns.
+            if log := self._prometheus():
+                log.oldest_handle.set_function(self._oldest_wait_seconds)
+                log.metrics_queue_depth.set_function(self.metrics_queue.qsize)
+                if is_serving is not None:
+                    log.serving.set_function(is_serving)
             self.metrics_handler = asyncio.create_task(self._run_metrics_handler())
             logger.info('Metrics handler task started.')
 
@@ -39,6 +106,8 @@ class MetricsProcessor:
             except asyncio.CancelledError:
                 pass  # Expected cancellation
             finally:
+                if log := self._prometheus():
+                    log.serving.set_function(lambda: 0)
                 self.metrics_handler = None
                 logger.info('Metrics handler task stopped.')
 
@@ -46,8 +115,10 @@ class MetricsProcessor:
         """A background task that consumes and processes metrics data."""
         while True:
             try:
-                # fetch data from the queue
                 update_data = await self.metrics_queue.get()
+            except asyncio.CancelledError:
+                break
+            try:
                 outputs, req_stats, iteration_stats, specdecode_stats = update_data
 
                 # update request stats
@@ -75,11 +146,11 @@ class MetricsProcessor:
                     for stat_logger in self.stat_loggers:
                         stat_logger.record_finish(req_stats)
 
-                self.metrics_queue.task_done()
-            except asyncio.CancelledError:
-                break
             except Exception as e:
+                self.record_failure('output')
                 logger.exception(f'Metrics handler background task failed: {e}')
+            finally:
+                self.metrics_queue.task_done()
 
     async def update_schedule_stats(self, schedule_metrics: ScheduleMetrics):
         """Update schedule stats."""
@@ -97,10 +168,14 @@ class MetricsProcessor:
     def increase_total_requests(self):
         """Increase total requests."""
         self.scheduler_stats.num_total_reqs += 1
+        if log := self._prometheus():
+            log.requests_started.inc()
 
     def increase_succeeded_requests(self):
         """Increase succeeded requests."""
         self.scheduler_stats.num_succeeded_reqs += 1
+        if log := self._prometheus():
+            log.requests_finished['success'].inc()
 
     def increase_failed_requests(self, failure_type: str = 'error'):
         """Increase failed requests."""
@@ -110,14 +185,10 @@ class MetricsProcessor:
             self.scheduler_stats.num_aborted_reqs += 1
         elif failure_type == 'error':
             self.scheduler_stats.num_errored_reqs += 1
-
-    def increase_api_routed_requests(self):
-        """Increase API routed requests."""
-        self.scheduler_stats.num_api_routed_reqs += 1
-
-    def decrease_api_routed_requests(self):
-        """Decrease API routed requests."""
-        self.scheduler_stats.num_api_routed_reqs -= 1
+        else:
+            return
+        if log := self._prometheus():
+            log.requests_finished[failure_type].inc()
 
 
 metrics_processor = MetricsProcessor()

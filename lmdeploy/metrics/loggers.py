@@ -182,6 +182,35 @@ class PrometheusStatLogger(StatLoggerBase):
         #
         # Scheduler stats
         #
+        self.requests_started = prometheus_client.Counter(
+            'lmdeploy:requests_started_total', 'Generation attempts including preprocessing failures.',
+            labelnames).labels(*labelvalues)
+        finished = prometheus_client.Counter(
+            'lmdeploy:requests_finished_total', 'Generation attempts by terminal outcome.',
+            labelnames + ['outcome'])
+        self.requests_finished = {key: finished.labels(*labelvalues, key)
+                                  for key in ('success', 'cancel', 'abort', 'error')}
+        self.handle_waiters = prometheus_client.Gauge(
+            'lmdeploy:api_handle_waiters', 'Pending ordinary API handle acquisitions.',
+            labelnames).labels(*labelvalues)
+        self.oldest_handle = prometheus_client.Gauge(
+            'lmdeploy:api_handle_oldest_wait_seconds', 'Age of the oldest pending API handle acquisition.',
+            labelnames).labels(*labelvalues)
+        self.handle_time = prometheus_client.Histogram(
+            'lmdeploy:api_handle_wait_seconds', 'Successful ordinary API handle acquisition time.',
+            labelnames, buckets=(.0001, .0005, .001, .002, .005, .01, .02, .05, .1, .2, .5, 1, 2, 5, 10, 30,
+                                 60, 120, 300, 600, 1800)).labels(*labelvalues)
+        self.pd_handle_rejections = prometheus_client.Counter(
+            'lmdeploy:pd_handle_rejections_total', 'PD requests rejected before admission due to handle limit.',
+            labelnames).labels(*labelvalues)
+        self.metrics_queue_depth = prometheus_client.Gauge(
+            'lmdeploy:metrics_queue_depth', 'Pending output batches for telemetry.',
+            labelnames).labels(*labelvalues)
+        failures = prometheus_client.Counter(
+            'lmdeploy:metrics_update_failures_total', 'Failed metrics updates.', labelnames + ['stage'])
+        self.metrics_failures = {stage: failures.labels(*labelvalues, stage) for stage in ('schedule', 'output')}
+        self.serving = prometheus_client.Gauge(
+            'lmdeploy:serving', 'Worker is neither sleeping nor draining.', labelnames).labels(*labelvalues)
         self.gauge_scheduler_last_update = prometheus_client.Gauge(
             name='lmdeploy:scheduler_last_update_timestamp_seconds',
             documentation='Unix timestamp of the last scheduler metrics update; zero until the first update.',
@@ -196,7 +225,7 @@ class PrometheusStatLogger(StatLoggerBase):
 
         self.gauge_scheduler_api_routed = prometheus_client.Gauge(
             name='lmdeploy:num_api_requests_routed',
-            documentation='Number of requests routed to request handles.',
+            documentation='Number of checked-out ordinary and PD receive handles.',
             labelnames=labelnames).labels(*labelvalues)
 
         self.gauge_scheduler_api_waiting = prometheus_client.Gauge(
@@ -387,6 +416,17 @@ class PrometheusStatLogger(StatLoggerBase):
         # last seen value and inc the counter only by the delta to avoid
         # double-counting across polls.
         self._last_num_evicted_blocks = 0
+        sources = prometheus_client.Counter(
+            'lmdeploy:prompt_tokens_by_source_total', 'Completed prompt tokens by source at initial dispatch.',
+            labelnames + ['source'])
+        self.prompt_sources = {source: sources.labels(*labelvalues, source)
+                               for source in ('local', 'external', 'uncached')}
+        self.prefill_computed = prometheus_client.Counter(
+            'lmdeploy:prefill_computed_tokens_total', 'Positions executed through initial prefill acceptance.',
+            labelnames).labels(*labelvalues)
+        self.prefill_recomputed = prometheus_client.Counter(
+            'lmdeploy:prefill_recomputed_tokens_total', 'Positions repeated before initial prefill acceptance.',
+            labelnames).labels(*labelvalues)
 
         self.histogram_iteration_tokens = \
             prometheus_client.Histogram(
@@ -482,7 +522,7 @@ class PrometheusStatLogger(StatLoggerBase):
         self.histogram_inference_time_request = \
             prometheus_client.Histogram(
                 name='lmdeploy:request_inference_time_seconds',
-                documentation='Histogram of time spent in RUNNING phase for request.',
+                documentation='Request inference time from first scheduling to the last generated token.',
                 buckets=request_latency_buckets,
                 labelnames=labelnames).labels(*labelvalues)
         self.histogram_prefill_time_request = \
@@ -494,7 +534,7 @@ class PrometheusStatLogger(StatLoggerBase):
         self.histogram_decode_time_request = \
             prometheus_client.Histogram(
                 name='lmdeploy:request_decode_time_seconds',
-                documentation='Histogram of time spent in DECODE phase for request.',
+                documentation='Request decode time from the first to the last generated token.',
                 buckets=request_latency_buckets,
                 labelnames=labelnames).labels(*labelvalues)
 
@@ -502,8 +542,6 @@ class PrometheusStatLogger(StatLoggerBase):
         """Report schedule metrics to prometheus."""
         self.gauge_scheduler_succeeded.set(stats.num_succeeded_reqs)
         self.gauge_scheduler_failed.set(stats.num_failed_reqs)
-        self.gauge_scheduler_api_routed.set(stats.num_api_routed_reqs)
-        self.gauge_scheduler_api_waiting.set(stats.num_api_waiting_reqs)
         self.gauge_scheduler_running.set(stats.num_running_reqs)
         self.gauge_scheduler_waiting.set(stats.num_waiting_reqs)
         self.gauge_pd_queued.set(stats.num_pd_queued_reqs)
@@ -575,8 +613,9 @@ class PrometheusStatLogger(StatLoggerBase):
             self._observe_interval(self.histogram_prefill_time_request, 'prefill', stats.scheduled_time,
                                    stats.first_token_time)
             self._observe_interval(self.histogram_inference_time_request, 'inference', stats.scheduled_time,
-                                   stats.finish_time)
-        self._observe_interval(self.histogram_decode_time_request, 'decode', stats.first_token_time, stats.finish_time)
+                                   stats.lastest_token_time)
+        self._observe_interval(self.histogram_decode_time_request, 'decode', stats.first_token_time,
+                               stats.lastest_token_time)
         interval = stats.token_generation_interval
         if interval is not None:
             tokens = stats.generation_tokens - 1
@@ -593,6 +632,18 @@ class PrometheusStatLogger(StatLoggerBase):
         if stats.prompt_tokens > 0:
             self.histogram_cache_hit_ratio_request.observe(stats.cached_tokens / stats.prompt_tokens)
         self.counter_cached_tokens_total.inc(stats.cached_tokens)
+        prefill = stats.prefill
+        if prefill is None or prefill.pd_import:
+            return
+        self.prefill_computed.inc(prefill.computed_tokens)
+        self.prefill_recomputed.inc(prefill.recomputed_tokens)
+        local = prefill.local_cached_tokens
+        external = prefill.external_cached_tokens
+        uncached = stats.prompt_tokens - local - external
+        if min(local, external, uncached) >= 0:
+            self.prompt_sources['local'].inc(local)
+            self.prompt_sources['external'].inc(external)
+            self.prompt_sources['uncached'].inc(uncached)
 
     @staticmethod
     def _get_counter_value(counter) -> float:
