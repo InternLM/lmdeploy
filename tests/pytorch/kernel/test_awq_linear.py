@@ -91,9 +91,13 @@ def test_awq_linear_split_k_matches_reference(block_size_n, M, K, N, G):
     torch.testing.assert_close(out.float(), ref.float(), rtol=1e-2, atol=1e-2)
 
 
-def test_awq_linear_unaligned_matches_padded(block_size_n):
+@pytest.mark.parametrize('K', [128, 512])
+def test_awq_linear_unaligned_matches_padded(block_size_n, K):
     """Unaligned N=96 equals the valid columns of an aligned N=128 call."""
-    M, K, G, N, N_PAD = 16, 128, 128, 96, 128
+    # K=128/G=128 runs a single loop iteration, so only the prefetch loads are
+    # exercised; K=512/G=128 runs four groups and also covers the in-loop
+    # reloads under memcheck.
+    M, G, N, N_PAD = 16, 128, 96, 128
     x, qweight, scales, qzeros = _make_case(M, K, N_PAD, G, seed=5)
     out_pad = awq_linear(x, qweight, scales, qzeros)
     out = awq_linear(x, qweight[:, :N // 8].contiguous(), scales[:, :N].contiguous(),
