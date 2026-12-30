@@ -35,13 +35,21 @@ class HcPrePost(nn.Module):
     def can_fuse_decode(self, x: torch.Tensor, norm_weight: torch.Tensor, is_decoding: bool) -> bool:
         return self.fused_decode and is_decoding and self.impl.supports_fused_decode(x, norm_weight)
 
+    def can_fuse_prefill(self, x: torch.Tensor) -> bool:
+        return self.impl.supports_fused_prefill(x)
+
     def pre_with_norm(self, x: torch.Tensor, fn: torch.Tensor, scale: torch.Tensor, base: torch.Tensor,
                       norm: nn.Module, hc_state: HcState = None, projection_weight: torch.Tensor | None = None,
                       *, separate_norm: bool = False):
         """Consume the preceding Post and return residual, normalized input,
         Post and Comb."""
         if isinstance(hc_state, tuple):
-            return self.impl.fused_post_pre(x, *hc_state, fn, scale, base, norm.weight, norm.eps)
+            out = self.impl.fused_post_pre(x, *hc_state, fn, scale, base, norm.weight, norm.eps)
+            if out is not None:
+                return out
+            # A deferred large Post can still fall back for strided inputs.
+            x = self.post_expand(x, *hc_state)
+            hc_state = None
         out, post, comb = self.pre(x, fn, scale, base, norm.eps, norm_weight=None if separate_norm else norm.weight,
                                    x_fp32=hc_state, projection_weight=projection_weight)
         if separate_norm:
@@ -75,6 +83,11 @@ class HcPrePost(nn.Module):
         if x_fp32 is not None:
             assert x_fp32.shape == x.shape and x_fp32.dtype == torch.float32
         x = x.flatten(2)
+        if x_fp32 is None and x.device.type == 'cuda' and x.size(1) >= 8192:
+            mixes = self.impl.try_prefill_mixes(x, hc_fn, norm_eps)
+            if mixes is not None:
+                return self.impl.pre(hidden_states, mixes, hc_scale, hc_base, dtype,
+                                     norm_weight=norm_weight, norm_eps=norm_eps)
         # Long prefills amortize the additional compiled-call overhead.
         if x_fp32 is not None:
             x = x_fp32.flatten(2)

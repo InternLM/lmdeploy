@@ -421,6 +421,45 @@ def test_rejection_greedy_and_mixed_torch_path(monkeypatch):
     assert rejected.tolist() == [1, 0] and last.tolist() == [2, 4]
 
 
+def test_torch_recovery_uses_absolute_token_position(monkeypatch):
+    monkeypatch.delenv('DLINFER_ASCEND_REJECT_SAMPLE_USE_TRITON', raising=False)
+    impl = AscendRejectionSamplingImpl()
+    batch, vocab = 8, 32
+    logits = torch.zeros(batch, 2, vocab)
+    logits[:, 0, 0] = 1000  # Always accept the first draft.
+    logits[:, 1, 0] = -1000  # Always reject the second.
+    drafts = torch.zeros(batch, 2, dtype=torch.long)
+    bonus = torch.zeros(batch, dtype=torch.long)
+    seeds = torch.arange(batch)
+
+    def sample(start):
+        return impl.forward(
+            logits[:, start:], drafts[:, start:], bonus,
+            is_greedy=None, random_seeds=seeds, random_offsets=torch.full_like(seeds, 2**32 + start),
+        )
+
+    # Removing the accepted prefix must preserve the recovery draw.
+    full, rejected, last = sample(0)
+    suffix, suffix_rejected, suffix_last = sample(1)
+    assert torch.all(rejected == 1)
+    assert torch.all(last > 0)
+    assert torch.equal(full[:, 1:], suffix)
+    assert torch.equal(rejected, suffix_rejected)
+    assert torch.equal(last, suffix_last)
+
+
+def test_rejection_explicit_triton_requires_extension(monkeypatch):
+    from lmdeploy.pytorch.kernels.ascend.triton_ops import reject_sample
+
+    monkeypatch.setenv('DLINFER_ASCEND_REJECT_SAMPLE_USE_TRITON', '1')
+    monkeypatch.setattr(reject_sample, '_TRITON_AVAILABLE', False)
+    with pytest.raises(RuntimeError, match='get_element'):
+        AscendRejectionSamplingImpl().forward(
+            torch.zeros(1, 1, 2), torch.tensor([[0]]), torch.tensor([1]),
+            is_greedy=None, random_seeds=torch.tensor([42]), random_offsets=torch.tensor([0]),
+        )
+
+
 def test_ascend_cache_uses_contiguous_layout():
     assert get_backend('ascend').get_cache_backend() is AscendCacheBackend
     from lmdeploy.pytorch.engine.cache_engine.layout import ContiguousStateCacheLayout
