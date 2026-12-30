@@ -58,6 +58,26 @@ def test_target_opt_in(config, enabled, adaptive, backend):
     assert config['cache_config'].cudagraph_capture_batch_sizes == result.cache_config.cudagraph_capture_batch_sizes
 
 
+@pytest.mark.parametrize('adaptive', [False, True])
+def test_piecewise_rejects_lora_before_cache_sizing(config, adaptive):
+    engine = config['engine_config']
+    config['speculative_config'].enable_adaptive_verification = adaptive
+    engine.adapters = {'lora': 'path'}
+    with pytest.raises(ValueError, match='piecewise.*LoRA'):
+        spec_config.build_specdecode_config(**config)
+    assert not config['cache_config'].dflash2_piecewise
+
+    # LoRA alone and an empty adapter map with PCG remain valid.
+    cap = engine.piecewise_cudagraph_max_tokens
+    engine.piecewise_cudagraph_max_tokens = None
+    spec_config.build_specdecode_config(**config)
+    assert not config['cache_config'].dflash2_piecewise
+    engine.piecewise_cudagraph_max_tokens = cap
+    engine.adapters = {}
+    spec_config.build_specdecode_config(**config)
+    assert config['cache_config'].dflash2_piecewise
+
+
 @pytest.mark.parametrize('transfer,allowed', [
     (None, True),
     ({}, True),

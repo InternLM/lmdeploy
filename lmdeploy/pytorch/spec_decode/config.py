@@ -115,6 +115,9 @@ def build_specdecode_config(target_model,
                 if engine_config.enable_replayssm or cache_config.num_cpu_blocks:
                     raise ValueError('DFlash2 DP/EP does not support ReplaySSM or CPU KV paging.')
                 if engine_config.piecewise_cudagraph_max_tokens is not None:
+                    if engine_config.adapters:
+                        raise ValueError('DFlash2 piecewise CUDA Graph does not support LoRA adapters. '
+                                         'Disable piecewise CUDA graphs or remove the adapters.')
                     if (engine_config.device_type != 'cuda' or engine_config.eager_mode
                             or engine_config.enable_return_routed_experts
                             or engine_config.moe_backend not in ('default', 'deepgemm_mega_moe')
