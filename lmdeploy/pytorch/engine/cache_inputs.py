@@ -44,6 +44,9 @@ class CacheCheckpointInputs:
     pd_first_token_ids: tuple[int, ...] | None = None
     # Per-dispatch Decode KV ownership, independent of Store and SSM saves.
     pd_forward_id: int | None = None
+    # (batch row, runtime slot, absolute checkpoint, offset in this forward).
+    # Destinations come from the merged local and Store state_save_plan.
+    ascend_kda_checkpoints: tuple[tuple[int, int, int, int], ...] = ()
 
     def __post_init__(self):
         if self.ssm_checkpoint_steps is not None:
@@ -81,6 +84,7 @@ class CacheCheckpointInputs:
             kv_save_plan=kv_save_plan,
             state_restore_plan=self.state_restore_plan,
             state_save_plan=self.state_save_plan,
+            ascend_kda_checkpoints=self.ascend_kda_checkpoints,
             replayssm_force_flush=replayssm_force_flush,
             decode_save_plan=decode_save_plan,
             decode_save_id=self.decode_save_id,

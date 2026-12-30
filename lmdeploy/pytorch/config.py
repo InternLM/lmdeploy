@@ -214,6 +214,7 @@ class CacheConfig:
     max_session_len: int | None = None
     # Extra positions visible to decode kernels before stopping is checked.
     decode_lookahead: int = 0
+    ascend_kda_prefill_checkpoint: bool = False
 
     def resolve_session_len(self, session_len: int | None) -> int:
         """Limit a session to the usable unsharded cache, reserving one spare
