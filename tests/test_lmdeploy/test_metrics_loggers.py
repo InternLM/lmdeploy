@@ -184,6 +184,35 @@ def test_zero_token_finish_records_request_reason():
     assert iteration_stats.ttft is None
 
 
+def test_scheduler_pressure_tracks_progress_and_engine_restarts():
+    from lmdeploy.messages import SchedulerPressure
+
+    logger = PrometheusStatLogger('test-model', max_model_len=16, dp_rank=0)
+    labels = {'model_name': 'test-model', 'engine': '0'}
+    stats = SchedulerStats()
+    logger.record_schedule(stats)
+    assert prometheus_client.REGISTRY.get_sample_value('lmdeploy:preemptions_total', labels) is None
+
+    def record(now, tick, preemptions, evictions):
+        metrics = ScheduleMetrics(scheduler_tick=tick, num_evicted_blocks=evictions,
+                                  pressure=SchedulerPressure(100, 90, 25, preemptions, 1.5))
+        stats.update_from_schedule_metrics(metrics)
+        with patch('lmdeploy.metrics.loggers.time.time', return_value=now):
+            logger.record_schedule(stats)
+
+    record(10, 5, 2, 8)
+    record(11, 5, 2, 8)
+    assert _get_sample_value('lmdeploy:scheduler_last_progress_timestamp_seconds', labels) == 10
+    assert _get_sample_value('lmdeploy:scheduler_last_update_timestamp_seconds', labels) == 11
+    for kind, value in [('capacity', 100), ('allocated', 90), ('used', 25)]:
+        assert _get_sample_value('lmdeploy:kv_cache_blocks', labels | {'kind': kind}) == value
+    assert _get_sample_value('lmdeploy:oldest_waiting_seconds', labels) == 1.5
+    record(12, 1, 1, 3)
+    assert _get_sample_value('lmdeploy:scheduler_last_progress_timestamp_seconds', labels) == 12
+    assert _get_sample_value('lmdeploy:preemptions_total', labels) == 3
+    assert _get_sample_value('lmdeploy:evicted_blocks_total', labels) == 11
+
+
 def test_evicted_blocks_counter_increments_by_delta():
     """The eviction counter must track the cumulative eviction total by its
     delta, not by re-adding the cumulative value on every poll."""

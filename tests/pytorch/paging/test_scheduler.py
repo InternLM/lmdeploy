@@ -109,6 +109,26 @@ class TestScheduler:
 
         assert scheduler.has_unfinished()
 
+    def test_pressure_requeue_and_preemption(self, scheduler, monkeypatch, num_gpu_blocks):
+        from types import SimpleNamespace
+
+        clock = SimpleNamespace(monotonic=lambda: 10.)
+        monkeypatch.setattr('lmdeploy.pytorch.messages.time', clock)
+        monkeypatch.setattr('lmdeploy.pytorch.paging.scheduler.time', clock)
+        seq = scheduler.add_session(0).add_sequence([1, 2, 3])
+        clock.monotonic = lambda: 12.
+        assert scheduler.schedule_metrics.pressure.oldest_waiting_seconds == 2
+        scheduler.schedule(is_prefill=True)
+        pressure = scheduler.schedule_metrics.pressure
+        assert pressure.capacity == num_gpu_blocks
+        assert pressure.allocated == pressure.used == 1
+        assert pressure.oldest_waiting_seconds == 0
+        scheduler.preempt_seqs([seq])
+        clock.monotonic = lambda: 13.
+        assert scheduler.schedule_metrics.pressure.oldest_waiting_seconds == 1
+        assert scheduler.schedule_metrics.pressure.preemptions == 1
+        assert scheduler.schedule_metrics.pressure.preemptions == 1
+
     def test_schedule_metrics_without_gpu_blocks(self, cache_config, scheduler_config, seq_meta):
         cache_config.num_gpu_blocks = 0
         scheduler = Scheduler(scheduler_config=scheduler_config, cache_config=cache_config, seq_meta=seq_meta)
