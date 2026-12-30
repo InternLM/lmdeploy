@@ -50,6 +50,9 @@ from .generation_config import validate_reasoning_effort
 
 logger = get_logger('lmdeploy')
 
+# An installed observer may consume updates even when the built-in queue is disabled.
+_DEFAULT_QUEUE_UPDATE = metrics_processor.queue_update
+
 
 @dataclasses.dataclass
 class GenOut:
@@ -875,11 +878,13 @@ class AsyncEngine:
                         observe_output(outputs)
                     req_metrics = outputs.req_metrics
                     cached_tokens = req_metrics.cached_tokens if req_metrics is not None else 0
-                    iteration_stats = IterationStats()  # per-iteration stats
-                    specdecode_stats = SpeculativeDecodingStats(
-                        self.num_spec_token) if self.num_spec_token > 0 else None
-                    if content_stop is None:
-                        metrics_processor.queue_update((outputs, req_stats, iteration_stats, specdecode_stats))
+                    if (content_stop is not None or metrics_processor.queue_update != _DEFAULT_QUEUE_UPDATE
+                            or (metrics_processor.enable_metrics and metrics_processor.metrics_queue is not None)):
+                        iteration_stats = IterationStats()
+                        specdecode_stats = (SpeculativeDecodingStats(self.num_spec_token)
+                                            if self.num_spec_token > 0 else None)
+                        if content_stop is None:
+                            metrics_processor.queue_update((outputs, req_stats, iteration_stats, specdecode_stats))
                     metric_output = outputs
                     try:
                         if is_error(outputs.status):

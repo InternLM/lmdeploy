@@ -481,6 +481,10 @@ class BaseResponseParser(ResponseParser):
                                  if tag and tag not in self._pending.token_id_terminals]
         self._reasoning_text_tags = [tag for tag in (self._reasoning_close_tag, self._tool_open_tag)
                                      if tag and tag not in self._pending.token_id_terminals]
+        self._plain_fast_chars = tuple(dict.fromkeys(tag[0] for tag in self._plain_text_tags))
+        # Reasoning also strips an explicit opening tag at the start of a chunk.
+        reason_tags = self._plain_text_tags + self._reasoning_text_tags
+        self._reason_fast_chars = tuple(dict.fromkeys(tag[0] for tag in reason_tags))
         self._tool_uses_token_ids = bool(
             profile is not None and self._pending.token_id_terminals.intersection(
                 getattr(tcls, 'token_id_terminals', ())))
@@ -620,6 +624,26 @@ class BaseResponseParser(ResponseParser):
 
         if delta_text:
             self._received_any_text = True
+            # ParseBuffer.take clears text and control spans together. Preserve
+            # append's mode check even when a strict scan found no controls.
+            if (not located.spans and not self._pending and not self._after_tool_block
+                    and self._pending.strict == (located.spans is not None)):
+                triggers = None
+                if self._mode == self.MODE_PLAIN:
+                    triggers = self._plain_fast_chars
+                elif self._mode == self.MODE_REASONING and self._reasoning_close_tag:
+                    triggers = self._reason_fast_chars
+                if triggers is not None and all(c not in delta_text for c in triggers):
+                    # Supplying defaults avoids Pydantic's per-field default lookup.
+                    # Keep exclude_unset identical to a validated DeltaMessage.
+                    reasoning = self._mode == self.MODE_REASONING and self.enable_thinking is not False
+                    delta = DeltaMessage.model_construct(
+                        _fields_set={'role', 'reasoning_content' if reasoning else 'content'},
+                        role='assistant',
+                        content=None if reasoning else delta_text,
+                        reasoning_content=delta_text if reasoning else None,
+                        tool_calls=None)
+                    return [(delta, False)]
         self._pending.append(located)
         deltas: list[tuple[DeltaMessage, bool]] = []
 

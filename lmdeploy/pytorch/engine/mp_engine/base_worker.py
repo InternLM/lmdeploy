@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -28,9 +29,17 @@ class StreamError:
     @classmethod
     def from_exception(cls, error: BaseException):
         """Build a transport-safe error description."""
-        error_type = type(error)
-        type_name = f'{error_type.__module__}.{error_type.__qualname__}'
-        return cls(type_name=type_name, message=str(error))
+        try:
+            error_type = type(error)
+            type_name = f'{error_type.__module__}.{error_type.__qualname__}'
+        except BaseException:
+            type_name = '<unknown exception type>'
+        try:
+            # A custom __str__ can itself raise or return an unpicklable str subclass.
+            message = str.__str__(str(error))
+        except BaseException:
+            message = '<unprintable exception>'
+        return cls(type_name=type_name, message=message)
 
 
 class MPStreamError(RuntimeError):
@@ -60,6 +69,13 @@ class StreamMailbox:
     pending: bool = False
     done: bool = False
     error: StreamError | None = None
+    _waiter: Callable[[], None] | None = None
+
+    def _notify_waiter(self):
+        waiter = self._waiter
+        if waiter is not None:
+            self._waiter = None
+            waiter()
 
     def publish(self, output: Any):
         """Publish or replace the pending coalesced output."""
@@ -68,17 +84,20 @@ class StreamMailbox:
         self.output = output
         self.pending = True
         self.event.set()
+        self._notify_waiter()
 
     def finish(self):
         """Mark the producer complete without touching pending output."""
         self.done = True
         self.event.set()
+        self._notify_waiter()
 
-    def fail(self, error: BaseException):
+    def fail(self, error: StreamError | BaseException):
         """Record a producer failure without overwriting pending output."""
-        self.error = StreamError.from_exception(error)
+        self.error = error if isinstance(error, StreamError) else StreamError.from_exception(error)
         self.done = True
         self.event.set()
+        self._notify_waiter()
 
     def drain(self):
         """Atomically transfer pending output and terminal state."""
@@ -306,9 +325,11 @@ class EngineOutputGather:
         return self._output[stream_id]
 
     def add(self, stream_id, result):
-        if not isinstance(result, EngineOutput):
-            return
-        output = self.get(stream_id)
+        if isinstance(result, EngineOutput):
+            self._extend(self.get(stream_id), result)
+
+    @staticmethod
+    def _extend(output: EngineOutput, result: EngineOutput):
         output.token_ids.extend(result.token_ids or [])
         metrics = result.req_metrics
         if (metrics is not None and getattr(metrics, 'prefill', None) is not None
@@ -325,14 +346,24 @@ class EngineOutputGather:
         output = self._output.pop(stream_id, None)
         if output is None:
             return result
-        result.token_ids = output.token_ids or []
+        return self._apply(output, result)
+
+    @staticmethod
+    def _apply(output: EngineOutput, result: EngineOutput):
+        result.token_ids = output.token_ids
         result.logprobs = output.logprobs
-        if output.req_metrics is not None:
+        if getattr(output.req_metrics, 'prefill', None) is not None:
             if result.req_metrics is None:
                 result.req_metrics = output.req_metrics
             else:
                 result.req_metrics.prefill = output.req_metrics.prefill
         return result
+
+    @classmethod
+    def merge(cls, previous: EngineOutput, result: EngineOutput) -> EngineOutput:
+        """Reuse owned lists while keeping the newest status and metadata."""
+        cls._extend(previous, result)
+        return cls._apply(previous, result)
 
     def discard(self, stream_id):
         """Discard gathered output for a stream."""
