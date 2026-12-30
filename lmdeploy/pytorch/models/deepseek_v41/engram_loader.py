@@ -33,7 +33,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -1416,65 +1416,95 @@ def allocate_and_connect_peer_shard(
 
     # Fallback path: raw cudaMalloc + cudaIpcGetMemHandle / cudaIpcOpenMemHandle over NVLink P2P.
     cudart = _load_cudart()
-    if cudart is None or not hasattr(cudart, 'cudaMalloc') or not hasattr(cudart, 'cudaIpcGetMemHandle'):
-        raise RuntimeError('Engram GPU peer sharding requires torch.distributed._symmetric_memory or CUDA IPC.')
-
-    dev_idx = target_device.index if target_device.index is not None else torch.cuda.current_device()
     local_ptr = ctypes.c_void_p(0)
     peer_ptrs_opened: list[int] = []
+    dev_ctx = torch.cuda.device(target_device) if target_device.type == 'cuda' else nullcontext()
     try:
-        with torch.cuda.device(target_device):
-            rc = cudart.cudaMalloc(ctypes.byref(local_ptr), ctypes.c_size_t(total_bytes))
-            if rc != 0 or not local_ptr.value:
-                raise RuntimeError(f'cudaMalloc({total_bytes}) failed with rc={rc}')
-            handle_buf = ctypes.create_string_buffer(_CUDA_IPC_HANDLE_SIZE)
-            rc = cudart.cudaIpcGetMemHandle(handle_buf, local_ptr)
-            if rc != 0:
-                raise RuntimeError(f'cudaIpcGetMemHandle failed with rc={rc}')
-            my_ipc = (dev_idx, handle_buf.raw)
-
-            all_ipc: list[tuple[int, bytes] | None] = [None] * world_size
-            dist.all_gather_object(all_ipc, my_ipc, group=peer_sync_pg)
-
-            raw_ptrs: list[int] = []
-            for r, item in enumerate(all_ipc):
-                assert item is not None
-                peer_dev, peer_handle_bytes = item
-                if r == rank:
-                    raw_ptrs.append(int(local_ptr.value))
-                    continue
-                if peer_dev != dev_idx:
-                    # Ignore cudaErrorPeerAccessAlreadyEnabled (rc=704).
-                    cudart.cudaDeviceEnablePeerAccess(ctypes.c_int(peer_dev), ctypes.c_uint(0))
-                    cudart.cudaGetLastError()
-                p_ptr = ctypes.c_void_p(0)
-                p_buf = ctypes.create_string_buffer(peer_handle_bytes, _CUDA_IPC_HANDLE_SIZE)
-                rc = cudart.cudaIpcOpenMemHandle(
-                    ctypes.byref(p_ptr),
-                    p_buf,
-                    ctypes.c_uint(_CUDA_IPC_MEM_LAZY_ENABLE_PEER_ACCESS),
+        ipc_prep_exc: Exception | None = None
+        dev_idx = 0
+        my_ipc: tuple[int, bytes] | None = None
+        try:
+            if cudart is None or not hasattr(cudart, 'cudaMalloc') or not hasattr(cudart, 'cudaIpcGetMemHandle'):
+                raise RuntimeError(
+                    'Engram GPU peer sharding requires torch.distributed._symmetric_memory or CUDA IPC.'
                 )
-                if rc != 0 or not p_ptr.value:
-                    raise RuntimeError(f'cudaIpcOpenMemHandle(peer={r}) failed with rc={rc}')
-                peer_ptrs_opened.append(int(p_ptr.value))
-                raw_ptrs.append(int(p_ptr.value))
-
-            storage = torch.as_tensor(_CudaArrayView(int(local_ptr.value), (total_bytes, )), device=target_device)
-            w_ptrs_t, s_ptrs_t, starts_t = _build_peer_pointer_tensors(
-                raw_ptrs, part_rows, scale_offset, target_device
+            dev_idx = (
+                target_device.index
+                if target_device.index is not None
+                else (torch.cuda.current_device() if target_device.type == 'cuda' else 0)
             )
+            with dev_ctx:
+                rc = cudart.cudaMalloc(ctypes.byref(local_ptr), ctypes.c_size_t(total_bytes))
+                if rc != 0 or not local_ptr.value:
+                    raise RuntimeError(f'cudaMalloc({total_bytes}) failed with rc={rc}')
+                handle_buf = ctypes.create_string_buffer(_CUDA_IPC_HANDLE_SIZE)
+                rc = cudart.cudaIpcGetMemHandle(handle_buf, local_ptr)
+                if rc != 0:
+                    raise RuntimeError(f'cudaIpcGetMemHandle failed with rc={rc}')
+                my_ipc = (dev_idx, handle_buf.raw)
+        except Exception as exc:
+            ipc_prep_exc = exc
+        if not _peer_vote_ok(ipc_prep_exc is None, peer_sync_pg, target_device):
+            if ipc_prep_exc is not None:
+                raise ipc_prep_exc
+            raise RuntimeError('Peer rank failed CUDA IPC buffer allocation for Engram shard.')
+
+        all_ipc: list[tuple[int, bytes] | None] = [None] * world_size
+        if peer_sync_pg is not None and world_size > 1 and dist.is_initialized():
+            dist.all_gather_object(all_ipc, my_ipc, group=peer_sync_pg)
+        else:
+            all_ipc[0] = my_ipc
+
+        ipc_open_exc: Exception | None = None
+        try:
+            with dev_ctx:
+                raw_ptrs: list[int] = []
+                for r, item in enumerate(all_ipc):
+                    assert item is not None
+                    peer_dev, peer_handle_bytes = item
+                    if r == rank:
+                        raw_ptrs.append(int(local_ptr.value))
+                        continue
+                    if peer_dev != dev_idx:
+                        # Ignore cudaErrorPeerAccessAlreadyEnabled (rc=704).
+                        cudart.cudaDeviceEnablePeerAccess(ctypes.c_int(peer_dev), ctypes.c_uint(0))
+                        cudart.cudaGetLastError()
+                    p_ptr = ctypes.c_void_p(0)
+                    p_buf = ctypes.create_string_buffer(peer_handle_bytes, _CUDA_IPC_HANDLE_SIZE)
+                    rc = cudart.cudaIpcOpenMemHandle(
+                        ctypes.byref(p_ptr),
+                        p_buf,
+                        ctypes.c_uint(_CUDA_IPC_MEM_LAZY_ENABLE_PEER_ACCESS),
+                    )
+                    if rc != 0 or not p_ptr.value:
+                        raise RuntimeError(f'cudaIpcOpenMemHandle(peer={r}) failed with rc={rc}')
+                    peer_ptrs_opened.append(int(p_ptr.value))
+                    raw_ptrs.append(int(p_ptr.value))
+
+                storage = torch.as_tensor(_CudaArrayView(int(local_ptr.value), (total_bytes, )), device=target_device)
+                w_ptrs_t, s_ptrs_t, starts_t = _build_peer_pointer_tensors(
+                    raw_ptrs, part_rows, scale_offset, target_device
+                )
+        except Exception as exc:
+            ipc_open_exc = exc
+        if not _peer_vote_ok(ipc_open_exc is None, peer_sync_pg, target_device):
+            if ipc_open_exc is not None:
+                raise ipc_open_exc
+            raise RuntimeError('Peer rank failed opening CUDA IPC handles for Engram shard.')
+        if peer_sync_pg is not None and world_size > 1 and dist.is_initialized():
             dist.barrier(group=peer_sync_pg)
     except BaseException:
-        for ptr in peer_ptrs_opened:
-            try:
-                cudart.cudaIpcCloseMemHandle(ctypes.c_void_p(ptr))
-            except Exception:
-                pass
-        if local_ptr.value:
-            try:
-                cudart.cudaFree(local_ptr)
-            except Exception:
-                pass
+        if cudart is not None:
+            for ptr in peer_ptrs_opened:
+                try:
+                    cudart.cudaIpcCloseMemHandle(ctypes.c_void_p(ptr))
+                except Exception:
+                    pass
+            if local_ptr.value:
+                try:
+                    cudart.cudaFree(local_ptr)
+                except Exception:
+                    pass
         raise
 
     handle = PeerTableHandle(
