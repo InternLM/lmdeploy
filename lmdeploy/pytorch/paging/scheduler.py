@@ -2,6 +2,7 @@
 # modify from: https://github.com/vllm-project/vllm
 """Public paging scheduler and sequence-lifecycle facade."""
 
+import time
 from collections import OrderedDict
 from collections.abc import Iterable
 from contextlib import contextmanager
@@ -12,7 +13,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 from torch.profiler import record_function
 
-from lmdeploy.messages import ScheduleMetrics
+from lmdeploy.messages import ScheduleMetrics, SchedulerPressure
 from lmdeploy.pytorch import envs as _envs
 from lmdeploy.utils import get_logger
 
@@ -195,6 +196,7 @@ class Scheduler:
 
         self.pd_coordinator = PDCoordinator(self.block_manager, self.state_manager)
         self.scheduler_tick = 0
+        self._num_preemptions = 0
 
     def tick(self):
         """Mark one scheduler progress step (once per forward dispatch)."""
@@ -700,6 +702,7 @@ class Scheduler:
                 seq.prefix_cache.suppress_match_stats = True
             self.kv_load_coordinator.release_tracking(seq)
             seq.state.evict()
+            self._num_preemptions += 1
 
     @contextmanager
     def seqs_migration_activation(self, running: SeqList):
@@ -805,7 +808,18 @@ class Scheduler:
         waiting = (self.num_waiting() + self.num_ready() + self.num_remote_loading()
                    + num_sequences(MessageStatus.WAITING_FOR_MULTIMODALS)
                    + pd_queued + pd_receiving + pd_ready)
+        # Queue entries are inserted in order, including re-admission after preemption.
+        queue = self.seq_manager.get_sequences(MessageStatus.WAITING)
+        oldest = next(iter(queue.values()), None)
+        pressure = SchedulerPressure(
+            capacity=total_blocks,
+            allocated=total_blocks - free_blocks,
+            used=round(cache_usage * total_blocks),
+            preemptions=self._num_preemptions,
+            oldest_waiting_seconds=time.monotonic() - oldest.waiting_since if oldest is not None else 0.0,
+        )
         return ScheduleMetrics(
+            pressure=pressure,
             active_seqs=self.num_running(),
             waiting_seqs=waiting,
             pd_queued_seqs=pd_queued,
