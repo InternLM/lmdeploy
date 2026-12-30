@@ -319,6 +319,10 @@ class ModelInputs:
     vision_inputs: VisionModelInputs | None = None
     model_metas: list[dict[str, Any]] | None = None
     sequence_info: SequenceInfo | None = None
+    # Host-side packed prefill row lengths; carried to the worker so
+    # scoring-only prefill filtering never reads device tensors back (D2H sync).
+    prefill_seq_lengths: tuple[int, ...] | None = None
+    prefill_history_lengths: tuple[int, ...] | None = None
     # Persistent decode requests prepended by the worker to this prefill payload.
     # Host tensors describe only the prefill suffix until worker preparation.
     num_decode_requests: int = 0

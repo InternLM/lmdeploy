@@ -1,9 +1,32 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Device-independent NCP concept pooling and state publication."""
+import os
 
 import torch
 
+from lmdeploy.pytorch import envs as _envs
+
 from ..concept_state import ConceptState, ConceptStateImpl, ConceptStateMetadata
+
+try:
+    from ...kernels.ascend.triton_ops.ncp_concept_state import (
+        fused_align_source,
+        fused_pool_source,
+        fused_update_carry,
+        fused_update_latest,
+    )
+
+    _HAS_FUSED_CS = True
+except Exception:  # pragma: no cover - non-ascend builds without triton
+    _HAS_FUSED_CS = False
+
+# Kill-switch for golden-gate attribution: ``NCP_CONCEPTSTATE_TRITON=0``
+# routes pool/align back to the eager reference chain (default ON).
+_FUSED_CS_ENABLED = _envs.ncp_conceptstate_triton
+
+
+def _is_npu(x: torch.Tensor) -> bool:
+    return x is not None and x.device.type == 'npu' and _HAS_FUSED_CS and _FUSED_CS_ENABLED
 
 
 def _gather_rows(values: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
@@ -17,10 +40,6 @@ def _pool_source(values, carry, rows, slots, width):
     count = rows.shape[0]
     if count == 0:
         return values.new_empty((0, width))
-    # Row encoding: rows >= 0 index fresh source rows, grouped 4 per concept;
-    # rows < 0 encode a carry position as -1 - carry_pos (carry holds the 3
-    # tail streams of the previous concept chunk). Each concept pools the 4
-    # selected streams with a plain mean (* 0.25).
     fresh_mask = rows >= 0
     fresh_indices = rows.clamp_min(0).reshape(-1)
     fresh = _gather_rows(values, fresh_indices).reshape(count, 4, width)
@@ -35,7 +54,7 @@ def _update_carry(values, carry, carry_rows, carry_slots, width):
     if carry_rows.shape[0] == 0:
         return
     valid_slot = carry_slots != 0
-    # Sync-free write shared by eager and graph capture: the former eager
+    # Sync-free write shared by eager and graph capture (E5): the former eager
     # path used `.any()` + boolean-mask indexing, i.e. up to three host syncs
     # per tail (~75 per decode step across pool+align). Writing every row via
     # tensor-index put instead; non-write rows and protected slot-0 rows write
@@ -68,7 +87,7 @@ def _align_source(values, latest, choices, width):
 def _update_latest(values, latest, last_rows, slots):
     if slots.numel() == 0:
         return
-    # Sync-free write shared by eager and graph capture, mirroring
+    # Sync-free write shared by eager and graph capture (E5), mirroring
     # _update_carry: slot-0 rows write their originals back (no-op), so the
     # result matches the former masked eager path exactly.
     idx = slots.clamp_min(0)
@@ -87,6 +106,16 @@ class DefaultConceptStateImpl(ConceptStateImpl):
         bank = state.encoder_bank_pool
         carries = (state.encoder_pool, *(bank.select(2, i) for i in range(len(sources))))
         inputs = (hidden, *sources)
+        if _is_npu(hidden) and rows.shape[0] > 0:
+            # Fused Triton path: one kernel per input for pool (fp32 sum*0.25,
+            # bit-exact vs the eager chain) and one for the 4-tail carry
+            # update, replacing ~7 + ~24 small aclnn kernels per input.
+            outputs = tuple(
+                fused_pool_source(value, carry, rows, slots)
+                for value, carry in zip(inputs, carries))
+            for value, carry in zip(inputs, carries):
+                fused_update_carry(value, carry, metadata.carry_rows, metadata.carry_slots)
+            return outputs[0], outputs[1:]
         # Read old carries before updating them in place.
         outputs = tuple(_pool_source(value, carry, rows, slots, width)
                         for value, carry in zip(inputs, carries))
@@ -101,6 +130,12 @@ class DefaultConceptStateImpl(ConceptStateImpl):
         latest = (state.latest_concept, *(bank.select(1, i) for i in range(len(sources))))
         inputs = (concepts, *sources)
         choices = metadata.aligned_rows
+        if _is_npu(concepts) and choices.shape[0] > 0:
+            outputs = tuple(fused_align_source(value, old, choices)
+                            for value, old in zip(inputs, latest))
+            for value, old in zip(inputs, latest):
+                fused_update_latest(value, old, metadata.last_rows, metadata.latest_slots)
+            return outputs[0], outputs[1:]
         outputs = tuple(_align_source(value, old, choices, width) for value, old in zip(inputs, latest))
         for value, old in zip(inputs, latest):
             _update_latest(value, old, metadata.last_rows, metadata.latest_slots)

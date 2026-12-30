@@ -11,6 +11,9 @@ class ConceptInjection:
         self.impl = get_backend().build_op(
             ConceptInjectionBuildSpec(), enable_deterministic=get_build_model_context().enable_deterministic)
 
+    def prepare_weights(self, weight: Tensor, diagonal: Tensor, *, prepared_scale: bool = False) -> None:
+        self.impl.prepare_weights(weight, diagonal, prepared_scale=prepared_scale)
+
     def __call__(self, hidden: Tensor, weight: Tensor, diagonal: Tensor, *,
                  prepared_scale: bool = False) -> Tensor:
         return self.impl.forward(hidden, weight, diagonal, prepared_scale=prepared_scale)

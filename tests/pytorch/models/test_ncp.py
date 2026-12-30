@@ -593,6 +593,9 @@ def test_check_ncp_runtime_warns_for_missing_hopper_optional_deps(monkeypatch, c
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
 
     monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda device=None: (9, 0))
+    # lmdeploy's logger has propagate=False by default; enable propagation
+    # on the test's logger so caplog can capture the warning records.
+    monkeypatch.setattr(logging.getLogger('lmdeploy'), 'propagate', True)
     with caplog.at_level(logging.WARNING, logger='lmdeploy'):
         ncp_cfg.check_ncp_runtime('cuda:0')
     text = caplog.text

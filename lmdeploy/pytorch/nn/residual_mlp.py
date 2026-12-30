@@ -11,6 +11,9 @@ class ResidualMLP:
         self.impl = get_backend().build_op(
             ResidualMLPBuildSpec(), enable_deterministic=get_build_model_context().enable_deterministic)
 
+    def prepare_weights(self, attention_scale, post_scale, mlp_scale):
+        self.impl.prepare_weights(attention_scale, post_scale, mlp_scale)
+
     def normalize_streams(self, streams, gain, block, *, grouped=True):
         """Apply the prepared scale independently to each packed input
         stream."""

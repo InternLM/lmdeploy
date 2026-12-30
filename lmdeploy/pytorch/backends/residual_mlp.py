@@ -8,6 +8,9 @@ from .base import BuildSpec
 
 
 class ResidualMLPImpl(ABC):
+    def prepare_weights(self, attention_scale, post_scale, mlp_scale) -> None:
+        """Refresh backend-private fp32 scale caches after a weight reload."""
+
     @abstractmethod
     def normalize_streams(self, streams, gain, block, *, grouped=True):
         """Apply the prepared scale independently to each packed input

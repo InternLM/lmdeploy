@@ -331,6 +331,7 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, NCPGraphMixin):
                     master = attention.conv1d.weight.detach()
                     refresh_buffer(attention, 'convolution_weight', master.to(dtype=attention.in_proj.weight.dtype))
                     refresh_buffer(attention, 'neg_exp_a_log', -attention.A_log.detach().float().exp())
+                    attention.prepare_weights()
                 else:
                     layer.attention.prepare_norm_gains()
                     if layer.attention.content_key_weight is not None:

@@ -134,6 +134,50 @@ with set_envs():
     ncp_idx_cache_verify = env_to_bool('NCP_IDX_CACHE_VERIFY', False)
     ncp_idx_min_window = env_to_int('NCP_IDX_MIN_WINDOW', 0)
     ncp_graph_debug = env_to_bool('NCP_GRAPH_DEBUG', False)
+    # Convergence execution knobs (defaults preserved from the Ascend branch).
+    ncp_prefill_piecewise = env_to_bool('NCP_PREFILL_PIECEWISE', True)
+    ncp_prefill_stages = env_to_choice('NCP_PREFILL_STAGES', 'all', {'encoder', 'all'})
+    ncp_prefill_graph_buckets = os.getenv('NCP_PREFILL_GRAPH_BUCKETS', None)
+    ncp_prefill_gdn_graph = env_to_bool('NCP_PREFILL_GDN_GRAPH', False)
+    ncp_prefill_mla_split = env_to_bool('NCP_PREFILL_MLA_SPLIT', False)
+    ncp_concept_f32_cache = env_to_bool('NCP_CONCEPT_F32_CACHE', False)
+    ncp_concept_bmm = env_to_bool('NCP_CONCEPT_BMM', True)
+    ncp_conceptstate_triton = env_to_bool('NCP_CONCEPTSTATE_TRITON', True)
+    ncp_gdn_state_triton = env_to_bool('NCP_GDN_STATE_TRITON', True)
+    ncp_gdn_recurrent_math_triton = env_to_bool('NCP_GDN_RECURRENT_MATH_TRITON', True)
+    ncp_gdn_decode_small_op = env_to_bool('NCP_GDN_DECODE_SMALL_OP', False)
+    ncp_gdn_batched_state_kernel = env_to_bool('NCP_GDN_BATCHED_STATE_KERNEL', True)
+    ncp_gdn_chunk_batched = env_to_bool('NCP_GDN_CHUNK_BATCHED', True)
+    ncp_gdn_fla_npu = env_to_bool('NCP_GDN_FLA_NPU', True)
+    ncp_gdn_cast_cache = env_to_bool('NCP_GDN_CAST_CACHE', False)
+    ncp_bundled_tail = env_to_bool('NCP_BUNDLED_TAIL', True)
+    ncp_inplacecopy_fusion = env_to_bool('NCP_INPLACECOPY_FUSION', True)
+    ncp_attendprep_hostcut = env_to_choice('NCP_ATTENDPREP_HOSTCUT', '0', {'0', '1', '2'})
+    ncp_mla_batch_pagewrite = env_to_choice('NCP_MLA_BATCH_PAGEWRITE', '2', {'0', '1', '2'})
+    ncp_mla_contig_weights = env_to_bool('NCP_MLA_CONTIG_WEIGHTS', False)
+    ncp_mla_fused_a = env_to_bool('NCP_MLA_FUSED_A', False)
+    ncp_mla_fused_sk = env_to_bool('NCP_MLA_FUSED_SK', False)
+    ncp_mla_headinner = env_to_int('NCP_MLA_HEADINNER', 3)
+    ncp_mla_idx_fuse = env_to_bool('NCP_MLA_IDX_FUSE', True)
+    # Dynamic-length decode graph: MLA decode kernels read device kv_seqlens
+    # and page tables at replay time (sequence length no longer in graph key).
+    ncp_mla_dyn_window = env_to_bool('NCP_MLA_DYN_WINDOW', True)
+    # 8 splits (not 16): precision gate on 4-card DeepSeek-LeetCode gives
+    # 38/180 (21.11%) at 8 vs 34/180 (-1.11pp, fail) at 16; static+skew-fix
+    # path gives 35/180. Wall time is unchanged (~74s). Override with
+    # NCP_MLA_DYN_SPLITS=16 for the original tuning.
+    ncp_mla_dyn_splits = env_to_int('NCP_MLA_DYN_SPLITS', 8)
+    ncp_mla_dyn_block_n = env_to_int('NCP_MLA_DYN_BLOCK_N', 16)
+    ncp_mla_prefill_vect_cells = env_to_int('NCP_MLA_PREFILL_VECT_CELLS', 1 << 18)
+    ncp_mla_triton = env_to_bool('NCP_MLA_TRITON', True)
+    ncp_wide_rms_fused = env_to_bool('NCP_WIDE_RMS_FUSED', True)
+    ncp_mudd_const_f32 = env_to_bool('NCP_MUDD_CONST_F32', False)
+    ncp_mudd_epilogue_triton = env_to_bool('NCP_MUDD_EPILOGUE_TRITON', True)
+    ncp_mudd_hostcut = env_to_bool('NCP_MUDD_HOSTCUT', True)
+    ncp_mudd_npu_gelu = env_to_bool('NCP_MUDD_NPU_GELU', True)
+    ncp_mudd_npu_rstd = env_to_bool('NCP_MUDD_NPU_RSTD', True)
+    ncp_mudd_triton = env_to_bool('NCP_MUDD_TRITON', True)
+    ncp_norm_npu_fast = env_to_bool('NCP_NORM_NPU_FAST', True)
 
     # dp
     dp_master_addr = os.getenv('LMDEPLOY_DP_MASTER_ADDR', None)

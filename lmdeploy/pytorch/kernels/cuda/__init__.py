@@ -1,4 +1,23 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import triton.language as tl
+
+# Triton-Ascend's bundled Triton fork does not ship ``tl.extra.cuda``.
+# Importing this shared kernel package from Ascend paths (e.g.
+# ``kernels.cuda.step_metadata.fill_ncp_decode_inputs``) must not fail at
+# module import time; the CUDA-only kernels are never launched on NPU.
+if not hasattr(tl.extra, 'cuda'):
+    class _MissingLibdevice:
+        def __getattr__(self, name):
+            return None
+
+    class _MissingCudaExtra:
+        libdevice = _MissingLibdevice()
+
+        def __getattr__(self, name):
+            return None
+
+    tl.extra.cuda = _MissingCudaExtra()
+
 from ..default.w8a8_kernels import per_channel_quant
 from .apply_rotary_pos_emb import apply_rotary_pos_emb
 from .fill_kv_cache import fill_kv_cache

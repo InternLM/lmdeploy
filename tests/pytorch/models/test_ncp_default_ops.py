@@ -170,6 +170,23 @@ def test_ascend_gating_and_compact_attention_metadata(monkeypatch):
     assert replace_meta(attention_meta, max_q_seqlen=3).max_q_seqlen == 3
 
 
+def test_has_module_spec_rejects_pep420_namespace_package(tmp_path, monkeypatch):
+    import importlib.util
+
+    from lmdeploy.pytorch.configurations import ncp as ncp_cfg
+
+    namespace = tmp_path / 'ncp_namespace_only'
+    namespace.mkdir()
+    package = tmp_path / 'ncp_real_package'
+    package.mkdir()
+    (package / '__init__.py').write_text('', encoding='utf-8')
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(importlib.util, 'find_spec', importlib.util.find_spec)
+    importlib.invalidate_caches()
+    assert ncp_cfg._has_module_spec('ncp_namespace_only') is False
+    assert ncp_cfg._has_module_spec('ncp_real_package') is True
+
+
 def test_ncp_norm_cpu_forward_matches_fp32_reference():
     torch.manual_seed(0)
     for kind in ('zero_centered', 'standard'):
@@ -776,6 +793,29 @@ def test_mudd_float_cache_identity_and_inference_mode(monkeypatch):
     impl.prepare_weights(w1 * 2, w2 * 2)
     assert impl._router_w1_f32.data_ptr() == pointer
     torch.testing.assert_close(impl._router_w1_f32, (w1 * 2).float())
+
+
+def test_mudd_route_weight_reload_refreshes_in_place_under_inference_mode():
+    from lmdeploy.pytorch.backends.mudd import SelfMuddWeights
+
+    impl = DefaultSelfMuddImpl(SelfMuddBuildSpec(2, 4, 1e-6))
+    w1, w2 = torch.randn(8, 4), torch.randn(8, 8)
+    router_norm = torch.zeros(4)
+    source_norm = torch.zeros(4)
+    post_norm = torch.zeros(4, 4)
+    static = torch.zeros(4, 2)
+    weights = SelfMuddWeights(router_norm, source_norm, w1, w2, static, post_norm,
+                              router_norm + 1.0, source_norm + 1.0, post_norm + 1.0)
+    with torch.inference_mode():
+        impl.prepare_route_weights(weights)
+        ptr = impl._router_gain_f32.data_ptr()
+        router_norm.data.copy_(torch.ones(4))
+    weights = SelfMuddWeights(router_norm, source_norm, w1, w2, static, post_norm,
+                              router_norm + 1.0, source_norm + 1.0, post_norm + 1.0)
+    with torch.inference_mode():
+        impl.prepare_route_weights(weights)
+        assert impl._router_gain_f32.data_ptr() == ptr
+        torch.testing.assert_close(impl._router_gain_f32, torch.full((4, ), 2.0))
 
 
 def test_ascend_decode_save_mask_and_copy():

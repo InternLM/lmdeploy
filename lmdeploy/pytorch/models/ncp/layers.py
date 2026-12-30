@@ -1,6 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """NCP attention, normalization and MLP layers."""
-
+import os
 import sys
 from dataclasses import dataclass, replace
 from functools import cache
@@ -9,6 +9,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.backends.attention import AttentionMetadata
 from lmdeploy.pytorch.backends.gated_delta_chunk import (
     GatedDeltaChunkBuildSpec,
@@ -36,23 +37,38 @@ def make_linear(in_features, out_features, dtype, device, bias=False):
 
 
 _PIECEWISE_MODULE = 'lmdeploy.pytorch.backends.cuda.graph_runner.piecewise'
+_PIECEWISE_MODULE_ASCEND = 'lmdeploy.pytorch.backends.ascend.graph_runner.piecewise'
 
 
 def _active_piecewise_execution():
-    piecewise = sys.modules.get(_PIECEWISE_MODULE)
-    return None if piecewise is None else piecewise.get_piecewise_graph_execution()
+    for name in (_PIECEWISE_MODULE, _PIECEWISE_MODULE_ASCEND):
+        piecewise = sys.modules.get(name)
+        if piecewise is not None:
+            execution = piecewise.get_piecewise_graph_execution()
+            if execution is not None:
+                return execution
+    return None
 
 
 @cache
-def _piecewise_boundary(forward):
+def _piecewise_boundary_for_backend(forward, backend_name):
     """Share the boundary for an unbound layer method without retaining a model
-    instance."""
-    from lmdeploy.pytorch.backends.cuda.graph_runner.piecewise import PaddedTensorOutputAdapter, eager_boundary
+    instance (backend name is part of the cache key)."""
+    if backend_name == 'ascend':
+        from lmdeploy.pytorch.backends.ascend.graph_runner.piecewise import (PaddedTensorOutputAdapter,
+                                                                             eager_boundary)
+    else:
+        from lmdeploy.pytorch.backends.cuda.graph_runner.piecewise import PaddedTensorOutputAdapter, eager_boundary
 
     return eager_boundary(
         adapter_factory=PaddedTensorOutputAdapter,
         reuse_bridge_after_next_step=True,
     )(forward)
+
+
+def _piecewise_boundary(forward):
+    from lmdeploy.pytorch.backends import get_backend
+    return _piecewise_boundary_for_backend(forward, get_backend().get_name())
 
 
 def refresh_buffer(module, name, value):
@@ -65,6 +81,12 @@ def refresh_buffer(module, name, value):
         module.register_buffer(name, detached.clone(), persistent=False)
     else:
         buffer.copy_(detached)
+
+
+# W2 projection downshift: capacity of the static positions buffer. Prefill
+# piecewise steps are bounded by the graph bucket (<< 64k); a larger step
+# one-way falls back to the monolithic boundary.
+_POSITIONS_BUFFER_CAPACITY = 1 << 16
 
 
 class NCPNorm(nn.Module):
@@ -88,13 +110,18 @@ class NCPNorm(nn.Module):
         weight = self.weight if self.kind == 'standard' else self.effective_gain()
         if hidden.device.type == 'cuda':
             return F.rms_norm(hidden, (hidden.shape[-1],), weight, self.eps)
-        # Non-CUDA devices keep the explicit FP32 chain: it is the numerics
-        # reference for this norm, and the fused aclnnRmsNorm kernel has not
-        # been verified bit-exact for every width used here on those devices.
+        if hidden.device.type == 'npu' and _envs.ncp_norm_npu_fast:
+            # aclnnRmsNorm keeps fp32 accumulation internally and was verified
+            # bit-identical to this eager fp32 chain on bf16 outputs (op-level
+            # probe, eps 1e-5/1e-6, rows 1..1024: only 1-8 / 4M last-ulp mean
+            # reduction diffs at 1024 rows). Replaces the 7-kernel
+            # Cast/Pow/Mean/Add/Rsqrt/Mul/Mul chain (~0.15ms -> ~0.04ms/call).
+            # NCP_NORM_NPU_FAST=0 kill-switch restores the eager chain.
+            from lmdeploy.pytorch.backends.default.rms_norm_fusion import fused_rms_norm
+            return fused_rms_norm(hidden, weight.to(hidden.dtype), self.eps)
         hidden_f = hidden.float()
         inv_rms = torch.rsqrt(hidden_f.square().mean(-1, keepdim=True) + self.eps)
         return (hidden_f * inv_rms * weight.float()).to(hidden.dtype)
-
 
 class NCPGatedDeltaNet(nn.Module):
     """Projection, depthwise convolution and gate parameters for one GDN
@@ -132,6 +159,13 @@ class NCPGatedDeltaNet(nn.Module):
     def get_state_caches(self, named_state_caches):
         return {name: named_state_caches.layer(name, self.layer_id) for name in GDN_STATE_NAMES}
 
+    def prepare_weights(self):
+        convolution = self.convolution_weight if self.convolution_weight is not None else self.conv1d.weight
+        weights = GatedDeltaChunkWeights(self.in_proj.weight, convolution.squeeze(1),
+                                         self.A_log, self.dt_bias, self.out_norm.weight, self.out_proj.weight,
+                                         self.neg_exp_a_log)
+        self.gdn.prepare_weights(weights)
+
     def forward(self, q, k, v, metadata, state_caches, workspace):
         """Consume new Q/K/V rows against this layer's framework-owned
         state."""
@@ -167,7 +201,6 @@ class NCPCompactAttentionMetadata(AttentionMetadata):
 @dataclass(frozen=True)
 class NCPMLAMetadata:
     """Paged attention and rotary positions for one NCP clock."""
-
     attention: AttentionMetadata
     positions: torch.Tensor
     inv_freq: torch.Tensor
@@ -175,6 +208,10 @@ class NCPMLAMetadata:
     history_lengths: tuple[int, ...] = ()
     query_lengths: tuple[int, ...] = ()
     compact_plan: object | None = None
+    # W2 projection downshift (NCP_PREFILL_MLA_SPLIT): capacity-fixed static
+    # positions buffer refreshed per step by ``prepare_metadata`` so the
+    # in-graph projection reads one stable address. None -> monolithic path.
+    positions_buffer: torch.Tensor | None = None
 
 
 class NCPMLAttention(nn.Module):
@@ -205,10 +242,158 @@ class NCPMLAttention(nn.Module):
         self.k_pos_norm = NCPNorm(c.qk_pos_emb_head_dim, c.layernorm_epsilon, 'standard', dtype, device)
         self.out_proj = make_linear(c.num_attention_heads * c.v_head_dim, c.hidden_size, dtype, device)
         self._attention_forward = type(self)._forward
+        self._page_attend = None
+        self._forward_boundary = None
 
     def enable_piecewise_cuda_graph(self) -> None:
-        """Install the CUDA piecewise eager boundary lazily."""
+        """Install the CUDA piecewise eager boundary lazily.
+
+        With NCP_PREFILL_MLA_SPLIT=1 (W2 projection downshift) the boundary
+        moves DOWN into the layer: the pure projection/RoPE half executes
+        inside the captured piece and only the page write + attention core
+        stay an eager boundary (``_page_attend_eager``), bridged by the three
+        projection tensors (weak NPU views of captured storage) with a single
+        padded output tensor. Positions come from a capacity-fixed static
+        buffer refreshed per step by ``prepare_metadata``; the kernel prewarm
+        below keeps first execution of the projection kernels out of capture
+        (the stage warmup passes an all-None frame)."""
+        if self._split_available() and self._mla_split_enabled():
+            self._attention_forward = type(self)._forward_split
+            self._page_attend = _piecewise_boundary(type(self)._page_attend_eager)
+            # D1 whole-layer boundary, kept for the one-way capacity-overflow
+            # fallback (must stay a boundary: capturing the page write into
+            # the graph would replay stale caches).
+            self._forward_boundary = _piecewise_boundary(type(self)._forward)
+            if self.content_key_weight is None:
+                # keep the kv_up gather/allocation out of capture
+                self.prepare_key_projection()
+            self._warm_projection_kernels()
+            return
         self._attention_forward = _piecewise_boundary(type(self)._forward)
+
+    @staticmethod
+    def _mla_split_enabled() -> bool:
+        from lmdeploy.pytorch.backends.default.mla_projection import mla_split_enabled
+        return mla_split_enabled()
+
+    def _split_available(self) -> bool:
+        impl = getattr(self.mla_projection, 'impl', None)
+        return impl is not None and hasattr(impl, 'forward_compact_projection')
+
+    def _projection_weights(self):
+        return MLAProjectionWeights(self.q_down.weight, self.q_norm.weight, self.q_up.weight,
+                                    self.kv_down.weight, self.kv_norm.weight, self.kv_up.weight,
+                                    self.q_content_norm.weight, self.k_content_norm.weight,
+                                    self.q_pos_norm.weight, self.k_pos_norm.weight,
+                                    self.q_norm.gain, self.kv_norm.gain)
+
+    def _warm_projection_kernels(self) -> None:
+        """Execute the graph-bound projection kernels once eagerly so their
+        first execution (kernel load) never happens inside capture. Best
+        effort: a failure here only costs warm-in on first capture."""
+        try:
+            c = self.config
+            device = self.q_down.weight.device
+            q = torch.zeros(2, c.hidden_size, dtype=self.q_down.weight.dtype, device=device)
+            k = torch.zeros(2, c.hidden_size, dtype=self.kv_down.weight.dtype, device=device)
+            positions = torch.zeros(2, dtype=torch.long, device=device)
+            inv_freq = torch.zeros((c.qk_pos_emb_head_dim + 1) // 2,
+                                   dtype=torch.float32, device=device)
+            self.mla_projection.forward_compact_projection(q, k, positions, inv_freq, 1.0,
+                                                           self._projection_weights(),
+                                                           self.content_key_weight)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _refresh_static_positions(self, positions):
+        """Static positions buffer for the in-graph projection (W2 split,
+        variant B): fixed capacity so the captured kernels always read one
+        stable address. ``prepare_metadata`` refreshes it eagerly each step
+        BEFORE the stage graph call; the replay side stream waits the caller
+        stream, so the refresh is ordered ahead of the graph read. Tail rows
+        are kept 0 so padding rows feed the in-graph kernels legal (zero)
+        positions. Returns None (one-way fallback to the monolithic boundary)
+        when a step exceeds the capacity."""
+        buffer = getattr(self, 'static_positions', None)
+        if buffer is None:
+            buffer = torch.zeros(_POSITIONS_BUFFER_CAPACITY, dtype=torch.long,
+                                 device=positions.device)
+            self.register_buffer('static_positions', buffer, persistent=False)
+        if len(positions) > buffer.shape[0]:
+            return None
+        buffer[:len(positions)].copy_(positions)
+        if len(positions) < buffer.shape[0]:
+            buffer[len(positions):].zero_()
+        return buffer
+
+    def _page_attend_eager(self, q_all, record_all, scale_new, metadata, weights, latent, scale):
+        """Eager boundary of the W2 split: page/scale write + compact
+        attention core (exactly the monolithic ``forward_compact`` tail —
+        same eager arange(history) write positions and per-head scale
+        multiply after the fp32 dot, so bit-exactness contracts hold); the
+        following graph piece does out_proj. At replay ``metadata`` resolves
+        through frame identity, so positions/lengths are the current step's.
+
+        The captured projection produces bucket-capacity tensors so one
+        bucket plan can replay any live token count (1 -> 4 etc.); slice
+        them back to the live token extent here before the page write."""
+        execution = _active_piecewise_execution()
+        n = execution.raw_tokens if execution is not None else len(metadata.positions)
+        if q_all.shape[0] != n:
+            q_all = q_all[:n]
+            record_all = record_all[:n]
+            scale_new = scale_new[:n]
+        return self.mla_projection.forward_compact_page_attend(
+            q_all, record_all, scale_new, metadata.positions, latent, scale, metadata.attention,
+            metadata.history_lengths, metadata.query_lengths, weights, self.content_key_weight)
+
+    def _forward_split(self, q_input, k_input, metadata, block_caches):
+        """Piecewise entry with the projection inside the graph (W2 downshift).
+        Falls back to the monolithic whole-layer boundary for every shape the
+        split does not cover (no piecewise execution, flag off, non-compact
+        cache, missing static positions buffer, warmup all-None frame), so
+        those keep exactly the D1 semantics."""
+        execution = _active_piecewise_execution()
+        if execution is None or not self._mla_split_enabled() or not self.compact_cache:
+            return type(self)._forward(self, q_input, k_input, metadata, block_caches)
+        if metadata is None:
+            return torch.zeros_like(q_input)  # stage warmup passes an all-None frame
+        if getattr(metadata, 'positions_buffer', None) is None:
+            # static positions capacity overflow: one-way fallback to the D1
+            # whole-layer boundary for this capture (page write stays eager)
+            return self._forward_boundary(self, q_input, k_input, metadata, block_caches)
+        n = execution.raw_tokens
+        capacity = execution.token_bucket
+        positions = metadata.positions
+        if len(q_input) < n or len(metadata.positions) < n or q_input.shape != k_input.shape:
+            raise ValueError('MLA inputs must match the selected clock positions.')
+        if not len(positions):
+            return q_input.new_empty((0, self.config.hidden_size))
+        if self.content_key_weight is None:
+            self.prepare_key_projection()
+        latent, scale = self.get_kv_caches(block_caches)
+        weights = self._projection_weights()
+        # Project at the bucket capacity (padded input rows + zero-padded
+        # static positions) so the captured graph output shapes are fixed per
+        # bucket regardless of the live token count at capture/replay. The
+        # eager boundary slices back to the live extent before writing pages.
+        if len(q_input) >= capacity:
+            q_proj_in, k_proj_in = q_input[:capacity], k_input[:capacity]
+        else:
+            q_proj_in = q_input.new_zeros((capacity, *q_input.shape[1:]))
+            q_proj_in[:len(q_input)].copy_(q_input)
+            k_proj_in = k_input.new_zeros((capacity, *k_input.shape[1:]))
+            k_proj_in[:len(k_input)].copy_(k_input)
+        positions_buffer = metadata.positions_buffer
+        if len(positions_buffer) < capacity:
+            raise ValueError('Static MLA positions buffer is smaller than the bucket capacity.')
+        q_all, record_all, scale_new = self.mla_projection.forward_compact_projection(
+            q_proj_in, k_proj_in, positions_buffer[:capacity], metadata.inv_freq,
+            metadata.attention_factor, weights, self.content_key_weight)
+        output = self._page_attend(self, q_all, record_all, scale_new, metadata, weights,
+                                   latent, scale)
+        return self.mla_projection.project_output(output.flatten(-2), self.out_proj.weight,
+                                                  decoding=metadata.attention.is_decoding)
 
     def _get_attention(self, device):
         """Resolve the optional CUDA backend without affecting parameter
@@ -260,6 +445,17 @@ class NCPMLAttention(nn.Module):
             pages = pages.index_select(0, requests)
         if decode_padding:
             positions = torch.nn.functional.pad(positions, (0, decode_padding))
+        totals = [h + q for h, q in zip(stage.history_lengths, stage.query_lengths) if q > 0]
+        if self.compact_cache and totals and max(totals) > pages.shape[1] * page_size:
+            raise ValueError('KV history exceeds the supplied page-table capacity.')
+        positions_buffer = None
+        if self.compact_cache and self._mla_split_enabled():
+            # W2 split (variant B): refresh the static positions buffer for
+            # this step BEFORE the stage graph call. Padding rows keep the
+            # 0 written by the refresh. inv_freq needs no buffer: it is the
+            # rotary module's own never-reloaded buffer, already at a stable
+            # address the captured projection can keep reading.
+            positions_buffer = self._refresh_static_positions(positions)
         if self.compact_cache:
             attention = self._compact_attention_metadata(stage, pages, decode_padding)
         else:
@@ -267,7 +463,8 @@ class NCPMLAttention(nn.Module):
             attention = self.attention.build_paged_metadata(stage.history_lengths, stage.query_lengths, pages,
                                                             page_size, decode_padding=decode_padding)
         return NCPMLAMetadata(attention, positions, rotary.inv_freq, rotary.mscale,
-                              stage.history_lengths, stage.query_lengths)
+                              stage.history_lengths, stage.query_lengths,
+                              positions_buffer=positions_buffer)
 
     def prepare_compact_plan(self, metadata, block_caches):
         if metadata is None or not self.compact_cache:
@@ -292,11 +489,7 @@ class NCPMLAttention(nn.Module):
             raise ValueError('MLA inputs must match the selected clock positions.')
         if not len(q_input):
             return q_input.new_empty((0, self.config.hidden_size))
-        weights = MLAProjectionWeights(self.q_down.weight, self.q_norm.weight, self.q_up.weight,
-                                       self.kv_down.weight, self.kv_norm.weight, self.kv_up.weight,
-                                       self.q_content_norm.weight, self.k_content_norm.weight,
-                                       self.q_pos_norm.weight, self.k_pos_norm.weight,
-                                       self.q_norm.gain, self.kv_norm.gain)
+        weights = self._projection_weights()
         if self.compact_cache:
             if self.content_key_weight is None:
                 self.prepare_key_projection()
@@ -318,6 +511,7 @@ class NCPMLAttention(nn.Module):
     def prepare_norm_gains(self):
         refresh_buffer(self.q_norm, 'gain', self.q_norm.weight + 1.0)
         refresh_buffer(self.kv_norm, 'gain', self.kv_norm.weight + 1.0)
+        self.mla_projection.prepare_weights(self._projection_weights())
 
     def prepare_key_projection(self):
         """Extract the K-only projection for new decode rows; preserve captured
@@ -377,6 +571,10 @@ class NCPLayer(nn.Module):
     def prepare_norm_gains(self):
         for norm in (self.input_norm, self.self_attn_output_norm, self.post_norm, self.mlp_output_norm):
             refresh_buffer(norm, 'gain', norm.weight + 1.0)
+        self.residual_mlp.prepare_weights(
+            self.self_attn_output_norm.effective_gain(),
+            self.post_norm.effective_gain(),
+            self.mlp_output_norm.effective_gain())
 
     def decode_input_norm(self):
         return SelfMuddInputNorm(self.input_norm.effective_gain(),

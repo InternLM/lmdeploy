@@ -14,15 +14,18 @@
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+import os
 import torch
 from torch.profiler import record_function
 
+from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.engine.logits_process import SamplingInputs, SamplingInputsDelta
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta
 
 from ..base.model_agent import ExtraInputs, ExtraOutputs, StoppingCriteria
 from ..base.step_inputs import StepInputs
-from .model_inputs import get_model_inputs_next_decoding, index_select_model_inputs, merge_model_inputs
+from .model_inputs import (get_model_inputs_next_decoding, index_select_model_inputs, merge_model_inputs,
+                           select_prefill_model_inputs)
 
 
 def step_sampling_delta(sampling_delta: SamplingInputsDelta,
@@ -31,7 +34,13 @@ def step_sampling_delta(sampling_delta: SamplingInputsDelta,
     """Advance sampling delta for one decode step."""
     sampling_delta.num_ignore_eos = sampling_delta.num_ignore_eos - 1
     if sampling_delta.random_offsets is not None:
-        sampling_delta.random_offsets += random_offset_step
+        if _BUNDLED_TAIL:
+            # Out-of-place: reindex_sampling_delta may share this tensor with
+            # held rows / engine state when the identity fast-path is active;
+            # in-place += would corrupt the shared alias.
+            sampling_delta.random_offsets = sampling_delta.random_offsets + random_offset_step
+        else:
+            sampling_delta.random_offsets += random_offset_step
     all_ids = sampling_delta.all_ids
     if all_ids is not None:
         sampling_delta.all_ids = torch.cat([all_ids, next_token_ids[:, None]], 1)
@@ -78,11 +87,67 @@ def merge_sampling_delta(
     )
 
 
+def _select_sampling_delta_rows(
+    sampling_delta: SamplingInputsDelta,
+    indices: list[int],
+) -> SamplingInputsDelta:
+    """Select row-indexed sampling fields for kept prefill rows."""
+    if sampling_delta is None:
+        return None
+
+    def select(value):
+        if value is None:
+            return None
+        index = torch.tensor(indices, dtype=torch.long, device=value.device)
+        return value[index]
+
+    return SamplingInputsDelta(
+        num_ignore_eos=select(sampling_delta.num_ignore_eos),
+        random_offsets=select(sampling_delta.random_offsets),
+        all_ids=select(sampling_delta.all_ids),
+    )
+
+
+# b32_bundled_tail_cleanup_20261226: AR identity fast-paths (shared helper
+# below; consumers never mutate the shared tensors in place).
+_BUNDLED_TAIL = _envs.ncp_bundled_tail
+
+
+def identity_reindex(delta: ModelInputsDelta, batch_size: int | None = None) -> bool:
+    """True when delta.indices is the identity permutation of the full batch.
+
+    Host-side check only (numpy list compare, no device sync); mirrors the
+    guard already used in strategies/ar/model_inputs.py, including the
+    len(indice_cpu) == len(source batch) condition (a prefix subset such as
+    [0, 1] of a 6-row batch is NOT identity -- it must shrink the output).
+    """
+    indice_cpu = getattr(delta, 'indice_cpu', None)
+    if indice_cpu is None:
+        return False
+    n = len(indice_cpu)
+    if batch_size is None or n != batch_size:
+        return False
+    indices = getattr(delta, 'indices', None)
+    if indices is None or getattr(indices, 'ndim', None) != 1 or indices.numel() != n:
+        return False
+    return all(index == row for row, index in enumerate(indice_cpu))
+
+
 def reindex_sampling_delta(
     sampling_delta: SamplingInputsDelta,
     delta: ModelInputsDelta,
 ) -> SamplingInputsDelta:
     """Reindex sampling delta by delta.indices."""
+    batch_size = sampling_delta.num_ignore_eos.numel() if sampling_delta.num_ignore_eos is not None else None
+    if _BUNDLED_TAIL and identity_reindex(delta, batch_size):
+        # Identity reindex: skip the aten::index ops (the 2-D all_ids index
+        # alone lowers to 2x Index kernels); consumers never mutate in place
+        # (same sharing contract as ARStoppingCriteria.clone()).
+        return SamplingInputsDelta(
+            num_ignore_eos=sampling_delta.num_ignore_eos,
+            random_offsets=sampling_delta.random_offsets,
+            all_ids=sampling_delta.all_ids,
+        )
     indices = delta.indices
     num_ignore_eos = sampling_delta.num_ignore_eos[indices]
     if sampling_delta.random_offsets is not None:
@@ -159,9 +224,61 @@ class ARStepInputs(StepInputs):
         extra_outputs: ExtraOutputs,
     ):
         """Add prefill result into accumulated decode state."""
-        # convert prefill inputs → first decode step
+        # Host update_running_seqs() keeps only max_new_tokens > 0 requests;
+        # scoring-only prefill rows must not enter persistent decode state.
+        # Prefill rows have num_new_tokens == 0, so the pre-step criterion
+        # (> 0) is the exact host admission mask.
+        keep_mask = getattr(stopping_criteria, 'prefill_keep_mask', None)
+        keep = None
+        batch_size = int(inputs.seq_length.numel())
+        if keep_mask is not None:
+            # Host tuple[bool, ...]: never read a device tensor back here
+            # (reading a CUDA mask back forced a blocking stream sync on every
+            # ordinary prefill / H200).
+            if isinstance(keep_mask, torch.Tensor):
+                if keep_mask.device.type != 'cpu':
+                    raise ValueError('prefill_keep_mask must be a host tuple, not a device tensor.')
+                keep = tuple(bool(value) for value in keep_mask.reshape(-1))
+            else:
+                keep = tuple(bool(value) for value in keep_mask)
+            if len(keep) != batch_size:
+                raise ValueError(
+                    'Prefill keep mask does not match packed prefill rows: '
+                    f'{len(keep)} vs {batch_size}')
+
+        # Compact SSM cursor commits the consumed prefill state for EVERY
+        # completed prefill row, including max_new_tokens == 0 / scoring rows
+        # that are dropped from the persistent decode batch below.  Advance
+        # the full batch exactly once here and disable advancement inside
+        # get_model_inputs_next_decoding so kept rows are never double-advanced.
+        if inputs.ssm_state_meta is not None:
+            if self.ssm_state_cursor is None:
+                raise ValueError('Compact state advancement requires the worker cursor.')
+            consumed = (inputs.seq_length > 0).long()
+            advanced_meta = self.ssm_state_cursor.advance(
+                inputs.ssm_state_meta, inputs.state_offsets, consumed, width=1)
+            inputs = inputs.clone(ssm_state_meta=advanced_meta)
+
+        if keep is not None:
+            if not any(keep):
+                return
+            if not all(keep):
+                keep_cpu = [i for i, item in enumerate(keep) if item]
+                inputs = select_prefill_model_inputs(inputs, keep_cpu)
+                if model_metas is not None and len(model_metas) == batch_size:
+                    model_metas = [model_metas[i] for i in keep_cpu]
+                num_appendable = stopping_criteria.num_appendable_ids
+                keep_index = torch.tensor(keep_cpu, dtype=torch.long, device=num_appendable.device)
+                stopping_criteria = type(stopping_criteria)(
+                    num_appendable_ids=num_appendable[keep_index])
+                sampling_delta = _select_sampling_delta_rows(sampling_delta, keep_cpu)
+                keep_tokens = torch.tensor(keep_cpu, dtype=torch.long, device=next_token_ids.device)
+                next_token_ids = next_token_ids[keep_tokens]
+
+        # convert prefill inputs → first decode step (SSM state already advanced)
         inputs = get_model_inputs_next_decoding(
-            inputs, next_token_ids, max_q_seqlen=1, model_metas=model_metas, ssm_state_cursor=self.ssm_state_cursor)
+            inputs, next_token_ids, max_q_seqlen=1, model_metas=model_metas, ssm_state_cursor=self.ssm_state_cursor,
+            advance_ssm_state=False)
 
         # advance sampling state
         stopping_criteria = stopping_criteria.clone()

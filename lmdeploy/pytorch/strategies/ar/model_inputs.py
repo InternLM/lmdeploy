@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
-from lmdeploy.pytorch.model_inputs import ModelInputs
+from lmdeploy.pytorch.model_inputs import ModelInputs, VisionModelInputs
 
 from ..base.model_inputs import MakeDummyMeta, ModelInputsStrategy, make_dummy_inputs
 
@@ -14,7 +14,8 @@ if TYPE_CHECKING:
 
 
 def get_model_inputs_next_decoding(inputs: ModelInputs, input_ids: torch.Tensor, max_q_seqlen: int,
-                                   model_metas, *, ssm_state_cursor: 'SSMStateCursor | None' = None) -> ModelInputs:
+                                   model_metas, *, ssm_state_cursor: 'SSMStateCursor | None' = None,
+                                   advance_ssm_state: bool = True) -> ModelInputs:
     """Next decoding step."""
     if input_ids.dim() == 1:
         input_ids = input_ids[None, :]
@@ -28,7 +29,7 @@ def get_model_inputs_next_decoding(inputs: ModelInputs, input_ids: torch.Tensor,
         index = inputs.seq_length.cumsum(0) - 1
         mrope_pos_ids = mrope_pos_ids[:, index] + 1
     ssm_state_meta = inputs.ssm_state_meta
-    if ssm_state_meta is not None:
+    if ssm_state_meta is not None and advance_ssm_state:
         consumed = (inputs.seq_length > 0).long()
         if ssm_state_cursor is None:
             raise ValueError('Compact state advancement requires the worker cursor.')
@@ -51,6 +52,128 @@ def get_model_inputs_next_decoding(inputs: ModelInputs, input_ids: torch.Tensor,
         mrope_pos_ids=mrope_pos_ids,
         ssm_state_meta=ssm_state_meta,
     )
+
+
+def _prefill_host_lengths(inputs: ModelInputs, seq_lengths=None, history_lengths=None):
+    """Resolve packed prefill row lengths from host metadata (no device readback)."""
+    batch = int(inputs.seq_length.numel())
+    if seq_lengths is None:
+        if inputs.prefill_seq_lengths is not None:
+            seq_lengths = inputs.prefill_seq_lengths
+        elif inputs.sequence_info is not None:
+            seq_lengths = inputs.sequence_info.query_lengths
+        elif inputs.seq_length.device.type == 'cpu':
+            seq_lengths = tuple(int(v) for v in inputs.seq_length)
+        else:
+            raise ValueError(
+                'Selecting prefill rows requires host seq_lengths metadata; '
+                'provide prefill_seq_lengths/sequence_info instead of a device readback.')
+    if history_lengths is None:
+        if inputs.prefill_history_lengths is not None:
+            history_lengths = inputs.prefill_history_lengths
+        elif inputs.sequence_info is not None:
+            history_lengths = inputs.sequence_info.history_lengths
+        elif inputs.history_lengths.device.type == 'cpu':
+            history_lengths = tuple(int(v) for v in inputs.history_lengths)
+        else:
+            raise ValueError(
+                'Selecting prefill rows requires host history_lengths metadata; '
+                'provide prefill_history_lengths/sequence_info instead of a device readback.')
+    seq_lengths = tuple(int(v) for v in seq_lengths)
+    history_lengths = tuple(int(v) for v in history_lengths)
+    if len(seq_lengths) != batch or len(history_lengths) != batch:
+        raise ValueError('Prefill host row lengths must match the batch size.')
+    return seq_lengths, history_lengths
+
+
+def select_prefill_model_inputs(inputs: ModelInputs, indices: list[int], *, seq_lengths=None,
+                                history_lengths=None) -> ModelInputs:
+    """Select rows from packed prefill inputs before decode conversion.
+
+    ``input_ids`` and ``mrope_pos_ids`` pack every row's query tokens along the
+    last dimension; row tensors use dim 0. Kept rows preserve row order. Row
+    lengths come from host metadata (``prefill_seq_lengths``/``SequenceInfo``)
+    so mixed scoring-only batches never trigger a device-to-host sync.
+    """
+    keep = [int(i) for i in indices]
+    if not keep:
+        raise ValueError('Cannot select an empty prefill batch.')
+    batch = int(inputs.seq_length.numel())
+    if any(i < 0 or i >= batch for i in keep):
+        raise ValueError(f'Prefill row index out of range: {keep} for batch {batch}.')
+    seq_lengths, history_lengths = _prefill_host_lengths(inputs, seq_lengths, history_lengths)
+    offsets = [0]
+    for length in seq_lengths:
+        offsets.append(offsets[-1] + length)
+
+    def _select_rows(tensor):
+        if tensor is None:
+            return None
+        index = torch.tensor(keep, dtype=torch.long, device=tensor.device)
+        return tensor[index]
+
+    def _select_packed(tensor):
+        if tensor is None:
+            return None
+        if tensor.size(-1) != offsets[-1]:
+            raise ValueError(
+                f'Packed prefill tensor width {tensor.size(-1)} does not match '
+                f'sum(seq_length)={offsets[-1]}.')
+        return torch.cat([tensor[..., offsets[i]:offsets[i + 1]] for i in keep], dim=-1)
+
+    sequence_info = inputs.sequence_info.select(keep) if inputs.sequence_info is not None else None
+
+    model_metas = inputs.model_metas
+    if model_metas is not None and len(model_metas) == batch:
+        model_metas = [model_metas[i] for i in keep]
+
+    vision_inputs = inputs.vision_inputs
+    if vision_inputs is not None:
+
+        def _select_vision(value):
+            if value is None:
+                return None
+            if isinstance(value, torch.Tensor):
+                return _select_rows(value)
+            if isinstance(value, list) and len(value) == batch:
+                return [value[i] for i in keep]
+            return value
+
+        vision_inputs = VisionModelInputs(
+            history_lengths=_select_vision(vision_inputs.history_lengths),
+            input_embeddings=_select_vision(vision_inputs.input_embeddings),
+            input_embedding_ranges=_select_vision(vision_inputs.input_embedding_ranges),
+            input_embedding_indexing=_select_vision(vision_inputs.input_embedding_indexing),
+            input_multimodals=_select_vision(vision_inputs.input_multimodals),
+        )
+
+    ssm_state_meta = inputs.ssm_state_meta
+    if ssm_state_meta is not None:
+        index = torch.tensor(keep, dtype=torch.long, device=ssm_state_meta.state_ids.device)
+        ssm_state_meta = ssm_state_meta.index_select(index)
+
+    kept_q = [seq_lengths[i] for i in keep]
+    kept_kv = [seq_lengths[i] + history_lengths[i] for i in keep]
+    return inputs.clone(
+        input_ids=_select_packed(inputs.input_ids),
+        seq_length=_select_rows(inputs.seq_length),
+        history_lengths=_select_rows(inputs.history_lengths),
+        block_offsets=_select_rows(inputs.block_offsets),
+        num_ignored_history=_select_rows(inputs.num_ignored_history),
+        max_q_seqlen=max(kept_q),
+        max_kv_seqlen=max(kept_kv),
+        sum_kv_seqlen=sum(kept_kv),
+        local_adapter_ids=_select_rows(inputs.local_adapter_ids),
+        vision_inputs=vision_inputs,
+        model_metas=model_metas,
+        sequence_info=sequence_info,
+        prefill_seq_lengths=tuple(seq_lengths[i] for i in keep),
+        prefill_history_lengths=tuple(history_lengths[i] for i in keep),
+        state_offsets=_select_rows(inputs.state_offsets),
+        mrope_pos_ids=_select_packed(inputs.mrope_pos_ids),
+        ssm_state_meta=ssm_state_meta,
+    )
+
 
 
 def merge_model_inputs(inputs: ModelInputs, other: ModelInputs, *, mixed: bool = False) -> ModelInputs:

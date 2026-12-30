@@ -265,6 +265,14 @@ class GatedDeltaChunkWeights:
 
 
 class GatedDeltaChunkImpl(ABC):
+    def prepare_weights(self, weights) -> None:
+        """Refresh backend-private derived weight caches after a weight reload.
+
+        Default is a no-op; implementations that cache fp32/transposed copies
+        must override this and refresh them in place (captured graphs and
+        inference_mode must not rely on ``_version``).
+        """
+
     def build_metadata(self, starts, offsets, state_ids, device, checkpoints=None):
         """Prepare metadata shared by all GDN layers on one clock."""
         return GatedDeltaChunkMetadata.build(starts, offsets, state_ids, device, checkpoints)

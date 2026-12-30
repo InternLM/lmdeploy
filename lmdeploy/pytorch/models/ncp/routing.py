@@ -32,7 +32,12 @@ class NCPSelfRoute(nn.Module):
         refresh_buffer(self, 'router_gain', self.router_norm.weight + 1.0)
         refresh_buffer(self, 'source_gain', self.source_norm.weight + 1.0)
         refresh_buffer(self, 'post_gain', self.post_norm + 1.0)
-        self.operator.prepare_weights(self.router_w1.weight, self.router_w2.weight)
+        self.operator.prepare_route_weights(self._weights())
+
+    def _weights(self):
+        return SelfMuddWeights(self.router_norm.weight, self.source_norm.weight, self.router_w1.weight,
+                               self.router_w2.weight, self.static_weight, self.post_norm,
+                               self.router_gain, self.source_gain, self.post_gain)
 
     def forward(self, current, history, decoding=False, input_norm=None):
         if len(history) + 1 != self.num_sources or any(x.shape != current.shape for x in history):
@@ -41,10 +46,7 @@ class NCPSelfRoute(nn.Module):
             raise ValueError('Self-MUDD expects rank-2 packed hidden rows.')
         if not len(current):
             return (current,) * 4
-        weights = SelfMuddWeights(self.router_norm.weight, self.source_norm.weight, self.router_w1.weight,
-                                  self.router_w2.weight, self.static_weight, self.post_norm,
-                                  self.router_gain, self.source_gain, self.post_gain)
-        return self.operator(current, history, weights, decoding=decoding, input_norm=input_norm)
+        return self.operator(current, history, self._weights(), decoding=decoding, input_norm=input_norm)
 
 
 class NCPCrossRoute(nn.Module):
@@ -70,7 +72,7 @@ class NCPCrossRoute(nn.Module):
         refresh_buffer(self, 'router_gain', self.router_norm_weight + 1.0)
         refresh_buffer(self, 'source_gain', self.source_norm_weight + 1.0)
         refresh_buffer(self, 'post_gain', self.post_norm_weight + 1.0)
-        self.operator.prepare_weights(self.router_w1.weight, self.router_w2.weight)
+        self.operator.prepare_route_weights(self._weights())
 
     def _weights(self):
         return CrossMuddWeights(self.router_norm_weight, self.source_norm_weight, self.router_w1.weight,
@@ -97,6 +99,10 @@ class NCPConceptInjection(nn.Module):
 
     def prepare_norm_gain(self):
         refresh_buffer(self.norm, 'gain', self.norm.weight + 1.0)
+        if self.norm.gain is not None:
+            self.operator.prepare_weights(self.norm.gain, self.final_diag, prepared_scale=True)
+        else:
+            self.operator.prepare_weights(self.norm.weight, self.final_diag, prepared_scale=False)
 
     def forward(self, concept):
         gain = self.norm.gain
