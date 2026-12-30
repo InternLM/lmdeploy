@@ -7,6 +7,19 @@ LMDeploy 通过 Prometheus 暴露监控指标，并通过 Grafana 提供可视�
 启动服务前设置 `LMDEPLOY_ENABLE_REQUEST_CACHE_USAGE_METRIC=0` 后，同一指标将改为 GPU 逻辑块总占用率，
 其中包括为前缀复用保留的逻辑块。
 
+## PyTorch 调度压力
+
+- `lmdeploy:kv_cache_blocks` 展示逻辑 GPU 块数。`kind="capacity"` 表示总量，`kind="allocated"` 包含为复用保留的块，
+  `kind="used"` 与 `gpu_cache_usage_perc` 的配置一致。不同容量的实例汇总时，用已使用块总和除以容量总和。
+- `lmdeploy:preemptions_total` 统计调度抢占后重新排队的序列次数，同一序列多次抢占分别计数。
+  `lmdeploy:evicted_blocks_total` 统计淘汰的前缀缓存块数。
+- `lmdeploy:oldest_waiting_seconds` 统计普通等待队列中最早入队序列本次等待的时间。重新排队重新计时，
+  独立的 PD、媒体和远程加载队列不计入该指标。
+- `lmdeploy:scheduler_last_progress_timestamp_seconds` 在轮询观测到调度 tick 变化时更新。
+  需要结合 `lmdeploy:scheduler_last_update_timestamp_seconds` 和积压请求判断，空闲实例可能长时间没有调度。
+
+## 前缀缓存
+
 PyTorch 后端分别统计本地前缀缓存和 Mooncake Store，均沿用当前引擎的累计统计方式：
 
 - `Prefix cache hit rate` / `lmdeploy:prefix_cache_hit_rate` 统计本地命中 token 数与本地查询 token 数之比。

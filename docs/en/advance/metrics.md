@@ -8,6 +8,21 @@ excluded. This default is useful for comparing request load when routing across 
 `LMDEPLOY_ENABLE_REQUEST_CACHE_USAGE_METRIC=0` before starting the server to report total logical GPU-block occupancy
 instead, including blocks retained for prefix reuse.
 
+## Scheduler pressure on PyTorch
+
+- `lmdeploy:kv_cache_blocks` reports logical GPU block counts. `kind="capacity"` is the total and
+  `kind="allocated"` includes blocks retained for reuse. `kind="used"` follows the same configuration as
+  `gpu_cache_usage_perc`. Divide the sum of used blocks by the sum of capacity for workers of different sizes.
+- `lmdeploy:preemptions_total` counts sequences returned to the queue by the scheduler. Repeated preemptions
+  count separately. `lmdeploy:evicted_blocks_total` counts prefix cache blocks evicted.
+- `lmdeploy:oldest_waiting_seconds` measures the current stay of the oldest ordinary waiting sequence. It
+  resets on requeue and excludes separate PD, media and remote load queues.
+- `lmdeploy:scheduler_last_progress_timestamp_seconds` changes when a metrics poll observes a new scheduler
+  tick. Compare it with `lmdeploy:scheduler_last_update_timestamp_seconds` and queued work. Idle workers
+  can legitimately have an old progress timestamp.
+
+## Prefix caching
+
 The PyTorch backend reports local prefix caching and Mooncake Store separately, using cumulative counts per engine:
 
 - `Prefix cache hit rate` / `lmdeploy:prefix_cache_hit_rate` is the ratio of local hit tokens to locally queried tokens.
