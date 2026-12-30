@@ -560,12 +560,6 @@ class KVLoadCoordinator:
             seq.prefix_cache.match_start_step = -1
         if not seq.prefix_cache.suppress_match_stats:
             self.block_trie.finalize_match(seq)
-            trace = seq.prefill_trace
-            if trace is not None and not trace.dispatched and seq.cached_tokens:
-                # The next local match starts at the rollback boundary and
-                # replaces cached_tokens. Save only the committed FA prefix.
-                end = min(seq.num_history_ids, seq.input_end_pos)
-                trace.retained_local = (end - seq.cached_tokens, end)
 
     def _finish_cancelled_or_failed(self, record: _LoadRecord) -> None:
         """Release accounting and honor cleanup deferred during ``LOADING``."""

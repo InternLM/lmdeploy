@@ -712,10 +712,14 @@ class SchedulerSequence:
     cached_tokens: int = 0
     # API usage follows P's cache reuse; D's local paging statistics stay separate.
     remote_prefill_cached_tokens: int | None = None
+    # Keep usage stable across later chunks and replays even without a trace.
+    prompt_cache_pending: bool = False
     prefill_trace: 'PrefillTrace | None' = None
 
     def reset_prefill_trace(self):
-        """Start an independent summary for each input turn."""
+        """Start independent cache usage and an optional summary for each input
+        turn."""
+        self.prompt_cache_pending = True
         if TRACE_ENABLED or self._seq_meta.enable_metrics:
             from lmdeploy.pytorch.trace import PrefillTrace
             self.prefill_trace = PrefillTrace()

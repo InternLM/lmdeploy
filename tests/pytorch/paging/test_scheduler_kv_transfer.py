@@ -15,7 +15,7 @@ from lmdeploy.pytorch.kv_connector import (
     KVSaveBlockLease,
 )
 from lmdeploy.pytorch.kv_connector.mooncake.store.scheduler import MooncakeStoreScheduler
-from lmdeploy.pytorch.messages import MessageStatus, SequenceMeta
+from lmdeploy.pytorch.messages import MessageStatus, SequenceMeta, UpdateTokenMode
 from lmdeploy.pytorch.paging.scheduler import Scheduler
 
 
@@ -738,9 +738,67 @@ def test_failed_async_load_preserves_local_prefix_and_releases_remote_tail(recom
         record = trace.dispatch(seq, seq.num_history_ids, seq.num_token_ids, now=1)
         trace.complete(*record[1:], now=2)
         trace.accept()
-        assert trace.summary.local_cached_tokens == 8
+        assert seq.cached_tokens == trace.summary.local_cached_tokens == 8
         assert trace.summary.external_cached_tokens == 0
         assert trace.summary.computed_input_tokens == 5
+
+
+@pytest.mark.parametrize('retained, reused', [(8, 8), (4, 16), (4, 0)])
+@pytest.mark.parametrize('metrics', [False, True])
+def test_failed_load_retry_usage_and_handoff(monkeypatch, retained, reused, metrics):
+    from types import SimpleNamespace
+
+    from lmdeploy.pytorch.trace import begin_prefill, complete_prefill
+
+    monkeypatch.setattr('lmdeploy.pytorch.messages.TRACE_ENABLED', False)
+    connector = _AsyncLookupConnector([(4, True), (0, False)])
+    scheduler = _make_async_lookup_scheduler(connector)
+    scheduler.seq_meta.enable_metrics = metrics
+    tokens = torch.arange(17)
+    seq = scheduler.add_session(1).add_sequence(tokens, preserve_cache=True)
+    seq.prepare_pd_prefill()
+
+    def publish_prefix(session_id, length):
+        cached = scheduler.add_session(session_id).add_sequence(tokens[:length + 1])
+        scheduler.block_manager.allocate(cached)
+        scheduler.block_trie.allocate(cached)
+        scheduler.end_session(session_id)
+
+    publish_prefix(2, retained)
+    assert not scheduler.schedule(is_prefill=True).running
+    connector.failed_ids.add(seq.seq_id)
+    scheduler.update_connector_output(KVConnectorOutput(finished_receiving={seq.seq_id}))
+    assert seq.num_history_ids == seq.cached_tokens == retained
+    if reused != retained:
+        # Reclaim before dispatch, then rematch a longer prefix or none.
+        assert scheduler.eviction_helper._reclaim_candidate(seq)
+        assert seq.prefix_cache.suppress_match_stats
+        if reused:
+            publish_prefix(3, reused)
+        else:
+            scheduler.block_trie.evict(1)
+
+    assert scheduler.schedule(is_prefill=True).running == [seq]
+    assert seq.num_history_ids == reused
+    inputs = SimpleNamespace(is_decoding=False, history_lengths=torch.tensor([seq.num_history_ids]),
+                             seq_length=torch.tensor([seq.num_token_ids]))
+    batch = begin_prefill([seq], inputs, observe=metrics)
+    complete_prefill(batch)
+    assert seq.cached_tokens == reused
+    if metrics:
+        trace = seq.prefill_trace
+        trace.accept()
+        assert trace.summary.local_cached_tokens == reused
+        assert trace.summary.external_cached_tokens == 0
+        assert trace.summary.computed_input_tokens == len(tokens) - reused
+    else:
+        assert batch is None
+    seq.sampling_param.random_seed = 42
+    seq.update_token_ids(torch.tensor([42]), mode=UpdateTokenMode.PREFILL)
+    handoff = scheduler.pd_coordinator.publish(seq, 'schema', [])
+    assert handoff.prefill_cached_tokens == reused
+    scheduler.end_session(seq.session_id)
+    scheduler.shutdown()
 
 
 def test_async_load_soft_reservation_shrinks_across_chunks():

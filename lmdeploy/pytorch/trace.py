@@ -20,6 +20,23 @@ def observation_error_count():
     return _observation_errors
 
 
+def is_pd_import(seq):
+    """A completed handoff clears migration_request but retains Prefill
+    usage."""
+    return (getattr(seq, 'remote_prefill_cached_tokens', None) is not None
+            or getattr(seq, 'migration_request', None) is not None)
+
+
+def _commit_prompt_reuse(seq, start):
+    """Freeze current-turn usage at the first real prefill dispatch."""
+    end = min(start, seq.input_end_pos)
+    reused = max(0, end - seq.input_start_pos)
+    if not is_pd_import(seq):
+        seq.cached_tokens = reused
+    seq.prompt_cache_pending = False
+    return end, reused
+
+
 @dataclass(slots=True)
 class PrefillTrace:
     """One accumulator per input turn, frozen after accepted prefill output."""
@@ -37,7 +54,6 @@ class PrefillTrace:
     external_cached: int = 0
     external_start: int = 0
     external_end: int = 0
-    retained_local: tuple[int, int] | None = None
     wait: float = 0.0
     max_wait: float = 0.0
     preemption_wait: float = 0.0
@@ -77,19 +93,12 @@ class PrefillTrace:
         if self.invalid or self.summary is not None:
             return
         if not self.dispatched:
-            # Observe committed ownership only. Tentative matches, lookup hits,
-            # failed loads and retained history outside this input are excluded.
-            end = min(start, seq.input_end_pos)
-            cached = min(seq.cached_tokens, max(0, end - seq.input_start_pos))
+            # A retry can keep, lose or extend its original prefix. Only
+            # positions before this dispatch are actually reused.
+            end, reused = _commit_prompt_reuse(seq, start)
             self.external_cached = max(0, min(end, self.external_end)
                                        - max(self.external_start, seq.input_start_pos))
-            self.external_cached = min(self.external_cached, cached)
-            self.local_cached = cached - self.external_cached
-            if self.retained_local is not None:
-                # A retry matches only the suffix after the retained blocks.
-                # Clip to this input and exclude any overlap with a fresh match.
-                left, right = self.retained_local
-                self.local_cached += max(0, min(right, end - cached) - max(left, seq.input_start_pos))
+            self.local_cached = reused - self.external_cached
         if self.pending == 0 and self.completed_at is not None:
             gap = max(0.0, now - self.completed_at)
             self.wait += gap
@@ -138,13 +147,20 @@ class PrefillTrace:
             self.invalidate('accept', type(exc).__name__)
 
 
-def begin_prefill(running, inputs):
+def begin_prefill(running, inputs, *, observe=True):
     """Capture immutable token ranges before async prefetch mutates sequences.
 
     Inputs must still be on the host. Never transfer a tensor just for metrics. The returned batch-sized sidecar stays
     in the engine loop, not the workers.
     """
-    if inputs is None or inputs.is_decoding:
+    if inputs is None or inputs.is_decoding or getattr(inputs, 'is_dummy', False):
+        return None
+    if not observe:
+        # API usage and PD handoff also need the initial boundary when
+        # tracing and metrics are off. Avoid materializing tensor lists.
+        for seq in running:
+            if seq.prompt_cache_pending and seq.num_token_ids > 0:
+                _commit_prompt_reuse(seq, seq.num_history_ids)
         return None
     try:
         if inputs.seq_length.device.type != 'cpu' or inputs.history_lengths.device.type != 'cpu':

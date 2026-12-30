@@ -1742,7 +1742,7 @@ class InputsMakerAsync:
             carrier = forward_inputs['cache_inputs'] or CacheCheckpointInputs()
             forward_inputs['cache_inputs'] = replace(carrier, pd_forward_id=forward_id)
         observe = TRACE_ENABLED or getattr(self.config, 'enable_metrics', False)
-        trace_batch = begin_prefill(next_running, inputs) if observe else None
+        trace_batch = begin_prefill(next_running, inputs, observe=observe)
         try:
             await self.executor.forward_async(forward_inputs)
         except BaseException as exc:
