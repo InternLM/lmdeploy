@@ -218,7 +218,8 @@ class Sm90MegaMoE:
                     old.copy_(new)
         return previous
 
-    def __call__(self, hidden, topk_weights, topk_ids, weights, shared_weights):
+    def __call__(self, hidden, topk_weights, topk_ids, weights, shared_weights, *,
+                 piecewise_out: torch.Tensor | None = None):
         if shared_weights is None:
             raise ValueError('DeepGEMM shared-expert fusion requires packed shared weights.')
         # Attention TP peers own the same input rows. Match the ordinary EP
@@ -229,7 +230,14 @@ class Sm90MegaMoE:
         rows = hidden.shape[0]
         if rows > self.capacity:
             raise ValueError(f'MegaMoE got {rows} rows with capacity {self.capacity}.')
-        result = hidden.new_empty((max(1, rows), self.hidden_size))
+        # Only unsplit, exact-size replay can use the bridge as the kernel output.
+        # The graph runner excludes aliased and dynamically rebound inputs.
+        if (piecewise_out is not None and split_size is None and rows > 0
+                and piecewise_out.shape == (rows, self.hidden_size) and piecewise_out.is_contiguous()
+                and piecewise_out.dtype == hidden.dtype and piecewise_out.device == hidden.device):
+            result = piecewise_out
+        else:
+            result = hidden.new_empty((max(1, rows), self.hidden_size))
         token_hint = self._token_hint()
         shared_block_m = self._shared_block_m(token_hint) if self.adaptive_block_m else self.shared_block_m
         self.stage_inputs(hidden, topk_weights, topk_ids, shared_block_m)

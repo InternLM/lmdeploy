@@ -107,6 +107,8 @@ class _SaveOperation:
     lease: StateAccess | None = None
     write: StoreWrite | None = None
     superseded: bool = False
+    # CPU rollback needs the failed requests, never their old I/O leases.
+    replaced_prefills: tuple[MooncakeStoreSaveRequest, ...] = ()
 
 
 class MooncakeStoreScheduler:
@@ -774,7 +776,7 @@ class MooncakeStoreScheduler:
             raise ValueError('Compact Store saves require distinct request rows.')
         block_size = self._cache_config.block_size
         requests, sources, producers = [], [], []
-        replacements = []
+        replacements = {}
         for seq, end, reference, ids, logical_ids in zip(running, ends, references, blocks, logical):
             if len(self._inflight_saves) + len(requests) >= self._max_pending_saves:
                 break
@@ -837,7 +839,8 @@ class MooncakeStoreScheduler:
                             or publication.bank is not owner.bank_for(seq)):
                         continue
                     request = replace(request, publication_id=publication.publication_id)
-                replacements.extend((publication, key) for key in retries)
+                if retries:
+                    replacements[request.save_id] = (publication, retries)
             requests.append(request)
             sources.append(reference)
             producers.append(seq if is_decode_save else None)
@@ -860,14 +863,16 @@ class MooncakeStoreScheduler:
             raise
         # Commit coverage only once all replacement leases are secured. A late
         # rank still releases its old I/O hold but cannot rewind the new write.
-        for publication, key in replacements:
-            del publication.failed_prefills[key]
-            old = self._inflight_saves.get(key)
-            if old is not None:
-                old.superseded = True
         for request, lease, seq in zip(requests, leases, producers):
-            self._inflight_saves[request.save_id] = _SaveOperation(
-                request, seq, seq.input_end_pos if seq is not None else 0, lease=lease)
+            operation = _SaveOperation(request, seq, seq.input_end_pos if seq is not None else 0, lease=lease)
+            if request.save_id in replacements:
+                publication, keys = replacements[request.save_id]
+                operation.replaced_prefills = tuple(publication.failed_prefills.pop(key) for key in keys)
+                for key in keys:
+                    old = self._inflight_saves.get(key)
+                    if old is not None:
+                        old.superseded = True
+            self._inflight_saves[request.save_id] = operation
             if request.block_ids:
                 self._next_save_block[request.request_id] = request.start_block + len(request.block_ids)
             if seq is not None:
@@ -885,10 +890,26 @@ class MooncakeStoreScheduler:
             if operation.write is not None:
                 operation.write.success = False
             self._compact_owner.cancel_unsubmitted_save(operation.lease)
-            if operation.decode_request is not None:
-                operation.decode_request.prefix_cache.decode_store_save_pending = False
-            if request.block_ids:
-                self._next_save_block[request.request_id] = request.start_block
+            seq = operation.decode_request
+            current_turn = seq is None or seq.input_end_pos == operation.input_end_pos
+            if seq is not None and current_turn:
+                seq.prefix_cache.decode_store_save_pending = False
+            if operation.replaced_prefills:
+                # A queued repair may outlive its turn. Never recreate an
+                # ended publication or carry failures over to its successor.
+                publication = self._compact_publications.get(request.request_id)
+                if publication is None or publication.publication_id != request.publication_id:
+                    continue
+                for failed in operation.replaced_prefills:
+                    publication.failed_prefills[failed.save_id] = failed
+                    old = self._inflight_saves.get(failed.save_id)
+                    if old is not None:
+                        old.superseded = False
+            # An earlier failed write may already have rewound this turn
+            # further. A queued decode suffix cannot rewind a later turn.
+            if current_turn and request.block_ids and request.request_id in self._next_save_block:
+                self._next_save_block[request.request_id] = min(
+                    self._next_save_block[request.request_id], request.start_block)
         for request in metadata.load_requests:
             self._pending_loads[request.request_id] = self._inflight_loads.pop(request.request_id)
 

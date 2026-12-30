@@ -211,6 +211,8 @@ class CacheConfig:
     migration_backend: MigrationBackend = MigrationBackend.DLSlime
     kv_transfer_config: KVTransferConfig | None = None
     requires_single_prefill: bool = False
+    # Only set on the target after validating the resolved DFlash2 pair.
+    dflash2_piecewise: bool = False
     # Per-request logical capacity. CUDA graphs need this separately from the
     # global GPU-block pool when sizing fixed V4 speculative workspaces.
     max_session_len: int | None = None

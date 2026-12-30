@@ -791,10 +791,17 @@ def test_packed_random_filter_and_bonus_rng(mixed, monkeypatch):
                             random_seeds=torch.tensor([7, 5, 3, 9]), random_offsets=torch.arange(4) * 19)
     observed = {}
 
-    def sample(processor, values, scores, indices):
+    def sample(processor, values):
         config = processor.sampling_inputs
         observed['bonus'] = (values, config.random_seeds, config.random_offsets)
         return values.argmax(-1)
+
+    def sample_sorted(processor, values, scores, indices):
+        # #5478 routes the dense reference's bonus through _sample_sorted,
+        # bypassing sampling(): record through the same ABI so the RNG
+        # assertions stay meaningful, and keep CPU logits away from the
+        # multinomial kernel.
+        return sample(processor, values)
 
     def verify(values, ids, bonus, **kwargs):
         assert values.is_contiguous()
@@ -803,7 +810,8 @@ def test_packed_random_filter_and_bonus_rng(mixed, monkeypatch):
         observed['offset'] = kwargs['random_offsets']
         return torch.cat((ids, bonus[:, None]), 1), torch.zeros_like(bonus), bonus
 
-    monkeypatch.setattr(FusedLogitsProcessor, '_sample_sorted', sample)
+    monkeypatch.setattr(FusedLogitsProcessor, 'sampling', sample)
+    monkeypatch.setattr(FusedLogitsProcessor, '_sample_sorted', sample_sorted)
     sampler = RejectionSampler.__new__(RejectionSampler)
     torch.nn.Module.__init__(sampler)
     sampler._impl = SimpleNamespace(forward=verify)
@@ -824,3 +832,26 @@ def test_packed_random_filter_and_bonus_rng(mixed, monkeypatch):
     assert torch.equal(observed['seed'], policy.random_seeds)
     for i, v in enumerate(verified):
         assert torch.equal(observed['draft'][i, :v], dense['draft'][i, :v])
+
+
+@pytest.mark.parametrize('batch', [1, 3, 8])
+def test_stage_budget_preserves_prior_and_post_stop_caps(batch):
+    from lmdeploy.pytorch.spec_decode.packed_verification import PackedBatch
+
+    original = make_dummy_inputs(batch, 8, True)
+    original.is_dummy = False
+    scores = torch.arange(batch * 7, dtype=torch.float32).reshape(batch, 7) / (batch * 7)
+    available = torch.arange(batch) * 2
+    prior = DraftConfidence.publish(scores, available + 8, 0)
+    extra = SimpleNamespace(draft_confidence=prior)
+    plan = PackedBatch(SimpleNamespace(step=5), original, extra, 0, 0, None, layout=object())
+    stop = SimpleNamespace(num_appendable_ids=available)
+    plan.stage_budget(stop)
+    predicted = torch.full_like(scores, .33)
+    early = DraftConfidence(predicted, *plan.staged_budget)
+    ordinary = DraftConfidence.publish(predicted, available, 5, prior)
+    assert torch.equal(early.host, ordinary.host)
+    assert torch.equal(early.current, predicted)
+    assert torch.equal(early.host[:, :-2], scores)
+    assert torch.equal(early.host[:, -2], (available - 1).clamp(0, 7))
+    assert early.host[:, -1].tolist() == [5] * batch
