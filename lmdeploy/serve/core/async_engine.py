@@ -492,7 +492,6 @@ class AsyncEngine:
             gen_config.top_k = 1
             # avoid unnecessary process
             gen_config.temperature = 1.0
-            gen_config.repetition_penalty = 1.0
         elif gen_config.random_seed is None:
             gen_config.random_seed = random.getrandbits(64)
         if gen_config.n > 1:

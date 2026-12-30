@@ -477,3 +477,16 @@ def test_pd_expanded_spans_reused_and_recomputed(expanded_image_case):
             assert torch.equal(got['pixel_values'], expected['pixel_values'])
 
     asyncio.run(run())
+
+
+def test_greedy_gen_config_keeps_repetition_penalty():
+    engine = AsyncEngine.__new__(AsyncEngine)
+    engine.tokenizer = SimpleNamespace(eos_token_id=2)
+    engine.stop_words = None
+    engine.hf_gen_cfg = {}
+    engine.session_len = 32
+
+    gen_config = engine._determine_gen_config([1], GenerationConfig(repetition_penalty=1.5))
+
+    assert gen_config.top_k == 1
+    assert gen_config.repetition_penalty == 1.5
