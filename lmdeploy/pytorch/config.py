@@ -211,6 +211,8 @@ class CacheConfig:
     migration_backend: MigrationBackend = MigrationBackend.DLSlime
     kv_transfer_config: KVTransferConfig | None = None
     requires_single_prefill: bool = False
+    # Only set on the target after validating the resolved DFlash2 pair.
+    dflash2_piecewise: bool = False
     max_session_len: int | None = None
     # Extra positions visible to decode kernels before stopping is checked.
     decode_lookahead: int = 0

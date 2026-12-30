@@ -58,14 +58,22 @@ def split_inputs_by_attn_tp(
     return hidden_states, topk_weights, topk_ids, split_size
 
 
-def gather_outputs_by_attn_tp(out_states: torch.Tensor, split_size: list[int]):
+def gather_outputs_by_attn_tp(out_states: torch.Tensor, split_size: list[int], *, out: torch.Tensor | None = None):
     """Gather output by attn tp."""
     if split_size is None:
         return out_states
 
     dist_ctx = get_dist_manager().current_context()
     gpu_group = dist_ctx.attn_tp_group.gpu_group
-    new_out_states = out_states.new_empty((sum(split_size), out_states.shape[1]))
+    shape = (sum(split_size), out_states.shape[1])
+    # An exact, evenly partitioned PCG batch can gather straight into the
+    # captured address. Uneven TP splits and padded buckets keep the list path.
+    if (out is not None and out.shape == shape and out.is_contiguous() and out_states.is_contiguous()
+            and out.dtype == out_states.dtype and out.device == out_states.device
+            and all(n == out_states.size(0) for n in split_size)):
+        dist.all_gather_into_tensor(out, out_states, group=gpu_group)
+        return out
+    new_out_states = out_states.new_empty(shape)
     new_out_states_list = list(new_out_states.split(split_size, dim=0))
     dist.all_gather(new_out_states_list, out_states, group=gpu_group)
     return new_out_states

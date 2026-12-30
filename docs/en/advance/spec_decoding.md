@@ -240,10 +240,10 @@ the original implementation. Block size includes the anchor: 8 means 7 draft tok
 
 Choose the matching target/draft pair; the two GLM-5.3 variants are not interchangeable:
 
-| Target                  | DFlash2 draft                  | Parallelism                    | Prefix reuse                                 |
-| ----------------------- | ------------------------------ | ------------------------------ | -------------------------------------------- |
-| `zai-org/GLM-5.3`       | `incoai/GLM-5.3-DFlash2`       | TP; no DP/EP                   | Not supported                                |
-| `zai-org/GLM-5.3-Flash` | `incoai/GLM-5.3-Flash-DFlash2` | TP, DP2/EP4/TP2 or DP4/EP4/TP1 | Local and Mooncake Store prefill checkpoints |
+| Target                  | DFlash2 draft                  | Parallelism                                              | Prefix reuse                                 |
+| ----------------------- | ------------------------------ | -------------------------------------------------------- | -------------------------------------------- |
+| `zai-org/GLM-5.3`       | `incoai/GLM-5.3-DFlash2`       | TP; no DP/EP                                             | Not supported                                |
+| `zai-org/GLM-5.3-Flash` | `incoai/GLM-5.3-Flash-DFlash2` | TP, DP2/EP4/TP2, DP4/EP4/TP1, DP4/EP8/TP2 or DP8/EP8/TP1 | Local and Mooncake Store prefill checkpoints |
 
 #### Sage2.1-Flash with DFlash2
 
@@ -298,6 +298,21 @@ For standalone TP, omit `mlp_tp_size` and `attn_tp_size` or set both to `tp`.
 DP/EP also requires `moe_tp_size == 1`. AV supports CUDA Graph replay and
 local prefix reuse for prefill checkpoints only. KV transfer, including Mooncake Store,
 microbatch overlap, ReplaySSM and routed-expert output are unsupported.
+
+To enable piecewise CUDA graphs (PCG) for the target with AV, keep the block size
+at 8 and use the DP4/TP2/EP8 example above or change it to `--dp 8 --tp 1 --ep 8`.
+Add the same options on every replica.
+
+```shell
+--enable-prefix-caching --prefix-cache-state-budget 16 --prefill-save-alignment 1024 \
+  --max-prefill-token-num 8192 --piecewise-cudagraph-max-tokens 8192
+```
+
+PCG replays matching prefill shapes in both prefill-only and mixed rounds.
+In mixed rounds, packed verification and small decode batches run eagerly.
+Decode-only rounds keep their full CUDA graphs. Captured plans reserve GPU memory
+and may reduce KV cache capacity. On supported hardware, the same settings work
+with `--moe-backend deepgemm_mega_moe`.
 
 #### GLM-5.3
 
@@ -376,11 +391,18 @@ Compact Store automatically separates `store_routed_experts` ON/OFF namespaces.
 Upgrading from publication-v1 starts with a cold remote cache; old objects are
 not deleted or repaired, and producers and consumers should run the same protocol version.
 
-For DP/EP, use DP2/EP4/TP2 or DP4/EP4/TP1 and keep dense MLP TP equal to attention
-TP (`mlp_tp_size=2` or `1`, respectively). DCP must remain 1. PCG, prefill
-microbatching, EPLB, ReplaySSM, quantized KV/draft/head, PD and live weight
-replacement are not supported. The sampling-policy and level-2 sleep restrictions
-above also apply to Flash; do not send a level-2 sleep request to this service.
+For DP/EP, keep dense MLP TP equal to attention TP and use DCP1.
+Prefill microbatching, EPLB, ReplaySSM, quantized KV/draft/head, PD and live weight
+replacement are unsupported. The sampling and level-2 sleep restrictions above also apply to Flash.
+
+DP4/TP2/EP8 and DP8/TP1/EP8 can use piecewise CUDA graphs for the target model.
+For eight single-GPU replicas, set `--dp 8 --tp 1 --ep 8` with the Ray executor.
+Choose the default MoE backend or `deepgemm_mega_moe` and use local prefix caching
+without KV transfer or routed expert output.
+Replace the block size in the Flash example with `--speculative-dflash-block-size 8` (K=7).
+Set `--max-prefill-token-num 8192 --piecewise-cudagraph-max-tokens 8192` on every replica.
+Matching prefill and mixed rounds replay captured shapes. Other shapes run eagerly.
+Decode-only rounds retain full CUDA graphs.
 
 ## Guided Decoding with Speculative Decoding
 

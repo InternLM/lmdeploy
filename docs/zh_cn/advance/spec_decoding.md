@@ -317,10 +317,10 @@ if __name__ == '__main__':
 
 请选择对应的 target/draft 配对；两个 GLM-5.3 版本不能混用：
 
-| Target                  | DFlash2 draft                  | 并行方式                       | Prefix 复用                              |
-| ----------------------- | ------------------------------ | ------------------------------ | ---------------------------------------- |
-| `zai-org/GLM-5.3`       | `incoai/GLM-5.3-DFlash2`       | TP；不支持 DP/EP               | 不支持                                   |
-| `zai-org/GLM-5.3-Flash` | `incoai/GLM-5.3-Flash-DFlash2` | TP、DP2/EP4/TP2 或 DP4/EP4/TP1 | 本地及 Mooncake Store prefill checkpoint |
+| Target                  | DFlash2 draft                  | 并行方式                                                 | Prefix 复用                              |
+| ----------------------- | ------------------------------ | -------------------------------------------------------- | ---------------------------------------- |
+| `zai-org/GLM-5.3`       | `incoai/GLM-5.3-DFlash2`       | TP；不支持 DP/EP                                         | 不支持                                   |
+| `zai-org/GLM-5.3-Flash` | `incoai/GLM-5.3-Flash-DFlash2` | TP、DP2/EP4/TP2、DP4/EP4/TP1、DP4/EP8/TP2 或 DP8/EP8/TP1 | 本地及 Mooncake Store prefill checkpoint |
 
 #### Sage2.1-Flash 与 DFlash2
 
@@ -370,6 +370,20 @@ AV 需要 CUDA 和预热，主模型须为使用 Gated Delta 和索引式状态�
 DP/EP 部署还须满足 `moe_tp_size == 1`。
 AV 支持 CUDA Graph 回放，仅允许通过预填充检查点复用本地前缀。
 暂不支持 KV 传输（包括 Mooncake Store）、微批重叠执行、ReplaySSM 和路由专家输出。
+
+若要为启用 AV 的主模型开启分段 CUDA 图（PCG），请保持草稿块大小为 8，
+沿用上例的 DP4/TP2/EP8，或改为 `--dp 8 --tp 1 --ep 8`。
+为每个副本添加相同的参数。
+
+```shell
+--enable-prefix-caching --prefix-cache-state-budget 16 --prefill-save-alignment 1024 \
+  --max-prefill-token-num 8192 --piecewise-cudagraph-max-tokens 8192
+```
+
+纯预填充轮和混合轮中，主模型可以回放命中已捕获尺寸的预填充。
+混合轮中的打包验证和小批量解码走 eager 路径，纯解码轮保留完整 CUDA 图。
+捕获的图会占用显存，可能减少 KV 缓存容量。在支持的硬件上，
+也可指定 `--moe-backend deepgemm_mega_moe`。
 
 #### GLM-5.3
 
@@ -439,7 +453,15 @@ Compact Store 会自动隔离 `store_routed_experts` ON/OFF 的命名空间。
 从 publication-v1 升级后，远端缓存从冷态重新建立；旧对象不会被删除或修复，
 producer 和 consumer 应使用相同协议版本。
 
-DP/EP 使用 DP2/EP4/TP2 或 DP4/EP4/TP1，dense MLP TP 必须等于 attention TP
-（`mlp_tp_size` 分别为 2 或 1）。DCP 保持为 1。不支持 PCG、prefill microbatch、
-EPLB、ReplaySSM、KV/draft/head 量化、PD 和在线换权重。
-上文的采样策略及 level-2 sleep 限制也适用于 Flash；不要向该服务发送 level-2 sleep 请求。
+使用 DP/EP 时，dense MLP TP 必须等于 attention TP，DCP 保持为 1。
+不支持 prefill microbatch、EPLB、ReplaySSM、KV/draft/head 量化、PD 和在线换权重。
+上文的采样策略及 level-2 sleep 限制也适用于 Flash。
+
+DP4/TP2/EP8 和 DP8/TP1/EP8 可为主模型开启分段 CUDA 图。
+单机八卡、每副本一卡时，使用 Ray 执行器及 `--dp 8 --tp 1 --ep 8`。
+使用默认 MoE 后端或 `deepgemm_mega_moe`，开启本地前缀缓存，
+关闭 KV 传输和路由专家输出。
+将 Flash 示例中的草稿块大小改为 `--speculative-dflash-block-size 8`（K=7），
+并为所有副本设置 `--max-prefill-token-num 8192 --piecewise-cudagraph-max-tokens 8192`。
+纯 Prefill 和混合轮中，命中已捕获尺寸时回放分段图，其他尺寸走 eager。
+纯 Decode 轮保留完整 CUDA 图。

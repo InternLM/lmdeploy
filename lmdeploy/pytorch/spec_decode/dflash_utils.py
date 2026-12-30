@@ -7,6 +7,33 @@ if TYPE_CHECKING:
     from ..config import DistConfig
 
 
+def is_dflash2_ep8_topology(dist_config: DistConfig) -> bool:
+    """EP8 layouts with one local attention group per DP replica."""
+    return (dist_config.dp, dist_config.ep, dist_config.attn_tp) in ((4, 8, 2), (8, 8, 1))
+
+
+def get_dflash2_piecewise_token_sizes(cap: int, *, dp: int = 4) -> tuple[int, ...]:
+    """Keep common K=7 verification sizes, power-of-two chunks and the exact
+    cap.
+
+    GLM cannot pad these projections. Capturing every 512-token multiple retains a private pool for each rarely matched
+    prefill remainder.
+    """
+    if cap <= 0:
+        return ()
+    verify_sizes = (96, 112, 120, 128)
+    if dp == 8:
+        # Short prefills can use these exact sizes on DP8. Mixed decode
+        # through 96 rows uses different kernels and stays eager.
+        verify_sizes = (48, 56, 64, *verify_sizes)
+    sizes = [size for size in verify_sizes if size < cap]
+    chunk = 512
+    while chunk < cap:
+        sizes.append(chunk)
+        chunk *= 2
+    return (*sizes, cap)
+
+
 def _parse_layer_ids(value: Any) -> tuple[int, ...] | None:
     """Parse target layer ids."""
     if value is None:
@@ -321,7 +348,7 @@ def validate_dflash2_dist_config(target_config: Any, draft_config: Any, dist_con
             or target_config.enable_replayssm or draft_config.states_shapes):
         raise ValueError('DFlash2 DP/EP requires a compact GLM-5.3-Flash target and stateless DFlash2 draft.')
     topology = dist_config.dp, dist_config.ep, dist_config.attn_tp
-    if topology not in ((2, 4, 2), (4, 4, 1), (4, 8, 2), (8, 8, 1)):
+    if topology not in ((2, 4, 2), (4, 4, 1)) and not is_dflash2_ep8_topology(dist_config):
         raise ValueError('DFlash2 DP/EP currently supports DP2/EP4/TP2, DP4/EP4/TP1, '
                          'DP4/EP8/TP2 or DP8/EP8/TP1.')
     _validate_dflash2_mlp_tp(dist_config)
