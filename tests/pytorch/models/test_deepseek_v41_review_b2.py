@@ -778,3 +778,129 @@ def test_sleep_one_publishes_only_after_collective_repack(monkeypatch, failure, 
             agent.build_cache_engine.assert_not_called()
             agent.wakeup(['kv_cache'])
         agent.build_cache_engine.assert_called_once()
+
+
+def test_empty_distributed_round_does_not_publish_weight_version(monkeypatch):
+    agent = _agent()
+    extra = {'rl_weight_versioning': True, 'rl_share_across_engines': True, 'weight_version': 'V1'}
+    agent.cache_config.kv_transfer_config = SimpleNamespace(
+        kv_connector='MooncakeStoreConnector',
+        kv_connector_extra_config=extra,
+    )
+    agent._rl_store_needs_commit = False
+    agent._model_update_group = {'trainer': object()}
+    model = SimpleNamespace(
+        _online_write_generation=0,
+        _weights_materialized=True,
+        begin_weight_update=Mock(),
+        load_weights=Mock(),
+        commit_weight_update=Mock(),
+        abort_weight_update=Mock(),
+    )
+    agent.patched_model = SimpleNamespace(get_model=lambda: model)
+    monkeypatch.setattr(agent_module, 'process_weights_after_loading', Mock())
+    monkeypatch.setattr(torch.cuda, 'synchronize', Mock())
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
+    monkeypatch.setattr(torch.cuda, 'empty_cache', Mock())
+    monkeypatch.setattr(dist, 'broadcast', lambda *a, **kw: SimpleNamespace(wait=lambda: None))
+
+    empty_start = UpdateWeightsFromDistributedRequest(
+        names=[], dtypes=[], shapes=[], group_name='trainer', finished=False)
+    empty_end = UpdateWeightsFromDistributedRequest(
+        names=[], dtypes=[], shapes=[], group_name='trainer', finished=True, weight_version='V2')
+    assert agent.update_weights_from_distributed(empty_start)[0] is True
+    res = agent.update_weights_from_distributed(empty_end)
+    assert isinstance(res, WeightUpdateRejected) and res[0] is False
+    assert extra['weight_version'] == 'V1'
+    assert not agent.can_reuse_weight_version('V2')
+
+    # Skipped-only tensor (0 actual parameter writes) must also not publish V2.
+    skipped_only = UpdateWeightsFromDistributedRequest(
+        names=['rotary_emb.inv_freq'], dtypes=['float32'], shapes=[[1]],
+        group_name='trainer', finished=True, weight_version='V2')
+    monkeypatch.setattr(torch, 'empty', lambda shape, dtype=None, device=None: torch.zeros(shape, dtype=dtype))
+    res_skip = agent.update_weights_from_distributed(skipped_only)
+    assert isinstance(res_skip, WeightUpdateRejected) and res_skip[0] is False
+    assert extra['weight_version'] == 'V1'
+    assert not agent.can_reuse_weight_version('V2')
+
+
+def test_aborted_engram_invalidated_layers_preserved_across_level2_rebuild(monkeypatch):
+    monkeypatch.setenv('LMDEPLOY_V41_ENGRAM_FROZEN', '0')
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_RELOAD_ON_WAKEUP', '0')
+    agent = _agent()
+    old, rebuilt = _model(), _model()
+    old._online_engram_invalidated_layers = {0}
+    rebuilt._online_engram_invalidated_layers = set()
+    old.register_parameter('placeholder', torch.nn.Parameter(torch.empty(0, device='meta')))
+    eng = _engram()
+    eng.load_online_embed_tensor('weight', torch.full((8, 64), 57, dtype=torch.uint8))
+    eng.load_online_embed_tensor('scale', torch.full((8, 2), 126, dtype=torch.uint8))
+    eng.store._weight_populated = False
+    eng.store._scale_populated = False
+    eng.on_sleep(2)
+    old.layers = [SimpleNamespace(layer_id=0, engram=eng)]
+    rebuilt.layers = [SimpleNamespace(layer_id=0, engram=_engram())]
+    agent.patched_model = SimpleNamespace(get_model=lambda: old)
+    agent.build_model = lambda: setattr(agent, 'patched_model', rebuilt)
+
+    agent.wakeup(['weights'])
+    assert rebuilt._online_engram_invalidated_layers == {0}
+    assert rebuilt.layers[0].engram.store is eng.store
+
+
+def test_failed_offloaded_weight_restore_keeps_kv_wakeup_blocked(monkeypatch):
+    from lmdeploy.pytorch.engine.engine import Engine
+
+    agent = _agent()
+    agent.state = agent_module.SleepWakeupState()
+    agent.shutdown_kv_connector = agent._close_pd_runtime = agent.reset_runtime_state = Mock()
+    agent.warmup = Mock()
+    agent.build_cache_engine = Mock()
+
+    def move(device, **kwargs):
+        if device != 'cpu':
+            raise RuntimeError('restore failed')
+
+    model = SimpleNamespace(
+        to=move,
+        parameters=lambda: iter([torch.empty(1)]),
+        load_weights=Mock(),
+        begin_weight_update=Mock(),
+        commit_weight_update=Mock(),
+        abort_weight_update=Mock(),
+    )
+    agent.patched_model = SimpleNamespace(get_model=lambda: model)
+    monkeypatch.setattr(agent_module, 'process_weights_after_loading', Mock())
+    monkeypatch.setattr(torch.cuda, 'synchronize', Mock())
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
+
+    asyncio.run(agent.sleep(level=1))
+    agent.update_params(_params(agent, [('weight', torch.ones(1))], True))
+    assert agent._pending_offloaded_restore
+
+    engine = Engine.__new__(Engine)
+    engine.executor = SimpleNamespace(
+        wakeup=agent.wakeup,
+        model_agent=agent,
+        get_weight_update_state=agent.get_weight_update_state,
+    )
+    engine._sleeping_tags = {'weights', 'kv_cache'}
+    engine._live_update_blocked = None
+    engine._engine_loop = None
+    engine.scheduler = None
+    engine._refresh_hot_swa_capacity = Mock()
+    engine._unblock_new_inputs = Mock()
+    engine.req_manager = SimpleNamespace(unblock_request_types=Mock())
+
+    engine.complete_weights_update()
+    assert engine._sleeping_tags == {'kv_cache'}
+    with pytest.raises(RuntimeError, match='restore failed'):
+        engine._wakeup(['kv_cache'])
+    assert agent.has_dirty_weight_update()
+    assert engine._sleeping_tags == {'weights', 'kv_cache'}
+
+    with pytest.raises(RuntimeError, match='dirty weight update'):
+        engine._wakeup(['kv_cache'])
+    engine._unblock_new_inputs.assert_not_called()
+    assert 'kv_cache' in engine._sleeping_tags

@@ -3130,7 +3130,10 @@ class BaseModelAgent:
     ):
         """Load one externally supplied bucket into the target and draft
         models."""
-        self._begin_rl_store_weight_update()
+        if weights:
+            self._begin_rl_store_weight_update()
+        else:
+            self._check_rl_store_weights_update()
         model = self.patched_model.get_model() if self.patched_model is not None else None
         spec_model = self.spec_agent.get_model()
         try:
@@ -3514,6 +3517,7 @@ class BaseModelAgent:
         local_error: str | None = None,
         from_ipc: bool = False,
         from_update_params: bool = False,
+        require_writes: bool = False,
     ):
         """Commit one round after local finalization, rank agreement and graph
         refresh."""
@@ -3559,9 +3563,14 @@ class BaseModelAgent:
                 if error is not None:
                     prefix = 'RL Store weight' if versioned else 'Weight'
                     raise RuntimeError(f'{prefix} update failed on {error}')
-            empty_round = (from_update_params and local_error is None
-                           and not any(self._touched_models())
-                           and not any(getattr(self, '_voted_touched', ()))
+            no_writes = (local_error is None
+                         and not any(self._touched_models())
+                         and not any(getattr(self, '_voted_touched', ())))
+            if versioned and require_writes and no_writes:
+                msg = ('Checkpoint-engine refresh wrote no weights'
+                       if from_ipc else 'Cannot commit a Store refresh without distributed weights')
+                raise ValueError(msg)
+            empty_round = (from_update_params and no_writes
                            and not self._has_started_or_buffered_update())
             if empty_round:
                 patched = getattr(self, 'patched_model', None)
@@ -3834,7 +3843,10 @@ class BaseModelAgent:
                 if defer_finalize:
                     try:
                         self._finalize_updated_weights(
-                            request.weight_version, local_error=local_error, from_ipc=True
+                            request.weight_version,
+                            local_error=local_error,
+                            from_ipc=True,
+                            require_writes=True,
                         )
                     except Exception:
                         if local_exc is not None and not versioned:
@@ -4114,7 +4126,7 @@ class BaseModelAgent:
                     if reject_reason is not None:
                         raise RuntimeError(reject_reason)
                     if (request.finished and not request.names and self._rl_store_versioning_enabled()
-                            and getattr(self, '_pending_weight_group', None) != request.group_name):
+                            and not any(self._touched_models()) and not any(getattr(self, '_voted_touched', ()))):
                         raise ValueError('Cannot commit a Store refresh without distributed weights')
                     generation = getattr(self, '_model_update_group_gen', {}).get(request.group_name, 0)
                     self._bind_weight_source('distributed', request.group_name, (generation, id(pg)))
@@ -4129,7 +4141,11 @@ class BaseModelAgent:
                 except Exception as exc:
                     error = f'{type(exc).__name__}: {exc}'
                 if request.finished:
-                    self._finalize_updated_weights(weight_version=request.weight_version, local_error=error)
+                    self._finalize_updated_weights(
+                        weight_version=request.weight_version,
+                        local_error=error,
+                        require_writes=True,
+                    )
                 else:
                     self._vote_intermediate_bucket(error, abort_on_error=False)
                 torch.cuda.empty_cache()
@@ -4260,6 +4276,7 @@ class BaseModelAgent:
     def _rebuild_models_after_level2_sleep(self):
         """Rebuild models, cache bindings, and graph runners in that order."""
         previous = self.patched_model.get_model()
+        prev_invalidated = set(getattr(previous, '_online_engram_invalidated_layers', ()))
         retained = getattr(previous, 'retained_cpu_engram', None)
         stores = retained() if callable(retained) else {}
         self._engram_mutated_online = any(store._mutated_online for store in stores.values())
@@ -4282,6 +4299,8 @@ class BaseModelAgent:
             rebuilt_model = (
                 self.patched_model.get_model() if hasattr(self.patched_model, 'get_model') else self.patched_model
             )
+            if prev_invalidated and hasattr(rebuilt_model, '_online_engram_invalidated_layers'):
+                rebuilt_model._online_engram_invalidated_layers.update(prev_invalidated)
             engram_ready = bool(stores) and rebuilt_model.restore_cpu_engram(stores)
             load_ext = getattr(rebuilt_model, 'load_external_weights', None)
             if load_ext is not None and not engram_ready and _should_reload_engram_on_wakeup():
@@ -4385,9 +4404,10 @@ class BaseModelAgent:
         if 'kv_cache' in tags:
             if not pending_repack and getattr(self, '_rl_store_needs_commit', False):
                 raise RuntimeError('RL Store KV wakeup requires a successful full weight commit')
+            if self.has_dirty_weight_update():
+                raise RuntimeError('Cannot resume inference with an unfinished or dirty weight update.')
             if (
-                self.has_dirty_weight_update()
-                or getattr(self, '_active_weight_tx_source', None) is not None
+                getattr(self, '_active_weight_tx_source', None) is not None
                 or (not need_weight_restore and getattr(self, '_bundled_update_pending', False))
             ):
                 raise RuntimeError('KV wakeup requires a committed target/draft weight update.')
@@ -4416,8 +4436,9 @@ class BaseModelAgent:
         if 'kv_cache' in tags:
             if getattr(self, '_rl_store_needs_commit', False):
                 raise RuntimeError('RL Store KV wakeup requires a successful full weight commit')
+            if self.has_dirty_weight_update():
+                raise RuntimeError('Cannot resume inference with an unfinished or dirty weight update.')
             if (getattr(self, '_bundled_update_pending', False)
-                    or self.has_dirty_weight_update()
                     or getattr(self, '_active_weight_tx_source', None) is not None):
                 raise RuntimeError('KV wakeup requires a committed target/draft weight update.')
             mega_moe = getattr(self.patched_model.get_model(), 'mega_moe', None)
@@ -4430,8 +4451,9 @@ class BaseModelAgent:
             self.build_cache_engine()
             self.warmup()
             self.state.is_sleeping = False
-            # wake up signal
             if self.dist_config.dp > 1:
+                # Empty init parks the forward task without a sleep() call to clear its acknowledgement.
+                self.state.to_sleep.clear()
                 self.state.to_wakeup.set()
             hot = getattr(getattr(self, 'state_cache_engine', None), 'hot_swa', None)
             return hot.pool_slots if hot is not None else 0

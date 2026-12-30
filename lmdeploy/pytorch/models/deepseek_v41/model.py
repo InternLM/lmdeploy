@@ -6609,6 +6609,8 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             engram.store = store
             if store.is_loaded:
                 self._loaded_external_keys.update(V41Engram.embed_tensor_names(lid))
+            elif store._mutated_online and not store._weight_populated and not store._scale_populated:
+                self._online_engram_invalidated_layers.add(lid)
         return all(layer.engram is None or layer.engram.store.is_loaded for layer in self.layers)
 
     def load_external_weights(

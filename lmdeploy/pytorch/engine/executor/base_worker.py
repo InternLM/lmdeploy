@@ -3,6 +3,8 @@ import asyncio
 import gc
 from typing import Any
 
+import torch
+
 from lmdeploy.pytorch.backends.selector import get_backend
 from lmdeploy.pytorch.config import BackendConfig, CacheConfig, DistConfig, MiscConfig, ModelConfig, SpecDecodeConfig
 from lmdeploy.pytorch.devices import DeviceContext
@@ -67,11 +69,25 @@ class WorkerWrapperBase:
             init_process_group(rank, self.world_size)
 
         backend = get_backend(self.device_type)
+        ep_device = None
+        if self.device_type == 'cuda' and self.dist_config.ep > 1:
+            from lmdeploy.pytorch.backends.cuda.comm.policy import requires_ep_device_binding
+
+            if requires_ep_device_binding(
+                self.dist_config,
+                self.backend_config.moe_backend,
+                model_config=getattr(self, 'model_config', None),
+            ):
+                # MegaMoE calls an EP barrier without a device before DeepEP
+                # exchanges tensors. Ray's local CUDA index can differ from rank.
+                ep_device = torch.device('cuda', torch.cuda.current_device())
+                logger.info('Binding the MegaMoE EP group for rank %d to %s.', rank, ep_device)
         self.dist_ctx = DistContext.build(
             rank=self.rank,
             dist_config=self.dist_config,
             ccl_backend=backend.ccl_backend(),
             communicator_builder=backend.build_communicator,
+            ep_device=ep_device,
         )
 
     def pack_output(self, output: dict):

@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from functools import cache, lru_cache
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.distributed as dist
@@ -22,6 +22,9 @@ from lmdeploy.utils import get_logger
 from ..base import ImplT
 from ..default import DefaultOpsBackend
 
+if TYPE_CHECKING:
+    from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta
+
 logger = get_logger('lmdeploy')
 
 
@@ -31,10 +34,10 @@ def _get_cpu_attention_metadata(cu_seqlens_q: torch.Tensor, kv_seqlens: torch.Te
     return cu_seqlens_q_cpu, kv_seqlens_cpu
 
 
-def _is_sparse_attention(model_config: ModelConfig) -> bool:
-    """Whether all model attention layers use the NSA/DSA sparse path."""
-    return (getattr(model_config, 'uses_device_sparse_mla', False)
-            or getattr(model_config, 'mla_index_topk', None) is not None)
+def _is_sparse_attention(config: 'ModelConfig | CudaGraphMeta') -> bool:
+    """Whether the model or graph runs device-only sparse attention."""
+    return (getattr(config, 'uses_device_sparse_mla', False)
+            or getattr(config, 'mla_index_topk', None) is not None)
 
 
 def _get_device_kv_start_indices(
@@ -44,9 +47,20 @@ def _get_device_kv_start_indices(
     block_offsets: torch.Tensor,
     block_size: int,
     num_tokens: int,
+    max_q_seqlen: int | None = None,
 ) -> torch.Tensor:
     """Map flattened query tokens to paged-cache slots on device."""
     num_reqs = q_seqlens.numel()
+    if max_q_seqlen is not None and num_tokens == num_reqs * max_q_seqlen:
+        # Uniform decode windows need no per-token request IDs.
+        if max_q_seqlen == 1:
+            positions = kv_seqlens[:, None] - 1
+        else:
+            offsets = torch.arange(-max_q_seqlen, 0, dtype=torch.int32, device=kv_seqlens.device)
+            positions = kv_seqlens[:, None] + offsets
+        blocks = block_offsets.gather(1, (positions // block_size).long())
+        return torch.add(positions.remainder(block_size), blocks, alpha=block_size).flatten()
+
     request_ids = torch.repeat_interleave(
         torch.arange(num_reqs, device=q_seqlens.device),
         q_seqlens,
@@ -389,7 +403,8 @@ class AscendOpsBackend(DefaultOpsBackend):
             (1, 0),
         )
         is_sparse_attention = _is_sparse_attention(step_context.model_config)
-        if is_sparse_attention:
+        is_graph = cls.enable_graph and global_is_decoding and step_context.is_decoding
+        if is_sparse_attention or is_graph:
             cu_seqlens_q_cpu, kv_seqlens_cpu = None, None
         else:
             cu_seqlens_q_cpu, kv_seqlens_cpu = _get_cpu_attention_metadata(cu_seqlens_q, kv_seqlens)
@@ -485,7 +500,6 @@ class AscendOpsBackend(DefaultOpsBackend):
             if ep_size <= 1:
                 return 0, 0, 0
             # get padded_tokens_current_rank
-            is_graph = cls.enable_graph and global_is_decoding and (is_decoding or is_multi_token_decoding)
             if is_graph:
                 from lmdeploy.pytorch.backends.ascend.graph_runner import capture_batch_size
 
@@ -535,7 +549,6 @@ class AscendOpsBackend(DefaultOpsBackend):
             if ep_size <= 1:
                 return AscendMoECommType.ALLGATHER
             mc2_token_capacity = init_mc2_token_capacity(tp_size)
-            is_graph = cls.enable_graph and global_is_decoding and (is_decoding or is_multi_token_decoding)
             if is_graph:
                 max_tokens_across_dp = math.ceil(max_tokens_across_dp / tp_size) * tp_size
             return _select_ep_dispatch(max_tokens_across_dp, mc2_token_capacity, dp_size * tp_size, global_is_decoding)
@@ -570,7 +583,8 @@ class AscendOpsBackend(DefaultOpsBackend):
 
         max_q_seqlen = step_context.max_q_seqlen
         max_kv_seq_len = step_context.max_kv_seqlen
-        if is_sparse_attention:
+        if is_sparse_attention or (is_graph and is_multi_token_decoding):
+            # Build all verification slots on device without reading per-request lengths.
             kv_start_indices = _get_device_kv_start_indices(
                 step_context.q_seqlens,
                 step_context.kv_seqlens,
@@ -578,8 +592,9 @@ class AscendOpsBackend(DefaultOpsBackend):
                 step_context.block_offsets,
                 block_size,
                 step_context.input_ids.numel(),
+                max_q_seqlen=max_q_seqlen if step_context.is_decoding else None,
             )
-            attention_mask = []
+            attention_mask = [] if is_sparse_attention else [get_fia_causal_mask()]
         else:
             q_seqlens_list, kv_seqlens_list = get_list_seqlens(
                 is_decoding, is_prefill_no_cache, cu_seqlens_q_cpu, kv_seqlens_cpu
