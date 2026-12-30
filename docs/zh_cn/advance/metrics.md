@@ -217,6 +217,7 @@ scrape_configs:
 - 先选择部署和模型。`DP Instance` 按抓取地址过滤所有面板，分离部署可同时选择两种角色。
   TTFT 和输入吞吐统计输入侧，TPOT 和输出吞吐统计输出侧。Worker E2E 不包含路由和其他 worker 耗时。
 - `Ranking Pool` 只影响排行榜。点击条形图查看单实例历史。榜单排除抓取失败或调度数据超过 45 秒未更新的实例。
+- `KV Cache Usage` 按角色用已使用块总数除以总容量。只要一个健康实例缺少有效的块数或容量，该角色就展示全体健康实例的平均使用率。
 - `Rate Window` 控制速率、均值和分位数的滚动窗口。长度热力图展示每个桶的估计样本数。缺少样本时曲线留空。
   MTP 需要开启投机解码。`Worker Completion RPS` 统计引擎 FINISH 事件速率。
 - `External KV Tokens · Decode` 分别展示外部查询与命中速率。PD 接收的准入与完成可能落在不同窗口，

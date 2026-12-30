@@ -389,17 +389,30 @@ def rankings(d, pid, title, expr, unit, detail):
                 'Click a bar to inspect its history. Lists can overlap in small pools.')
 
 
+def kv_usage():
+    """Weight a role only when every healthy worker has a valid used/capacity
+    pair."""
+    workers = healthy(selector(KV), ALL)
+    used = selector('kv_cache_blocks', ALL, 'kind="used"')
+    capacity = selector('kv_cache_blocks', ALL, 'kind="capacity"')
+    match = f'on ({GROUP_KEYS})'
+    valid = f'({used} >= 0) <= {match} ({capacity} > 0)'
+    missing = f'({workers}) unless {match} ({valid})'
+
+    def total(metric):
+        return aggregate(f'{metric} and {match} ({workers})', 'pd_role')
+
+    weighted = ratio(total(used), total(capacity))
+    average = aggregate(workers, 'pd_role', 'avg')
+    return f'({weighted} unless on (pd_role) ({missing})) or {average}'
+
+
 def cache(d):
     """Show historical cache use and token reuse on input workers."""
     d.row(20, '03   KV Cache')
-    def blocks(kind):
-        return aggregate(healthy(selector('kv_cache_blocks', ALL, f'kind="{kind}"'), ALL), 'pd_role')
-
-    average = aggregate(healthy(selector(KV), ALL), 'pd_role', 'avg')
-    usage = ratio(blocks('used'), blocks('capacity')) + ' or ' + average
-    d.panel(21, 'KV Cache Usage', [(ROLE, usage)], PERCENT,
-            desc='Capacity-weighted utilization by role, or a worker mean when block counts are unavailable. '
-            'By default PyTorch counts blocks referenced by active requests.')
+    d.panel(21, 'KV Cache Usage', [(ROLE, kv_usage())], PERCENT,
+            desc='Total used divided by total capacity across healthy workers in each role. '
+            'If any worker lacks valid block counts, the entire role uses mean worker utilization.')
     overall = ratio(observed_delta('request_cached_tokens_sum', INPUT),
                     observed_delta('request_prompt_tokens_sum', INPUT))
 

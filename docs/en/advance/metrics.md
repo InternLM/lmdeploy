@@ -238,6 +238,8 @@ scrape_configs:
   Worker E2E excludes routing and time on other workers. **Worker Completion RPS** counts engine FINISH events.
 - **Ranking Pool** narrows the top and bottom lists. Click a bar to open the selected instance's history.
   Unreachable targets and scheduler snapshots older than 45 seconds are excluded from rankings.
+- **KV Cache Usage** uses total used blocks divided by total capacity for each role. During upgrades, if any
+  healthy worker lacks a valid pair of block counts, the role shows mean utilization across all healthy workers.
 - **Rate Window** controls rolling rates, means and percentiles. The length heatmaps show estimated counts
   per bucket. Missing samples leave gaps. MTP needs speculative decoding.
 - **External KV Tokens · Decode** separates queries and matches. PD admission and completion can occur in

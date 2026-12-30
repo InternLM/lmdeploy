@@ -65,6 +65,34 @@ def test_worker_boundaries_across_a_rolling_upgrade(tmp_path):
                               (panel_expr(25, 1), 256 / 55)])
 
 
+@pytest.mark.skipif(not PROMTOOL, reason='promtool is optional')
+@pytest.mark.parametrize('used, capacity, status, expected', [
+    (180, 200, 'up', 190 / 300),
+    (None, None, 'up', .5),
+    (None, 100, 'up', .5),
+    (90, None, 'up', .5),
+    (90, 0, 'up', .5),
+    (90, 180, 'mismatched', .5),
+    (None, None, 'down', .1),
+    (None, None, 'stale', .1),
+])
+def test_kv_uses_all_healthy_workers_during_upgrade(tmp_path, used, capacity, status, expected):
+    inputs = []
+    for worker, (blocks, size) in enumerate([(10, 100), (used, capacity)]):
+        inputs += [
+            series('up', '0x12' if worker and status == 'down' else '1x12', worker=worker),
+            series('scheduler_last_update_timestamp_seconds', '5x12' if worker and status == 'stale' else '0+5x12',
+                   worker=worker),
+            series('gpu_cache_usage_perc', '0.9x12' if worker else '0.1x12', worker=worker),
+        ]
+        if blocks is not None:
+            inputs.append(series('kv_cache_blocks', f'{blocks}x12', worker=worker, kind='used'))
+        if size is not None:
+            engine = '1' if worker and status == 'mismatched' else '0'
+            inputs.append(series('kv_cache_blocks', f'{size}x12', worker=worker, kind='capacity', engine=engine))
+    replay(tmp_path, inputs, [(f'sum({panel_expr(21)})', expected)])
+
+
 def test_provisioned_dashboard():
     module = runpy.run_path(str(GRAFANA / 'generate_dashboard.py'))
     assert module['build']().data == BOARD
