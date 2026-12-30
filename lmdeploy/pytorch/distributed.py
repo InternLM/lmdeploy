@@ -270,7 +270,11 @@ class DistContext:
     communicator_builder: Callable = None
 
     @classmethod
-    def _build_ep_group(cls, context: 'DistContext', timeout: timedelta, ccl_backend: str = 'nccl'):
+    def _build_ep_group(cls,
+                        context: 'DistContext',
+                        timeout: timedelta,
+                        ccl_backend: str = 'nccl',
+                        device_id: torch.device | None = None):
         """Build ep group."""
         dist_config = context.dist_config
         ep = dist_config.ep
@@ -282,9 +286,11 @@ class DistContext:
         ep_group_id = context.rank // ep
         ranks = range(world_size)
         ep_gpu_groups = []
+        # Keep the original signature for older torch versions and other backends.
+        group_kwargs = {'device_id': device_id} if device_id is not None else {}
         for start in range(0, world_size, ep):
             ep_ranks = ranks[start:start + ep]
-            group = dist.new_group(ranks=ep_ranks, timeout=timeout, backend=ccl_backend)
+            group = dist.new_group(ranks=ep_ranks, timeout=timeout, backend=ccl_backend, **group_kwargs)
             ep_gpu_groups.append(group)
         ep_gpu_group = ep_gpu_groups[ep_group_id]
 
@@ -297,7 +303,8 @@ class DistContext:
               rank: int = 0,
               dist_config: DistConfig = None,
               ccl_backend: str = 'nccl',
-              communicator_builder: Callable = None):
+              communicator_builder: Callable = None,
+              ep_device: torch.device | None = None):
         """Build dist context."""
         timeout = timedelta(days=35600)
         cpu_backend = 'gloo'
@@ -337,7 +344,7 @@ class DistContext:
         _build_communicators(context)
 
         # ep
-        cls._build_ep_group(context, timeout, ccl_backend=ccl_backend)
+        cls._build_ep_group(context, timeout, ccl_backend=ccl_backend, device_id=ep_device)
 
         return context
 

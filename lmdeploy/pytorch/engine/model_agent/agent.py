@@ -3699,8 +3699,9 @@ class BaseModelAgent:
             self.build_cache_engine()
             self.warmup()
             self.state.is_sleeping = False
-            # wake up signal
             if self.dist_config.dp > 1:
+                # Empty init parks the forward task without a sleep() call to clear its acknowledgement.
+                self.state.to_sleep.clear()
                 self.state.to_wakeup.set()
 
     def release(self):
