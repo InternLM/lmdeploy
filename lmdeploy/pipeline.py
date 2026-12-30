@@ -388,6 +388,8 @@ class Pipeline:
 
         async def _sync_resp(req: dict, que: Queue, idx: int, sem: asyncio.Semaphore):
             input_token_len = 0
+            session = req.get('session_id')
+            abort_event = req.get('abort_event')
             try:
                 req = dict(req)
                 stream_response = req.pop('stream_response', True)
@@ -418,6 +420,8 @@ class Pipeline:
                              error_code=error.code.value,
                              error_message=error.message))
             finally:
+                if hasattr(session, 'unbind_abort'):
+                    session.unbind_abort(abort_event)
                 sem.release()
                 if not multiplex:
                     que.put(None)  # sentinel of inner generator
@@ -428,15 +432,39 @@ class Pipeline:
 
         async def _infer():
             sem = self._get_limiter()
+            try:
+                pending = [dict(req) for req in requests]
+            except BaseException:
+                que.put(None)
+                raise
+            # Bind per-request cancellation events on the event loop before
+            # waiting on the batch semaphore so submission is FIFO-ordered
+            # against prior fire-and-forget aborts and subsequent session.abort().
+            for req in pending:
+                session = req.get('session_id')
+                if hasattr(session, 'bind_abort'):
+                    req['abort_event'] = session.bind_abort()
             tasks = []
-            for idx, req in enumerate(requests):
-                await sem.acquire()
-                dst = que if multiplex else Queue()
-                if not multiplex:
-                    que.put(iter(dst.get, None))
-                # create a task to send the responses
-                task = asyncio.create_task(_sync_resp(req, dst, idx, sem))
-                tasks.append(task)
+            dispatched = 0
+            try:
+                for idx, req in enumerate(pending):
+                    await sem.acquire()
+                    try:
+                        dst = que if multiplex else Queue()
+                        if not multiplex:
+                            que.put(iter(dst.get, None))
+                        # create a task to send the responses
+                        task = asyncio.create_task(_sync_resp(req, dst, idx, sem))
+                    except BaseException:
+                        sem.release()
+                        raise
+                    tasks.append(task)
+                    dispatched = idx + 1
+            finally:
+                for undispatched in pending[dispatched:]:
+                    session = undispatched.get('session_id')
+                    if hasattr(session, 'unbind_abort'):
+                        session.unbind_abort(undispatched.get('abort_event'))
             if not multiplex:  # sentinel of outer generator
                 que.put(None)
             await asyncio.gather(*tasks)

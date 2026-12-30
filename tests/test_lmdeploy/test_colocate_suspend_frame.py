@@ -1486,7 +1486,12 @@ def test_sdk_session_reuse_after_abort_and_suspended_abort_conflict():
         ae.request_logger = SimpleNamespace(log_prompt=lambda *a, **kw: None,
                                             log_inputs=lambda *a, **kw: None,
                                             log_response=lambda *a, **kw: None)
-        ae._determine_gen_config = lambda input_ids, gen_config=None: gen_config or GenerationConfig(max_new_tokens=4)
+        def _determine_gen_config(input_ids, gen_config=None):
+            if gen_config.max_new_tokens is None:
+                gen_config.max_new_tokens = 16
+            return gen_config
+
+        ae._determine_gen_config = _determine_gen_config or GenerationConfig(max_new_tokens=4)
         ae.prompt_processor = SimpleNamespace(get_prompt_input=AsyncMock(return_value={'input_ids': [10]}))
 
         session = mgr.get(101)
@@ -1595,7 +1600,12 @@ def test_suspended_input_scoring_replays_after_wakeup():
         ae.request_logger = SimpleNamespace(log_prompt=lambda *a, **kw: None,
                                             log_inputs=lambda *a, **kw: None,
                                             log_response=lambda *a, **kw: None)
-        ae._determine_gen_config = lambda input_ids, gen_config=None: gen_config
+        def _determine_gen_config(input_ids, gen_config=None):
+            if gen_config.max_new_tokens is None:
+                gen_config.max_new_tokens = 16
+            return gen_config
+
+        ae._determine_gen_config = _determine_gen_config
         ae.engine = SimpleNamespace(
             sleep=AsyncMock(),
             wakeup=Mock(),
@@ -1690,3 +1700,394 @@ def test_chat_runner_bind_disconnect_noop_on_opaque_session_without_raw_request(
         assert result.text == 'ok' and result.finish_reason == 'stop'
 
     asyncio.run(run())
+
+
+def test_concurrency_limit_full_middleware_stack_allows_suspend_wakeup_and_lifecycle(monkeypatch, tmp_path):
+    from lmdeploy.messages import PytorchEngineConfig
+    from lmdeploy.serve.managers.session_manager import SessionManager
+    from lmdeploy.serve.openai import api_server
+
+    async def run():
+        handle_pool = [_Handle() for _ in range(4)]
+        handle_iter = iter(handle_pool)
+        mgr = SessionManager()
+        mgr.build_request_handle_pool(SimpleNamespace(create_instance=lambda: next(handle_iter)), 4)
+
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+        stream_started = asyncio.Event()
+        release_stream = asyncio.Event()
+        stream_active_count = 0
+        max_concurrent_in_backend = 0
+        dispatches = []
+
+        @asynccontextmanager
+        async def safe_run(handle, *, session, input_ids, gen_config, stream_output=True, **kwargs):
+            nonlocal stream_active_count, max_concurrent_in_backend
+            dispatches.append((session.session_id, list(input_ids), stream_output))
+            tag = input_ids[0]
+
+            async def gen():
+                nonlocal stream_active_count, max_concurrent_in_backend
+                if tag == 101 and len(input_ids) == 1:
+                    first_started.set()
+                    yield EngineOutput(ResponseType.SUCCESS, [1])
+                    await release_first.wait()
+                    yield EngineOutput(ResponseType.SUSPENDED, [])
+                    return
+                if tag == 202:
+                    stream_active_count += 1
+                    max_concurrent_in_backend = max(max_concurrent_in_backend, stream_active_count)
+                    try:
+                        yield EngineOutput(ResponseType.SUCCESS, [7])
+                        stream_started.set()
+                        await release_stream.wait()
+                        yield EngineOutput(ResponseType.FINISH, [8])
+                    finally:
+                        stream_active_count -= 1
+                    return
+                yield EngineOutput(ResponseType.FINISH, [2, 3])
+
+            yield gen()
+
+        ae = _make_engine(handle_pool[0], safe_run, policy_version=0)
+        ae.session_mgr = mgr
+        ae.session_len = 64
+        ae.stop_words = []
+        ae.hf_gen_cfg = {}
+        ae.model_name = 'demo'
+        ae.backend = 'pytorch'
+        ae.backend_config = PytorchEngineConfig(session_len=64, max_batch_size=4)
+        ae.speculative_config = None
+        ae.chat_template = SimpleNamespace()
+        ae.tokenizer.model = SimpleNamespace(model='fake-tokenizer')
+        ae.request_logger = SimpleNamespace(log_prompt=lambda *a, **kw: None,
+                                            log_inputs=lambda *a, **kw: None,
+                                            log_response=lambda *a, **kw: None)
+        def _determine_gen_config(input_ids, gen_config=None):
+            if gen_config.max_new_tokens is None:
+                gen_config.max_new_tokens = 16
+            return gen_config
+
+        ae._determine_gen_config = _determine_gen_config
+
+        async def get_prompt_input(**kw):
+            text = kw['prompt'][0]['content']
+            code = {'first': 101, 'second': 102, 'third': 103, 'stream': 202}[text]
+            return {'input_ids': [code], 'prompt': text}
+
+        ae.prompt_processor = SimpleNamespace(get_prompt_input=get_prompt_input)
+
+        async def engine_sleep(level=1, mode='cancel', weight_version=None):
+            release_first.set()
+
+        ae.engine = SimpleNamespace(
+            sleep=AsyncMock(side_effect=engine_sleep),
+            wakeup=Mock(),
+            get_sleep_error=AsyncMock(return_value=None),
+            discard_routed_experts_keys=AsyncMock(),
+        )
+        ae.stop_all_session = AsyncMock()
+        ae.get_health_status = AsyncMock(return_value={'status': 'healthy', 'alive': True})
+        ae.get_schedule_metrics = Mock()
+        ae.close = Mock()
+
+        captured = {}
+        monkeypatch.setattr(api_server, 'get_task', Mock(return_value=('llm', Mock(return_value=ae))))
+        monkeypatch.setattr(api_server, 'create_lifespan_handler', lambda *a, **kw: None)
+        monkeypatch.setattr(api_server, 'APIServer', lambda config, draining: SimpleNamespace(
+            started=True, run=lambda: captured.setdefault('app', config.app)))
+
+        def fake_set_parsers(context, *args, **kw):
+            context.response_parser_cls = _Parser
+            context.health_monitor = SimpleNamespace(
+                snapshot=lambda: {'status': 'healthy', 'alive': True},
+                refresh_snapshot=AsyncMock(return_value={'status': 'healthy', 'alive': True}),
+            )
+
+        monkeypatch.setattr(api_server, 'set_parsers', fake_set_parsers)
+
+        api_server.serve(
+            str(tmp_path),
+            backend='pytorch',
+            backend_config=ae.backend_config,
+            generation_config='lmdeploy',
+            max_concurrent_requests=2,
+            api_keys=['secret'],
+            allow_origins=['*'],
+        )
+        app = captured['app']
+        headers = {'Authorization': 'Bearer secret'}
+
+        # 1) Full middleware stack: 2 suspended non-streaming requests fill both HTTP slots;
+        #    unauth 401, OPTIONS, /health, /is_sleeping, and two-stage /wakeup must NOT deadlock.
+        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+            req1 = asyncio.create_task(client.post(
+                '/v1/chat/completions',
+                headers=headers,
+                json={'model': 'demo', 'messages': [{'role': 'user', 'content': 'first'}], 'stream': False},
+            ))
+            await asyncio.wait_for(first_started.wait(), timeout=2)
+
+            sleep_resp = await asyncio.wait_for(
+                client.post('/sleep', headers=headers, params={'level': 2, 'mode': 'suspend'}, json={}),
+                timeout=2,
+            )
+            assert sleep_resp.status_code == 200
+
+            req2 = asyncio.create_task(client.post(
+                '/v1/chat/completions',
+                headers=headers,
+                json={'model': 'demo', 'messages': [{'role': 'user', 'content': 'second'}], 'stream': False},
+            ))
+            await asyncio.sleep(0.05)
+            assert not req1.done() and not req2.done()
+
+            # A 3rd inference request waits on the inference semaphore while both slots are held.
+            req3 = asyncio.create_task(client.post(
+                '/v1/chat/completions',
+                headers=headers,
+                json={'model': 'demo', 'messages': [{'role': 'user', 'content': 'third'}], 'stream': False},
+            ))
+            await asyncio.sleep(0.05)
+            assert not req3.done()
+
+            # Auth / CORS / health / sleep status / two-stage wakeup all complete immediately.
+            unauth = await asyncio.wait_for(
+                client.post('/v1/chat/completions', json={'model': 'demo', 'messages': []}),
+                timeout=2,
+            )
+            assert unauth.status_code == 401
+
+            preflight = await asyncio.wait_for(
+                client.options(
+                    '/v1/chat/completions',
+                    headers={'Origin': 'https://client.example', 'Access-Control-Request-Method': 'POST'},
+                ),
+                timeout=2,
+            )
+            assert preflight.status_code == 200
+
+            health = await asyncio.wait_for(client.get('/health'), timeout=2)
+            assert health.status_code == 200
+
+            sleeping = await asyncio.wait_for(client.get('/is_sleeping', headers=headers), timeout=2)
+            assert sleeping.status_code == 200 and sleeping.json()['is_sleeping'] is True
+
+            wake_w = await asyncio.wait_for(
+                client.post('/wakeup', headers=headers, params={'tags': ['weights']}, json={}),
+                timeout=2,
+            )
+            assert wake_w.status_code == 200
+            # Suspended requests still hold both HTTP slots until kv_cache wakes up.
+            assert not req1.done() and not req2.done()
+
+            wake_kv = await asyncio.wait_for(
+                client.post('/wakeup', headers=headers, params={'tags': ['kv_cache'], 'policy_version': 1}, json={}),
+                timeout=2,
+            )
+            assert wake_kv.status_code == 200
+
+            r1, r2, r3 = await asyncio.wait_for(asyncio.gather(req1, req2, req3), timeout=3)
+            assert r1.status_code == 200
+            assert r2.status_code == 200
+            assert r3.status_code == 200
+            assert r1.json()['choices'][0]['message']['content'] == '123'
+            assert r2.json()['choices'][0]['message']['content'] == '23'
+            assert r3.json()['choices'][0]['message']['content'] == '23'
+
+        # 2) Pure ASGI streaming concurrency: stream=True holds its slot until body completes
+        #    while /health still bypasses the semaphore.
+        captured_stream = {}
+        monkeypatch.setattr(api_server, 'APIServer', lambda config, draining: SimpleNamespace(
+            started=True, run=lambda: captured_stream.setdefault('app', config.app)))
+        api_server.serve(
+            str(tmp_path),
+            backend='pytorch',
+            backend_config=ae.backend_config,
+            generation_config='lmdeploy',
+            max_concurrent_requests=1,
+        )
+        stream_app = captured_stream['app']
+
+        async with AsyncClient(transport=ASGITransport(app=stream_app), base_url='http://test') as client:
+            async def consume_stream():
+                chunks = []
+                async with client.stream(
+                    'POST',
+                    '/v1/chat/completions',
+                    json={'model': 'demo', 'messages': [{'role': 'user', 'content': 'stream'}], 'stream': True},
+                ) as resp:
+                    assert resp.status_code == 200
+                    async for line in resp.aiter_lines():
+                        if line:
+                            chunks.append(line)
+                return chunks
+
+            s_task = asyncio.create_task(consume_stream())
+            await asyncio.wait_for(stream_started.wait(), timeout=2)
+
+            # Second inference request is held behind the streaming request's semaphore slot.
+            queued_req = asyncio.create_task(client.post(
+                '/v1/chat/completions',
+                json={'model': 'demo', 'messages': [{'role': 'user', 'content': 'third'}], 'stream': False},
+            ))
+            await asyncio.sleep(0.05)
+            assert not queued_req.done()
+
+            # Lifecycle endpoint still responds immediately.
+            assert (await asyncio.wait_for(client.get('/health'), timeout=2)).status_code == 200
+
+            release_stream.set()
+            s_chunks, q_resp = await asyncio.wait_for(asyncio.gather(s_task, queued_req), timeout=3)
+            assert any('[DONE]' in line for line in s_chunks)
+            assert q_resp.status_code == 200
+            assert max_concurrent_in_backend == 1
+
+    asyncio.run(run())
+
+
+def test_pipeline_queued_session_abort_and_reuse_regression():
+    import threading
+
+    from lmdeploy.messages import PytorchEngineConfig
+    from lmdeploy.pipeline import Pipeline, _EventLoopThread
+    from lmdeploy.serve.managers.session_manager import SessionManager
+
+    loop_thread = _EventLoopThread(daemon=True)
+    try:
+        handle = _Handle()
+        mgr = SessionManager()
+        mgr.attach_event_loop(loop_thread.loop)
+        mgr.build_request_handle_pool(SimpleNamespace(create_instance=lambda: handle), 2)
+
+        backend_calls = []
+        hold_started = threading.Event()
+        release_hold_box = {}
+
+        @asynccontextmanager
+        async def safe_run(h, *, session, input_ids, gen_config, **kwargs):
+            backend_calls.append((session.session_id, list(input_ids)))
+
+            async def gen():
+                if input_ids == [1]:
+                    ev = asyncio.Event()
+                    release_hold_box['ev'] = ev
+                    yield EngineOutput(ResponseType.SUCCESS, [11])
+                    hold_started.set()
+                    while not ev.is_set() and not session.abort_event.is_set():
+                        await asyncio.sleep(0.005)
+                    if session.abort_event.is_set():
+                        yield EngineOutput(ResponseType.CANCEL, [])
+                    else:
+                        yield EngineOutput(ResponseType.FINISH, [12])
+                else:
+                    yield EngineOutput(ResponseType.FINISH, [21])
+
+            yield gen()
+
+        ae = _make_engine(handle, safe_run, policy_version=0)
+        ae.session_mgr = mgr
+        ae.session_len = 64
+        ae.stop_words = []
+        ae.hf_gen_cfg = {}
+        ae.backend_config = PytorchEngineConfig(session_len=64, max_batch_size=1)
+        ae.request_logger = SimpleNamespace(log_prompt=lambda *a, **kw: None,
+                                            log_inputs=lambda *a, **kw: None,
+                                            log_response=lambda *a, **kw: None)
+        def _determine_gen_config(input_ids, gen_config=None):
+            if gen_config.max_new_tokens is None:
+                gen_config.max_new_tokens = 16
+            return gen_config
+
+        ae._determine_gen_config = _determine_gen_config
+
+        async def get_prompt_input(**kw):
+            prompt = kw['prompt']
+            content = prompt[-1]['content'] if isinstance(prompt, list) else str(prompt)
+            if content == 'bad_prompt':
+                raise RequestError(ErrorCode.INVALID_REQUEST, 'bad prompt')
+            code = 1 if content == 'hold' else 2
+            return {'input_ids': [code], 'prompt': content}
+
+        ae.prompt_processor = SimpleNamespace(get_prompt_input=get_prompt_input)
+
+        pipe = Pipeline.__new__(Pipeline)
+        pipe.internal_thread = loop_thread
+        pipe.async_engine = ae
+        pipe.session_mgr = mgr
+        pipe.backend_config = ae.backend_config
+        pipe.limiter = None
+
+        # 1) Reviewer repro: max_batch_size=1, [a, b], abort b while queued -> only a hits backend;
+        #    subsequent turn on b succeeds.
+        a, b = pipe.session(), pipe.session()
+        hold_started.clear()
+        gen = pipe.stream_infer(['hold', 'cancel this'], sessions=[a, b])
+        first = next(gen)
+        assert first.index == 0 and first.text == '11'
+        assert hold_started.wait(timeout=2)
+        b.abort()
+        loop_thread.loop.call_soon_threadsafe(release_hold_box['ev'].set)
+        outs = [first] + list(gen)
+        b_outs = [o for o in outs if o.index == 1]
+        assert len(backend_calls) == 1 and backend_calls[0][0] == a.session_id
+        assert b_outs[-1].finish_reason == 'abort'
+
+        reuse_outs = list(pipe.stream_infer('reuse_b', sessions=b))
+        assert reuse_outs[-1].finish_reason in ('stop', 'length')
+        assert ''.join(o.text for o in reuse_outs) == '21'
+        assert len(backend_calls) == 2 and backend_calls[-1][0] == b.session_id
+
+        # 2) 3-session batch [a2, b2, c2]: abort c2 while a2 is running -> only a2 and b2 hit backend.
+        backend_calls.clear()
+        a2, b2, c2 = pipe.session(), pipe.session(), pipe.session()
+        hold_started.clear()
+        gen3 = pipe.stream_infer(['hold', 'mid', 'cancel_c'], sessions=[a2, b2, c2])
+        first3 = next(gen3)
+        assert hold_started.wait(timeout=2)
+        c2.abort()
+        loop_thread.loop.call_soon_threadsafe(release_hold_box['ev'].set)
+        outs3 = [first3] + list(gen3)
+        c2_outs = [o for o in outs3 if o.index == 2]
+        assert [sid for sid, _ in backend_calls] == [a2.session_id, b2.session_id]
+        assert c2_outs[-1].finish_reason == 'abort'
+
+        # 3) pipe.chat(stream_response=True) early break (fire-and-forget async_abort) + immediate Turn 2.
+        backend_calls.clear()
+        s_chat = pipe.session()
+        chat_gen = pipe.chat('fast_turn1', session=s_chat, stream_response=True)
+        for _ in chat_gen:
+            break
+        chat_gen.close()
+        s_chat2 = pipe.chat('turn2_after_break', session=s_chat, stream_response=False)
+        assert s_chat2.response.finish_reason in ('stop', 'length')
+        assert s_chat2.response.text == '21'
+        assert len(backend_calls) == 2
+
+        # 4) Duplicate sessions [dup, dup]: abort during item 0 cancels both; subsequent reuse succeeds.
+        backend_calls.clear()
+        dup = pipe.session()
+        hold_started.clear()
+        gen_dup = pipe.stream_infer(['hold', 'second_dup'], sessions=[dup, dup])
+        first_dup = next(gen_dup)
+        assert hold_started.wait(timeout=2)
+        dup.abort()
+        outs_dup = [first_dup] + list(gen_dup)
+        assert len(backend_calls) == 1
+        assert [o for o in outs_dup if o.index == 0][-1].finish_reason == 'abort'
+        assert [o for o in outs_dup if o.index == 1][-1].finish_reason == 'abort'
+        dup_after = list(pipe.stream_infer('dup_turn2', sessions=dup))
+        assert dup_after[-1].finish_reason in ('stop', 'length')
+
+        # 5) Idle abort and preprocess error do not poison subsequent turn.
+        backend_calls.clear()
+        s_idle = pipe.session()
+        s_idle.abort()
+        err_outs = list(pipe.stream_infer('bad_prompt', sessions=s_idle))
+        assert err_outs[-1].finish_reason == 'error'
+        ok_outs = list(pipe.stream_infer('after_error', sessions=s_idle))
+        assert ok_outs[-1].finish_reason in ('stop', 'length')
+        assert len(backend_calls) == 1
+    finally:
+        loop_thread.close()

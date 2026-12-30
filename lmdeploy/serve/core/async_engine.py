@@ -106,6 +106,7 @@ class PreprocessedRequest:
     trace: RequestTrace | None = None
     # Frontend-owned processor arguments, used only if PD loses its prompt cache.
     recompute_prompt: dict[str, Any] | None = None
+    abort_event: asyncio.Event | None = None
 
 
 # class AsyncEngine(LogitsMixin):
@@ -707,6 +708,7 @@ class AsyncEngine:
             media_io_kwargs: dict[str, Any] | None = None,
             mm_processor_kwargs: dict[str, Any] | None = None,
             image_tokens_expanded: bool = False,
+            abort_event: asyncio.Event | None = None,
             **kwargs) -> PreprocessedRequest:
         """Validate and prepare one request before generation starts.
 
@@ -725,8 +727,11 @@ class AsyncEngine:
         remove_session_on_error = True
 
         def remove_session():
-            if session is not None and remove_session_on_error:
-                self.session_mgr.remove(session)
+            if session is not None:
+                if hasattr(session, 'unbind_abort'):
+                    session.unbind_abort(abort_event)
+                if remove_session_on_error:
+                    self.session_mgr.remove(session)
 
         migration = gen_config.migration_request if gen_config is not None else None
         deferred_media = (migration is not None and migration.handoff is not None
@@ -751,8 +756,11 @@ class AsyncEngine:
                 raise RequestError(
                     ErrorCode.REQUEST_CONFLICT,
                     f'Session {session.session_id} already has an active request.')
-            if hasattr(session, 'reset_abort'):
-                session.reset_abort()
+            if abort_event is None:
+                if hasattr(session, 'bind_abort'):
+                    abort_event = session.bind_abort()
+                else:
+                    abort_event = getattr(session, 'abort_event', None)
 
             chat_template_kwargs = chat_template_kwargs or {}
             effort = reasoning_effort if reasoning_effort is not None else chat_template_kwargs.get('reasoning_effort')
@@ -843,7 +851,8 @@ class AsyncEngine:
                                        input_token_len=input_len,
                                        gen_config=gen_config,
                                        adapter_name=adapter_name,
-                                       recompute_prompt=recompute_prompt)
+                                       recompute_prompt=recompute_prompt,
+                                       abort_event=abort_event)
         except (asyncio.CancelledError, GeneratorExit):
             metrics_processor.increase_total_requests()
             metrics_processor.increase_failed_requests('cancel')
@@ -917,7 +926,8 @@ class AsyncEngine:
                 self.session_mgr.remove(session)
                 session_removed = True
 
-        abort_event = getattr(session, 'abort_event', None)
+        abort_event = (request.abort_event
+                       if request.abort_event is not None else getattr(session, 'abort_event', None))
         input_logprobs_requested = gen_config.logprob_start_len >= 0
         logprob_token_ids = (full_token_ids[gen_config.logprob_start_len + 1:]
                              if input_logprobs_requested else None)
@@ -932,6 +942,8 @@ class AsyncEngine:
         stale = self._if_session_stale(session, input_len)
         if stale is not None:
             metrics_processor.increase_failed_requests('abort')
+            if hasattr(session, 'unbind_abort'):
+                session.unbind_abort(abort_event)
             remove_session_once()
             yield stale
             return
@@ -1252,7 +1264,9 @@ class AsyncEngine:
             r3_delivered = True
         finally:
             session._active_request = False
-            if (abort_event is not None and abort_event.is_set()
+            if hasattr(session, 'unbind_abort'):
+                session.unbind_abort(abort_event)
+            elif (abort_event is not None and abort_event.is_set()
                     and getattr(session, 'abort_event', None) is abort_event):
                 session.abort_event = asyncio.Event()
             multimodal = None

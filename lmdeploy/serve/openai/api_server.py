@@ -18,7 +18,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from lmdeploy._logging import configure_uvicorn_logging
 from lmdeploy.archs import get_task
@@ -189,16 +189,62 @@ async def validation_exception_handler(request: Request,
     return protocol_error_response(request.url.path, error)
 
 
-class ConcurrencyLimitMiddleware(BaseHTTPMiddleware):
+class ConcurrencyLimitMiddleware:
+    """Pure ASGI middleware that bounds concurrent HTTP inference requests
+    while leaving lifecycle, weight-sync, health, metrics, and control routes
+    outside the inference semaphore."""
 
-    def __init__(self, app: FastAPI, max_concurrent_requests: int):
-        super().__init__(app)
-        self.semaphore = asyncio.Semaphore(max_concurrent_requests)
+    DEFAULT_LIMITED_ROUTES = frozenset({
+        ('POST', '/v1/chat/completions'),
+        ('POST', '/v1/completions'),
+        ('POST', '/v1/responses'),
+        ('POST', '/v1/messages'),
+        ('POST', '/v1/decisions'),
+        ('POST', '/v1/systemone'),
+        ('POST', '/generate'),
+        ('POST', '/pooling'),
+        ('POST', '/get_ppl'),
+    })
 
-    async def dispatch(self, request: Request, call_next):
-        async with self.semaphore:
-            response = await call_next(request)
-            return response
+    def __init__(
+        self,
+        app: ASGIApp,
+        max_concurrent_requests: int,
+        limited_routes: frozenset[tuple[str, str]] | None = None,
+    ):
+        self.app = app
+        self.max_concurrent_requests = max_concurrent_requests
+        self.limited_routes = (
+            limited_routes if limited_routes is not None else type(self).DEFAULT_LIMITED_ROUTES
+        )
+        self._semaphore: asyncio.Semaphore | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._semaphore is None or self._loop is not loop:
+            self._semaphore = asyncio.Semaphore(self.max_concurrent_requests)
+            self._loop = loop
+        return self._semaphore
+
+    @staticmethod
+    def _normalize_path(scope: Scope) -> str:
+        root = scope.get('root_path', '').rstrip('/')
+        path = scope.get('path', '')
+        if root and (path == root or path.startswith(root + '/')):
+            path = path[len(root):]
+        return path.rstrip('/') or '/'
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope['type'] != 'http' or scope.get('method') == 'OPTIONS':
+            await self.app(scope, receive, send)
+            return
+        key = (scope.get('method', ''), self._normalize_path(scope))
+        if key not in self.limited_routes:
+            await self.app(scope, receive, send)
+            return
+        async with self._get_semaphore():
+            await self.app(scope, receive, send)
 
 
 def set_parsers(context: ServerContext,
@@ -494,6 +540,12 @@ def serve(model_path: str,
                               validation_exception_handler)
     mount_metrics(app, backend_config is not None and backend_config.enable_metrics)
 
+    # Bound concurrent inference requests innermost so CORS, auth, task, and
+    # sleeping guards run before waiting on the inference semaphore.
+    if max_concurrent_requests is not None:
+        app.add_middleware(ConcurrencyLimitMiddleware,
+                           max_concurrent_requests=max_concurrent_requests)
+
     if allow_origins:
         app.add_middleware(
             CORSMiddleware,
@@ -516,11 +568,6 @@ def serve(model_path: str,
 
     app.add_middleware(EngineSleepingMiddleware,
                        is_sleeping=is_engine_sleeping)
-
-    # set the maximum number of concurrent requests
-    if max_concurrent_requests is not None:
-        app.add_middleware(ConcurrencyLimitMiddleware,
-                           max_concurrent_requests=max_concurrent_requests)
 
     if proxy_url is not None:
         server_context.proxy_url = proxy_url
