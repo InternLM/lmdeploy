@@ -108,6 +108,7 @@ def test_flash_distributed_rejects_unqualified_pair(object_name, field, value):
     (DistConfig(dp=4, ep=4, tp=1, mlp_tp=4), 'dense MLP'),
     (DistConfig(dp=4, ep=8, tp=2, mlp_tp=8), 'dense MLP'),
     (DistConfig(dp=8, ep=8, tp=1, mlp_tp=2), 'dense MLP'),
+    (DistConfig(dp=8, ep=8, tp=2, attn_tp=2), 'currently supports'),
     (DistConfig(dp=2, ep=2, tp=1), 'currently supports'),
     (DistConfig(dp=1, ep=4, tp=4), 'currently supports'),
 ])

@@ -88,6 +88,17 @@ def test_indexed_flashkda_prefill(backend, checkpoint, state_dtype):
         if checkpoint:
             assert torch.equal(pool[11], pool[4])
 
+        if backend == 'direct':
+            # Replay the same packed step into a supplied output with
+            # identical source states, including interior checkpoints.
+            expected_state = backing.clone()
+            backing.copy_(before)
+            bridge = torch.full_like(gate, float('nan'))
+            result = run(q, k, v, gate, beta, pool, src, dst, meta, a_log, dt_bias, -5., out=bridge)
+            assert result is bridge
+            assert torch.equal(bridge.view(torch.uint8), captured.view(torch.uint8))
+            assert torch.equal(backing.view(torch.uint8), expected_state.view(torch.uint8))
+
 
 @pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float32])
 def test_terminal_only_flashkda_omits_native_snapshot(dtype):
@@ -207,3 +218,66 @@ def test_flashkda_startup_env(monkeypatch, switch, path, old_switch, old_path, e
     config = runpy.run_path(envs.__file__)
     assert config['flash_kda_lib'] is enabled
     assert config['flash_kda_lib_path'] == library
+
+
+@pytest.mark.parametrize('index_dtype', [torch.int32, torch.int64])
+@torch.inference_mode()
+def test_pcg_prefill_conv_replay(index_dtype):
+    """Use the existing indexed path as a bytewise oracle, including
+    history."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
+        pytest.skip('Requires SM90.')
+    from lmdeploy.pytorch.kernels.cuda.causal_conv1d import indexed_causal_conv1d_fwd
+
+    torch.manual_seed(313)
+    device = 'cuda'
+    rows, channels = 8192, 24576
+    with torch.cuda.stream(torch.cuda.Stream()):
+        x = torch.randn((1, rows, channels), dtype=torch.bfloat16, device=device)
+        weights = torch.randn((channels, 4), device=device)
+        seq = torch.zeros(rows, dtype=torch.int32, device=device)
+        history = x.new_empty((32, channels, 3))
+        active = history.clone()
+        reference = history.clone()
+
+        def ids(values):
+            return torch.tensor(values, device=device, dtype=index_dtype)
+
+        sources = ids([0, 2, 3, 4, 0, 2, 9, 10])
+        ends = ids([11, 12, 13, 14, 15, 16, 9, 18])
+        checkpoints = ids([20, 21, 22, 23, 24, 25, 26, 27])
+        offsets = ids([0] * 8)
+        cu = ids([0] * 8 + [rows])
+
+        def run(pool, graph_path):
+            return indexed_causal_conv1d_fwd(
+                x.transpose(1, 2), weights, pool, sources, ends, seq_idx=seq, cu_seqlens=cu,
+                activation='silu', checkpoint_ids=checkpoints, checkpoint_offsets=offsets, pcg_prefill=graph_path)
+
+        def prepare(lengths):
+            assert sum(lengths) == rows
+            x.normal_()
+            weights.normal_()
+            history.normal_()
+            history[0].zero_()
+            active.copy_(history)
+            reference.copy_(history)
+            cu[1:].copy_(ids(lengths).cumsum(0))
+            seq.copy_(torch.arange(len(lengths), dtype=torch.int32).repeat_interleave(torch.tensor(lengths)))
+            offsets.copy_(ids([max(0, v - 1) for v in lengths]))
+
+        layouts = [[1024] * 8, [0, 1, 2, 3, 4, 819, 2051, 5312], [1, 2, 4093, 7, 1, 1, 0, 4087],
+                   [13, 3, 8, 15, 18, 4096, 2, 4037]]
+        prepare(layouts[0])
+        run(active, True)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+            out = run(active, True)
+        for lengths in layouts:
+            prepare(lengths)
+            graph.replay()
+            expected = run(reference, False)
+            assert out.stride() == expected.stride()
+            assert torch.equal(out.transpose(1, 2).view(torch.uint8), expected.transpose(1, 2).view(torch.uint8))
+            assert torch.equal(active.view(torch.uint8), reference.view(torch.uint8))
+            assert torch.equal(active[-1], history[-1])

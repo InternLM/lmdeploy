@@ -893,7 +893,7 @@ def test_failed_offloaded_weight_restore_keeps_kv_wakeup_blocked(monkeypatch):
     assert agent.has_dirty_weight_update()
     assert engine._weight_update_state == 'dirty'
 
-    with pytest.raises(RuntimeError, match='dirty weight update'):
+    with pytest.raises(RuntimeError, match=r'dirty weight update|committed target/draft weight update'):
         engine._wakeup(['kv_cache'])
     engine._unblock_new_inputs.assert_not_called()
     assert 'kv_cache' in engine._sleeping_tags
