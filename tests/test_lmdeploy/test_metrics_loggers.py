@@ -47,6 +47,39 @@ def test_prometheus_stat_logger_records_specdecode_metrics():
     assert _get_sample_value('lmdeploy:spec_decode_per_position_accept_rate', position_labels) == 0
 
 
+def test_handle_wait_and_generation_outcomes(monkeypatch):
+    import asyncio
+
+    from lmdeploy.metrics.metrics_processor import metrics_processor as processor
+
+    logger = PrometheusStatLogger('test-model', max_model_len=64)
+    monkeypatch.setattr(processor, 'stat_loggers', [logger])
+    monkeypatch.setattr(processor, 'enable_metrics', True)
+    monkeypatch.setattr(processor, 'scheduler_stats', SchedulerStats())
+    for serving in (True, False):
+        processor.set_serving(serving)
+        assert _get_sample_value('lmdeploy:serving', {}) == int(serving)
+    assert _get_sample_value('lmdeploy:metrics_update_failures_total', {'stage': 'schedule'}) == 0
+    processor.record_failure('schedule')
+    assert _get_sample_value('lmdeploy:metrics_update_failures_total', {'stage': 'schedule'}) == 1
+    with processor.handle_wait():
+        assert _get_sample_value('lmdeploy:api_handle_waiters', {}) == 1
+    with pytest.raises(asyncio.CancelledError), processor.handle_wait():
+        raise asyncio.CancelledError
+    assert _get_sample_value('lmdeploy:api_handle_waiters', {}) == 0
+    assert _get_sample_value('lmdeploy:api_handle_wait_seconds_count', {}) == 1
+    processor.reject_pd_handle()
+    assert _get_sample_value('lmdeploy:pd_handle_rejections_total', {}) == 1
+    for outcome in ('success', 'error', 'cancel', 'abort'):
+        processor.increase_total_requests()
+        if outcome == 'success':
+            processor.increase_succeeded_requests()
+        else:
+            processor.increase_failed_requests(outcome)
+        assert _get_sample_value('lmdeploy:requests_finished_total', {'outcome': outcome}) == 1
+    assert _get_sample_value('lmdeploy:requests_started_total', {}) == 4
+
+
 def test_scheduler_timestamp_advances_only_on_updates(monkeypatch):
     import importlib
     from types import SimpleNamespace
