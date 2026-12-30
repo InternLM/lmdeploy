@@ -292,4 +292,5 @@ python3 benchmark/profile_restful_api.py --backend lmdeploy --num-prompts 5000 -
   `lmdeploy:pd_handle_rejections_total` 观察触发接收上限的请求。
 - 休眠或排空时 `lmdeploy:serving` 为 0。判断服务是否仍在工作，请结合调度快照时间
   `lmdeploy:scheduler_last_update_timestamp_seconds` 和抓取状态 `up`。
-- `lmdeploy:metrics_update_failures_total` 分开统计调度采集和输出处理失败。`lmdeploy:metrics_queue_depth` 在调度采集时记录待处理的输出批次数。
+- `lmdeploy:metrics_update_failures_total` 分开统计调度采集和输出处理失败。`lmdeploy:metrics_queue_depth` 记录待处理的输出批次数。
+  调度采集阻塞时，仍可在抓取时读取队列深度、句柄等待情况和服务状态。

@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 
 from lmdeploy.messages import ResponseType, ScheduleMetrics
@@ -24,16 +25,17 @@ class MetricsProcessor:
         self.metrics_queue: asyncio.Queue = None
         self.metrics_handler: asyncio.Task = None
         self._handle_waiters = {}
+        self._oldest_wait_start = None
 
     def _prometheus(self):
         if self.enable_metrics:
             from .loggers import PrometheusStatLogger
             return next((log for log in self.stat_loggers if isinstance(log, PrometheusStatLogger)), None)
 
-    def set_serving(self, serving: bool):
-        """Report whether the engine is serving requests."""
-        if log := self._prometheus():
-            log.serving.set(int(serving))
+    def _oldest_wait_seconds(self):
+        # Scrapes can run on another thread. Only the API loop reads the waiter map.
+        started = self._oldest_wait_start
+        return time.monotonic() - started if started is not None else 0
 
     def record_failure(self, stage):
         """Count metrics collection failures by processing stage."""
@@ -70,6 +72,7 @@ class MetricsProcessor:
 
     def _update_waiters(self, log):
         count = len(self._handle_waiters)
+        self._oldest_wait_start = next(iter(self._handle_waiters.values()), None)
         self.scheduler_stats.num_api_waiting_reqs = count
         log.handle_waiters.set(count)
         log.gauge_scheduler_api_waiting.set(count)
@@ -80,11 +83,17 @@ class MetricsProcessor:
         if log:
             log.pd_handle_rejections.inc()
 
-    def start_metrics_handler(self, enable_metrics: bool):
+    def start_metrics_handler(self, enable_metrics: bool, *, is_serving: Callable[[], bool] | None = None):
         """Start metrics handler."""
         self.enable_metrics = enable_metrics
         if enable_metrics and self.metrics_handler is None:
             self.metrics_queue = asyncio.Queue()
+            # API-local gauges must stay current even if the scheduler RPC never returns.
+            if log := self._prometheus():
+                log.oldest_handle.set_function(self._oldest_wait_seconds)
+                log.metrics_queue_depth.set_function(self.metrics_queue.qsize)
+                if is_serving is not None:
+                    log.serving.set_function(is_serving)
             self.metrics_handler = asyncio.create_task(self._run_metrics_handler())
             logger.info('Metrics handler task started.')
 
@@ -97,6 +106,8 @@ class MetricsProcessor:
             except asyncio.CancelledError:
                 pass  # Expected cancellation
             finally:
+                if log := self._prometheus():
+                    log.serving.set_function(lambda: 0)
                 self.metrics_handler = None
                 logger.info('Metrics handler task stopped.')
 
@@ -144,11 +155,6 @@ class MetricsProcessor:
     async def update_schedule_stats(self, schedule_metrics: ScheduleMetrics):
         """Update schedule stats."""
         self.scheduler_stats.update_from_schedule_metrics(schedule_metrics)
-        log = self._prometheus()
-        if log:
-            oldest = next(iter(self._handle_waiters.values()), None)
-            log.oldest_handle.set(time.monotonic() - oldest if oldest is not None else 0)
-            log.metrics_queue_depth.set(self.metrics_queue.qsize() if self.metrics_queue else 0)
         # record schedule stats
         for stat_logger in self.stat_loggers:
             stat_logger.record_schedule(self.scheduler_stats)

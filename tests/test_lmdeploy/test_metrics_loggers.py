@@ -55,9 +55,6 @@ def test_generation_outcomes(monkeypatch):
     monkeypatch.setattr(processor, 'stat_loggers', [logger])
     monkeypatch.setattr(processor, 'enable_metrics', True)
     monkeypatch.setattr(processor, 'scheduler_stats', SchedulerStats())
-    for serving in (True, False):
-        processor.set_serving(serving)
-        assert _get_sample_value('lmdeploy:serving', {}) == int(serving)
     assert _get_sample_value('lmdeploy:metrics_update_failures_total', {'stage': 'schedule'}) == 0
     processor.record_failure('schedule')
     assert _get_sample_value('lmdeploy:metrics_update_failures_total', {'stage': 'schedule'}) == 1
@@ -114,6 +111,61 @@ def test_handle_pool_counts_without_generation(monkeypatch):
     asyncio.run(run())
     assert _get_sample_value('lmdeploy:api_handle_wait_seconds_count', {}) == 1
     assert _get_sample_value('lmdeploy:requests_started_total', {}) == 0
+
+
+def test_api_gauges_during_stalled_scheduler_poll(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from lmdeploy.metrics.metrics_processor import metrics_processor as processor
+    from lmdeploy.serve.openai import api_server as api
+
+    logger = PrometheusStatLogger('test-model', max_model_len=64)
+    monkeypatch.setattr(processor, 'stat_loggers', [logger])
+    monkeypatch.setattr(processor, 'enable_metrics', False)
+    monkeypatch.setattr(processor, 'metrics_queue', None)
+    monkeypatch.setattr(api, 'register_to_proxy', Mock())
+    monkeypatch.setattr(api, 'EngineHealthMonitor', Mock(return_value=Mock(stop=AsyncMock())))
+    monkeypatch.setattr(api, 'asyncio', Mock(wraps=asyncio, sleep=AsyncMock()))
+    context = api.ServerContext()
+
+    async def run():
+        polling = asyncio.Event()
+
+        async def stalled():
+            polling.set()
+            await asyncio.Event().wait()
+
+        engine = SimpleNamespace(start_loop=Mock(), close=Mock(), is_sleeping=False,
+                                 get_schedule_metrics=stalled)
+        lifespan = api.create_lifespan_handler(SimpleNamespace(enable_metrics=True), engine, context)
+        async with lifespan(None):
+            assert _get_sample_value('lmdeploy:serving', {}) == 1
+            await asyncio.wait_for(polling.wait(), timeout=2)
+            engine.is_sleeping = True
+            assert _get_sample_value('lmdeploy:serving', {}) == 0
+            engine.is_sleeping = False
+            context.draining.set()
+            assert _get_sample_value('lmdeploy:serving', {}) == 0
+            context.draining.clear()
+            assert _get_sample_value('lmdeploy:serving', {}) == 1
+
+            with patch('lmdeploy.metrics.metrics_processor.time') as clock:
+                clock.monotonic.return_value = 10
+                with processor.handle_wait(blocked=True):
+                    clock.monotonic.return_value = 14
+                    assert _get_sample_value('lmdeploy:api_handle_oldest_wait_seconds', {}) == 4
+                    processor.queue_update(())
+                    assert _get_sample_value('lmdeploy:metrics_queue_depth', {}) == 1
+                    processor.metrics_queue.get_nowait()
+                    processor.metrics_queue.task_done()
+            assert _get_sample_value('lmdeploy:metrics_queue_depth', {}) == 0
+            assert _get_sample_value('lmdeploy:api_handle_oldest_wait_seconds', {}) == 0
+            assert _get_sample_value('lmdeploy:scheduler_last_update_timestamp_seconds', {}) == 0
+        assert _get_sample_value('lmdeploy:serving', {}) == 0
+
+    asyncio.run(run())
 
 
 def test_scheduler_timestamp_advances_only_on_updates(monkeypatch):

@@ -314,4 +314,5 @@ count completions on Decode for output throughput and inspect Prefill failures s
 - `lmdeploy:serving` is zero during sleep or drain. An awake worker can still stall.
   Check `lmdeploy:scheduler_last_update_timestamp_seconds` alongside the scrape target's `up` value.
 - `lmdeploy:metrics_update_failures_total` separates scheduler polling failures from output processing failures.
-  `lmdeploy:metrics_queue_depth` samples the pending output batches at the scheduler poll.
+  `lmdeploy:metrics_queue_depth` counts pending output batches. Queue depth, handle waits and serving state
+  are available at scrape time even when scheduler polling stalls.

@@ -238,7 +238,9 @@ def create_lifespan_handler(backend_config: PytorchEngineConfig
         try:
             async_engine.start_loop(asyncio.get_running_loop(), use_async_api=True)
             if enable_metrics:
-                metrics_processor.start_metrics_handler(enable_metrics=True)
+                metrics_processor.start_metrics_handler(
+                    enable_metrics=True,
+                    is_serving=lambda: not async_engine.is_sleeping and not context.draining.is_set())
                 log_interval = 10.
 
                 async def _force_log():
@@ -247,8 +249,6 @@ def create_lifespan_handler(backend_config: PytorchEngineConfig
 
                         # periodically update schedule metrics, as they change less frequently than iteration stats
                         try:
-                            serving = not async_engine.is_sleeping and not context.draining.is_set()
-                            metrics_processor.set_serving(serving)
                             schedule_metrics = await async_engine.get_schedule_metrics()
                             await metrics_processor.update_schedule_stats(schedule_metrics)
                             await async_engine.do_log_stats()
