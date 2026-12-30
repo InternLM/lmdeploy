@@ -82,7 +82,7 @@ def healthy(expr, role):
     old."""
     live = 'up{' + SCOPE + f',pd_role=~"{role}"}}'
     stamp = selector('scheduler_last_update_timestamp_seconds', role)
-    return f'({expr}) and on ({TARGET}) ({live} == 1) and on ({GROUP_KEYS}) ((time() - {stamp}) < 45)'
+    return f'({expr}) and on ({TARGET}) ({live} == 1) and on ({GROUP_KEYS}) ((time() - ({stamp} > 0)) < 45)'
 
 
 def query_var(name, label, expr, *, all_values=False, sort=1):
@@ -338,11 +338,10 @@ ROLE = '{{pd_role}}'
 def overview(d):
     """Show service totals once per stage in split deployments."""
     d.row(1, '01   Service Overview')
-    # Select one completion counter per worker during rolling upgrades.
-    completed = selector('requests_finished_total', OUTPUT, 'outcome="success"')
-    legacy = selector('request_success_total', OUTPUT, 'finished_reason="ResponseType.FINISH"')
-    success = aggregate(f'rate({completed}[$window]) or on ({GROUP_KEYS}) rate({legacy}[$window])')
-    d.stat(2, 'Success RPS', success, 'reqps', desc='Completions per second on Decode or Hybrid workers.')
+    # Both versions expose FINISH, even during a rolling upgrade.
+    completed = rate('request_success_total', OUTPUT, 'finished_reason="ResponseType.FINISH"')
+    d.stat(2, 'Worker Completion RPS', completed, 'reqps',
+           desc='Engine FINISH events per second on Decode or Hybrid. API delivery can still fail afterwards.')
     d.stat(3, 'TTFT (P99)', quantile(TTFT, INPUT, 99), 's', desc='Worker time to first token on input workers.')
     d.stat(4, 'TPOT (P99)', quantile(TPOT, OUTPUT, 99), 's',
            desc='P99 across completed requests with at least two generated tokens and valid timing.')
@@ -414,9 +413,11 @@ def cache(d):
             [('Overall', overall), ('Local', local), ('External lookup', lookup(INPUT))], PERCENT,
             desc='Overall and local reuse divide by prompt tokens. External lookup divides additional matches by '
             'tokens queried after local reuse. These percentages are not additive.')
-    d.panel(25, 'Prefix Cache Hit Rate · Decode', [('PD receive', lookup('decode'))], PERCENT,
-            desc='Fraction of tokens missing locally that were supplied by Prefill during PD receives. '
-            'Only split deployments report this ratio. It does not measure external store lookups.')
+    d.panel(25, 'External KV Tokens · Decode',
+            [('Queried', rate('external_prefix_cache_queries_total', 'decode')),
+             ('Matched', rate('external_prefix_cache_hits_total', 'decode'))], TOKENS,
+            desc='Decode counters can include Store traffic. PD queries count at admission and hits at completion. '
+            'They can fall in different windows, so dividing these rates cannot measure receive success.')
     d.panel(26, 'External KV Tokens · Input',
             [('Queried', rate('external_prefix_cache_queries_total', INPUT)),
              ('Matched', rate('external_prefix_cache_hits_total', INPUT)),
@@ -487,12 +488,12 @@ def health(d):
                                   ('Serving · ' + ROLE, aggregate(selector('serving'), 'pd_role'))],
             desc='Reachable and configured scrape targets in the deployment. '
             'Serving counts workers accepting requests for the model.')
-    age = 'time() - ' + selector('scheduler_last_update_timestamp_seconds')
-    progress = 'time() - ' + selector('scheduler_last_progress_timestamp_seconds')
+    age = 'time() - (' + selector('scheduler_last_update_timestamp_seconds') + ' > 0)'
+    progress = 'time() - (' + selector('scheduler_last_progress_timestamp_seconds') + ' > 0)'
     d.panel(52, 'Scheduler Freshness', [('Poll · ' + ROLE, aggregate(age, 'pd_role', 'max')),
-                                        ('Progress · ' + ROLE, aggregate(progress, 'pd_role', 'max'))], 's',
-            desc='Oldest snapshot and last observed scheduler tick change per role. Idle workers can stop ticking. '
-            'Check waiting requests before interpreting a gap as a stall.')
+                                        ('Dispatch · ' + ROLE, aggregate(progress, 'pd_role', 'max'))], 's',
+            desc='Oldest recorded scheduler poll and dispatch tick per role. Workers without a first sample '
+            'are omitted. Idle workers can stop ticking. Connector-only work can advance a tick without model output.')
     failures = rate('requests_finished_total', extra='outcome!="success"', by='pd_role,outcome')
     d.panel(53, 'Unsuccessful Requests', [(ROLE + ' · {{outcome}}', failures)], 'reqps',
             desc='Errors, engine aborts and caller cancellations per second at each worker stage.')

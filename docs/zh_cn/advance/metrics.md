@@ -218,7 +218,9 @@ scrape_configs:
   TTFT 和输入吞吐统计输入侧，TPOT 和输出吞吐统计输出侧。Worker E2E 不包含路由和其他 worker 耗时。
 - `Ranking Pool` 只影响排行榜。点击条形图查看单实例历史。榜单排除抓取失败或调度数据超过 45 秒未更新的实例。
 - `Rate Window` 控制速率、均值和分位数的滚动窗口。长度热力图展示每个桶的估计样本数。缺少样本时曲线留空。
-  Decode 接收命中率仅用于分离部署，MTP 需要开启投机解码。旧版本未提供的指标也会留空。
+  MTP 需要开启投机解码。`Worker Completion RPS` 统计引擎 FINISH 事件速率。
+- `External KV Tokens · Decode` 分别展示外部查询与命中速率。PD 接收的准入与完成可能落在不同窗口，
+  计数也可能包含 Store 流量，因此两者相除无法得到 PD 接收成功率。
 - 均值和 token 比例使用窗口内观测到的计数增量。发生计数器重置时，该窗口使用 `increase()`。
   每秒速率由 Prometheus 外推，冷启动或漏抓时直接将两个速率相除可能得到不同的结果。
 - 修改 `lmdeploy/monitoring/grafana/generate_dashboard.py` 后，用 Python 执行该脚本重新生成看板 JSON。

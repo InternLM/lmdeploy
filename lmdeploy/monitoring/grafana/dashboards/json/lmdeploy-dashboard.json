@@ -181,8 +181,8 @@
     {
       "id": 2,
       "type": "stat",
-      "title": "Success RPS",
-      "description": "Completions per second on Decode or Hybrid workers.",
+      "title": "Worker Completion RPS",
+      "description": "Engine FINISH events per second on Decode or Hybrid. API delivery can still fail afterwards.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -190,7 +190,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "sum(rate(lmdeploy:requests_finished_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\",outcome=\"success\"}[$window]) or on (pd_group,pd_role,job,instance,model_name,engine) rate(lmdeploy:request_success_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\",finished_reason=\"ResponseType.FINISH\"}[$window]))",
+          "expr": "sum(rate(lmdeploy:request_success_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode|hybrid\",finished_reason=\"ResponseType.FINISH\"}[$window]))",
           "legendFormat": "",
           "editorMode": "code",
           "instant": true,
@@ -515,7 +515,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max((lmdeploy:gpu_cache_usage_perc{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) < 45))",
+          "expr": "max((lmdeploy:gpu_cache_usage_perc{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - (lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"} > 0)) < 45))",
           "legendFormat": "",
           "editorMode": "code",
           "instant": true,
@@ -2262,7 +2262,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum by (pd_role)((lmdeploy:kv_cache_blocks{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\",kind=\"used\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) < 45))) / ((sum by (pd_role)((lmdeploy:kv_cache_blocks{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\",kind=\"capacity\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) < 45))) > 0) or avg by (pd_role)((lmdeploy:gpu_cache_usage_perc{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) < 45))",
+          "expr": "(sum by (pd_role)((lmdeploy:kv_cache_blocks{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\",kind=\"used\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - (lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"} > 0)) < 45))) / ((sum by (pd_role)((lmdeploy:kv_cache_blocks{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\",kind=\"capacity\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - (lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"} > 0)) < 45))) > 0) or avg by (pd_role)((lmdeploy:gpu_cache_usage_perc{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"prefill|decode|hybrid\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - (lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"} > 0)) < 45))",
           "legendFormat": "{{pd_role}}",
           "editorMode": "code",
           "instant": false,
@@ -2475,8 +2475,8 @@
     {
       "id": 25,
       "type": "timeseries",
-      "title": "Prefix Cache Hit Rate · Decode",
-      "description": "Fraction of tokens missing locally that were supplied by Prefill during PD receives. Only split deployments report this ratio. It does not measure external store lookups.",
+      "title": "External KV Tokens · Decode",
+      "description": "Decode counters can include Store traffic. PD queries count at admission and hits at completion. They can fall in different windows, so dividing these rates cannot measure receive success.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -2484,8 +2484,21 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "(sum(((max_over_time(lmdeploy:external_prefix_cache_hits_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]) - min_over_time(lmdeploy:external_prefix_cache_hits_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])) unless resets(lmdeploy:external_prefix_cache_hits_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]) > 0) or increase(lmdeploy:external_prefix_cache_hits_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) / ((sum(((max_over_time(lmdeploy:external_prefix_cache_queries_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]) - min_over_time(lmdeploy:external_prefix_cache_queries_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window])) unless resets(lmdeploy:external_prefix_cache_queries_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]) > 0) or increase(lmdeploy:external_prefix_cache_queries_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))) > 0)",
-          "legendFormat": "PD receive",
+          "expr": "sum(rate(lmdeploy:external_prefix_cache_queries_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))",
+          "legendFormat": "Queried",
+          "editorMode": "code",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "time_series"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(lmdeploy:external_prefix_cache_hits_total{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}[$window]))",
+          "legendFormat": "Matched",
           "editorMode": "code",
           "instant": false,
           "range": true,
@@ -2518,7 +2531,7 @@
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "percentunit",
+          "unit": "suffix:tok/s",
           "min": 0,
           "noValue": "N/A",
           "color": {
@@ -2533,7 +2546,6 @@
               }
             ]
           },
-          "max": 1,
           "custom": {
             "lineWidth": 2,
             "fillOpacity": 4,
@@ -2659,7 +2671,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(5, (lmdeploy:gpu_cache_usage_perc{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"$pool\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"}) < 45))",
+          "expr": "topk(5, (lmdeploy:gpu_cache_usage_perc{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"$pool\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - (lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"} > 0)) < 45))",
           "legendFormat": "{{pd_role}} · {{pd_instance}} · {{instance}}",
           "editorMode": "code",
           "instant": true,
@@ -2736,7 +2748,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "bottomk(5, (lmdeploy:gpu_cache_usage_perc{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"$pool\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"}) < 45))",
+          "expr": "bottomk(5, (lmdeploy:gpu_cache_usage_perc{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"$pool\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - (lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"} > 0)) < 45))",
           "legendFormat": "{{pd_role}} · {{pd_instance}} · {{instance}}",
           "editorMode": "code",
           "instant": true,
@@ -3161,7 +3173,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "topk(5, (lmdeploy:num_requests_running{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"} + lmdeploy:num_requests_waiting{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"$pool\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"}) < 45))",
+          "expr": "topk(5, (lmdeploy:num_requests_running{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"} + lmdeploy:num_requests_waiting{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"$pool\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - (lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"} > 0)) < 45))",
           "legendFormat": "{{pd_role}} · {{pd_instance}} · {{instance}}",
           "editorMode": "code",
           "instant": true,
@@ -3237,7 +3249,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "bottomk(5, (lmdeploy:num_requests_running{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"} + lmdeploy:num_requests_waiting{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"$pool\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"}) < 45))",
+          "expr": "bottomk(5, (lmdeploy:num_requests_running{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"} + lmdeploy:num_requests_waiting{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"$pool\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - (lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"$pool\"} > 0)) < 45))",
           "legendFormat": "{{pd_role}} · {{pd_instance}} · {{instance}}",
           "editorMode": "code",
           "instant": true,
@@ -4654,7 +4666,7 @@
       "id": 52,
       "type": "timeseries",
       "title": "Scheduler Freshness",
-      "description": "Oldest snapshot and last observed scheduler tick change per role. Idle workers can stop ticking. Check waiting requests before interpreting a gap as a stall.",
+      "description": "Oldest recorded scheduler poll and dispatch tick per role. Workers without a first sample are omitted. Idle workers can stop ticking. Connector-only work can advance a tick without model output.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -4662,7 +4674,7 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (pd_role)(time() - lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
+          "expr": "max by (pd_role)(time() - (lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"} > 0))",
           "legendFormat": "Poll · {{pd_role}}",
           "editorMode": "code",
           "instant": false,
@@ -4675,8 +4687,8 @@
         },
         {
           "refId": "B",
-          "expr": "max by (pd_role)(time() - lmdeploy:scheduler_last_progress_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"})",
-          "legendFormat": "Progress · {{pd_role}}",
+          "expr": "max by (pd_role)(time() - (lmdeploy:scheduler_last_progress_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"prefill|decode|hybrid\"} > 0))",
+          "legendFormat": "Dispatch · {{pd_role}}",
           "editorMode": "code",
           "instant": false,
           "range": true,

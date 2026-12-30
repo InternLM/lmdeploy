@@ -235,12 +235,13 @@ scrape_configs:
 
 - Choose a deployment and model. **DP Instance** filters every panel by scrape address. Select both roles
   for split inference. TTFT and prompt throughput use input workers. TPOT and output throughput use output workers.
-  Worker E2E excludes routing and time on other workers.
+  Worker E2E excludes routing and time on other workers. **Worker Completion RPS** counts engine FINISH events.
 - **Ranking Pool** narrows the top and bottom lists. Click a bar to open the selected instance's history.
   Unreachable targets and scheduler snapshots older than 45 seconds are excluded from rankings.
 - **Rate Window** controls rolling rates, means and percentiles. The length heatmaps show estimated counts
-  per bucket. Missing samples leave gaps. Decode receive ratios require split inference and MTP needs speculative
-  decoding. Metrics unavailable on older workers also leave gaps.
+  per bucket. Missing samples leave gaps. MTP needs speculative decoding.
+- **External KV Tokens · Decode** separates queries and matches. PD admission and completion can occur in
+  different windows. These counters may also include Store traffic. Their ratio cannot measure PD success.
 - Means and token ratios use observed increments within the window. Counters that restart use
   `increase()` for that window. Per-second rates use Prometheus extrapolation, so dividing two displayed
   rates can give a different result on a cold start or after a missed scrape.

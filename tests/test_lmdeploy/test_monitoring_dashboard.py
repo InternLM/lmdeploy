@@ -24,6 +24,47 @@ def render(expr, **overrides):
     return Template(expr).substitute(variables | overrides)
 
 
+def panel_expr(pid, index=0):
+    return render(PANELS[pid]['targets'][index]['expr'], window='1m')
+
+
+def series(name, values, *, role='hybrid', worker=0, **labels):
+    tags = dict(pd_group='split', pd_role=role, instance=f'host:{worker}', job='worker')
+    if name != 'up':
+        name = 'lmdeploy:' + name
+        tags.update(model_name='model', engine='0')
+    tags.update(labels)
+    return dict(series=name + '{' + ','.join(f'{k}="{v}"' for k, v in tags.items()) + '}', values=values)
+
+
+def replay(tmp_path, inputs, checks):
+    tests = []
+    for expr, value in checks:
+        samples = [] if value is None else [dict(labels='{}', value=value)]
+        tests.append(dict(expr=expr, eval_time='1m', exp_samples=samples))
+    test = dict(interval='5s', input_series=inputs, promql_expr_test=tests)
+    path = tmp_path / 'window.yml'
+    path.write_text(yaml.safe_dump(dict(fuzzy_compare=True, tests=[test])))
+    subprocess.run([PROMTOOL, 'test', 'rules', path], check=True)
+
+
+@pytest.mark.skipif(not PROMTOOL, reason='promtool is optional')
+def test_worker_boundaries_across_a_rolling_upgrade(tmp_path):
+    inputs = [
+        series('request_success_total', '0+5x9 0x2', finished_reason='ResponseType.FINISH'),
+        series('requests_finished_total', '_ _ _ _ _ _ _ _ _ _ 0 0 0', outcome='success'),
+        series('scheduler_last_update_timestamp_seconds', '0x12'),
+        series('scheduler_last_progress_timestamp_seconds', '0x12'),
+        series('external_prefix_cache_queries_total', '128x6 256x5', role='decode'),
+        series('external_prefix_cache_hits_total', '128x2 256x6 384x2', role='decode'),
+    ]
+    # One receive started before this window. Its completion still counts in the hit rate in tokens/s.
+    assert PANELS[25]['fieldConfig']['defaults']['unit'] == 'suffix:tok/s'
+    replay(tmp_path, inputs, [(panel_expr(2), 8 / 11), (f'max({panel_expr(52)})', None),
+                              (f'max({panel_expr(52, 1)})', None), (panel_expr(25), 128 / 55),
+                              (panel_expr(25, 1), 256 / 55)])
+
+
 def test_provisioned_dashboard():
     module = runpy.run_path(str(GRAFANA / 'generate_dashboard.py'))
     assert module['build']().data == BOARD
@@ -104,9 +145,8 @@ def test_promql_replay(tmp_path, size):
         add('lmdeploy:num_requests_waiting', tags, '3x5')
         add('lmdeploy:num_requests_running', tags, '4x5')
         add('lmdeploy:requests_finished_total', tags + ',outcome="success"', '0+60x5' if i < size else '0x5')
-        # A worker exposing both contracts must be counted once.
-        if i == 0:
-            add('lmdeploy:request_success_total', tags + ',finished_reason="ResponseType.FINISH"', '0+60x5')
+        add('lmdeploy:request_success_total', tags + ',finished_reason="ResponseType.FINISH"',
+            '0+60x5' if i < size else '0x5')
     for role, group in [('prefill', 'split'), ('hybrid', 'single')]:
         tags = f'pd_group="{group}",pd_role="{role}",job="worker",instance="other",model_name="model"'
         add('lmdeploy:request_success_total', tags + ',finished_reason="ResponseType.FINISH"', '0+600x5')
