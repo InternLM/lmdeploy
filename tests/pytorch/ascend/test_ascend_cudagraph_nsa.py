@@ -1,13 +1,14 @@
 # Copyright (c) 2026, DeepLink. All rights reserved.
 
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 import torch
 
 from lmdeploy.pytorch.backends.ascend import graph_runner as ascend_cudagraph
 from lmdeploy.pytorch.backends.ascend import op_backend
-from lmdeploy.pytorch.backends.ascend.attention import AscendAttentionImpl
+from lmdeploy.pytorch.kernels.ascend.types import MoECommType, MoeMetadata
 
 
 def _graph_meta(max_batches=4, query_len=1, sparse=True):
@@ -94,16 +95,17 @@ def step_context(monkeypatch):
     return build
 
 
+@pytest.mark.parametrize('batch_size', [1, 2])
 @pytest.mark.parametrize('width,slots', [(1, [64, 450]), (4, [253, 254, 255, 64, 383, 448, 449, 450])])
-def test_paged_decode_graph_defers_host_lengths(monkeypatch, step_context, width, slots):
+def test_paged_decode_graph_defers_host_lengths(monkeypatch, step_context, batch_size, width, slots):
     def unexpected_copy(*args):
         pytest.fail('graph decode copied sequence lengths while building the step')
 
     monkeypatch.setattr(op_backend, '_get_cpu_attention_metadata', unexpected_copy)
-    ctx = step_context(width)
+    ctx = step_context(width, batch_size=batch_size)
     meta = ctx.attn_metadata
     assert meta.cu_seqlens_q_cpu is None and meta.kv_seqlens_cpu is None
-    assert meta.kv_start_indices.tolist() == slots
+    assert meta.kv_start_indices.tolist() == slots[:batch_size * width]
     assert bool(meta.attention_mask) == (width > 1)
 
     graph = _graph_meta(query_len=width, sparse=False)
@@ -112,7 +114,8 @@ def test_paged_decode_graph_defers_host_lengths(monkeypatch, step_context, width
     host.fill_(99)
     ascend_cudagraph.fill_buffers_cudagraph(None, graph, ctx.input_ids, ctx.input_ids, [], meta, None)
     assert meta.kv_seqlens_cpu is host
-    assert host.tolist() == meta.kv_seqlens.tolist() == [65, 67, 0, 0]
+    expected = [65, 67][:batch_size] + [0] * (graph.max_batchs - batch_size)
+    assert host.tolist() == meta.kv_seqlens.tolist() == expected
     assert meta.cu_seqlens_q_cpu.tolist() == [width * i for i in range(5)]
 
 
@@ -169,15 +172,6 @@ def test_glm_prefill_keeps_device_lengths(step_context, glm_config):
     assert meta.kv_start_indices.tolist() == [253, 254, 255, 64, 383, 448, 449, 450]
 
 
-def test_single_request_verification_uses_host_lengths_only_for_paged_attention(step_context, glm_config):
-    paged = step_context(4, batch_size=1).attn_metadata
-    glm = step_context(4, batch_size=1, model_config=glm_config).attn_metadata
-    assert paged.kv_start_indices.tolist() == glm.kv_start_indices.tolist() == [253, 254, 255, 64]
-    assert paged.kv_seqlens_cpu.tolist() == [65]
-    assert paged.cu_seqlens_q_cpu.tolist() == [0, 4]
-    assert glm.kv_seqlens_cpu is None and glm.cu_seqlens_q_cpu is None
-
-
 def test_paged_verification_ragged_slots():
     slots = op_backend._get_device_kv_start_indices(
         torch.tensor([1, 4]), torch.tensor([5, 7]), torch.tensor([0, 1, 5]),
@@ -195,15 +189,31 @@ def test_paged_verification_preserves_host_path(monkeypatch, step_context, mode)
     assert meta.kv_start_indices.tolist() == [253, 254, 255, 64, 383, 448, 449, 450]
 
 
-def test_paged_attention_materializes_lengths_when_graph_is_declined(step_context):
-    meta = step_context(4).attn_metadata
-    impl = SimpleNamespace(v_head_size=1, num_heads=1, num_kv_heads=1, scale=1.0,
-                           fill_kv_cache=lambda *args, **kwargs: (None, None),
-                           paged_attention_fwd=lambda *args, **kwargs: kwargs)
-    result = AscendAttentionImpl.forward(impl, torch.empty(8, 1, 1), None, None, None, None, meta)
-    assert result['cu_seqlens_q_cpu'].tolist() == [0, 4, 8]
-    assert result['kv_seqlens_cpu'].tolist() == [65, 67]
-    assert result['kv_seqlens_cpu'] is meta.kv_seqlens_cpu
+@pytest.mark.parametrize('alltoall', [False, True], ids=['model_declined', 'alltoall'])
+@pytest.mark.parametrize('sparse', [False, True], ids=['paged', 'glm'])
+@pytest.mark.parametrize('width', [1, 4])
+def test_eager_fallback_prepares_lengths_before_forward(step_context, glm_config, alltoall, sparse, width):
+    ctx = step_context(width, model_config=glm_config if sparse else None, batch_size=1)
+    meta = ctx.attn_metadata
+    assert meta.kv_start_indices.tolist() == [253, 254, 255, 64][-width:]
+    assert meta.kv_seqlens_cpu is None and meta.cu_seqlens_q_cpu is None
+    if alltoall:
+        ctx.moe_metadata = MoeMetadata(ep_size=8, moe_comm_type=MoECommType.ALLTOALL)
+
+    def forward(attn_metadata):
+        if sparse:
+            assert attn_metadata.kv_seqlens_cpu is None and attn_metadata.cu_seqlens_q_cpu is None
+        else:
+            assert attn_metadata.kv_seqlens_cpu.tolist() == [65]
+            assert attn_metadata.cu_seqlens_q_cpu.tolist() == [0, width]
+        return attn_metadata
+
+    runner = object.__new__(ascend_cudagraph.AscendGraphRunner)
+    runner.model_config = ctx.model_config
+    runner.model = Mock(side_effect=forward)
+    runner.model.make_output_buffers.side_effect = lambda output: output
+    runner.enable_graph = lambda **kwargs: alltoall
+    assert runner(attn_metadata=meta) is meta
 
 
 def test_fill_glm_dsa_graph_buffers_pads_and_rebinds_metadata(monkeypatch):
@@ -267,27 +277,16 @@ def test_single_token_graph_refreshes_ring_and_draft_mask(monkeypatch):
         assert attn.cache_write_mask.tolist() == [live, False, False, False]
 
 
-@pytest.mark.parametrize('topk', [2048, None], ids=['nsa', 'glm_kpool'])
-def test_sparse_graph_replay_skips_cpu_metadata_update(topk):
-    class _Graph:
-        replayed = False
-
-        def replay(self):
-            self.replayed = True
-
-        def update(self, **kwargs):
-            pytest.fail('sparse graph must not update CPU attention metadata')
-
+@pytest.mark.parametrize('nsa,glm', [(True, False), (False, True), (False, False)], ids=['nsa', 'glm_kpool', 'paged'])
+def test_graph_replay_updates_only_paged_cpu_lengths(nsa, glm):
     output = object()
-    graph = _Graph()
+    graph = Mock()
     runner = object.__new__(ascend_cudagraph.AscendSingleGraphRunner)
     runner._graph = graph
-    runner.meta = SimpleNamespace(
-        mla_index_topk=topk,
-        uses_device_sparse_mla=topk is None,
-        input_buffers={},
-        output_buffers=output,
-    )
+    runner.meta = _graph_meta(sparse=nsa)
+    runner.meta.uses_device_sparse_mla = glm
+    runner.meta.input_buffers = ascend_cudagraph.make_buffers_cudagraph(None, runner.meta)
+    runner.meta.output_buffers = output
     runner.model = SimpleNamespace(
         fill_buffers_cudagraph=lambda *args, **kwargs: None,
         update_context_cudagraph=lambda *args, **kwargs: None,
@@ -298,13 +297,15 @@ def test_sparse_graph_replay_skips_cpu_metadata_update(topk):
 
     actual = runner.forward()
 
-    assert graph.replayed
     assert actual is output
+    if nsa or glm:
+        assert graph.method_calls == [call.replay()]
+    else:
+        host = runner.meta.input_buffers['kv_seqlens_cpu']
+        assert graph.method_calls == [call.replay(), call.update(cpu_update_input=[{'actual_seq_kvlen': host}])]
 
 
 def test_alltoall_decode_uses_eager_path(monkeypatch):
-    from lmdeploy.pytorch.kernels.ascend.types import MoECommType, MoeMetadata
-
     moe = MoeMetadata(ep_size=8, moe_comm_type=MoECommType.ALLTOALL)
     ctx = SimpleNamespace(global_is_decoding=lambda: True, moe_metadata=moe)
     monkeypatch.setattr(ascend_cudagraph, 'get_step_ctx_manager', lambda: SimpleNamespace(current_context=lambda: ctx))

@@ -15,14 +15,10 @@ from lmdeploy.pytorch.model_inputs import StepContext, get_step_ctx_manager
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta
 from lmdeploy.utils import get_logger
 
+from .op_backend import _get_cpu_attention_metadata, _is_sparse_attention
+
 logger = get_logger('lmdeploy')
 BuffType = dict[str, Tensor]
-
-
-def _is_sparse_attention(graph_meta: CudaGraphMeta) -> bool:
-    """Whether this graph runs the device-only NSA/DSA attention path."""
-    return (getattr(graph_meta, 'uses_device_sparse_mla', False)
-            or getattr(graph_meta, 'mla_index_topk', None) is not None)
 
 
 # AscendCudaGraphMixin methods for cudagraph buffer management.
@@ -515,6 +511,11 @@ class AscendGraphRunner(GraphRunner):
 
         if not enable_graph:
             with record_function('forward_eager'):
+                # Paged decode may have deferred both copies before the runner chose eager execution.
+                meta = kwargs.get('attn_metadata', getattr(context, 'attn_metadata', None))
+                if meta is not None and meta.kv_seqlens_cpu is None and not _is_sparse_attention(self.model_config):
+                    meta.cu_seqlens_q_cpu, meta.kv_seqlens_cpu = _get_cpu_attention_metadata(
+                        meta.cu_seqlens_q, meta.kv_seqlens)
                 ret = self.model(**kwargs)
                 return self.model.make_output_buffers(ret)
 

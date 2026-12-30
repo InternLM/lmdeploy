@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from functools import cache, lru_cache
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.distributed as dist
@@ -22,6 +22,9 @@ from lmdeploy.utils import get_logger
 from ..base import ImplT
 from ..default import DefaultOpsBackend
 
+if TYPE_CHECKING:
+    from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta
+
 logger = get_logger('lmdeploy')
 
 
@@ -31,10 +34,10 @@ def _get_cpu_attention_metadata(cu_seqlens_q: torch.Tensor, kv_seqlens: torch.Te
     return cu_seqlens_q_cpu, kv_seqlens_cpu
 
 
-def _is_sparse_attention(model_config: ModelConfig) -> bool:
-    """Whether all model attention layers use the NSA/DSA sparse path."""
-    return (getattr(model_config, 'uses_device_sparse_mla', False)
-            or getattr(model_config, 'mla_index_topk', None) is not None)
+def _is_sparse_attention(config: 'ModelConfig | CudaGraphMeta') -> bool:
+    """Whether the model or graph runs device-only sparse attention."""
+    return (getattr(config, 'uses_device_sparse_mla', False)
+            or getattr(config, 'mla_index_topk', None) is not None)
 
 
 def _get_device_kv_start_indices(
@@ -399,10 +402,7 @@ class AscendOpsBackend(DefaultOpsBackend):
         )
         is_sparse_attention = _is_sparse_attention(step_context.model_config)
         is_graph = cls.enable_graph and global_is_decoding and step_context.is_decoding
-        # For a single paged verification window, slicing one slot table
-        # costs less than constructing a batched gather. FIA needs host lengths anyway.
-        defer_cpu_seqlens = is_graph and (step_context.max_q_seqlen == 1 or kv_seqlens.numel() > 1)
-        if is_sparse_attention or defer_cpu_seqlens:
+        if is_sparse_attention or is_graph:
             cu_seqlens_q_cpu, kv_seqlens_cpu = None, None
         else:
             cu_seqlens_q_cpu, kv_seqlens_cpu = _get_cpu_attention_metadata(cu_seqlens_q, kv_seqlens)
@@ -581,7 +581,7 @@ class AscendOpsBackend(DefaultOpsBackend):
 
         max_q_seqlen = step_context.max_q_seqlen
         max_kv_seq_len = step_context.max_kv_seqlen
-        if is_sparse_attention or (defer_cpu_seqlens and is_multi_token_decoding):
+        if is_sparse_attention or (is_graph and is_multi_token_decoding):
             # Build all verification slots on device without reading per-request lengths.
             kv_start_indices = _get_device_kv_start_indices(
                 step_context.q_seqlens,
