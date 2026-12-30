@@ -297,3 +297,24 @@ python3 benchmark/profile_restful_api.py --backend lmdeploy --num-prompts 5000 -
 ```
 
 After refreshing, you should be able to see data on the dashboard.
+
+## Request outcomes and API queueing
+
+`lmdeploy:requests_started_total` counts generation attempts, including preprocessing failures.
+`lmdeploy:requests_finished_total` has one terminal `outcome` per attempt. The values are `success`,
+`error`, `abort` (engine cancellation or a stale session) and `cancel` (caller cancellation).
+An engine FINISH settles generation even if the caller disconnects before the final API response.
+Streaming parser or tool validation failures before FINISH count as errors. Later parsing and HTTP or SSE
+delivery failures do not change an already completed generation. In split deployments,
+count completions on Decode for output throughput and inspect Prefill failures separately.
+
+- `lmdeploy:num_api_requests_routed` counts checked-out handles until return, including scoring, pooling and PD receives.
+  `lmdeploy:num_api_requests_waiting` and `lmdeploy:api_handle_waiters` count requests waiting for an ordinary handle.
+  `lmdeploy:api_handle_oldest_wait_seconds` measures the age of the oldest waiter.
+  `lmdeploy:api_handle_wait_seconds` measures successful acquisitions before engine queueing.
+  PD receive handles bypass this queue. Their admission limit is tracked by `lmdeploy:pd_handle_rejections_total`.
+- `lmdeploy:serving` is zero during sleep or drain. An awake worker can still stall.
+  Check `lmdeploy:scheduler_last_update_timestamp_seconds` alongside the scrape target's `up` value.
+- `lmdeploy:metrics_update_failures_total` separates scheduler polling failures from output processing failures.
+  `lmdeploy:metrics_queue_depth` counts pending output batches. Queue depth, handle waits and serving state
+  are available at scrape time even when scheduler polling stalls.
