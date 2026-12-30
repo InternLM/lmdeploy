@@ -13,17 +13,18 @@ from __future__ import annotations
 
 import heapq
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
 
 from lmdeploy.pytorch.long_context import get_last_prefill_save_step
-from lmdeploy.pytorch.messages import SchedulerSequence
+from lmdeploy.pytorch.messages import MessageStatus, SchedulerSequence
+from lmdeploy.pytorch.prefix_cache_state import StorePrefix
 from lmdeploy.utils import get_logger
 
-from .checkpoint import StateCheckpointIndex, checkpoint_anchor_step
+from .checkpoint import StateCheckpointIndex, StateCheckpointVerifyStatus, checkpoint_anchor_step
 from .node import Node, NodeStateCheckpoint
 
 if TYPE_CHECKING:
@@ -399,11 +400,16 @@ class StateCheckpointLifecycle:
         """Evict published checkpoints without removing trie nodes."""
         return self._evict_checkpoints(self._index.unique_nodes(), max_num_checkpoints)
 
+    def evictable_frozen_checkpoints(self) -> Iterable[Node]:
+        """Yield unpinned checkpoints that each own a frozen GPU block."""
+        if self._state_checkpoints_enabled:
+            for node in self._index.unique_nodes():
+                if self._is_evictable_checkpoint(node) and node.state_checkpoint.frozen_block_id >= 0:
+                    yield node
+
     def evict_frozen_checkpoints(self, max_num_blocks: int):
         """Evict checkpoints that each release one frozen KV block."""
-        nodes = (node for node in self._index.unique_nodes()
-                 if node.state_checkpoint is not None and node.state_checkpoint.frozen_block_id >= 0)
-        return self._evict_checkpoints(nodes, max_num_blocks)
+        return self._evict_checkpoints(self.evictable_frozen_checkpoints(), max_num_blocks)
 
     def discard_stale_index_entry(self, node: Node, key: StateCheckpointKey, reason: str):
         """Remove a stale index entry without releasing a valid checkpoint."""
@@ -449,7 +455,38 @@ class StateCheckpointLifecycle:
             return None
         return node
 
-    def _release_replaceable_decode_checkpoint(self, seq: SchedulerSequence, new_step: int):
+    def restored_store_prefix(self, seq: SchedulerSequence, step: int) -> StorePrefix:
+        """Keep the write outcome with the restore, even if the node is
+        evicted."""
+        node = self._find_checkpoint_node(seq, step)
+        checkpoint = node.state_checkpoint if node is not None else None
+        if checkpoint is not None and checkpoint.published and checkpoint.step == step:
+            return checkpoint.store_prefix
+        return StorePrefix()
+
+    def share_decode_snapshot(self, seq: SchedulerSequence, step: int, *, finishing_ids: Collection[int] = ()):
+        """Point at an exact, disposable decode pair.
+
+        Never adopt a prefill entry.
+        """
+        node = self._find_checkpoint_node(seq, step)
+        checkpoint = node.state_checkpoint if node is not None else None
+        if checkpoint is None or checkpoint.decode_producer is None:
+            return
+        key = self._index.make_request_key(seq, step)
+        if self._index.verify_candidate(seq, node, key).status != StateCheckpointVerifyStatus.HIT:
+            return
+        prefix = seq.prefix_cache
+        if step > prefix.last_decode_save_step and self._release_replaceable_decode_checkpoint(
+                seq, step, finishing_ids=finishing_ids):
+            prefix.decode_checkpoint_node = node
+            prefix.last_decode_save_step = step
+
+    def _release_replaceable_decode_checkpoint(self,
+                                               seq: SchedulerSequence,
+                                               new_step: int,
+                                               *,
+                                               finishing_ids: Collection[int] = ()):
         """Release the previous decode checkpoint when replacement is safe."""
         prefix_cache = seq.prefix_cache
         old_node = prefix_cache.decode_checkpoint_node
@@ -464,6 +501,11 @@ class StateCheckpointLifecycle:
 
         if old_checkpoint.pin_count > 0:
             return False
+        if self._pending_decode(old_node, finishing_ids=finishing_ids) and old_checkpoint.decode_producer() is not seq:
+            # Advancing a borrower only drops its own handle. The producer
+            # can still save the pair unless normal eviction reclaims it.
+            prefix_cache.decode_checkpoint_node = None
+            return True
         logger.debug('Release previous decode SSM prefix-cache checkpoint: session_id=%s seq_id=%s '
                      'old_step=%s old_state_idx=%s new_step=%s', seq.session_id, seq.seq_id, old_checkpoint.step,
                      old_checkpoint.slot, new_step)
@@ -471,16 +513,28 @@ class StateCheckpointLifecycle:
         prefix_cache.decode_checkpoint_node = None
         return True
 
+    @staticmethod
+    def _pending_decode(node: Node, *, finishing_ids: Collection[int] = ()):
+        checkpoint = node.state_checkpoint
+        if checkpoint.deferred_start_block is None or checkpoint.decode_producer is None:
+            return False
+        seq = checkpoint.decode_producer()
+        # Only borrower replacement sees the current forward's final saves.
+        # Eviction retains its usual priority for stopped requests.
+        return (seq is not None and seq.prefix_cache.decode_checkpoint_node is node
+                and seq.seq_id in seq.session.sequences
+                and (seq.status in (MessageStatus.RUNNING, MessageStatus.READY) or seq.seq_id in finishing_ids))
+
     def _evict_checkpoints(self, nodes: Iterable[Node], limit: int):
         if not self._state_checkpoints_enabled or limit <= 0:
             return 0
 
-        candidates = [(node.state_checkpoint.last_access_time, id(node), node) for node in nodes
-                      if self._is_evictable_checkpoint(node)]
+        candidates = [(self._pending_decode(node), node.state_checkpoint.last_access_time, id(node), node)
+                      for node in nodes if self._is_evictable_checkpoint(node)]
         heapq.heapify(candidates)
         evicted = 0
         while candidates and evicted < limit:
-            _, _, node = heapq.heappop(candidates)
+            _, _, _, node = heapq.heappop(candidates)
             if not self._is_evictable_checkpoint(node):
                 continue
             checkpoint = node.state_checkpoint
@@ -550,6 +604,10 @@ class StateCheckpointLifecycle:
         checkpoint.published = False
         checkpoint.exact_match_data = None
         checkpoint.last_access_time = 0.0
+        checkpoint.deferred_start_block = None
+        checkpoint.store_prefix = StorePrefix()
+        checkpoint.decode_producer = None
+        checkpoint.generation = object()
         return checkpoint.slot
 
     def _publish_checkpoint(self, node: Node, seq: SchedulerSequence):

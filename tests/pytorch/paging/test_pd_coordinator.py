@@ -511,3 +511,166 @@ def test_export_release_wakes_pressure_wait_without_losing_early_release(release
         assert scheduler.get_session(seq.session_id) is None
 
     asyncio.run(run())
+
+
+def _spec_scheduler(blocks, role=EngineRole.Decode):
+    cache = CacheConfig(max_batches=2, block_size=64, num_gpu_blocks=blocks, num_cpu_blocks=0,
+                        role=role, enable_prefix_caching=True, prefix_cache_token_lookahead=1)
+    return Scheduler(SchedulerConfig(max_batches=2, max_session_len=4096, prefill_interval=16), cache,
+                     SequenceMeta(64, strategy=ARSpecSequenceStrategy()))
+
+
+def _enqueue_spec_receive(scheduler, key, length=1024):
+    tokens = np.arange(length) + key
+    prefill = _spec_scheduler(32, EngineRole.Prefill)
+    source = prefill.add_session(key).add_sequence(tokens, preserve_cache=True)
+    source.prepare_pd_prefill()
+    prefill.block_manager.allocate(source)
+    source.sampling_param.random_seed = 42
+    drafts = list(range(20, 25))
+    source.update_token_ids(np.array([8]), draft_token_ids=np.array(drafts), mode=UpdateTokenMode.PREFILL)
+    handoff = prefill.pd_coordinator.publish(source, 'schema', [], draft_token_ids=drafts)
+    migration = MigrationRequest(protocol=MigrationProtocol.RDMA, remote_engine_id='prefill',
+                                 remote_session_id=key, handoff=handoff)
+    incoming = scheduler.add_session(key).add_sequence(tokens, migration_request=migration)
+    owner = scheduler.pd_coordinator
+    owner.enqueue_receive(incoming)
+    owner.receives[incoming.seq_id].lease_deadline = monotonic() + 300
+    return incoming
+
+
+@pytest.mark.parametrize('blocks', [32, 33, 35, 36])
+def test_spec_receive_leaves_room_for_decode_growth(blocks):
+    scheduler = _spec_scheduler(blocks)
+    active = scheduler.add_session(1).add_sequence(np.arange(15 * 64 - 6))
+    scheduler.block_manager.allocate(active)
+    active.state.activate()
+    active.state.activate()
+    incoming = _enqueue_spec_receive(scheduler, 2)
+
+    # 15 active + 17 for the receive. The next allocation can require
+    # two 64-token pages per row (16 steps with 6 positions each).
+    if blocks < 36:
+        for _ in range(2):
+            assert scheduler.schedule_migration() == []
+            assert incoming.num_blocks == 0
+            assert scheduler.block_manager.get_num_free_gpu_blocks() == blocks - 15
+            assert not scheduler.pd_coordinator.receives[incoming.seq_id].changed.is_set()
+    else:
+        assert scheduler.schedule_migration() == [incoming]
+        assert incoming.num_blocks == 17
+        assert scheduler.block_manager.get_num_free_gpu_blocks() == 4
+    assert scheduler.schedule_running([active], num_required_tokens=12, prealloc_size=96) == [True]
+    assert active.num_blocks == 17
+    if blocks < 36:
+        scheduler.end_session(1)
+        assert scheduler.schedule_migration() == [incoming]
+        assert incoming.num_blocks == 17
+
+
+@pytest.mark.parametrize('blocks, expected', [(17, 1), (34, 1), (37, 1), (38, 2)])
+def test_receive_checks_growth_for_rows_admitted_in_the_same_pass(blocks, expected):
+    scheduler = _spec_scheduler(blocks)
+    requests = [_enqueue_spec_receive(scheduler, i) for i in [1, 2]]
+    # An idle worker can accept a request that just fits.
+    assert scheduler.schedule_migration() == requests[:expected]
+    assert scheduler.block_manager.get_num_free_gpu_blocks() == blocks - 17 * expected
+
+
+def test_deferred_receive_releases_and_rematches_cached_prefix():
+    scheduler = _spec_scheduler(32)
+    original = scheduler.add_session(0).add_sequence(np.arange(1024) + 2)
+    scheduler.block_manager.allocate(original)
+    scheduler.block_trie.allocate(original, token_limit=960)
+    prefix = scheduler.block_manager.get_block_table(original)[:15].copy()
+    scheduler.end_session(0)
+
+    active = scheduler.add_session(1).add_sequence(np.arange(15 * 64 - 6))
+    scheduler.block_manager.allocate(active)
+    active.state.activate()
+    active.state.activate()
+    incoming = _enqueue_spec_receive(scheduler, 2)
+    for _ in range(2):
+        assert scheduler.schedule_migration() == []
+        assert incoming.num_history_ids == incoming.num_blocks == 0
+        assert scheduler.block_manager.get_num_free_gpu_blocks() == 2
+        assert not scheduler.pd_coordinator.external_prefix_cache_queries
+
+    scheduler.end_session(1)
+    assert scheduler.schedule_migration() == [incoming]
+    assert incoming.num_history_ids == 960
+    np.testing.assert_array_equal(scheduler.block_manager.get_block_table(incoming)[:15], prefix)
+    assert scheduler.pd_coordinator.external_prefix_cache_queries == 64
+
+
+def _busy_decode_with_cached_prefix(blocks):
+    scheduler = _spec_scheduler(blocks)
+    cache = scheduler.add_session(0).add_sequence(np.arange(129) + 3000)
+    scheduler.block_manager.allocate(cache)
+    scheduler.block_trie.allocate(cache, token_limit=128)
+    scheduler.end_session(0)
+    active = scheduler.add_session(1).add_sequence(np.arange(15 * 64 - 6))
+    scheduler.block_manager.allocate(active)
+    active.state.activate()
+    active.state.activate()
+    assert scheduler.block_manager.get_num_free_gpu_blocks() == blocks - 17
+    return scheduler
+
+
+@pytest.mark.parametrize('blocks,evictions', [(37, None), (38, 2), (39, 1)])
+def test_receive_only_evicts_if_growth_fits(blocks, evictions):
+    scheduler = _busy_decode_with_cached_prefix(blocks)
+    incoming = _enqueue_spec_receive(scheduler, 2, length=18 * 64)
+    trie = scheduler.block_trie
+    leaf, = trie.leaves
+    parent = leaf.parent
+    stats = trie.stats.snapshot()
+    # Need 19 destination blocks and four growth blocks. With 37 blocks
+    # even evicting both the leaf and its parent can only supply 22.
+    if evictions is None:
+        for _ in range(2):
+            assert scheduler.schedule_migration() == []
+            assert trie.num_evicted_blocks == 0
+            assert trie.leaves == {leaf} and leaf.is_attached() and parent.is_attached()
+            assert trie.stats.snapshot() == stats
+            assert incoming.num_history_ids == incoming.num_blocks == 0
+            assert scheduler.block_manager.get_num_free_gpu_blocks() == 20
+        scheduler.end_session(1)
+        assert scheduler.schedule_migration() == [incoming]
+        assert trie.leaves == {leaf}
+    else:
+        assert scheduler.schedule_migration() == [incoming]
+        assert incoming.num_blocks == 19
+        assert scheduler.block_manager.get_num_free_gpu_blocks() == 4
+        assert trie.num_evicted_blocks == evictions
+        assert trie.leaves == ({parent} if evictions == 1 else set())
+
+
+@pytest.mark.parametrize('hold', ['forward', 'shared', 'remote'])
+def test_receive_does_not_count_unavailable_hanging_blocks(hold, monkeypatch):
+    scheduler = _busy_decode_with_cached_prefix(38)
+    stopped = scheduler.add_session(3).add_sequence([5])
+    scheduler.block_manager.allocate(stopped)
+    stopped.state.stop()
+    blocks = stopped.logical_blocks.get_real_blocks().copy()
+    lifecycle = scheduler.sequence_lifecycle
+    if hold == 'forward':
+        forward = lifecycle.submit_pd_forward([stopped])
+    elif hold == 'shared':
+        scheduler.block_trie.allocator.add_ref_count(blocks, 1)
+    else:
+        monkeypatch.setattr(scheduler.kv_load_coordinator, 'is_remote_ready', lambda seq: seq is stopped)
+    incoming = _enqueue_spec_receive(scheduler, 2, length=18 * 64)
+    assert scheduler.schedule_migration() == []
+    assert scheduler.block_trie.num_evicted_blocks == 0
+    assert stopped.num_blocks == 1
+    assert scheduler.block_manager.get_num_free_gpu_blocks() == 20
+    if hold == 'forward':
+        assert not lifecycle.complete_pd_forward(forward)
+    elif hold == 'shared':
+        scheduler.block_trie.allocator.free(blocks)
+    else:
+        monkeypatch.undo()
+    assert scheduler.schedule_migration() == [incoming]
+    assert stopped.num_blocks == 0
+    assert scheduler.block_manager.get_num_free_gpu_blocks() == 4

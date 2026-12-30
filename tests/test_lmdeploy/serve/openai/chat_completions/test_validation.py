@@ -81,6 +81,64 @@ def test_chat_completions_accepts_null_n_as_unspecified():
     assert check_request(_request(n=None), _server_context()) == ''
 
 
+@pytest.mark.parametrize('tools, expected', [
+    (None, 'none'), ([], 'none'), ([{'type': 'function', 'function': {'name': 'lookup'}}], 'auto'),
+])
+def test_tool_choice_default_follows_request_tools(tools, expected):
+    assert _request(tools=tools).tool_choice == expected
+    for choice in ('auto', 'none', 'required'):
+        request = _request(tools=tools, tool_choice=choice)
+        assert request.tool_choice == choice
+        restored = ChatCompletionRequest.model_validate_json(request.model_dump_json(exclude_defaults=True))
+        assert restored.tool_choice == choice
+
+
+def test_tool_choice_schema_has_no_static_default():
+    assert 'default' not in ChatCompletionRequest.model_json_schema()['properties']['tool_choice']
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('explicit', [False, True])
+@pytest.mark.parametrize('channel', ['commentary', 'analysis'])
+def test_harmony_without_tool_calls(chat_endpoint, monkeypatch, stream, explicit, channel):
+    pytest.importorskip('openai_harmony')
+    from lmdeploy.serve.parsers import _openai_harmony as harmony
+
+    class Parser:
+        current_recipient = None
+        current_channel = channel
+        last_content_delta = '{"query":"hello"}'
+
+        def process(self, token):
+            self.current_recipient = 'functions.lookup'
+
+    monkeypatch.setattr(harmony, 'get_encoding', lambda: None)
+    monkeypatch.setattr(harmony, 'StreamableParser', lambda *args, **kwargs: Parser())
+    _, context = chat_endpoint
+    context.response_parser_cls = harmony.GptOssResponseParser
+    app = FastAPI()
+    register(app, context)
+    payload = dict(model='fake-model', messages=[{'role': 'user', 'content': 'hi'}], stream=stream)
+    if explicit:
+        payload.update(tools=[{'type': 'function', 'function': {'name': 'lookup'}}], tool_choice='none')
+    with TestClient(app) as client:
+        response = client.post('/v1/chat/completions', json=payload)
+    assert response.status_code == 200
+    if stream:
+        choices = [json.loads(line[6:])['choices'][0] for line in response.text.splitlines()
+                   if line.startswith('data: ') and line != 'data: [DONE]']
+        messages = [choice['delta'] for choice in choices]
+    else:
+        choices = response.json()['choices']
+        messages = [choices[0]['message']]
+    assert choices[-1]['finish_reason'] == 'stop'
+    assert not any(message.get('tool_calls') for message in messages)
+    field = 'content' if channel == 'commentary' else 'reasoning_content'
+    assert ''.join(message.get(field) or '' for message in messages) == Parser.last_content_delta
+    if channel == 'analysis':
+        assert not any(message.get('content') for message in messages)
+
+
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('names,parser_name', [
     (None, 'glm47'), ([], 'glm47'), (['other'], 'glm47'),

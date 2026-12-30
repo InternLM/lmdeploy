@@ -1,7 +1,7 @@
 # Intern-Decision
 
-The Intern-Decision family (0.8B, 2B and 4B) answers structured questions by
-**scoring** instead of generating. A Systemone request holds a `state`, up to 32 `questions` and optional image `assets`. The model
+Intern-Decision and Sage-Decision-1.5 answer structured questions by
+**scoring** instead of generating. A Systemone request holds a `state`, `questions` (up to 32 by default) and optional image `assets`. The model
 reads one prompt that ends in a JSON skeleton with a `<decision>` marker per question, and the logits right before
 each marker, restricted to that question's answer symbols (`A`, `B`, ...), give the answer distribution.
 
@@ -15,6 +15,30 @@ Only `SystemoneRequest` / `SystemoneResponse` and `OpenAIDecisionRequest` / `Ope
 are wire schemas. The parser adapts OpenAI input into a private `_DecisionRow` containing `state`, `questions`
 and `images`; it does not accept the former native request format or emit its response envelope.
 
+## Sage-Decision-1.5
+
+Use [Sage-Decision-1.5-9B](https://huggingface.co/internlm/Sage-Decision-1.5-9B) with PyTorch and
+`--task intern-decision`. Both the published `sage_decision_attention` key and the legacy
+`intern_decision_attention` key support `noncausal_full_attention`. Only full attention becomes bidirectional.
+GDN stays causal. Checkpoints without either key keep v1 behavior. Keep the checkpoint's `inference.py` or set `--decision-temperature 1.13924391` for the 9B model.
+
+Bidirectional scoring requires the checkpoint's HF chat template. Leave `--chat-template` unset.
+Disable prefix caching and external KV connectors for bidirectional checkpoints. The entire prompt after image
+expansion must fit in one prefill. To accept up to 32,768 input tokens, use
+`--session-len 32769 --max-prefill-token-num 32768`. The server requires the input length to be strictly less
+than the session limit and rejects requests that exceed the effective prefill budget.
+
+The limits below are defaults. Set these environment variables before starting the server to change them.
+
+- `INTERN_DECISION_MAX_QUESTIONS` defaults to 32. `INTERN_DECISION_MAX_CHOICES` defaults to 62 and supports up to
+  1203 choices. Existing single-token CJK characters extend the original 62 symbols in code point order.
+  The legacy `INTERN_DECISION_CAPACITY` sets the default and upper bound for the choice limit when supplied.
+- `INTERN_DECISION_MIN_PIXELS`, `INTERN_DECISION_MAX_PIXELS_PER_IMAGE` and `INTERN_DECISION_MAX_PIXELS_PER_REQUEST`
+  default to 65,536, 1,048,576 and 4,194,304 pixels respectively. The per-image and total ceilings are independent.
+  Images must fit both bounds after alignment. Systemone checks the original 280–1568 pixels per side before resizing.
+- `INTERN_DECISION_MAX_IMAGE_BYTES` applies only to `/v1/decisions` and defaults to 10 MiB.
+  Systemone retains its 16 MiB file and 32 MiB body limits.
+
 ## Supported checkpoints
 
 | Checkpoint weights                                                           | Calibration temperature | Backend | HTTP protocols                      |
@@ -22,10 +46,11 @@ and `images`; it does not accept the former native request format or emit its re
 | [Intern-Decision-0.8B](https://huggingface.co/internlm/Intern-Decision-0.8B) |          2.747760550703 | PyTorch | OpenAI Decisions subset / Systemone |
 | [Intern-Decision-2B](https://huggingface.co/internlm/Intern-Decision-2B)     |          2.100509348278 | PyTorch | OpenAI Decisions subset / Systemone |
 | [Intern-Decision-4B](https://huggingface.co/internlm/Intern-Decision-4B)     |              1.99241824 | PyTorch | OpenAI Decisions subset / Systemone |
+| [Sage-Decision-1.5-9B](https://huggingface.co/internlm/Sage-Decision-1.5-9B) |              1.13924391 | PyTorch | OpenAI Decisions subset / Systemone |
 
-All three checkpoints share the parser and scoring implementation. Local checkpoint metadata, tokenizer and
-processor checks cover all three sizes; these CPU checks do not load model weights or establish GPU accuracy
-or latency parity. Full-weight text evaluation on A100 covers all three sizes (seven suites, 10,751 requests /
+All checkpoints share the parser and scoring implementation. The following metadata, tokenizer and
+processor checks cover the three v1 sizes. These CPU checks do not load model weights or establish GPU accuracy
+or latency parity. Full-weight text evaluation on A100 covers the three v1 sizes (seven suites, 10,751 requests /
 12,351 decision fields per model). These checks do not establish numerical parity with the published reference.
 Additional full-weight text and image results for 4B are reported in the H200 section below. The tested GPU precision
 is BF16; quantized decision scoring has not been validated. TurboMind decision scoring and a Python Pipeline decision entry point are not supported.
@@ -153,7 +178,7 @@ lmdeploy serve api_server /path/to/Intern-Decision-0.8B --task intern-decision -
 ```
 
 `--task intern-decision` enables decision scoring on the PyTorch backend. The old checkpoint-name task values are
-no longer accepted. All PyTorch engine options (batch size, TP, prefix caching, ...) remain available. Decision
+no longer accepted. Batch size and TP remain configurable. Only causal checkpoints support prefix caching. Decision
 requests use input scoring and generate no tokens.
 
 This task uses an Intern-Decision model subclass for unquantized dense Qwen3.5 checkpoints. It stores text
@@ -183,7 +208,7 @@ Startup resolves decision calibration in this order:
 1. Explicit `--decision-temperature` (Python `serve(..., decision_temperature=...)`).
 2. A finite positive `DEFAULT_TEMPERATURE` constant in the resolved checkpoint's `inference.py`, read using AST
    parsing without executing the file.
-3. The known temperature in the table above, matched against the final directory/repository name of the original
+3. For v1 only, the known temperature in the table above, matched against the final directory name of the original
    `model_path`, case-insensitively. Only exact `Intern-Decision-0.8B`, `Intern-Decision-2B` and `Intern-Decision-4B`
    names match; the served `--model-name` alias is not used.
 
@@ -249,7 +274,7 @@ curl http://localhost:23333/v1/systemone \
 ```
 
 Images are converted to RGB without EXIF rotation and resized with the source service's 32-pixel alignment,
-1024-visual-token per-image budget and 4096-token image-group budget. Invalid image content or references return
+default 1024-visual-token per-image budget and 4096-token image-group budget. Invalid image content or references return
 400; schema errors, including the removed `images` field, return 422; size limits return 413. These policies apply
 to `/v1/systemone`; the `/v1/decisions` image contract is preserved.
 
@@ -301,15 +326,15 @@ send `model`, a string or message-array `input`, and a `questions` array to `/v1
 Image references accept HTTP(S) URLs and inline `data:image/...;base64,...` URLs, using the shared media loader's
 URL restrictions and configured domain allowlist. Server file paths are not accepted. Image `detail` may be omitted,
 `null`, or `"auto"`; other profiles are rejected. Each request accepts at most eight image occurrences across `input` and all question `instructions`, including repeats.
-Inline and downloaded images must be static PNG, JPEG, WEBP or GIF, at most 10 MiB of decoded file bytes,
+Inline and downloaded images must be static PNG, JPEG, WEBP or GIF, with a default file size limit of 10 MiB,
 20 million pixels, 20000 pixels on either side, and a 200:1 aspect ratio. Invalid image content returns 422 with
-the source field location. HTTP downloads enforce the 10 MiB limit while streaming, reject an oversized declared
+the source field location. HTTP downloads enforce the configured byte limit while streaming, reject an oversized declared
 `Content-Length` before reading the body, and close the response on overflow. Redirect bodies are discarded and
 each target is checked against the URL restrictions. Downloads request `Accept-Encoding: identity`; responses
 with another `Content-Encoding` are rejected with 422 to avoid unbounded HTTP decompression. This limits the
 downloaded file payload, not total process memory or decoded pixel storage. Shared-loader callers that do not
 set a download budget retain their existing compression support. Images are converted to RGB and resized on a
-32-pixel grid with a 1024-token per-image budget and a 4096-token total budget, divided by the number of image
+32-pixel grid with a default 1024-token per-image budget and a 4096-token total budget, divided by the number of image
 occurrences, following a8fe089.
 
 The parser collects images in encounter order across all messages and writes one-based `image_index` references
@@ -342,10 +367,10 @@ For example, a question can carry its own image and structured evidence:
 These content blocks extend the a8fe089 deployment adapter; existing checkpoint limits and `detail=auto` policy
 remain in effect. They do not add tool records, prompt-cache controls or other image detail profiles.
 
-Requests contain 1–32 questions. Each `instructions` accepts a string or a nonempty array of
-`input_text`, `input_image` and `input_json` blocks. Choice questions have 2–62 unique string or boolean
+By default, requests contain 1–32 questions. Each `instructions` accepts a string or a nonempty array of
+`input_text`, `input_image` and `input_json` blocks. Choice questions default to 2–62 unique string or boolean
 values; `true` and `"true"` are distinct. String choice values must not be blank.
-Score questions have 2–62 ordered levels with a label and optional description. The 62-level limit is a local extension
+Score questions allow 2–62 ordered levels by default, each with a label and optional description. This is a local extension
 matching the reference deployment; the OpenAI API currently documents a maximum of 10.
 Question names may be omitted or `null`; supplied names must be nonblank and unique. Answers retain request order
 and the supplied name, or `null` when unnamed. Internally generated field names prevent collisions;
@@ -423,22 +448,21 @@ loaded `DecisionEncoder`:
    Shared startup metadata validates marker/answer token IDs using the
    engine's existing tokenizer; it does not load a second tokenizer or processor.
 2. The parser sets `do_preprocess=True`, `enable_thinking=False` and `add_vision_id=True`, reusing ordinary chat
-   preprocessing with the service's configured template. Use the checkpoint's HF template; it trims the final
-   assistant terminator. Images use the already loaded processor to tokenize and expand visual tokens.
+   preprocessing with the checkpoint's HF template. Bidirectional scoring keeps the final assistant terminator.
+   Causal v1 trims it. The processor expands visual tokens without resizing the prepared images again.
 3. After preprocessing, the parser locates `<decision>` in the final input IDs and sets `logprob_start_len` to the
    position immediately before the first marker. It saves each question's scoring row index and the expected
    row count. Image token counts need not be predicted beforehand.
 4. `GenerationConfig(max_new_tokens=0, logprobs=0, logprob_extra_token_ids=...)` requests input scoring. The engine projects
-   the LM head for the selected suffix and returns the requested 62 candidate scores on those rows, independent of
-   top-k rank. This limits the returned scores, not the vocabulary dimension of the LM-head projection.
+   the LM head for the selected suffix and returns scores only for the candidate IDs used by this request, independent of
+   top-k rank. The LM head still projects over the full vocabulary.
 5. The parser validates the returned row count, selects rows using the saved indices and each question's candidate
    symbols, applies
-   softmax and temperature calibration, and constructs the response. Raw logits and raw log probabilities both
-   support this candidate normalization.
+   softmax and temperature calibration to the raw logits, and constructs the response.
 
-This is prefill-only execution, possibly split into prefill chunks; it never enters autoregressive decode. Scheduling,
-session cleanup and cancellation reuse `ServerContext.create_session` and the shared request-cleanup helper.
-Prefix reuse stops before the requested scoring positions so those scores are recomputed.
+Scoring ends after prefill. Causal v1 can use chunked prefill and reuse cached prefixes up to the scoring positions.
+Bidirectional scoring requires the entire input in one pass. Both paths use `ServerContext.create_session`
+and the shared request-cleanup helper for session management and cancellation.
 
 Both decision protocols prepare images in a worker thread. Prepared images belong to the request, and repeated
 references share decoded and resized images. Partial preparation failures close the prepared images. Shared
@@ -453,7 +477,8 @@ preprocessing consumes PIL-backed blocks and expands visual tokens without downl
 - After image expansion, input must be shorter than the engine's session length,
   which is the model's own context window unless overridden by `--session-len`.
   Longer inputs are rejected, never truncated.
-- Native requests contain 1–32 questions. Each `choice` or `score` question has 1–62 options, assigned
+- Bidirectional scoring requires CUDA, `dcp=1`, no prefix caching or external KV connector, and a single prefill.
+- By default, Systemone requests contain 1–32 questions. Each `choice` or `score` question has 1–62 options, assigned
   answer symbols in request order. The original option labels are restored in the response.
 - Systemone `model` may be omitted or empty, or match the served model name (`--model-name`, default: the model path),
   `InternLM/<served-name>`, or `internlm/<lowercase-served-name>`. Set `--model-name` explicitly for a short name.

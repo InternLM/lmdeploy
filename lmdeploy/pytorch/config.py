@@ -191,6 +191,7 @@ class CacheConfig:
     prefix_cache_state_budget: int = 0
     prefix_cache_decode_state_interval: int = 0
     prefix_cache_decode_save_first: bool = False
+    prefix_cache_decode_store_last_only: bool = field(default=False, kw_only=True)
     prefill_save_alignment: int = 1024
     prefill_save_last_only: bool = False
     mooncake_state_save_slots: int = 8
@@ -209,6 +210,22 @@ class CacheConfig:
     role: EngineRole = EngineRole.Hybrid
     migration_backend: MigrationBackend = MigrationBackend.DLSlime
     kv_transfer_config: KVTransferConfig | None = None
+    requires_single_prefill: bool = False
+    # Only set on the target after validating the resolved DFlash2 pair.
+    dflash2_piecewise: bool = False
+    max_session_len: int | None = None
+    # Extra positions visible to decode kernels before stopping is checked.
+    decode_lookahead: int = 0
+
+    def resolve_session_len(self, session_len: int | None) -> int:
+        """Limit a session to the usable unsharded cache, reserving one spare
+        block."""
+        block_size = self.block_size * self.dcp
+        capacity = (self.num_gpu_blocks - self.num_reserved_gpu_blocks) * block_size
+        if 0 < self.window_size <= capacity:
+            capacity = (1 << 63) - 1
+        limit = capacity - block_size
+        return limit if session_len is None else min(limit, session_len)
 
     def __post_init__(self):
         """Post init."""
@@ -270,6 +287,21 @@ class CacheConfig:
             raise ValueError('Store checkpoint interval must align to both the compact stride (64) '
                              'and prefill saves')
         return interval
+
+    def validate_decode_store_layout(self) -> None:
+        """Check the requested policy after the model's state layout is
+        resolved."""
+        if self.prefix_cache_decode_store_last_only and self.compact_state_capacity is None:
+            raise ValueError('--prefix-cache-decode-store-last-only requires the compact state layout. '
+                             'Remove this option for the legacy layout.')
+
+    @property
+    def defer_decode_store_save(self) -> bool:
+        """Only hybrid Store producers with a decode phase can defer
+        publication."""
+        return bool(self.prefix_cache_decode_store_last_only and self.enable_decode_checkpoints
+                    and self.num_store_state_caches
+                    and self.role != EngineRole.Prefill)
 
     @property
     def enable_decode_checkpoints(self) -> bool:
@@ -682,6 +714,11 @@ class ModelConfig:
 
     # update cache config
     update_cache_config_func: Any = None
+    validate_cache_config_func: Callable | None = None
+    draft_weight_names: tuple[str, ...] = ()
+    uses_device_sparse_mla: bool = False
+    # Per-token temporary storage retained for the lifetime of the KV cache.
+    cache_workspace_bytes_per_token: int = 0
 
     # Number of contiguous TP ranks that own the same logical KV-head shard.
     num_replicate_key_value_heads: int = 1
@@ -1000,6 +1037,7 @@ class SpecDecodeConfig:
     target_layer_ids: tuple[int, ...] | None = None
     mask_token_id: int | None = None
     dspark: DSparkConfig | None = None
+    enable_adaptive_verification: bool = False
 
     @classmethod
     def from_config(
@@ -1147,6 +1185,8 @@ class SpecDecodeConfig:
                                        kernel_block_size=target_cache_cfg.kernel_block_size,
                                        num_cpu_blocks=target_cache_cfg.num_cpu_blocks,
                                        num_gpu_blocks=target_cache_cfg.num_gpu_blocks,
+                                       max_session_len=target_cache_cfg.max_session_len,
+                                       decode_lookahead=target_cache_cfg.decode_lookahead,
                                        cache_max_entry_count=target_cache_cfg.cache_max_entry_count,
                                        max_prefill_token_num=target_cache_cfg.max_prefill_token_num,
                                        cudagraph_capture_batch_sizes=target_cache_cfg.cudagraph_capture_batch_sizes,
@@ -1274,13 +1314,13 @@ class QuantizationConfig:
             hf_quant_config=quant_config,
         )
 
-    def get_quant_method(self, prefix: str = '', module_kind: str = 'linear'):
+    def get_quant_method(self, prefix: str = '', module_kind: str = 'linear', *, num_experts: int | None = None):
         """Get quant method for module."""
         if module_kind not in {'linear', 'moe', 'norm'}:
             raise ValueError(f'Unsupported quant module kind: {module_kind}')
         if self.quant_method == 'modelslim':
             from lmdeploy.pytorch.backends.ascend.modelslim import get_modelslim_quant_method
-            return get_modelslim_quant_method(self, prefix, module_kind)
+            return get_modelslim_quant_method(self, prefix, module_kind, num_experts)
         if self.quant_method == 'compressed-tensors':
             if module_kind == 'norm':
                 return None

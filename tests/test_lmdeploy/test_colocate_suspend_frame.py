@@ -1275,7 +1275,9 @@ def test_model_agent_sleep_aligns_dispatched_steps_across_tp_ranks(monkeypatch):
             assert all(agent._in_que.empty() and agent._pre_in_que.empty() for agent in agents)
         finally:
             release_rank1_step1.set()
-            for agent in agents:
+            # Unwind agents in LIFO order so nested thread-local torch.inference_mode()
+            # guards on the shared test event loop exit in stack order.
+            for agent in reversed(agents):
                 for task in (agent._background_task, agent._preprocess_task):
                     if task is not None and not task.done():
                         task.cancel()
@@ -1284,6 +1286,7 @@ def test_model_agent_sleep_aligns_dispatched_steps_across_tp_ranks(monkeypatch):
                     return_exceptions=True)
 
     asyncio.run(run())
+    assert not torch.is_inference_mode_enabled()
 
 
 def test_mp_executor_rejects_suspend_sleep_and_mp_engine_forwards_mode():

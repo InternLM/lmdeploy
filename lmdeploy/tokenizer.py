@@ -13,6 +13,12 @@ from lmdeploy.utils import get_logger
 # importing are starting from the package root lmdeploy
 
 
+# Inspect a bounded number of IDs in one call, allowing for skipped special tokens.
+_DETOKENIZE_CONTEXT_TOKENS = 16
+# A UTF-8 character split at the start of the suffix can consume at most three more bytes.
+_MIN_UTF8_CONTEXT_BYTES = 4
+
+
 @lru_cache(maxsize=1)
 def _byte_level_decoder() -> dict[str, int]:
     from transformers.convert_slow_tokenizer import bytes_to_unicode
@@ -532,6 +538,30 @@ class Tokenizer:
             str: text of decoding tokens.
         """
         return self.model.decode(t, offset, skip_special_tokens)
+
+    def detokenize_context(self, prompt: list[int], skip_special_tokens: bool) -> list[int]:
+        """Copy just the prompt context needed to decode the first PD chunk.
+
+        A plain ByteLevel decoder concatenates token bytes and decodes UTF-8. A character straddling the cut can consume
+        at most three bytes after it. With four or more visible bytes the cut can only change a common prefix of the two
+        strings compared by detokenize_incrementally.
+        """
+        if len(prompt) > _DETOKENIZE_CONTEXT_TOKENS and type(self.model) is HuggingFaceTokenizer:
+            from tokenizers.decoders import ByteLevel
+            from transformers import PreTrainedTokenizerFast
+
+            hf = self.model.model
+            # Tokenizers with custom conversion, normalization or chained
+            # decoders can still depend on the full context.
+            if type(hf) is PreTrainedTokenizerFast and isinstance(hf.backend_tokenizer.decoder, ByteLevel):
+                tail = prompt[-_DETOKENIZE_CONTEXT_TOKENS:]
+                pieces = hf.convert_ids_to_tokens(tail, skip_special_tokens=skip_special_tokens)
+                # Each ByteLevel symbol represents one byte. Literal added tokens
+                # can encode to more bytes, so this is a conservative lower bound.
+                min_bytes = sum(len(piece) for piece in pieces if piece)
+                if min_bytes >= _MIN_UTF8_CONTEXT_BYTES:
+                    return tail
+        return prompt.copy()
 
     def detokenize_incrementally(self,
                                  all_input_ids: Sequence[int],

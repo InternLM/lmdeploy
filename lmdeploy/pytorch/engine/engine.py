@@ -196,6 +196,18 @@ class Engine(EngineBase):
                                                                        )
         _validate_runai_speculative_loading(self.specdecode_config, dist_config, engine_config.empty_init)
 
+        # Mirror the scheduler reservation in both target and draft cache bounds.
+        cache_config.decode_lookahead = scheduler_config.prefill_interval
+        if self.specdecode_config is not None:
+            if self.specdecode_config.method == 'deepseek_mtp':
+                from lmdeploy.pytorch.strategies.ar_spec.engine import ARSpecEngineStrategy
+
+                strategy = ARSpecEngineStrategy(scheduler_config, cache_config,
+                                                self.specdecode_config.num_speculative_tokens)
+                cache_config.decode_lookahead = strategy.get_prealloc_size(True)
+            if self.specdecode_config.cache_config is not None:
+                self.specdecode_config.cache_config.decode_lookahead = cache_config.decode_lookahead
+
         # build model agent
         self.executor = build_executor(
             model_path,
@@ -252,6 +264,7 @@ class Engine(EngineBase):
         self.max_session_len = self._get_max_session_len()
         self.engine_config.num_cpu_blocks = self.cache_config.num_cpu_blocks
         self.engine_config.num_gpu_blocks = self.cache_config.num_gpu_blocks
+        self.engine_config.max_prefill_token_num = self.cache_config.max_prefill_token_num
 
         self.req_manager = self._bind_request_manager()
         # Empty init deliberately omits weights and KV cache readiness. Keep
@@ -360,20 +373,7 @@ class Engine(EngineBase):
 
     def _get_max_session_len(self):
         """Get max session len."""
-        session_len = self.scheduler_config.max_session_len
-        num_gpu_blocks = self.cache_config.num_gpu_blocks - self.cache_config.num_reserved_gpu_blocks
-        # Convert per-rank physical cache capacity to unsharded token capacity.
-        scheduler_block_size = self.cache_config.block_size * self.cache_config.dcp
-        max_tokens = num_gpu_blocks * scheduler_block_size
-        window_size = self.cache_config.window_size
-        if window_size > 0 and window_size <= max_tokens:
-            max_tokens = (1 << 63) - 1
-        max_tokens -= scheduler_block_size
-        if session_len is None:
-            session_len = max_tokens
-        else:
-            session_len = min(max_tokens, session_len)
-        return session_len
+        return self.cache_config.resolve_session_len(self.scheduler_config.max_session_len)
 
     def _on_add_session(self, reqs: list[Request], **kwargs):
         """On add session callback."""
@@ -566,6 +566,15 @@ class Engine(EngineBase):
                 continue
             # TODO: support 1 session n sequence
             sampling_param = req.data['sampling_param']
+            # Check the expanded prompt before allocating a sequence, including for direct Engine callers.
+            if self.cache_config.requires_single_prefill and (
+                    sess.sequences or sampling_param.max_new_tokens != 0
+                    or len(req.data['token_ids']) > self.cache_config.max_prefill_token_num
+                    or req.data.get('migration_request') is not None or req.data.get('preserve_cache')
+                    or req.data.get('with_cache')):
+                self._response(req.resp, ResponseType.NOT_SUPPORTED,
+                               err_msg='Noncausal Decision requires a single prefill without history or decoding.')
+                continue
             if len(sess.sequences) == 0:
                 migration_request = req.data.get('migration_request')
                 assert len(req.data['token_ids']) > 0, ('Empty input is not allowed.')
@@ -924,8 +933,14 @@ class Engine(EngineBase):
                     finally:
                         if engine_loop is not None:
                             engine_loop.stop()
-                    if needs_drain:
+                    # Any speculative TP broadcast may outlive the last result.
+                    # Drain all ranks before release tears down HCCL.
+                    spec = getattr(self, 'specdecode_config', None)
+                    drain_draft = (spec is not None and self.executor.device_type in ('ascend', 'npu')
+                                   and self.executor.dist_config.attn_tp > 1)
+                    if needs_drain or drain_draft:
                         await self.executor.drain_for_shutdown()
+                    if needs_drain:
                         self.scheduler.finish_kv_transfers_after_worker_drain()
                 except BaseException:
                     # A failed drain is not proof that scheduler leases can

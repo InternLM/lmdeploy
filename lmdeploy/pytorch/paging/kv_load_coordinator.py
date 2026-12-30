@@ -496,9 +496,10 @@ class KVLoadCoordinator:
         """
         seq = record.seq
         if self.state_manager is not None:
-            # The old partial local checkpoint no longer needs private blocks:
-            # this load has filled the complete prefix through remote_step.
-            seq.prefix_cache.recompute_overlap.clear_tracking()
+            # The load replaces the fresh range, but allocation resumes at the
+            # trie cursor. Keep the mappings for private blocks before it so
+            # checkpoint snapshots still refer to the trie-owned prefix.
+            seq.prefix_cache.recompute_overlap.clear_fresh_block_range()
         # Limit trie publication to the successfully loaded prefix. The request
         # may already own preallocated blocks after remote_step.
         seq.kv_token_limit = record.remote_step
@@ -538,6 +539,11 @@ class KVLoadCoordinator:
         """
         seq = record.seq
         if self.state_manager is not None:
+            # A failed Store load invalidates the checkpoint coverage used
+            # to size the remaining prefill. Clear it before the admission
+            # gates run. Clearing it only at the next lookup can turn an
+            # admitted short request into a second active chunk chain.
+            seq.prefix_cache.store_prefill_predecessor = 0
             seq.state.release_paging_resources()
             return
         load_start_blocks = record.load_start_step // seq.block_size

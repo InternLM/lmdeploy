@@ -45,6 +45,7 @@ def test_mtp_resume_recomputes_replay_state(model_paradigm, enable_replayssm, st
     assert seq.status == MessageStatus.STOPPED and seq.logical_state == slot
 
     engine = Engine.__new__(Engine)
+    engine.cache_config = cache
     engine.scheduler = scheduler
     engine.executor = SimpleNamespace(model_config=SimpleNamespace(
         enable_replayssm=enable_replayssm, model_paradigm=model_paradigm))

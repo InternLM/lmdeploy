@@ -5,7 +5,7 @@ from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import wraps
+from functools import cached_property, wraps
 from typing import Any, Protocol, TypeVar, overload
 
 import torch
@@ -142,13 +142,15 @@ class PaddedTensorOutputAdapter:
     def copy(self, destination: Any, source: Any) -> None:
         execution = _ACTIVE_EXECUTION.get()
         token_axis = self.token_axis % destination.ndim
+        if execution.raw_tokens == execution.token_bucket:
+            if source is not destination:
+                destination.copy_(source)
+            return
         destination.narrow(token_axis, 0, execution.raw_tokens).copy_(source)
-        if execution.raw_tokens < execution.token_bucket:
-            destination.narrow(token_axis, execution.raw_tokens,
-                               execution.token_bucket - execution.raw_tokens).zero_()
+        destination.narrow(token_axis, execution.raw_tokens, execution.token_bucket - execution.raw_tokens).zero_()
 
 
-class ViewTolerantPaddedAdapter:
+class ViewTolerantPaddedAdapter(PaddedTensorOutputAdapter):
     """Bind a raw-token eager result into bucket-shaped stable storage.
 
     Like :class:`PaddedTensorOutputAdapter`, but accepts view or aliased eager
@@ -156,9 +158,6 @@ class ViewTolerantPaddedAdapter:
     data into a fresh bucket-shaped bridge. Operators whose eager results are
     views rather than owned storages use this adapter instead.
     """
-
-    def __init__(self, token_axis: int = 0) -> None:
-        self.token_axis = token_axis
 
     def allocate(
         self,
@@ -185,14 +184,6 @@ class ViewTolerantPaddedAdapter:
             return output.new_empty(tuple(shape))
         return bridge_pool.allocate_padded_tensor(output, shape, token_axis)
 
-    def copy(self, destination: Any, source: Any) -> None:
-        execution = _ACTIVE_EXECUTION.get()
-        token_axis = self.token_axis % destination.ndim
-        destination.narrow(token_axis, 0, execution.raw_tokens).copy_(source)
-        if execution.raw_tokens < execution.token_bucket:
-            destination.narrow(token_axis, execution.raw_tokens,
-                               execution.token_bucket - execution.raw_tokens).zero_()
-
 
 @dataclass(frozen=True)
 class BoundaryDeclaration:
@@ -201,6 +192,8 @@ class BoundaryDeclaration:
     func: Callable[..., Any]
     adapter_factory: Callable[[], BoundaryAdapter] | None
     reuse_bridge_after_next_step: bool
+    replay_out_kwarg: str | None = None
+    is_static_callback: Callable[[object], bool] | None = None
 
 
 class _Builder(Protocol):
@@ -228,6 +221,8 @@ def eager_boundary(
     adapter_factory: Callable[[], BoundaryAdapter] | None = None,
     reuse_bridge_after_next_step: bool = False,
     eager_only_output: bool = False,
+    replay_out_kwarg: str | None = None,
+    is_static_callback: Callable[[object], bool] | None = None,
 ) -> Callable[[_CallableT], _CallableT]:
     ...
 
@@ -238,6 +233,8 @@ def eager_boundary(
     adapter_factory: Callable[[], BoundaryAdapter] | None = None,
     reuse_bridge_after_next_step: bool = False,
     eager_only_output: bool = False,
+    replay_out_kwarg: str | None = None,
+    is_static_callback: Callable[[object], bool] | None = None,
 ) -> _CallableT | Callable[[_CallableT], _CallableT]:
     """Declare a function that must execute eagerly between graph pieces.
 
@@ -245,6 +242,14 @@ def eager_boundary(
     eager boundary.
     ``eager_only_output`` keeps a dynamic Python result for later eager steps;
     that result must never be consumed by a captured graph piece.
+    ``replay_out_kwarg`` lets an operator write a tensor result directly to its
+    bridge during replay when inputs have fixed bindings and disjoint storage.
+    An adapter can name one validated_replay_kwarg and implement
+    validate_replay_output(bridge, args, kwargs) to check its live storage
+    on each replay. All other inputs must still pass the fixed binding check.
+    The operator may decline and return a fresh tensor.
+    ``is_static_callback`` can identify an operator's tensor-free callbacks
+    by identity. Frame references and eager slots remain dynamic.
     """
 
     if func is None:
@@ -253,15 +258,20 @@ def eager_boundary(
             adapter_factory=adapter_factory,
             reuse_bridge_after_next_step=reuse_bridge_after_next_step,
             eager_only_output=eager_only_output,
+            replay_out_kwarg=replay_out_kwarg,
+            is_static_callback=is_static_callback,
         )
 
-    if eager_only_output and (adapter_factory is not None or reuse_bridge_after_next_step):
+    if eager_only_output and (adapter_factory is not None or reuse_bridge_after_next_step
+                              or replay_out_kwarg is not None):
         raise ValueError('an eager-only output cannot also use a graph bridge')
 
     declaration = BoundaryDeclaration(
         func=func,
         adapter_factory=None if eager_only_output else adapter_factory or FixedOutputAdapter,
         reuse_bridge_after_next_step=reuse_bridge_after_next_step,
+        replay_out_kwarg=replay_out_kwarg,
+        is_static_callback=is_static_callback,
     )
 
     @wraps(func)
@@ -317,20 +327,36 @@ class _BridgeOutput:
 _EagerOutputBinding = _BridgeOutput | _EagerValueSlot
 
 
-def _tensor_storage_pointers(value: Any) -> tuple[int, ...]:
+def _tensor_storages(value: Any) -> Iterable[torch.UntypedStorage]:
     if isinstance(value, torch.Tensor):
-        return (value.untyped_storage().data_ptr(), )
-    if isinstance(value, (tuple, list)):
-        pointers: list[int] = []
-        for item in value:
-            pointers.extend(_tensor_storage_pointers(item))
-        return tuple(pointers)
-    if isinstance(value, dict):
-        pointers = []
-        for item in value.values():
-            pointers.extend(_tensor_storage_pointers(item))
-        return tuple(pointers)
-    return ()
+        yield value.untyped_storage()
+    elif isinstance(value, (tuple, list, dict)):
+        for item in value.values() if isinstance(value, dict) else value:
+            yield from _tensor_storages(item)
+
+
+def _disjoint_storage(output: torch.Tensor, inputs: Any,
+                      is_static_callback: Callable[[object], bool] | None = None) -> bool:
+    """Allow direct writes only when every bound input is provably disjoint."""
+    storage = output.untyped_storage()
+    begin = storage.data_ptr()
+    end = begin + storage.nbytes()
+
+    def disjoint(value):
+        if type(value) in (torch.Tensor, torch.nn.Parameter):
+            # Imported views can start inside another storage, e.g. via DLPack.
+            other = value.untyped_storage()
+            address = other.data_ptr()
+            return address >= end or address + other.nbytes() <= begin
+        if type(value) in (tuple, list):
+            return all(disjoint(item) for item in value)
+        if type(value) is dict:
+            return all(disjoint(key) and disjoint(item) for key, item in value.items())
+        # Opaque objects and container subclasses can hold hidden tensor aliases.
+        return (type(value) in _EAGER_CONSTANT_TYPES
+                or (is_static_callback is not None and callable(value) and is_static_callback(value)))
+
+    return disjoint(inputs)
 
 
 @dataclass
@@ -377,7 +403,7 @@ class ReusableBridgePool:
 
     def release(self, bridge: Any) -> None:
         """Logically release pool-owned tensors contained in a bridge tree."""
-        pointers = frozenset(_tensor_storage_pointers(bridge))
+        pointers = frozenset(storage.data_ptr() for storage in _tensor_storages(bridge))
         for slot in self._tensor_slots:
             if slot.tensor.untyped_storage().data_ptr() in pointers:
                 slot.available = True
@@ -450,8 +476,7 @@ class GraphStep:
         return f'graph:{self.index}'
 
     def run(self, _frame_inputs: Mapping[str, Any] | None = None) -> None:
-        with record_function(f'piecewise::{self.label}'):
-            self.graph.replay()
+        self.graph.replay()
 
 
 @dataclass(frozen=True)
@@ -462,17 +487,41 @@ class EagerStep:
     args: tuple[Any, ...]
     kwargs: dict[str, Any]
     output: _EagerOutputBinding
+    validate_replay_output: Callable[..., bool] | None = None
 
     @property
     def label(self) -> str:
         return f'eager:{self.declaration.func.__qualname__}'
 
+    @cached_property
+    def _live_args(self):
+        return tuple((i, v) for i, v in enumerate(self.args) if isinstance(v, (_FrameValueRef, _EagerValueSlot)))
+
+    @cached_property
+    def _live_kwargs(self):
+        return tuple((k, v) for k, v in self.kwargs.items() if isinstance(v, (_FrameValueRef, _EagerValueSlot)))
+
     def run(self, frame_inputs: Mapping[str, Any] | None = None) -> None:
+        # Only cache binding positions. Never retain a resolved request or
+        # modify the plan's fixed arguments, including when validation fails.
         frame_inputs = {} if frame_inputs is None else frame_inputs
-        with record_function(f'piecewise::{self.label}'):
-            args = tuple(_resolve_eager_argument(value, frame_inputs) for value in self.args)
-            kwargs = {name: _resolve_eager_argument(value, frame_inputs) for name, value in self.kwargs.items()}
-            self.output.bind(self.declaration.func(*args, **kwargs))
+        args = self.args
+        if self._live_args:
+            values = list(args)
+            for i, ref in self._live_args:
+                values[i] = _resolve_eager_argument(ref, frame_inputs)
+            args = tuple(values)
+        kwargs = self.kwargs
+        if self._live_kwargs or self.validate_replay_output is not None:
+            kwargs = kwargs.copy()
+            for name, ref in self._live_kwargs:
+                kwargs[name] = _resolve_eager_argument(ref, frame_inputs)
+        if self.validate_replay_output is not None:
+            # Only an operator that knows every runtime input may opt in.
+            bridge = self.output.bridge
+            if self.validate_replay_output(bridge, args, kwargs):
+                kwargs[self.declaration.replay_out_kwarg] = bridge
+        self.output.bind(self.declaration.func(*args, **kwargs))
 
 
 PlanStep = GraphStep | EagerStep
@@ -495,6 +544,8 @@ class PiecewiseGraphPlan:
         self._static_inputs = tuple(static_inputs)
         self.output = output
         self.steps = tuple(steps)
+        self._eager_slots = tuple(step.output for step in self.steps
+                                  if isinstance(step, EagerStep) and isinstance(step.output, _EagerValueSlot))
         self._stream = stream
         self._device = next(value.device for value in self._static_inputs if value.device.type == 'cuda')
 
@@ -523,14 +574,27 @@ class PiecewiseGraphPlan:
         plan."""
         frame_inputs = {} if frame_inputs is None else frame_inputs
         caller_stream = torch.cuda.current_stream(self._device)
-        if self._stream is not caller_stream:
+        if self._stream != caller_stream:
             self._stream.wait_stream(caller_stream)
-        with torch.cuda.stream(self._stream), torch.inference_mode():
-            bind(self._static_inputs)
-            for step in self.steps:
-                step.run(frame_inputs)
-        if self._stream is not caller_stream:
-            caller_stream.wait_stream(self._stream)
+        try:
+            with torch.cuda.stream(self._stream), torch.inference_mode():
+                bind(self._static_inputs)
+                # Profiling can start after capture. Check once per forward,
+                # not once per layer or when publishing the plan.
+                if torch.autograd._profiler_enabled():
+                    for step in self.steps:
+                        with record_function(f'piecewise::{step.label}'):
+                            step.run(frame_inputs)
+                else:
+                    for step in self.steps:
+                        step.run(frame_inputs)
+        finally:
+            # Do not pin the last request's KPool page tables, KDA state
+            # IDs and checkpoint metadata in every prepared bucket.
+            for slot in self._eager_slots:
+                slot.current = None
+            if self._stream != caller_stream:
+                caller_stream.wait_stream(self._stream)
         return self.output
 
 
@@ -597,7 +661,22 @@ class _CaptureBuilder:
         replay_args = tuple(self._bind_eager_argument(value) for value in args)
         replay_kwargs = {name: self._bind_eager_argument(value) for name, value in kwargs.items()}
         result, output_binding = self._bind_eager_output(declaration, output, args, kwargs)
-        self._steps.append(EagerStep(declaration, replay_args, replay_kwargs, output_binding))
+        validator = None
+        out_kwarg = declaration.replay_out_kwarg
+        if out_kwarg is not None:
+            if out_kwarg in kwargs or not isinstance(result, torch.Tensor):
+                raise UnsupportedBoundaryError('direct replay requires a free keyword and a tensor bridge')
+            # A live metadata argument needs an operator-specific check
+            # on every replay. All other bindings must be disjoint now.
+            checked_key = getattr(output_binding.adapter, 'validated_replay_kwarg', None)
+            if checked_key is not None:
+                fixed = {k: v for k, v in replay_kwargs.items() if k != checked_key}
+                if checked_key in replay_kwargs and _disjoint_storage(
+                        result, (replay_args, fixed), declaration.is_static_callback):
+                    validator = output_binding.adapter.validate_replay_output
+            elif _disjoint_storage(result, (replay_args, replay_kwargs), declaration.is_static_callback):
+                replay_kwargs[out_kwarg] = result
+        self._steps.append(EagerStep(declaration, replay_args, replay_kwargs, output_binding, validator))
         if declaration.reuse_bridge_after_next_step:
             self._previous_reusable_bridge = result
         self._begin_piece()
@@ -617,7 +696,7 @@ class _CaptureBuilder:
             self._eager_values[id(output)] = output_binding
             return output, output_binding
 
-        input_storages = frozenset(_tensor_storage_pointers(args) + _tensor_storage_pointers(kwargs))
+        input_storages = frozenset(storage.data_ptr() for storage in _tensor_storages((args, kwargs)))
         adapter = adapter_factory()
         pool = self._bridge_pool if declaration.reuse_bridge_after_next_step else None
         bridge = adapter.allocate(output, input_storages, pool)
@@ -781,14 +860,30 @@ class PiecewiseGraphManager:
         """Return a supported descriptor without changing runtime state."""
         return self._runtime.get_piecewise_graph_descriptor(context, kwargs)
 
+    @property
+    def plan_count(self) -> int:
+        return len(self._plans)
+
     def has_plan(self, descriptor: Hashable) -> bool:
         """Return whether startup published this exact plan."""
         return descriptor in self._plans
 
     def prepare(self, descriptor: Hashable, kwargs: Mapping[str, Any]) -> Any:
         """Warm up and publish one plan; any failure aborts engine warmup."""
-        self._runtime.warmup(descriptor, kwargs)
-        stream = self._stream if self._stream is not None else torch.cuda.current_stream()
+        if self._stream is None:
+            stream = torch.cuda.current_stream()
+            self._runtime.warmup(descriptor, kwargs)
+        else:
+            stream = self._stream
+            caller = torch.cuda.current_stream(stream.device)
+            if stream != caller:
+                stream.wait_stream(caller)
+            try:
+                with torch.cuda.stream(stream):
+                    self._runtime.warmup(descriptor, kwargs)
+            finally:
+                if stream != caller:
+                    caller.wait_stream(stream)
         build = self._runtime.build(descriptor, kwargs, self._bridge_pool, stream)
         self._plans[descriptor] = build.plan
         return build.output

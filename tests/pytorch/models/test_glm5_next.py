@@ -38,3 +38,19 @@ def test_mixed_decode_reuses_prefill_graph_key():
     context.global_is_decoding = lambda: True
     decode = model.prepare_inputs_for_generation([], context=context)
     assert not decode['return_input_embeds']
+
+
+def test_mhc_projection_records_checkpoint_precision_on_reload():
+    cfg = SimpleNamespace(n_routed_experts=0, num_hidden_layers=1,
+                          tie_word_embeddings=False, linear_layer_ids=[0])
+    names = ['model.layers.0.hc_attn_fn', 'model.layers.0.hc_ffn_fn']
+    params = {key: nn.Parameter(torch.empty(24, 16), requires_grad=False) for key in names}
+    model = SimpleNamespace(config=cfg, named_parameters=params.items,
+                            _layer_idx=Glm5NextForConditionalGeneration._layer_idx)
+    for dtype in [torch.bfloat16, torch.float32]:
+        weights = [(key.replace('model.', 'model.language_model.'), torch.randn(24, 16, dtype=dtype))
+                   for key in names]
+        Glm5NextForConditionalGeneration.load_weights(model, weights)
+        for key, (_, src) in zip(names, weights):
+            assert params[key].hc_from_bf16 == (dtype == torch.bfloat16)
+            torch.testing.assert_close(params[key], src.float())

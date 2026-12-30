@@ -282,8 +282,70 @@ def _export_conv_history(channels, width, dtype, stride_x, state_stride, index_d
     return kernel
 
 
+@tilelang.jit(pass_configs={
+    tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
+    tilelang.PassConfigKey.TL_DISABLE_DATA_RACE_CHECK: True,
+})
+def _indexed_pcg(channels, rows, steps, threads, stride, index_dtype):
+    """Read history only for tiles on a request boundary."""
+    units = T.dynamic('units')
+    n = T.dynamic('n')
+    assert rows % steps == channels % threads == 0
+
+    @T.prim_func
+    def indexed_prefill(
+        X: T.Tensor((rows, channels), dtype=T.bfloat16),
+        W: T.Tensor((channels, 4), dtype=T.float32),
+        Seq: T.Tensor((rows,), dtype=T.int32),
+        Pool: T.StridedTensor((units, channels, 3), dtype=T.bfloat16, strides=stride),
+        Ids: T.Tensor((n,), dtype=index_dtype),
+        Out: T.Tensor((rows, channels), dtype=T.bfloat16),
+    ):
+        with T.Kernel(channels // threads, rows // steps, threads=threads) as (bc, bt):
+            c = bc * threads + T.get_thread_binding(0)
+            start = bt * steps
+            w = T.alloc_local((4,), T.float32)
+            v = T.alloc_local((steps + 3,), T.float32)
+            q = T.alloc_local((steps + 3,), T.int32)
+            acc = T.alloc_local((steps,), T.float32)
+            T.clear(acc)
+            for j in T.unroll(4):
+                w[j] = W[c, j]
+            fast = T.alloc_var(T.int32)
+            fast = 1
+            for j in T.unroll(steps + 3):
+                r = start + j - 3
+                v[j] = T.if_then_else(r >= 0, T.cast(X[r, c], T.float32), 0.)
+                q[j] = T.if_then_else(r >= 0, Seq[r], -1)
+                fast = T.if_then_else(q[j] == Seq[start] and q[j] >= 0, fast, 0)
+            if fast != 0:
+                for i in T.unroll(steps):
+                    for j in T.unroll(4):
+                        acc[i] += w[j] * v[i + j]
+            else:
+                for i in T.unroll(steps):
+                    row = q[i + 3]
+                    if row >= 0:
+                        prior = T.alloc_var(T.int32)
+                        prior = 0
+                        for j in T.unroll(3):
+                            prior = T.if_then_else(q[i + 2 - j] == row and prior == j, j + 1, prior)
+                        for j in T.unroll(4):
+                            if q[i + j] == row:
+                                acc[i] += w[j] * v[i + j]
+                            else:
+                                if prior + j < 3:
+                                    state = Ids[row]
+                                    if state >= 0 and state < units:
+                                        acc[i] += w[j] * T.cast(Pool[state, c, prior + j], T.float32)
+            for i in T.unroll(steps):
+                Out[start + i, c] = T.sigmoid(acc[i]) * acc[i]
+
+    return indexed_prefill
+
+
 def indexed_causal_conv1d_fwd(x, weight, pool, input_ids, final_ids, *, seq_idx, cu_seqlens, bias=None,
-                             activation=None, checkpoint_ids=None, checkpoint_offsets=None):
+                             activation=None, checkpoint_ids=None, checkpoint_offsets=None, pcg_prefill=False):
     """Packed prefill with unit inputs and direct ordered K-1 outputs.
 
     The owner must validate private destinations against every input/holder and supply consistent token-to-row and
@@ -323,15 +385,23 @@ def indexed_causal_conv1d_fwd(x, weight, pool, input_ids, final_ids, *, seq_idx,
             raise ValueError('All tensors must be on the compute device.')
     out = x.new_empty(length, channels).T
     if length:
-        # Keep indexed metadata/register pressure bounded; larger tiles regress
-        # short and ragged inputs even with history export outside the math loop.
-        # A short packed input needs only one eight-token tile. This is a host
-        # shape bound (also valid for ragged rows), not a device length readback.
-        kernel = causal_conv1d_fwd(channels, width, bias is not None, activation, x.dtype, x.stride(2), True, 4,
-                                  ChunkSizeL=8 if length <= 8 else 16, indexed_state=True, state_stride=pool.stride(),
-                                  index_dtype=input_ids.dtype,
-                                  weight_dtype=weight.dtype, bias_dtype=bias.dtype if bias is not None else x.dtype)
-        kernel(x.squeeze(0), weight, seq_idx, bias, pool, out, None, input_ids)
+        # The full PCG chunk uses a fixed-size kernel. Keep state export
+        # ordered after all reads, including history reused by a short row.
+        if (pcg_prefill and length == 8192 and channels == 24576 and width == 4 and bias is None
+                and x.stride(2) == channels and x.dtype == torch.bfloat16 and weight.dtype == torch.float32
+                and activation == 'silu' and torch.cuda.get_device_capability(x.device) == (9, 0)):
+            indexed = _indexed_pcg(channels, length, 16, 128, pool.stride(), input_ids.dtype)
+            indexed(x.squeeze(0).T, weight, seq_idx, pool, input_ids, out.T)
+        else:
+            # Keep indexed metadata/register pressure bounded; larger tiles regress
+            # short and ragged inputs even with history export outside the math loop.
+            # A short packed input needs only one eight-token tile. This is a host
+            # shape bound (also valid for ragged rows), not a device length readback.
+            kernel = causal_conv1d_fwd(channels, width, bias is not None, activation, x.dtype, x.stride(2), True, 4,
+                                      ChunkSizeL=8 if length <= 8 else 16, indexed_state=True,
+                                      state_stride=pool.stride(), index_dtype=input_ids.dtype,
+                                      weight_dtype=weight.dtype, bias_dtype=bias.dtype if bias is not None else x.dtype)
+            kernel(x.squeeze(0), weight, seq_idx, bias, pool, out, None, input_ids)
         export = _export_conv_history(channels, width, x.dtype, x.stride(2), pool.stride(),
                                       input_ids.dtype, checkpoint_ids is not None)
         export(x.squeeze(0), pool, input_ids, final_ids, cu_seqlens, checkpoint_ids, checkpoint_offsets)
@@ -344,7 +414,8 @@ def indexed_causal_conv1d_fwd(x, weight, pool, input_ids, final_ids, *, seq_idx,
 def causal_conv1d_update_fwd(hidden_size: int, seqlen: int, state_len: int, width: int, has_bias: bool,
                              activation: str | None, dtype, conv_stride: tuple[int, int, int], is_circular_buffer: bool,
                              has_state_indices: bool, num_warps: int, weight_dtype=None, bias_dtype=None,
-                             x_stride=None, has_output_state_indices: bool = False, index_dtype=torch.int32):
+                             x_stride=None, has_output_state_indices: bool = False, index_dtype=torch.int32,
+                             out_stride=None):
     """TileLang kernel for causal convolution forward pass.
 
     Each thread processes one output position for all channels sequentially.
@@ -360,6 +431,8 @@ def causal_conv1d_update_fwd(hidden_size: int, seqlen: int, state_len: int, widt
     conv_batch_stride = T.dynamic('conv_batch_stride')
     if x_stride is None:
         x_stride = (hidden_size * seqlen, seqlen, 1)
+    if out_stride is None:
+        out_stride = (hidden_size * seqlen, seqlen, 1)
     update_idx_base = -(width - 1)
 
     @T.prim_func
@@ -370,7 +443,7 @@ def causal_conv1d_update_fwd(hidden_size: int, seqlen: int, state_len: int, widt
                                     strides=(conv_batch_stride, conv_stride[1], conv_stride[2])),
         W: T.Tensor((hidden_size, width), dtype=weight_dtype),
         Bias: T.Tensor((hidden_size, ), dtype=bias_dtype) = None,
-        Out: T.Tensor((batch, hidden_size, seqlen), dtype=dtype) = None,
+        Out: T.StridedTensor((batch, hidden_size, seqlen), dtype=dtype, strides=out_stride) = None,
         Cache_seqlens: T.Tensor((batch, ), dtype=T.int32) = None,
         Conv_state_indices: T.Tensor((batch, ), dtype=index_dtype) = None,
         Output_state_indices: T.Tensor((batch, seqlen), dtype=T.int64) = None,
@@ -465,7 +538,6 @@ def causal_conv1d_update_fwd(hidden_size: int, seqlen: int, state_len: int, widt
     return causal_conv1d_update_main
 
 
-# TODO: support complex layout
 def causal_conv1d_update(x,
                          conv_state,
                          weight,
@@ -473,8 +545,13 @@ def causal_conv1d_update(x,
                          activation=None,
                          cache_seqlens=None,
                          conv_state_indices=None,
-                         output_state_indices=None):
+                         output_state_indices=None,
+                         *,
+                         channel_contiguous=False):
     """Tilelang implementation of causal_conv1d_update.
+
+    With channel_contiguous, write the [batch, channels, time] result into [batch, time, channels] storage. This allows
+    the caller to flatten batch and time without a transpose copy.
 
     Only the last indexed candidate may reuse a private input after reading its channel-local history. The owner must
     guarantee exclusivity and positive retained advancement; shared or zero-advance contracts require disjoint
@@ -521,7 +598,10 @@ def causal_conv1d_update(x,
                 or not output_state_indices.is_contiguous()):
             raise ValueError('Output state IDs must be contiguous int64 [B, T] on the input device.')
 
-    out = x.new_empty(x.shape)
+    if channel_contiguous and seqlen > 1:
+        out = x.new_empty((batch, seqlen, hidden_size)).transpose(1, 2)
+    else:
+        out = x.new_empty(x.shape)
 
     num_warps = 2
     kernel = causal_conv1d_update_fwd(hidden_size=hidden_size,
@@ -538,8 +618,8 @@ def causal_conv1d_update(x,
                                       weight_dtype=weight.dtype,
                                       bias_dtype=bias.dtype if bias is not None else x.dtype,
                                       x_stride=x.stride(),
+                                      out_stride=out.stride(),
                                       has_output_state_indices=output_state_indices is not None,
-
                                       index_dtype=conv_state_indices.dtype if conv_state_indices is not None
                                       else torch.int32)
 

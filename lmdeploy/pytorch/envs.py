@@ -141,6 +141,8 @@ with set_envs():
     os.getenv('LMDEPLOY_PD_TRANSFER_THREADS', None)
     # Mooncake's fabric whitelist applies to both PD and Store engines.
     os.getenv('MC_TE_FILTERS', None)
+    mooncake_store_selective_lease = env_to_bool('LMDEPLOY_MOONCAKE_STORE_SELECTIVE_LEASE', True)
+    mooncake_store_strict_state_publication = env_to_bool('LMDEPLOY_MOONCAKE_STORE_STRICT_STATE_PUBLICATION')
 
     # torch profiler
     torch_profile_cpu = env_to_bool('LMDEPLOY_PROFILE_CPU', False)
@@ -204,6 +206,8 @@ with set_envs():
 
     # model agent
     skip_warmup = env_to_bool('LMDEPLOY_SKIP_WARMUP', False)
+    adaptive_verification_profile_context_len = env_to_int(
+        'LMDEPLOY_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN', 8192)
 
     # kernel optimizations
     fused_mhc_decode = env_to_bool('LMDEPLOY_FUSED_MHC_DECODE', False)
@@ -274,6 +278,7 @@ with set_envs():
     # cudagraph
     # fake capture flag for debug cudagraph padding behavior
     fake_capture = env_to_bool('LMDEPLOY_FAKE_CUDA_GRAPH_CAPTURE', False)
+    piecewise_graph_trace = env_to_bool('LMDEPLOY_PIECEWISE_GRAPH_TRACE', False)
     enable_decode_torch_compile = env_to_bool('LMDEPLOY_ENABLE_DECODE_TORCH_COMPILE', False)
 
     # cuda communicator

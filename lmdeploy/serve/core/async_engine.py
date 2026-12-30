@@ -950,7 +950,12 @@ class AsyncEngine:
         session._remove_on_request_exit = False
         migration = gen_config.migration_request
         pd_receive = migration is not None and migration.handoff is not None
-        state = DetokenizeState(input_len, emitted_prefix_chars=0 if content_stop is not None else None)
+        # Only the detokenizer may use a suffix. The model, PD validation,
+        # resume segments, usage accounting and logprobs still see the original input.
+        detokenize_token_ids = (
+            self.tokenizer.detokenize_context(input_ids, gen_config.skip_special_tokens)
+            if pd_receive and isinstance(self.tokenizer, Tokenizer) else full_token_ids)
+        state = DetokenizeState(len(detokenize_token_ids), emitted_prefix_chars=0 if content_stop is not None else None)
         response = ''
         response_chunks: list[str] = []
         finish_reason = None
@@ -974,13 +979,16 @@ class AsyncEngine:
         def decode_batch(batch: EngineOutput, rows: slice | None = None) -> GenOut:
             nonlocal state, response, gen_len
             ids_offset = state.ids_offset
-            full_token_ids.extend(batch.token_ids if rows is None else batch.token_ids[rows])
+            new_tokens = batch.token_ids if rows is None else batch.token_ids[rows]
+            full_token_ids.extend(new_tokens)
+            if detokenize_token_ids is not full_token_ids:
+                detokenize_token_ids.extend(new_tokens)
             gen_len = len(full_token_ids) - input_len
             response, state = self.tokenizer.detokenize_incrementally(
-                full_token_ids, state, skip_special_tokens=gen_config.skip_special_tokens,
+                detokenize_token_ids, state, skip_special_tokens=gen_config.skip_special_tokens,
                 spaces_between_special_tokens=gen_config.spaces_between_special_tokens)
             response_chunks.append(response)
-            out = GenOut(response, input_len, gen_len, token_ids=full_token_ids[ids_offset:],
+            out = GenOut(response, input_len, gen_len, token_ids=detokenize_token_ids[ids_offset:],
                          logprob_token_ids=logprob_token_ids, logprobs=batch.logprobs, logits=batch.logits,
                          last_hidden_state=batch.last_hidden_state, routed_experts=batch.routed_experts,
                          cache_block_ids=batch.cache_block_ids, pd_handoff=batch.pd_handoff,

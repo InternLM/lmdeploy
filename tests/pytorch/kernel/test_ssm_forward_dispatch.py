@@ -110,7 +110,7 @@ def test_dao_initializes_dispatch_without_tilelang_init(monkeypatch, execution, 
 @pytest.mark.parametrize('pcg', [False, True])
 @pytest.mark.parametrize('active', [False, True])
 def test_metadata_build_selection_and_live_context(monkeypatch, execution, indexed, pcg, active):
-    context = SimpleNamespace(ssm_state_meta=None, ssm_prefill_meta=None)
+    context = SimpleNamespace(ssm_state_meta=None, ssm_prefill_meta=None, packed_q_lengths=None)
     monkeypatch.setattr(gdn, 'get_step_ctx_manager', lambda: SimpleNamespace(current_context=lambda: context))
     monkeypatch.setattr(gdn, 'GatedDeltaMeta', lambda *args: ('legacy', args))
     monkeypatch.setattr(gdn, 'CudaCompactGatedDeltaMeta', lambda *args: ('indexed', args))

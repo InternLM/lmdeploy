@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
@@ -12,15 +13,21 @@ from typing import Any
 from lmdeploy.intern_decision_encoding import (
     ANSWER_SYMBOLS,
     DECISION_TOKEN,
+    OPTION_TOKEN,
     DecisionOutputError,
+    build_answer_symbols,
     compile_row,
     decode_answers,
+    noncausal_attention_policy,
     resolve_temperature,
+    validate_noncausal_backend,
 )
 from lmdeploy.messages import GenerationConfig, PytorchEngineConfig
+from lmdeploy.model import HFChatTemplate
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.serve.core.exceptions import ErrorCode, RequestError
 from lmdeploy.serve.openai.decision_protocol import (
+    MAX_CHOICES,
     DecisionInputImage,
     DecisionInputJSON,
     DecisionInputMessage,
@@ -36,6 +43,7 @@ from lmdeploy.serve.parsers.decision_assets import (
     prepare_decision_images,
     prepare_evidence,
 )
+from lmdeploy.serve.parsers.decision_limits import validate_limits
 
 TASK_NAME = 'intern-decision'
 
@@ -76,10 +84,14 @@ class DecisionContext:
     image_token_id: int | None
     temperature: float
     image_token: str | None = None
+    symbols: tuple[str, ...] = tuple(ANSWER_SYMBOLS)
+    max_noncausal_tokens: int | None = None
+    reserve_option_token: bool = False
 
 
 def validate_decision_config(backend_config, speculative_config=None) -> None:
     """Reject unsupported task settings before loading model resources."""
+    validate_limits()
     if not isinstance(backend_config, PytorchEngineConfig):
         raise ValueError(f'{TASK_NAME} requires the PyTorch backend')
     if speculative_config is not None:
@@ -91,6 +103,25 @@ def validate_decision_config(backend_config, speculative_config=None) -> None:
                          'raw_logprobs can round away candidate score differences')
 
 
+def _noncausal_token_limit(engine) -> int | None:
+    """Apply the model's attention policy to the expanded prompt, including HF
+    overrides."""
+    runtime = getattr(engine, 'engine', None)
+    model = getattr(runtime, 'model_config', None)
+    config = model.hf_config if model is not None else engine.hf_cfg
+    backend = engine.backend_config
+    overrides = backend.hf_overrides or {}
+    # MP engine proxies do not expose the resolved model configuration.
+    if model is None and ('sage_decision_attention' in overrides or 'intern_decision_attention' in overrides):
+        from lmdeploy.pytorch.config import override_hf_config
+        config = deepcopy(config)
+        override_hf_config(config, overrides)
+    if noncausal_attention_policy(config) is None:
+        return None
+    validate_noncausal_backend(backend, device_type=backend.device_type, dcp=backend.dcp)
+    return getattr(runtime, 'cache_config', backend).max_prefill_token_num
+
+
 def create_decision_context(engine, model_path: str, *, temperature: float | None = None,
                             original_model_path: str | None = None) -> DecisionContext:
     """Check task capabilities once without loading another tokenizer or
@@ -100,7 +131,8 @@ def create_decision_context(engine, model_path: str, *, temperature: float | Non
     validate_decision_config(engine.backend_config, engine.speculative_config)
 
     tokenizer = engine.tokenizer.model.model
-    if DECISION_TOKEN not in tokenizer.get_added_vocab():
+    added_vocab = tokenizer.get_added_vocab()
+    if DECISION_TOKEN not in added_vocab:
         raise ValueError('Checkpoint must include its trained decision tokenizer')
     if not tokenizer.chat_template:
         raise ValueError('Decision checkpoint must supply its trained chat template')
@@ -109,13 +141,19 @@ def create_decision_context(engine, model_path: str, *, temperature: float | Non
     if tokenizer.encode(DECISION_TOKEN, add_special_tokens=False) != [marker_id]:
         raise ValueError('Decision marker must encode to exactly one registered token')
 
+    max_noncausal_tokens = _noncausal_token_limit(engine)
+    if max_noncausal_tokens is not None:
+        template = engine.prompt_processor.chat_template
+        if not isinstance(template, HFChatTemplate) or template.tokenizer.chat_template != tokenizer.chat_template:
+            raise ValueError('Bidirectional Decision requires the checkpoint HF chat template. Remove --chat-template.')
+    active_symbols = build_answer_symbols(tokenizer, MAX_CHOICES)
     symbol_ids = {}
-    for symbol in ANSWER_SYMBOLS:
+    for symbol in active_symbols:
         ids = tokenizer.encode(symbol, add_special_tokens=False)
         if len(ids) != 1:
             raise ValueError(f'Answer symbol {symbol!r} must encode to exactly one token')
         symbol_ids[symbol] = ids[0]
-    if len(set(symbol_ids.values())) != len(ANSWER_SYMBOLS) or marker_id in symbol_ids.values():
+    if len(set(symbol_ids.values())) != len(active_symbols) or marker_id in symbol_ids.values():
         raise ValueError('Answer symbols must have distinct token IDs, separate from the decision marker')
 
     vocab_size = getattr(engine.hf_cfg, 'text_config', engine.hf_cfg).vocab_size
@@ -143,6 +181,9 @@ def create_decision_context(engine, model_path: str, *, temperature: float | Non
         image_token_id=tokenizer.convert_tokens_to_ids(image_token) if image_token else None,
         temperature=resolve_temperature(model_path, temperature=temperature, original_model_path=original_model_path),
         image_token=image_token,
+        symbols=active_symbols,
+        max_noncausal_tokens=max_noncausal_tokens,
+        reserve_option_token=OPTION_TOKEN in added_vocab,
     )
 
 
@@ -311,7 +352,8 @@ class DecisionParser:
                         if question['type'] != 'noul' or value is not None}
         else:
             row, sentinels = self._prepare_instructions(row)
-        self.compiled = compile_row(row)
+        self.compiled = compile_row(row, answer_symbols=self.context.symbols,
+                                    reserve_option_token=self.context.reserve_option_token)
         # Inspect user text before legitimate image placeholders are inserted by the processor.
         content = self.compiled.messages[1]['content']
         text_parts = [content] if isinstance(content, str) else [part['text'] for part in content
@@ -331,20 +373,29 @@ class DecisionParser:
         self.candidate_ids = tuple(
             tuple(self.context.symbol_ids[symbol] for symbol in self.compiled.symbols[field])
             for field in self.compiled.fields)
+        template = dict(enable_thinking=False, add_vision_id=True)
+        if self.context.max_noncausal_tokens is not None:
+            # Bidirectional scoring sees the entire assistant turn, including its terminator.
+            template['preserve_assistant_end'] = True
+        preprocess = dict(do_preprocess=True, chat_template_kwargs=template)
+        if self.has_images:
+            # The Decision image policy already resized and aligned each occurrence.
+            preprocess['mm_processor_kwargs'] = dict(image=dict(do_resize=False))
+        candidates = sorted({token for ids in self.candidate_ids for token in ids})
         return DecisionInput(
             messages=self.compiled.messages,
-            # The candidate set comes from the checkpoint, so every decision
-            # request on this engine names the same ids. Within decision-only
-            # batches the engine's union of requested ids therefore equals this
-            # set and no per-request column projection happens.
             gen_config=GenerationConfig(max_new_tokens=0, logprobs=0, logprob_start_len=0,
-                                        logprob_extra_token_ids=sorted(set(self.context.symbol_ids.values()))),
-            preprocess_kwargs=dict(do_preprocess=True,
-                                   chat_template_kwargs=dict(enable_thinking=False, add_vision_id=True)),
+                                        logprob_extra_token_ids=candidates),
+            preprocess_kwargs=preprocess,
         )
 
     def finalize_input(self, prepared) -> None:
         ids = prepared.inputs['input_ids']
+        limit = self.context.max_noncausal_tokens
+        if limit is not None and len(ids) > limit:
+            raise RequestError(ErrorCode.INVALID_REQUEST,
+                               f'Noncausal Decision requires a single prefill. Expanded input has {len(ids)} tokens, '
+                               f'exceeding max_prefill_token_num={limit}.')
         markers = [i for i, token in enumerate(ids) if token == self.context.marker_id]
         if len(markers) != len(self.compiled.fields) or markers[0] < 1:
             raise ValueError('Decision marker count or position mismatch')

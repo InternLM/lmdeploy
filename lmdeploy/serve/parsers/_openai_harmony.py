@@ -430,6 +430,7 @@ class GptOssResponseParser(ResponseParser):
         - ``content``: assistant final-channel content fragment.
         - ``reasoning``: assistant analysis-channel reasoning fragment.
         """
+        allow_tools = getattr(self.request, 'tool_choice', 'auto') != 'none'
         for token in token_ids:
             prev_recipient = self.parser.current_recipient
             self.parser.process(token)
@@ -441,14 +442,15 @@ class GptOssResponseParser(ResponseParser):
             prev_tool_name = self._extract_tool_name(prev_recipient)
             is_tool_channel = cur_channel in ('commentary', 'analysis')
 
-            if is_tool_channel and tool_name:
+            if allow_tools and is_tool_channel and tool_name:
                 if tool_name != prev_tool_name:
                     yield 'tool_start', tool_name
                 if token_delta:
                     yield 'tool_arguments', token_delta
                 continue
 
-            if cur_channel == 'final' and token_delta:
+            # Treat disabled calls as text, keeping analysis separate from visible content.
+            if token_delta and (cur_channel == 'final' or (cur_channel == 'commentary' and tool_name)):
                 yield 'content', token_delta
             elif cur_channel == 'analysis' and token_delta:
                 self.reasoning_tokens += 1

@@ -41,6 +41,17 @@ def _clip_work_to_sparse_counts(Workspace, PlannedEnd, Counts, work_capacity: tl
     tl.store(Workspace + end_offset + work, tl.maximum(start, tl.minimum(end, valid_count)), active)
 
 
+def _fa3_workspace_bytes(num_sms: int) -> int:
+    """Bound the FlashInfer 0.7.4 FA3 MLA floating workspace per plan."""
+    # MLAPlan in attention/scheduler.cuh reserves two partial tiles per
+    # cluster. Each CTA owns 64 rows of BF16 output and one FP32 LSE per
+    # row. Cluster size times cluster count is at most the SM count.
+    rows = 2 * num_sms * 64
+    size = rows * (512 * 2 + 4)
+    mib = 1024 * 1024
+    return (size + mib - 1) // mib * mib
+
+
 class FlashInferSparsePlan:
     """One immutable CSR upper bound per captured query shape."""
 
@@ -57,8 +68,9 @@ class FlashInferSparsePlan:
         self.counts = torch.empty(rows, dtype=torch.int32, device=device)
         indices = torch.arange(rows + 1, dtype=torch.int32)
         lengths = torch.full((rows,), width, dtype=torch.int32)
+        num_sms = torch.cuda.get_device_properties(device).multi_processor_count
         self.wrapper = BatchMLAPagedAttentionWrapper(
-            torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=device),
+            torch.empty(_fa3_workspace_bytes(num_sms), dtype=torch.uint8, device=device),
             qo_indptr=torch.empty(rows + 1, dtype=torch.int32, device=device),
             kv_indptr=torch.empty(rows + 1, dtype=torch.int32, device=device),
             kv_indices=self.slots,

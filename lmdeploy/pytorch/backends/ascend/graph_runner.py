@@ -9,18 +9,16 @@ from torch import Tensor
 from torch.profiler import record_function
 
 from lmdeploy.pytorch.backends.graph_runner import GraphRunner
-from lmdeploy.pytorch.config import BackendConfig, CacheConfig, ModelConfig
+from lmdeploy.pytorch.config import BackendConfig, CacheConfig, ModelConfig, normalize_cudagraph_capture_batch_sizes
+from lmdeploy.pytorch.kernels.ascend.types import MoECommType
 from lmdeploy.pytorch.model_inputs import StepContext, get_step_ctx_manager
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta
 from lmdeploy.utils import get_logger
 
+from .op_backend import _get_cpu_attention_metadata, _is_sparse_attention
+
 logger = get_logger('lmdeploy')
 BuffType = dict[str, Tensor]
-
-
-def _is_sparse_attention(graph_meta: CudaGraphMeta) -> bool:
-    """Whether this graph runs the device-only NSA/DSA attention path."""
-    return getattr(graph_meta, 'mla_index_topk', None) is not None
 
 
 # AscendCudaGraphMixin methods for cudagraph buffer management.
@@ -51,6 +49,8 @@ def make_buffers_cudagraph(self, graph_meta: CudaGraphMeta, *args, **kwargs) -> 
     max_tokens = graph_meta.max_tokens
     num_blocks = graph_meta.num_blocks
     device = graph_meta.device
+    # Paged graphs need host buffers even when the step defers both copies.
+    requires_cpu_seqlens = not _is_sparse_attention(graph_meta)
     input_buffers: BuffType = dict()
     input_buffers['input_ids'] = torch.zeros((1, max_tokens), dtype=torch.int32, device=device)
 
@@ -59,18 +59,21 @@ def make_buffers_cudagraph(self, graph_meta: CudaGraphMeta, *args, **kwargs) -> 
     input_buffers['block_offsets'] = torch.zeros((max_batches, num_blocks), dtype=torch.int32, device=device)
 
     input_buffers['kv_seqlens'] = torch.ones(max_batches, dtype=torch.int32, device=device)
-    if not _is_sparse_attention(graph_meta):
+    if requires_cpu_seqlens:
         input_buffers['kv_seqlens_cpu'] = torch.ones(max_batches, dtype=torch.int32)
 
     input_buffers['kv_start_indices'] = -torch.ones((max_tokens), dtype=torch.int32, device=device)
 
     input_buffers['x_active_mask'] = torch.zeros((max_tokens), dtype=torch.bool, device=device)
 
-    if not _is_sparse_attention(graph_meta):
+    if requires_cpu_seqlens:
         input_buffers['attention_mask'] = torch.triu(
             torch.ones(2048, 2048, dtype=torch.bool, device=device),
             diagonal=1,
         )
+
+    if getattr(graph_meta, 'uses_device_sparse_mla', False):
+        input_buffers['cache_write_mask'] = torch.zeros(max_batches, dtype=torch.bool, device=device)
 
     # ssm
     if graph_meta.is_ssm:
@@ -80,7 +83,7 @@ def make_buffers_cudagraph(self, graph_meta: CudaGraphMeta, *args, **kwargs) -> 
     query_len = max_tokens // max_batches
     input_buffers['q_seqlens'] = torch.full((max_batches,), query_len, dtype=torch.int32, device=device)
     input_buffers['cu_seqlens_q'] = torch.arange(max_batches + 1, dtype=torch.int32, device=device) * query_len
-    if not _is_sparse_attention(graph_meta):
+    if requires_cpu_seqlens:
         input_buffers['cu_seqlens_q_cpu'] = torch.arange(max_batches + 1, dtype=torch.int32) * query_len
     # Keep q_start_loc as a compatibility view with its actual [B] start-offset
     # semantics.  Attention kernels consume cu_seqlens_q directly.
@@ -91,6 +94,16 @@ def make_buffers_cudagraph(self, graph_meta: CudaGraphMeta, *args, **kwargs) -> 
         input_buffers['mrope_position_ids'] = torch.zeros(3, max_tokens, dtype=torch.int64, device=device)
 
     return input_buffers
+
+
+def _fill_kv_seqlens_cpu(host_lengths: Tensor, attn_metadata: Any):
+    """Reuse the FIA host buffer for capture and each graph update."""
+    source = attn_metadata.kv_seqlens_cpu
+    if source is None:
+        source = attn_metadata.kv_seqlens
+    batch_size = source.size(0)
+    host_lengths[:batch_size].copy_(source)
+    host_lengths[batch_size:].zero_()
 
 
 def fill_buffers_cudagraph(
@@ -118,6 +131,11 @@ def fill_buffers_cudagraph(
     batch_size, num_blocks = block_offsets.size()
     num_tokens = input_ids.size(-1)
 
+    if 'kv_seqlens_cpu' in input_buffers:
+        # Query lengths are fixed at capture. Copy dynamic KV lengths straight
+        # into the host buffer used by FIA and graph.update before queuing padding.
+        _fill_kv_seqlens_cpu(input_buffers['kv_seqlens_cpu'], attn_metadata)
+
     # fill buffer
     max_num_tokens = input_buffers['input_ids'].size(-1)
     if num_tokens < max_num_tokens:
@@ -132,30 +150,30 @@ def fill_buffers_cudagraph(
 
     input_buffers['kv_seqlens'].fill_(0)
     input_buffers['kv_seqlens'][:batch_size] = kv_seqlens
-    if not _is_sparse_attention(graph_meta):
-        kv_seqlens_cpu: Tensor = attn_metadata.kv_seqlens_cpu
-        if kv_seqlens_cpu is None:
-            raise RuntimeError('Ascend paged-attention graph requires kv_seqlens_cpu')
-        input_buffers['kv_seqlens_cpu'].fill_(0)
-        input_buffers['kv_seqlens_cpu'][:batch_size] = kv_seqlens_cpu
     input_buffers['kv_start_indices'].fill_(-1)
     input_buffers['kv_start_indices'][: kv_start_indices.size(0)] = kv_start_indices
     if x_active_mask is not None:
         input_buffers['x_active_mask'].fill_(0)
         input_buffers['x_active_mask'][: x_active_mask.size(0)] = x_active_mask
 
+    if 'cache_write_mask' in input_buffers:
+        mask = input_buffers['cache_write_mask']
+        mask.zero_()
+        mask[:batch_size].copy_(attn_metadata.cache_write_mask)
+        attn_metadata.cache_write_mask = mask
+
     if graph_meta.is_ssm:
         state_ids = kwargs['state_ids']
         input_buffers['state_ids'].fill_(0)
         input_buffers['state_ids'][:batch_size].copy_(state_ids)
 
-        if is_multi_token_decoding:
+        if cache_seqlens is not None:
             input_buffers['cache_seqlens'].fill_(0)
             input_buffers['cache_seqlens'][:batch_size].copy_(cache_seqlens)
 
             attn_metadata.cache_seqlens = input_buffers['cache_seqlens']
 
-    if is_multi_token_decoding and not _is_sparse_attention(graph_meta):
+    if is_multi_token_decoding and 'attention_mask' in input_buffers:
         attn_metadata.attention_mask = [input_buffers['attention_mask']]
 
     if inputs_embeds is not None:
@@ -275,6 +293,19 @@ def _get_capture_batch_size_impl(max_batches: int):
     return ret
 
 
+def _capture_batch_sizes(config):
+    sizes = normalize_cudagraph_capture_batch_sizes(config.cudagraph_capture_batch_sizes, config.max_batches)
+    return sizes if sizes is not None else _get_capture_batch_size_impl(config.max_batches)
+
+
+def capture_batch_size(config, batch_size):
+    """Resolve the same decode bucket for graph capture and EP dispatch."""
+    for size in _capture_batch_sizes(config):
+        if size >= batch_size:
+            return size
+    raise ValueError(f'Unsupported batch_size={batch_size}')
+
+
 def _false(*args, **kwargs):
     """Default value of not support cuda graph."""
     return False
@@ -309,6 +340,7 @@ class AscendSingleGraphRunner:
             output_buffers=dict(),
             vocab_size=self.model_config.vocab_size,
             mla_index_topk=getattr(model_config, 'mla_index_topk', None),
+            uses_device_sparse_mla=getattr(model_config, 'uses_device_sparse_mla', False),
             is_ssm=len(model_config.states_shapes) > 0,
             use_mrope=model_config.use_mrope,
         )
@@ -363,7 +395,7 @@ class AscendSingleGraphRunner:
         context = self.ctx_mgr.current_context()
         self.model.update_context_cudagraph(self.meta, context)
         self._graph.replay()
-        if not _is_sparse_attention(self.meta):
+        if 'kv_seqlens_cpu' in self.meta.input_buffers:
             if self.is_mla:
                 cpu_update_input = [{'actual_seq_kvlen': self.meta.input_buffers['kv_seqlens_cpu']}]
             else:
@@ -427,11 +459,7 @@ class AscendGraphRunner(GraphRunner):
 
     def _get_capture_tokens(self, batch_size: int):
         """Get capture tokens."""
-        cap_sizes = self.get_capture_batch_sizes()
-        for size in cap_sizes:
-            if size >= batch_size:
-                return size
-        assert False, f"Unsupported batch_size={batch_size}"
+        return capture_batch_size(self.cache_config, batch_size)
 
     def get_graph_key(
         self,
@@ -475,10 +503,19 @@ class AscendGraphRunner(GraphRunner):
         # Graph capture/replay holds the MoE EP collective; gate on the DP-global
         # decode state so every DP rank enters or skips the graph together.
         context = get_step_ctx_manager().current_context()
-        enable_graph = context.global_is_decoding() and self.enable_graph(**kwargs)
+        # ALLTOALL materializes per-expert split sizes on the host. Above
+        # the MC2 capacity every rank must execute this bucket eagerly.
+        moe = getattr(context, 'moe_metadata', None)
+        uses_alltoall = moe is not None and moe.moe_comm_type == MoECommType.ALLTOALL
+        enable_graph = context.global_is_decoding() and not uses_alltoall and self.enable_graph(**kwargs)
 
         if not enable_graph:
             with record_function('forward_eager'):
+                # Paged decode may have deferred both copies before the runner chose eager execution.
+                meta = kwargs.get('attn_metadata', getattr(context, 'attn_metadata', None))
+                if meta is not None and meta.kv_seqlens_cpu is None and not _is_sparse_attention(self.model_config):
+                    meta.cu_seqlens_q_cpu, meta.kv_seqlens_cpu = _get_cpu_attention_metadata(
+                        meta.cu_seqlens_q, meta.kv_seqlens)
                 ret = self.model(**kwargs)
                 return self.model.make_output_buffers(ret)
 
@@ -487,6 +524,10 @@ class AscendGraphRunner(GraphRunner):
         is_decoding_or_multi_token_decoding = graph_key[1]
         max_q_seq_len = graph_key[3]
         max_tokens = max_batches * max_q_seq_len
+        # DP linears consume the actual rank sizes on the eager ALLTOALL
+        # path. Only synchronize padded sizes after committing to a graph.
+        if getattr(context, 'dp_meta', None) is not None:
+            context.dp_meta.sync_tp_size(max_tokens)
         if graph_key not in self._runner_map:
             runner = AscendSingleGraphRunner(
                 self.model,
@@ -541,24 +582,6 @@ class AscendGraphRunner(GraphRunner):
         except Exception:
             pass
 
-    def update_inputs(self, inputs):
-        """Update inputs."""
-        if self.backend_config.eager_mode:
-            return inputs
-        is_decoding = inputs.global_is_decoding()
-        dp_meta = inputs.dp_meta
-        if is_decoding and dp_meta is not None:
-            meta = self.get_meta()
-            padding_batch_size = meta.padding_batch_size
-
-            batch_size = inputs.seq_length.size(0)
-            query_len = inputs.input_ids.numel() // batch_size
-            tp_size = self._get_capture_tokens(padding_batch_size) * query_len
-            dp_meta.sync_tp_size(tp_size)
-        return inputs
-
     def get_capture_batch_sizes(self) -> list[int]:
         """Capture batch sizes."""
-        if self.cache_config.cudagraph_capture_batch_sizes is not None:
-            return super().get_capture_batch_sizes()
-        return _get_capture_batch_size_impl(self.cache_config.max_batches)
+        return _capture_batch_sizes(self.cache_config)

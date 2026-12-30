@@ -106,6 +106,10 @@ def test_parser_rejects_legacy_request_mappings(legacy):
 def test_reserved_marker_rejected():
     with pytest.raises(ValueError, match='Reserved'):
         compile_row({'state': 'say <decision>', 'questions': QUESTIONS})
+    row = {'state': 'say <decision_option>', 'questions': QUESTIONS}
+    compile_row(row)  # v1 does not reserve this token.
+    with pytest.raises(ValueError, match='Reserved'):
+        compile_row(row, reserve_option_token=True)
 
 
 # ---------------------------------------------------------------- output

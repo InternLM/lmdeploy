@@ -10,7 +10,7 @@ from transformers.configuration_utils import PretrainedConfig
 
 from lmdeploy.pytorch.backends.gated_delta_rule import GatedDeltaReplayState, build_gated_delta_replay_state
 from lmdeploy.pytorch.consts import GDN_REPLAY_CURSOR_CACHE_NAME
-from lmdeploy.pytorch.devices import is_ascend
+from lmdeploy.pytorch.devices import is_ascend, is_maca
 from lmdeploy.pytorch.distributed import get_tp_world_rank
 from lmdeploy.pytorch.engine.input_process import BaseModelInputProcessor
 from lmdeploy.pytorch.model_inputs import StepContext, StepContextManager
@@ -451,7 +451,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.allow_fused_prefill = bool(
             dtype == torch.bfloat16
             and device is not None and torch.device(device).type == 'cuda'
-            and torch.cuda.get_device_capability(device)[0] >= 8
+            and not is_maca()
+            and torch.version.cuda is not None
+            and (torch.cuda.get_device_capability(device) or (0, ))[0] >= 8
             and not get_build_model_context().enable_deterministic and self.conv1d.tp == 1
             and getattr(self.gated_delta.impl, 'indexed_state', False)
             and self.gated_delta.use_qk_l2norm_in_kernel and self.conv_kernel_size == 4
@@ -617,7 +619,9 @@ class Qwen3_5Attention(nn.Module):
                  dtype: torch.dtype | None = None,
                  device: torch.device | None = None,
                  prefix: str = '',
-                 is_tp: bool = True):
+                 is_tp: bool = True,
+                 *,
+                 causal: bool = True):
         super().__init__()
         quantization_config = getattr(config, 'quantization_config', None)
         num_heads = config.num_attention_heads
@@ -654,6 +658,7 @@ class Qwen3_5Attention(nn.Module):
             head_dim,
             num_kv_heads=num_key_value_heads,
             v_head_size=head_dim,
+            causal=causal,
         )
 
         # o_proj
@@ -744,7 +749,9 @@ class Qwen3_5DecoderLayer(nn.Module):
                  layer_idx: int,
                  dtype: torch.dtype | None = None,
                  device: torch.device | None = None,
-                 prefix: str = ''):
+                 prefix: str = '',
+                 *,
+                 causal: bool = True):
         super().__init__()
         self.layer_idx = layer_idx
         quantization_config = getattr(config, 'quantization_config', None)
@@ -760,6 +767,7 @@ class Qwen3_5DecoderLayer(nn.Module):
         elif self.layer_type == 'full_attention':
             self.self_attn = Qwen3_5Attention(config,
                                               layer_idx,
+                                              causal=causal,
                                               dtype=dtype,
                                               device=device,
                                               prefix=add_prefix('self_attn', prefix))
@@ -833,7 +841,9 @@ class Qwen3_5TextModel(nn.Module):
                  config: PretrainedConfig,
                  dtype: torch.dtype | None = None,
                  device: torch.device | None = None,
-                 prefix: str = ''):
+                 prefix: str = '',
+                 *,
+                 causal: bool = True):
         super().__init__()
         self.config = config
         self.padding_idx = config.pad_token_id
@@ -850,6 +860,7 @@ class Qwen3_5TextModel(nn.Module):
         self.layers = nn.ModuleList([
             Qwen3_5DecoderLayer(config,
                                 layer_idx,
+                                causal=causal,
                                 dtype=dtype,
                                 device=device,
                                 prefix=add_prefix(f'layers.{layer_idx}', prefix))
@@ -933,7 +944,9 @@ class Qwen3_5Model(nn.Module):
                  config: PretrainedConfig,
                  dtype: torch.dtype | None = None,
                  device: torch.device | None = None,
-                 prefix: str = ''):
+                 prefix: str = '',
+                 *,
+                 causal: bool = True):
         super().__init__()
 
         self.visual = Qwen3_5VisionModel(config.vision_config,
@@ -941,6 +954,7 @@ class Qwen3_5Model(nn.Module):
                                          device=device,
                                          prefix=add_prefix('visual', prefix))
         self.language_model = Qwen3_5TextModel(config.text_config,
+                                               causal=causal,
                                                dtype=dtype,
                                                device=device,
                                                prefix=add_prefix('language_model', prefix))
@@ -1043,7 +1057,9 @@ class Qwen3_5ForConditionalGeneration(nn.Module, DeployModelMixinV1, PiecewiseCu
                  ctx_mgr: StepContextManager,
                  dtype: torch.dtype | None = None,
                  device: torch.device | None = None,
-                 prefix: str = ''):
+                 prefix: str = '',
+                 *,
+                 causal: bool = True):
         super().__init__()
         self.config = config
         self.ctx_mgr = ctx_mgr
@@ -1052,7 +1068,8 @@ class Qwen3_5ForConditionalGeneration(nn.Module, DeployModelMixinV1, PiecewiseCu
         self.input_processor = Qwen3_5InputProcessor(self.config, dtype)
 
         # build model
-        self.model = Qwen3_5Model(config, dtype=dtype, device=device, prefix=add_prefix('model', prefix))
+        self.model = Qwen3_5Model(config, dtype=dtype, device=device, prefix=add_prefix('model', prefix),
+                                  causal=causal)
         # build lm_head
         self.lm_head = self.build_lm_head(config.text_config.hidden_size,
                                           config.text_config.vocab_size,
@@ -1152,7 +1169,7 @@ class Qwen3_5ForConditionalGeneration(nn.Module, DeployModelMixinV1, PiecewiseCu
         if replay_enabled:
             buffer_len = self.ctx_mgr.build_ctx.replayssm_buffer_len
             tmax = self.ctx_mgr.build_ctx.num_spec_tokens + 1
-        elif is_ascend():
+        elif is_ascend() or is_maca():
             n = len(context.state_caches) // 2
             state_caches = list(zip(context.state_caches[:n], context.state_caches[n:]))
         else:
