@@ -477,7 +477,7 @@ class EngineIntegrationTests(RecordTestCase):
         ns['DetokenizeState'] = lambda input_len, **kwargs: NS(ids_offset=input_len, **kwargs)
         ns['RequestStats'] = lambda **kw: NS(**kw)
         ns['IterationStats'] = lambda: NS()
-        ns['metrics_processor'] = NS(**{name: lambda *a: None for name in (
+        ns['metrics_processor'] = NS(enable_metrics=False, **{name: lambda *a: None for name in (
             'increase_total_requests', 'increase_api_routed_requests', 'increase_failed_requests',
             'increase_succeeded_requests', 'decrease_api_routed_requests', 'queue_update')})
         class Handle:
