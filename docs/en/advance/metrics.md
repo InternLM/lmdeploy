@@ -242,23 +242,51 @@ http://$host_ip:$api_server_port2
 
 2. **Modify the Prometheus configuration**
 
-When `DP > 1`, LMDeploy will launch one API server for each DP rank. If you want to monitor a specific API server, e.g. `http://$host_ip:$api_server_port1`, modify the configuration file `lmdeploy/monitoring/prometheus.yaml` as follows.
+Scrape each worker once using its advertised address. Set the same `pd_group` for all workers in one
+deployment. Use `pd_role: hybrid` for colocated inference. For split inference assign `prefill` or
+`decode` to each endpoint. Use `pd_instance` for the rank within its role. When upgrading an existing
+Prometheus job, add these target labels and reload the configuration before importing the dashboard.
 
-> Note that you should use the actual host machine IP instead of `127.0.0.1` here, since LMDeploy starts the API server using the actual host IP when `DP > 1`
-
-```
+```yaml
 global:
   scrape_interval: 5s
   evaluation_interval: 30s
 
 scrape_configs:
   - job_name: lmdeploy
+    scrape_protocols: [PrometheusText0.0.4]
     static_configs:
-      - targets:
-          - '$host_ip:$api_server_port1' # <= Modify this
+      - targets: ['$host_ip:$api_server_port1']
+        labels: {pd_group: prod, pd_role: hybrid, pd_instance: dp0}
+      - targets: ['$host_ip:$api_server_port2']
+        labels: {pd_group: prod, pd_role: hybrid, pd_instance: dp1}
 ```
 
 3. **Navigate to the monitoring folder and perform the same steps as described above**
+
+### Reading the dashboard
+
+- Choose a deployment and model. **DP Instance** filters every panel by scrape address. Select both roles
+  for split inference. TTFT and prompt throughput use input workers. TPOT and output throughput use output workers.
+  Worker E2E excludes routing and time on other workers. **Worker RPS** counts engine FINISH events.
+- **Ranking Pool** narrows the top and bottom lists. Click a bar to open the selected instance's history.
+  Unreachable targets and scheduler snapshots older than 45 seconds are excluded from rankings.
+- **KV Cache Usage** uses total used blocks divided by total capacity for each role. During upgrades, if any
+  healthy worker lacks a valid pair of block counts, the role shows mean utilization across all healthy workers.
+- **Rate Window** controls rolling rates, means and percentiles. Length heatmaps show observed request
+  counts per bucket. Empty windows leave gaps. MTP needs speculative decoding.
+- **Request Queue Time** includes both old and new workers in the mean. Percentiles use only workers with
+  fine buckets starting at 1 ms throughout the window. They can cover fewer workers during a rolling upgrade.
+- **External KV Tokens · Decode** separates queries and matches. PD admission and completion can occur in
+  different windows. These counters may also include Store traffic. Their ratio cannot measure PD success.
+- Means, percentiles, heatmaps and token ratios use observed changes between scrapes. A worker needs at
+  least two samples with matching coverage across the counters used in a calculation. A reset on either
+  side excludes the worker from both sides of that ratio. **Scrape Targets** shows detected process restarts.
+  Affected workers rejoin when the restart leaves the window. Per-second rates use Prometheus extrapolation.
+- **Prefix Cache Hit Rate · Input** uses the same attributed prompts for Overall and Local. If there are
+  no attributed tokens, only Overall falls back to cached tokens divided by prompt tokens. External lookup
+  always uses the additional tokens queried after local reuse.
+- Edit `lmdeploy/monitoring/grafana/generate_dashboard.py` and run it with Python to regenerate the provisioned JSON.
 
 ## Troubleshooting
 
@@ -277,8 +305,10 @@ global:
 
 scrape_configs:
   - job_name: lmdeploy
+    scrape_protocols: [PrometheusText0.0.4]
     static_configs:
-      - targets:
+      - labels: {pd_group: local, pd_role: hybrid, pd_instance: dp0}
+        targets:
           - '127.0.0.1:23333' # <= Modify this LMDeploy server port 23333, need to match the running server port
 ```
 
