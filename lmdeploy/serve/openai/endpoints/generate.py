@@ -1,14 +1,16 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from __future__ import annotations
 
+import base64
 import json
 from contextlib import aclosing
 from http import HTTPStatus
 
+import numpy as np
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import Response, StreamingResponse
 
-from lmdeploy.messages import PytorchEngineConfig
+from lmdeploy.messages import LogprobArrays, PytorchEngineConfig
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.serve.core.exceptions import RequestError
 from lmdeploy.serve.observability.request_trace import trace_frame
@@ -19,6 +21,7 @@ from lmdeploy.serve.openai.errors import (
     request_error_payload,
 )
 from lmdeploy.serve.openai.protocol import (
+    GenerateReqFlatMetaOutput,
     GenerateReqInput,
     GenerateReqMetaOutput,
     GenerateReqOutput,
@@ -56,6 +59,29 @@ def _create_top_logprobs(token_ids: list[int] | None = None,
     return top_logprobs or None
 
 
+def _create_token_logprobs_from_arrays(token_ids: list[int] | None = None,
+                                      logprobs: LogprobArrays | None = None):
+    """Create raw (logprob, token_id) pairs from array rows."""
+    if token_ids is None or logprobs is None:
+        return None
+    if len(token_ids) != len(logprobs):
+        raise ValueError(f'{len(token_ids)} token ids but {len(logprobs)} logprob rows')
+    return list(zip(logprobs.vals[:, 0].tolist(), token_ids)) or None
+
+
+def _create_flat_top_logprobs(logprobs: LogprobArrays | None = None, top_logprobs_num: int = 0):
+    """Encode the top-k columns of array rows as base64 little-endian
+    arrays."""
+    if logprobs is None or len(logprobs) == 0 or top_logprobs_num <= 0:
+        return None
+    # Column 0 is the sampled token, already in output_token_logprobs.
+    ids = np.ascontiguousarray(logprobs.ids[:, 1:top_logprobs_num + 1], dtype='<i4')
+    vals = np.ascontiguousarray(logprobs.vals[:, 1:top_logprobs_num + 1], dtype='<f4')
+    return dict(output_top_logprobs_shape=list(ids.shape),
+                output_top_logprobs_ids_b64=base64.b64encode(ids.tobytes()).decode('ascii'),
+                output_top_logprobs_b64=base64.b64encode(vals.tobytes()).decode('ascii'))
+
+
 def check_request(request: GenerateReqInput, server_context) -> str:
     engine_config = server_context.engine_config
     session_manager = server_context.session_manager
@@ -66,6 +92,11 @@ def check_request(request: GenerateReqInput, server_context) -> str:
         return f'The top_logprobs_num {request.top_logprobs_num!r} cannot be a negative integer.'
     if top_logprobs_num > 0 and return_logprob is not True:
         return 'top_logprobs_num requires return_logprob=True.'
+    if request.top_logprobs_format == 'flat':
+        if not isinstance(engine_config, PytorchEngineConfig):
+            return "top_logprobs_format='flat' requires the PyTorch engine."
+        if request.logprob_start_len >= 0:
+            return "top_logprobs_format='flat' does not support logprob_start_len."
     if hasattr(engine_config, 'logprobs_mode') and logprobs_mode is None and return_logprob:
         return f'return_logprob({return_logprob}) requested but not enabled logprobs_mode in engine configuration.'
 
@@ -131,6 +162,8 @@ def register(router: APIRouter, server_context) -> None:
         prompt = request.prompt
         input_ids = request.input_ids
         input_logprobs_requested = request.logprob_start_len >= 0
+        flat = request.top_logprobs_format == 'flat'
+        meta_cls = GenerateReqFlatMetaOutput if flat else GenerateReqMetaOutput
         image_data = request.image_data
         if image_data is not None:
             # convert to openai format
@@ -154,6 +187,7 @@ def register(router: APIRouter, server_context) -> None:
             server_context,
             logprobs=gen_logprobs,
             logprob_start_len=request.logprob_start_len,
+            logprobs_format='array' if flat else 'dict',
             stop_words=request.stop,
         )
 
@@ -175,8 +209,8 @@ def register(router: APIRouter, server_context) -> None:
         prompt_ids = prepared_request.inputs['input_ids'] if request.image_tokens_expanded else None
 
         def create_generate_response(res, text, output_ids, logprobs, input_logprobs, top_logprobs,
-                                     input_top_logprobs, routed_experts, prompt_token_ids):
-            meta = GenerateReqMetaOutput(
+                                     input_top_logprobs, routed_experts, prompt_token_ids, flat_top_logprobs):
+            meta = meta_cls(
                 finish_reason=dict(
                     type=res.finish_reason) if res.finish_reason else None,
                 output_token_logprobs=logprobs,
@@ -185,7 +219,8 @@ def register(router: APIRouter, server_context) -> None:
                 input_top_logprobs=input_top_logprobs,
                 prompt_tokens=res.input_token_len,
                 routed_experts=routed_experts,
-                completion_tokens=res.generate_token_len)
+                completion_tokens=res.generate_token_len,
+                **(flat_top_logprobs or {}))
 
             return GenerateReqOutput(text=text, output_ids=output_ids, meta_info=meta,
                                      prompt_token_ids=prompt_token_ids)
@@ -197,6 +232,7 @@ def register(router: APIRouter, server_context) -> None:
                     text = res.response or ''
                     output_ids = res.token_ids
                     routed_experts = res.routed_experts
+                    flat_top_logprobs = None
                     if input_logprobs_requested:
                         input_logprob_token_ids = res.logprob_token_ids
                         logprobs = None
@@ -205,6 +241,12 @@ def register(router: APIRouter, server_context) -> None:
                         input_top_logprobs = (_create_top_logprobs(input_logprob_token_ids, res.logprobs,
                                                                    request.top_logprobs_num)
                                               if request.top_logprobs_num else None)
+                    elif flat:
+                        logprobs = _create_token_logprobs_from_arrays(res.token_ids, res.logprobs)
+                        top_logprobs = None
+                        flat_top_logprobs = _create_flat_top_logprobs(res.logprobs, request.top_logprobs_num or 0)
+                        input_logprobs = None
+                        input_top_logprobs = None
                     else:
                         logprobs = _create_token_logprobs(res.token_ids, res.logprobs)
                         top_logprobs = (_create_top_logprobs(res.token_ids, res.logprobs, request.top_logprobs_num)
@@ -220,7 +262,8 @@ def register(router: APIRouter, server_context) -> None:
                         top_logprobs,
                         input_top_logprobs,
                         routed_experts=routed_experts if res.finish_reason is not None else None,
-                        prompt_token_ids=prompt_ids if first else None)
+                        prompt_token_ids=prompt_ids if first else None,
+                        flat_top_logprobs=flat_top_logprobs)
                     first = False
                     yield trace_frame(f'data: {response_json.to_wire_json()}\n\n', response_json)
             except RequestError as e:
@@ -261,13 +304,23 @@ def register(router: APIRouter, server_context) -> None:
                             if res.logprobs:
                                 input_logprobs = res.logprobs
                         elif res.logprobs:
-                            logprobs.extend(res.logprobs)
+                            if flat:
+                                logprobs.append(res.logprobs)
+                            else:
+                                logprobs.extend(res.logprobs)
             except RequestError as e:
                 return create_request_error_response(e)
 
-            output_token_logprobs = _create_token_logprobs(output_ids, logprobs) if logprobs else None
-            output_top_logprobs = (_create_top_logprobs(output_ids, logprobs, request.top_logprobs_num)
-                                   if request.top_logprobs_num and logprobs else None)
+            flat_top_logprobs = None
+            if flat:
+                rows = LogprobArrays.concat(logprobs) if logprobs else None
+                output_token_logprobs = _create_token_logprobs_from_arrays(output_ids, rows)
+                output_top_logprobs = None
+                flat_top_logprobs = _create_flat_top_logprobs(rows, request.top_logprobs_num or 0)
+            else:
+                output_token_logprobs = _create_token_logprobs(output_ids, logprobs) if logprobs else None
+                output_top_logprobs = (_create_top_logprobs(output_ids, logprobs, request.top_logprobs_num)
+                                       if request.top_logprobs_num and logprobs else None)
             if input_logprobs_requested and input_logprobs:
                 input_token_logprobs = _create_token_logprobs(input_logprob_token_ids, input_logprobs)
                 input_top_logprobs = (_create_top_logprobs(input_logprob_token_ids, input_logprobs,
@@ -276,7 +329,8 @@ def register(router: APIRouter, server_context) -> None:
 
             response = create_generate_response(
                 res, text, output_ids, output_token_logprobs or None, input_token_logprobs, output_top_logprobs,
-                input_top_logprobs, routed_experts=res.routed_experts, prompt_token_ids=prompt_ids)
+                input_top_logprobs, routed_experts=res.routed_experts, prompt_token_ids=prompt_ids,
+                flat_top_logprobs=flat_top_logprobs)
             return Response(content=response.to_wire_json(), media_type='application/json')
 
         return await _inner_call()

@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from time import monotonic, sleep
 from typing import Any
 
-from lmdeploy.messages import EngineOutput, GenerationConfig
+from lmdeploy.messages import EngineOutput, GenerationConfig, LogprobArrays
 from lmdeploy.utils import get_logger
 
 from .. import envs
@@ -393,6 +393,8 @@ class EngineInstance(EngineInstanceBase):
                     req_metrics.prefill = resp.prefill_summary
                     resp.prefill_summary = None
                 logprobs = resp.data.pop('logprobs', None) if resp.data else None
+                if logprobs and isinstance(logprobs[0], LogprobArrays):
+                    logprobs = LogprobArrays.concat(logprobs)
 
                 if resp.type == ResponseType.SUCCESS:
                     token_ids = resp.data['token_ids']
