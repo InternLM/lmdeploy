@@ -51,6 +51,7 @@ sum by (model_name) (rate(lmdeploy:external_prefix_cache_queries_total[5m]))
 使用 `lmdeploy:request_tpot_seconds` 查看已完成请求的平均每个输出 Token 耗时（TPOT）分布。
 每个生成至少两个 Token 且计时有效的已完成请求贡献一个样本，取首末非空输出的时间差，除以输出 Token 数减一。
 空的结束消息不延长计时。引擎统计可能包含 API 用量中省略的停止 Token。
+如果文本停止串截断了批次，最后一个被接受的 Token 可能没有独立的时间戳。保留已接受的 Token 数和 E2E 时延，跳过无法确定终点的区间。
 以下两个表达式分别按请求等权和按首个 Token 之后的 Token 数加权。PD 分离部署时，所有 TPOT 查询都应通过采集标签限定到 Decode 实例。
 
 ```promql

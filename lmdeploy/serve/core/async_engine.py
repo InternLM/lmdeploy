@@ -6,7 +6,7 @@ import dataclasses
 import random
 import time
 from contextlib import asynccontextmanager
-from copy import deepcopy
+from copy import copy, deepcopy
 from typing import Any, Literal
 
 import torch
@@ -925,7 +925,13 @@ class AsyncEngine:
                                 else:
                                     outputs = EngineOutput(ResponseType.INTERNAL_ENGINE_ERROR, [])
                         status = outputs.status if is_error(outputs.status) else ResponseType.FINISH
-                        metric_output = dataclasses.replace(metric_output, status=status, token_ids=accepted)
+                        if len(accepted) < len(metric_output.token_ids) and req_metrics is not None:
+                            # The batch timestamp belongs to the discarded tail. Keep the first
+                            # boundary and prefill summary without mutating the engine's metrics.
+                            req_metrics = copy(req_metrics)
+                            req_metrics.token_timestamp = 0.0
+                        metric_output = dataclasses.replace(metric_output, status=status, token_ids=accepted,
+                                                            req_metrics=req_metrics)
                         if request.trace is not None and status == ResponseType.FINISH:
                             request.trace.terminal = True
                         break

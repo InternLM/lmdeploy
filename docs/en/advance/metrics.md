@@ -57,6 +57,8 @@ Use `lmdeploy:request_tpot_seconds` for the distribution of time per output toke
 Each completed request with at least two generated tokens and valid timing contributes one sample.
 Divide the interval between the first and last nonempty outputs by the number of tokens after the first.
 An empty terminal response does not extend the interval. An engine stop token can count even if omitted from API usage.
+If a text stop discards the tail of a batch, the last accepted token may have no timestamp. Keep the accepted
+token count and E2E latency and omit intervals whose end time is unknown.
 The first query weights requests equally and the second weights them by the number of tokens after the first.
 For split deployments, restrict all TPOT queries to Decode workers using your scrape labels.
 
