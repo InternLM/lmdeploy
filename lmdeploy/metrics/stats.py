@@ -153,10 +153,9 @@ class RequestStats:
                 It will be updated according the EngineEvent.
             first_token_time (float): Time when the first token is generated.
                 It will be updated by IterationStats.update_from_output.
-            first_generation_time (float | None): First native token time, if known before output coalescing.
             lastest_token_time (float): Time when the latest token is generated.
                 It will be updated by IterationStats.update_from_output.
-            finish_time (float): Time when a request finishes generation.
+            finish_time (float): Time when the API receives the final response.
                 It will be updated by IterationStats.update_from_output.
             finish_reason (ResponseType): The reason why the request finished.
         """
@@ -169,9 +168,8 @@ class RequestStats:
         self.invalid_token_time = False
         self.queued_time: float = 0.0
         self.scheduled_time: float = 0.0
-        self.first_token_time: float = 0.0
         # A coalesced first output may lack the original first-token boundary.
-        self.first_generation_time: float | None = None
+        self.first_token_time: float = 0.0
         self.lastest_token_time: float = 0.0
         self.finish_time: float = 0.0
         self.finish_reason: ResponseType = None
@@ -221,20 +219,19 @@ class RequestStats:
 
     @property
     def decode_time_interval(self) -> float:
-        """Decode phase from first output to API finish, including terminal
-        delivery.
+        """Decode phase from the first token to the last token.
 
         Any preemptions during decode are included.
         """
-        return self.finish_time - self.first_token_time
+        return self.lastest_token_time - self.first_token_time
 
     @property
     def token_generation_interval(self) -> float | None:
         """Native first-to-last output interval for a completed request's
         TPOT."""
-        if (not self.invalid_token_time and self.generation_tokens > 1 and self.first_generation_time is not None
-                and self.lastest_token_time >= self.first_generation_time):
-            return self.lastest_token_time - self.first_generation_time
+        if (not self.invalid_token_time and self.generation_tokens > 1
+                and 0 < self.first_token_time <= self.lastest_token_time):
+            return self.decode_time_interval
         return None
 
     @property
@@ -243,7 +240,7 @@ class RequestStats:
 
         Any preemptions during prefill or decode are included.
         """
-        return self.finish_time - self.scheduled_time
+        return self.lastest_token_time - self.scheduled_time
 
 
 class IterationStats:
@@ -288,7 +285,8 @@ class IterationStats:
             outputs (EngineOutput): The output from the engine containing information about the current iteration.
             req_stats (RequestStats): The stats of the request, including timestamps and token counts.
         """
-        if outputs.req_metrics is None:
+        metrics = outputs.req_metrics
+        if metrics is None and outputs.status not in (ResponseType.SUCCESS, ResponseType.FINISH):
             # when users visit "/abort_request" endpoint, `req_metrics` might be None
             return
 
@@ -296,13 +294,13 @@ class IterationStats:
         if outputs.status != ResponseType.SUCCESS:
             req_stats.finish_reason = outputs.status
             req_stats.finish_time = self.iteration_timestamp
+        timestamp = metrics.token_timestamp if metrics is not None else 0.0
+        valid_time = math.isfinite(timestamp) and timestamp > 0
         if new_generation_tokens == 0:
             if outputs.status != ResponseType.SUCCESS and req_stats.generation_tokens == 0:
-                # A scoring-only request has no first generated token. Use the
-                # terminal timestamp as the internal prefill/decode boundary:
-                # full inference time is prefill and decode time is zero.
-                req_stats.first_token_time = req_stats.finish_time
-                req_stats.lastest_token_time = req_stats.finish_time
+                # Scoring has no decode phase. Prefer native completion when available.
+                completion = timestamp if valid_time else req_stats.finish_time
+                req_stats.first_token_time = req_stats.lastest_token_time = completion
                 self.prompt_tokens = req_stats.prompt_tokens
             return
 
@@ -310,22 +308,21 @@ class IterationStats:
 
         # Compare engine timestamps at both ends. The API receives each
         # output later, so mixing the two stages charges delivery on every step.
-        timestamp = outputs.req_metrics.token_timestamp
-        if not math.isfinite(timestamp) or timestamp <= 0:
-            timestamp = 0.0
         if req_stats.generation_tokens == 0:
-            req_stats.first_token_time = timestamp
-            first = outputs.req_metrics.first_token_timestamp
-            if 0 < first <= timestamp:
-                req_stats.first_generation_time = first
+            req_stats.invalid_token_time = not valid_time
+            first = metrics.first_token_timestamp if metrics is not None else 0.0
+            if not first and new_generation_tokens == 1:
+                first = timestamp
+            # A known first boundary still measures prefill if the last batch lost its timing.
+            if math.isfinite(first) and first > 0 and (not valid_time or first <= timestamp):
                 req_stats.first_token_time = first
-            elif first or not timestamp:
+                if new_generation_tokens == 1:
+                    timestamp = first
+            elif first:
                 req_stats.invalid_token_time = True
-            elif new_generation_tokens == 1:
-                req_stats.first_generation_time = timestamp
             self.prompt_tokens = req_stats.prompt_tokens
             self.ttft = self._time_since(req_stats.arrival_time)
-        elif 0 < req_stats.lastest_token_time <= timestamp:
+        elif valid_time and 0 < req_stats.lastest_token_time <= timestamp:
             self.itl = timestamp - req_stats.lastest_token_time
             self.tpot = self.itl / self.new_generation_tokens
         else:

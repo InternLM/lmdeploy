@@ -511,7 +511,7 @@ class PrometheusStatLogger(StatLoggerBase):
         self.histogram_inference_time_request = \
             prometheus_client.Histogram(
                 name='lmdeploy:request_inference_time_seconds',
-                documentation='Histogram of time spent in RUNNING phase for request.',
+                documentation='Request inference time from first scheduling to the last generated token.',
                 buckets=request_latency_buckets,
                 labelnames=labelnames).labels(*labelvalues)
         self.histogram_prefill_time_request = \
@@ -523,7 +523,7 @@ class PrometheusStatLogger(StatLoggerBase):
         self.histogram_decode_time_request = \
             prometheus_client.Histogram(
                 name='lmdeploy:request_decode_time_seconds',
-                documentation='Histogram of time spent in DECODE phase for request.',
+                documentation='Request decode time from the first to the last generated token.',
                 buckets=request_latency_buckets,
                 labelnames=labelnames).labels(*labelvalues)
 
@@ -602,8 +602,9 @@ class PrometheusStatLogger(StatLoggerBase):
             self._observe_interval(self.histogram_prefill_time_request, 'prefill', stats.scheduled_time,
                                    stats.first_token_time)
             self._observe_interval(self.histogram_inference_time_request, 'inference', stats.scheduled_time,
-                                   stats.finish_time)
-        self._observe_interval(self.histogram_decode_time_request, 'decode', stats.first_token_time, stats.finish_time)
+                                   stats.lastest_token_time)
+        self._observe_interval(self.histogram_decode_time_request, 'decode', stats.first_token_time,
+                               stats.lastest_token_time)
         interval = stats.token_generation_interval
         if interval is not None:
             tokens = stats.generation_tokens - 1

@@ -406,6 +406,7 @@ def test_mtp_latency_weighting_and_delivery_delay():
 
     # Two 40 ms iterations emit one and six tokens. Delivery delays vary.
     req = RequestStats(arrival_time=9)
+    req.queued_time, req.scheduled_time = 9.3, 9.5
     first = _record_output(logger, req, 10, 1, 10.005)
     assert first.ttft == pytest.approx(1.005)
     assert first.itl is None and first.tpot is None
@@ -420,6 +421,10 @@ def test_mtp_latency_weighting_and_delivery_delay():
     assert sample('time_per_output_token_seconds_sum') == pytest.approx(.040 + .040 / 6)
     assert sample('request_tpot_seconds_count') == 1
     assert sample('request_tpot_seconds_sum') == pytest.approx(.080 / 7)
+    assert sample('request_decode_time_seconds_sum') == pytest.approx(.080)
+    assert sample('request_inference_time_seconds_sum') == pytest.approx(.580)
+    assert req.decode_time_interval == pytest.approx(.080)
+    assert req.inference_time_interval == pytest.approx(.580)
     assert req.e2e_latency == pytest.approx(1.150)
 
     # A short second request makes the request and token means differ.
@@ -456,11 +461,13 @@ def test_missing_schedule_does_not_poison_latency(pd_import):
     req = RequestStats(arrival_time=100, prompt_tokens=8)
     req.pd_import = pd_import
     req.queued_time = 100.1
+    if pd_import:
+        req.scheduled_time = 100.5  # Local replay after KV import.
     _record_output(logger, req, 101.1, 3, 102, finish=True, first=101)
     for phase in ('queue', 'prefill', 'inference'):
         assert _get_sample_value(f'lmdeploy:request_{phase}_time_seconds_count', {}) == 0
     assert _get_sample_value('lmdeploy:e2e_request_latency_seconds_sum', {}) == 2
-    assert _get_sample_value('lmdeploy:request_decode_time_seconds_sum', {}) == 1
+    assert _get_sample_value('lmdeploy:request_decode_time_seconds_sum', {}) == pytest.approx(.1)
     assert _get_sample_value('lmdeploy:request_tpot_seconds_sum', {}) == pytest.approx(.05)
     assert _get_sample_value('lmdeploy:request_prompt_tokens_sum', {}) == 8
     invalid = prometheus_client.REGISTRY.get_sample_value('lmdeploy:request_timing_invalid_total', dict(
@@ -477,6 +484,7 @@ def test_phase_validation_and_short_queue_buckets():
     assert _get_sample_value('lmdeploy:request_queue_time_seconds_count', {}) == 1
     assert _get_sample_value('lmdeploy:request_queue_time_seconds_bucket', {'le': '0.005'}) == 1
     assert _get_sample_value('lmdeploy:request_tpot_skipped_total', {'reason': 'too_short'}) == 3
+    assert _get_sample_value('lmdeploy:request_decode_time_seconds_sum', {}) == 0
     assert _get_sample_value('lmdeploy:e2e_request_latency_seconds_count', {}) == 3
 
 
@@ -501,3 +509,61 @@ def test_bad_first_timestamp_does_not_substitute_delivery_time():
     assert _get_sample_value('lmdeploy:request_decode_time_seconds_count', {}) == 0
     assert _get_sample_value('lmdeploy:request_prompt_tokens_count', {}) == 1
     assert _get_sample_value('lmdeploy:e2e_request_latency_seconds_count', {}) == 1
+
+
+@pytest.mark.parametrize('first, reason', [
+    (0, 'missing_boundary'), (3, 'invalid_time'), (float('nan'), 'invalid_time'), (float('inf'), 'invalid_time'),
+])
+def test_coalesced_output_needs_valid_first_token_for_phase_split(first, reason):
+    logger = PrometheusStatLogger('test-model', max_model_len=64)
+    req = RequestStats(arrival_time=1)
+    req.queued_time, req.scheduled_time = 1.1, 1.2
+    _record_output(logger, req, 2, 4, 2.3, first=first, finish=True)
+    assert _get_sample_value('lmdeploy:request_tpot_skipped_total', {'reason': reason}) == 1
+    assert _get_sample_value('lmdeploy:request_prefill_time_seconds_count', {}) == 0
+    assert _get_sample_value('lmdeploy:request_decode_time_seconds_count', {}) == 0
+    assert _get_sample_value('lmdeploy:request_inference_time_seconds_sum', {}) == pytest.approx(.8)
+    assert _get_sample_value('lmdeploy:e2e_request_latency_seconds_sum', {}) == pytest.approx(1.3)
+
+
+@pytest.mark.parametrize('timestamp, expected', [
+    (2, .8), (0, 1.1), (-1, 1.1), (float('nan'), 1.1), (float('inf'), 1.1),
+])
+def test_scoring_uses_engine_completion_for_prefill_only(timestamp, expected):
+    logger = PrometheusStatLogger('test-model', max_model_len=64)
+    req = RequestStats(arrival_time=1)
+    req.queued_time, req.scheduled_time = 1.1, 1.2
+    _record_output(logger, req, timestamp, 0, 2.3, finish=True)
+    assert _get_sample_value('lmdeploy:request_prefill_time_seconds_sum', {}) == pytest.approx(expected)
+    assert _get_sample_value('lmdeploy:request_inference_time_seconds_sum', {}) == pytest.approx(expected)
+    assert _get_sample_value('lmdeploy:request_decode_time_seconds_sum', {}) == 0
+    assert _get_sample_value('lmdeploy:request_tpot_seconds_count', {}) == 0
+    assert _get_sample_value('lmdeploy:e2e_request_latency_seconds_sum', {}) == pytest.approx(1.3)
+
+
+def test_empty_finish_without_metrics_does_not_lose_the_request():
+    logger = PrometheusStatLogger('test-model', max_model_len=64)
+    req = RequestStats(arrival_time=1)
+    _record_output(logger, req, 2, 1, 2.01)
+    _record_output(logger, req, 2.04, 2, 2.05)
+    terminal = IterationStats()
+    terminal.iteration_timestamp = 2.3
+    terminal.update_from_output(EngineOutput(ResponseType.FINISH, []), req)
+    logger.record_finish(req)
+    assert _get_sample_value('lmdeploy:request_decode_time_seconds_sum', {}) == pytest.approx(.04)
+    assert _get_sample_value('lmdeploy:request_tpot_seconds_sum', {}) == pytest.approx(.02)
+    assert _get_sample_value('lmdeploy:e2e_request_latency_seconds_sum', {}) == pytest.approx(1.3)
+
+
+def test_missing_last_boundary_keeps_prefill_and_token_counts():
+    logger = PrometheusStatLogger('test-model', max_model_len=64)
+    req = RequestStats(arrival_time=1, prompt_tokens=8)
+    req.queued_time, req.scheduled_time = 1.1, 1.2
+    _record_output(logger, req, 0, 3, 2.3, first=2, finish=True)
+    assert _get_sample_value('lmdeploy:request_prefill_time_seconds_sum', {}) == pytest.approx(.8)
+    assert _get_sample_value('lmdeploy:request_queue_time_seconds_sum', {}) == pytest.approx(.1)
+    for phase in ('decode', 'inference'):
+        assert _get_sample_value(f'lmdeploy:request_{phase}_time_seconds_count', {}) == 0
+    assert _get_sample_value('lmdeploy:request_tpot_seconds_count', {}) == 0
+    assert _get_sample_value('lmdeploy:request_generation_tokens_sum', {}) == 3
+    assert _get_sample_value('lmdeploy:e2e_request_latency_seconds_sum', {}) == pytest.approx(1.3)

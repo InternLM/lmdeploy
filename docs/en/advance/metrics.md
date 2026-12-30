@@ -54,9 +54,13 @@ per-rank Turbomind metrics with DP greater than 1 are not yet supported.
 ## Request latency
 
 Use `lmdeploy:request_tpot_seconds` for the distribution of time per output token (TPOT) across completed requests.
-Each request contributes its first-to-last engine output interval divided by the number of generated tokens after
-the first. Empty terminal responses do not extend this interval. Use the following expressions for the mean
-across requests and the mean across tokens, respectively. In split deployments select Decode workers for both.
+Each completed request with at least two generated tokens and valid timing contributes one sample.
+Divide the interval between the first and last nonempty outputs by the number of tokens after the first.
+An empty terminal response does not extend the interval. An engine stop token can count even if omitted from API usage.
+If a text stop discards the tail of a batch, the last accepted token may have no timestamp. Keep the accepted
+token count and E2E latency and omit intervals whose end time is unknown.
+The first query weights requests equally and the second weights them by the number of tokens after the first.
+For split deployments, restrict all TPOT queries to Decode workers using your scrape labels.
 
 ```promql
 sum by (model_name) (rate(lmdeploy:request_tpot_seconds_sum[5m]))
@@ -70,10 +74,19 @@ sum by (model_name) (rate(lmdeploy:request_tpot_decode_seconds_total[5m]))
 sum by (model_name) (rate(lmdeploy:request_tpot_tokens_total[5m]))
 ```
 
+Requests with zero or one output token have no inter-token interval. They are excluded from TPOT means and
+percentiles and counted in `lmdeploy:request_tpot_skipped_total{reason="too_short"}`.
+
+- PyTorch measures Decode from the first to the last token and Inference from the first schedule to the last token.
+  A single token has zero Decode time. Scoring uses engine completion for Prefill and falls back to API
+  completion when the engine timestamp is unavailable.
+- A merged first batch with several tokens needs a valid first-token timestamp for Prefill, Decode and TPOT.
+  Inference still uses the last token if its timestamp is available.
+- PyTorch uses wall-clock timestamps. TurboMind timestamps outputs when Python reads them, so its intervals can include delivery delays.
 - `lmdeploy:request_tpot_skipped_total` counts short requests, missing boundaries and invalid timestamps by reason.
-- `lmdeploy:iter_token_latency` measures the interval between nonempty engine outputs.
+- `lmdeploy:iter_token_latency` measures the interval between consecutive nonempty outputs seen by the API.
   `lmdeploy:time_per_output_token_seconds` divides that interval by the number of new tokens in the output.
-  A speculative decoding iteration can return several tokens.
+  One output can contain several speculative tokens. Merging iterations hides their individual intervals.
 - Worker TTFT ends when the API process receives its first nonempty output. Worker E2E ends at the final response.
   Both start at dispatch after handle acquisition. Client measurements also reflect routing and transport.
 - On Decode, an imported first token is timestamped locally once KV is ready. The worker skips local queue,

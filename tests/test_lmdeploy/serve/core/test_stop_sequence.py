@@ -95,13 +95,18 @@ def test_engine_and_runner_preserve_actual_stop_sequence(stream, include_stop, t
 @pytest.mark.parametrize('stream', [False, True])
 @pytest.mark.parametrize('include_stop', [False, True])
 @pytest.mark.parametrize('batches', [
+    [[2, 3, 4, 5, 6, 2], [3]],  # The accepted stop ends exactly at a batch boundary.
     [[2, 3, 4, 5, 6, 2, 3, 7]],
     [[2], [3, 4], [5, 6, 2], [3, 7]],
     [[2, 3, 4, 5], [6, 2], [3, 7]],  # A clean batch ends in STOP, and the next batch begins with _HERE.
     [[2, 3, 4, 5, 6, 2, 3, 8]],  # The text stop finishes before the engine stop in the same MTP batch.
 ])
 @pytest.mark.parametrize('min_new_tokens', [None, 6])
-def test_stop_in_content_after_reasoning(stream, include_stop, batches, min_new_tokens):
+def test_stop_in_content_after_reasoning(stream, include_stop, batches, min_new_tokens, monkeypatch):
+    from lmdeploy.serve.core.async_engine import metrics_processor
+
+    updates = []
+    monkeypatch.setattr(metrics_processor, 'queue_update', updates.append)
     # O12: the model quotes the same stop word in reasoning and in the answer.
     # IDs 4 and 5 have the same spelling, but only 4 changes the channel.
     decoded_batches = []
@@ -140,7 +145,7 @@ def test_stop_in_content_after_reasoning(stream, include_stop, batches, min_new_
         async def generate():
             for index, ids in enumerate(batches):
                 status = ResponseType.FINISH if ids[-1] == 8 else ResponseType.SUCCESS
-                metrics = RequestMetrics(token_timestamp=1.0)
+                metrics = RequestMetrics(token_timestamp=2.0 + index, first_token_timestamp=1.0)
                 if index == 0:
                     metrics.prefill = prefill
                 yield EngineOutput(status, ids, logprobs=[{i: -0.1} for i in ids], req_metrics=metrics)
@@ -186,6 +191,20 @@ def test_stop_in_content_after_reasoning(stream, include_stop, batches, min_new_
     assert last.generate_token_len == len(ids)
     assert (last.finish_reason, last.stop_sequence) == ('stop', 'STOP_HERE')
     assert prep.trace.prefill_metrics == asdict(prefill)
+    assert len(updates) == len(batches)
+    for output, stats, iteration, _ in updates:
+        iteration.update_from_output(output, stats)
+    assert output.status == stats.finish_reason == ResponseType.FINISH
+    assert stats.generation_tokens == len(ids)
+    assert stats.first_token_time == 1.0
+    assert updates[0][0].req_metrics.prefill is prefill
+    if batches[-1][-1] == 3:
+        assert stats.token_generation_interval == 2.0
+        assert iteration.itl == 1.0
+    else:
+        assert stats.lastest_token_time == 0.0
+        assert stats.token_generation_interval is None
+        assert iteration.itl is None
     assert cancelled == ([] if batches[-1][-1] == 8 else [1])
     if [6, 2] in batches:
         assert [6, 2] in decoded_batches
