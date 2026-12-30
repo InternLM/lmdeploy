@@ -31,11 +31,12 @@ from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
 from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.distributed import DistContext, get_dist_manager
 from lmdeploy.pytorch.engine.cache_engine import CacheEngine, StateCacheEngine
+from lmdeploy.pytorch.engine.cache_engine.bi_evict_snapshot import BIEvictSnapshotManager, BIEvictStepOps
 from lmdeploy.pytorch.engine.cache_engine.collector import collect_block_cache_requests
 from lmdeploy.pytorch.engine.cache_engine.plan import build_block_cache_plan
 from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
 from lmdeploy.pytorch.engine.guided_process import GuidedDecodingManager
-from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, SamplingInputs, _torch_topk
+from lmdeploy.pytorch.engine.logits_process import FusedLogitsProcessor, SamplingInputs, _top_logprobs
 from lmdeploy.pytorch.kv_connector import KVConnectorOutput, KVConnectorRole, build_kv_connector
 from lmdeploy.pytorch.memdecode import build_memdecode_agent
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta, step_ctx_manager
@@ -490,6 +491,7 @@ class BaseModelAgent:
         # Exact target/draft bytes used when cache capacity was calculated.
         self._cache_plan_block_nbytes: tuple[int, int]
         self.state_cache_engine = None
+        self.bi_evict_snapshot = BIEvictSnapshotManager() if backend_config.enable_batch_invariant else None
         self.kv_connector = None
         self.profiler: AgentProfiler = None
         try:
@@ -823,7 +825,7 @@ class BaseModelAgent:
             target_indices = targets[:, None]
             vals = input_logits.gather(-1, target_indices)
             if num_logprobs > 0:
-                topk_vals, topk_indices = _torch_topk(input_logits, num_logprobs, dim=-1)
+                topk_vals, topk_indices = _top_logprobs(input_logits, num_logprobs)
                 vals = torch.cat([vals, topk_vals], dim=-1)
                 target_indices = torch.cat([target_indices, topk_indices], dim=-1)
             if logprob_extra_token_ids is not None:
@@ -1234,6 +1236,7 @@ class BaseModelAgent:
         extra_inputs: ExtraInputs = None,
         cache_inputs: CacheCheckpointInputs | None = None,
         kv_connector_metadata=None,
+        bi_evict_ops: BIEvictStepOps | None = None,
     ):
         """Asyc forward task."""
 
@@ -1255,6 +1258,17 @@ class BaseModelAgent:
             self.kv_connector,
             kv_connector_metadata,
         )
+        # apply BI mid-decode evict snapshots before any cache writes
+        if bi_evict_ops is not None and self.bi_evict_snapshot is not None:
+            spec_ce = self.spec_agent.cache_engine if self.spec_agent is not None else None
+            self.bi_evict_snapshot.apply(
+                bi_evict_ops,
+                self.cache_engine,
+                self.state_cache_engine,
+                spec_ce,
+                ssm_state_cursor=self.ssm_state_cursor,
+            )
+
         if inputs is None and delta is None:
             assert dp == 1, 'DP connector-only steps must carry dummy model inputs.'
             # Loads and saves finish asynchronously, so progress must still be
@@ -1399,7 +1413,10 @@ class BaseModelAgent:
 
         logits = output['logits'][0]  # [bs, seq, prob] -> [seq, prob]
         seq_length = output.get('seq_length', inputs.seq_length)
-        last_logits = self._slice_outs(logits, seq_length)
+        last_logits = self._slice_outs(logits, seq_length)  # [bs, 1, prob] -> [bs, prob]
+        if (return_logits or return_ce_loss) and not self.spec_agent.is_enabled():
+            # slice_outputs may alias the raw tensor later published to the caller.
+            last_logits = last_logits.clone()
         extra_inputs = self.agent_strategy.slice_extra_inputs(extra_inputs, inputs, output)
         model_metas = output.get('model_metas')
 
@@ -1517,6 +1534,8 @@ class BaseModelAgent:
                 model_metas,
                 extra_outputs,
             )
+            if inputs.prefill_decode_rows is not None:
+                self.step_inputs.retain_prefill_rows(inputs.seq_length.numel(), inputs.prefill_decode_rows)
 
         if ssm_state_access_id is not None and batched_output is not None:
             # Include current-ID writes in the completion event before the host
@@ -1708,6 +1727,11 @@ class BaseModelAgent:
 
     def _build_model(self):
         """Build patched model."""
+        if self.backend_config.enable_batch_invariant:
+            from lmdeploy.pytorch.backends.cuda.batch_invariant import validate_batch_invariant_quantization
+            validate_batch_invariant_quantization(
+                self.model_config, ep_size=self.dist_config.ep, tp_size=self.dist_config.tp,
+                dp_size=self.dist_config.dp)
         model_path = self.model_path
         adapters = self.adapters
         device = self.device
@@ -1738,6 +1762,7 @@ class BaseModelAgent:
                                             dllm_config=self.misc_config.dllm_config,
                                             strategy_factory=self.strategy_factory,
                                             enable_return_routed_experts=enable_return_routed_experts,
+                                            enable_batch_invariant=self.backend_config.enable_batch_invariant,
                                             quant_config=self.model_config.quant_config,
                                             fp32_lm_head=self.model_config.fp32_lm_head,
                                             tie_word_embeddings=self.model_config.tie_word_embeddings,

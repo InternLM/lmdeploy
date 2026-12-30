@@ -124,7 +124,9 @@ def test_mixed_processors_preserve_packed_rows_and_caps(monkeypatch, top_k, guid
     plan.extra.target_logits = torch.full((7, 5), -torch.inf)
     plan.extra.target_logits[:, 0] = 0.
     result = asyncio.run(agent._rejection_sampling(inputs, plan.extra, sampling))
-    assert calls == [[33], [33]]
+    # The second verification row sees the first draft token, never the next draft.
+    assert calls == [[33], [33, 0]]
+    assert sampling.all_ids.tolist() == [[11], [22], [33]]
     assert result.next_token_ids.tolist() == [0, 3, 2]
     assert result.num_rejected_tokens.tolist() == [3, 2, 3]
     assert result.output_token_ids.tolist() == [[0, -1, -1, -1], [0, 3, -1, -1], [2, -1, -1, -1]]

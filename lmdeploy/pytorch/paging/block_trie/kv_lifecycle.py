@@ -33,6 +33,7 @@ class KVBlockLifecycle:
         self.allocator = allocator
         self.state_checkpoints = state_checkpoints
         self.leaves: set[Node] = set()
+        self.num_evicted_blocks = 0
 
     def begin_path_extension(self, node: Node):
         """Remove a leaf that is about to gain a child."""
@@ -67,9 +68,19 @@ class KVBlockLifecycle:
         return (node.block_id >= 0 and len(node.children) == 0
                 and (node.parent is None or node.is_attached()))
 
+    def _has_reclaimable_ancestor(self, leaf: Node) -> bool:
+        """Keep shared checkpoints canonical if pruning cannot free a page."""
+        node = leaf.parent
+        while node is not None and node.block_id >= 0 and not self.state_checkpoints.is_pinned(node):
+            if self.allocator.get_ref_count(node.block_id) == 1:
+                return True
+            node = node.parent
+        return False
+
     def _try_evict_leaf(self,
                         candidate_heap: list[tuple[float, int, Node]],
-                        evicted_blocks: list[int]) -> tuple[bool, Node | None]:
+                        evicted_blocks: list[int],
+                        *, allow_referenced: bool = False) -> tuple[bool, Node | None, int]:
         while len(candidate_heap) > 0:
             _, _, leaf = heapq.heappop(candidate_heap)
             if leaf not in self.leaves:
@@ -79,11 +90,14 @@ class KVBlockLifecycle:
                 continue
             if self.state_checkpoints.is_pinned(leaf):
                 continue
-            if int(self.allocator.get_ref_count(leaf.block_id)) != 1:
+            refs = int(self.allocator.get_ref_count(leaf.block_id))
+            if refs != 1 and not allow_referenced:
+                continue
+            if refs != 1 and leaf.state_checkpoint is not None and not self._has_reclaimable_ancestor(leaf):
                 continue
             break
         else:
-            return False, None
+            return False, None, 0
 
         evicted_blocks.append(leaf.block_id)
         self.state_checkpoints.release_checkpoint(leaf)
@@ -91,13 +105,14 @@ class KVBlockLifecycle:
         if parent is not None:
             leaf.detach_leaf()
         self.leaves.discard(leaf)
-        return True, parent
+        return True, parent, int(refs == 1)
 
-    def _add_parent_leaf_candidate(self, candidate_heap: list[tuple[float, int, Node]], parent: Node):
+    def _add_parent_leaf_candidate(self, candidate_heap: list[tuple[float, int, Node]], parent: Node,
+                                   *, allow_referenced: bool = False):
         if not self._is_attached_leaf(parent) or parent in self.leaves:
             return
         self.leaves.add(parent)
-        if self.allocator.get_ref_count(parent.block_id) == 1:
+        if allow_referenced or self.allocator.get_ref_count(parent.block_id) == 1:
             access_time = self.allocator.get_access_time(parent.block_id)
             heapq.heappush(candidate_heap, (access_time, id(parent), parent))
 
@@ -130,8 +145,17 @@ class KVBlockLifecycle:
         return False
 
     def evict(self, max_num_blocks: int):
-        """Evict least-recently-used trie-owned KV leaf blocks."""
-        if len(self.leaves) == 0:
+        """Free KV blocks, pruning referenced tails only when normal LRU
+        stalls."""
+        freed = self._evict(max_num_blocks)
+        if freed < max_num_blocks:
+            # Recompute can own a tail while its unused ancestors are trie-only.
+            # Drop cache refs, not request refs, to make those ancestors leaves.
+            freed += self._evict(max_num_blocks - freed, allow_referenced=True)
+        return freed
+
+    def _evict(self, max_num_blocks: int, *, allow_referenced: bool = False):
+        if max_num_blocks <= 0 or len(self.leaves) == 0:
             return 0
 
         old_leaf_count = len(self.leaves)
@@ -146,7 +170,7 @@ class KVBlockLifecycle:
         # A ref count of one means only the trie owns the block.
         candidate_blocks = np.array([leaf.block_id for leaf in candidates])
         ref_counts = self.allocator.get_ref_count(candidate_blocks)
-        evictable_indices = (ref_counts == 1).nonzero()[0]
+        evictable_indices = (ref_counts >= 1 if allow_referenced else ref_counts == 1).nonzero()[0]
         if len(evictable_indices) == 0:
             return 0
 
@@ -156,17 +180,22 @@ class KVBlockLifecycle:
         heapq.heapify(candidate_heap)
 
         evicted_blocks: list[int] = []
-        while len(candidate_heap) > 0 and len(evicted_blocks) < max_num_blocks:
-            removed, parent = self._try_evict_leaf(candidate_heap, evicted_blocks)
+        freed = 0
+        while len(candidate_heap) > 0 and freed < max_num_blocks:
+            removed, parent, num_freed = self._try_evict_leaf(
+                candidate_heap, evicted_blocks, allow_referenced=allow_referenced)
+            freed += num_freed
             if not removed:
                 break
             if parent is None or parent.parent is None:
                 # Ignore the adapter root.
                 continue
             if len(parent.children) == 0:
-                self._add_parent_leaf_candidate(candidate_heap, parent)
+                self._add_parent_leaf_candidate(candidate_heap, parent, allow_referenced=allow_referenced)
 
         if len(evicted_blocks) == 0:
             return 0
         self.allocator.free(np.array(evicted_blocks))
-        return len(evicted_blocks)
+        # A detached cache entry can still have readers. Only freed pages count towards admission.
+        self.num_evicted_blocks += len(evicted_blocks)
+        return freed

@@ -144,6 +144,7 @@ class SubCliServe:
 
         ArgumentHelper.adapters(pt_group)
         ArgumentHelper.device(pt_group)
+        ArgumentHelper.enable_batch_invariant(pt_group)
         ArgumentHelper.eager_mode(pt_group)
         ArgumentHelper.empty_init(pt_group)
         ArgumentHelper.logprobs_mode(pt_group)
@@ -188,10 +189,7 @@ class SubCliServe:
                               choices=['default', 'deepgemm_mega_moe'],
                               default='default',
                               help='Routed MoE backend for GLM-5.3-Flash on a single SM90 node. '
-                                   'DeepGEMM MegaMoE supports DP4 + EP4 + TP1, DP8 + EP8 + TP1, '
-                                   'or DP4 + EP8 + TP2 with mutual CUDA '
-                                   'peer access. DP4 was tested on four 141 GB H200 GPUs. Adjust the KV cache '
-                                   'budget for the larger expert shards.')
+                                   'DeepGEMM MegaMoE requires mutual CUDA peer access.')
         ArgumentHelper.role(pt_group)
         ArgumentHelper.migration_backend(pt_group)
         ArgumentHelper.cudagraph_capture_batch_sizes(pt_group)
@@ -295,6 +293,7 @@ class SubCliServe:
                 replayssm_buffer_len=args.replayssm_buffer_len,
                 device_type=args.device,
                 quant_policy=args.quant_policy,
+                enable_batch_invariant=args.enable_batch_invariant,
                 eager_mode=args.eager_mode,
                 empty_init=args.empty_init,
                 max_prefill_token_num=args.max_prefill_token_num,

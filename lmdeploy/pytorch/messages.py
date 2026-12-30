@@ -231,6 +231,7 @@ class SequenceMeta:
     store_checkpoint_interval: int = 0
     prefix_cache_checkpoint_block_size: int = 0
     prefix_cache_token_lookahead: int = 0
+    enable_batch_invariant: bool = False
 
 
 class SequenceManager:
@@ -668,7 +669,7 @@ class SchedulerSequence:
     sampling_param: SamplingParam = field(default_factory=SamplingParam)
     logical_blocks: LogicalTokenBlocks = field(default_factory=LogicalTokenBlocks)
     logical_state: int = -1
-    replayssm_recompute_pending: bool = False
+    resume_recompute_pending: bool = False
     adapter_name: str = None
     arrive_time: float = 0.0
     input_start_pos: int = 0

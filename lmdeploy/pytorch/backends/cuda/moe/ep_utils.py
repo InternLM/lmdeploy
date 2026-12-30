@@ -1,9 +1,17 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
+from math import gcd
+
 import torch
 from torch import distributed as dist
 
 from lmdeploy.pytorch.distributed import get_dist_manager
+
+
+def align_deepep_ll_capacity(tokens_per_rank: int, ep_size: int) -> int:
+    """Align EP * capacity to the largest SM90 masked-GEMM TMA store tile."""
+    alignment = 128 // gcd(128, ep_size)
+    return (tokens_per_rank + alignment - 1) // alignment * alignment
 
 
 def mask_invalid_tokens(topk_idx: torch.Tensor) -> None:

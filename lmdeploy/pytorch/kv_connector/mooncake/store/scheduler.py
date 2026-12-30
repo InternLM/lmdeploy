@@ -20,7 +20,7 @@ from lmdeploy.pytorch.kv_connector.base import (
 )
 from lmdeploy.pytorch.long_context import get_last_prefill_save_step, store_grid_points
 from lmdeploy.pytorch.paging.state_manager import StateAllocator
-from lmdeploy.pytorch.prefix_cache_state import StorePrefix, StoreWrite
+from lmdeploy.pytorch.prefix_cache_state import StorePrefix, StoreWrite, arithmetic_phase
 from lmdeploy.trace import ENABLED as TRACE_ENABLED
 from lmdeploy.utils import get_logger
 
@@ -396,14 +396,37 @@ class MooncakeStoreScheduler:
 
         block_extras = {}
         lookahead = self._cache_config.prefix_cache_token_lookahead
-        if request.prefix_cache.multimodal_spans:
+        has_mm = bool(request.prefix_cache.multimodal_spans)
+        bi_enabled = bool(self._cache_config.enable_batch_invariant)
+        if has_mm or bi_enabled:
             for block_index in range(len(tracker.block_hashes), num_blocks):
                 start = block_index * block_size
                 end = start + block_size
-                spans = request.get_prefix_cache_multimodal_identity(start, end + lookahead)
-                identity = [(span.modality, span.content_hash, span.start - start, span.end - start)
-                            for span in spans]
-                if identity:
+                identity = None
+                if has_mm:
+                    spans = request.get_prefix_cache_multimodal_identity(start, end + lookahead)
+                    mm_list = [(span.modality, span.content_hash, span.start - start, span.end - start)
+                               for span in spans]
+                    if mm_list:
+                        identity = mm_list
+                if bi_enabled:
+                    # Encode per-block prompt/recurrent arithmetic origin so different
+                    # turn-cut / segmented-prompt histories never alias remote BI keys.
+                    phase = arithmetic_phase(request, start, end, block_key=True)
+                    if isinstance(phase, int):
+                        phase_tag = phase
+                    elif hasattr(phase, 'origin'):
+                        orig = phase.origin if isinstance(phase.origin, int) else [list(r) for r in phase.origin]
+                        phase_tag = [orig, list(phase.cuts)]
+                    else:
+                        phase_tag = [list(r) for r in phase]
+                    payload = {'bi_phase': phase_tag}
+                    if identity is not None:
+                        payload['mm'] = identity
+                    block_extras[block_index] = json.dumps(payload, separators=(',', ':'), sort_keys=True).encode(
+                        'utf-8'
+                    )
+                elif identity is not None:
                     block_extras[block_index] = json.dumps(identity, separators=(',', ':')).encode('utf-8')
 
         tracker.block_hashes = build_prefix_block_hashes(
@@ -528,6 +551,10 @@ class MooncakeStoreScheduler:
                 self._is_hybrid and self._cache_config.prefix_cache_decode_save_first
                 and token_len == request.input_end_pos)
             if is_decode_save:
+                if self._cache_config.enable_batch_invariant:
+                    # Under BI, keep shared Mooncake Store strictly prefill-produced
+                    # so decode arithmetic never mixes into prefill prefix hits.
+                    continue
                 if request.prefix_cache.decode_store_save_pending:
                     continue
                 first_block = self._decode_save_start(request)
@@ -805,6 +832,8 @@ class MooncakeStoreScheduler:
             state_only = not is_decode_save and self._is_interval_save(seq, boundary)
             final = self._cache_config.defer_decode_store_save and is_decode_save
             if is_decode_save:
+                if self._cache_config.enable_batch_invariant:
+                    continue
                 if seq.prefix_cache.decode_store_save_pending or owner.get_num_free_store_saves() <= len(sources):
                     continue
                 first_block = self._final_save_start(seq) if final else self._decode_save_start(seq)

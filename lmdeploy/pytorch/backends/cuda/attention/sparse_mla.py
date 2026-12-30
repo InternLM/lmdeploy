@@ -8,6 +8,7 @@ import torch
 from lmdeploy.pytorch import envs
 from lmdeploy.utils import get_logger
 
+from ..batch_invariant import allow_dense_dsa_prefill, is_batch_invariant_policy_enabled
 from .default import TritonAttentionMetadata
 from .mla import FlashMLAAttentionMetaBuilder, FlashMLAImpl
 
@@ -131,6 +132,7 @@ class FlashMLASparseImpl(FlashMLAImpl):
         super().__init__(**kwargs)
         self.mla_index_topk = mla_index_topk
         self.mla_index_tail = mla_index_tail
+        self._bi_fp8_sched_cache: dict = {}
         self.flash_mla_sparse_fwd = None
         self.index_mapper = FlashMLAIndexMapper.build()
 
@@ -193,6 +195,10 @@ class FlashMLASparseImpl(FlashMLAImpl):
         indices = self.index_mapper.map_flat_prefill(nsa_indices,
                                                      attn_metadata.q_seqlens,
                                                      attn_metadata.cu_seqlens_k, index_alignment=128)
+        lengths = getattr(attn_metadata, 'sparse_valid_lengths', None)
+        if (lengths is not None and self.dcp_world_size == 1
+                and _supports_topk_length(self._get_flash_mla_sparse_fwd())):
+            return self._flash_mla_sparse_forward(query, flatten_k, indices, topk_length=lengths[:query.size(0)])
         return self._flash_mla_sparse_forward(query, flatten_k, indices)
 
     def _prefill_sparse_partition(
@@ -303,6 +309,236 @@ class FlashMLASparseImpl(FlashMLAImpl):
                                               return_lse=return_lse,
                                               topk_length=topk_length)
 
+    @staticmethod
+    def _plan_bi_fp8_s2_chunks(batch_size: int, num_sm_parts: int) -> list[int]:
+        """Plan batch chunks <= num_sm_parts - 1 for packed FIXED_SPLIT=2."""
+        max_b = max(num_sm_parts - 1, 1)
+        if batch_size <= max_b:
+            return [batch_size]
+        half = num_sm_parts // 2
+        if half >= 1 and batch_size <= 2 * half:
+            # Two unpacked chunks (<= half each) avoid packed-SM overhead.
+            return [half, batch_size - half]
+        chunks = []
+        rem = batch_size
+        while rem > max_b:
+            if half >= 1 and rem <= max_b + half:
+                chunks.append(rem - half)
+                chunks.append(half)
+                rem = 0
+                break
+            chunks.append(max_b)
+            rem -= max_b
+        if rem > 0:
+            chunks.append(rem)
+        return chunks
+
+    def _get_bi_fp8_sched_meta(
+            self, sched_template, batch_size: int, max_q_seqlen: int,
+            num_heads: int, block_size: int, topk: int, device: torch.device,
+            fixed_splits: int = 2):
+        """Build & cache a batch-invariant FlashMLASchedMeta.
+
+        When fixed_splits == 2 (total_blks >= 2), every request executes the
+        exact same two KV splits [0, mid) and [mid, total_blks) regardless of
+        batch_size or max_q_seqlen:
+          - 2 * batch_size <= num_sm_parts: 2 dedicated SM parts per request
+            (low-concurrency fast path, ~64 us on H200).
+          - num_sm_parts // 2 < batch_size <= num_sm_parts - 1: adjacent pairs
+            (req b-1 split 1, req b split 0) are packed into batch_size + 1 SM
+            parts in a single kernel launch.
+        When fixed_splits == 1 (e.g. topk == 64 where total_blks < 2), each
+        request runs as one unsplit [0, total_blks) chunk.
+        """
+        key = (batch_size, max_q_seqlen, num_heads, block_size, topk, fixed_splits, device)
+        cached = self._bi_fp8_sched_cache.get(key)
+        if cached is not None:
+            return cached
+        sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+        head_groups = num_heads // self._MLA_HEAD_ALIGNMENT
+        if head_groups <= 0 or max_q_seqlen <= 0:
+            return None
+        num_sm_parts = sm_count // (head_groups * max_q_seqlen)
+        if num_sm_parts <= 0:
+            return None
+        total_blks = topk // 64
+        meta = torch.zeros((num_sm_parts, 8), dtype=torch.int32, device=device)
+        if fixed_splits == 2:
+            mid = total_blks // 2
+            if mid < 1 or total_blks - mid < 1 or num_sm_parts < 2 or batch_size > num_sm_parts - 1:
+                return None
+            num_splits = torch.arange(0, 2 * batch_size + 1, 2, dtype=torch.int32, device=device)
+            if 2 * batch_size <= num_sm_parts:
+                b_idx = torch.arange(batch_size, dtype=torch.int32, device=device)
+                meta[0:2 * batch_size:2, 0] = b_idx
+                meta[0:2 * batch_size:2, 1] = b_idx
+                meta[0:2 * batch_size:2, 2] = 0
+                meta[0:2 * batch_size:2, 3] = mid
+                meta[0:2 * batch_size:2, 4] = 0
+                meta[0:2 * batch_size:2, 5] = 1
+                meta[0:2 * batch_size:2, 6] = 1
+                meta[1:2 * batch_size:2, 0] = b_idx
+                meta[1:2 * batch_size:2, 1] = b_idx
+                meta[1:2 * batch_size:2, 2] = mid
+                meta[1:2 * batch_size:2, 3] = total_blks
+                meta[1:2 * batch_size:2, 4] = 1
+                meta[1:2 * batch_size:2, 5] = 1
+                meta[1:2 * batch_size:2, 6] = 1
+                active = 2 * batch_size
+            else:
+                meta[0, 0] = 0
+                meta[0, 1] = 0
+                meta[0, 2] = 0
+                meta[0, 3] = mid
+                meta[0, 4] = 0
+                meta[0, 5] = 1
+                meta[0, 6] = 1
+                b_idx = torch.arange(1, batch_size, dtype=torch.int32, device=device)
+                meta[1:batch_size, 0] = b_idx - 1
+                meta[1:batch_size, 1] = b_idx
+                meta[1:batch_size, 2] = mid
+                meta[1:batch_size, 3] = mid
+                meta[1:batch_size, 4] = 1
+                meta[1:batch_size, 5] = 1
+                meta[1:batch_size, 6] = 1
+                meta[batch_size, 0] = batch_size - 1
+                meta[batch_size, 1] = batch_size - 1
+                meta[batch_size, 2] = mid
+                meta[batch_size, 3] = total_blks
+                meta[batch_size, 4] = 1
+                meta[batch_size, 5] = 1
+                meta[batch_size, 6] = 1
+                active = batch_size + 1
+        else:
+            num_splits = torch.arange(0, batch_size + 1, dtype=torch.int32, device=device)
+            active = min(batch_size, num_sm_parts)
+            if active > 0:
+                base, rem = divmod(batch_size, active)
+                cnt = torch.full((active, ), base, dtype=torch.int32, device=device)
+                if rem > 0:
+                    cnt[:rem] += 1
+                ends = torch.cumsum(cnt, dim=0)
+                begins = ends - cnt
+                meta[:active, 0] = begins
+                meta[:active, 1] = ends - 1
+                meta[:active, 2] = 0
+                meta[:active, 3] = total_blks
+        if active < num_sm_parts:
+            meta[active:, 0] = batch_size
+            meta[active:, 1] = 0
+            meta[active:, 2] = max(total_blks - 1, 0)
+            meta[active:, 3] = total_blks
+        sched_cls = type(sched_template)
+        sched = sched_cls()
+        sched.have_initialized = True
+        sched.config = sched_cls.Config(
+            batch_size, max_q_seqlen, num_heads, block_size, 1,
+            False, True, topk, None, None,
+        )
+        sched.tile_scheduler_metadata = meta
+        sched.num_splits = num_splits
+        self._bi_fp8_sched_cache[key] = sched
+        return sched
+
+    def _try_decoding_sparse_fp8_bi_flashmla(
+            self, query: torch.Tensor, k_cache: torch.Tensor,
+            indices: torch.Tensor, attn_metadata: TritonAttentionMetadata,
+            max_q_seqlen: int, return_lse: bool = False):
+        """Fast path: native Hopper FP8 FlashMLA with fixed batch-invariant splits."""
+        if not query.is_cuda or torch.cuda.get_device_capability(query.device)[0] != 9:
+            return None
+        scheduler_metadata, _ = self._get_scheduler_metadata(attn_metadata)
+        if isinstance(scheduler_metadata, torch.Tensor) or not hasattr(scheduler_metadata, 'have_initialized'):
+            return None
+        batch_size = attn_metadata.q_seqlens.size(0)
+        if batch_size <= 0 or query.size(0) != batch_size * max_q_seqlen:
+            return None
+        pad_indices = -indices.size(-1) % 64
+        topk = indices.size(-1) + pad_indices
+        num_q_heads = query.size(1)
+        pad_dim = 64 if query.size(-1) == self._MLA_NOPE_SIZE else 0
+        pad_heads = -num_q_heads % self._MLA_HEAD_ALIGNMENT
+        if pad_dim or pad_heads:
+            query = torch.nn.functional.pad(query, (0, pad_dim, 0, pad_heads))
+        h_pad = query.size(1)
+        sm_count = torch.cuda.get_device_properties(query.device).multi_processor_count
+        head_groups = h_pad // self._MLA_HEAD_ALIGNMENT
+        if head_groups <= 0 or max_q_seqlen <= 0:
+            return None
+        num_sm_parts = sm_count // (head_groups * max_q_seqlen)
+        if num_sm_parts <= 0:
+            return None
+        total_blks = topk // 64
+        # Fixed split count depends ONLY on topk (never on batch_size or max_q_seqlen)
+        # so per-token reductions are 0-bit identical across all batch sizes and sq.
+        fixed_splits = 2 if total_blks >= 2 else 1
+        if fixed_splits == 2 and num_sm_parts < 2:
+            return None
+        if pad_indices:
+            indices = torch.nn.functional.pad(indices, (0, pad_indices), value=-1)
+        q_4d = query.unflatten(0, (batch_size, max_q_seqlen))
+        if fixed_splits == 2:
+            chunks = self._plan_bi_fp8_s2_chunks(batch_size, num_sm_parts)
+        else:
+            chunks = [batch_size]
+        if len(chunks) == 1:
+            bi_sched = self._get_bi_fp8_sched_meta(
+                scheduler_metadata, batch_size, max_q_seqlen, h_pad,
+                k_cache.size(1), topk, query.device, fixed_splits=fixed_splits,
+            )
+            if bi_sched is None:
+                return None
+            attn_output, softmax_lse = self.flash_mla_with_kvcache(
+                q_4d,
+                k_cache=k_cache,
+                block_table=None,
+                cache_seqlens=None,
+                head_dim_v=self.v_head_size,
+                softmax_scale=self.scale,
+                tile_scheduler_metadata=bi_sched,
+                num_splits=None,
+                causal=False,
+                is_fp8_kvcache=True,
+                indices=indices,
+            )
+        else:
+            scheds = []
+            for cb in chunks:
+                sc = self._get_bi_fp8_sched_meta(
+                    scheduler_metadata, cb, max_q_seqlen, h_pad,
+                    k_cache.size(1), topk, query.device, fixed_splits=fixed_splits,
+                )
+                if sc is None:
+                    return None
+                scheds.append(sc)
+            outs = []
+            lses = []
+            pos = 0
+            for cb, sc in zip(chunks, scheds):
+                co, cl = self.flash_mla_with_kvcache(
+                    q_4d[pos:pos + cb],
+                    k_cache=k_cache,
+                    block_table=None,
+                    cache_seqlens=None,
+                    head_dim_v=self.v_head_size,
+                    softmax_scale=self.scale,
+                    tile_scheduler_metadata=sc,
+                    num_splits=None,
+                    causal=False,
+                    is_fp8_kvcache=True,
+                    indices=indices[pos:pos + cb],
+                )
+                outs.append(co)
+                lses.append(cl)
+                pos += cb
+            attn_output = torch.cat(outs, dim=0)
+            softmax_lse = torch.cat(lses, dim=0)
+        attn_output = attn_output[:, :, :num_q_heads].flatten(0, 1)
+        if return_lse:
+            softmax_lse = softmax_lse[:, :num_q_heads].transpose(1, 2).flatten(0, 1)
+            return attn_output, softmax_lse
+        return attn_output
+
     def _decoding_sparse_fp8(
             self, query: torch.Tensor, k_cache: torch.Tensor,
             nsa_indices: torch.Tensor,
@@ -316,6 +552,16 @@ class FlashMLASparseImpl(FlashMLAImpl):
             max_q_seqlen,
             k_cache.size(1),
         )
+        if is_batch_invariant_policy_enabled():
+            out_bi = self._try_decoding_sparse_fp8_bi_flashmla(
+                query, k_cache, indices, attn_metadata, max_q_seqlen, return_lse=return_lse
+            )
+            if out_bi is not None:
+                return out_bi
+            from lmdeploy.pytorch.kernels.cuda.sparse_mla_fp8_bi import sparse_mla_fp8_decode_bi
+            return sparse_mla_fp8_decode_bi(
+                query, k_cache, indices.flatten(0, 1), self.scale, return_lse=return_lse
+            )
 
         pad_indices = -indices.size(-1) % 64
         if pad_indices:
@@ -388,7 +634,8 @@ class FlashMLASparseImpl(FlashMLAImpl):
                          v_scales_zeros: torch.Tensor = None,
                          current_key: torch.Tensor = None) -> torch.Tensor:
         """Forward pass for sparse MLA prefill."""
-        if not envs.mla_disable_dense_prefill and attn_metadata.max_kv_seqlen <= self.mla_index_topk:
+        if (allow_dense_dsa_prefill()
+                and attn_metadata.max_kv_seqlen <= self.mla_index_topk):
             # Top-k contains every valid key, so dense attention is equivalent
             # and avoids sparse index mapping and kernel overhead.
             return super()._forward_prefill(query,
@@ -503,9 +750,9 @@ class TileLangSparseMLAImpl(FlashMLASparseImpl):
 
 def build_sparse_decode_impl(**kwargs):
     """Build a FlashMLA-compatible sparse decode implementation."""
-    from lmdeploy.pytorch import envs
 
-    if envs.sparse_mla_backend == 'flashinfer':
+    # BI retains its verified FlashMLA path; the FlashInfer opt-in has no BI contract.
+    if envs.sparse_mla_backend == 'flashinfer' and not is_batch_invariant_policy_enabled():
         from .flashinfer_sparse import FlashInferSparseMLAImpl
         return FlashInferSparseMLAImpl(**kwargs)
     return FlashMLASparseImpl(**kwargs)

@@ -500,6 +500,9 @@ class MooncakeStoreWorker:
             state_rows=[(r.name, r.size // (r.slot_count * r.slot_size), r.slot_size, r.transfer_ranges)
                         for r in state_registrations],
         )
+        if config.enable_batch_invariant:
+            layout['batch_invariant'] = True
+            layout['moe_backend'] = config.moe_backend
         return hashlib.sha256(json.dumps(layout, sort_keys=True, default=str).encode()).hexdigest()
 
     def register_kv_caches(
@@ -563,7 +566,7 @@ class MooncakeStoreWorker:
             self.key_metadata = replace(self.key_metadata, layout_fingerprint=self._layout_fingerprint(
                 kv_caches, state_registrations, row_block_sizes, cache_schema))
         publication_registration = ()
-        if compact:
+        if compact or self._cache_config.enable_batch_invariant:
             # Registered host tags avoid GPU copies/synchronization in the I/O threads.
             # Sender and receiver use disjoint rows; GET needs one extra row for state.
             load_rows = self._cache_config.num_gpu_blocks * (2 if route_shape else 1) + 1

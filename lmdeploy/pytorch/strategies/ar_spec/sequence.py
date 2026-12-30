@@ -31,6 +31,7 @@ class SchedulerSequenceARSpec(SchedulerSequenceDefault):
         """Post init."""
         super().__post_init__()
         self._num_valid_ids: int = len(self.history_cache)
+        self._bi_saved_draft_tokens: tuple[int, ...] = ()
         self._recompute_compact_on_resume = False
         self._strategy: ARSpecSequenceStrategy = self._seq_meta.strategy
         # MTP cache identity includes the next token used to complete the
@@ -136,6 +137,7 @@ class SchedulerSequenceARSpec(SchedulerSequenceDefault):
         self._update_multimodals(multimodals)
 
         self.arrive_time = time.perf_counter()
+        self._bi_saved_draft_tokens = ()
 
         token_ids: np.ndarray = _to_ndarray(token_ids)
 
@@ -143,6 +145,7 @@ class SchedulerSequenceARSpec(SchedulerSequenceDefault):
             draft_token_ids = _to_ndarray(draft_token_ids)
         if mode == UpdateTokenMode.INPUTS:
             self.reset_prefill_trace()
+            self._finish_arithmetic_turn()
             self.cached_tokens = 0
             self.remote_prefill_cached_tokens = None
             self.prefix_cache.suppress_match_stats = False
@@ -186,8 +189,20 @@ class SchedulerSequenceARSpec(SchedulerSequenceDefault):
             if len(self.all_routed_experts) > step:
                 self.all_routed_experts.resize(step)
 
+    def restore_bi_evict_draft_tokens(self, draft_tokens: tuple[int, ...]) -> None:
+        """Restore pending speculative draft tokens after BI evict set_step."""
+        if not draft_tokens:
+            return
+        self.history_cache.resize(self.num_valid_ids)
+        self.history_cache.append(np.asarray(draft_tokens, dtype=self.history_cache.dtype))
+        self._num_token_ids = (self.num_valid_ids - self._num_history_ids) + len(draft_tokens)
+        self._update_mrope_pos_ids()
+
     def cleanup(self):
         """Setup history meta after sequence stopped or cancelled."""
+        if len(self.history_cache) > self.num_valid_ids:
+            self._bi_saved_draft_tokens = tuple(
+                int(t) for t in self.history_cache[self.num_valid_ids:])
         # truncate history cache to valid ids
         self.history_cache.resize(self.num_valid_ids)
         self._num_history_ids = self.num_valid_ids - 1

@@ -696,6 +696,16 @@ class ExecutorBase:
 
         free_mems = self._get_free_gpu_mems()
         free_mems = self._reserve_state_cache_mem(free_mems, cache_block_sizes)
+        if self.cache_config.enable_batch_invariant:
+            cache = self.cache_config
+            cache.bi_snapshot_block_bytes = max(plan.target + plan.spec for plan in cache_block_sizes)
+            capacity = cache.compact_state_capacity
+            if capacity is not None:
+                # Each worker plan covers at least request_capacity full banks.
+                total = max(plan.compact_state for plan in cache_block_sizes)
+                cache.bi_snapshot_state_bytes = math.ceil(total / max(1, capacity.request_capacity))
+            elif cache.states_shapes:
+                cache.bi_snapshot_state_bytes = self._get_state_cache_mem() // cache.num_state_caches
         free_mems = self._reserve_runtime_mem(free_mems, cache_block_sizes, spec_cache_config)
         self._update_num_gpu_blocks(free_mems, cache_block_sizes, spec_cache_config)
         if self.cache_config.max_session_len is None:

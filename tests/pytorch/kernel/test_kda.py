@@ -7,10 +7,13 @@ import torch
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 @pytest.mark.parametrize('num_spec_tokens', [0, 1, 3])
-def test_restored_kda_short_prefill_matches_full_context(monkeypatch, num_spec_tokens):
+@pytest.mark.parametrize('batch_invariant', [False, True])
+def test_restored_kda_short_prefill_matches_full_context(monkeypatch, num_spec_tokens, batch_invariant):
     from lmdeploy.pytorch.backends import gated_delta_rule as meta_module
+    from lmdeploy.pytorch.backends.cuda import batch_invariant as policy_module
     from lmdeploy.pytorch.backends.cuda.kda import CudaKdaImpl
 
+    monkeypatch.setattr(policy_module, 'is_batch_invariant_policy_enabled', lambda: batch_invariant)
     torch.manual_seed(17)
     impl = CudaKdaImpl()
     dim, width = 128, 4

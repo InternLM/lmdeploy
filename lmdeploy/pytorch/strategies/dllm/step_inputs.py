@@ -95,7 +95,6 @@ def _merge_sampling_delta_dllm(
     return SamplingInputsDelta(
         num_ignore_eos=num_ignore_eos,
         random_offsets=random_offsets,
-        all_ids=None,
     )
 
 
@@ -116,7 +115,6 @@ def _reindex_sampling_delta_dllm(
     return SamplingInputsDelta(
         num_ignore_eos=num_ignore_eos,
         random_offsets=random_offsets,
-        all_ids=None,
     )
 
 

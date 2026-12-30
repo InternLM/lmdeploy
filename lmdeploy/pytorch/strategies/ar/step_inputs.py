@@ -11,7 +11,7 @@
 #   2. model forward
 #   3. step_decode(output)         — advance to next decode step
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -27,15 +27,14 @@ from .model_inputs import get_model_inputs_next_decoding, index_select_model_inp
 
 def step_sampling_delta(sampling_delta: SamplingInputsDelta,
                          next_token_ids: torch.Tensor,
-                         random_offset_step: int | torch.Tensor = 1) -> SamplingInputsDelta:
-    """Advance the request's counter by committed outputs, never draft
-    width."""
+                         random_offset_step: int | torch.Tensor = 1,
+                         emitted: torch.Tensor | None = None) -> SamplingInputsDelta:
+    """Advance sampling delta for one decode step."""
     sampling_delta.num_ignore_eos = sampling_delta.num_ignore_eos - random_offset_step
     if sampling_delta.random_offsets is not None:
         sampling_delta.random_offsets += random_offset_step
-    all_ids = sampling_delta.all_ids
-    if all_ids is not None:
-        sampling_delta.all_ids = torch.cat([all_ids, next_token_ids.reshape(all_ids.size(0), -1)], 1)
+    if sampling_delta.history_start is not None:
+        sampling_delta.emitted = next_token_ids[:, None] if emitted is None else emitted
     return sampling_delta
 
 
@@ -47,30 +46,25 @@ def merge_sampling_delta(
     num_ignore_eos = torch.cat([sampling_delta.num_ignore_eos, other.num_ignore_eos], 0)
     random_offsets = torch.cat([sampling_delta.random_offsets, other.random_offsets], 0)
 
-    batch_size = num_ignore_eos.size(0)
-    all_ids0 = sampling_delta.all_ids
-    all_ids1 = other.all_ids
-    if all_ids0 is None and all_ids1 is None:
-        all_ids = None
-    else:
-        max_len0 = 0 if all_ids0 is None else all_ids0.size(1)
-        max_len1 = 0 if all_ids1 is None else all_ids1.size(1)
-        max_len = max(max_len0, max_len1)
-        all_ids = torch.full((batch_size, max_len),
-                             -1,
-                             dtype=torch.int64,
-                             device=num_ignore_eos.device)
-        if all_ids0 is not None:
-            bs0 = all_ids0.size(0)
-            all_ids[:bs0, :max_len0] = all_ids0
-        if all_ids1 is not None:
-            bs1 = all_ids1.size(0)
-            all_ids[-bs1:, :max_len1] = all_ids1
+    emitted = history_start = None
+    if sampling_delta.emitted is not None or other.emitted is not None:
+        # Width is at most one speculative window, never the history of a finished row.
+        width = max(d.emitted.size(1) if d.emitted is not None else 0 for d in (sampling_delta, other))
+        windows, starts = [], []
+        for d in (sampling_delta, other):
+            if d.emitted is None:
+                windows.append(d.num_ignore_eos.new_full((d.num_ignore_eos.size(0), width), -1))
+                starts.append(torch.zeros_like(d.num_ignore_eos))
+            else:
+                windows.append(torch.nn.functional.pad(d.emitted, (0, width - d.emitted.size(1)), value=-1))
+                starts.append(d.history_start)
+        emitted, history_start = torch.cat(windows), torch.cat(starts)
 
     return SamplingInputsDelta(
         num_ignore_eos=num_ignore_eos,
         random_offsets=random_offsets,
-        all_ids=all_ids,
+        emitted=emitted,
+        history_start=history_start,
     )
 
 
@@ -85,13 +79,11 @@ def reindex_sampling_delta(
         random_offsets = sampling_delta.random_offsets[indices]
     else:
         random_offsets = None
-    all_ids = sampling_delta.all_ids
-    if all_ids is not None:
-        all_ids = all_ids[indices]
     return SamplingInputsDelta(
         num_ignore_eos=num_ignore_eos,
         random_offsets=random_offsets,
-        all_ids=all_ids,
+        emitted=sampling_delta.emitted[indices] if sampling_delta.emitted is not None else None,
+        history_start=sampling_delta.history_start[indices] if sampling_delta.history_start is not None else None,
     )
 
 
@@ -112,7 +104,6 @@ def _reindex_model_inputs(inputs: ModelInputs, delta: ModelInputsDelta) -> Model
 @dataclass
 class ARStepInputs(StepInputs):
     """AR paradigm step inputs."""
-    _pad_token_id: int = field(repr=False, default=0)
 
     @record_function('StepInputs.merge_prefill')
     def merge_prefill(
@@ -148,7 +139,8 @@ class ARStepInputs(StepInputs):
             self.model_inputs = merge_model_inputs(self.model_inputs, inputs)
             self.extra_inputs = self.extra_inputs.merge(extra_inputs)
             self.stopping_criteria = self.stopping_criteria.merge(stopping_criteria)
-            self.sampling_delta = merge_sampling_delta(self.sampling_delta, sampling_delta)
+            self.sampling_delta = merge_sampling_delta(
+                self.sampling_delta, sampling_delta)
 
     def reindex(self, delta: ModelInputsDelta):
         """Shrink batch — keep only sequences at delta.indices."""

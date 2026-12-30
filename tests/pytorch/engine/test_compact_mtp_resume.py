@@ -69,3 +69,23 @@ def test_truncated_mtp_recomputes_on_session_resume(compact, input_kind, accepte
     assert seq.num_history_ids == history and not seq._recompute_compact_on_resume
     scheduler.end_session(0)
     scheduler.shutdown()
+
+
+def test_multiturn_arithmetic_excludes_tentative_drafts_and_final_sample():
+    from lmdeploy.pytorch.engine.inputs_maker import _get_ssm_recompute_lengths
+
+    strategy = ARSpecSequenceStrategy()
+    cache = CacheConfig(max_batches=1, block_size=16, num_cpu_blocks=0, num_gpu_blocks=32,
+                        states_shapes=[((2,), torch.float32)], num_state_caches=2)
+    scheduler = Scheduler(SchedulerConfig(max_batches=1, max_session_len=256), cache,
+                          SequenceMeta(16, strategy=strategy, enable_batch_invariant=True))
+    seq = scheduler.add_session(0).add_sequence(list(range(32)))
+    seq.update_token_ids([700], draft_token_ids=[701, 900], mode=UpdateTokenMode.PREFILL)
+    seq.update_token_ids([701, 702, -1], draft_token_ids=[901, 902], mode=UpdateTokenMode.DECODE)
+    seq.update_token_ids([703, 904, -1], draft_token_ids=[], stop_pos=0, mode=UpdateTokenMode.DECODE)
+    seq.set_step(0)
+    seq.update_token_ids([1001, 1002], mode=UpdateTokenMode.INPUTS)
+    assert seq.history_cache[32:seq.num_valid_ids].tolist() == [700, 701, 702, 703, 1001, 1002]
+    assert _get_ssm_recompute_lengths([seq], [38]) == ((38, ((32, 35),)),)
+    scheduler.end_session(0)
+    scheduler.shutdown()

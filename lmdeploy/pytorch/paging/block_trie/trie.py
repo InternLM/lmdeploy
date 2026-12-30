@@ -78,7 +78,12 @@ from dataclasses import dataclass
 import numpy as np
 
 from lmdeploy.pytorch.messages import SchedulerSequence
-from lmdeploy.pytorch.prefix_cache_state import PrefixCacheExtraIdentity, TokenLookahead
+from lmdeploy.pytorch.prefix_cache_state import (
+    PrefixArithmeticOrigin,
+    PrefixCacheExtraIdentity,
+    TokenLookahead,
+    arithmetic_phase,
+)
 from lmdeploy.utils import get_logger
 
 from ..block_manager.base_block_manager import LogicalAllocator
@@ -178,11 +183,6 @@ class BlockTrie:
         )
         self._kv_lifecycle = KVBlockLifecycle(self.allocator, self._state_checkpoints)
         self.stats = PrefixCacheStats()
-        # Cumulative trie-owned KV leaves freed by eviction. Kept out of
-        # ``PrefixCacheStats`` because that struct is the tentative-match state
-        # compared for equality across scheduling rollbacks, while evictions are
-        # a real, monotonic side effect.
-        self._kv_evicted_blocks = 0
 
     @property
     def leaves(self):
@@ -211,7 +211,7 @@ class BlockTrie:
     @property
     def num_evicted_blocks(self) -> int:
         """Cumulative blocks evicted, including checkpoint-frozen tails."""
-        return self._kv_evicted_blocks + self._state_checkpoints.num_frozen_blocks_evicted
+        return self._kv_lifecycle.num_evicted_blocks + self._state_checkpoints.num_frozen_blocks_evicted
 
     def _record_match_stats(self, seq: SchedulerSequence, query_tokens: int, hit_tokens: int = 0):
         """Record a user-visible prefix-cache match attempt."""
@@ -227,6 +227,21 @@ class BlockTrie:
         if adapter_name not in self._roots:
             self._roots[adapter_name] = Node(-1, -1, None, adapter_name=adapter_name)
         return self._roots[adapter_name]
+
+    @staticmethod
+    def _get_block_extra_identity(seq: SchedulerSequence, start: int, end: int):
+        """KV identity also owns prompt/recurrent arithmetic, not just tokens.
+
+        Keep sparse checkpoint lookup coarse: its verifier separately checks
+        the full prompt origin. KV allocation must never deduplicate a rejected
+        generated path back into the new prompt's canonical trie nodes.
+        """
+        extra = seq.get_prefix_cache_extra_identity(start, end)
+        if seq._seq_meta.enable_batch_invariant:
+            phase = arithmetic_phase(seq, start, end, block_key=True)
+            if phase != end - start:
+                extra += (PrefixArithmeticOrigin(phase),)
+        return extra
 
     @staticmethod
     def _hash_block(token_ids: np.ndarray, extra_identity: PrefixCacheExtraIdentity):
@@ -257,7 +272,7 @@ class BlockTrie:
             start = prefix_len
             end = prefix_len + block_size
             token_ids = seq.history_cache[start:end]
-            extra_identity = seq.get_prefix_cache_extra_identity(start, end)
+            extra_identity = self._get_block_extra_identity(seq, start, end)
 
             block_hash = self._hash_block(token_ids, extra_identity)
             if block_hash not in node.children:
@@ -372,7 +387,7 @@ class BlockTrie:
         seq.prefix_cache.recompute_overlap.apply_trie_blocks(block_ids)
         if num_full_blocks > 0:
             owner_start = anchor_step - self.block_size
-            block_extra_identity = seq.get_prefix_cache_extra_identity(owner_start, anchor_step)
+            block_extra_identity = self._get_block_extra_identity(seq, owner_start, anchor_step)
             if block_ids[-1] != node.block_id:
                 raise RuntimeError(f'{mismatch}: last logical block is not owned by the checkpoint node.')
             if not self._node_matches_block(node, token_ids[owner_start:anchor_step], block_extra_identity):
@@ -382,7 +397,10 @@ class BlockTrie:
         tail_start = checkpoint_tail_start(step, self.block_size)
         tail_extra_identity = seq.get_prefix_cache_extra_identity(tail_start, step)
         tail_hash = self._hash_block(token_ids[tail_start:step], tail_extra_identity)
-        return freeze_state_checkpoint_match_data(token_ids, prefix_extra_identity, block_ids, tail_hash)
+        arithmetic_origin = (arithmetic_phase(seq, 0, step)
+                               if seq._seq_meta.enable_batch_invariant else None)
+        return freeze_state_checkpoint_match_data(token_ids, prefix_extra_identity, block_ids, tail_hash,
+                                                 arithmetic_origin=arithmetic_origin)
 
     def _cursor_belongs_to_trie(self, node: Node):
         """Check whether a cursor is an attached node or registered root."""
@@ -518,7 +536,8 @@ class BlockTrie:
         # leaves at least one token for a shifted draft's dependency.
         tokens = seq.valid_ids
         lookahead = seq._seq_meta.prefix_cache_token_lookahead
-        plain_text = not seq.prefix_cache.multimodal_spans and lookahead in (0, 1)
+        plain_text = (not seq._seq_meta.enable_batch_invariant and not seq.prefix_cache.multimodal_spans
+                      and lookahead in (0, 1))
         return_routed_experts = seq.return_routed_experts
         while node.prefix_len + block_size < len(tokens):
             start = node.prefix_len
@@ -527,7 +546,7 @@ class BlockTrie:
             if plain_text:
                 extra_identity = (TokenLookahead(end, (int(tokens[end]),)),) if lookahead else ()
             else:
-                extra_identity = seq.get_prefix_cache_extra_identity(start, end)
+                extra_identity = self._get_block_extra_identity(seq, start, end)
 
             child = node.children.get(self._hash_block(token_ids, extra_identity))
             if child is None or not self._node_matches_block(child, token_ids, extra_identity):
@@ -660,7 +679,7 @@ class BlockTrie:
             start = block_idx * block_size
             end = start + block_size
             token_ids = seq.history_cache[start:end]
-            extra_identity = seq.get_prefix_cache_extra_identity(start, end)
+            extra_identity = self._get_block_extra_identity(seq, start, end)
             block_id = logical_blocks[block_idx]
 
             block_hash = self._hash_block(token_ids, extra_identity)
@@ -824,8 +843,4 @@ class BlockTrie:
         kv_evicted = 0
         if evicted < max_num_blocks:
             kv_evicted = self._kv_lifecycle.evict(max_num_blocks - evicted)
-        # Every eviction path (KV pressure here, state pressure inside the
-        # checkpoint lifecycle) funnels through the shared eviction loops, so
-        # the counter never sees a release that is not an eviction.
-        self._kv_evicted_blocks += kv_evicted
         return evicted + kv_evicted

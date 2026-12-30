@@ -40,6 +40,9 @@ def _validate_replayssm_preallocation(cache_config: CacheConfig,
 
     num_spec_tokens = 0 if specdecode_config is None else specdecode_config.num_speculative_tokens
     validate_replayssm_config(cache_config.replayssm_buffer_len, num_spec_tokens)
+    if cache_config.enable_batch_invariant and specdecode_config is not None:
+        raise ValueError('Batch invariance with MTP does not support ReplaySSM yet. '
+                         'Disable ReplaySSM or disable speculative decoding.')
     if specdecode_config is not None and specdecode_config.method not in ('qwen3_5_mtp', 'deepseek_mtp'):
         raise ValueError(
             'ReplaySSM speculative decoding supports only qwen3_5_mtp or GLM-5.3 deepseek_mtp, got '
@@ -142,6 +145,7 @@ def build_executor(
         device_type=device_type,
         block_size=cache_config.block_size,
         enable_replayssm=cache_config.enable_replayssm,
+        enable_batch_invariant=cache_config.enable_batch_invariant,
         replayssm_buffer_len=cache_config.replayssm_buffer_len,
     )
 

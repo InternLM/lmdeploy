@@ -38,6 +38,8 @@ class DLLMSamplingStrategy(ARSamplingStrategy):
             'random_seeds',
             'random_offsets',
             'all_ids',
+            'all_lengths',
+            'history_lengths',
             'num_ignore_eos',
             'repetition_ngram_size',
             'repetition_ngram_threshold',

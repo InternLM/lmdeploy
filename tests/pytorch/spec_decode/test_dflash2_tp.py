@@ -38,6 +38,7 @@ def _worker(rank, world, rendezvous):
             # provider is CPU F.linear rather than the CUDA backend.
             head = ParallelLMHead.__new__(ParallelLMHead)
             nn.Module.__init__(head)
+            head.enable_batch_invariant = False
             head.weight = nn.Parameter(full_weight.chunk(world, dim=0)[rank].clone(), requires_grad=False)
             head.bias = None
             head.impl = SimpleNamespace(forward=F.linear)
@@ -129,6 +130,7 @@ def _dp_worker(rank, rendezvous, tp, width):
             weight = torch.randn(12, 8)
             head = ParallelLMHead.__new__(ParallelLMHead)
             nn.Module.__init__(head)
+            head.enable_batch_invariant = False
             head.weight = nn.Parameter(weight.chunk(tp)[local_rank].clone(), requires_grad=False)
             head.bias = None
             head.impl = SimpleNamespace(forward=F.linear)

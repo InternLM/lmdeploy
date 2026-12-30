@@ -4,7 +4,8 @@ import json
 import os
 from pathlib import Path
 
-from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig
+from lmdeploy.messages import PytorchEngineConfig, SpeculativeConfig, valid_dp_ep_layout
+from lmdeploy.pytorch.backends.selector import apply_backend_policy
 from lmdeploy.pytorch.config import (
     BackendConfig,
     CacheConfig,
@@ -19,6 +20,15 @@ from lmdeploy.utils import get_logger, get_max_batch_size, get_model
 
 
 class ConfigBuilder:
+    """Translate the public engine options into backend, scheduler and model
+    configuration."""
+    @staticmethod
+    def prepare_cuda_mode(config, *, claim=True):
+        """Set the process-wide CUDA mode before initialization, optionally
+        without claiming it."""
+        if config.device_type == 'cuda':
+            from lmdeploy.pytorch.backends.cuda.batch_invariant import prepare_cuda_engine_mode
+            prepare_cuda_engine_mode(config.enable_batch_invariant, claim=claim)
 
     @staticmethod
     def update_engine_config(engine_config: PytorchEngineConfig):
@@ -31,6 +41,32 @@ class ConfigBuilder:
         else:
             engine_config = copy.deepcopy(engine_config)
 
+        if engine_config.enable_batch_invariant:
+            unsupported = []
+            if engine_config.ep > 1:
+                if not valid_dp_ep_layout(engine_config.dp, engine_config.ep, engine_config.attn_tp_size,
+                                          engine_config.mlp_tp_size or engine_config.tp):
+                    unsupported.append('EP outside EP4/EP8 with DP > 1, DP * attention TP = EP and compatible dense TP')
+                if engine_config.moe_tp_size not in (None, 1):
+                    unsupported.append('TP-sharded routed experts (requires moe_tp_size=1)')
+            if engine_config.enable_microbatch:
+                unsupported.append('microbatch (requires execution without microbatch)')
+            if engine_config.enable_eplb:
+                unsupported.append('EPLB')
+            if engine_config.dcp > 1:
+                unsupported.append('decode context parallelism (dcp > 1)')
+            from lmdeploy.messages import QuantPolicy
+            if engine_config.quant_policy not in (QuantPolicy.NONE, QuantPolicy.FP8, QuantPolicy.FP8_E5M2):
+                unsupported.append('non-FP8 quantized KV cache')
+            if unsupported:
+                unsupported_features = ', '.join(unsupported)
+                raise ValueError(f'enable_batch_invariant currently does not support {unsupported_features}.')
+            backend_config = ConfigBuilder.build_backend_config(engine_config)
+            apply_backend_policy(engine_config.device_type, backend_config)
+        else:
+            # A config-only OFF query does not own a process, but must not
+            # advertise OFF after ON has installed the irreversible policy.
+            ConfigBuilder.prepare_cuda_mode(engine_config, claim=False)
         if engine_config.max_batch_size is None:
             engine_config.max_batch_size = get_max_batch_size(engine_config.device_type)
 
@@ -99,13 +135,16 @@ class ConfigBuilder:
             role=engine_config.role,
             # reserve 1 blocks for dummy input and padding
             num_reserved_gpu_blocks=1,
-            kv_transfer_config=copy.deepcopy(engine_config.kv_transfer_config))
+            kv_transfer_config=copy.deepcopy(engine_config.kv_transfer_config),
+            enable_batch_invariant=engine_config.enable_batch_invariant,
+            moe_backend=engine_config.moe_backend)
         return cache_config
 
     @staticmethod
     def build_backend_config(engine_config: PytorchEngineConfig):
         """Build backend config."""
         backend_config = BackendConfig(
+            enable_batch_invariant=engine_config.enable_batch_invariant,
             eager_mode=engine_config.eager_mode,
             device_type=engine_config.device_type,
             piecewise_cudagraph_max_tokens=engine_config.piecewise_cudagraph_max_tokens,

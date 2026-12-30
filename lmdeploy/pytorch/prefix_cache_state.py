@@ -34,7 +34,94 @@ class TokenLookahead(NamedTuple):
     token_ids: tuple[int, ...]
 
 
-PrefixCacheExtraIdentity: TypeAlias = tuple[MultimodalSpan | TokenLookahead, ...]
+RecurrentSpans: TypeAlias = tuple[tuple[int, int], ...]
+
+
+class SegmentedPrompt(NamedTuple):
+    """Original prompt-forward ends, independent of recurrent token
+    ownership."""
+
+    origin: int | RecurrentSpans
+    cuts: tuple[int, ...]
+
+
+ArithmeticPhase: TypeAlias = int | RecurrentSpans | SegmentedPrompt
+RecomputePlan: TypeAlias = tuple[tuple[int, ArithmeticPhase], ...]
+
+
+def arithmetic_phase(seq, start: int, end: int, *, block_key: bool = False) -> ArithmeticPhase:
+    """Project persistent session origins onto one KV block, checkpoint or
+    query."""
+    start, end = int(start), int(end)
+    origin = _recurrent_origin(seq, start, end)
+    # A cut at query start needs no extra computation, but a cut at block
+    # start must distinguish the first suffix block in the chained KV key.
+    cuts = tuple(p - start for p in getattr(seq, 'past_prefill_ends', ())
+                 if (start < p < end or (block_key and p == start)))
+    return SegmentedPrompt(origin, cuts) if cuts else origin
+
+
+def _recurrent_origin(seq, start: int, end: int) -> int | RecurrentSpans:
+    active_start = max(0, int(seq.num_valid_ids - seq.num_new_tokens))
+    past = getattr(seq, 'past_recurrent_spans', ())
+    if not past or start >= past[-1][1]:
+        return min(end - start, max(0, active_start - start))
+    runs = [(max(a, start) - start, min(b, end) - start) for a, b in past if a < end and b > start]
+    if active_start < end:
+        runs.append((max(0, active_start - start), end - start))
+    if not runs:
+        return end - start
+    if len(runs) == 1 and runs[0][1] == end - start:
+        return runs[0][0]
+    return tuple(runs)
+
+
+def recurrent_spans(length: int, phase: ArithmeticPhase) -> RecurrentSpans:
+    """Expand the scalar fast path to half-open row-local intervals."""
+    if isinstance(phase, SegmentedPrompt):
+        phase = phase.origin
+    if isinstance(phase, int):
+        if not 0 <= phase <= length:
+            raise ValueError('Prompt boundary outside query.')
+        return ((phase, length),) if phase < length else ()
+    prev = 0
+    for a, b in phase:
+        if not prev <= a < b <= length:
+            raise ValueError('Invalid recurrent interval.')
+        prev = b
+    return phase
+
+
+def phase_segments(length, phase):
+    """Yield (offset, length, prompt prefix) accepted by single-run replay."""
+    if length <= 0:
+        raise ValueError('Replay requires a positive query length.')
+    if isinstance(phase, SegmentedPrompt):
+        # Split prompt math at its original end(s); a cut is not a decoded row.
+        from bisect import bisect_right
+        for start, size, prefix in phase_segments(length, phase.origin):
+            left = start
+            for cut in phase.cuts[bisect_right(phase.cuts, start):bisect_right(phase.cuts, start + size - 1)]:
+                yield left, cut - left, max(0, min(cut, start + prefix) - left)
+                left = cut
+            yield left, start + size - left, max(0, start + prefix - left)
+        return
+    start = 0
+    for a, b in recurrent_spans(length, phase):
+        yield start, b - start, a - start
+        start = b
+    if start < length:
+        yield start, length - start, length - start
+
+
+class PrefixArithmeticOrigin(NamedTuple):
+    """Prompt rows in a KV block containing recurrent-generated rows."""
+
+    phase: ArithmeticPhase
+
+
+PrefixCacheExtraIdentity: TypeAlias = tuple[
+    MultimodalSpan | TokenLookahead | PrefixArithmeticOrigin, ...]
 # The block index stores multimodal spans; lookahead depends on the queried boundary.
 PrefixCacheBlockExtraIdentity: TypeAlias = dict[int, tuple[MultimodalSpan, ...]]
 

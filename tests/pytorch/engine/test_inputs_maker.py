@@ -194,6 +194,12 @@ class _FakeScheduler:
     def resume_completed_migrations(self):
         pass
 
+    def schedule_bi_evict_restore(self, prealloc_size):
+        return []
+
+    def take_bi_evict_ops(self):
+        return None
+
     def schedule_pd_decode(self):
         return []
 
@@ -407,6 +413,7 @@ def test_engine_loop_keeps_state_save_pinned_until_output_boundary():
     loop = EngineLoop.__new__(EngineLoop)
     loop.config = EngineLoopConfig(role=EngineRole.Hybrid)
     loop.scheduler = SimpleNamespace(
+        cache_config=SimpleNamespace(enable_batch_invariant=False),
         resume_completed_migrations=lambda: None,
         prefetch_kv_lookups=lambda: events.append(('lookup', state_checkpoints.pinned)))
     loop.state_checkpoints = state_checkpoints
@@ -507,7 +514,8 @@ def test_engine_loop_skips_prefetch_when_sleep_requested_but_unpins_state_save()
 
     state_checkpoints = _StateCheckpoints()
     loop = EngineLoop.__new__(EngineLoop)
-    loop.scheduler = SimpleNamespace(resume_completed_migrations=lambda: None)
+    loop.scheduler = SimpleNamespace(resume_completed_migrations=lambda: None,
+                                     cache_config=SimpleNamespace(enable_batch_invariant=False))
     loop.state_checkpoints = state_checkpoints
     loop.inputs_maker = _InputsMaker()
     loop.executor = _Executor()
@@ -1051,7 +1059,7 @@ def test_long_context_inputs_carry_next_prompt_token_for_mtp():
                           mrope_pos_ids=np.arange(27).reshape(9, 3))
     maker = InputsMakerAsync.__new__(InputsMakerAsync)
     maker.compact_state_manager = None
-    maker.config = SimpleNamespace(is_ssm=True, use_mrope=True)
+    maker.config = SimpleNamespace(is_ssm=True, use_mrope=True, enable_batch_invariant=False)
     maker.spec_decoding = True
     maker.scheduler = SimpleNamespace(get_block_tables=lambda seqs: [np.array([2, 3, 4])])
     maker.executor = SimpleNamespace(device_type='cuda')
@@ -2233,6 +2241,7 @@ def test_dp_feedback_across_prefetched_poll_and_idle_peer(peer_did_work):
     loop.config = SimpleNamespace(role=EngineRole.Hybrid)
     loop.inputs_maker = maker
     loop.scheduler = Mock()
+    loop.scheduler.cache_config.enable_batch_invariant = False
     loop.state_checkpoints = Mock()
     loop.executor = Mock()
     row = SimpleNamespace(ssm_checkpoint_state_ids=None)
@@ -2257,3 +2266,76 @@ def test_dp_feedback_across_prefetched_poll_and_idle_peer(peer_did_work):
     asyncio.run(loop._main_loop_try_send_next_inputs())
     assert maker._next_dp_round is None
     assert loop._prefill_stall is None
+
+
+@pytest.mark.parametrize('role,bi,retained,stops,other,replay,expected', [
+    (EngineRole.Prefill, False, True, True, False, False, ['prefetch', 'output', 'apply']),
+    (EngineRole.Hybrid, True, False, True, False, False, ['prefetch', 'output', 'apply']),
+    (EngineRole.Decode, True, True, True, False, False, ['output', 'apply']),
+    (EngineRole.Hybrid, True, True, True, False, False, ['prefetch', 'output', 'apply']),
+    (EngineRole.Prefill, True, True, True, False, False, ['output', 'apply']),
+    (EngineRole.Prefill, True, True, False, False, False, ['output', 'apply', 'prefetch']),
+    (EngineRole.Prefill, True, True, True, True, False, ['output', 'apply', 'prefetch']),
+    (EngineRole.Hybrid, True, False, True, False, True, ['prefetch', 'output', 'apply']),
+    (EngineRole.Hybrid, False, False, True, False, True, ['prefetch', 'output', 'apply']),
+])
+def test_handoff_and_replay_confirmation(role, bi, retained, stops, other, replay, expected):
+    from lmdeploy.pytorch.messages import MessageStatus
+
+    seq = SimpleNamespace(preserve_cache=retained, _seq_meta=SimpleNamespace(enable_batch_invariant=bi),
+                          status=MessageStatus.RUNNING)
+    loop = EngineLoop.__new__(EngineLoop)
+    # BI + ReplaySSM is admitted only for AR. BI OFF can still use MTP.
+    loop.config = EngineLoopConfig(role=role, num_speculative_tokens=None if bi and replay else 3)
+    loop.scheduler = SimpleNamespace(num_running=lambda: int(seq.status == MessageStatus.RUNNING) + int(other))
+    loop.scheduler.cache_config = SimpleNamespace(enable_batch_invariant=bi, enable_replayssm=replay)
+    loop.scheduler.is_ssm = False
+    loop.scheduler.block_manager = SimpleNamespace(num_required_blocks=lambda *_: 0, get_num_free_gpu_blocks=lambda: 1)
+    loop.inputs_maker = SimpleNamespace(update_running_seqs=lambda *_: None)
+    loop.inputs_maker.engine_strategy = _FakeEngineStrategy()
+    loop.state_checkpoints = SimpleNamespace(finish_forward_dispatch=lambda *a, **kw: None,
+                                            unpin_saves=lambda *_: None)
+    calls = []
+
+    async def output():
+        calls.append('output')
+
+    async def prefetch():
+        calls.append('prefetch')
+        return None, None
+
+    def apply(*args):
+        calls.append('apply')
+        if stops:
+            seq.status = MessageStatus.TO_BE_MIGRATED
+
+    loop.executor = SimpleNamespace(get_output_async=output)
+    loop._prefetch_next_inputs = prefetch
+    loop._finish_forward_output = apply
+    packet = dict(inputs=SimpleNamespace(ssm_prefill_meta=None), delta=None, cache_inputs=None)
+    asyncio.run(loop._main_loop_get_outputs([seq], packet))
+    assert calls == expected
+
+
+@pytest.mark.parametrize('prior,keep,expected', [(0, (), []), (0, (1,), [1]), (1, (), [0]), (1, (1,), [0, 2])])
+def test_scoring_rows_are_not_retained_in_worker_decode_order(prior, keep, expected):
+    from lmdeploy.pytorch.engine.logits_process import SamplingInputsDelta
+    from lmdeploy.pytorch.model_inputs import ModelInputs
+    from lmdeploy.pytorch.strategies.ar.model_agent import ARStoppingCriteria
+    from lmdeploy.pytorch.strategies.ar.step_inputs import ARStepInputs
+
+    n = prior + 2
+    ids = torch.arange(n)
+    worker = ARStepInputs(model_inputs=ModelInputs(input_ids=ids[None], seq_length=torch.ones_like(ids),
+                                                   history_lengths=ids, block_offsets=ids[:, None], is_decoding=True,
+                                                   num_ignored_history=ids * 0, max_q_seqlen=1, max_kv_seqlen=n,
+                                                   sum_kv_seqlen=n * (n + 1) // 2),
+                          stopping_criteria=ARStoppingCriteria(num_appendable_ids=ids + 17),
+                          sampling_delta=SamplingInputsDelta(num_ignore_eos=ids + 42))
+    worker.retain_prefill_rows(2, keep)
+    if not expected:
+        assert worker.model_inputs is worker.stopping_criteria is worker.sampling_delta is None
+    else:
+        assert worker.model_inputs.input_ids.tolist() == [expected]
+        assert worker.stopping_criteria.num_appendable_ids.tolist() == [i + 17 for i in expected]
+        assert worker.sampling_delta.num_ignore_eos.tolist() == [i + 42 for i in expected]

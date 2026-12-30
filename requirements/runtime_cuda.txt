@@ -1,4 +1,5 @@
 -r common.txt
+-r flashinfer_mla.txt
 
 accelerate>=0.29.3
 aiohttp

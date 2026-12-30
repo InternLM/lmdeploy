@@ -22,6 +22,7 @@ class _Tensor:
 
 
 class _Attention:
+    enable_batch_invariant = False
     kv_lora_rank = 512
     index_topk = 2048
 

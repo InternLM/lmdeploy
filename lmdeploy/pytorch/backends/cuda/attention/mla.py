@@ -756,6 +756,10 @@ class FlashMLAImpl(TritonAttentionImpl):
         Returns:
             Attention output tensor.
         """
+        from ..batch_invariant import is_batch_invariant_policy_enabled
+        if is_batch_invariant_policy_enabled():
+            raise RuntimeError('enable_batch_invariant does not support dense FlashMLA; '
+                               'GLM-5.3 must use its sparse MLA path.')
         if nsa_indices is not None:
             raise RuntimeError('Sparse MLA indices require FlashMLASparseImpl.')
         if self.dcp_world_size == 1:
@@ -806,6 +810,10 @@ class FlashMLAImpl(TritonAttentionImpl):
         Returns:
             Attention output tensor.
         """
+        from ..batch_invariant import is_batch_invariant_policy_enabled
+        if is_batch_invariant_policy_enabled():
+            raise RuntimeError('enable_batch_invariant does not support dense FlashMLA; '
+                               'GLM-5.3 must use its sparse MLA path.')
         if nsa_indices is not None:
             raise RuntimeError('Sparse MLA indices require FlashMLASparseImpl.')
 

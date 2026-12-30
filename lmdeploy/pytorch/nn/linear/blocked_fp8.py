@@ -251,11 +251,21 @@ class MergedBlockedF8Linear(BlockedF8Linear):
         """Update all out features."""
         world_size, rank = self.get_tp_world_rank()
         new_all_out_features = []
-        for out_feat, rep in zip(all_out_features, replicate):
-            if rep:
-                new_all_out_features.append(out_feat)
-            new_out_feat = get_distribute_size(out_feat, world_size, rank)
-            new_all_out_features.append(new_out_feat)
+        for idx, (out_feat, rep) in enumerate(zip(all_out_features, replicate)):
+            local_rows = out_feat if rep else get_distribute_size(out_feat, world_size, rank)
+            if not rep and world_size > 1:
+                # The loader chunks the checkpoint's rows and scales separately.
+                # Every internal TP cut must be a scale-block boundary, and both
+                # chunk partitions must agree with get_distribute_size.
+                chunk = div_up(out_feat, world_size)
+                last_rows = get_distribute_size(out_feat, world_size, world_size - 1)
+                if chunk % self.block_size or last_rows == 0 or (world_size - 1) * chunk + last_rows != out_feat:
+                    raise ValueError(f'Merged blocked FP8 projection {idx}: cannot shard {out_feat} output rows '
+                                     f'across TP{world_size} on {self.block_size}-row scale-block boundaries.')
+            if idx < len(all_out_features) - 1 and local_rows % self.block_size:
+                raise ValueError(f'Merged blocked FP8 projection {idx}: local width {local_rows} does not end '
+                                 f'on a {self.block_size}-row scale-block boundary before the next projection.')
+            new_all_out_features.append(local_rows)
         return new_all_out_features
 
     def weight_loader(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor, shard_id: Any):

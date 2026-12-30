@@ -602,3 +602,17 @@ def test_handler_forwards_choice_identity_to_preprocess(count, chat_endpoint,
     response = asyncio.run(endpoint(_request(n=count), fake_raw_request))
     assert len(response['choices']) == count
     assert indices == ([None] if count == 1 else list(range(count)))
+
+
+@pytest.mark.parametrize('seed', [None, 0, 42, 2**63 + 1])
+@pytest.mark.parametrize('stream', [False, True])
+def test_chat_tito_forwards_seed(chat_endpoint, fake_raw_request, seed, stream):
+    endpoint, context = chat_endpoint
+    request = ChatCompletionRequest(model='fake-model', messages=[], input_ids=[1, 2],
+                                    seed=seed, stream=stream, return_token_ids=True)
+    response = asyncio.run(endpoint(request, fake_raw_request))
+    if stream:
+        asyncio.run(_collect_stream(response))
+    else:
+        assert response['choices'][0]['message']['content']
+    assert context.async_engine.gen_configs[-1].random_seed == seed

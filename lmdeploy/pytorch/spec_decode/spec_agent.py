@@ -20,7 +20,7 @@ from ..distributed import DistContext, get_dist_manager
 from ..engine.cache_engine import CacheEngine
 from ..engine.cache_engine.collector import collect_block_cache_requests
 from ..engine.cache_engine.plan import build_block_cache_plan
-from ..engine.logits_process import FusedLogitsProcessor, SamplingInputs, _torch_topk
+from ..engine.logits_process import FusedLogitsProcessor, SamplingInputs, _top_logprobs
 from ..engine.model_agent.agent import BatchedLogProbs
 from ..model_inputs import DPMeta, ModelInputs
 from ..strategies.ar_spec.model_agent import ARSpecExtraInputs
@@ -84,13 +84,12 @@ def _expand_sampling_inputs(sampling_inputs: SamplingInputs, num_tokens: int, la
                 out_dict[k] = v
                 continue
             v = v.repeat_interleave(num_tokens, dim=0)
-            if k == 'random_offsets':
+            if k in ('random_offsets', 'num_ignore_eos'):
                 # Each token position needs a different offset for
                 # reproducible but distinct random sampling
                 arange = torch.arange(num_tokens, device=v.device)
-                v = v + arange.repeat(sampling_inputs.batch_size)
-            elif k == 'num_ignore_eos':
-                v = v - torch.arange(num_tokens, device=v.device).repeat(sampling_inputs.batch_size)
+                offset = arange.repeat(sampling_inputs.batch_size)
+                v = v + offset if k == 'random_offsets' else v - offset
         elif k in _SCALAR_FIELDS or k in _GLOBAL_FIELDS:
             pass
         elif isinstance(v, np.ndarray) and v.ndim >= 1 and v.shape[0] == sampling_inputs.batch_size:
@@ -317,6 +316,7 @@ class SpecModelAgent(BaseSpecModelAgent):
             is_last_chunk=model_inputs.is_last_chunk,
             is_dummy=model_inputs.is_dummy,
             dp_meta=dp_meta,
+            ssm_recompute_lengths=model_inputs.ssm_recompute_lengths,
         )
 
         # update if dp > 1
@@ -376,7 +376,7 @@ class SpecModelAgent(BaseSpecModelAgent):
             indices = token_ids.flatten().unsqueeze(-1)
             clamped_indices = indices.clamp_min(0)
             logprobs = raw_logprobs.gather(-1, clamped_indices)
-            topk_logprobs, topk_indices = _torch_topk(raw_logprobs, max_num_logprobs, dim=-1)
+            topk_logprobs, topk_indices = _top_logprobs(raw_logprobs, max_num_logprobs)
             logprobs = torch.cat([logprobs, topk_logprobs], dim=-1)
             indices = torch.cat([indices, topk_indices], dim=-1).to(torch.int32)
             output_logprobs = BatchedLogProbs(
@@ -419,6 +419,19 @@ class SpecModelAgent(BaseSpecModelAgent):
             assert all(not custom or i in layout.full_rows
                        for i, custom in enumerate(sampling_inputs.logits_processors or ()))
         expanded_sampling_inputs = _expand_sampling_inputs(sampling_inputs, num_expand_sampling, layout)
+
+        if (model_inputs.is_decoding and not (packed and layout.anchors_only)
+                and (expanded_sampling_inputs.generated_ids is not None
+                     or expanded_sampling_inputs.all_ids is not None)):
+            # Position j sees draft[:j] only in these temporary verification rows.
+            draft = extra_inputs.output_draft_token_ids
+            if packed:
+                draft = draft.index_select(0, layout.rows)
+                count = layout.columns
+            else:
+                draft = draft.repeat_interleave(num_expand_sampling, dim=0)
+                count = torch.arange(num_expand_sampling, device=draft.device).repeat(batch_size)
+            expanded_sampling_inputs.append_history(draft, torch.zeros_like(count), count)
 
         if model_inputs.is_decoding:
             if guided_processors:

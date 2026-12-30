@@ -301,6 +301,7 @@ def _fwd_grouped_split_quant_kernel(
     stride_od: tl.constexpr,
     stride_boffb,
     kv_group_num: tl.constexpr,
+    seq_len: tl.constexpr,
     window_size: tl.constexpr,
     head_size: tl.constexpr,
     head_size_v: tl.constexpr,
@@ -323,24 +324,27 @@ def _fwd_grouped_split_quant_kernel(
         stride_d: stride of head size dim
     """
     cur_batch = tl.program_id(2)
-    cur_kv_head = tl.program_id(0)
+    tile_id = tl.program_id(0)
     split_k_id = tl.program_id(1)
 
-    if BLOCK_H < kv_group_num:
-        HEAD_PER_CTA: tl.constexpr = BLOCK_H
-    else:
-        HEAD_PER_CTA: tl.constexpr = kv_group_num
-    cur_head = cur_kv_head * HEAD_PER_CTA + tl.arange(0, BLOCK_H)
-    mask_h = cur_head < cur_kv_head * HEAD_PER_CTA + HEAD_PER_CTA
-    mask_h = mask_h & (cur_head < num_heads_q)
-    if BLOCK_H < kv_group_num:
-        cur_kv_head = (cur_kv_head * HEAD_PER_CTA) // kv_group_num
+    HEADS_PER_REQ: tl.constexpr = kv_group_num * seq_len
+    TILES_PER_GROUP: tl.constexpr = tl.cdiv(HEADS_PER_REQ, BLOCK_H)
+    subtile_id = tile_id % TILES_PER_GROUP
+    cur_kv_head = tile_id // TILES_PER_GROUP
+    offs_h = subtile_id * BLOCK_H + tl.arange(0, BLOCK_H)
+    cur_head = cur_kv_head * kv_group_num + offs_h % kv_group_num
+    q_pos = offs_h // kv_group_num
+    cur_token = cur_batch * seq_len + q_pos
 
-    q_seqlen = 1
+    mask_h = cur_head < cur_kv_head * kv_group_num + kv_group_num
+    mask_h = mask_h & (cur_token < cur_batch * seq_len + seq_len)
+    mask_h = mask_h & (cur_head < num_heads_q)
+
     kv_seqlen = tl.load(cache_seqlens_ptr + cur_batch)
     if kv_seqlen <= 0:
         return
-    history_len = kv_seqlen - q_seqlen
+    history_len = kv_seqlen - 1
+    q_history_len = kv_seqlen - (seq_len - q_pos)
     if alibi_slopes_ptr is not None:
         alibi_slopes = tl.load(alibi_slopes_ptr + cur_head, mask=mask_h, other=1.0) * tl_log2(math.e)
     else:
@@ -360,7 +364,7 @@ def _fwd_grouped_split_quant_kernel(
     off_ksz = (cur_kv_head * stride_kszh + offs_dsz[:, None] * stride_kszd + offs_n[None, :] * stride_kszbs)
     off_vsz = (cur_kv_head * stride_vszh + offs_dsz[None, :] * stride_vszd + offs_n[:, None] * stride_vszbs)
 
-    off_q = (cur_batch * stride_qbs + cur_head[:, None] * stride_qh + offs_d[None, :] * stride_qd)
+    off_q = (cur_token[:, None] * stride_qbs + cur_head[:, None] * stride_qh + offs_d[None, :] * stride_qd)
     q = tl.load(q_ptr + off_q, mask=mask_h[:, None] & mask_d[None, :], other=0)
 
     ksz_ptrs = KScalesZeros + off_ksz
@@ -370,7 +374,7 @@ def _fwd_grouped_split_quant_kernel(
         offs_d1 = BLOCK_DMODEL + tl.arange(0, BLOCK_DMODEL1)
         mask_d1 = offs_d1 < head_size
         offs_d1 = offs_d1 % head_size
-        off_q1 = (cur_batch * stride_qbs + cur_head[:, None] * stride_qh + offs_d1[None, :] * stride_qd)
+        off_q1 = (cur_token[:, None] * stride_qbs + cur_head[:, None] * stride_qh + offs_d1[None, :] * stride_qd)
         q1 = tl.load(q_ptr + off_q1, mask=mask_h[:, None] & mask_d1[None, :], other=0)
         off_k1 = (cur_kv_head * stride_kh + offs_d1[:, None] * stride_kd + offs_n[None, :] * stride_kbs)
 
@@ -433,7 +437,8 @@ def _fwd_grouped_split_quant_kernel(
     # dirty
     start_block_id = loop_start // BLOCK_N
     if window_size > 0:
-        start_block_id = tl.maximum(history_len - window_size, loop_start) // BLOCK_N
+        earliest_min_loc = tl.maximum(kv_seqlen - seq_len - window_size, 0)
+        start_block_id = tl.maximum(earliest_min_loc, loop_start) // BLOCK_N
         kv_min_loc = tl.maximum(history_len - window_size, 0)
 
     loop_start = start_block_id * BLOCK_N
@@ -516,7 +521,13 @@ def _fwd_grouped_split_quant_kernel(
             qk = qk * logit_softcapping
         qk = qk * tl_log2(math.e)
         # NOTE: inf - inf = nan, and nan will leads to error
-        if start_n + BLOCK_N > history_len or window_size > 0:
+        if seq_len > 1:
+            if start_n + BLOCK_N > kv_seqlen - seq_len or window_size > 0:
+                qk_mask = (start_n + offs_n)[None, :] <= q_history_len[:, None]
+                if window_size > 0:
+                    qk_mask = qk_mask & ((start_n + offs_n)[None, :] >= (q_history_len - window_size)[:, None])
+                qk = tl.where(qk_mask, qk, -float('inf'))
+        elif start_n + BLOCK_N > history_len or window_size > 0:
             qk_mask = history_len >= (start_n + offs_n)
             if window_size > 0:
                 qk_mask = qk_mask & ((start_n + offs_n) >= kv_min_loc)
@@ -527,14 +538,19 @@ def _fwd_grouped_split_quant_kernel(
             )
 
         if alibi_slopes_ptr is not None:
-            relative_pos = kv_seqlen - start_n - offs_n[None, :]
+            relative_pos = (q_history_len[:, None] + 1) - start_n - offs_n[None, :]
             bias = -tl.abs(relative_pos).to(tl.float32) * alibi_slopes[:, None]
             qk += bias
 
         # -- compute p, m_i and l_i
         m_i_new = tl.maximum(m_i, tl.max(qk, 1))
-        p = tl_exp2(qk - m_i_new[:, None])
-        alpha = tl_exp2(m_i - m_i_new)
+        if seq_len > 1:
+            safe_m = tl.where(m_i_new == -float('inf'), 0.0, m_i_new)
+            p = tl_exp2(qk - safe_m[:, None])
+            alpha = tl.where(m_i_new == -float('inf'), 1.0, tl_exp2(m_i - safe_m))
+        else:
+            p = tl_exp2(qk - m_i_new[:, None])
+            alpha = tl_exp2(m_i - m_i_new)
         l_i_new = alpha * l_i + tl.sum(p, 1)
 
         # -- update output accumulator --
@@ -557,16 +573,16 @@ def _fwd_grouped_split_quant_kernel(
 
     # initialize pointers to output
     if loop_end > loop_start:
-        off_acc = (cur_batch * stride_obs + split_k_id * stride_ok + cur_head[:, None] * stride_oh +
+        off_acc = (cur_token[:, None] * stride_obs + split_k_id * stride_ok + cur_head[:, None] * stride_oh +
                    offs_dv[None, :] * stride_od)
         tl.store(acc_out_ptr + off_acc, acc, mask=mask_h[:, None] & mask_dv[None, :])
 
     if quant_policy == Q_POLICY_INT4:
-        off_meta = (cur_batch * stride_obs + split_k_id * stride_ok + cur_head * stride_oh + head_size_v * 2)
+        off_meta = (cur_token * stride_obs + split_k_id * stride_ok + cur_head * stride_oh + head_size_v * 2)
     elif quant_policy == Q_POLICY_TURBO:
-        off_meta = (cur_batch * stride_obs + split_k_id * stride_ok + cur_head * stride_oh + head_size_v * 4)
+        off_meta = (cur_token * stride_obs + split_k_id * stride_ok + cur_head * stride_oh + head_size_v * 4)
     else:
-        off_meta = (cur_batch * stride_obs + split_k_id * stride_ok + cur_head * stride_oh + head_size_v)
+        off_meta = (cur_token * stride_obs + split_k_id * stride_ok + cur_head * stride_oh + head_size_v)
     tl.store(acc_out_ptr + off_meta, m_i, mask=mask_h)
     tl.store(acc_out_ptr + off_meta + 1, l_i, mask=mask_h)
 
@@ -920,7 +936,11 @@ def flash_attn_with_kvcache(
         num_warps, num_stages = _kernel_meta_sm9x(BLOCK_DMODEL, BLOCK_H)
 
     is_fp8_scalar = quant_policy in (QuantPolicy.FP8, QuantPolicy.FP8_E5M2)
-    SPLIT_K = _get_split_k(q.device.index, grid_1, batch, num_warps)
+    from lmdeploy.pytorch.backends.cuda.batch_invariant import is_batch_invariant_policy_enabled
+    if is_batch_invariant_policy_enabled():
+        SPLIT_K = 4
+    else:
+        SPLIT_K = _get_split_k(q.device.index, grid_1, batch, num_warps)
     use_pdl = is_cuda() and nv_cap[0] >= 9
     pdl_launch = {'launch_pdl': True} if use_pdl else {}
 
@@ -992,6 +1012,7 @@ def flash_attn_with_kvcache(
                                               stride_od=acc.stride(-1),
                                               stride_boffb=page_table.stride(0),
                                               kv_group_num=kv_group_num,
+                                              seq_len=seq_len,
                                               window_size=window_size,
                                               head_size=Lq,
                                               head_size_v=Lv,

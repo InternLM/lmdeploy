@@ -94,9 +94,11 @@ class DeepEPBuffer:
     _num_max_dispatch_tokens_per_rank = 128
     _allow_mnnvl = True
     _latest_mode = DeepEPMode.AUTO
+    _normal_hidden_bytes = 0
     _hidden_size = -1
     _num_experts = -1
     _explicitly_destroy = False
+    _peer_returns = {}
 
     @classmethod
     def _build_buffer(cls, *args, **kwargs):
@@ -124,21 +126,47 @@ class DeepEPBuffer:
 
     @classmethod
     def destroy(cls):
+        """Release owned peer-return arenas and explicitly managed DeepEP
+        buffers."""
         if not cls._explicitly_destroy:
             return False
-        if cls._buffer_common is not None:
-            cls._buffer_common.destroy()
-            cls._buffer_common = None
-            return True
-        if cls._buffer_low_latency is not None:
-            cls._buffer_low_latency.destroy()
-            cls._buffer_low_latency = None
-            return True
-        if cls._buffer_normal is not None:
-            cls._buffer_normal.destroy()
-            cls._buffer_normal = None
-            return True
-        return False
+        for owner in cls._peer_returns.values():
+            if owner is not None:
+                owner.close()
+        cls._peer_returns.clear()
+        destroyed = set()
+        for name in ('_buffer_common', '_buffer_low_latency', '_buffer_normal'):
+            buffer = getattr(cls, name)
+            if buffer is not None:
+                if id(buffer) not in destroyed:
+                    buffer.destroy()
+                    destroyed.add(id(buffer))
+                setattr(cls, name, None)
+        if destroyed:
+            cls._normal_hidden_bytes = 0
+        return bool(destroyed)
+
+    @classmethod
+    def get_peer_return(cls, group, hidden, topk):
+        """Reuse a peer-return arena keyed by group, shape and device, or
+        decline the fast path."""
+        if group.size() not in (4, 8) or hidden * topk > 32768:
+            return None
+        key = (group, hidden, topk, torch.cuda.current_device())
+        if key not in cls._peer_returns:
+            # First allocation/rendezvous is host-blocking and cannot be captured.
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            from lmdeploy.pytorch.kernels.cuda.moe.ep_peer_return import PeerExpertReturn
+            cls._peer_returns[key] = PeerExpertReturn.create(group, hidden, topk)
+        return cls._peer_returns[key]
+
+    @classmethod
+    def reserve_normal_buffer(cls, hidden_bytes: int):
+        """Reserve packed Normal transport before the shared LL buffer is
+        built."""
+        if cls._buffer_common is None:
+            cls._normal_hidden_bytes = max(cls._normal_hidden_bytes, hidden_bytes)
 
     @classmethod
     def update_parameters(cls, hidden_size: int, num_experts: int):
@@ -180,10 +208,14 @@ class DeepEPBuffer:
         num_experts: int,
         hidden_bytes: int,
     ):
+        """Size the shared communication buffer for normal and low-latency
+        dispatch."""
         if cls._buffer_common is not None:
             # Match dlblas/DeepEP's process-wide common buffer lifetime.
             return cls._buffer_common
 
+        hidden_bytes = max(hidden_bytes, cls._normal_hidden_bytes)
+        cls._normal_hidden_bytes = hidden_bytes
         cls.update_parameters(hidden, num_experts)
         num_max_dispatch_tokens_per_rank = num_max_dispatch_tokens_per_rank or cls._num_max_dispatch_tokens_per_rank
         cls._num_max_dispatch_tokens_per_rank = num_max_dispatch_tokens_per_rank
@@ -215,14 +247,17 @@ class DeepEPBuffer:
         return cls._buffer_common
 
     @classmethod
-    def get_buffer_normal(cls, group: dist.ProcessGroup, hidden_bytes: int):
+    def get_buffer_normal(cls, group: dist.ProcessGroup, hidden_bytes: int, config=None):
+        """Reserve enough NVLink and RDMA space for both normal dispatch and
+        combine."""
         num_nvl_bytes, num_rdma_bytes = 0, 0
-        for config in (
-                Buffer.get_dispatch_config(group.size()),
-                Buffer.get_combine_config(group.size()),
-        ):
-            num_nvl_bytes = max(config.get_nvl_buffer_size_hint(hidden_bytes, group.size()), num_nvl_bytes)
-            num_rdma_bytes = max(config.get_rdma_buffer_size_hint(hidden_bytes, group.size()), num_rdma_bytes)
+        configs = (config,) if config is not None else (
+            Buffer.get_dispatch_config(group.size()), Buffer.get_combine_config(group.size()))
+        for cfg in configs:
+            num_nvl_bytes = max(cfg.get_nvl_buffer_size_hint(hidden_bytes, group.size()), num_nvl_bytes)
+            num_rdma_bytes = max(cfg.get_rdma_buffer_size_hint(hidden_bytes, group.size()), num_rdma_bytes)
+        if config is not None and num_nvl_bytes >= 2**31:
+            return None
 
         if (cls._buffer_normal is None or cls._buffer_normal.group != group
                 or cls._buffer_normal.num_nvl_bytes < num_nvl_bytes
@@ -548,6 +583,8 @@ class DeepEPTokenDispatcherNormal(TokenDispatcherImpl):
         params_dtype: torch.dtype = None,
         num_max_dispatch_tokens_per_rank: int = 128,
         expert_alignment: int = 128,
+        batch_invariant: bool = False,
+        top_k: int | None = None,
     ):
         self.group = group
         self.num_experts = num_experts
@@ -566,9 +603,22 @@ class DeepEPTokenDispatcherNormal(TokenDispatcherImpl):
             self.num_experts,
             hidden_bytes=self.hidden_size * self.params_bytes,
         )
+        self.normal_combine_capacity = DeepEPBuffer._normal_hidden_bytes // self.params_bytes
         self.expert_alignment = expert_alignment
+        self.buffer_expert_return = None
+        if batch_invariant and params_dtype == torch.bfloat16 and top_k is not None:
+            # Pre-initialize one shared owner before model/graph capture.
+            DeepEPBuffer.get_peer_return(group, hidden_size, top_k)
+        if batch_invariant and params_dtype == torch.bfloat16 and group.size() in (4, 8):
+            from lmdeploy.pytorch.kernels.cuda.moe.ep_invariant import _expert_return_config
+            config = _expert_return_config(type(self.buffer_normal))
+            if config is not None:
+                # Reverse dispatch must not reuse the ingress/LL notification state.
+                self.buffer_expert_return = DeepEPBuffer.get_buffer_normal(
+                    group, hidden_size * self.params_bytes, config=config)
 
     def get_buffer(self):
+        """Return the normal-mode buffer for this dispatcher."""
         return self.buffer_normal
 
     def dispatch(
@@ -681,6 +731,7 @@ class DeepEPTokenDispatcherNormal(TokenDispatcherImpl):
         return combined_x, event
 
     def release(self):
+        """Forget the handle for the preceding normal dispatch."""
         self.handle = None
         self.topk_idx = None
         self.topk_weights = None
@@ -717,6 +768,7 @@ class DeepEPTokenDispatcherLowLatency(TokenDispatcherImpl):
         self.return_recv_hook = return_recv_hook
 
     def get_buffer(self):
+        """Return the low-latency buffer used for masked expert batches."""
         return self.buffer_low_latency
 
     def dispatch(

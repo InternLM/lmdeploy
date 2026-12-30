@@ -25,8 +25,10 @@ class HcPrePost(nn.Module):
     def __init__(self, hc_mult: int, sinkhorn_iters: int = 20, eps: float = 1e-6, *, avoid_gemv: bool = False):
         super().__init__()
         self.avoid_gemv = avoid_gemv
-        deterministic = get_build_model_context().enable_deterministic
-        self.fused_decode = envs.fused_mhc_decode and not deterministic
+        build_ctx = get_build_model_context()
+        deterministic = build_ctx.enable_deterministic
+        # The fused decode-only tree is not batch/phase invariant.
+        self.fused_decode = envs.fused_mhc_decode and not (deterministic or build_ctx.enable_batch_invariant)
         self.impl = get_backend().build_op(
             HCPrePostBuildSpec(hc_mult=hc_mult, sinkhorn_iters=sinkhorn_iters, eps=eps),
             enable_deterministic=deterministic,
@@ -75,6 +77,15 @@ class HcPrePost(nn.Module):
         if x_fp32 is not None:
             assert x_fp32.shape == x.shape and x_fp32.dtype == torch.float32
         x = x.flatten(2)
+        if (self.avoid_gemv and x_fp32 is None and projection_weight is not None
+                and x.is_cuda and x.dtype == torch.bfloat16):
+            # The BI backend can preserve FP32 arithmetic without materializing a full FP32 input.
+            native_mixes = self.impl.try_project_mixes(x, projection_weight)
+            if native_mixes is not None:
+                native_scaled = self.impl.try_scale_mixes(native_mixes, x, norm_eps)
+                if native_scaled is not None:
+                    return self.impl.pre(hidden_states, native_scaled, hc_scale, hc_base, dtype,
+                                         norm_weight=norm_weight, norm_eps=norm_eps)
         # Long prefills amortize the additional compiled-call overhead.
         if x_fp32 is not None:
             x = x_fp32.flatten(2)

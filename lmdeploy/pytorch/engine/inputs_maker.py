@@ -30,6 +30,7 @@ from lmdeploy.pytorch.long_context import (
 )
 from lmdeploy.pytorch.messages import MessageStatus
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta, VisionModelInputs
+from lmdeploy.pytorch.prefix_cache_state import arithmetic_phase, phase_segments
 from lmdeploy.pytorch.trace import begin_prefill, discard_prefill
 from lmdeploy.trace import ENABLED as TRACE_ENABLED
 from lmdeploy.utils import get_logger
@@ -73,6 +74,24 @@ def _make_state_checkpoint_copy_plan(
         return None
     src_offsets, dst_offsets = zip(*pairs)
     return tuple(src_offsets), tuple(dst_offsets)
+
+
+def _get_ssm_recompute_lengths(messages, query_lengths):
+    """Preserve prompt/recurrent arithmetic when accepted history is
+    rebuilt."""
+    lengths = []
+    for seq, query in zip(messages, query_lengths, strict=True):
+        prefix = arithmetic_phase(seq, seq.num_history_ids, seq.num_history_ids + query)
+        lengths.append((query, prefix))
+    return tuple(lengths) if any(prefix != query for query, prefix in lengths) else None
+
+
+def _can_save_recompute_checkpoint(size, phase, offset):
+    for start, length, prefix in phase_segments(size, phase):
+        local = offset - start
+        if 0 < local <= length:
+            return local >= prefix or local % 64 == 0
+    return False
 
 
 def fill_logits_indices(model_inputs: ModelInputs, messages: list['SchedulerSequence'], query_lengths: list[int]):
@@ -136,6 +155,7 @@ class InputsMakerConfig:
     prefix_cache_decode_state_interval: int
     is_ssm: bool = False
     enable_decode_checkpoints: bool = False
+    enable_batch_invariant: bool = False
     dp: int = 1
     spec_decoding: bool = False
     enable_chunked_prefill: bool = False
@@ -177,6 +197,7 @@ class InputsMakerConfig:
             dp_prefill_period=max(0, _envs.dp_prefill_period),
             use_mrope=model_config.use_mrope,
             enable_replayssm=model_config.enable_replayssm,
+            enable_batch_invariant=getattr(engine.engine_config, 'enable_batch_invariant', False),
             **kwargs,
         )
 
@@ -391,6 +412,8 @@ class _ForwardInputsTask:
         # engine-local runnable work, so they are considered before waiting
         # scheduler prefill. Without an active chunk, honor do_prefill().
         imported = self.scheduler.schedule_pd_decode() if maker.config.role == EngineRole.Decode else []
+        bi_restored = ([] if imported else self.scheduler.schedule_bi_evict_restore(
+            prealloc_size=maker.engine_strategy.get_prealloc_size(True)))
         maker.long_context_chunker.check_enable()
         if imported:
             inputs = maker.create_model_inputs(imported, False)
@@ -400,6 +423,11 @@ class _ForwardInputsTask:
                                  maker.model_agent_strategy.make_extra_inputs(imported, inputs), cache_inputs=carrier)
             for seq in imported:
                 seq.pd_decode_pending = False
+        elif bi_restored:
+            inputs = maker.create_model_inputs(bi_restored, False)
+            delta, maker.running_seqs, _ = maker.create_model_inputs_delta_valid_only()
+            self.result.set_work(bi_restored, inputs, delta,
+                                 maker.model_agent_strategy.make_extra_inputs(bi_restored, inputs))
         elif maker.long_context_chunker.enabled():
             seq = maker.long_context_chunker.seq
             if seq._seq_meta.store_checkpoint_interval:
@@ -610,7 +638,9 @@ class _ForwardInputsTask:
         maker = self.maker
         self.state.prefill = False
         delta, running, invalid_seqs = maker.create_model_inputs_delta()
-        maker.to_evict_seqs = invalid_seqs
+        # Completed retained rows can coexist with live rows in a confirmed
+        # batch. Drop them from worker indices, not from migration ownership.
+        maker.to_evict_seqs = [seq for seq in invalid_seqs if seq.status != MessageStatus.TO_BE_MIGRATED]
         cache_inputs = maker._make_decode_cache_inputs(running, delta)
         self.result.set_work(running, None, delta, None, cache_inputs=cache_inputs)
 
@@ -737,6 +767,11 @@ class _ForwardInputsTask:
         else:
             sampling_inputs = None
         if result.inputs is not None:
+            # update_running_seqs retains only positive-budget rows. Convey
+            # their host order so the worker cannot merge a scoring-only row
+            # into the next unrelated request's decode/stopping state.
+            rows = tuple(i for i, seq in enumerate(result.running) if seq.sampling_param.max_new_tokens > 0)
+            result.inputs.prefill_decode_rows = rows if len(rows) != len(result.running) else None
             stopping_criteria = maker.model_agent_strategy.make_stopping_criteria(result.running)
         else:
             stopping_criteria = None
@@ -748,6 +783,7 @@ class _ForwardInputsTask:
             cache_inputs=result.cache_inputs,
             swap_in_map=result.swap_in_map,
             swap_out_map=result.swap_out_map,
+            bi_evict_ops=self.scheduler.take_bi_evict_ops(),
             sampling_inputs=sampling_inputs,
             stopping_criteria=stopping_criteria,
             return_logits=self._need_logits(),
@@ -1075,8 +1111,9 @@ class InputsMakerAsync:
         if inputs is not None:
             if inputs.ssm_state_meta is not None:
                 raise ValueError('Fresh compact packets must be unbound.')
-            # First-token IDs identify a migrated request's first decode dispatch.
-            if inputs.is_decoding and carrier.pd_first_token_ids is None:
+            # First-token IDs or BI evict restore identify a fresh decode dispatch.
+            if (inputs.is_decoding and carrier.pd_first_token_ids is None
+                    and not ((bi_ops := payload.get('bi_evict_ops')) is not None and bi_ops.evict_in)):
                 raise ValueError('Only migrated requests can initialize fresh decode inputs.')
             if (inputs.state_offsets is None or inputs.state_offsets.device.type != 'cpu'
                     or inputs.state_offsets.tolist() != [bank.auxiliary_id for bank in banks]):
@@ -1096,6 +1133,14 @@ class InputsMakerAsync:
                         checkpoint = restore.node.state_checkpoint
                         if checkpoint is None or checkpoint.step != history:
                             raise ValueError('Compact source boundary must equal the prefill history length.')
+            if steps is not None and inputs.ssm_recompute_lengths is not None:
+                # A chunk KDA scan exports at local 64-row tile ends or at
+                # its final row. A turn boundary may shift that alignment.
+                # Skip an unrepresentable optional save, never publish a
+                # reserved but unwritten state (including to the Store).
+                steps = tuple(step if _can_save_recompute_checkpoint(size, phase, step - history) else 0
+                              for (size, phase), step, history in zip(inputs.ssm_recompute_lengths, steps,
+                                                                      histories, strict=True))
             offsets = None if steps is None else [step - history if step else 0
                                                   for step, history in zip(steps, histories)]
             # Validate every export BEFORE reserving units, binding sources or
@@ -1418,6 +1463,9 @@ class InputsMakerAsync:
         if self.config.is_ssm:
             state_offsets = torch.tensor([msg.logical_state for msg in messages])
             model_inputs.state_offsets = state_offsets
+            if is_prefill and self.config.enable_batch_invariant:
+                model_inputs.ssm_recompute_lengths = _get_ssm_recompute_lengths(
+                    messages, [len(tokens) for tokens in token_ids])
 
         if self.config.use_mrope:
             mrope_pos_ids = [msg.mrope_pos_ids for msg in messages]
@@ -1484,6 +1532,9 @@ class InputsMakerAsync:
         # ssm
         if self.config.is_ssm:
             model_inputs.state_offsets = torch.tensor([seq.logical_state])
+            if self.config.enable_batch_invariant:
+                model_inputs.ssm_recompute_lengths = _get_ssm_recompute_lengths(
+                    [seq], [chunk_size])
 
         # mrope
         if self.config.use_mrope:

@@ -183,3 +183,59 @@ def test_nope_sparse_decode_matches_dequantized_reference(heads, query_len, head
         captured = impl._decoding_sparse_fp8(query, cache, indices, meta)
     graph.replay()
     torch.testing.assert_close(captured, result)
+
+
+@requires_sm90
+@pytest.mark.parametrize('steps,batch', [(1, 2), (6, 8), (6, 16), (6, 24), (6, 32)])
+def test_bi_fp8_sparse_decode_skips_only_masked_tiles(steps, batch):
+    """Verify packed S=2 graph replay matches B=1/sq=1 reference bit-for-bit
+    and pad_fp8_bi_indices trims S=1."""
+    import flash_mla
+
+    from lmdeploy.pytorch.kernels.cuda.sparse_mla_fp8_bi import pad_fp8_bi_indices
+
+    template, _ = flash_mla.get_mla_metadata()
+    if not hasattr(template, 'have_initialized'):
+        pytest.skip('Requires FlashMLA scheduler objects')
+    torch.manual_seed(37)
+    impl = _impl(heads=64)
+    blocks = torch.arange(batch, device='cuda', dtype=torch.int32)[:, None]
+    meta = _metadata([64] * batch, [steps] * batch, blocks, decoding=True)
+    meta.tile_scheduler_metadata, meta.num_splits = template, None
+    cache = torch.zeros(batch, 64, 1, 656, device='cuda', dtype=torch.float8_e4m3fn)
+    key = torch.randn(batch * 64, 1, 512, device='cuda', dtype=torch.bfloat16)
+    impl._fill_kv_cache_impl(key, key, cache, cache[..., :0], _metadata([64] * batch, [64] * batch, blocks), 64)
+    query = torch.randn(batch * steps, 64, 512, device='cuda', dtype=torch.bfloat16)
+    indices = torch.full((batch, steps, 2051), -1, device='cuda', dtype=torch.int32)
+    sched_s1 = impl._get_bi_fp8_sched_meta(template, batch, steps, 64, 64, 2112, query.device, fixed_splits=1)
+    original_s1 = sched_s1.tile_scheduler_metadata.clone()
+
+    def decode():
+        return impl._try_decoding_sparse_fp8_bi_flashmla(query, cache, indices, meta, steps, return_lse=True)
+
+    decode()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual, lse = decode()
+
+    meta1 = _metadata([64], [1], blocks[:1], decoding=True)
+    meta1.tile_scheduler_metadata, meta1.num_splits = template, None
+    for width in (0, 65, 2051, 1):
+        indices.fill_(-1)
+        if width:
+            indices[::2, 0, width - 1] = 7
+            indices[1::2, -1, :63] = 13
+        graph.replay()
+        padded, trimmed = pad_fp8_bi_indices(indices, original_s1)
+        for begin, end, first, stop, *_ in trimmed.cpu().tolist():
+            if begin >= batch:
+                continue
+            assert stop == (1 if end % 2 else max(1, (width + 63) // 64))
+            assert first == (33 - max(1, (width + 63) // 64) if begin != end else 0)
+        assert padded.shape == (batch, steps, 2112)
+        assert torch.equal(sched_s1.tile_scheduler_metadata, original_s1)
+        # Check 0-bit BI of the last request's last query token against single-token (B=1, sq=1)
+        ref_out, ref_lse = impl._try_decoding_sparse_fp8_bi_flashmla(
+            query[-1:], cache, indices[-1:, -1:], meta1, 1, return_lse=True)
+        assert torch.equal(actual[-1:].view(torch.int16), ref_out.view(torch.int16))
+        assert torch.equal(lse[-1:].view(torch.int32), ref_lse.view(torch.int32))

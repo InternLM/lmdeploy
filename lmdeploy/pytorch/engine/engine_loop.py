@@ -583,6 +583,15 @@ class EngineLoop:
                 self._log_prefill_stall(logging.DEBUG, 0.0)
         started, warn_at = self._prefill_stall
         if now >= warn_at:
+            if getattr(scheduler, 'bi_snapshot_blocked', False):
+                victim = scheduler.bi_stalled_request()
+                if victim is not None:
+                    reason = 'BI snapshot budget exhausted with no runnable request. Ending blocked session.'
+                    logger.error('%s session_id=%s', reason, victim.session_id)
+                    response_reqs(self.req_manager, victim.resp, ResponseType.INTERNAL_ENGINE_ERROR, err_msg=reason)
+                    scheduler.end_session(victim.session_id)
+                    self._prefill_stall = None
+                    return
             self._log_prefill_stall(logging.WARNING, now - started)
             self._prefill_stall = (started, now + _PREFILL_STALL_WARNING_INTERVAL)
 
@@ -684,8 +693,36 @@ class EngineLoop:
             )
         if has_compact_checkpoints:
             self.state_checkpoints.publish_forward(ssm_state_access_id)
+        # Only PD can retain a BI row for handoff. Keep its existing barrier:
+        # an unconfirmed decode may otherwise overwrite the retained state.
+        # Standalone scheduling never inspects per-request retention flags.
+        bi_evict_pressure = False
+        if has_model_work and running and self.scheduler.cache_config.enable_batch_invariant:
+            prealloc_tokens = self.inputs_maker.engine_strategy.get_prealloc_size(True)
+            # Measure next-step demand in exact GPU blocks (accounting for tail-block
+            # slack and block_size * dcp) plus SSM runtime-state availability.
+            needed_blocks = sum(
+                self.scheduler.block_manager.num_required_blocks(seq, prealloc_tokens * 2)
+                for seq in running
+            )
+            low_kv = self.scheduler.block_manager.get_num_free_gpu_blocks() < max(needed_blocks, len(running))
+            low_ssm = False
+            if self.scheduler.is_ssm:
+                sm = self.scheduler.state_manager
+                if hasattr(sm, 'get_num_free_runtime'):
+                    low_ssm = sm.get_num_free_runtime() == 0
+                else:
+                    low_ssm = sm.get_num_free() == 0
+            bi_evict_pressure = low_kv or low_ssm
+        wait_for_handoff = (
+            bi_evict_pressure
+            or (has_model_work and self.config.role != EngineRole.Hybrid
+                and any(seq.preserve_cache and seq._seq_meta.enable_batch_invariant for seq in running))
+        )
+        forward_inputs, next_running = None, None
         try:
-            forward_inputs, next_running = await self._prefetch_next_inputs()
+            if not wait_for_handoff:
+                forward_inputs, next_running = await self._prefetch_next_inputs()
             out = await self.executor.get_output_async()
         except BaseException as exc:
             discard_prefill(trace_batch, 'output', type(exc).__name__)
@@ -773,6 +810,11 @@ class EngineLoop:
         del out
         self.forward_started_at = None
 
+        # The outer runnable gate waits on ready/waiting, not running.
+        # Schedule live rows here after confirmation; never submit a stale
+        # follow-up just to wake the loop when all retained rows finished.
+        if wait_for_handoff and self.scheduler.num_running():
+            forward_inputs, next_running = await self._prefetch_next_inputs()
         return forward_inputs, next_running
 
     async def main_loop(self):

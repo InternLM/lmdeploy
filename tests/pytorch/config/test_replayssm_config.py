@@ -52,6 +52,18 @@ def test_public_replayssm_config_and_cache_propagation():
     assert cache_config.replayssm_buffer_len == 32
 
 
+@pytest.mark.parametrize('method', ['qwen3_5_mtp', 'deepseek_mtp'])
+def test_bi_replayssm_mtp_rejected_before_allocation(method):
+    cache = ConfigBuilder.build_cache_config(
+        PytorchEngineConfig(enable_batch_invariant=True, enable_replayssm=True))
+    spec = SpecDecodeConfig(model='', method=method, num_speculative_tokens=3)
+    with pytest.raises(ValueError, match='Batch invariance with MTP does not support ReplaySSM'):
+        _validate_replayssm_preallocation(cache, spec)
+    _validate_replayssm_preallocation(cache)
+    cache.enable_replayssm = False
+    _validate_replayssm_preallocation(cache, spec)
+
+
 def test_public_standard_replayssm_accepts_supported_preallocation_config():
     cache_config = ConfigBuilder.build_cache_config(
         PytorchEngineConfig(enable_replayssm=True))
@@ -120,7 +132,7 @@ def test_replayssm_rejects_model_without_gdn_or_kda(monkeypatch, method):
                         lambda *args, **kwargs: SimpleNamespace(enable_replayssm=False))
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
     with pytest.raises(ValueError, match='supported Gated DeltaNet or GLM-5.3 KDA'):
-        build_executor('unsupported-model', cache_config, None,
+        build_executor('unsupported-model', cache_config, SimpleNamespace(enable_batch_invariant=False),
                        SimpleNamespace(dp=1, world_size=1),
                        SimpleNamespace(hf_overrides=None, model_format=None), specdecode_config=spec_config)
 

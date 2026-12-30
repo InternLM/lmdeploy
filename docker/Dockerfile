@@ -52,7 +52,7 @@ FROM dev AS runtime-deps-pip
 ARG PYTHON_VERSION=3.12
 ENV PYTHON_VERSION=${PYTHON_VERSION}
 
-COPY requirements/common.txt requirements/runtime_cuda.txt /tmp/requirements/
+COPY requirements/common.txt requirements/runtime_cuda.txt requirements/flashinfer_mla.txt /tmp/requirements/
 
 RUN --mount=type=cache,target=/root/.cache \
     grep -E '^torch(vision)?([<>=]|$)' /tmp/requirements/runtime_cuda.txt > /tmp/requirements/torch.txt && \

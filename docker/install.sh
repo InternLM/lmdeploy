@@ -74,7 +74,7 @@ if [ -f /tmp/requirements/runtime_cuda.txt ]; then
         /tmp/requirements/runtime_cuda.txt > /tmp/requirements/torch.txt
     pip install -r /tmp/requirements/torch.txt \
         --index-url "https://download.pytorch.org/whl/${PYTORCH_CUDA_VERSION}"
-    pip install -r /tmp/requirements/runtime_cuda.txt -r /tmp/requirements/flashinfer_mla.txt
+    pip install -r /tmp/requirements/runtime_cuda.txt
 fi
 
 if [[ "${CUDA_VERSION_SHORT}" == cu13* ]]; then

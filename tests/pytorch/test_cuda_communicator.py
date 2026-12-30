@@ -292,13 +292,13 @@ def test_cuda_gather_dispatch_and_workspace_ownership(monkeypatch, comm_env):
 def test_public_all_reduce_routes_only_synchronous_cuda_tp_sum(monkeypatch, native):
     import lmdeploy.pytorch.distributed as distributed
 
-    communicator = Mock()
+    communicator = Mock(batch_invariant=False)
     group = object()
     context = distributed.DistContext(
         attn_tp_group=distributed.DistGroup(gpu_group=group, communicator=communicator))
     if native == 'no_communicator':
         context.attn_tp_group.communicator = None
-    tensor = SimpleNamespace(is_cuda=native != 'cpu')
+    tensor = SimpleNamespace(is_cuda=native != 'cpu', is_floating_point=lambda: True)
     op = distributed.ReduceOp.MAX if native == 'max' else distributed.ReduceOp.SUM
     async_op = native == 'async'
     selected_group = object() if native == 'other_group' else group

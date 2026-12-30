@@ -142,3 +142,16 @@ def test_cancel_output_without_finish_stays_cancelled():
     assert resp.type == ResponseType.CANCEL
     assert resp.data['token_ids'].tolist() == []
     assert req_manager.responses == [resp]
+
+
+def test_retained_bi_abort_then_end_does_not_finish_stopped_row():
+    seq = FakeSeq(MessageStatus.RUNNING, make_response())
+    seq.preserve_cache = True
+    seq._seq_meta = SimpleNamespace(enable_batch_invariant=True)
+    engine = SimpleNamespace(scheduler=FakeScheduler(seq), req_manager=FakeReqManager(),
+                             _response=lambda *args: None)
+    Engine._on_stop_session(engine, [make_stop_request()])
+    assert seq.resume_recompute_pending and seq.status == MessageStatus.STOPPED
+    # FakeSeq intentionally has no finish(): duplicate END must not transition it.
+    Engine._on_end_session(engine, [SimpleNamespace(data=dict(session_id=1, response=False))])
+    assert engine.scheduler.get_session(1).sequences[0] is seq

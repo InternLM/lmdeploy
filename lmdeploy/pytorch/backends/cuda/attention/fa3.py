@@ -7,6 +7,7 @@ import torch
 from lmdeploy.messages import QuantPolicy
 from lmdeploy.utils import get_logger
 
+from ..batch_invariant import get_fa3_decode_num_splits, is_batch_invariant_policy_enabled
 from ..step_metadata import CudaAttentionMetaBuilder
 from .default import TritonAttentionImpl, TritonAttentionMetadata, _cdiv
 
@@ -109,6 +110,7 @@ def _build_fa3_metadata(batch_size: int,
         causal=causal,
         window_size=_normalize_sliding_window(sliding_window),
         has_softcap=has_softcap,
+        num_splits=get_fa3_decode_num_splits(),
     )
     return FA3AttentionMetadata(
         scheduler_metadata=scheduler_metadata,
@@ -217,7 +219,7 @@ class FA3AttentionMetaBuilder(CudaAttentionMetaBuilder[torch.Tensor | None, FA3A
         if not step_context.is_decoding:
             return False
         batch_size = sequence_metadata.q_seqlens.size(0)
-        return step_context.input_ids.size(1) > batch_size
+        return is_batch_invariant_policy_enabled() or step_context.input_ids.size(1) > batch_size
 
     def build(self, step_context, sequence_metadata) -> FA3AttentionMetadata:
         if not self._needs_scheduler(step_context, sequence_metadata):
@@ -240,7 +242,7 @@ class FA3AttentionMetaBuilder(CudaAttentionMetaBuilder[torch.Tensor | None, FA3A
             attn_metadata.max_kv_seqlen = metadata.max_kv_seqlen
 
     def make_cudagraph_buffer(self, graph_meta, input_buffers, step_context) -> torch.Tensor | None:
-        if graph_meta.decode_query_len <= 1:
+        if graph_meta.decode_query_len <= 1 and not is_batch_invariant_policy_enabled():
             return None
         metadata = _build_fa3_metadata(
             input_buffers['q_seqlens'].size(0),
@@ -399,6 +401,8 @@ class FA3Impl(TritonAttentionImpl):
         v_cache: torch.Tensor,
         attn_metadata: TritonAttentionMetadata,
         max_q_seqlen: int,
+        k_scales_zeros: torch.Tensor = None,
+        v_scales_zeros: torch.Tensor = None,
     ) -> torch.Tensor:
         """Speculative decoding with multi-token queries.
 
@@ -417,6 +421,25 @@ class FA3Impl(TritonAttentionImpl):
             Attention output tensor.
         """
         quant_policy = attn_metadata.quant_policy
+        if quant_policy in (QuantPolicy.FP8, QuantPolicy.FP8_E5M2):
+            attn_output = self.paged_attention_fwd(
+                query,
+                k_cache,
+                v_cache,
+                cache_seqlens=attn_metadata.kv_seqlens,
+                page_table=attn_metadata.block_offsets,
+                cu_seqlens_q=None,
+                max_seqlen_q=max_q_seqlen,
+                scheduler_metadata=None,
+                softmax_scale=self.scale,
+                causal=self.causal,
+                softcap=self.logit_softcapping,
+                window_size=self.sliding_window,
+                k_scales_zeros=k_scales_zeros,
+                v_scales_zeros=v_scales_zeros,
+                quant_policy=quant_policy,
+            )
+            return attn_output.unflatten(0, (-1, max_q_seqlen))
 
         # TurboQuant stores packed uint8 data in cache, which FA3's native
         # flash_attn_with_kvcache cannot dequantize directly.
@@ -447,6 +470,7 @@ class FA3Impl(TritonAttentionImpl):
             causal=self.causal,
             window_size=sliding_window,
             softcap=self.logit_softcapping,
+            num_splits=get_fa3_decode_num_splits(),
         )
         return attn_output
 
@@ -477,6 +501,16 @@ class FA3Impl(TritonAttentionImpl):
         Returns:
             Attention output tensor.
         """
+        if is_batch_invariant_policy_enabled() and attn_metadata.quant_policy == QuantPolicy.NONE:
+            return self._decoding_speculative(
+                query,
+                k_cache,
+                v_cache,
+                attn_metadata,
+                max_q_seqlen,
+                k_scales_zeros=k_scales_zeros,
+                v_scales_zeros=v_scales_zeros,
+            ).flatten(0, 1)
         block_offsets = attn_metadata.block_offsets
         quant_policy = attn_metadata.quant_policy
 
@@ -544,9 +578,12 @@ class FA3Impl(TritonAttentionImpl):
                 query.unflatten(0, (-1, max_q_seqlen)), k_cache, v_cache,
                 cache_seqlens=lengths, cache_leftpad=leftpad, page_table=attn_metadata.block_offsets,
                 max_seqlen_q=max_q_seqlen, softmax_scale=self.scale, causal=True,
-                softcap=self.logit_softcapping)
+                softcap=self.logit_softcapping,
+                num_splits=get_fa3_decode_num_splits())
         if max_q_seqlen > 1:
-            return self._decoding_speculative(query, k_cache, v_cache, attn_metadata, max_q_seqlen)
+            return self._decoding_speculative(
+                query, k_cache, v_cache, attn_metadata, max_q_seqlen,
+                k_scales_zeros=k_scales_zeros, v_scales_zeros=v_scales_zeros)
         return self._decoding_standard(
             query,
             k_cache,
@@ -589,6 +626,13 @@ class FA3Impl(TritonAttentionImpl):
         kv_seqlens = attn_metadata.kv_seqlens
         kv_flatten_size = attn_metadata.kv_flatten_size
         quant_policy = attn_metadata.quant_policy
+        if is_batch_invariant_policy_enabled() and quant_policy not in (
+            QuantPolicy.NONE,
+            QuantPolicy.FP8,
+            QuantPolicy.FP8_E5M2,
+        ):
+            raise RuntimeError(
+                'enable_batch_invariant supports only NONE or FP8 quantized KV cache with FA3 attention.')
 
         # Flatten KV cache for varlen attention
         block_size = k_cache.size(1)
@@ -630,6 +674,7 @@ class FA3Impl(TritonAttentionImpl):
             causal=self.causal,
             window_size=sliding_window,
             softcap=self.logit_softcapping,
+            num_splits=get_fa3_decode_num_splits(),
         )
 
         # Inverse-rotate output back to original domain

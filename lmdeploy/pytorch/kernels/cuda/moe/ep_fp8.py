@@ -167,12 +167,14 @@ def fused_moe_v3_fp8(
     fp32_acc: bool = False,
     output_scale: float = 1.0,
     gate_up_projection: Callable | None = None,
+    return_expert_outputs: bool = False,
 ):
     hidden_states_fp8, hidden_states_scale = hidden_states_fp8
-    if num_recv_tokens_per_expert is None:
-        return torch.zeros_like(hidden_states_fp8, dtype=torch.bfloat16)
-    all_tokens = sum(num_recv_tokens_per_expert)
+    all_tokens = sum(num_recv_tokens_per_expert or [])
     if all_tokens <= 0:
+        if return_expert_outputs:
+            return (hidden_states_fp8.new_empty((0, hidden_states_fp8.size(-1)), dtype=torch.bfloat16),
+                    torch.full_like(topk_idx, -1))
         return torch.zeros_like(hidden_states_fp8, dtype=torch.bfloat16)
     from lmdeploy.pytorch.third_party.deep_gemm import get_mn_major_tma_aligned_tensor
     m, k = hidden_states_fp8.size()
@@ -204,6 +206,8 @@ def fused_moe_v3_fp8(
     down_input_scale = get_mn_major_tma_aligned_tensor(down_input_scale)
     down_output = torch.empty((all_tokens, k), device=gather_out.device, dtype=torch.bfloat16)
     _deepgemm_grouped_fp8_nt_contiguous((down_input_fp8, down_input_scale), w2_weight_fp8, down_output, m_indices)
+    if return_expert_outputs:
+        return down_output, output_index
     ep_gather(down_output, topk_idx, topk_weights, output_index, gather_out,
               fp32_acc=fp32_acc, output_scale=output_scale)
     return gather_out

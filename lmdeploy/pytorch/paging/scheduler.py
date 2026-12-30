@@ -2,6 +2,7 @@
 # modify from: https://github.com/vllm-project/vllm
 """Public paging scheduler and sequence-lifecycle facade."""
 
+import os
 from collections import OrderedDict
 from collections.abc import Iterable
 from contextlib import contextmanager
@@ -14,6 +15,11 @@ from torch.profiler import record_function
 
 from lmdeploy.messages import ScheduleMetrics
 from lmdeploy.pytorch import envs as _envs
+from lmdeploy.pytorch.bi_evict_types import (
+    BIEvictInOp,
+    BIEvictOutOp,
+    BIEvictStepOps,
+)
 from lmdeploy.utils import get_logger
 
 from ..config import CacheConfig, SchedulerConfig, SSMStateCapacity
@@ -45,6 +51,19 @@ logger = get_logger('lmdeploy')
 
 MapType = dict[int, int]
 SeqList = list[SchedulerSequence]
+
+
+@dataclass(frozen=True, slots=True)
+class _BIEvictRecord:
+    num_history_ids: int
+    num_blocks: int
+    has_state: bool
+    reserved_bytes: int = 0
+    stopped: bool = False
+    num_state_units: int = 0
+    num_valid_ids: int = -1
+    draft_tokens: tuple[int, ...] = ()
+    model_meta: object = None
 
 
 @dataclass
@@ -167,6 +186,18 @@ class Scheduler:
             sessions=self.sessions,
             state_manager=self.state_manager if self.is_ssm else None,
         )
+        self._bi_evicted_seqs: dict[int, _BIEvictRecord] = {}
+        self.bi_snapshot_blocked = False
+        self._bi_snapshot_limit = (int(os.getenv('LMDEPLOY_BI_SNAPSHOT_MAX_BYTES', 4 << 30))
+                                   if cache_config.enable_batch_invariant else 0)
+        if self._bi_snapshot_limit < 0:
+            raise ValueError('LMDEPLOY_BI_SNAPSHOT_MAX_BYTES must be nonnegative.')
+        self._bi_reserved_bytes = 0
+        self._bi_restoring_bytes = 0
+        self._bi_limit_warned = False
+        self._pending_bi_evict_out: list[BIEvictOutOp] = []
+        self._pending_bi_evict_in: list[BIEvictInOp] = []
+        self._pending_bi_evict_discard: list[int] = []
         self.eviction_helper = build_eviction_helper(
             self.scheduler_config.eviction_type,
             block_manager=self.block_manager,
@@ -174,6 +205,7 @@ class Scheduler:
             state_manager=self.state_manager,
             load_coordinator=self.kv_load_coordinator,
             is_ssm=self.is_ssm,
+            on_bi_evict_out=self._record_bi_evict_out if self.cache_config.enable_batch_invariant else None,
         )
         self._prefill_scheduler = _PrefillScheduler(
             scheduler_config=self.scheduler_config,
@@ -184,6 +216,9 @@ class Scheduler:
             state_manager=self.state_manager,
             eviction_helper=self.eviction_helper,
             load_coordinator=self.kv_load_coordinator,
+            bi_evicted_seqs=self._bi_evicted_seqs,
+            restore_bi_turn=self._restore_bi_turn,
+            can_admit_bi=self._can_admit_bi if cache_config.enable_batch_invariant else None,
         )
         # Keep save call sites uniform even when the producer role is disabled.
         self.kv_save_coordinator = KVSaveCoordinator(self.block_manager)
@@ -199,6 +234,239 @@ class Scheduler:
     def tick(self):
         """Mark one scheduler progress step (once per forward dispatch)."""
         self.scheduler_tick += 1
+
+    def _record_bi_evict_out(self, seq: SchedulerSequence) -> bool | None:
+        """Keep confirmed history for stopped turns, plus proposals for live
+        decode."""
+        stopped = seq.status == MessageStatus.STOPPED
+        if (not self.cache_config.enable_batch_invariant
+                or seq.resume_recompute_pending
+                or getattr(seq, '_recompute_compact_on_resume', False)
+                or (stopped and self.cache_config.enable_replayssm
+                    and hasattr(seq, 'restore_bi_evict_draft_tokens'))
+                or seq.num_history_ids <= 0
+                or seq.num_blocks <= 0
+                or len(seq.generated_ids) == 0):
+            return
+        draft_tokens: tuple[int, ...] = ()
+        num_valid_ids = getattr(seq, 'num_valid_ids', None)
+        if not stopped and num_valid_ids is not None:
+            if len(seq.history_cache) > num_valid_ids:
+                draft_tokens = tuple(int(t) for t in seq.history_cache[num_valid_ids:])
+            else:
+                draft_tokens = tuple(getattr(seq, '_bi_saved_draft_tokens', ()))
+        logical_block_size = self.cache_config.block_size * self.cache_config.dcp
+        used_tokens = seq.num_history_ids
+        if not stopped:
+            used_tokens += max(seq.num_token_ids, 1 + len(draft_tokens))
+        used_blocks = (used_tokens + logical_block_size - 1) // logical_block_size
+        phys_blocks = self.block_manager.get_block_table(seq)
+        src_blocks = tuple(int(b) for b in phys_blocks[:min(len(phys_blocks), used_blocks)])
+        if not src_blocks:
+            return
+        src_state = -1
+        src_state_unit_ids: tuple[int, ...] = ()
+        if self.is_ssm and seq.logical_state >= 0:
+            if isinstance(self.state_manager, SSMStateManager):
+                bank = self.state_manager.bank_for(seq)
+                src_state = int(bank.auxiliary_id)
+                src_state_unit_ids = tuple(int(u) for u in bank.unit_ids)
+            else:
+                src_state = int(seq.logical_state)
+        size = len(src_blocks) * self.cache_config.bi_snapshot_block_bytes
+        if src_state >= 0:
+            size += self.cache_config.bi_snapshot_state_bytes
+        if self._bi_reserved_bytes + size > self._bi_snapshot_limit:
+            self.bi_snapshot_blocked = True
+            if not self._bi_limit_warned:
+                get_logger('lmdeploy').warning(
+                    'BI snapshot budget full: reserved=%d requested=%d limit=%d bytes per worker. '
+                    'Keeping GPU ownership. End idle sessions or increase LMDEPLOY_BI_SNAPSHOT_MAX_BYTES.',
+                    self._bi_reserved_bytes, size, self._bi_snapshot_limit)
+                self._bi_limit_warned = True
+            return False
+        self._bi_reserved_bytes += size
+        self._pending_bi_evict_out.append(BIEvictOutOp(
+            seq_id=int(seq.seq_id),
+            src_block_ids=src_blocks,
+            src_state_slot=src_state,
+            src_state_unit_ids=src_state_unit_ids,
+        ))
+        cur_valid = int(num_valid_ids) if num_valid_ids is not None else len(seq.history_cache)
+        self._bi_evicted_seqs[int(seq.seq_id)] = _BIEvictRecord(
+            num_history_ids=int(seq.num_history_ids),
+            num_blocks=len(src_blocks),
+            has_state=src_state >= 0,
+            num_valid_ids=cur_valid,
+            stopped=stopped,
+            reserved_bytes=size,
+            num_state_units=len(src_state_unit_ids),
+            draft_tokens=draft_tokens,
+            model_meta=seq.model_meta,
+        )
+
+    def _discard_bi_evicted_seq(self, seq_id: int) -> None:
+        rec = self._bi_evicted_seqs.pop(int(seq_id), None)
+        if rec is not None:
+            self._bi_reserved_bytes -= rec.reserved_bytes
+            self._bi_limit_warned = False
+            # A session may end before the worker receives the capture.
+            self._pending_bi_evict_out = [op for op in self._pending_bi_evict_out if op.seq_id != seq_id]
+            self._pending_bi_evict_discard.append(int(seq_id))
+
+    def has_bi_evicted_seqs(self) -> bool:
+        return bool(self._bi_evicted_seqs)
+
+    def _restore_bi_turn(self, seq: SchedulerSequence) -> None:
+        """Bind the saved history to the new turn's admitted prefill slots."""
+        seq_id = int(seq.seq_id)
+        rec = self._bi_evicted_seqs.pop(seq_id)
+        self._bi_restoring_bytes += rec.reserved_bytes
+        blocks = self.block_manager.get_block_table(seq)[:rec.num_blocks]
+        units = ()
+        if rec.has_state and isinstance(self.state_manager, SSMStateManager):
+            bank = self.state_manager.bank_for(seq)
+            if not self.state_manager.promote_to_decode(bank):
+                raise RuntimeError('Missing reserved BI turn state capacity.')
+            units = tuple(bank.unit_ids[:rec.num_state_units])
+        self._pending_bi_evict_in.append(BIEvictInOp(
+            seq_id, tuple(map(int, blocks)), int(seq.logical_state) if rec.has_state else -1, units))
+
+    def _can_admit_bi(self, seq: SchedulerSequence, prealloc_size: int) -> bool:
+        """Leave room for live decodes to finish when snapshots cannot cover
+        growth."""
+        count = self.num_ready() + self.num_running()
+        if not count:
+            return True
+        cache = self.cache_config
+        remaining = self._bi_snapshot_limit - self._bi_reserved_bytes
+        if remaining >= (cache.num_gpu_blocks * cache.bi_snapshot_block_bytes
+                         + (count + 1) * cache.bi_snapshot_state_bytes):
+            return True
+        block = cache.block_size * cache.dcp
+        free = self.block_manager.get_num_free_gpu_blocks()
+        # Avoid scanning live rows when even full-length requests fit.
+        limit = self.scheduler_config.max_session_len
+        if limit and free >= (count + 1) * ((limit + 2 * prealloc_size + block - 1) // block):
+            return True
+        for row in chain((seq,), self.seq_manager.get_sequences(MessageStatus.RUNNING).values(),
+                         self.seq_manager.get_sequences(MessageStatus.READY).values()):
+            left = max(0, row.sampling_param.max_new_tokens - row.num_new_tokens)
+            peak = row.num_valid_ids + left + 2 * prealloc_size
+            free -= max(0, (peak + block - 1) // block - row.num_blocks)
+            if free < 0:
+                return False
+        return True
+
+    def bi_stalled_request(self):
+        """Only break a closed wait after all possible in-flight releases
+        drain."""
+        if (not self.bi_snapshot_blocked or self.num_running() or self.has_ready()
+                or self.has_remote_loading() or self.last_schedule_had_pending_lookup
+                or self.kv_save_coordinator.has_pending() or self.pd_coordinator.exports
+                or self.migration_waiting or self.has_migration_done()):
+            return None
+        return next((seq for seq in reversed(self.waiting)
+                     if seq.num_blocks and not self.kv_load_coordinator.is_remote_ready(seq)), None)
+
+    def schedule_bi_evict_restore(self, prealloc_size: int = 1) -> SeqList:
+        """Restore BI-evicted mid-decode sequences directly into decode without
+        reprefill."""
+        if not self.cache_config.enable_batch_invariant or not self._bi_evicted_seqs:
+            return []
+        max_batches = self.scheduler_config.max_batches - self.num_ready() - self.num_running()
+        if max_batches <= 0:
+            return []
+        restored: SeqList = []
+        for seq in list(self.waiting):
+            if len(restored) >= max_batches:
+                break
+            seq_id = int(seq.seq_id)
+            rec = self._bi_evicted_seqs.get(seq_id)
+            if rec is None or rec.stopped:
+                continue
+            cur_valid = int(getattr(seq, 'num_valid_ids', len(seq.history_cache)))
+            if rec.num_valid_ids >= 0 and cur_valid != rec.num_valid_ids:
+                # New user turn tokens were appended after eviction: discard the
+                # stale mid-decode snapshot and let normal prefill handle the turn.
+                self._discard_bi_evicted_seq(seq_id)
+                continue
+            if not self._can_admit_bi(seq, prealloc_size):
+                continue
+            need_blocks = max(
+                rec.num_blocks,
+                self.block_manager.num_required_blocks(seq, prealloc_size + len(rec.draft_tokens)),
+            )
+            if self.block_manager.get_num_free_gpu_blocks() < need_blocks:
+                self.block_trie.evict(need_blocks - self.block_manager.get_num_free_gpu_blocks())
+            if self.block_manager.get_num_free_gpu_blocks() < need_blocks:
+                continue
+            if rec.has_state:
+                if not self.block_trie.state_checkpoints.make_runtime_state_available():
+                    continue
+                if isinstance(self.state_manager, SSMStateManager):
+                    if self.state_manager.get_num_free_runtime() == 0:
+                        continue
+                elif self.state_manager.get_num_free() == 0:
+                    continue
+            seq.set_step(rec.num_history_ids)
+            if rec.draft_tokens and hasattr(seq, 'restore_bi_evict_draft_tokens'):
+                seq.restore_bi_evict_draft_tokens(rec.draft_tokens)
+            if rec.model_meta is not None:
+                seq.model_meta = rec.model_meta
+            self.block_manager.allocate(seq, prealloc_size)
+            dst_blocks = tuple(int(b) for b in self.block_manager.get_block_table(seq)[:rec.num_blocks])
+            if len(dst_blocks) < rec.num_blocks:
+                self.block_manager.free(seq)
+                seq.set_step(0)
+                continue
+            dst_state = -1
+            dst_state_unit_ids: tuple[int, ...] = ()
+            if rec.has_state:
+                self.state_manager.allocate(seq)
+                if isinstance(self.state_manager, SSMStateManager):
+                    bank = self.state_manager.bank_for(seq)
+                    if not self.state_manager.promote_to_decode(bank):
+                        self.state_manager.free(seq)
+                        self.block_manager.free(seq)
+                        seq.set_step(0)
+                        continue
+                    dst_state = int(bank.auxiliary_id)
+                    dst_state_unit_ids = tuple(int(u) for u in bank.unit_ids)
+                else:
+                    dst_state = int(seq.logical_state)
+            self._bi_evicted_seqs.pop(seq_id)
+            self._bi_restoring_bytes += rec.reserved_bytes
+            self._pending_bi_evict_in.append(BIEvictInOp(
+                seq_id=seq_id,
+                dst_block_ids=dst_blocks,
+                dst_state_slot=dst_state,
+                dst_state_unit_ids=dst_state_unit_ids,
+            ))
+            seq.state.activate()
+            restored.append(seq)
+        return restored
+
+    def take_bi_evict_ops(self) -> BIEvictStepOps | None:
+        """Drain pending BI eviction snapshot ops for the upcoming worker
+        step."""
+        if not (self._pending_bi_evict_out or self._pending_bi_evict_in or self._pending_bi_evict_discard):
+            return None
+        ops = BIEvictStepOps(
+            evict_out=tuple(self._pending_bi_evict_out),
+            evict_in=tuple(self._pending_bi_evict_in),
+            discard=tuple(self._pending_bi_evict_discard),
+        )
+        # Workers capture before restoring in each packet. Only the next
+        # packet may spend reservations returned by this packet's restores.
+        if self._bi_restoring_bytes:
+            self._bi_reserved_bytes -= self._bi_restoring_bytes
+            self._bi_restoring_bytes = 0
+            self._bi_limit_warned = False
+        self._pending_bi_evict_out.clear()
+        self._pending_bi_evict_in.clear()
+        self._pending_bi_evict_discard.clear()
+        return ops
 
     def shutdown(self) -> None:
         """Release scheduler-side connector resources exactly once.
@@ -424,6 +692,7 @@ class Scheduler:
             allow_long_prefill,
             prefer_long_prefill,
         )
+        self.bi_snapshot_blocked = False
         running = self._prefill_scheduler.schedule(
             waiting=self.waiting,
             stopped=self.hanging,
@@ -492,6 +761,7 @@ class Scheduler:
         connector = self.kv_connector
         for seq in session.sequences.values():
             # A lookup owns no GPU destinations and can be cancelled directly.
+            self._discard_bi_evicted_seq(seq.seq_id)
             if connector is not None:
                 connector.cancel_lookup(seq.seq_id)
             # An active load may still write GPU memory. Defer the state change
@@ -514,6 +784,7 @@ class Scheduler:
         seqs = list(session.sequences.values())
         connector = self.kv_connector
         for seq in seqs:
+            self._discard_bi_evicted_seq(seq.seq_id)
             if connector is not None:
                 connector.cancel_lookup(seq.seq_id)
             # Session removal also frees sequence blocks, so it must be deferred

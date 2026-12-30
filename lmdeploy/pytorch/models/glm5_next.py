@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Sequence
+from copy import copy
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +27,7 @@ from lmdeploy.pytorch.backends.cuda.kpool import (
     kpool_prefill_metadata,
     kpool_prefill_metadata_cuda,
     kpool_prefill_update_cuda,
+    kpool_project_head_gate_cuda,
     kpool_raw_decode_update_cuda,
     kpool_rotate_query_cuda,
     kpool_score_contiguous_cuda,
@@ -94,7 +96,6 @@ from .utils.model import build_embedding, vlm_model
 
 if TYPE_CHECKING:
     from lmdeploy.pytorch.backends.cuda.moe.mega_moe import Sm90MegaMoE
-
 Glm5NextVisionRMSNorm = RMSNorm
 
 
@@ -349,6 +350,7 @@ class Glm5NextVisionModel(nn.Module):
                  device: torch.device | None = None):
         super().__init__()
         self.config = config
+        self.enable_batch_invariant = get_build_model_context().enable_batch_invariant
         self.spatial_merge_size = config.spatial_merge_size
         self.patch_embed = Glm5NextVisionPatchEmbed(config,
                                                     dtype=dtype,
@@ -403,6 +405,27 @@ class Glm5NextVisionModel(nn.Module):
 
     def forward(self, pixel_values: torch.Tensor,
                 grid_thw: torch.Tensor) -> torch.Tensor:
+        if not self.enable_batch_invariant:
+            return self._forward_image(pixel_values, grid_thw)
+        if grid_thw.ndim != 2 or grid_thw.shape[1] != 3 or grid_thw.shape[0] == 0:
+            raise ValueError('BI vision requires a nonempty [images, 3] grid.')
+        grids = grid_thw.tolist()
+        if any(min(grid) <= 0 for grid in grids):
+            raise ValueError('BI vision grid dimensions must be positive.')
+        lengths = [t * h * w for t, h, w in grids]
+        if sum(lengths) != pixel_values.shape[0]:
+            raise ValueError('BI vision grid must cover every input patch.')
+        # Fix the visual GEMM/attention/conv shapes per item, not per packed batch.
+        outputs = []
+        offset = 0
+        for index, length in enumerate(lengths):
+            outputs.append(self._forward_image(
+                pixel_values[offset:offset + length], grid_thw[index:index + 1]))
+            offset += length
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
+
+    def _forward_image(self, pixel_values: torch.Tensor,
+                       grid_thw: torch.Tensor) -> torch.Tensor:
         expected_patches = int(grid_thw.prod(dim=-1).sum().item())
         hidden_states = self.patch_embed(pixel_values)
         if hidden_states.shape[0] != expected_patches:
@@ -815,7 +838,8 @@ class Glm5NextLinearAttention(nn.Module):
         )
         self.fg_b_proj = build_batched_linear(self.f_b_proj, self.g_b_proj)
         self.register_buffer('_beta_fg_weight', None, persistent=False)
-        self._deterministic = get_build_model_context().enable_deterministic
+        build_ctx = get_build_model_context()
+        self._deterministic = build_ctx.enable_deterministic or build_ctx.enable_batch_invariant
         self.qkv_conv1d = Glm5NextQKVConv1d(local_projection_size,
                                             self.conv_kernel_size,
                                             device=device)
@@ -979,6 +1003,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                 config.q_lora_rank, config.rms_norm_eps, dtype, device)
         self.kv_a_layernorm = _build_glm53_latent_norm(
             config.kv_lora_rank, config.rms_norm_eps, dtype, device)
+        self.enable_batch_invariant = get_build_model_context().enable_batch_invariant
         self.index_topk = config.index_topk
         self.index_kpool = config.index_kpool
         try:
@@ -1069,7 +1094,7 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
     def _build_indexer(self, config: Any, layer_idx: int, dtype: torch.dtype,
                        device: torch.device, prefix: str = ''):
         del layer_idx, prefix
-        return KPoolIndexer(
+        indexer = KPoolIndexer(
             hidden_size=config.hidden_size,
             index_n_heads=config.index_n_heads,
             index_head_dim=config.index_head_dim,
@@ -1079,6 +1104,11 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
             dtype=dtype,
             device=device,
         )
+
+        if get_build_model_context().enable_batch_invariant:
+            indexer.weights_proj.lora_unsupported_reason = (
+                'GLM KPool weights_proj LoRA is not supported with enable_batch_invariant.')
+        return indexer
 
     def _qkv_proj_unabsorbed(self, hidden_states: torch.Tensor,
                              num_heads: int):
@@ -1166,7 +1196,9 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
             attn_metadata.q_seqlens, attn_metadata.kv_seqlens,
             indexer_k_cache, attn_metadata.block_offsets,
             self.indexer.index_kpool_compress_ape, self.index_kpool,
-            self.indexer.scale_fmt is not None)
+            self.indexer.scale_fmt is not None,
+            recompute_lengths=(get_step_ctx_manager().current_context().ssm_recompute_lengths
+                               if self.enable_batch_invariant else None))
         return indexer_k_cache
 
     def _select_kpool_indices(
@@ -1222,7 +1254,11 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
             else:
                 query = rotate(query)
                 query_fp8, query_scale = self.indexer.quantize_fp8(query)
-            head_gate = self.indexer.project_head_gate(hidden_states)[0]
+            if self.enable_batch_invariant and hidden_states.is_cuda:
+                head_gate = kpool_project_head_gate_cuda(hidden_states, self.indexer.weights_proj.weight)[0]
+                head_gate = head_gate * self.indexer.n_heads**-0.5
+            else:
+                head_gate = self.indexer.project_head_gate(hidden_states)[0]
             query_weight = (head_gate * query_scale.squeeze(-1)
                             * self.indexer.softmax_scale)
             if attn_metadata.is_decoding:
@@ -1298,7 +1334,9 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
                 query_fp8, query_weight, indexer_k_cache,
                 attn_metadata.q_seqlens, attn_metadata.kv_seqlens,
                 attn_metadata.block_offsets, attn_metadata.kv_flatten_size,
-                self.index_kpool, self.index_topk, return_groups=return_groups, metadata=kpool_metadata)
+                self.index_kpool, self.index_topk, return_groups=return_groups, metadata=kpool_metadata,
+                recompute_lengths=(get_step_ctx_manager().current_context().ssm_recompute_lengths
+                                   if self.enable_batch_invariant else None))
         q_seqlens = attn_metadata.q_seqlens.tolist()
         kv_seqlens = attn_metadata.kv_seqlens.tolist()
         logical_parts = []
@@ -1477,7 +1515,8 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
         nope_size = self.kv_lora_rank
         kpool_tail_state = None if tail_k is None else (tail_k, tail_score)
         if not attn_metadata.is_decoding:
-            use_sparse = (envs.mla_disable_dense_prefill
+            # Other requests must not select a different contraction order for this token.
+            use_sparse = (self.enable_batch_invariant or envs.mla_disable_dense_prefill
                           or int(attn_metadata.max_kv_seqlen) > self.index_topk)
             logical_indices = self._kpool_indices(
                 hidden_states,
@@ -1704,6 +1743,7 @@ class Glm5NextModel(nn.Module):
                  dtype: torch.dtype | None = None,
                  device: torch.device | None = None):
         super().__init__()
+        self.enable_batch_invariant = get_build_model_context().enable_batch_invariant
         self.config = config
         spec_ctx = get_build_model_context().spec_model_ctx
         self.aux_hidden_state_layers = frozenset(spec_ctx.target_aux_hidden_state_layers)
@@ -1764,8 +1804,9 @@ class Glm5NextModel(nn.Module):
 
             kpool_metadata = build_pool_key_metadata(
                 attn_metadata, hidden_states.size(1), self.config.index_kpool, self.config.index_topk)
-        elif hidden_states.device.type == 'cuda' and (attn_metadata.is_decoding
-                                                     or attn_metadata.max_kv_seqlen > self.config.index_topk):
+        elif hidden_states.is_cuda and (self.enable_batch_invariant
+                                      or attn_metadata.is_decoding
+                                      or attn_metadata.max_kv_seqlen > self.config.index_topk):
             first_full_layer = next(layer for layer in self.layers if not layer.is_linear_attention)
             page_size = first_full_layer.self_attn.indexer.get_block_cache().size(1)
             if attn_metadata.is_decoding:
@@ -1778,6 +1819,14 @@ class Glm5NextModel(nn.Module):
                     attn_metadata.q_seqlens, attn_metadata.kv_seqlens,
                     attn_metadata.block_offsets, hidden_states.size(1),
                     self.config.index_kpool, page_size=page_size)
+                if (self.enable_batch_invariant and attn_metadata.max_kv_seqlen <= self.config.index_topk
+                        and torch.cuda.get_device_capability(hidden_states.device)[0] == 9):
+                    # In the all-visible target prefill the KPool selector emits
+                    # [0, ..., seq_len-1, -1, ...]. Keep indices and causal order;
+                    # FlashMLA need not reduce the suffix of wholly invalid tiles.
+                    # Do not annotate shared metadata used by the draft model.
+                    attn_metadata = copy(attn_metadata)
+                    attn_metadata.sparse_valid_lengths = kpool_metadata.seq_lens
         hc_state = None
         num_tokens = hidden_states.size(0) * hidden_states.size(1)
         is_cuda = hidden_states.device.type == 'cuda'
@@ -1825,6 +1874,9 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
                  dtype: torch.dtype | None = None,
                  device: torch.device | None = None):
         nn.Module.__init__(self)
+        build_ctx = get_build_model_context()
+        if build_ctx.enable_batch_invariant and dtype != torch.bfloat16:
+            raise ValueError('GLM-5.3 enable_batch_invariant currently requires BF16 activations.')
         self.routed_experts_shape = (config.text_config.num_hidden_layers, config.text_config.num_experts_per_tok)
         self.enable_return_routed_experts = get_build_model_context().enable_return_routed_experts
         self.mm_config = config

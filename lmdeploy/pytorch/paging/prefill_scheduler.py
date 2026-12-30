@@ -494,11 +494,28 @@ class _PrefillAdmissionAttempt:
 
     def run(self):
         """Apply policy, acquire resources, and commit one admission."""
-        if self.seq.replayssm_recompute_pending:
-            # Accepted MTP inputs may extend beyond the retained stopped history,
-            # including a folded checkpoint. Drop the entire private cache tuple.
+        prefill = self.prefill_scheduler
+        snapshot = prefill._bi_evicted_seqs.get(int(self.seq.seq_id))
+        if snapshot is not None:
+            # The saved prefix is private. Never replace it with a trie or Store match.
+            self.seq.set_step(snapshot.num_history_ids)
+            self.seq.model_meta = snapshot.model_meta
+            refresh_store_checkpoint_split(self.seq, self.load_coordinator.connector)
+            rejection = self._apply_prefill_admission_gates()
+            if rejection is not None:
+                self.seq.set_step(0)
+                return rejection
+            if not self._prepare_and_make_capacity():
+                self.seq.set_step(0)
+                return _PrefillAdmissionResult.stop()
+            result = self._allocate_and_commit()
+            prefill._restore_bi_turn(self.seq)
+            return result
+        if self.seq.resume_recompute_pending:
+            # A cancelled BI row or ReplaySSM MTP lookahead may have advanced
+            # device state past confirmed history. Drop the private cache tuple.
             self.seq.state.release_paging_resources()
-            self.seq.replayssm_recompute_pending = False
+            self.seq.resume_recompute_pending = False
         if self.load_coordinator.lookup_enabled and not self._load_ready and not self.seq.pd_metadata_only:
             if self.load_coordinator.is_lookup_pending(self.seq):
                 self.prefill_scheduler.last_schedule_had_pending_lookup = True
@@ -678,7 +695,7 @@ class _PrefillAdmissionAttempt:
     def _try_match_prefix_for_prefill_gate(self) -> bool:
         """Tentatively match once so a request can be rechecked by a gate."""
         prefill = self.prefill_scheduler
-        if self._load_ready:
+        if self._load_ready or int(self.seq.seq_id) in prefill._bi_evicted_seqs:
             return False
         if not prefill.block_trie.enabled:
             return False
@@ -853,6 +870,9 @@ class _PrefillScheduler:
         state_manager: StateManager,
         eviction_helper: 'RecomputeEvictionHelper',
         load_coordinator: KVLoadCoordinator,
+        bi_evicted_seqs: dict | None = None,
+        restore_bi_turn=None,
+        can_admit_bi=None,
     ) -> None:
         self.scheduler_config = scheduler_config
         self.cache_config = cache_config
@@ -862,6 +882,9 @@ class _PrefillScheduler:
         self.state_manager = state_manager
         self.eviction_helper = eviction_helper
         self.load_coordinator = load_coordinator
+        self._restore_bi_turn = restore_bi_turn
+        self._can_admit_bi = can_admit_bi
+        self._bi_evicted_seqs = bi_evicted_seqs if bi_evicted_seqs is not None else {}
         self.last_schedule_had_pending_lookup = False
         # Admission owns the transition; EngineLoop drains notifications once,
         # including when this turn has no runnable model inputs.
@@ -994,8 +1017,17 @@ class _PrefillScheduler:
         skipped_waiting: SeqList = []
         while waiting and len(running) < max_batches:
             seq = waiting.pop(0)
+            snapshot = self._bi_evicted_seqs.get(int(seq.seq_id))
+            if snapshot is not None and not snapshot.stopped:
+                # BI-evicted mid-decode sequences resume via snapshot restore,
+                # never through prefill recompute.
+                skipped_waiting.append(seq)
+                continue
             # The worker selects one output path for the entire forward.
             if running and (seq.logprob_start_pos >= 0) != (running[0].logprob_start_pos >= 0):
+                skipped_waiting.append(seq)
+                continue
+            if self._can_admit_bi is not None and not self._can_admit_bi(seq, prealloc_size):
                 skipped_waiting.append(seq)
                 continue
             evictable_waiting = skipped_waiting + waiting
