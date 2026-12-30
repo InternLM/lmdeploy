@@ -49,17 +49,6 @@ def rate(name, role=ALL, extra='', by=''):
     return aggregate(f'rate({selector(name, role, extra)}[$window])', by)
 
 
-def observed_delta(name, role, extra='', by=''):
-    """Pool observed counter changes without extrapolating across window edges.
-
-    When only hits start at zero, rate() extrapolates them less than queries. For a monotonic series the range equals
-    the last sample minus the first. Fall back to reset-aware increase() only for counters that restarted.
-    """
-    samples = selector(name, role, extra) + '[$window]'
-    change = f'max_over_time({samples}) - min_over_time({samples})'
-    return aggregate(f'(({change}) unless resets({samples}) > 0) or increase({samples})', by)
-
-
 def ratio(numerator, denominator):
     """Leave gaps where the denominator is zero or missing."""
     return f'({numerator}) / (({denominator}) > 0)'
@@ -71,19 +60,46 @@ def delta(samples):
     return f'(max_over_time({samples}) - min_over_time({samples}))'
 
 
-def complete_group(samples):
+def restarts(role):
+    """Detect a process change even when new counter totals exceed the old
+    values."""
+    return 'changes(process_start_time_seconds{' + SCOPE + f',pd_role=~"{role}"}}[$window])'
+
+
+def counter_ratio(numerator, denominator, role, by='', *, buckets=None):
+    """Include both sides of a worker's ratio or neither."""
+    left = selector(numerator, role) + '[$window]'
+    right = selector(denominator, role) + '[$window]'
+    # Match all labels, including speculative position when present. An
+    # unmatched series, a single scrape or a reset invalidates the pair.
+    valid = (f'(resets({left}) + resets({right}) == 0) and '
+             f'((count_over_time({left}) >= 2) == count_over_time({right}))')
+    if buckets:
+        valid += f' unless on ({GROUP_KEYS}) (resets({selector(buckets, role)}[$window]) > 0)'
+    valid += f' unless on ({TARGET}) ({restarts(role)} > 0)'
+
+    def pooled(samples):
+        return aggregate(f'{delta(samples)} and ({valid})', by)
+
+    return ratio(pooled(left), pooled(right))
+
+
+def complete_group(samples, role):
     """Require at least two scrapes and equal coverage across a worker's
     series."""
     counts = f'count_over_time({samples})'
     low = aggregate(counts, GROUP_KEYS, 'min')
     high = aggregate(counts, GROUP_KEYS, 'max')
-    return f'(({low} >= 2) == {high}) unless on ({GROUP_KEYS}) (resets({samples}) > 0)'
+    return (f'(({low} >= 2) == {high}) unless on ({GROUP_KEYS}) (resets({samples}) > 0) '
+            f'unless on ({TARGET}) ({restarts(role)} > 0)')
 
 
 def bucket_counts(name, role):
     """Accumulate measured bucket changes on compatible workers."""
     samples = selector(name + '_bucket', role) + '[$window]'
-    valid = complete_group(samples)
+    valid = complete_group(samples, role)
+    for suffix in ('_sum', '_count'):
+        valid += f' unless on ({GROUP_KEYS}) (resets({selector(name + suffix, role)}[$window]) > 0)'
     if name == 'request_queue_time_seconds':
         # Legacy workers have no buckets below 300 ms. An upgrade midway
         # through a window is excluded by the equal-coverage check above.
@@ -97,9 +113,9 @@ def quantile(name, role, p):
     return f'histogram_quantile({p / 100}, {bucket_counts(name, role)})'
 
 
-def mean(name, role, extra=''):
+def mean(name, role):
     """Compute the histogram mean across workers weighted by sample count."""
-    return ratio(observed_delta(name + '_sum', role, extra), observed_delta(name + '_count', role, extra))
+    return counter_ratio(name + '_sum', name + '_count', role, buckets=name + '_bucket')
 
 
 def healthy(expr, role):
@@ -396,8 +412,7 @@ def latency(d):
               desc='First to last generated token on the output worker. Older workers include terminal delivery.')
     d.latency(17, 'API Handle Wait', 'api_handle_wait_seconds', INPUT,
               desc='Time spent acquiring an API handle before engine dispatch. PD receives use separate handles.')
-    weighted = ratio(observed_delta('request_tpot_decode_seconds_total', OUTPUT),
-                     observed_delta('request_tpot_tokens_total', OUTPUT))
+    weighted = counter_ratio('request_tpot_decode_seconds_total', 'request_tpot_tokens_total', OUTPUT)
     d.panel(18, 'Mean TPOT by Weighting', [('Per request', mean(TPOT, OUTPUT)), ('Per token', weighted)], 's',
             desc='The token mean weights each request by the number of tokens after its first. '
             'Long generations contribute more to this mean.')
@@ -440,19 +455,26 @@ def cache(d):
     d.panel(21, 'KV Cache Usage', [(ROLE, kv_usage())], PERCENT,
             desc='Total used divided by total capacity across healthy workers in each role. '
             'If any worker lacks valid block counts, the entire role uses mean worker utilization.')
-    overall = ratio(observed_delta('request_cached_tokens_sum', INPUT),
-                    observed_delta('request_prompt_tokens_sum', INPUT))
+    legacy = counter_ratio('request_cached_tokens_sum', 'request_prompt_tokens_sum', INPUT)
+    lookup = counter_ratio('external_prefix_cache_hits_total', 'external_prefix_cache_queries_total', INPUT)
+    sources = 'prompt_tokens_by_source_total'
+    samples = selector(sources, INPUT) + '[$window]'
+    valid = complete_group(samples, INPUT)
+    families = aggregate(f'count_over_time({samples})', GROUP_KEYS, 'count')
+    valid = f'({valid}) and ({families} == 3)'
 
-    def lookup(role):
-        return ratio(observed_delta('external_prefix_cache_hits_total', role),
-                     observed_delta('external_prefix_cache_queries_total', role))
+    def tokens(source=''):
+        subset = selector(sources, INPUT, source) + '[$window]'
+        return aggregate(f'{delta(subset)} and on ({GROUP_KEYS}) ({valid})')
 
-    local = ratio(observed_delta('prompt_tokens_by_source_total', INPUT, 'source="local"'),
-                  observed_delta('prompt_tokens_by_source_total', INPUT))
+    prompt = tokens()
+    overall = ratio(tokens('source=~"local|external"'), prompt) + ' or ' + legacy
+    local = ratio(tokens('source="local"'), prompt)
     d.panel(22, 'Prefix Cache Hit Rate · Input',
-            [('Overall', overall), ('Local', local), ('External lookup', lookup(INPUT))], PERCENT,
-            desc='Overall and local reuse divide by prompt tokens. External lookup divides additional matches by '
-            'tokens queried after local reuse. These percentages are not additive.')
+            [('Overall', overall), ('Local', local), ('External lookup', lookup)], PERCENT,
+            desc='Overall and Local use the same attributed input tokens. Overall includes external reuse. '
+            'When no attributed tokens are available, Overall falls back to cached over prompt tokens. '
+            'External lookup divides additional matches by tokens queried after local reuse.')
     d.panel(25, 'External KV Tokens · Decode',
             [('Queried', rate('external_prefix_cache_queries_total', 'decode')),
              ('Matched', rate('external_prefix_cache_hits_total', 'decode'))], TOKENS,
@@ -503,16 +525,16 @@ def profile(d):
         d.latency(41 + i, title + ' Tokens per Request', name, role, unit='short',
                   desc='Token count distribution for completed requests over the rolling window.')
         d.heatmap(43 + i, title + ' Length Distribution', name, role, unit='short')
-    accepted = observed_delta('spec_decode_num_accepted_tokens_total', OUTPUT)
-    proposed = observed_delta('spec_decode_num_draft_tokens_total', OUTPUT)
-    d.panel(45, 'MTP Acceptance Rate', [('Overall', ratio(accepted, proposed))],
+    accepted = 'spec_decode_num_accepted_tokens_total'
+    acceptance = counter_ratio(accepted, 'spec_decode_num_draft_tokens_total', OUTPUT)
+    d.panel(45, 'MTP Acceptance Rate', [('Overall', acceptance)],
             PERCENT, desc='Accepted draft tokens divided by all proposed draft tokens.')
-    length = ratio(accepted, observed_delta('spec_decode_num_drafts_total', OUTPUT))
+    length = counter_ratio(accepted, 'spec_decode_num_drafts_total', OUTPUT)
     d.panel(46, 'MTP Acceptance Length', [('Tokens per round', '1 + ' + length)], 'short',
             desc='Average accepted tokens per speculative decoding round, including one bonus token.')
-    by_pos = observed_delta('spec_decode_num_accepted_tokens_per_pos_total', OUTPUT, by='position')
-    verified = observed_delta('spec_decode_num_draft_tokens_per_pos_total', OUTPUT, by='position')
-    d.panel(47, 'MTP Acceptance by Position', [('Position {{position}}', ratio(by_pos, verified))], PERCENT,
+    by_pos = counter_ratio('spec_decode_num_accepted_tokens_per_pos_total',
+                           'spec_decode_num_draft_tokens_per_pos_total', OUTPUT, by='position')
+    d.panel(47, 'MTP Acceptance by Position', [('Position {{position}}', by_pos)], PERCENT,
             desc='Each position uses its own verified draft count. Unverified positions have no samples.')
     d.latency(48, 'Inter-Token Latency (ITL)', 'iter_token_latency', OUTPUT,
               desc='Time between successive nonempty outputs seen by the API. '
@@ -525,9 +547,11 @@ def health(d):
     up = 'up{' + SCOPE + f',pd_role=~"{ALL}"}}'
     d.panel(51, 'Scrape Targets', [('Up · ' + ROLE, aggregate(up, 'pd_role')),
                                    ('Total · ' + ROLE, aggregate(up, 'pd_role', 'count')),
-                                  ('Serving · ' + ROLE, aggregate(selector('serving'), 'pd_role'))],
+                                   ('Serving · ' + ROLE, aggregate(selector('serving'), 'pd_role')),
+                                   ('Restarted · ' + ROLE, aggregate(restarts(ALL) + ' > bool 0', 'pd_role'))],
             desc='Reachable and configured scrape targets in the deployment. '
-            'Serving counts workers accepting requests for the model.')
+            'Serving counts workers accepting requests for the model. Restarted counts targets whose process '
+            'start changed in the window. Their distributions and token ratios are omitted for this window.')
     age = 'time() - (' + selector('scheduler_last_update_timestamp_seconds') + ' > 0)'
     progress = 'time() - (' + selector('scheduler_last_progress_timestamp_seconds') + ' > 0)'
     d.panel(52, 'Scheduler Freshness', [('Poll · ' + ROLE, aggregate(age, 'pd_role', 'max')),

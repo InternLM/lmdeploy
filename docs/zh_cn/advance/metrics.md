@@ -223,8 +223,11 @@ scrape_configs:
 - `Request Queue Time` 的均值同时覆盖新旧实例。分位数仅合并窗口内持续提供从 1 毫秒起分桶的实例，滚动升级期间覆盖范围可能更小。
 - `External KV Tokens · Decode` 分别展示外部查询与命中速率。PD 接收的准入与完成可能落在不同窗口，
   计数也可能包含 Store 流量，因此两者相除无法得到 PD 接收成功率。
-- 均值和 token 比例使用窗口内观测到的计数增量。发生计数器重置时，该窗口使用 `increase()`。
-  每秒速率由 Prometheus 外推，冷启动或漏抓时直接将两个速率相除可能得到不同的结果。
+- 均值、分位数、热力图和 Token 比例使用采样间的实测增量。同一实例参与计算的计数器至少要有两个采样且采样数一致。
+  一侧重置时，分子和分母同时排除该实例。`Scrape Targets` 展示检测到重启的实例数。重启点移出窗口后，实例恢复参与计算。
+  每秒速率仍由 Prometheus 外推。
+- `Prefix Cache Hit Rate · Input` 的 Overall 和 Local 使用同一批已归因输入。没有可用来源时，仅 Overall 回退到缓存
+  Token 数除以输入 Token 数。External lookup 始终以本地命中后额外查询的 Token 数为分母。
 - 修改 `lmdeploy/monitoring/grafana/generate_dashboard.py` 后，用 Python 执行该脚本重新生成看板 JSON。
 
 ## 故障排除

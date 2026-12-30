@@ -246,9 +246,13 @@ scrape_configs:
   fine buckets starting at 1 ms throughout the window. They can cover fewer workers during a rolling upgrade.
 - **External KV Tokens · Decode** separates queries and matches. PD admission and completion can occur in
   different windows. These counters may also include Store traffic. Their ratio cannot measure PD success.
-- Means and token ratios use observed increments within the window. Counters that restart use
-  `increase()` for that window. Per-second rates use Prometheus extrapolation, so dividing two displayed
-  rates can give a different result on a cold start or after a missed scrape.
+- Means, percentiles, heatmaps and token ratios use observed changes between scrapes. A worker needs at
+  least two samples with matching coverage across the counters used in a calculation. A reset on either
+  side excludes the worker from both sides of that ratio. **Scrape Targets** shows detected process restarts.
+  Affected workers rejoin when the restart leaves the window. Per-second rates use Prometheus extrapolation.
+- **Prefix Cache Hit Rate · Input** uses the same attributed prompts for Overall and Local. If there are
+  no attributed tokens, only Overall falls back to cached tokens divided by prompt tokens. External lookup
+  always uses the additional tokens queried after local reuse.
 - Edit `lmdeploy/monitoring/grafana/generate_dashboard.py` and run it with Python to regenerate the provisioned JSON.
 
 ## Troubleshooting

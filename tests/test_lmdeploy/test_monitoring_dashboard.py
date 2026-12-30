@@ -30,7 +30,7 @@ def panel_expr(pid, index=0):
 
 def series(name, values, *, role='hybrid', worker=0, **labels):
     tags = dict(pd_group='split', pd_role=role, instance=f'host:{worker}', job='worker')
-    if name != 'up':
+    if name not in ('up', 'process_start_time_seconds'):
         name = 'lmdeploy:' + name
         tags.update(model_name='model', engine='0')
     tags.update(labels)
@@ -126,6 +126,21 @@ def test_queue_percentiles_exclude_incompatible_buckets(tmp_path, fine):
             end = 200 if float(le) >= .005 else 100
             inputs.append(series('request_queue_time_seconds_bucket', f'{start} {end}x6', worker=1, le=le))
     replay(tmp_path, inputs, [(panel_expr(14), .005), (panel_expr(14, 4), .00497 if fine == 'new' else None)])
+
+
+@pytest.mark.skipif(not PROMTOOL, reason='promtool is optional')
+@pytest.mark.parametrize('restart', ['process', 'bucket', 'sum'])
+def test_distribution_and_mean_skip_restarted_workers(tmp_path, restart):
+    inputs = [
+        series('process_start_time_seconds', '1x5 30x6' if restart == 'process' else '1x12'),
+        series('request_generation_tokens_sum', '500x5 100x6' if restart == 'sum' else '0x5 100x6'),
+        series('request_generation_tokens_count', '100x5 110x6'),
+        series('request_generation_tokens_bucket', '50x5 0x6' if restart == 'bucket' else '0x12', le='5'),
+        series('request_generation_tokens_bucket', '100x5 110x6', le='10'),
+        series('request_generation_tokens_bucket', '100x5 110x6', le='+Inf'),
+    ]
+    replay(tmp_path, inputs, [(panel_expr(42), None), (panel_expr(42, 4), None), (panel_expr(44), None),
+                              (f'sum({panel_expr(51, 3)})', int(restart == 'process'))])
 
 
 def test_provisioned_dashboard():
@@ -238,18 +253,44 @@ def test_promql_replay(tmp_path, size):
 
 
 @pytest.mark.skipif(not PROMTOOL, reason='promtool is optional')
-def test_conditional_hit_rate_after_cold_start_and_reset(tmp_path):
-    labels = '{pd_group="split",pd_role="prefill",instance="host:0",model_name="model"}'
-    expr = render(PANELS[22]['targets'][2]['expr'])
-    cases = []
-    # A cold numerator and a warm denominator have different rate() extrapolation factors.
-    # After a restart, both counters must include the work performed before the reset.
-    for queries, hits, expected in [('1000 1100 1200 1300 1400', '0 50 100 150 200', .5),
-                                    ('1000 1100 1200 100 200', '400 450 500 50 100', .5)]:
-        inputs = [dict(series='lmdeploy:external_prefix_cache_queries_total' + labels, values=queries),
-                  dict(series='lmdeploy:external_prefix_cache_hits_total' + labels, values=hits)]
-        check = dict(expr=expr, eval_time='4m30s', exp_samples=[dict(labels='{}', value=expected)])
-        cases.append(dict(interval='1m', input_series=inputs, promql_expr_test=[check]))
-    path = tmp_path / 'cache.yml'
-    path.write_text(yaml.safe_dump(dict(tests=cases)))
-    subprocess.run([PROMTOOL, 'test', 'rules', path], check=True)
+@pytest.mark.parametrize('queries, hits, expected', [
+    ('1024x8 1280x3', '0x8 128x3', .5),
+    ('1024x5 0x2 256x3', '0x8 128x3', None),
+    ('1024x5 0x2 256x3', '512x5 0x2 128x3', None),
+    ('1024x8 1280x3', '_ _ _ _ _ _ _ _ _ _ _ _ 128', None),
+    ('1024x8 1280x3', '_ _ _ _ _ _ 0x2 128x3', None),
+    ('1024x12', '512x12', None),
+])
+def test_conditional_hit_rate_after_cold_start_and_reset(tmp_path, queries, hits, expected):
+    inputs = [series('external_prefix_cache_queries_total', queries), series('external_prefix_cache_hits_total', hits)]
+    replay(tmp_path, inputs, [(panel_expr(22, 2), expected)])
+
+
+@pytest.mark.skipif(not PROMTOOL, reason='promtool is optional')
+def test_reset_excludes_only_the_affected_worker(tmp_path):
+    inputs = [
+        series('external_prefix_cache_queries_total', '1024x5 0x2 256x3'),
+        series('external_prefix_cache_hits_total', '0x8 128x3'),
+        series('external_prefix_cache_queries_total', '0x5 100x6', worker=1),
+        series('external_prefix_cache_hits_total', '0x5 20x6', worker=1),
+        series('spec_decode_num_accepted_tokens_per_pos_total', '0x8 90x3', position='0'),
+        series('spec_decode_num_draft_tokens_per_pos_total', '1000x5 0x2 100x3', position='0'),
+        series('spec_decode_num_accepted_tokens_per_pos_total', '0x8 50x3', position='1'),
+        series('spec_decode_num_draft_tokens_per_pos_total', '0x8 100x3', position='1'),
+    ]
+    replay(tmp_path, inputs, [(panel_expr(22, 2), .2), (panel_expr(47), {'{position="1"}': .5})])
+
+
+@pytest.mark.skipif(not PROMTOOL, reason='promtool is optional')
+@pytest.mark.parametrize('sources, overall, local', [
+    ([], .4, None),
+    ([80, 0], .4, None),
+    ([80, 0, 20], .8, .8),
+    ([60, 20, 20], .8, .6),
+])
+def test_prefix_curves_share_the_same_attributed_prompts(tmp_path, sources, overall, local):
+    inputs = [series('request_prompt_tokens_sum', '0x5 100x6', worker=i) for i in (0, 1)]
+    inputs += [series('request_cached_tokens_sum', '0x5 80x6'), series('request_cached_tokens_sum', '0x12', worker=1)]
+    for source, value in zip(('local', 'external', 'uncached'), sources, strict=False):
+        inputs.append(series('prompt_tokens_by_source_total', f'0x5 {value}x6', source=source))
+    replay(tmp_path, inputs, [(panel_expr(22), overall), (panel_expr(22, 1), local)])
