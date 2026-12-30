@@ -692,6 +692,9 @@ class Scheduler:
     def preempt_seqs(self, seqs: Iterable[SchedulerSequence]) -> None:
         """Return invalid decode sequences to their evictable queue states."""
         for seq in seqs:
+            # Prefetch cleanup also visits finished rows and rows that were
+            # already evicted by schedule_running in the same turn.
+            active = seq.status in (MessageStatus.READY, MessageStatus.RUNNING)
             if seq.prefill_trace is not None:
                 seq.prefill_trace.preempt()
             if seq.status == MessageStatus.RUNNING:
@@ -702,7 +705,8 @@ class Scheduler:
                 seq.prefix_cache.suppress_match_stats = True
             self.kv_load_coordinator.release_tracking(seq)
             seq.state.evict()
-            self._num_preemptions += 1
+            if active and seq.status == MessageStatus.WAITING:
+                self._num_preemptions += 1
 
     @contextmanager
     def seqs_migration_activation(self, running: SeqList):

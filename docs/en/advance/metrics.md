@@ -13,8 +13,9 @@ instead, including blocks retained for prefix reuse.
 - `lmdeploy:kv_cache_blocks` reports logical GPU block counts. `kind="capacity"` is the total and
   `kind="allocated"` includes blocks retained for reuse. `kind="used"` follows the same configuration as
   `gpu_cache_usage_perc`. Divide the sum of used blocks by the sum of capacity for workers of different sizes.
-- `lmdeploy:preemptions_total` counts sequences returned to the queue by the scheduler. Repeated preemptions
-  count separately. `lmdeploy:evicted_blocks_total` counts prefix cache blocks evicted.
+- `lmdeploy:preemptions_total` counts ready or running sequences returned to the waiting queue.
+  Repeated preemptions count separately. Cleanup of finished or already waiting sequences does not
+  increment it. `lmdeploy:evicted_blocks_total` counts prefix cache blocks evicted.
 - `lmdeploy:oldest_waiting_seconds` measures the current stay of the oldest ordinary waiting sequence. It
   resets on requeue and excludes separate PD, media and remote load queues.
 - `lmdeploy:scheduler_last_progress_timestamp_seconds` changes when a metrics poll observes a new scheduler

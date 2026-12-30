@@ -11,7 +11,8 @@ LMDeploy 通过 Prometheus 暴露监控指标，并通过 Grafana 提供可视�
 
 - `lmdeploy:kv_cache_blocks` 展示逻辑 GPU 块数。`kind="capacity"` 表示总量，`kind="allocated"` 包含为复用保留的块，
   `kind="used"` 与 `gpu_cache_usage_perc` 的配置一致。不同容量的实例汇总时，用已使用块总和除以容量总和。
-- `lmdeploy:preemptions_total` 统计调度抢占后重新排队的序列次数，同一序列多次抢占分别计数。
+- `lmdeploy:preemptions_total` 统计就绪或运行中的序列被抢占后退回等待队列的次数。同一序列多次抢占分别计数。
+  清理已结束或已在等待队列中的序列不计入该指标。
   `lmdeploy:evicted_blocks_total` 统计淘汰的前缀缓存块数。
 - `lmdeploy:oldest_waiting_seconds` 统计普通等待队列中最早入队序列本次等待的时间。重新排队重新计时，
   独立的 PD、媒体和远程加载队列不计入该指标。

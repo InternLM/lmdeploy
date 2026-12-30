@@ -127,6 +127,27 @@ class TestScheduler:
         clock.monotonic = lambda: 13.
         assert scheduler.schedule_metrics.pressure.oldest_waiting_seconds == 1
         assert scheduler.schedule_metrics.pressure.preemptions == 1
+        scheduler.preempt_seqs([seq])  # The same rejection can reach prefetch cleanup.
+        assert scheduler.schedule_metrics.pressure.preemptions == 1
+
+    def test_finished_decode_cleanup_is_not_preemption(self, scheduler):
+        seq = scheduler.add_session(0).add_sequence([1, 2, 3])
+        scheduler.schedule(is_prefill=True)
+        seq.state.activate()
+        seq.state.finish()
+        assert seq.status == MessageStatus.STOPPED
+        scheduler.preempt_seqs([seq])
+        assert scheduler.schedule_metrics.pressure.preemptions == 0
+
+    def test_failed_decode_growth_counts_one_preemption(self, scheduler, monkeypatch):
+        seq = scheduler.add_session(0).add_sequence([1, 2, 3])
+        scheduler.schedule(is_prefill=True)
+        seq.state.activate()
+        monkeypatch.setattr(scheduler.block_manager, 'num_required_blocks', lambda *args: 1)
+        monkeypatch.setattr(scheduler.eviction_helper, 'try_make_capacity_for', lambda *args: False)
+        assert scheduler.schedule_running([seq]) == [False]
+        assert seq.status == MessageStatus.WAITING
+        scheduler.preempt_seqs([seq])
         assert scheduler.schedule_metrics.pressure.preemptions == 1
 
     def test_schedule_metrics_without_gpu_blocks(self, cache_config, scheduler_config, seq_meta):
