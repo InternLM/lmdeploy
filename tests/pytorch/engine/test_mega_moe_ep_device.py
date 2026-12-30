@@ -32,10 +32,6 @@ def test_mega_moe_ep_device(monkeypatch, device_type, moe_backend, dp, ep, devic
     monkeypatch.setattr(base_worker, 'get_backend', lambda _: backend)
     monkeypatch.setattr(base_worker, 'init_process_group', Mock())
     monkeypatch.setattr(dist, 'is_initialized', lambda: True)
-    monkeypatch.setattr(
-        dist, 'all_gather_object',
-        lambda out, obj, **_: out.__setitem__(slice(None), [obj] * len(out)),
-    )
     new_group = Mock(side_effect=lambda **kwargs: kwargs)
     monkeypatch.setattr(dist, 'new_group', new_group)
 
