@@ -55,6 +55,8 @@ def test_dflash2_pd_roles(monkeypatch, tmp_path, dp, tp, adaptive, pcg):
         cache = ConfigBuilder.build_cache_config(engine)
         result = ConfigBuilder.build_specdecode_config('target', spec, engine, cache, dist)
         assert result.enable_adaptive_verification == adaptive and result.cache_config.role == role
+        strategy = ARSpecStrategyFactory(SimpleNamespace(bos_token_id=0), result).build_sequence_strategy()
+        assert strategy.recompute_blocks == (0 if role == EngineRole.Prefill else 1)
         assert result.dist_config == dist and dist.attn_tp == dist.mlp_tp == tp
         assert cache.dflash2_piecewise == (pcg is not None) and not result.cache_config.dflash2_piecewise
         assert dist.world_size == dp * tp and dist.dp_rank == dp - 1 and dist.moe_tp == 1
@@ -272,3 +274,53 @@ def test_invalid_pd_proposal(ids, probs, features):
     proposal = PDProposal(candidate_ids=[ids], candidate_probs=[probs], features=features)
     with pytest.raises(ValueError, match='Invalid PD'):
         proposal.validate_for([1], 2, 16, True)
+
+
+@pytest.mark.parametrize('peer_ready', [False, True])
+def test_dflash2_pd_intermediate_chunk_obeys_global_plan(monkeypatch, peer_ready):
+    import asyncio
+    from contextlib import nullcontext
+    from unittest.mock import AsyncMock, Mock
+
+    from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
+    from lmdeploy.pytorch.engine.model_agent import agent as module
+    from lmdeploy.pytorch.spec_decode.base import BaseSpecModelAgent
+    from lmdeploy.pytorch.spec_decode.block_parallel import BlockDraftStepPlan
+    from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
+
+    dist = SimpleNamespace(dist_config=SimpleNamespace(attn_tp=2, dp=4))
+    monkeypatch.setattr(module, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: dist))
+    step = BlockDraftStepPlan((1,) * 4, (False, peer_ready, False, False), False)
+    inputs = SimpleNamespace(is_chunk=True, is_last_chunk=False, is_first_chunk=True, is_dummy=False,
+                             is_decoding=False, logits_indices=None, seq_length=torch.tensor([4]),
+                             input_ids=torch.arange(4)[None], dp_meta=SimpleNamespace(block_plan=step),
+                             ssm_state_meta=object(), state_offsets=torch.tensor([1]))
+    agent = module.BaseModelAgent.__new__(module.BaseModelAgent)
+    agent.rank, agent.need_output = 0, True
+    agent.cache_engine = agent.kv_connector = agent.memdecode_agent = None
+    agent.cache_config = SimpleNamespace(role=EngineRole.Prefill)
+    agent.ssm_state_cursor = Mock()
+    agent._prepare_inputs_prefill = lambda inputs, _: inputs
+    agent._prepare_dp_v1 = AsyncMock(return_value=(inputs, False))
+    agent._push_output = Mock()
+    agent._async_model_forward = AsyncMock(side_effect=RuntimeError('normal forward'))
+    aux = torch.randn(1, 4, 6)
+    agent.async_forward = AsyncMock(return_value=dict(hidden_states=aux[:, :, :2], aux_hidden_states=aux))
+    spec = agent.spec_agent = BaseSpecModelAgent.__new__(BaseSpecModelAgent)
+    spec.method, spec.packed_verification, spec._enabled = 'dflash', None, True
+    spec.specdecode_config = SimpleNamespace(target_layer_ids=(0, 1, 2))
+    spec.draft_context, spec.proposer, spec.cache_engine = nullcontext, Mock(), object()
+    extra = ARSpecExtraInputs()
+    work = agent._async_step(inputs, extra_inputs=extra, sampling_inputs=Mock(),
+                             cache_inputs=CacheCheckpointInputs(ssm_state_access_id=17))
+    if peer_ready:
+        with pytest.raises(RuntimeError, match='normal forward'):
+            asyncio.run(work)
+        agent.async_forward.assert_not_called()
+        return
+    asyncio.run(work)
+    spec.proposer.materialize_context.assert_called_once_with(inputs, extra, spec.cache_engine)
+    assert extra.target_hidden_states is aux
+    agent.ssm_state_cursor.advance.assert_called_once()
+    output, = agent._push_output.call_args.args
+    assert output.ssm_state_access_id == 17 and output.next_token_ids is None

@@ -2405,3 +2405,46 @@ def test_replay_native_8k_hit_finishes_16k_in_one_prefill(auxiliary, width):
     maker.state_checkpoints.publish_forward(ticket)
     maker.compact_state_manager.acknowledge(ticket, consumed_inputs=(True,))
     maker.state_checkpoints.complete_forward(ticket)
+
+
+@pytest.mark.parametrize('tail', [1, 64, 65])
+def test_dflash2_pd_keeps_and_reuses_last_checkpoint_under_pressure(tail):
+    from lmdeploy.pytorch.config import SpecDecodeConfig
+    from lmdeploy.pytorch.strategies.ar_spec import ARSpecStrategyFactory
+
+    maker = _maker(1, budget=1024, requests=1, prefix=True, block_size=64, checkpoint_budget=2, save_alignment=1024)
+    maker.config.role = EngineRole.Prefill
+    scheduler = maker.scheduler
+    scheduler.cache_config.role = EngineRole.Prefill
+    spec = SpecDecodeConfig(model='draft', method='dflash', num_speculative_tokens=7,
+                            cache_config=scheduler.cache_config)
+    factory = ARSpecStrategyFactory(SimpleNamespace(bos_token_id=0), spec)
+    scheduler.seq_meta.strategy = factory.build_sequence_strategy()
+    maker.engine_strategy = factory.build_engine_strategy(scheduler.cache_config, scheduler.scheduler_config)
+    seq = scheduler.add_session(0).add_sequence(list(range(3072 + tail)))
+    seq.prepare_pd_prefill()
+    # Save one opportunistic chunk, skip the next, then keep the last
+    # aligned checkpoint even though it precedes the short final tail.
+    for step in (1024, 0, 3072, 0):
+        packet = maker._make_forward_inputs(True)
+        assert seq.prefix_cache.pending_save.step == step
+        maker.scheduler.activate_seqs([seq])
+        maker.update_running_seqs([seq], packet['inputs'])
+        ticket = packet['cache_inputs'].ssm_state_access_id
+        maker.state_checkpoints.publish_forward(ticket)
+        maker.compact_state_manager.acknowledge(ticket)
+        maker.state_checkpoints.complete_forward(ticket)
+
+    scheduler.end_session(0)
+    tokens = list(range(3072 + tail))
+    tokens[3072] += 42
+    hit = scheduler.add_session(1).add_sequence(tokens)
+    hit.prepare_pd_prefill()
+    assert scheduler.schedule(is_prefill=True).running == [hit]
+    assert hit.num_history_ids == 3072 and hit.num_token_ids == tail
+    assert hit.prefix_cache.restore.is_selected
+    tokens[0] += 1
+    miss = scheduler.add_session(2).add_sequence(tokens)
+    scheduler.block_trie.match(miss)
+    assert miss.num_history_ids == 0 and not miss.prefix_cache.restore.is_selected
+    _finish_store_maker(maker)

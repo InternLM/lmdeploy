@@ -2,6 +2,7 @@
 from typing import TYPE_CHECKING
 
 from lmdeploy.pytorch.config import ModelConfig, SpecDecodeConfig
+from lmdeploy.pytorch.disagg.config import EngineRole
 from lmdeploy.pytorch.strategies.base.sequence import SequenceStrategy
 
 if TYPE_CHECKING:
@@ -59,9 +60,14 @@ class ARSpecStrategyFactory(StrategyFactoryBase):
 
     def build_sequence_strategy(self) -> SequenceStrategy:
         from .sequence import ARSpecSequenceStrategy
+        spec = self.specdecode_config
+        # DFlash2 on P materializes every prompt KV row from the corresponding
+        # target features. A verified checkpoint needs no matching suffix page.
+        cache = getattr(spec, 'cache_config', None)
+        dflash_prefill = spec.method == 'dflash' and cache is not None and cache.role == EngineRole.Prefill
         return ARSpecSequenceStrategy(
-            prefill_input_shift=0 if self.specdecode_config.method in ('dflash', 'dspark') else 1,
-            recompute_blocks=0 if self.specdecode_config.method == 'dspark' else 1)
+            prefill_input_shift=0 if spec.method in ('dflash', 'dspark') else 1,
+            recompute_blocks=0 if dflash_prefill or spec.method == 'dspark' else 1)
 
     def build_step_inputs(self) -> 'StepInputs':
         """Build step inputs for the decoding loop."""
