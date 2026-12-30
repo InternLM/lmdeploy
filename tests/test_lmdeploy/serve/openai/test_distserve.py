@@ -115,7 +115,7 @@ def test_prefill_cache_handle_is_not_the_public_response_id(prefill, chat, user_
                     result = response.json()
                 owner = result['cache_session_id']
                 assert owner == context.async_engine.ids[-1]
-                assert result['id'].startswith('chatcmpl-') if chat else result['id'] == str(user_id)
+                assert result['id'].startswith('chatcmpl-' if chat else 'cmpl-')
                 assert len(engine.scheduler.sessions) == 1
                 assert engine.end_session(owner)
                 assert not engine.scheduler.sessions
