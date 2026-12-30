@@ -102,6 +102,7 @@ class CudaKdaImpl(KdaImpl):
         self.recurrent_func = fused_recurrent_gated_delta_rule
         self.fused_recurrent_kda = self._decode_recurrent
         self._piecewise_forward = None
+        self._graph_execution = None
         register_step_metadata_impl(self)
 
     def get_step_metadata_provider(self):
@@ -137,6 +138,7 @@ class CudaKdaImpl(KdaImpl):
                         and _can_write_kda_bridge(bridge, kwargs['metadata']))
 
         direct = self.indexed_state and self.flashkda_supports_checkpoints
+        self._graph_execution = get_piecewise_graph_execution if direct else None
 
         @eager_boundary(
             adapter_factory=partial(KdaOutputAdapter, token_axis=1),
@@ -522,8 +524,12 @@ class CudaKdaImpl(KdaImpl):
     ) -> torch.Tensor:
         from .causal_conv1d import CausalConv1dTilelangImpl
         ids = metadata.ssm_state_meta
+        # Warmup and capture have no KDA output bridge yet. The convolution
+        # writes its own output and can already use the exact-bucket kernel.
+        execution = self._graph_execution() if self._graph_execution is not None and not metadata.is_decoding else None
+        pcg_prefill = execution is not None and execution.raw_tokens == execution.token_bucket
         mixed = CausalConv1dTilelangImpl.forward_indexed(
-            mixed_qkv, conv_weight, conv_bias, conv_state, metadata, 'silu', pcg_prefill=pcg_out is not None)
+            mixed_qkv, conv_weight, conv_bias, conv_state, metadata, 'silu', pcg_prefill=pcg_prefill)
         q, k, v = [x.unflatten(-1, (num_heads, head_dim))
                    for x in mixed.split(num_heads * head_dim, dim=-1)]
         gate = raw_gate.unflatten(-1, (num_heads, head_dim)).contiguous()

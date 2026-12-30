@@ -383,7 +383,8 @@ def test_kda_bridge_requires_fixed_non_metadata_arguments(monkeypatch, dynamic):
 
 
 @pytest.mark.parametrize('provider', ['direct', 'fla'])
-def test_indexed_kda_replay_keeps_state_export(monkeypatch, provider):
+@pytest.mark.parametrize('rows', [4096, 8192])
+def test_indexed_kda_replay_keeps_state_export(monkeypatch, provider, rows):
     """Only the direct kernel has an out parameter.
 
     Export still uses live IDs.
@@ -394,10 +395,12 @@ def test_indexed_kda_replay_keeps_state_export(monkeypatch, provider):
     from lmdeploy.pytorch.backends.cuda.causal_conv1d import CausalConv1dTilelangImpl
     from lmdeploy.pytorch.backends.cuda.gated_delta_rule import CudaCompactGatedDeltaMeta
     from lmdeploy.pytorch.backends.cuda.kda import CudaKdaImpl
+    from lmdeploy.pytorch.backends.graph_runner import prefill_preparation_scope
     from lmdeploy.pytorch.compact_state import SSMPrefillMetadata, SSMStateMetadata
 
     calls = []
     exports = []
+    conv_modes = []
 
     def direct(q, k, v, gate, beta, initial, meta, a_log, dt_bias, lower_bound, *, out=None):
         calls.append(out)
@@ -416,7 +419,7 @@ def test_indexed_kda_replay_keeps_state_export(monkeypatch, provider):
             return export
 
     def conv(x, *args, pcg_prefill=False):
-        assert pcg_prefill == (provider == 'direct' and bool(calls))
+        conv_modes.append(pcg_prefill)
         return x
 
     monkeypatch.setattr(CausalConv1dTilelangImpl, 'forward_indexed', conv)
@@ -428,7 +431,6 @@ def test_indexed_kda_replay_keeps_state_export(monkeypatch, provider):
     op.flashkda_supports_checkpoints = provider == 'direct'
     op.flashkda_prefill = partial(flashkda._indexed_prefill, direct if provider == 'direct' else fla)
     op.enable_piecewise_cuda_graph()
-    rows = 4096
     qkv = torch.ones(1, rows, 384, dtype=torch.bfloat16)
     gate = torch.zeros(1, rows, 128, dtype=torch.bfloat16)
     beta = torch.zeros(1, rows, 1)
@@ -441,20 +443,30 @@ def test_indexed_kda_replay_keeps_state_export(monkeypatch, provider):
         return CudaCompactGatedDeltaMeta(rows, False, ids, prefill)
 
     seed = meta(1, 2)
+
+    def forward():
+        return op.forward(qkv, gate, beta, conv_weight=torch.ones(1), conv_bias=None, a_log=torch.zeros(1),
+                          dt_bias=torch.zeros(128), conv_state=torch.zeros(1), recurrent_state=states,
+                          metadata=seed, num_heads=1, head_dim=128, lower_bound=-5.)
+
+    forward()
+    assert conv_modes == [False]
     with pcg.piecewise_graph_execution(rows, rows):
-        plan = _trace(monkeypatch, lambda: op.forward(
-            qkv, gate, beta, conv_weight=torch.ones(1), conv_bias=None, a_log=torch.zeros(1),
-            dt_bias=torch.zeros(128), conv_state=torch.zeros(1), recurrent_state=states,
-            metadata=seed, num_heads=1, head_dim=128, lower_bound=-5.), live=seed)
-        assert calls == [None]
+        with prefill_preparation_scope():
+            forward()
+            plan = _trace(monkeypatch, forward, live=seed)
+        # Neither warmup nor capture can supply an output bridge.
+        assert calls == [None] * 3
+        assert conv_modes[1:] == [provider == 'direct'] * 2
         for src, dst in [(2, 3), (3, 1)]:
             value = states[src, 0, 0, 0].item()
             plan.output.fill_(-1)
             plan.steps[0].run({'live': meta(src, dst)})
             assert (calls[-1] is plan.output) == (provider == 'direct')
+            assert conv_modes[-1] == (provider == 'direct')
             assert torch.all(plan.output == value + 1)
             assert torch.all(states[dst] == value + 7)
-    assert exports == [([1], [2]), ([2], [3]), ([3], [1])]
+    assert exports == [([1], [2])] * 3 + [([2], [3]), ([3], [1])]
 
 
 def test_eager_step_rebinds_arguments_after_failed_guard():
