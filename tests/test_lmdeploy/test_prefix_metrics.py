@@ -56,3 +56,14 @@ def test_missing_summary_does_not_invent_misses():
     logger.record_finish(stats)
     assert sample('request_prompt_tokens_sum') == 1000
     assert sample('prompt_tokens_by_source_total', source='uncached') == 0
+
+
+def test_missing_terminal_metrics_preserves_prefill():
+    stats = RequestStats(arrival_time=1, prompt_tokens=16)
+    trace = PrefillTrace(tokens=16, chunks=1)
+    trace.accept()
+    first = RequestMetrics(token_timestamp=2)
+    first.prefill = trace.summary
+    IterationStats().update_from_output(EngineOutput(ResponseType.SUCCESS, [1], req_metrics=first), stats)
+    IterationStats().update_from_output(EngineOutput(ResponseType.FINISH, []), stats)
+    assert stats.prefill is trace.summary is not None

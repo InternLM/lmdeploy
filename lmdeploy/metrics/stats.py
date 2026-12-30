@@ -282,8 +282,9 @@ class IterationStats:
 
         # The first API read carries the accepted summary once. Keep it
         # through subsequent outputs, including empty terminal responses.
-        if outputs.req_metrics.prefill is not None:
-            req_stats.prefill = outputs.req_metrics.prefill
+        prefill = getattr(outputs.req_metrics, 'prefill', None)
+        if prefill is not None:
+            req_stats.prefill = prefill
         new_generation_tokens = len(outputs.token_ids)
         if outputs.status != ResponseType.SUCCESS:
             req_stats.finish_reason = outputs.status
