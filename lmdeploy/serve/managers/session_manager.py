@@ -30,6 +30,7 @@ class Session:
         # event to wait for the session to be active
         self._active: asyncio.Event | None = None
         self._handle = None  # inference instance
+        self.output_error = False
         self._session_mgr: SessionManager = weakref.ref(session_mgr)
         self._remove_on_request_exit = False
         self.update(**kwargs)
@@ -84,6 +85,7 @@ class Session:
 
         hnd_pool = self._session_mgr().request_handle_pool
         self._handle = await hnd_pool.get(pd_receive=pd_receive)
+        self.output_error = False
         self._active = asyncio.Event()
         logger.debug(f'[request_handle] session {self.session_id} acquired an instance')
         try:

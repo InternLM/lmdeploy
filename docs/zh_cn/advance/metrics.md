@@ -283,7 +283,8 @@ python3 benchmark/profile_restful_api.py --backend lmdeploy --num-prompts 5000 -
 `lmdeploy:requests_started_total` 统计生成请求，包含预处理失败的请求。
 `lmdeploy:requests_finished_total` 按 `outcome` 统计终态，每个请求只结算一次。取值为 `success`（成功）、
 `error`（报错）、`abort`（引擎中止或会话过期）和 `cancel`（调用方取消）。
-收到最终响应后关闭流不会重复计数。PD 分离部署时，使用 Decode 的完成数计算输出请求吞吐，单独观察 Prefill 失败数。
+引擎返回 FINISH 后即完成生成，即使调用方在收到最终 API 响应前断开连接。FINISH 前的流式解析或工具校验失败计为错误。
+生成完成后发生的解析和 HTTP 或 SSE 交付失败不改变生成结果。PD 分离部署时，使用 Decode 的完成数计算输出请求吞吐，单独观察 Prefill 失败数。
 
 - `lmdeploy:num_api_requests_routed` 统计已借出且尚未归还的句柄，包括评分、池化和 PD 接收使用的句柄。
   `lmdeploy:num_api_requests_waiting` 和 `lmdeploy:api_handle_waiters` 统计等待普通句柄的请求数。

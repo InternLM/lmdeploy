@@ -370,7 +370,7 @@ def test_native_stop_trims_routed_experts_to_visible_tokens(terminal, include_st
     assert trimmed == ([('batch-key', expected_rows)] if use_ref and stop and not include_stop else [])
 
 
-@pytest.mark.parametrize('exit_at', ['waiting', 'rejected', 'streaming', 'terminal'])
+@pytest.mark.parametrize('exit_at', ['waiting', 'rejected', 'streaming', 'last_content', 'terminal'])
 def test_generation_outcome_is_settled_once(monkeypatch, exit_at):
     from lmdeploy.metrics.metrics_processor import metrics_processor
     from lmdeploy.metrics.stats import SchedulerStats
@@ -397,7 +397,7 @@ def test_generation_outcome_is_settled_once(monkeypatch, exit_at):
     async def safe_run(*args, **kwargs):
         async def stream():
             yield EngineOutput(ResponseType.SUCCESS, [1])
-            yield EngineOutput(ResponseType.FINISH, [6])
+            yield EngineOutput(ResponseType.FINISH, [1])
         yield stream()
 
     session = SimpleNamespace(session_id=7, epoch=None, request_handle=request_handle)
@@ -418,10 +418,10 @@ def test_generation_outcome_is_settled_once(monkeypatch, exit_at):
         else:
             await anext(stream)
             assert stats.num_api_routed_reqs == 1
-            if exit_at == 'terminal':
-                async for chunk in stream:
-                    if chunk.finish_reason:
-                        break
+            if exit_at in ('last_content', 'terminal'):
+                assert (await anext(stream)).finish_reason is None
+                if exit_at == 'terminal':
+                    assert (await anext(stream)).finish_reason == 'length'
                 assert stats.num_succeeded_reqs == 1
                 assert stats.num_api_routed_reqs == pool.num_dispatched == 1
             await stream.aclose()
@@ -429,6 +429,56 @@ def test_generation_outcome_is_settled_once(monkeypatch, exit_at):
     asyncio.run(run())
     assert stats.num_api_routed_reqs == stats.num_api_waiting_reqs == 0
     assert stats.num_total_reqs == stats.num_completed_reqs == 1
-    assert stats.num_succeeded_reqs == (exit_at == 'terminal')
+    assert stats.num_succeeded_reqs == (exit_at in ('last_content', 'terminal'))
     assert stats.num_cancelled_reqs == (exit_at in ('waiting', 'streaming'))
     assert stats.num_errored_reqs == (exit_at == 'rejected')
+
+
+@pytest.mark.parametrize('streaming', [True, False])
+def test_parser_error_only_fails_unfinished_generation(monkeypatch, streaming):
+    from lmdeploy.metrics.metrics_processor import metrics_processor
+    from lmdeploy.metrics.stats import SchedulerStats
+    from lmdeploy.serve.managers.session_manager import SessionManager
+
+    class BrokenParser(Parser):
+        def stream_chunk(self, *args, **kwargs):
+            raise ValueError('bad tool')
+
+        def parse_complete(self, *args, **kwargs):
+            raise ValueError('bad tool')
+
+    class Handle:
+        async def async_stream_infer(self, *args, **kwargs):
+            yield EngineOutput(ResponseType.SUCCESS, [1])
+            yield EngineOutput(ResponseType.FINISH, [6])
+
+        async def async_cancel(self, session_id):
+            pass
+
+    stats = SchedulerStats()
+    monkeypatch.setattr(metrics_processor, 'scheduler_stats', stats)
+    engine = AsyncEngine.__new__(AsyncEngine)
+    engine.session_mgr = SessionManager()
+    engine.session_mgr.build_request_handle_pool(SimpleNamespace(create_instance=Handle), 1)
+    engine.tokenizer = Tokenizer()
+    engine.num_spec_token = 0
+    engine.request_logger = SimpleNamespace(log_response=lambda *args: None)
+    config = GenerationConfig(stop_token_ids=[6])
+    session = engine.session_mgr.get()
+    prepared = PreprocessedRequest(session, {'input_ids': [0]}, 1, config, None)
+    runner = ChatRunner(ChatCompletionRequest(model='test', messages=[]), BrokenParser(), config,
+                        session, engine.generate(prepared), engine.session_mgr)
+
+    async def run():
+        with pytest.raises(RequestError, match='bad tool'):
+            if streaming:
+                await anext(runner.stream())
+            else:
+                await runner.collect()
+
+    asyncio.run(run())
+    assert stats.num_completed_reqs == stats.num_total_reqs == 1
+    assert stats.num_errored_reqs == streaming
+    assert stats.num_succeeded_reqs == (not streaming)
+    assert stats.num_cancelled_reqs == 0
+    assert engine.session_mgr.request_handle_pool.num_dispatched == 0

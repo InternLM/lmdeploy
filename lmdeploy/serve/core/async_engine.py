@@ -817,7 +817,7 @@ class AsyncEngine:
                     try:
                         yield handle
                     except (asyncio.CancelledError, GeneratorExit, SafeRunException):
-                        finish('cancel')
+                        finish('error' if getattr(session, 'output_error', False) else 'cancel')
                         raise
             except (asyncio.CancelledError, GeneratorExit):
                 finish('cancel')
@@ -893,6 +893,14 @@ class AsyncEngine:
                 outputs = EngineOutput(ResponseType.INTERNAL_ENGINE_ERROR, [])
                 observe_output = request.trace.observe if request.trace is not None else None
 
+                def record_output(output, iteration, specdecode):
+                    # Settle at the same boundary used by the latency and token counters.
+                    metrics_processor.queue_update((output, req_stats, iteration, specdecode))
+                    if output.status == ResponseType.FINISH:
+                        finish('success')
+                    elif output.status == ResponseType.CANCEL:
+                        finish('abort')
+
                 read_ahead = None
                 resolve_separator = content_stop.resolve_separator if content_stop else None
                 if resolve_separator is not None:
@@ -907,7 +915,7 @@ class AsyncEngine:
                     specdecode_stats = SpeculativeDecodingStats(
                         self.num_spec_token) if self.num_spec_token > 0 else None
                     if content_stop is None:
-                        metrics_processor.queue_update((outputs, req_stats, iteration_stats, specdecode_stats))
+                        record_output(outputs, iteration_stats, specdecode_stats)
                     metric_output = outputs
                     try:
                         if is_error(outputs.status):
@@ -959,8 +967,7 @@ class AsyncEngine:
                     finally:
                         if content_stop is not None:
                             # One event per engine batch. A content stop completes the request at its accepted prefix.
-                            metrics_processor.queue_update(
-                                (metric_output, req_stats, iteration_stats, specdecode_stats))
+                            record_output(metric_output, iteration_stats, specdecode_stats)
                 # end of generator loop
                 self.request_logger.log_response(session_id, response_chunks)
 
