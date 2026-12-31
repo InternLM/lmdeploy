@@ -152,6 +152,38 @@ def test_v4_sparse_indices_empty_inputs_skip_launch(monkeypatch):
     assert pref_out.shape == (2, 1, 8)
     assert (pref_out == -1).all()
 
+    launches = []
+
+    class _RecordPrefillKernel:
+
+        def __getitem__(self, grid):
+            def _runner(*args, **kwargs):
+                launches.append((grid, args, kwargs))
+
+            return _runner
+
+    monkeypatch.setattr(v4_sparse_indices, '_build_prefill_sparse_indices_kernel', _RecordPrefillKernel())
+    t0_seq = torch.zeros((3, ), dtype=torch.int64)
+    out, topk_len = v4_sparse_indices.build_prefill_sparse_indices(
+        torch.tensor([0], dtype=torch.int64),
+        torch.tensor([3], dtype=torch.int64),
+        t0_seq,
+        torch.arange(3, dtype=torch.int64),
+        torch.tensor([0, 3], dtype=torch.int32),
+        torch.tensor([3], dtype=torch.int64),
+        window_size=4,
+        compress_ratio=4,
+        compress_topk=torch.empty((3, 0), dtype=torch.int32),
+        block=4,
+    )
+    assert out.shape == (3, 1, 4)
+    assert topk_len.shape == (3, )
+    assert len(launches) == 1
+    assert launches[0][0] == (3, 1)
+    assert launches[0][1][6] is t0_seq
+    assert launches[0][2]['HAS_COMPRESS'] is True
+    assert launches[0][2]['HAS_COMPRESS_TOPK'] is True
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA is required')
 def test_moe_dsv4_index_empty_inputs_cuda_smoke():
@@ -189,4 +221,20 @@ def test_moe_dsv4_index_empty_inputs_cuda_smoke():
     assert sp_out.shape == (8, 1, 8)
     assert (sp_out == -1).all()
     assert (sp_len == 0).all()
+
+    win_out, win_len = v4_sparse_indices.build_prefill_sparse_indices(
+        torch.tensor([0], device='cuda', dtype=torch.int64),
+        torch.tensor([3], device='cuda', dtype=torch.int64),
+        torch.zeros((3, ), device='cuda', dtype=torch.int64),
+        torch.arange(3, device='cuda', dtype=torch.int64),
+        torch.tensor([0, 3], device='cuda', dtype=torch.int32),
+        torch.tensor([3], device='cuda', dtype=torch.int64),
+        window_size=4,
+        compress_ratio=4,
+        compress_topk=torch.empty((3, 0), device='cuda', dtype=torch.int32),
+        block=4,
+    )
+    assert win_out.shape == (3, 1, 4)
+    assert win_out[-1, 0].cpu().tolist() == [0, 1, 2, -1]
+    assert win_len.cpu().tolist() == [4, 4, 4]
     torch.cuda.synchronize()

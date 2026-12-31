@@ -372,17 +372,22 @@ def build_prefill_sparse_indices(
     assert token_pos.dim() == 1
     num_tokens = token_seq.numel()
     has_compress = compress_ratio != 0
-    compress_topk_empty = (
-        has_compress and compress_topk is not None and compress_topk.numel() == 0
+    compress_topk_missing_rows = (
+        has_compress and compress_topk is not None and compress_topk.size(0) == 0
     )
-    dummy_compress_topk = token_seq  # Pointer is never loaded when HAS_COMPRESS_TOPK is false.
+    dummy_compress_topk = token_seq  # Pointer is never loaded when HAS_COMPRESS_TOPK is false or width is 0.
     if has_compress:
         assert compress_ratio > 0
         if compress_topk is not None:
             assert compress_topk.dim() == 2
             compress_width = compress_topk.size(1)
-            stride_c_t = compress_topk.stride(0)
-            stride_c_k = compress_topk.stride(1)
+            if compress_width > 0:
+                stride_c_t = compress_topk.stride(0)
+                stride_c_k = compress_topk.stride(1)
+            else:
+                compress_topk = dummy_compress_topk
+                stride_c_t = 0
+                stride_c_k = 0
             has_compress_topk = True
         else:
             assert compress_width is not None and compress_width >= 0
@@ -408,7 +413,7 @@ def build_prefill_sparse_indices(
         or total_lens.numel() == 0
         or cu_seqlens_k.numel() == 0
         or uncompressed_kv_lens.numel() == 0
-        or compress_topk_empty
+        or compress_topk_missing_rows
     ):
         if num_tokens > 0:
             out.fill_(-1)
