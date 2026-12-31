@@ -135,7 +135,13 @@ class DeployModelMixinV1(DeployModelMixin):
     def update_weights(self):
         """Update weights."""
         if getattr(self.config, 'tie_word_embeddings', False):
-            self.lm_head.weight = self.get_input_embeddings().weight
+            embedding_weight = self.get_input_embeddings().weight
+            if self.lm_head.weight.dtype == torch.float32 and embedding_weight.dtype != torch.float32:
+                # Preserve an explicitly allocated FP32 head for tied lower-precision embeddings.
+                with torch.no_grad():
+                    self.lm_head.weight.copy_(embedding_weight)
+            else:
+                self.lm_head.weight = embedding_weight
 
     def build_lm_head(self,
                       hidden_size: int,
