@@ -24,6 +24,7 @@ Plasma/gRPC via connection-oriented, message-boundary-preserving ``AF_UNIX``
 """
 import asyncio
 import contextlib
+import errno
 import io
 import mmap
 import os
@@ -61,6 +62,7 @@ _KIND_ERROR = 2
 _MSG_NOSIGNAL = getattr(socket, 'MSG_NOSIGNAL', 0)
 _MSG_CMSG_CLOEXEC = getattr(socket, 'MSG_CMSG_CLOEXEC', 0)
 _SHM_DIR = '/dev/shm'
+_SHM_FALLBACK_ERRNOS = frozenset({errno.ENOSPC, errno.ENOENT, errno.EACCES, errno.EROFS})
 _SUN_PATH_SAFE_MAX = 104
 
 _ERR_SENTINEL = object()
@@ -128,6 +130,19 @@ def _rebuild_tensor_from_raw(arr: np.ndarray, shape: tuple[int, ...], dtype: tor
     return torch.from_numpy(arr).view(dtype).reshape(shape)
 
 
+def _tensor_to_raw_uint8(obj: torch.Tensor) -> np.ndarray:
+    """Return a contiguous 1D uint8 NumPy byte view of ``obj``."""
+    numel = obj.numel()
+    if numel == 0:
+        return np.empty(0, dtype=np.uint8)
+    flat = obj.reshape(-1) if obj.is_contiguous() else obj.contiguous().reshape(-1)
+    if flat.stride(-1) != 1:
+        buf = torch.empty(numel, dtype=obj.dtype, device=obj.device)
+        buf.copy_(flat)
+        flat = buf
+    return flat.view(torch.uint8).numpy()
+
+
 def _tensor_reducer_override(obj: torch.Tensor):
     """Reduce strided CPU tensors via NumPy or raw uint8 bytes to avoid
     UntypedStorage.dtype failures."""
@@ -137,13 +152,11 @@ def _tensor_reducer_override(obj: torch.Tensor):
         if obj.is_contiguous():
             if dtype in _NUMPY_SUPPORTED_DTYPES:
                 return _rebuild_tensor_from_numpy, (obj.numpy(), False)
-            raw = obj.reshape(-1).view(torch.uint8).numpy()
-            return _rebuild_tensor_from_raw, (raw, tuple(obj.shape), dtype)
+            return _rebuild_tensor_from_raw, (_tensor_to_raw_uint8(obj), tuple(obj.shape), dtype)
         # Newer dtypes (uint16/uint32/uint64/float8_*/float4_*) lack TypedStorage
         # and fail stdlib pickle.loads() with UntypedStorage.dtype AttributeError.
         if dtype not in _LEGACY_TYPED_DTYPES:
-            raw = obj.contiguous().reshape(-1).view(torch.uint8).numpy()
-            return _rebuild_tensor_from_raw, (raw, tuple(obj.shape), dtype)
+            return _rebuild_tensor_from_raw, (_tensor_to_raw_uint8(obj), tuple(obj.shape), dtype)
     return NotImplemented
 
 
@@ -246,6 +259,29 @@ def _select_socket_base_dir() -> str | None:
     return None
 
 
+def _write_temp_file(raw: bytes | bytearray | memoryview, directory: str | None = None):
+    """Write ``raw`` into an anonymous unlinked temporary file and flush it."""
+    tmp_file = tempfile.TemporaryFile() if directory is None else tempfile.TemporaryFile(dir=directory)
+    try:
+        total = len(raw)
+        written = tmp_file.write(raw)
+        if written is None:
+            written = total
+        if written < total:
+            with memoryview(raw) as view:
+                while written < total:
+                    with view[written:] as chunk:
+                        n = tmp_file.write(chunk)
+                    if not n:
+                        raise OSError(errno.EIO, 'Short write to temporary IPC file')
+                    written += n
+        tmp_file.flush()
+    except BaseException:
+        tmp_file.close()
+        raise
+    return tmp_file
+
+
 def _encode_frame(epoch: int,
                   raw: bytes | bytearray | memoryview,
                   kind: int = _KIND_INLINE,
@@ -260,13 +296,21 @@ def _encode_frame(epoch: int,
         if isinstance(raw, bytes):
             return header + raw, None
         return b''.join((header, raw)), None
-    shm_file = tempfile.TemporaryFile(dir=_SHM_DIR)
     try:
-        shm_file.write(raw)
-        shm_file.flush()
-    except BaseException:
-        shm_file.close()
-        raise
+        shm_file = _write_temp_file(raw, _SHM_DIR)
+    except OSError as exc:
+        if exc.errno not in _SHM_FALLBACK_ERRNOS:
+            raise
+        logger.warning(
+            'Local IPC /dev/shm write failed for %d-byte frame (%s); '
+            'falling back to disk-backed temporary file.',
+            size,
+            exc,
+        )
+        fallback_dir = None
+        if os.path.realpath(tempfile.gettempdir()) == os.path.realpath(_SHM_DIR):
+            fallback_dir = '/tmp'
+        shm_file = _write_temp_file(raw, fallback_dir)
     return _HEADER_STRUCT.pack(_KIND_SHM_FD, epoch, size), shm_file
 
 
@@ -637,7 +681,7 @@ class LocalIPCServer:
                 ch.attach_loop(loop)
 
     def _on_worker_frame(self, rank: int, kind: int, epoch: int, payload: Any) -> None:
-        if epoch != self.epoch:
+        if self._error is not None or epoch != self.epoch:
             return
         if kind == _KIND_ERROR:
             self._mark_failed(RuntimeError(f'Worker rank {rank} failed: {payload}'))
@@ -709,8 +753,10 @@ class LocalIPCServer:
             raise RuntimeError(str(self._error))
         self.ensure_loop(asyncio.get_running_loop())
         assert self._queues is not None
-        item = await self._queues[rank].get()
+        q = self._queues[rank]
+        item = await q.get()
         if isinstance(item, tuple) and len(item) == 2 and item[0] is _ERR_SENTINEL:
+            q.put_nowait(item)
             raise RuntimeError(str(item[1]))
         return item
 

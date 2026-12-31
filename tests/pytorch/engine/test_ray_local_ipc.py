@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
+import errno
 import multiprocessing as mp
 import os
 import signal
@@ -906,3 +907,329 @@ def test_ray_executor_init_and_local_ipc_partial_submit_state(monkeypatch):
     assert remote_flags == [True]
     assert ex.may_partially_submit is True
     assert ex._prev_out == ['out_ref']
+
+
+def test_fast_dumps_loads_singleton_non_unit_stride_views():
+    """Cover singleton/empty views with non-unit or zero strides across dtypes
+    and cloudpickle fallback."""
+    from lmdeploy.pytorch.engine.executor.ray_local_ipc import _fast_dumps_buffer
+
+    payload = {
+        'bf16_step8': torch.arange(8, dtype=torch.bfloat16)[::8],
+        'bf16_offset_step8': torch.arange(16, dtype=torch.bfloat16)[3::8][:1],
+        'bf16_2d_singleton': torch.arange(16, dtype=torch.bfloat16).reshape(2, 8)[:1, ::8],
+        'bf16_empty_step8': torch.arange(8, dtype=torch.bfloat16)[::8][:0],
+        'bf16_expand1': torch.tensor(1.5, dtype=torch.bfloat16).expand(1),
+        'bf16_expand1x1': torch.tensor(2.5, dtype=torch.bfloat16).expand(1, 1),
+        'bf16_scalar_view': torch.arange(8, dtype=torch.bfloat16)[::8][0],
+        'f32_step8': torch.arange(8, dtype=torch.float32)[::8],
+        'f32_2d_singleton': torch.arange(16, dtype=torch.float32).reshape(2, 8)[:1, ::8],
+        'i64_step8': torch.arange(8, dtype=torch.int64)[::8],
+        'i64_2d_singleton': torch.arange(16, dtype=torch.int64).reshape(2, 8)[:1, ::8],
+    }
+    for name in ('uint16', 'uint32', 'uint64'):
+        dt = getattr(torch, name, None)
+        if dt is None:
+            continue
+        payload[f'{name}_step8'] = torch.arange(8, dtype=torch.int64).to(dt)[::8]
+        payload[f'{name}_2d_singleton'] = torch.arange(16, dtype=torch.int64).to(dt).reshape(2, 8)[:1, ::8]
+
+    for name in ('float8_e4m3fn', 'float8_e5m2', 'float8_e4m3fnuz', 'float8_e5m2fnuz', 'float8_e8m0fnu',
+                 'float4_e2m1fn_x2'):
+        dt = getattr(torch, name, None)
+        if dt is None:
+            continue
+        base = torch.arange(16, dtype=torch.uint8).view(dt)
+        payload[f'{name}_step8'] = base[:8][::8]
+        payload[f'{name}_2d_singleton'] = base.reshape(2, 8)[:1, ::8]
+        payload[f'{name}_empty_step8'] = base[:8][::8][:0]
+
+    assert payload['bf16_step8'].is_contiguous()
+    assert payload['bf16_step8'].stride() == (8, )
+    assert payload['bf16_2d_singleton'].is_contiguous()
+    assert payload['bf16_2d_singleton'].stride() == (8, 8)
+
+    def _assert_equal_tensors(restored_map):
+        for key, expected in payload.items():
+            actual = restored_map[key]
+            assert isinstance(actual, torch.Tensor), key
+            assert actual.dtype == expected.dtype, key
+            assert actual.shape == expected.shape, key
+            exp_buf = torch.empty(expected.numel(), dtype=expected.dtype)
+            if expected.numel() > 0:
+                exp_buf.copy_(expected.reshape(-1))
+            act_buf = torch.empty(actual.numel(), dtype=actual.dtype)
+            if actual.numel() > 0:
+                act_buf.copy_(actual.reshape(-1))
+            assert torch.equal(act_buf.view(torch.uint8), exp_buf.view(torch.uint8)), key
+
+    # 1. fast_dumps
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        _assert_equal_tensors(fast_loads(fast_dumps(payload)))
+    assert not [w for w in caught if 'not writable' in str(w.message)]
+
+    # 2. _fast_dumps_buffer
+    raw, buf = _fast_dumps_buffer(payload)
+    try:
+        _assert_equal_tensors(fast_loads(raw))
+    finally:
+        if isinstance(raw, memoryview):
+            raw.release()
+        if buf is not None:
+            buf.close()
+
+    # 3. Cloudpickle fallback path with the same singleton strided views
+    pytest.importorskip('cloudpickle')
+    mixed = {'fn': lambda x: x + 1, 'tensors': payload}
+    restored_mixed = fast_loads(fast_dumps(mixed))
+    assert restored_mixed['fn'](4) == 5
+    _assert_equal_tensors(restored_mixed['tensors'])
+
+
+@pytest.mark.parametrize('err_code', [errno.ENOSPC, errno.ENOENT, errno.EACCES, errno.EROFS])
+def test_encode_frame_shm_fallback_errnos(monkeypatch, err_code):
+    """Verify _encode_frame falls back to disk-backed TemporaryFile on /dev/shm
+    capacity/permission errors and closes the failed /dev/shm file."""
+    import tempfile
+
+    from lmdeploy.pytorch.engine.executor import ray_local_ipc as mod
+
+    orig_temp_file = tempfile.TemporaryFile
+    shm_files_closed = []
+    fallback_dirs = []
+
+    class _FailingShmFile:
+
+        def __init__(self):
+            self.closed = False
+
+        def write(self, data):
+            raise OSError(err_code, os.strerror(err_code))
+
+        def flush(self):
+            pass
+
+        def close(self):
+            self.closed = True
+            shm_files_closed.append(True)
+
+    def _patched_temp_file(*args, **kwargs):
+        if kwargs.get('dir') == mod._SHM_DIR:
+            return _FailingShmFile()
+        fallback_dirs.append(kwargs.get('dir'))
+        return orig_temp_file(*args, **kwargs)
+
+    monkeypatch.setattr(mod.tempfile, 'TemporaryFile', _patched_temp_file)
+
+    payload = b'A' * 4096
+    header, tmp_file = mod._encode_frame(1, payload, mod._KIND_INLINE, inline_max=1024)
+    try:
+        assert shm_files_closed == [True]
+        assert len(fallback_dirs) == 1
+        assert tmp_file is not None
+        kind, epoch, size = mod._HEADER_STRUCT.unpack(header)
+        assert (kind, epoch, size) == (mod._KIND_SHM_FD, 1, len(payload))
+        tmp_file.seek(0)
+        assert tmp_file.read() == payload
+    finally:
+        if tmp_file is not None:
+            tmp_file.close()
+
+    # Unrelated OSError must still close the /dev/shm file and propagate.
+    shm_files_closed.clear()
+
+    def _patched_unrelated_error(*args, **kwargs):
+        if kwargs.get('dir') == mod._SHM_DIR:
+            f = _FailingShmFile()
+
+            def _bad_write(_data):
+                raise OSError(errno.EIO, 'synthetic I/O error')
+
+            f.write = _bad_write
+            return f
+        raise AssertionError('Should not fall back on unrelated OSError')
+
+    monkeypatch.setattr(mod.tempfile, 'TemporaryFile', _patched_unrelated_error)
+    with pytest.raises(OSError, match='synthetic I/O error'):
+        mod._encode_frame(1, payload, mod._KIND_INLINE, inline_max=1024)
+    assert shm_files_closed == [True]
+
+
+@pytest.mark.skipif(not is_local_ipc_supported(), reason='Linux AF_UNIX SOCK_SEQPACKET + /dev/shm required')
+def test_local_ipc_shm_enospc_fallback_live_channel(monkeypatch):
+    """Simulate ENOSPC on /dev/shm during a live large-tensor send and verify
+    the payload succeeds via disk-backed SCM_RIGHTS fallback and subsequent
+    frames keep working."""
+    import tempfile
+
+    from lmdeploy.pytorch.engine.executor import ray_local_ipc as mod
+
+    orig_temp_file = tempfile.TemporaryFile
+    shm_attempts = []
+    disk_fallbacks = []
+
+    class _LimitedShmFile:
+
+        def __init__(self, real_file, limit_bytes: int):
+            self._real = real_file
+            self._limit = limit_bytes
+            self._written = 0
+            self.closed = False
+
+        def write(self, data):
+            if self._written + len(data) > self._limit:
+                # Simulate a partial write followed by ENOSPC on tmpfs.
+                rem = max(0, self._limit - self._written)
+                if rem > 0:
+                    self._real.write(memoryview(data)[:rem])
+                    self._written += rem
+                raise OSError(errno.ENOSPC, 'No space left on device')
+            n = self._real.write(data)
+            self._written += len(data)
+            return n
+
+        def flush(self):
+            self._real.flush()
+
+        def fileno(self):
+            return self._real.fileno()
+
+        def close(self):
+            self.closed = True
+            self._real.close()
+
+    def _patched_temp_file(*args, **kwargs):
+        if kwargs.get('dir') == mod._SHM_DIR:
+            wrapped = _LimitedShmFile(orig_temp_file(*args, **kwargs), limit_bytes=128 * 1024)
+            shm_attempts.append(wrapped)
+            return wrapped
+        disk_file = orig_temp_file(*args, **kwargs)
+        disk_fallbacks.append(disk_file)
+        return disk_file
+
+    monkeypatch.setattr(mod.tempfile, 'TemporaryFile', _patched_temp_file)
+
+    async def _run():
+        server = LocalIPCServer(1)
+        sock_path, token = server.prepare_listen()
+        in_q: asyncio.Queue = asyncio.Queue()
+
+        async def _get_output():
+            item = await in_q.get()
+            return {'seq': item['seq'], 'tensor': item['tensor']}
+
+        loop = asyncio.get_running_loop()
+        fut = loop.run_in_executor(None, server.accept_all, token, lambda: None, 5.0)
+        await asyncio.sleep(0.02)
+        worker = LocalIPCWorker(sock_path, 0, token, 1, on_input=in_q.put_nowait, get_output=_get_output)
+        await fut
+        try:
+            # Large tensor (> 128 KiB limit) exercises ENOSPC fallback on both
+            # driver->worker and worker->driver SCM_RIGHTS transfers.
+            large_t = torch.randn(256, 512, dtype=torch.float16)  # 256 KiB
+            server.send_all({'seq': 1, 'tensor': large_t})
+            out1 = await asyncio.wait_for(server.get(0), timeout=5.0)
+            assert out1['seq'] == 1
+            assert out1['tensor'].dtype == torch.float16
+            assert torch.equal(out1['tensor'], large_t)
+
+            # Both failed /dev/shm attempts must have been closed immediately,
+            # and disk-backed fallback files must have been used.
+            assert len(shm_attempts) == 2
+            assert all(f.closed for f in shm_attempts)
+            assert len(disk_fallbacks) == 2
+
+            # Subsequent inline frame and another large frame still succeed on
+            # the exact same live channel (worker output loop stayed healthy).
+            small_t = torch.tensor([42], dtype=torch.int64)
+            server.send_all({'seq': 2, 'tensor': small_t})
+            out2 = await asyncio.wait_for(server.get(0), timeout=5.0)
+            assert out2['seq'] == 2
+            assert torch.equal(out2['tensor'], small_t)
+
+            large_t2 = torch.randn(256, 512, dtype=torch.bfloat16)
+            server.send_all({'seq': 3, 'tensor': large_t2})
+            out3 = await asyncio.wait_for(server.get(0), timeout=5.0)
+            assert out3['seq'] == 3
+            assert torch.equal(out3['tensor'], large_t2)
+            assert all(f.closed for f in shm_attempts)
+        finally:
+            await worker.close()
+            server.close()
+
+    asyncio.run(_run())
+    assert all(f.closed for f in disk_fallbacks)
+
+
+@pytest.mark.skipif(not is_local_ipc_supported(), reason='Linux AF_UNIX SOCK_SEQPACKET + /dev/shm required')
+def test_local_ipc_concurrent_get_wakes_all_waiters_on_disconnect_and_close():
+    """Verify multiple concurrent server.get() waiters all wake and raise on
+    worker disconnect, _mark_failed(), and server.close()."""
+
+    async def _connect_pair():
+        server = LocalIPCServer(1)
+        sock_path, token = server.prepare_listen()
+        out_q: asyncio.Queue = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+        fut = loop.run_in_executor(None, server.accept_all, token, lambda: None, 5.0)
+        await asyncio.sleep(0.02)
+        worker = LocalIPCWorker(sock_path, 0, token, 1, on_input=lambda _: None, get_output=out_q.get)
+        await fut
+        return server, worker
+
+    async def _run():
+        # Case A: Two concurrent server.get(0) tasks both wake & raise on worker disconnect.
+        server1, worker1 = await _connect_pair()
+        try:
+            t1 = asyncio.create_task(server1.get(0))
+            t2 = asyncio.create_task(server1.get(0))
+            await asyncio.sleep(0.02)
+            assert not t1.done() and not t2.done()
+            await worker1.close()
+            results = await asyncio.wait_for(asyncio.gather(t1, t2, return_exceptions=True), timeout=2.0)
+            for res in results:
+                assert isinstance(res, RuntimeError)
+                assert 'disconnected' in str(res) or 'closed' in str(res)
+            # Subsequent get() also raises immediately.
+            with pytest.raises(RuntimeError, match='disconnected|closed'):
+                await asyncio.wait_for(server1.get(0), timeout=1.0)
+        finally:
+            await worker1.close()
+            server1.close()
+
+        # Case B: Two concurrent server.get(0) tasks both wake & raise on _mark_failed().
+        server2, worker2 = await _connect_pair()
+        try:
+            t1 = asyncio.create_task(server2.get(0))
+            t2 = asyncio.create_task(server2.get(0))
+            await asyncio.sleep(0.02)
+            server2._mark_failed(RuntimeError('synthetic rank failure'))
+            results = await asyncio.wait_for(asyncio.gather(t1, t2, return_exceptions=True), timeout=2.0)
+            for res in results:
+                assert isinstance(res, RuntimeError)
+                assert 'synthetic rank failure' in str(res)
+        finally:
+            await worker2.close()
+            server2.close()
+
+        # Case C: Two concurrent server.get(0) tasks both wake & raise cleanly on server.close().
+        server3, worker3 = await _connect_pair()
+        try:
+            t1 = asyncio.create_task(server3.get(0))
+            t2 = asyncio.create_task(server3.get(0))
+            await asyncio.sleep(0.02)
+            assert not t1.done() and not t2.done()
+            # server.close() must complete without raising while waking all waiters.
+            server3.close()
+            results = await asyncio.wait_for(asyncio.gather(t1, t2, return_exceptions=True), timeout=2.0)
+            for res in results:
+                assert isinstance(res, RuntimeError)
+                assert 'closed' in str(res)
+            with pytest.raises(RuntimeError, match='closed'):
+                await asyncio.wait_for(server3.get(0), timeout=1.0)
+        finally:
+            await worker3.close()
+            server3.close()
+
+    asyncio.run(_run())
