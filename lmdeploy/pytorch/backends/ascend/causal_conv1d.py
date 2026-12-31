@@ -38,6 +38,10 @@ class AscendCausalConv1dImpl(CausalConv1dImpl):
         weight = self._weight_2d(weight)
         x = x.squeeze(0)
 
+        if self.use_kda and getattr(gated_delta_meta, 'ssm_state_meta', None) is not None:
+            from lmdeploy.pytorch.kernels.ascend.triton_ops.kda_prefill_conv import indexed_conv
+            return indexed_conv(x, weight, conv_state, gated_delta_meta).unsqueeze(0)
+
         is_ring = conv_state.size(1) > weight.size(1)
         if (self.use_kda and gated_delta_meta.is_decoding
                 and not gated_delta_meta.is_multi_token_decoding and not is_ring):

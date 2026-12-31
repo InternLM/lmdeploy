@@ -74,8 +74,8 @@ class SSMStatePlan:
         specs = model_config.state_cache_specs
         if not specs and model_config.states_shapes:
             raise ValueError('Model does not declare compact state payloads.')
-        if specs and get_backend().get_name() != 'cuda':
-            raise ValueError('Compact state execution currently requires the CUDA backend.')
+        if specs and get_backend().get_name() not in ('cuda', 'ascend'):
+            raise ValueError('Compact state execution currently requires the CUDA or Ascend backend.')
         if specs and not model_config.state_cache_is_indexed:
             raise ValueError('Model does not declare indexed state payloads.')
         plan = cls(specs, capacity)
@@ -99,7 +99,10 @@ class SSMStatePlan:
         self.unit_specs = build_state_cache_tensor_specs((), state_specs=unit_specs)
         self.auxiliary_specs = build_state_cache_tensor_specs((), state_specs=auxiliary_specs)
         backend = get_backend().get_cache_backend() if self.tensor_specs else None
-        self._unit_layout = backend.build_state_layout(self.unit_specs) if self.unit_specs else None
+        self._unit_layout = None
+        if self.unit_specs:
+            build = getattr(backend, 'build_compact_state_layout', backend.build_state_layout)
+            self._unit_layout = build(self.unit_specs)
         self._auxiliary_layout = backend.build_state_layout(self.auxiliary_specs) if self.auxiliary_specs else None
 
     def allocate(self, device: torch.device | str) -> tuple[CacheAllocation, CacheAllocation]:

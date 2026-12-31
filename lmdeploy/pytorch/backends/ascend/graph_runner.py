@@ -166,6 +166,17 @@ def fill_buffers_cudagraph(
         state_ids = kwargs['state_ids']
         input_buffers['state_ids'].fill_(0)
         input_buffers['state_ids'][:batch_size].copy_(state_ids)
+        compact = getattr(attn_metadata, 'ssm_state_meta', None)
+        if compact is not None:
+            from lmdeploy.pytorch.compact_state import SSMStateMetadata
+            from lmdeploy.pytorch.kernels.cuda.compact_state import stage_compact_state_ids
+            if graph_meta.ssm_state_id_buffers is None:
+                rows = input_buffers['state_ids'].numel()
+                graph_meta.ssm_state_id_buffers = SSMStateMetadata(
+                    *(t.new_empty((rows, *t.shape[1:])) for t in (
+                        compact.state_ids, compact.input_state_ids, compact.output_state_ids)))
+            stage_compact_state_ids(compact, graph_meta.ssm_state_id_buffers)
+            attn_metadata.ssm_state_meta = graph_meta.ssm_state_id_buffers
 
         if cache_seqlens is not None:
             input_buffers['cache_seqlens'].fill_(0)

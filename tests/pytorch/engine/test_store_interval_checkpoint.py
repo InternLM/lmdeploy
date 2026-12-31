@@ -67,6 +67,23 @@ def test_split_prefill_only_when_interval_save_has_credit(monkeypatch, release_b
         _finish_store_maker(maker)
 
 
+def test_final_only_backend_splits_for_optional_store_boundary(monkeypatch):
+    monkeypatch.setattr(envs, 'store_checkpoint_interval', 256)
+    monkeypatch.setattr(envs, 'store_checkpoint_keep', 1)
+    maker, _ = _interval_maker(width=4, budget=512, requests=2, store_credits=8)
+    maker.scheduler.seq_meta.compact_prefill_checkpoint_stride = 0
+    try:
+        seq = maker.scheduler.add_session(0).add_sequence([1] * 321)
+        chunks = []
+        internal, = _advance(maker, seq, chunk_lengths=chunks)
+        endpoint, = _advance(maker, seq, chunk_lengths=chunks)
+        assert chunks == [64, 256]
+        assert internal.state.boundary_tokens == 64 and not internal.block_ids
+        assert endpoint.state.boundary_tokens == 320 and endpoint.block_ids
+    finally:
+        _finish_store_maker(maker)
+
+
 def test_interval_split_rechecks_capacity_on_continuation(monkeypatch):
     monkeypatch.setattr(envs, 'store_checkpoint_interval', 256)
     monkeypatch.setattr(envs, 'store_checkpoint_keep', 2)

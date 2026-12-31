@@ -631,7 +631,8 @@ class AscendOpsBackend(DefaultOpsBackend):
             cache_seqlens = (kv_seqlens - q_seqlens).contiguous()
 
             states_shapes = step_context.model_config.states_shapes
-            if not is_decoding and not is_multi_token_decoding and len(states_shapes) > 0:
+            if (not is_decoding and not is_multi_token_decoding and len(states_shapes) > 0
+                    and getattr(step_context, 'ssm_state_meta', None) is None):
                 has_initial_state = ~(q_seqlens == kv_seqlens)
                 # Ascend convolution states are [..., tokens, channels].
                 conv_state_len = states_shapes[0][0][-2]
@@ -693,6 +694,11 @@ class AscendOpsBackend(DefaultOpsBackend):
             # Independent drafts carry is_dummy but do not have SSM state IDs.
             attn_metadata.cache_write_mask = (torch.zeros_like(kv_seqlens, dtype=torch.bool)
                                               if step_context.is_dummy else kv_seqlens > 0)
+        if getattr(step_context, 'ssm_state_meta', None) is not None:
+            prefill = step_context.ssm_prefill_meta
+            if prefill is not None and prefill.needs_interior_checkpoint:
+                raise ValueError('Ascend KDA requires a forward boundary for each prefill checkpoint.')
+            attn_metadata.ssm_state_meta = step_context.ssm_state_meta
         step_context.attn_metadata = attn_metadata
 
         cls.dist_meta = get_dist_meta()

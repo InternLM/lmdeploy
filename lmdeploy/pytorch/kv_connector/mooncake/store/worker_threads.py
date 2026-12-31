@@ -31,6 +31,19 @@ from .data import (
 logger = get_logger('lmdeploy')
 
 
+def _publication_address(buffer: np.ndarray | torch.Tensor) -> int:
+    return buffer.data_ptr() if isinstance(buffer, torch.Tensor) else buffer.ctypes.data
+
+
+def _validate_publication_buffer(buffer):
+    if isinstance(buffer, torch.Tensor):
+        valid = buffer.dtype == torch.uint8 and buffer.is_contiguous()
+    else:
+        valid = buffer is not None and buffer.dtype == np.uint8 and buffer.flags.c_contiguous
+    if not valid or buffer.shape[-1] != PUBLICATION_ID_BYTES:
+        raise ValueError('Tagged Store shards require registered publication scratch buffers.')
+
+
 class _GPUFenceError(RuntimeError):
     """GPU ownership could not be proven terminal; keep scheduler leases."""
 
@@ -153,7 +166,7 @@ class KVCacheStoreSendingThread(threading.Thread):
         replicate_config: Any = None,
         state_registrations: tuple[MooncakeStoreStateRegistration, ...] = (),
         routed_experts_cache: torch.Tensor | None = None,
-        publication_buffer: np.ndarray | None = None,
+        publication_buffer: np.ndarray | torch.Tensor | None = None,
     ) -> None:
         super().__init__(name='MooncakeKVCacheStoreSender', daemon=True)
         if not registrations or len(registrations) != len(row_block_sizes):
@@ -163,10 +176,8 @@ class KVCacheStoreSendingThread(threading.Thread):
         if key_metadata.tp_size != tp_size:
             raise ValueError('sender tp_size must match Mooncake key metadata')
 
-        if key_metadata.tagged_shards and (publication_buffer is None or publication_buffer.dtype != np.uint8
-                                          or not publication_buffer.flags.c_contiguous
-                                          or publication_buffer.shape[-1] != PUBLICATION_ID_BYTES):
-            raise ValueError('Tagged Store shards require registered publication scratch buffers.')
+        if key_metadata.tagged_shards:
+            _validate_publication_buffer(publication_buffer)
         self.publication_buffer = publication_buffer
         self.store = store
         self.registrations = registrations
@@ -331,7 +342,11 @@ class KVCacheStoreSendingThread(threading.Thread):
         if self.key_metadata.tagged_shards:
             if len(request.publication_id) != PUBLICATION_ID_BYTES:
                 raise ValueError('Invalid Store publication ID length.')
-            self.publication_buffer[:] = np.frombuffer(request.publication_id, dtype=np.uint8)
+            tag = np.frombuffer(request.publication_id, dtype=np.uint8)
+            if isinstance(self.publication_buffer, torch.Tensor):
+                self.publication_buffer.copy_(torch.from_numpy(tag.copy()))
+            else:
+                self.publication_buffer[:] = tag
         missing_entries = [entries[index] for index in missing]
         missing_keys = [entry.key for entry in missing_entries]
         addresses = []
@@ -347,7 +362,7 @@ class KVCacheStoreSendingThread(threading.Thread):
                 block_addresses, block_sizes = _scatter_state(
                     self.state_rows, self.num_state_slots, entry.source_index)
             if self.key_metadata.tagged_shards:
-                block_addresses.append(self.publication_buffer.ctypes.data)
+                block_addresses.append(_publication_address(self.publication_buffer))
                 block_sizes.append(PUBLICATION_ID_BYTES)
             addresses.append(block_addresses)
             sizes.append(block_sizes)
@@ -524,7 +539,7 @@ class KVCacheStoreRecvingThread(threading.Thread):
         completion_callback: Callable[..., None],
         state_registrations: tuple[MooncakeStoreStateRegistration, ...] = (),
         routed_experts_cache: torch.Tensor | None = None,
-        publication_buffer: np.ndarray | None = None,
+        publication_buffer: np.ndarray | torch.Tensor | None = None,
     ) -> None:
         super().__init__(name='MooncakeKVCacheStoreReceiver', daemon=True)
         if not registrations or len(registrations) != len(row_block_sizes):
@@ -534,10 +549,8 @@ class KVCacheStoreRecvingThread(threading.Thread):
         if key_metadata.tp_size != tp_size:
             raise ValueError('receiver tp_size must match Mooncake key metadata')
 
-        if key_metadata.tagged_shards and (publication_buffer is None or publication_buffer.dtype != np.uint8
-                                          or not publication_buffer.flags.c_contiguous
-                                          or publication_buffer.shape[-1] != PUBLICATION_ID_BYTES):
-            raise ValueError('Tagged Store shards require registered publication scratch buffers.')
+        if key_metadata.tagged_shards:
+            _validate_publication_buffer(publication_buffer)
         self.publication_buffer = publication_buffer
         self.store = store
         self.registrations = registrations
@@ -618,7 +631,7 @@ class KVCacheStoreRecvingThread(threading.Thread):
             if len(keys) > len(self.publication_buffer):
                 raise ValueError('Store load exceeds registered publication scratch capacity.')
             for index, (parts, lengths) in enumerate(zip(addresses, sizes, strict=True)):
-                parts.append(self.publication_buffer[index].ctypes.data)
+                parts.append(_publication_address(self.publication_buffer[index]))
                 lengths.append(PUBLICATION_ID_BYTES)
 
         return keys, addresses, sizes
@@ -701,6 +714,8 @@ class KVCacheStoreRecvingThread(threading.Thread):
             return False
         if self.key_metadata.tagged_shards:
             tags = self.publication_buffer[:len(keys)]
+            if isinstance(tags, torch.Tensor):
+                tags = tags.cpu().numpy()
             num_blocks = len(request.block_ids)
             kv_tags = tags[:num_blocks]
             # R3 objects exist only on the output rank, not in the common TP digest.

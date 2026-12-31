@@ -136,6 +136,7 @@ class AscendKdaImpl(KdaImpl):
     ):
         """Run KDA and save each speculative state so decoding can resume after
         a rejection."""
+        ids = getattr(metadata, 'ssm_state_meta', None)
         mixed_qkv = self.conv.forward(mixed_qkv, conv_weight, conv_bias, conv_state, metadata, activation='silu')
         q, k, v = mixed_qkv.split(num_heads * head_dim, dim=-1)
         q = self._heads(q, num_heads, head_dim)
@@ -147,7 +148,25 @@ class AscendKdaImpl(KdaImpl):
         state_ids = metadata.state_ids.long()
         decode = metadata.is_decoding or metadata.is_multi_token_decoding
         pool = None
-        if metadata.is_decoding and recurrent_state.dim() == 4:
+        if ids is not None:
+            from lmdeploy.pytorch.kernels.ascend.triton_ops.kda_state import copy_state_rows
+
+            from .kda_state import recurrent_rows
+
+            flat, stride = recurrent_rows(recurrent_state)
+            # All layers share the same packed unit stride and submitted IDs.
+            if not hasattr(metadata, 'kda_unit_rows'):
+                src = ids.input_state_ids.clamp_min(0) * stride
+                table = ids.output_state_ids * stride
+                dst = table[:, 0].masked_fill(table[:, 0] <= 0, -1)
+                metadata.kda_unit_rows = src, dst, table.clamp_min(0)
+            src, dst, indices = metadata.kda_unit_rows
+            if decode:
+                # AscendC consumes the first destination as input. Never
+                # stage into a shared checkpoint or a padded destination.
+                copy_state_rows(flat, flat, src, dst)
+                pool = flat
+        elif metadata.is_decoding and recurrent_state.dim() == 4:
             pool, indices = recurrent_state, metadata.conv_state_indices.clamp_min(0)
         elif decode and recurrent_state.dim() == 5 and recurrent_state.device.type == 'npu':
             # The AscendC recurrent op supports a table of output slots, one
@@ -241,7 +260,11 @@ class AscendKdaImpl(KdaImpl):
                 _store_ring(recurrent_state, state_ids, write, padded[1:].to(recurrent_state.dtype))
             return torch.stack(outs, dim=2).reshape(orig)
 
-        initial, ring, read_slots = self._select_state(recurrent_state, state_ids, metadata)
+        if ids is None:
+            initial, ring, read_slots = self._select_state(recurrent_state, state_ids, metadata)
+        else:
+            initial = flat.new_empty((src.numel(), *flat.shape[1:]))
+            copy_state_rows(flat, initial, src_ids=src)
 
         if getattr(metadata, 'has_initial_state', None) is not None:
             initial = initial.clone()
@@ -274,5 +297,8 @@ class AscendKdaImpl(KdaImpl):
             state_v_first=True,
             use_qk_l2norm_in_kernel=True,
         )
-        self._write_state(recurrent_state, state_ids, final_state, metadata, ring, read_slots, prefill=True)
+        if ids is None:
+            self._write_state(recurrent_state, state_ids, final_state, metadata, ring, read_slots, prefill=True)
+        else:
+            copy_state_rows(final_state.contiguous(), flat, dst_ids=dst)
         return output

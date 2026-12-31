@@ -169,8 +169,8 @@ def select_compact_state_ids(bank_ids: torch.Tensor, input_ids: torch.Tensor, wi
         if (decode_ids.shape != (batch,) or decode_ids.dtype != torch.int64
                 or decode_ids.device != bank_ids.device or not decode_ids.is_contiguous()):
             raise ValueError('Decode checkpoint IDs must match the bank rows and device.')
-    if bank_ids.device.type != 'cuda':
-        raise ValueError('Dynamic compact selection requires CUDA; host binding is a separate owner operation.')
+    if bank_ids.device.type not in ('cuda', 'npu'):
+        raise ValueError('Dynamic compact selection requires CUDA or NPU; host binding is a separate owner operation.')
     next_inputs = torch.empty_like(input_ids)
     next_outputs = bank_ids.new_empty((batch, width))
     if batch:
@@ -218,8 +218,8 @@ def stage_compact_state_ids(source, destination):
             or destination.output_state_ids.shape[1] != width):
         raise ValueError('Compact graph staging requires matching bank/update widths and sufficient batch capacity.')
     if (source.input_state_ids.device != destination.input_state_ids.device
-            or source.input_state_ids.device.type != 'cuda'):
-        raise ValueError('Compact graph staging requires CUDA tables on the same device.')
+            or source.input_state_ids.device.type not in ('cuda', 'npu')):
+        raise ValueError('Compact graph staging requires CUDA or NPU tables on the same device.')
     if padded_batch:
         _stage_ids[(triton.cdiv(padded_batch, 32),)](
             source.state_ids, source.input_state_ids, source.output_state_ids,

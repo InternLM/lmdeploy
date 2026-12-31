@@ -145,7 +145,7 @@ class MooncakeStoreWorker:
         self._routed_experts_cache: torch.Tensor | None = None
         self._completed_digests: dict[RequestId, bytes] = {}
         self._state_publication_mismatches: set[RequestId] = set()
-        self._publication_buffer: np.ndarray | None = None
+        self._publication_buffer: np.ndarray | torch.Tensor | None = None
         self._inflight_save_ids: set[int] = set()
         self._completed_saves: dict[int, bool] = {}
 
@@ -579,13 +579,19 @@ class MooncakeStoreWorker:
                 kv_caches, state_registrations, row_block_sizes, cache_schema))
         publication_registration = ()
         if compact:
-            # Registered host tags avoid GPU copies/synchronization in the I/O threads.
+            # Ascend fabric requires device addresses for *every* fragment,
+            # including the small publication tags. CUDA registers host tags.
             # Sender and receiver use disjoint rows; GET needs one extra row for state.
             load_rows = self._cache_config.num_gpu_blocks * (2 if route_shape else 1) + 1
             rows = 1 + (load_rows if self.kv_role != 'kv_producer' else 0)
-            buf = np.empty((rows, PUBLICATION_ID_BYTES), dtype=np.uint8)
+            if tensor.device.type == 'npu':
+                buf = torch.empty((rows, PUBLICATION_ID_BYTES), dtype=torch.uint8, device=tensor.device)
+                address = buf.data_ptr()
+            else:
+                buf = np.empty((rows, PUBLICATION_ID_BYTES), dtype=np.uint8)
+                address = buf.ctypes.data
             self._publication_buffer = buf
-            publication_registration = (MooncakeStoreRegistration('publication_ids', buf.ctypes.data, buf.nbytes),)
+            publication_registration = (MooncakeStoreRegistration('publication_ids', address, buf.nbytes),)
             self.key_metadata = replace(self.key_metadata, tagged_shards=True)
         total = len(registrations) + len(state_registrations) + len(route_registrations) + len(publication_registration)
         total_bytes = sum(registration.size for registration in registrations)

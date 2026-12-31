@@ -147,8 +147,8 @@ def get_store_interval_checkpoint(seq: 'SchedulerSequence', start: int, end: int
     """Find the first selected, safe internal boundary in this forward."""
     meta = seq._seq_meta
     stride = meta.compact_prefill_checkpoint_stride
-    if (interval <= 0 or not stride or not meta.enable_mooncake_store or not meta.prefill_save_last_only
-            or interval % meta.prefill_save_alignment or interval % stride or seq.history_embeddings
+    if (interval <= 0 or not meta.enable_mooncake_store or not meta.prefill_save_last_only
+            or interval % meta.prefill_save_alignment or (stride and interval % stride) or seq.history_embeddings
             or seq.logprob_start_pos >= 0):
         return 0
     points = store_grid_points(get_last_prefill_save_step(seq), interval, envs.store_checkpoint_keep,
@@ -299,10 +299,10 @@ def plan_long_context_chunk(seq: 'SchedulerSequence',
     # A compact forward exports one snapshot per row. If two selected states (or an
     # internal state and the ordinary endpoint) fall in one chunk, split at the first.
     interval = seq._seq_meta.store_checkpoint_interval
-    if interval and stride:
+    if interval:
         internal = get_store_interval_checkpoint(seq, start, end, interval)
         if internal:
-            needs_cut = (checkpoint_step or (internal - start) % stride
+            needs_cut = (not stride or checkpoint_step or (internal - start) % stride
                          or get_store_interval_checkpoint(seq, internal, end, interval))
             if internal == end or not needs_cut:
                 checkpoint_step = internal
