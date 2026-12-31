@@ -92,10 +92,8 @@ class DefaultRMSNormGatedImpl(RMSNormGatedImpl):
                 residual: torch.Tensor | None = None,
                 prenorm: bool = False,
                 residual_in_fp32: bool = False):
-        """Call pure-PyTorch FP32 reference for sigmoid/CPU, or FLA for CUDA
-        SiLU."""
-        if (residual is None and not prenorm and not residual_in_fp32
-                and (self.activation == 'sigmoid' or not x.is_cuda)):
+        """Call pure-PyTorch FP32 reference on CPU, or FLA on CUDA."""
+        if not x.is_cuda and residual is None and not prenorm and not residual_in_fp32:
             x_f32 = x.to(torch.float32)
             normed = x_f32 * torch.rsqrt(x_f32.square().mean(-1, keepdim=True) + self.eps)
             if weight is not None:
