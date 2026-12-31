@@ -189,6 +189,20 @@ def test_filter_minp_sorted():
     torch.testing.assert_close(out, gt)
 
 
+def test_filter_ngram_with_missing_stop_token():
+    from lmdeploy.pytorch.engine.logits_process import _filter_repetition_ngram_
+
+    scores = torch.ones((2, 8))
+    generated_ids = torch.tensor([[1, 2, 1, 2], [1, 2, 1, 2]])
+    stop_words = torch.tensor([[2], [-1]])
+    _filter_repetition_ngram_(scores, stop_words, generated_ids, None,
+                              torch.tensor([2, 2]), 2, 4)
+
+    assert scores[0, 2] == 0
+    assert torch.isneginf(scores[0]).sum() == 7
+    assert torch.equal(scores[1], torch.ones(8))
+
+
 def test_filter_ngram():
     from lmdeploy.pytorch.engine.logits_process import _filter_repetition_ngram_
     vocab_size = 100
