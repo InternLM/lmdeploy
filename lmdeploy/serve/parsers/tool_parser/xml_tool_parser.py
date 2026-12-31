@@ -403,7 +403,11 @@ class XmlToolParser(ToolParser):
             )
             self._name_emitted = True
 
-        should_close = self._payload_closed or final
+        tail = text[consumed:].strip()
+        close_tag = self.get_tool_close_tag()
+        unparsed_tail = self._state.phase == 'arg_start' and bool(tail) and tail != close_tag
+        should_close = self._payload_closed or (
+            final and self._state.phase not in ('arg_name', 'arg_value') and not unparsed_tail)
         if should_close and not self._has_emitted_json_start:
             json_fragments.append('{')
             self._has_emitted_json_start = True

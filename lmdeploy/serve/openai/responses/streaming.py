@@ -22,7 +22,12 @@ from lmdeploy.serve.openai.responses.protocol import (
     ResponsesRequest,
     ResponsesResponse,
 )
-from lmdeploy.serve.openai.responses.response import make_reasoning_item, make_response, response_metadata_kwargs
+from lmdeploy.serve.openai.responses.response import (
+    function_call_status,
+    make_reasoning_item,
+    make_response,
+    response_metadata_kwargs,
+)
 from lmdeploy.serve.openai.utils import filter_parallel_tool_call_deltas
 
 
@@ -269,7 +274,7 @@ async def stream_response(parsed_stream,
             call_id=state['call_id'],
             name=state['name'],
             arguments=state['arguments'],
-            status='completed',
+            status=function_call_status(state['arguments'], finish_reason),
         ) for _, state in sorted(tool_states.items(), key=lambda item: item[1]['output_index'])
     ]
     final_response = make_response(
@@ -354,7 +359,7 @@ async def stream_response(parsed_stream,
             'call_id': state['call_id'],
             'name': state['name'],
             'arguments': state['arguments'],
-            'status': 'completed',
+            'status': function_call_status(state['arguments'], finish_reason),
         }
         yield _sse(
             'response.function_call_arguments.done',

@@ -118,6 +118,28 @@ def test_responses_tool_call_response_shape():
     }
 
 
+def test_responses_truncated_tool_call_is_incomplete():
+    request = ResponsesRequest(model='fake-model', input='Hi')
+
+    response = make_response(
+        request=request,
+        model_name='fake-model',
+        created_time=123,
+        text='',
+        tool_calls=[
+            ToolCall(id='call_123', function=FunctionCall(name='search', arguments='{"query": "lmdeploy"}')),
+            ToolCall(id='call_456', function=FunctionCall(name='weather', arguments='{"city": "Par')),
+        ],
+        input_tokens=8,
+        output_tokens=2,
+        reasoning_tokens=0,
+        finish_reason='length',
+    ).model_dump(exclude_none=True)
+
+    assert response['status'] == 'incomplete'
+    assert [item['status'] for item in response['output']] == ['completed', 'incomplete']
+
+
 def test_responses_parallel_tool_calls_false_keeps_first_tool_call():
     request = ResponsesRequest(model='fake-model',
                                input='Hi',

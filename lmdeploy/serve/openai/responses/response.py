@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any, Literal
 
 import shortuuid
@@ -86,6 +87,16 @@ def _response_error_from_finish_reason(finish_reason: str | None,
     return None
 
 
+def function_call_status(arguments: str, finish_reason: str | None) -> Literal['completed', 'incomplete']:
+    """Return incomplete when a cut-off call has invalid JSON arguments."""
+    if finish_reason in ('length', 'error', 'abort'):
+        try:
+            json.loads(arguments)
+        except (ValueError, RecursionError):
+            return 'incomplete'
+    return 'completed'
+
+
 def make_reasoning_item(
     text: str,
     *,
@@ -143,14 +154,15 @@ def make_response(*,
                 continue
             function = tool_call.function
             call_id = getattr(tool_call, 'id', None) or f'call_{shortuuid.random()}'
+            arguments = function.arguments or ''
             output.append(
                 ResponseOutputFunctionCall(
                     id=call_id,
                     type='function_call',
                     call_id=call_id,
                     name=function.name,
-                    arguments=function.arguments or '',
-                    status='completed',
+                    arguments=arguments,
+                    status=function_call_status(arguments, finish_reason),
                 ))
     return ResponsesResponse(
         id=request.request_id,

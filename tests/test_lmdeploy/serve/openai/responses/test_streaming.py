@@ -9,9 +9,11 @@ import pytest
 
 from lmdeploy.serve.core.chat_runner import ChatStreamChunk
 from lmdeploy.serve.core.exceptions import ErrorCode, RequestError
-from lmdeploy.serve.openai.protocol import DeltaFunctionCall, DeltaMessage, DeltaToolCall
+from lmdeploy.serve.openai.protocol import ChatCompletionRequest, DeltaFunctionCall, DeltaMessage, DeltaToolCall
 from lmdeploy.serve.openai.responses import ResponsesRequest
 from lmdeploy.serve.openai.responses.streaming import stream_response
+from lmdeploy.serve.parsers import ResponseParserManager
+from lmdeploy.serve.parsers.tool_parser import ToolParserManager
 
 
 async def _parsed_stream(result_generator, response_parser):
@@ -323,6 +325,152 @@ def test_responses_streaming_tool_call_events(sse_payloads):
     assert done['item']['status'] == 'completed'
     assert payloads[-1]['response']['output'][0]['type'] == 'function_call'
     assert payloads[-1]['response']['output'][0]['status'] == 'completed'
+
+
+@pytest.mark.parametrize(('finish_reason', 'terminal_event', 'expected_statuses'), [
+    ('length', 'response.incomplete', ['completed', 'incomplete']),
+    ('stop', 'response.completed', ['completed', 'completed']),
+])
+def test_responses_streaming_truncated_tool_call_is_incomplete(finish_reason, terminal_event, expected_statuses,
+                                                               sse_payloads):
+    request = ResponsesRequest(model='fake-model', input='Hi there', stream=True)
+
+    class _TruncatedToolParser:
+        reasoning_tokens = 0
+
+        def stream_chunk(self, delta_text: str, delta_token_ids: list[int], **kwargs):
+            return [(
+                DeltaMessage(
+                    role='assistant',
+                    tool_calls=[
+                        DeltaToolCall(index=0, id='call_123',
+                                      function=DeltaFunctionCall(name='search', arguments='{"query": "lmdeploy"}')),
+                        DeltaToolCall(index=1, id='call_456',
+                                      function=DeltaFunctionCall(name='weather', arguments=delta_text)),
+                    ],
+                ),
+                True,
+            )]
+
+    async def _result_generator():
+        yield SimpleNamespace(
+            response='{"city": "Par' if finish_reason == 'length' else '{"city": "Paris"}',
+            token_ids=[101],
+            input_token_len=8,
+            generate_token_len=1,
+            finish_reason=finish_reason,
+        )
+
+    async def _collect_events():
+        return [
+            event async for event in stream_response(
+                _parsed_stream(_result_generator(), _TruncatedToolParser()),
+                request=request,
+                model_name='fake-model',
+                created_time=123,
+            )
+        ]
+
+    payloads = sse_payloads(asyncio.run(_collect_events()))
+    done_items = [payload['item'] for payload in payloads if payload['type'] == 'response.output_item.done']
+
+    assert [item['status'] for item in done_items] == expected_statuses
+    assert payloads[-1]['type'] == terminal_event
+    assert [item['status'] for item in payloads[-1]['response']['output']] == expected_statuses
+
+
+@pytest.mark.parametrize(('parser_name', 'raw_output'), [
+    (
+        'glm47',
+        '<tool_call>search<arg_key>query</arg_key><arg_value>lmdeploy</arg_value></tool_call>'
+        '<tool_call>weather<arg_key>city</arg_key><arg_value>Paris</arg_value>'
+        '<arg_key>days</arg_key><arg_value>3',
+    ),
+    (
+        'glm47',
+        '<tool_call>search<arg_key>query</arg_key><arg_value>lmdeploy</arg_value></tool_call>'
+        '<tool_call>weather<arg_key>city</arg_key><arg_value>',
+    ),
+    (
+        'glm47',
+        '<tool_call>search<arg_key>query</arg_key><arg_value>lmdeploy</arg_value></tool_call>'
+        '<tool_call>weather<arg_key>city</arg_key><arg_value>Paris</arg_value><arg_key>da',
+    ),
+    (
+        'qwen3coder',
+        '<tool_call><function=search><parameter=query>lmdeploy</parameter></function></tool_call>'
+        '<tool_call><function=weather><parameter=city>Paris</parameter>'
+        '<parameter=days>3',
+    ),
+    (
+        'qwen3coder',
+        '<tool_call><function=search><parameter=query>lmdeploy</parameter></function></tool_call>'
+        '<tool_call><function=weather><parameter=city>',
+    ),
+    (
+        'qwen3coder',
+        '<tool_call><function=search><parameter=query>lmdeploy</parameter></function></tool_call>'
+        '<tool_call><function=weather><parameter=city>Paris</parameter><parameter=da',
+    ),
+])
+def test_responses_streaming_xml_parser_truncated_tool_call_is_incomplete(parser_name, raw_output, sse_payloads):
+    request = ResponsesRequest(model='fake-model', input='Hi there', stream=True)
+    tools = [
+        {
+            'type': 'function',
+            'function': {
+                'name': 'search',
+                'parameters': {'type': 'object', 'properties': {'query': {'type': 'string'}}},
+            },
+        },
+        {
+            'type': 'function',
+            'function': {
+                'name': 'weather',
+                'parameters': {
+                    'type': 'object',
+                    'properties': {'city': {'type': 'string'}, 'days': {'type': 'integer'}},
+                },
+            },
+        },
+    ]
+    parser_cls = ResponseParserManager.get('default')
+    orig_reasoning = parser_cls.reasoning_parser_cls
+    orig_tool = parser_cls.tool_parser_cls
+    parser_cls.reasoning_parser_cls = None
+    parser_cls.tool_parser_cls = ToolParserManager.get(parser_name)
+    try:
+        parser = parser_cls(
+            ChatCompletionRequest(model='fake-model', messages=[], stream=True, tools=tools, tool_choice='auto'))
+
+        async def _result_generator():
+            yield SimpleNamespace(
+                response=raw_output,
+                token_ids=[101],
+                input_token_len=8,
+                generate_token_len=1,
+                finish_reason='length',
+            )
+
+        async def _collect_events():
+            return [
+                event async for event in stream_response(
+                    _parsed_stream(_result_generator(), parser),
+                    request=request,
+                    model_name='fake-model',
+                    created_time=123,
+                )
+            ]
+
+        payloads = sse_payloads(asyncio.run(_collect_events()))
+    finally:
+        parser_cls.reasoning_parser_cls = orig_reasoning
+        parser_cls.tool_parser_cls = orig_tool
+
+    done_items = [payload['item'] for payload in payloads if payload['type'] == 'response.output_item.done']
+    assert [item['status'] for item in done_items] == ['completed', 'incomplete']
+    assert payloads[-1]['type'] == 'response.incomplete'
+    assert [item['status'] for item in payloads[-1]['response']['output']] == ['completed', 'incomplete']
 
 
 @pytest.mark.parametrize(('parallel_tool_calls', 'expected_call_ids'), [
