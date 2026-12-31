@@ -292,26 +292,20 @@ def test_responses_groups_parallel_function_calls_into_one_message():
     ]
 
 
-def test_responses_rejects_non_string_function_call_arguments():
+@pytest.mark.parametrize('arguments', [{'query': 'lmdeploy'}, {}, [], False, 0, None])
+def test_responses_rejects_non_string_function_call_arguments(arguments):
     request = ResponsesRequest(
         model='fake-model',
         input=[{
             'type': 'function_call',
             'call_id': 'call_123',
             'name': 'search',
-            'arguments': {
-                'query': 'lmdeploy',
-            },
+            'arguments': arguments,
         }],
     )
 
-    try:
+    with pytest.raises(ValueError, match='Unsupported `arguments` in function_call item'):
         messages_from_input(request)
-    except ValueError as err:
-        assert 'Unsupported `arguments` in function_call item' in str(err)
-    else:
-        raise AssertionError(
-            'non-string function_call arguments should be rejected')
 
 
 def test_responses_maps_function_call_output_text_parts():

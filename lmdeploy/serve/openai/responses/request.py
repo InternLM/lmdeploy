@@ -336,7 +336,7 @@ def messages_from_input(request: ResponsesRequest) -> list[dict[str, Any]]:
             name = item.get('name')
             if not call_id or not name:
                 raise ValueError(f'Missing `call_id` or `name` in function_call item at index {idx}.')
-            arguments = item.get('arguments') or ''
+            arguments = item.get('arguments', '')
             if not isinstance(arguments, str):
                 raise ValueError(f'Unsupported `arguments` in function_call item at index {idx}. Expected string.')
             call = dict(id=call_id, type='function', function=dict(name=name, arguments=arguments))
