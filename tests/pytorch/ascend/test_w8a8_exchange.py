@@ -82,35 +82,27 @@ def test_shared_expert_falls_back_without_custom_op(monkeypatch):
     assert shared_expert_w8a8(None, None, None, None, None, 0.0) is None
 
 
-@pytest.mark.parametrize('mc2,dfc,mega,rows,expected', [
-    (0, 0, 0, 8, 'ALLTOALL'),
-    (1, 0, 0, 8, 'MC2'),
-    (0, 1, 0, 8, 'DFC'),
-    (0, 0, 1, 8, 'MEGA'),
-    (0, 1, 1, 512, 'DFC'),
-    (1, 1, 1, 8, 'MC2'),
-    (1, 1, 1, 513, 'MEGA'),
-    (0, 1, 0, 513, 'ALLTOALL'),
-    (0, 0, 1, 1025, 'ALLTOALL'),
+@pytest.mark.parametrize('mc2,dfc,rows,expected', [
+    (0, 0, 8, 'ALLTOALL'),
+    (1, 0, 8, 'MC2'),
+    (0, 1, 512, 'DFC'),
+    (1, 1, 512, 'MC2'),
+    (0, 1, 513, 'ALLTOALL'),
+    (1, 1, 513, 'ALLTOALL'),
+    (1, 1, 1024, 'ALLTOALL'),
 ])
-def test_glm_prefill_route(monkeypatch, mc2, dfc, mega, rows, expected):
-    import sys
-
+def test_glm_prefill_route(monkeypatch, mc2, dfc, rows, expected):
     from lmdeploy.pytorch.backends.ascend.op_backend import _select_glm_prefill_dispatch
 
     monkeypatch.setenv('LMDEPLOY_ASCEND_FUSED_MOE', '1')
     monkeypatch.setenv('LMDEPLOY_ASCEND_PREFILL_MC2', str(mc2))
     monkeypatch.setenv('LMDEPLOY_ASCEND_PREFILL_DFC', str(dfc))
-    monkeypatch.setenv('LMDEPLOY_ASCEND_MEGA_MOE', 'cann' if mega else '')
-    ops = SimpleNamespace(get_symm_buffer_for_mega_moe=object(), mega_moe=object())
-    monkeypatch.setitem(sys.modules, 'cann_ops_transformer.ops', ops)
-    assert _select_glm_prefill_dispatch(rows, 8).name == expected
+    assert _select_glm_prefill_dispatch(rows).name == expected
     monkeypatch.setenv('LMDEPLOY_ASCEND_FUSED_MOE', '0')
-    assert _select_glm_prefill_dispatch(rows, 8).name == ('MC2' if mc2 and rows <= 512 else 'ALLTOALL')
+    assert _select_glm_prefill_dispatch(rows).name == ('MC2' if mc2 and rows <= 512 else 'ALLTOALL')
 
 
-@pytest.mark.parametrize('route', ['MEGA', 'DFC'])
-def test_mixed_experts_keep_remote_routes(monkeypatch, route):
+def test_dfc_mixed_experts_keep_remote_routes(monkeypatch):
     import sys
     from types import ModuleType
 
@@ -127,24 +119,25 @@ def test_mixed_experts_keep_remote_routes(monkeypatch, route):
             return torch.ones_like(x)
         return run
 
-    for name in ('all2all', 'mega_w8a8', 'mc2_w8a8'):
+    for name in ('all2all', 'mc2_w8a8'):
         monkeypatch.setattr(npu_ops.moe, 'fused_moe_' + name, dispatch(name))
-    meta = MoeMetadata(moe_comm_type=MoECommType[route], ep_size=8, x_active_mask=torch.tensor([True, False]))
+    meta = MoeMetadata(moe_comm_type=MoECommType.DFC, ep_size=8, x_active_mask=torch.tensor([True, False]))
     x = torch.ones(2, 16, dtype=torch.bfloat16)
     ids = torch.arange(36, 44).expand(2, -1)
     args = (torch.ones_like(ids).float(), ids, 8, False, meta)
     npu_ops.fused_moe(x, x, x, *args)
     npu_ops.fused_moe_w8a8(x, x, x, x, x, *args)
     result = npu_ops.fused_moe_w8a8(x, x, x, x, x, *args, fused_scales=(x, x))
-    assert calls == ['all2all', 'all2all', 'mc2_w8a8' if route == 'DFC' else 'mega_w8a8']
-    assert meta.moe_comm_type == MoECommType[route]
-    if route == 'DFC':
-        assert not result[1].any()
-        meta.x_active_mask = torch.ones(512, dtype=torch.bool)
-        ids = torch.zeros(512, 17, dtype=torch.long)
-        npu_ops.fused_moe_w8a8(x[:1].expand(512, -1), x, x, x, x, ids.float(), ids, 17, False, meta,
-                               fused_scales=(x, x))
-        assert calls[-1] == 'all2all'
+    assert calls == ['all2all', 'all2all', 'mc2_w8a8']
+    assert meta.moe_comm_type == MoECommType.DFC
+    assert not result[1].any()
+
+    # A route count above the fused receive capacity must fall back even at 512 rows.
+    meta.x_active_mask = torch.ones(512, dtype=torch.bool)
+    ids = torch.zeros(512, 17, dtype=torch.long)
+    npu_ops.fused_moe_w8a8(x[:1].expand(512, -1), x, x, x, x, ids.float(), ids, 17, False, meta,
+                           fused_scales=(x, x))
+    assert calls[-1] == 'all2all'
 
 
 @pytest.mark.parametrize('nn_layout', ['0', '1'])
@@ -257,60 +250,3 @@ def test_nz_packing_requires_internal_format_and_registered_op(monkeypatch):
     assert impl._can_pack(weight)
     options['ALLOW_INTERNAL_FORMAT'] = b'disable'
     assert not impl._can_pack(weight)
-
-
-def test_mega_workspace_lifetime(monkeypatch):
-    import sys
-    from unittest.mock import Mock
-
-    from lmdeploy.pytorch.backends.ascend import graph_runner
-    from lmdeploy.pytorch.kernels.ascend.moe import fused_moe_mega_w8a8
-    from lmdeploy.pytorch.kernels.ascend.types import MoeMetadata
-
-    allocations = []
-
-    def allocate(group, experts, capacity, topk, *, intermediate_hidden, **kwargs):
-        buffer = Mock()
-        allocations.append((group, capacity, intermediate_hidden, buffer))
-        return buffer
-
-    ops = SimpleNamespace(get_symm_buffer_for_mega_moe=allocate, mega_moe=lambda x, *args, **kwargs: (x, None))
-    monkeypatch.setenv('LMDEPLOY_ASCEND_MEGA_MOE', 'cann')
-    monkeypatch.setitem(sys.modules, 'cann_ops_transformer.ops', ops)
-    monkeypatch.setattr(torch.distributed, 'get_world_size', lambda group: 8)
-    npu = SimpleNamespace(graph_pool_handle=Mock(), synchronize=Mock(), empty_cache=Mock())
-    monkeypatch.setattr(torch, 'npu', npu, raising=False)
-    ctx = SimpleNamespace(global_is_decoding=lambda: False)
-    monkeypatch.setattr(graph_runner, 'get_step_ctx_manager', lambda: SimpleNamespace(current_context=lambda: ctx))
-    model = Mock(ctx_mgr=None)
-    cfg = SimpleNamespace(max_batches=8, max_prefill_token_num=8192, num_gpu_blocks=32)
-    runner = graph_runner.AscendGraphRunner(model, None, cfg, SimpleNamespace(eager_mode=True), 'cpu')
-
-    def run(rows, group):
-        ctx.moe_metadata = MoeMetadata(moe_comm_type=MoECommType.MEGA)
-        runner()
-        workspace = ctx.moe_metadata.mega_workspace
-        x = torch.ones(rows, 8, dtype=torch.bfloat16)
-        ids = torch.zeros(rows, 2, dtype=torch.int32)
-        fused_moe_mega_w8a8(x, torch.empty(1, 8, 12), torch.empty(1, 12), torch.empty(1, 6, 8),
-                            torch.empty(1, 8), ids.float(), ids, 8, group, 2, torch.ones(rows, dtype=torch.bool),
-                            workspace=workspace)
-
-    run(5, 'ep')
-    run(8, 'ep')
-    run(2, 'ep')
-    assert len(allocations) == 1 and allocations[0][:3] == ('ep', 8, 6)
-    run(9, 'ep')
-    assert allocations[1][:3] == ('ep', 16, 6)
-    allocations[0][-1].destroy.assert_called_once()
-    run(2, 'other')
-    assert allocations[2][:3] == ('other', 2, 6)
-    allocations[1][-1].destroy.assert_called_once()
-    runner.reset()
-    runner.reset()
-    allocations[2][-1].destroy.assert_called_once()
-    run(2, 'other')
-    assert len(allocations) == 4
-    runner.reset()
-    allocations[3][-1].destroy.assert_called_once()
-    assert npu.synchronize.call_count == 4

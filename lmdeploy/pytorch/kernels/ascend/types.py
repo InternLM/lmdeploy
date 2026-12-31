@@ -2,13 +2,10 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Optional
+from typing import Optional
 
 import torch
 from torch import Tensor
-
-if TYPE_CHECKING:
-    from .moe import MegaMoEWorkspace
 
 
 class MoECommType(Enum):
@@ -17,13 +14,12 @@ class MoECommType(Enum):
     ALLTOALL = auto()
     MC2 = auto()
     DFC = auto()
-    MEGA = auto()
     TP = auto()
     UNDEFINED = auto()
 
     @property
     def requires_packed_weights(self):
-        return self in (MoECommType.DFC, MoECommType.MEGA)
+        return self == MoECommType.DFC
 
     @property
     def uses_active_mask(self):
@@ -46,7 +42,6 @@ class MoeMetadata:
     moe_group_name: str = None
     expert_ids_per_ep_rank: torch.Tensor = None
     router_n_groups: int = -1
-    mega_workspace: 'MegaMoEWorkspace | None' = None
 
 
 linear_w8a8_scale_type = torch.Tensor

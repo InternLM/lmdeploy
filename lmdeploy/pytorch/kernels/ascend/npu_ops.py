@@ -895,26 +895,6 @@ def fused_moe_w8a8(
                 down_scales,
                 act_func=act_func,
             )
-    elif comm_type == MoECommType.MEGA:
-        gate_up_scales, down_scales = fused_scales
-        if moe_metadata.mega_workspace is None:
-            # Direct eager calls outside a graph runner own their step workspace.
-            moe_metadata.mega_workspace = moe.MegaMoEWorkspace()
-        moe_output = moe.fused_moe_mega_w8a8(
-            hidden_states,
-            gate_up_weights,
-            gate_up_scales,
-            down_weights,
-            down_scales,
-            topk_weights,
-            topk_ids,
-            moe_metadata.ep_size,
-            moe_metadata.ep_group,
-            topk_ids.shape[1],
-            x_active_mask,
-            workspace=moe_metadata.mega_workspace,
-            swiglu_limit=swiglu_limit,
-        )
     elif comm_type == MoECommType.ALLTOALL:
         moe_output = moe.fused_moe_all2all(
             hidden_states,

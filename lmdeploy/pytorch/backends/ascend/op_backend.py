@@ -90,19 +90,14 @@ class SocVersion:
         return 250 <= cls.soc_version() <= 255
 
 
-def _select_glm_prefill_dispatch(rows: int, ep_size: int) -> AscendMoECommType:
+def _select_glm_prefill_dispatch(rows: int) -> AscendMoECommType:
     """Select the A3 GLM prefill route before checking each layer's weights."""
-    if rows <= 512 and os.getenv('LMDEPLOY_ASCEND_PREFILL_MC2') == '1':
+    if rows > 512:
+        return AscendMoECommType.ALLTOALL
+    if os.getenv('LMDEPLOY_ASCEND_PREFILL_MC2') == '1':
         return AscendMoECommType.MC2
-    if os.getenv('LMDEPLOY_ASCEND_FUSED_MOE') == '1':
-        if rows <= 512 and os.getenv('LMDEPLOY_ASCEND_PREFILL_DFC') == '1':
-            return AscendMoECommType.DFC
-        if ep_size == 8 and rows <= 1024 and os.getenv('LMDEPLOY_ASCEND_MEGA_MOE') in ('cann', 'ascendc'):
-            try:
-                from cann_ops_transformer.ops import get_symm_buffer_for_mega_moe, mega_moe  # noqa: F401
-            except ImportError:
-                return AscendMoECommType.ALLTOALL
-            return AscendMoECommType.MEGA
+    if os.getenv('LMDEPLOY_ASCEND_FUSED_MOE') == '1' and os.getenv('LMDEPLOY_ASCEND_PREFILL_DFC') == '1':
+        return AscendMoECommType.DFC
     return AscendMoECommType.ALLTOALL
 
 
@@ -555,7 +550,7 @@ class AscendOpsBackend(DefaultOpsBackend):
             hf_config = getattr(step_context.model_config, 'hf_config', None)
             if (not global_is_decoding and dp_size == 1 and tp_size == ep_size and SocVersion.is_A3()
                     and getattr(hf_config, 'model_type', None) == 'glm5_next'):
-                return _select_glm_prefill_dispatch(math.ceil(max_tokens_across_dp / tp_size), ep_size)
+                return _select_glm_prefill_dispatch(math.ceil(max_tokens_across_dp / tp_size))
             return _select_ep_dispatch(max_tokens_across_dp, mc2_token_capacity, dp_size * tp_size, global_is_decoding)
 
         def get_pad_info(
