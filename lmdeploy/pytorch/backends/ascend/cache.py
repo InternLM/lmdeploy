@@ -68,5 +68,10 @@ class AscendCacheBackend(DefaultCacheBackend):
         return ContiguousBlockCacheLayout(tuple(tensor_specs), num_layers=num_layers)
 
     @classmethod
+    def build_compact_state_layout(cls, tensor_specs):
+        # The shared Store schema owns one pool of complete recovery units.
+        return DefaultCacheBackend.build_state_layout(tensor_specs)
+
+    @classmethod
     def build_state_layout(cls, tensor_specs):
         return ContiguousStateCacheLayout(tuple(tensor_specs))

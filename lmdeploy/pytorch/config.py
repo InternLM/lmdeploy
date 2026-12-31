@@ -188,8 +188,6 @@ class CacheConfig:
     num_state_caches: int = None
     # Internal geometry derived from the model/backend state layout at startup.
     compact_state_capacity: 'SSMStateCapacity | None' = None
-    # Native Ascend KDA keeps full rings only for live requests.
-    kda_checkpoint_ring: int = field(default=0, init=False)
     prefix_cache_state_budget: int = 0
     prefix_cache_decode_state_interval: int = 0
     prefix_cache_decode_save_first: bool = False
@@ -265,11 +263,6 @@ class CacheConfig:
         if self.states_shapes and self.use_mooncake_store and self.kv_transfer_config.is_kv_producer:
             return self.mooncake_state_save_slots
         return 0
-
-    @property
-    def runtime_state_slots(self) -> int:
-        """Number of request slots, including the reserved row at zero."""
-        return self.num_state_caches - self.num_store_state_caches - self.prefix_cache_state_budget
 
     @property
     def needs_prefix_cache_identity(self) -> bool:

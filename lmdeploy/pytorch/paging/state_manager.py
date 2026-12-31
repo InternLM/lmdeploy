@@ -46,8 +46,7 @@ class StateManager:
     def __init__(self,
                  num_states: int,
                  num_reserved: int = 0,
-                 num_runtime_states: int = None,
-                 *, separate_checkpoints: bool = False):
+                 num_runtime_states: int = None):
         if num_states is None:
             num_states = 1
         self.num_states = num_states
@@ -59,12 +58,7 @@ class StateManager:
         num_runtime_states = max(0, min(num_runtime_states, num_available))
 
         self.num_runtime_states = num_runtime_states
-        # A compact checkpoint cannot host a live MTP ring. Prefer these
-        # rows for saves, then borrow idle runtime rows as in the shared pool.
-        runtime = num_runtime_states if separate_checkpoints else num_available
-        self.allocator = StateAllocator(runtime, offset=num_reserved)
-        self.checkpoint_allocator = (StateAllocator(num_available - runtime, offset=num_reserved + runtime)
-                                     if separate_checkpoints else None)
+        self.allocator = StateAllocator(num_available, offset=num_reserved)
         # A dispatched checkpoint copy can outlive its source sequence.
         self._runtime_state_refs: dict[int, int] = {}
         self._checkpoint_states: set[int] = set()
@@ -99,9 +93,7 @@ class StateManager:
 
     def allocate_checkpoint_state(self):
         """Allocate one frozen prefix-cache checkpoint state slot."""
-        dedicated = self.checkpoint_allocator
-        allocator = dedicated if dedicated is not None and dedicated.get_num_free() else self.allocator
-        state_id = int(allocator.allocate())
+        state_id = int(self.allocator.allocate())
         self._checkpoint_states.add(state_id)
         return state_id
 
@@ -111,14 +103,7 @@ class StateManager:
         if state_id not in self._checkpoint_states:
             raise RuntimeError(f'State {state_id} is not a checkpoint state.')
         self._checkpoint_states.remove(state_id)
-        if self.is_runtime_slot(state_id):
-            self.allocator.free(state_id)
-        else:
-            self.checkpoint_allocator.free(state_id)
-
-    def is_runtime_slot(self, state_id: int) -> bool:
-        """Whether evicting this checkpoint can admit a live sequence."""
-        return state_id < self.num_reserved + self.allocator.num_states
+        self.allocator.free(state_id)
 
     def allocate(self, seq: SchedulerSequence):
         """Allocate states for a sequence."""
@@ -135,8 +120,7 @@ class StateManager:
 
     def get_num_free(self):
         """Get num free."""
-        dedicated = self.checkpoint_allocator
-        return self.allocator.get_num_free() + (dedicated.get_num_free() if dedicated is not None else 0)
+        return self.allocator.get_num_free()
 
     def get_num_free_runtime(self):
         """Get slots still available under the runtime-state cap."""
@@ -148,7 +132,7 @@ class StateManager:
 
     def get_num_free_checkpoint(self):
         """Get raw free slots that checkpoint saves may reserve."""
-        return self.get_num_free()
+        return self.allocator.get_num_free()
 
     def get_num_runtime_states(self):
         """Get num allocated runtime states."""
@@ -183,5 +167,4 @@ def build_state_manager(cache_config: CacheConfig) -> StateManager | SSMStateMan
     num_runtime_states = num_state_caches - num_reserved - cache_config.prefix_cache_state_budget
     return StateManager(num_state_caches,
                         num_reserved,
-                        num_runtime_states=num_runtime_states,
-                        separate_checkpoints=bool(cache_config.kda_checkpoint_ring))
+                        num_runtime_states=num_runtime_states)

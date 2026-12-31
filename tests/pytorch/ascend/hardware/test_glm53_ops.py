@@ -31,8 +31,8 @@ def test_glm_mhc(n):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize('width,checkpoint', [(2, False), (4, False), (8, False), (9, False), (4, True)])
-def test_glm_kda_window(width, checkpoint):
+@pytest.mark.parametrize('width', [2, 4, 8, 9])
+def test_glm_kda_window(width):
     pytest.importorskip('fla_npu.ops.ascendc')
     from lmdeploy.pytorch.backends.ascend.kda import AscendKdaImpl, _flat_state
     from lmdeploy.pytorch.kernels.ascend.triton_ops.kda_state import copy_state_rows
@@ -46,21 +46,6 @@ def test_glm_kda_window(width, checkpoint):
     meta = SimpleNamespace(is_decoding=False, is_multi_token_decoding=True, cache_seqlens=history,
                            state_ids=ids, cu_seqlens=torch.arange(3, device='npu', dtype=torch.int32) * width)
     initial = torch.randn(3, 2, width, 8, 128, 128, device='npu')
-    if checkpoint:
-        from lmdeploy.pytorch.backends.ascend.kda_state import KDAState
-        from lmdeploy.pytorch.config import StateCacheSpec
-        cache = SimpleNamespace(num_state_caches=4, runtime_state_slots=3, kda_checkpoint_ring=width, block_size=64)
-        specs = [StateCacheSpec('conv', (2, 7, 3072), torch.bfloat16),
-                 StateCacheSpec('recurrent', tuple(initial.shape[1:]), torch.float32)]
-        state = KDAState(cache, specs, 'npu')
-        runtime = state.allocation.tensor_views[1]
-        runtime.copy_(initial)
-        state.copy_checkpoint([2], [3])
-        runtime[2].fill_(0)
-        state.copy_checkpoint([3], [2])
-        torch.testing.assert_close(runtime[2, :, 0], initial[2, :, 0], rtol=0, atol=0)
-        history[0] = 64
-        initial = runtime
     flat, stride = _flat_state(initial[:, 1])
     rows = ids * stride + history.remainder(width)
     rows = torch.stack((rows, torch.zeros_like(rows)), dim=1)[:, 0]

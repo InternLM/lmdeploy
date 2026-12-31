@@ -9,25 +9,6 @@ from ._utils import BlockTrieTestMixin
 
 class TestStateCheckpointLifecycle(BlockTrieTestMixin):
 
-    def test_admission_evicts_only_a_borrowed_ring(self, ssm_cache_config, scheduler_config, seq_meta):
-        ssm_cache_config.kda_checkpoint_ring = 4
-        ssm_cache_config.prefix_cache_state_budget = 1
-        ssm_cache_config.num_state_caches = 4
-        scheduler = Scheduler(scheduler_config=scheduler_config, cache_config=ssm_cache_config, seq_meta=seq_meta)
-        scheduler.seq_meta.prefill_save_alignment = 0
-        size = seq_meta.block_size
-        _, first, dedicated = self._add_published_ssm_checkpoint(scheduler, [1] * size)
-        _, second, borrowed = self._add_published_ssm_checkpoint(scheduler, [2] * size)
-        manager = scheduler.state_manager
-        assert (dedicated, borrowed, manager.allocate_state()) == (3, 1, 2)
-        checkpoints = scheduler.block_trie.state_checkpoints
-        second.state_checkpoint.pin_count = 1
-        assert not checkpoints.make_runtime_state_available()
-        second.state_checkpoint.pin_count = 0
-        assert checkpoints.make_runtime_state_available()
-        assert manager.allocate_state() == borrowed
-        assert first.state_checkpoint.slot == dedicated and second.state_checkpoint is None
-
     def test_ssm_checkpoint_save_publishes_to_sparse_index(self, ssm_scheduler):
         block_mgr = ssm_scheduler.block_manager
         block_trie = ssm_scheduler.block_trie

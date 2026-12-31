@@ -40,8 +40,6 @@ class KVCachePool:
     tensor: torch.Tensor
     entry_axis: int
     transfer_ranges: tuple[tuple[int, int], ...] | None = None
-    # Optional logical slot -> physical entry for variable-width state pools.
-    slot_indices: tuple[int, ...] | None = None
 
 
 class KVConnectorRole(enum.Enum):

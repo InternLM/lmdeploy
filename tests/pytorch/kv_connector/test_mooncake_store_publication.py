@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 
 from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.kv_connector.base import KVConnectorOutput, KVConnectorOutputAggregator
@@ -139,8 +140,18 @@ def output(success, digest, **kwargs):
                              publication_digests={17: digest} if digest is not None else {}, **kwargs)
 
 
-def test_compact_publication_normal_multigeneration_blocks():
+@pytest.mark.parametrize('tensor_tags', [False, True])
+def test_compact_publication_normal_multigeneration_blocks(tensor_tags):
     wire = CompactWire()
+    if tensor_tags:
+        # Exercise the tensor scratch-buffer protocol with the CPU byte store.
+        original = wire.buffers
+
+        def tensor_buffers(rank, generation):
+            buffers, kwargs = original(rank, generation)
+            return (*buffers[:-1], torch.from_numpy(buffers[-1])), kwargs
+
+        wire.buffers = tensor_buffers
     wire.seed()
     assert wire.hit() == 2048
     loaded = [wire.load(rank) for rank in range(2)]

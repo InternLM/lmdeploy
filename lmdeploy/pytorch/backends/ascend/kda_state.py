@@ -1,5 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Native Ascend GLM KDA rings and single-boundary checkpoints."""
+"""Native Ascend adapters for the shared GLM KDA unit pool."""
+
+from dataclasses import replace
 
 import torch
 
@@ -10,61 +12,53 @@ from ...consts import (
     GLM5_KPOOL_TAIL_SCORE_STATE,
 )
 from ...disagg.config import EngineRole
-from ...engine.cache_engine.layout import CacheAllocation, CachePool
-from ...kv_connector.base import KVCachePool
+from .kda import _MAX_RECURRENT_STEPS
 
 
-def checkpoint_ring(cache, model, spec):
-    """Only use slot zero when every possible checkpoint aligns to the ring."""
+def configure_indexed_kda(cache, model, spec):
+    """Select the indexed target before the executor sizes or binds state.
+
+    AscendC consumes token-major four-tap convolution and a table of recurrent rows. KPool retains its original request-
+    private ring.
+    """
     if (cache.role != EngineRole.Hybrid or not cache.needs_prefix_cache_identity
-            or not cache.prefix_cache_block_aligned or cache.enable_decode_checkpoints
-            or spec is None or spec.method != 'deepseek_mtp' or model.enable_replayssm):
-        return 0
+            or spec is None or spec.method != 'deepseek_mtp' or model.enable_replayssm
+            or cache.prefix_cache_decode_save_first or cache.prefix_cache_decode_state_interval
+            or cache.num_cpu_blocks or model.state_cache_is_indexed):
+        return
     width = spec.num_speculative_tokens + 1
-    if width <= 1 or cache.block_size % width:
-        return 0
     specs = model.state_cache_specs
-    if tuple(s.name for s in specs) != (GLM5_KDA_CONV_STATE, GLM5_KDA_RECURRENT_STATE,
-                                      GLM5_KPOOL_TAIL_K_STATE, GLM5_KPOOL_TAIL_SCORE_STATE):
-        return 0
-    recurrent = specs[1]
-    if (len(recurrent.shape) != 5 or recurrent.shape[1] != width or recurrent.dtype != torch.float32
+    if not 1 < width <= _MAX_RECURRENT_STEPS or tuple(s.name for s in specs) != (
+            GLM5_KDA_CONV_STATE, GLM5_KDA_RECURRENT_STATE, GLM5_KPOOL_TAIL_K_STATE, GLM5_KPOOL_TAIL_SCORE_STATE):
+        return
+    conv, rec, *tails = specs
+    if (len(rec.shape) != 5 or rec.shape[1] != width or rec.dtype != torch.float32
             or any(s.layer_ids is not None or s.store_cacheable != (i < 2) or s.prefix_checkpoint != (i < 2)
                    for i, s in enumerate(specs))):
-        return 0
-    return width
+        return
+    layers, _, heads, dim, value_dim = rec.shape
+    channels = 3 * heads * dim
+    if (dim != value_dim or conv.shape != (layers, 3 + width, channels) or conv.dtype != torch.bfloat16):
+        return
+
+    # Make the packed unit stride an integral number of recurrent rows.
+    # The AscendC table then addresses each layer directly without repacking
+    # the pool. Store transfers only the two fields, excluding padding.
+    row_bytes = heads * dim * value_dim * rec.dtype.itemsize
+    model.state_cache_specs = [
+        replace(conv, shape=(layers, 3, channels), alignment=row_bytes),
+        replace(rec, shape=(layers, heads, dim, value_dim), alignment=row_bytes),
+        *tails,
+    ]
+    model.states_shapes = [(s.shape, s.dtype) for s in model.state_cache_specs]
+    model.state_cache_is_indexed = True
 
 
-class KDAState:
-    """Keep a contiguous ring per live request and one row per frozen boundary.
-
-    The physical recurrent pool is layer-major. Each layer begins with the runtime rings, followed by trie and Store
-    rows. Block-aligned checkpoints always use position zero, including those borrowing an idle runtime slot.
-    """
-
-    def __init__(self, cache, specs, device):
-        count, live, width = cache.num_state_caches, cache.runtime_state_slots, cache.kda_checkpoint_ring
-        if not 1 < live <= count:
-            raise ValueError('KDA needs a reserved slot and at least one runtime slot.')
-        conv, rec, *tails = specs
-        layers, ring, *payload = rec.shape
-        if ring != width or cache.block_size % width:
-            raise ValueError('KDA checkpoint ring does not match the aligned model layout.')
-        self.indices = tuple(i * width if i < live else live * (width - 1) + i for i in range(count))
-        self.conv = torch.zeros((count, *conv.shape), dtype=conv.dtype, device=device)
-        self.recurrent = torch.zeros((layers, live * width + count - live, *payload), dtype=rec.dtype, device=device)
-        rings = self.recurrent[:, :live * width].unflatten(1, (live, width)).transpose(0, 1)
-        auxiliary = tuple(torch.zeros((live, *s.shape), dtype=s.dtype, device=device) for s in tails)
-        self.allocation = CacheAllocation(
-            pools=(CachePool(self.conv, 0), CachePool(self.recurrent, 1),
-                   *(CachePool(t, 0, ()) for t in auxiliary)),
-            tensor_views=(self.conv[:live], rings, *auxiliary))
-
-    @property
-    def connector_pools(self):
-        return (KVCachePool(self.conv, 0), KVCachePool(self.recurrent, 1, slot_indices=self.indices))
-
-    def copy_checkpoint(self, sources, targets):
-        for src, dst in zip(sources, targets):
-            self.conv[dst].copy_(self.conv[src], non_blocking=True)
-            self.recurrent[:, self.indices[dst]].copy_(self.recurrent[:, self.indices[src]], non_blocking=True)
+def recurrent_rows(state):
+    """View a single layer of the packed pool as an AscendC row table."""
+    size = state[0].numel()
+    stride, remainder = divmod(state.stride(0), size)
+    if remainder or not state[0].is_contiguous() or stride < 1:
+        raise ValueError('Indexed Ascend KDA requires a whole recurrent row stride.')
+    span = (state.size(0) - 1) * stride + 1
+    return state.as_strided((span, *state.shape[1:]), (size, *state.stride()[1:])), stride

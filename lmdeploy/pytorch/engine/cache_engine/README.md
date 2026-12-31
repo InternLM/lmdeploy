@@ -254,35 +254,37 @@ Consumer rows and layer rows are different identities:
 Layer rows are state-cache metadata. They are not used to give standard K/V or
 operator-requested block caches synthetic model-layer identities.
 
-### Native Ascend GLM MTP checkpoints
-
-With prefix caching or Mooncake Store enabled, the hybrid Ascend backend
-uses a single recurrent row per KDA layer at each aligned prefill boundary.
-This applies when the verification width divides the 64-token GLM block
-size, including three draft tokens (width four). Other widths keep the full
-ring. Live requests retain every speculative position for rollback.
-
-For `R` live slots (including slot zero), width `W` and `C` dedicated trie
-and Store slots, each layer owns `R * W + C` recurrent rows. A checkpoint
-uses the entire convolution history and one FP32 recurrent row. The trie
-can borrow position zero of an idle runtime ring. Only borrowed rows can
-be evicted to admit new requests. KPool tails stay private to each request
-because every aligned boundary has an empty tail.
-
-Mooncake maps each logical slot to the same physical row used by local
-copies. Its layout fingerprint isolates these objects from full-ring
-entries. A restore writes only the boundary position. Every subsequent
-position is overwritten by verification before it can be selected.
-
 ### Indexed compact state
 
 CUDA Qwen3.5 and GLM-5.3 Flash use unified compact state as their only
 state implementation. `LMDEPLOY_ENABLE_COMPACT_STATE` has been removed: unset,
 `0` and `1` no longer select different paths. Stateless models allocate no state.
-Other models and non-CUDA backends retain their existing storage contracts.
+Native Ascend GLM-5.3 Flash uses the same indexed path for hybrid
+DeepSeek MTP with two through eight verification positions and either
+prefix caching or Mooncake Store. This selection excludes ReplaySSM,
+decode checkpoints and CPU KV paging. Other Ascend configurations retain
+their existing backend selection.
 
-The current supported targets are CUDA Qwen3.5 and GLM-5.3 Flash with AR or
-matching single-layer MTP, using UniExecutor or RayExecutor. By default,
+Both backends use the same `SSMStateManager`, bank promotion, cursor,
+checkpoint reservations, graph ID staging and Store publication protocol.
+Each request leases one prefill output unit, with capacity reserved to
+complete its private bank before verification. A local hit supplies a
+read-only input unit. A final checkpoint supplies the output unit directly.
+Neither operation uses a legacy slot copy plan.
+
+Ascend keeps three raw convolution tokens per unit and pads the packed
+unit stride to a whole recurrent row. The native recurrent kernel can
+then index each layer through its row table. KPool tails stay in the
+request's auxiliary slot. AscendC returns the FP32 carry at the end
+of a forward. The scheduler therefore keeps the Ascend prefill split
+at each selected checkpoint, including optional Store boundaries when
+capacity permits. CUDA retains its 64-token interior export. Recovery
+does not require the MTP width to divide the block size.
+Store transfers the two payload fields without padding.
+Ascend fabric also requires device storage for publication tags.
+
+CUDA supports Qwen3.5 and GLM-5.3 Flash with AR or matching single-layer
+MTP, using UniExecutor or RayExecutor. By default,
 `num_gpu_blocks=0` automatically sizes KV capacity using `cache_max_entry_count`
 after reserving each worker's actual compact/auxiliary state and runtime bytes.
 The shared block count fits both target and MTP draft KV on every rank.
@@ -295,7 +297,7 @@ isolates legacy/compact formats and incompatible retained state/KV layouts,
 dtypes, TP, block size and target/draft execution contracts; it does **not**
 identify weight contents. Reloading different weights into the same namespace
 can hit stale remote entries. No automatic weight-version isolation is provided.
-Unsupported configurations fail at startup; there is no legacy fallback.
+Unsupported CUDA configurations fail at startup.
 
 Compact state requires `num_cpu_blocks=0`, with or without Store; CPU KV
 paging is not implemented for this state layout. Positive CPU block counts are

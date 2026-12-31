@@ -475,7 +475,6 @@ class MooncakeStoreStateRegistration:
     slot_count: int
     slot_size: int
     transfer_ranges: tuple[tuple[int, int], ...] | None = None
-    slot_indices: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True)

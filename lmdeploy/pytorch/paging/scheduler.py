@@ -115,11 +115,12 @@ class Scheduler:
         seq_meta.prefix_cache_token_lookahead = (
             cache_config.prefix_cache_token_lookahead
             if cache_config.enable_prefix_caching or cache_config.use_mooncake_store else 0)
-        # Selected compact GDN/KDA backends export recurrent state at relative
-        # 64-token chunk boundaries; conv supports these same boundaries.
+        # CUDA can export an interior FP32 checkpoint every 64 tokens.
+        # AscendC returns only the final FP32 carry, so keep the forward
+        # boundary at the save point while sharing the same unit allocator.
+        can_export = compact_capacity is not None and cache_config.device_type == 'cuda'
         seq_meta.compact_prefill_checkpoint_stride = (
-            64 if compact_capacity is not None and (cache_config.enable_prefix_caching
-                                                   or cache_config.num_store_state_caches) else 0)
+            64 if can_export and (cache_config.enable_prefix_caching or cache_config.num_store_state_caches) else 0)
         seq_meta.store_checkpoint_interval = cache_config.store_checkpoint_interval
         self.seq_meta = seq_meta
         self.seq_manager = SequenceManager(seq_meta)

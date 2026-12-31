@@ -6,20 +6,24 @@ import pytest
 import torch
 
 from lmdeploy.messages import KVTransferConfig
-from lmdeploy.pytorch.backends.ascend.kda import AscendKdaImpl, _flat_state
-from lmdeploy.pytorch.backends.ascend.kda_state import KDAState, checkpoint_ring
-from lmdeploy.pytorch.config import CacheConfig, StateCacheSpec
+from lmdeploy.pytorch.backends.ascend.kda_state import configure_indexed_kda, recurrent_rows
+from lmdeploy.pytorch.backends.ascend.op_backend import AscendOpsBackend
+from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig, SSMStateCapacity, StateCacheSpec
 from lmdeploy.pytorch.consts import (
     GLM5_KDA_CONV_STATE,
     GLM5_KDA_RECURRENT_STATE,
     GLM5_KPOOL_TAIL_K_STATE,
     GLM5_KPOOL_TAIL_SCORE_STATE,
 )
-from lmdeploy.pytorch.engine.cache_engine import StateCacheEngine
-from lmdeploy.pytorch.engine.executor.base import ExecutorBase
+from lmdeploy.pytorch.engine.cache_engine import state as state_module
 from lmdeploy.pytorch.kv_connector.mooncake.store.worker import MooncakeStoreWorker
 from lmdeploy.pytorch.kv_connector.mooncake.store.worker_threads import _scatter_state, _state_row_layout
+from lmdeploy.pytorch.long_context import plan_long_context_chunk
+from lmdeploy.pytorch.messages import SequenceMeta
+from lmdeploy.pytorch.paging.compact_state import SSMStateManager
+from lmdeploy.pytorch.paging.scheduler import Scheduler
 from lmdeploy.pytorch.paging.state_manager import build_state_manager
+from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
 
 
 def _config(width=4, budget=2, store=True):
@@ -34,135 +38,99 @@ def _config(width=4, budget=2, store=True):
                          prefix_cache_state_budget=budget, prefill_save_alignment=64, prefix_cache_block_aligned=True,
                          kv_transfer_config=KVTransferConfig('MooncakeStoreConnector', 'kv_both') if store else None,
                          mooncake_state_save_slots=2)
-    model = SimpleNamespace(state_cache_specs=specs, enable_replayssm=False)
+    model = SimpleNamespace(state_cache_specs=specs, enable_replayssm=False, state_cache_is_indexed=False)
     draft = SimpleNamespace(method='deepseek_mtp', num_speculative_tokens=width - 1)
     return config, model, draft
 
 
-@pytest.mark.parametrize('width', [2, 4, 8])
+@pytest.mark.parametrize('width', [2, 3, 4, 8])
 @pytest.mark.parametrize('store', [True, False])
-def test_one_boundary_per_checkpoint(monkeypatch, width, store):
-    cache, model, draft = _config(width, store=store)
-    executor = object.__new__(ExecutorBase)
-    executor.cache_config, executor.model_config, executor.specdecode_config = cache, model, draft
-    size = executor._get_state_cache_mem()
-    assert cache.kda_checkpoint_ring == width
-    assert cache.runtime_state_slots == 4
-    original = torch.zeros
-
-    def cpu_zeros(*args, **kwargs):
-        return original(*args, **dict(kwargs, device='cpu'))
-
-    monkeypatch.setattr(torch, 'zeros', cpu_zeros)
-    engine = StateCacheEngine(cache, model)
-    conv, rings, k, score = engine.state_caches
-    live = sum(t.nbytes for t in (conv, rings, k, score))
-    boundary = conv[0].nbytes + rings[0, :, 0].nbytes
-    assert size == engine.allocation.nbytes == live + (2 + 2 * store) * boundary
-    assert _flat_state(rings[:, 1])[1] == width
+def test_shared_unit_ownership_and_layout(monkeypatch, width, store):
+    cache, model, spec = _config(width, store=store)
+    configure_indexed_kda(cache, model, spec)
+    assert model.state_cache_is_indexed
+    cache.states_shapes = model.states_shapes
+    cache.compact_state_capacity = capacity = SSMStateCapacity.from_cache_config(cache, width)
     manager = build_state_manager(cache)
-    src = manager.allocate_state()
-    local = manager.allocate_checkpoint_state()
-    targets = [local, cache.num_state_caches - 1] if store else [local]
-    rings[src].copy_(torch.arange(rings[src].numel()).view_as(rings[src]))
-    expected = rings[src, :, 0].clone()
-    conv[src].fill_(3)
-    engine.copy_slots([src] * len(targets), targets, checkpoint_only=True)
-    rings.fill_(-1)
-    conv.fill_(-1)
-    k.fill_(17)
-    score.fill_(19)
-    for snapshot in targets:
-        engine.copy_slots(snapshot, src, checkpoint_only=True)
-        meta = SimpleNamespace(cache_seqlens=torch.tensor([128]))
-        initial, _, _ = AscendKdaImpl._select_state(rings[:, 1], torch.tensor([src]), meta)
-        torch.testing.assert_close(initial[0], expected[1])
-        torch.testing.assert_close(rings[src, :, 0], expected)
-        assert (conv[src] == 3).all() and (rings[src, :, 1:] == -1).all()
-        assert (k == 17).all() and (score == 19).all()
-        engine.zero_slots(torch.tensor([src]), torch.tensor([True]))
-        assert not rings[src].any()
-        rings.fill_(-1)
-        k.fill_(17)
-        score.fill_(19)
-    with pytest.raises(ValueError, match='out of range'):
-        engine.copy_slots(src, local)
+    assert isinstance(manager, SSMStateManager)
+    bank = manager.allocate_bank(prefill=True)
+    assert len(bank.unit_ids) == 1
+    original = bank.unit_ids[0]
+    checkpoint = manager.reserve_checkpoint(bank, 64)
+    assert manager.promote_to_decode(bank)
+    assert len(bank.unit_ids) == width and original == bank.unit_ids[0]
+    assert checkpoint.unit_id not in bank.unit_ids
+
+    monkeypatch.setattr(state_module, 'get_backend', lambda: AscendOpsBackend)
+    plan = state_module.SSMStatePlan.from_model_config(model, capacity)
+    units, aux = plan.allocate('cpu')
+    assert plan.get_nbytes() == (units.nbytes, aux.nbytes)
+    conv, rec = units.tensor_views
+    assert rec.shape == (1 + 3 * width + 2 + 2 * store, 3, 1, 4, 4)
+    assert conv.shape == (capacity.num_units, 3, 3, 12)
+    assert all(t.shape[:3] == (4, 1, width) for t in aux.tensor_views)
+    flat, stride = recurrent_rows(rec[:, 1])
+    flat[checkpoint.unit_id * stride].fill_(37)
+    assert (rec[checkpoint.unit_id, 1] == 37).all()
+    assert not rec[:, 0].any() and not rec[:, 2].any() and not conv.any()
+    assert len(units.pools) == 1
+    assert sum(size for _, size in units.pools[0].transfer_ranges) == conv[0].nbytes + rec[0].nbytes
 
 
-def test_store_scatter_uses_one_position_across_different_capacities(monkeypatch):
+def test_store_transfers_exact_fields_across_capacities(monkeypatch):
     import ctypes
 
+    monkeypatch.setattr(state_module, 'get_backend', lambda: AscendOpsBackend)
     monkeypatch.setattr(torch.Tensor, 'is_cuda', property(lambda self: True))
     saved = None
     for budget in (2, 5):
-        cache, model, draft = _config(budget=budget)
-        cache.num_state_caches = 6 + budget
-        cache.kda_checkpoint_ring = checkpoint_ring(cache, model, draft)
-        state = KDAState(cache, model.state_cache_specs, 'cpu')
-        conv, rings, *_ = state.allocation.tensor_views
-        registrations, _ = MooncakeStoreWorker._build_state_registrations(state.connector_pools)
+        cache, model, spec = _config(budget=budget)
+        configure_indexed_kda(cache, model, spec)
+        cache.states_shapes = model.states_shapes
+        capacity = SSMStateCapacity.from_cache_config(cache, 4)
+        plan = state_module.SSMStatePlan.from_model_config(model, capacity)
+        units, _ = plan.allocate('cpu')
+        conv, rec = units.tensor_views
+        registrations, _ = MooncakeStoreWorker._build_state_registrations(units.pools)
         rows = _state_row_layout(registrations)
-        slot = cache.num_state_caches - 1 if saved is None else 2
-        addresses, sizes = _scatter_state(rows, cache.num_state_caches, slot)
-        assert sizes == [conv[0].nbytes] + [rings[0, 0, 0].nbytes] * 3
+        slot = capacity.num_units - 1 if saved is None else 2
+        addresses, sizes = _scatter_state(rows, capacity.num_units, slot)
+        assert sum(sizes) == conv[0].nbytes + rec[0].nbytes
         if saved is None:
-            conv[1].fill_(5)
-            rings[1].copy_(torch.arange(rings[1].numel()).view_as(rings[1]))
-            expected = rings[1, :, 0].clone()
-            state.copy_checkpoint([1], [slot])
+            conv[slot].fill_(5)
+            rec[slot].fill_(17)
             saved = [ctypes.string_at(a, n) for a, n in zip(addresses, sizes)]
         else:
-            rings.fill_(-1)
             for addr, data in zip(addresses, saved):
                 ctypes.memmove(addr, data, len(data))
-            torch.testing.assert_close(rings[slot, :, 0], expected)
-            assert (conv[slot] == 5).all() and (rings[:, :, 1:] == -1).all()
-            assert (rings[1] == -1).all()
+            assert (conv[slot] == 5).all() and (rec[slot] == 17).all()
+            assert not rec[1].any() and not rec[3].any()
 
 
-def test_checkpoint_borrows_only_idle_runtime_rows():
-    cache, model, draft = _config()
-    cache.num_state_caches = 8
-    cache.kda_checkpoint_ring = checkpoint_ring(cache, model, draft)
-    manager = build_state_manager(cache)
-    assert [manager.allocate_checkpoint_state() for _ in range(3)] == [4, 5, 1]
-    assert [manager.allocate_state() for _ in range(2)] == [2, 3]
-    manager.free_checkpoint_state(4)
-    assert manager.get_num_free() == 1 and manager.get_num_free_runtime() == 0
-    manager.free_checkpoint_state(1)
-    assert manager.allocate_state() == 1
-    assert manager.allocate_checkpoint_state() == 4
-    assert manager.get_num_free() == 0
-
-
-def test_checkpoint_requires_aligned_native_mtp():
-    cache, model, draft = _config(width=3)
-    assert not checkpoint_ring(cache, model, draft)
-    cache, model, draft = _config()
-    assert not checkpoint_ring(cache, model, None)
-    cache.prefix_cache_block_aligned = False
-    assert not checkpoint_ring(cache, model, draft)
-    cache.prefix_cache_block_aligned = True
+def test_unsupported_configurations_keep_native_layout():
+    cache, model, spec = _config()
+    for draft in (None, SimpleNamespace(method='deepseek_mtp', num_speculative_tokens=8)):
+        configure_indexed_kda(cache, model, draft)
+        assert not model.state_cache_is_indexed
+    cache.prefix_cache_decode_save_first = True
+    configure_indexed_kda(cache, model, spec)
+    assert not model.state_cache_is_indexed
+    cache.prefix_cache_decode_save_first = False
     model.enable_replayssm = True
-    assert not checkpoint_ring(cache, model, draft)
+    configure_indexed_kda(cache, model, spec)
+    assert not model.state_cache_is_indexed
 
 
-def test_store_rejects_mismatched_boundary_and_non_runtime_destination():
-    from lmdeploy.pytorch.kv_connector.mooncake.store.data import (
-        MooncakeStoreConnectorMetadata,
-        MooncakeStoreLoadRequest,
-        MooncakeStoreSaveRequest,
-        MooncakeStoreStateSave,
-    )
-    cache, model, draft = _config()
-    cache.num_state_caches = 8
-    cache.kda_checkpoint_ring = checkpoint_ring(cache, model, draft)
-    worker = object.__new__(MooncakeStoreWorker)
-    worker._cache_config = cache
-    worker.key_metadata = SimpleNamespace(block_size=64, state_schema=None)
-    save = MooncakeStoreSaveRequest(1, 1, 0, (1,), (1,), (b'x',), state=MooncakeStoreStateSave(1, 7, 128))
-    with pytest.raises(ValueError, match='final complete block'):
-        worker.start_save_kv(MooncakeStoreConnectorMetadata(save_requests=(save,)))
-    request = MooncakeStoreLoadRequest(2, (1,), (b'x',), 1, state_slot=cache.runtime_state_slots)
-    with pytest.raises(ValueError, match='runtime destination'):
-        worker.start_load_kv(MooncakeStoreConnectorMetadata(load_requests=(request,)))
+@pytest.mark.parametrize(('device', 'end', 'step'), [('ascend', 64, 0), ('cuda', 67, 64)])
+def test_prefill_boundary_matches_backend_export(device, end, step):
+    cache, model, spec = _config(store=False)
+    configure_indexed_kda(cache, model, spec)
+    cache.device_type = device
+    cache.states_shapes = model.states_shapes
+    cache.compact_state_capacity = SSMStateCapacity.from_cache_config(cache, 4)
+    cache.prefill_save_last_only = True
+    scheduler = Scheduler(SchedulerConfig(max_batches=2, max_session_len=512), cache,
+                          seq_meta=SequenceMeta(cache.block_size, strategy=ARSequenceStrategy()))
+    seq = scheduler.add_session(1).add_sequence([1] * 67)
+    plan = plan_long_context_chunk(seq, 67)
+    assert (plan.chunk_end, plan.checkpoint_step) == (end, step)

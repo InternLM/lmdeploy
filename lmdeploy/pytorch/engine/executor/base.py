@@ -130,9 +130,11 @@ class ExecutorBase:
             raise NotImplementedError('ReplaySSM decode checkpoints currently require AR interval mode without '
                                       'Mooncake Store. Disable prefix_cache_decode_save_first and set '
                                       'prefix_cache_decode_state_interval=0 for MTP/Store.')
-        if (self.device_type != 'cuda' or model.model_paradigm not in ('ar', 'ar_spec')
+        ascend_kda = (self.device_type == 'ascend' and model.hf_config.model_type == 'glm5_next'
+                      and cache.role == EngineRole.Hybrid and not model.enable_replayssm)
+        if ((self.device_type != 'cuda' and not ascend_kda) or model.model_paradigm not in ('ar', 'ar_spec')
                 or not model.state_cache_is_indexed):
-            raise NotImplementedError('Compact state requires an adapted CUDA Qwen3.5/GLM5.3 AR/MTP target.')
+            raise NotImplementedError('Compact state requires an adapted CUDA Qwen3.5/GLM5.3 or Ascend GLM5.3 target.')
         if self.misc_config.memdecode_config is not None:
             raise NotImplementedError('Compact state does not support MemDecode.')
         if cache.role != EngineRole.Hybrid and cache.migration_backend != MigrationBackend.Mooncake:
@@ -494,12 +496,6 @@ class ExecutorBase:
         if model_config is None:
             model_config = getattr(self, 'model_config', None)
         state_specs = getattr(model_config, 'state_cache_specs', None)
-        if (getattr(cache_config, 'device_type', None) == 'ascend' and state_specs
-                and model_config is getattr(self, 'model_config', None)):
-            from lmdeploy.pytorch.backends.ascend.kda_state import KDAState, checkpoint_ring
-            cache_config.kda_checkpoint_ring = checkpoint_ring(cache_config, model_config, self.specdecode_config)
-            if cache_config.kda_checkpoint_ring:
-                return KDAState(cache_config, state_specs, 'meta').allocation.nbytes
         mems = StateCacheEngine.get_state_slot_nbytes(states_shapes, state_specs=state_specs)
         if (getattr(model_config, 'enable_replayssm', False)
                 and not getattr(self, '_replayssm_memory_logged', False)):

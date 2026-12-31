@@ -189,6 +189,10 @@ def build_executor(
     if specdecode_config is not None and specdecode_config.cache_config is not None:
         _finalize_sparse_mla_cache_policy([specdecode_config.model_config], specdecode_config.cache_config)
 
+    if device_type == 'ascend' and getattr(hf_config, 'model_type', None) == 'glm5_next':
+        from lmdeploy.pytorch.backends.ascend.kda_state import configure_indexed_kda
+        configure_indexed_kda(cache_config, model_config, specdecode_config)
+
     if (model_config.state_cache_is_indexed and model_config.states_shapes
             and cache_config.compact_state_capacity is None):
         width = 1 if specdecode_config is None else 1 + specdecode_config.num_speculative_tokens

@@ -72,8 +72,8 @@ class SSMStatePlan:
         specs = model_config.state_cache_specs
         if not specs and model_config.states_shapes:
             raise ValueError('Model does not declare compact state payloads.')
-        if specs and get_backend().get_name() != 'cuda':
-            raise ValueError('Compact state execution currently requires the CUDA backend.')
+        if specs and get_backend().get_name() not in ('cuda', 'ascend'):
+            raise ValueError('Compact state execution currently requires the CUDA or Ascend backend.')
         if specs and not model_config.state_cache_is_indexed:
             raise ValueError('Model does not declare indexed state payloads.')
         plan = cls(specs, capacity)
@@ -97,7 +97,10 @@ class SSMStatePlan:
         self.unit_specs = build_state_cache_tensor_specs((), state_specs=unit_specs)
         self.auxiliary_specs = build_state_cache_tensor_specs((), state_specs=auxiliary_specs)
         backend = get_backend().get_cache_backend() if self.tensor_specs else None
-        self._unit_layout = backend.build_state_layout(self.unit_specs) if self.unit_specs else None
+        self._unit_layout = None
+        if self.unit_specs:
+            build = getattr(backend, 'build_compact_state_layout', backend.build_state_layout)
+            self._unit_layout = build(self.unit_specs)
         self._auxiliary_layout = backend.build_state_layout(self.auxiliary_specs) if self.auxiliary_specs else None
 
     def allocate(self, device: torch.device | str) -> tuple[CacheAllocation, CacheAllocation]:
@@ -131,8 +134,6 @@ class SSMStatePlan:
 class StateCacheEngine:
     """Own state-cache allocation and state-slot transitions."""
 
-    kda_state = None
-
     def __init__(self, cache_config: CacheConfig, model_config: ModelConfig,
                  *, compact_plan: SSMStatePlan | None = None):
         self.cache_config = cache_config
@@ -143,13 +144,7 @@ class StateCacheEngine:
         # Non-CUDA integrations patch the canonical device in the legacy path.
         # An explicitly selected compact plan replaces that allocation entirely;
         # sizing and real allocation retain the same backend-compiled plan.
-        if cache_config.kda_checkpoint_ring:
-            from ...backends.ascend.kda_state import KDAState
-            self.kda_state = KDAState(cache_config, model_config.state_cache_specs, 'cuda')
-            self.allocation = self.kda_state.allocation
-            checkpoint_pools = ()
-            self.unit_allocation = self.auxiliary_allocation = None
-        elif compact_plan is None:
+        if compact_plan is None:
             self.allocation, checkpoint_pools = _allocate_state_cache_groups(
                 tensor_specs, model_config.state_cache_specs, cache_config.num_state_caches, device='cuda')
             self.unit_allocation = self.auxiliary_allocation = None
@@ -170,8 +165,6 @@ class StateCacheEngine:
                 tensor_views=tuple(by_name[spec.name] for spec in tensor_specs))
         self._cache_tensors = list(self.allocation.tensor_views)
         self._slot_tensors = tuple((pool.tensor, pool.entry_axis) for pool in self.allocation.pools)
-        if self.kda_state is not None:
-            self._slot_tensors = tuple((tensor, 0) for tensor in self._cache_tensors)
         self._checkpoint_slot_tensors = tuple((pool.tensor, pool.entry_axis) for pool in checkpoint_pools)
         if any(spec.layer_rows is not None for spec in tensor_specs):
             self._named_state_caches = NamedCacheView(tensor_specs, self._cache_tensors)
@@ -202,8 +195,6 @@ class StateCacheEngine:
     @property
     def connector_state_cache_pools(self) -> tuple[KVCachePool, ...]:
         """Return owning pools and the slot bytes persisted by the Store."""
-        if self.kda_state is not None:
-            return self.kda_state.connector_pools
         pools = self.unit_allocation.pools if self.compact_plan is not None else self.allocation.pools
         return tuple(KVCachePool(pool.tensor, pool.entry_axis, pool.transfer_ranges) for pool in pools)
 
@@ -214,8 +205,7 @@ class StateCacheEngine:
         if slot_ids is None or not self._cache_tensors:
             return
 
-        num_slots = (self.cache_config.runtime_state_slots if self.kda_state is not None
-                     else self.cache_config.num_state_caches)
+        num_slots = self.cache_config.num_state_caches
         slot_mask = torch.zeros((num_slots, ), dtype=torch.bool, device=slot_ids.device)
         slot_mask.index_copy_(0, slot_ids, zero_mask)
         for tensor, slot_axis in self._slot_tensors:
@@ -289,8 +279,6 @@ class StateCacheEngine:
             return
 
         num_slots = self.cache_config.num_state_caches
-        if self.kda_state is not None and not checkpoint_only:
-            num_slots = self.cache_config.runtime_state_slots
         self._validate_slot_ids(src_slots, num_slots)
         self._validate_slot_ids(dst_slots, num_slots)
         if len(set(dst_slots)) != len(dst_slots):
@@ -298,9 +286,6 @@ class StateCacheEngine:
         if not set(src_slots).isdisjoint(dst_slots):
             raise ValueError('src_slots and dst_slots must not overlap for stream-ordered state copies.')
 
-        if checkpoint_only and self.kda_state is not None:
-            self.kda_state.copy_checkpoint(src_slots, dst_slots)
-            return
         copy_ranges = tuple(self._coalesce_copy_ranges(src_slots, dst_slots))
         slot_tensors = self._checkpoint_slot_tensors if checkpoint_only else self._slot_tensors
         for tensor, slot_axis in slot_tensors:
