@@ -161,3 +161,49 @@ class TestRequestHander:
         task_to_cancel = manager._loop_task
         manager.stop_loop()
         event_loop.run_until_complete(asyncio.gather(task_to_cancel, return_exceptions=True))
+
+    def test_cancelled_sender_releases_send_count(self, manager, event_loop):
+
+        async def __run():
+            wait_loop = asyncio.create_task(manager.sender_wait_loop())
+            await asyncio.sleep(0)
+            sender = asyncio.create_task(manager.prepare_send())
+            await asyncio.sleep(0)
+            assert manager._send_count == 1
+
+            sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
+            assert sender.cancelled()
+            assert manager._send_count == 0
+            assert not manager._send_event.is_set()
+
+            wait_loop.cancel()
+            await asyncio.gather(wait_loop, return_exceptions=True)
+
+        event_loop.run_until_complete(__run())
+
+    @pytest.mark.parametrize('restart', [False, True])
+    def test_sender_survives_wait_loop_exit(self, manager, event_loop, restart):
+
+        async def __run():
+            wait_loop = asyncio.create_task(manager.sender_wait_loop())
+            await asyncio.sleep(0)
+            sender = asyncio.create_task(manager.prepare_send())
+            await asyncio.sleep(0)
+            assert manager._send_count == 1
+
+            wait_loop.cancel()
+            if restart:
+                wait_loop = asyncio.create_task(manager.sender_wait_loop())
+            await asyncio.wait_for(sender, 5)
+            assert manager._send_count == 0
+
+            if restart:
+                # the old sender must not change the count of the new loop
+                await asyncio.wait_for(manager.prepare_send(), 5)
+                assert manager._send_count == 0
+                assert not manager._send_event.is_set()
+                wait_loop.cancel()
+            await asyncio.gather(wait_loop, return_exceptions=True)
+
+        event_loop.run_until_complete(__run())
