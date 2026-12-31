@@ -245,6 +245,295 @@ def test_responses_attaches_function_call_to_preceding_assistant_message():
     ]
 
 
+def test_responses_merges_function_call_before_assistant_message():
+    call_1 = {
+        'type': 'function_call',
+        'call_id': 'call_1',
+        'name': 'search',
+        'arguments': '{"query":"lmdeploy"}',
+    }
+    assistant_msg = {
+        'type': 'message',
+        'role': 'assistant',
+        'content': [{
+            'type': 'output_text',
+            'text': 'Let me look it up.',
+            'annotations': [],
+        }],
+    }
+    user_msg = {
+        'type': 'message',
+        'role': 'user',
+        'content': 'Search for lmdeploy.',
+    }
+    tool_output = {
+        'type': 'function_call_output',
+        'call_id': 'call_1',
+        'output': '{"result":"ok"}',
+    }
+
+    expected = [
+        {
+            'role': 'user',
+            'content': 'Search for lmdeploy.',
+        },
+        {
+            'role': 'assistant',
+            'content': 'Let me look it up.',
+            'tool_calls': [{
+                'id': 'call_1',
+                'type': 'function',
+                'function': {
+                    'name': 'search',
+                    'arguments': '{"query":"lmdeploy"}',
+                },
+            }],
+        },
+        {
+            'role': 'tool',
+            'tool_call_id': 'call_1',
+            'content': '{"result":"ok"}',
+        },
+    ]
+
+    msg_first = messages_from_input(
+        ResponsesRequest(model='fake-model', input=[user_msg, assistant_msg, call_1, tool_output]))
+    call_first = messages_from_input(
+        ResponsesRequest(model='fake-model', input=[user_msg, call_1, assistant_msg, tool_output]))
+
+    assert msg_first == expected
+    assert call_first == expected
+
+    call_2 = {
+        'type': 'function_call',
+        'call_id': 'call_2',
+        'name': 'search',
+        'arguments': '{"query":"responses"}',
+    }
+    tool_output_2 = {
+        'type': 'function_call_output',
+        'call_id': 'call_2',
+        'output': '{"result":"done"}',
+    }
+    interleaved = messages_from_input(
+        ResponsesRequest(
+            model='fake-model',
+            input=[user_msg, call_1, assistant_msg, call_2, tool_output, tool_output_2],
+        ))
+    assert interleaved == [
+        expected[0],
+        {
+            **expected[1],
+            'tool_calls': [
+                expected[1]['tool_calls'][0],
+                {
+                    'id': 'call_2',
+                    'type': 'function',
+                    'function': {
+                        'name': 'search',
+                        'arguments': '{"query":"responses"}',
+                    },
+                },
+            ],
+        },
+        expected[2],
+        {
+            'role': 'tool',
+            'tool_call_id': 'call_2',
+            'content': '{"result":"done"}',
+        },
+    ]
+
+
+def test_responses_merges_function_call_with_empty_reasoning_and_assistant_text():
+    request = ResponsesRequest(
+        model='fake-model',
+        input=[
+            {'role': 'user', 'content': 'Check weather.'},
+            {'type': 'reasoning', 'id': 'rs_empty', 'summary': []},
+            {'type': 'function_call', 'call_id': 'call_1', 'name': 'weather', 'arguments': '{}'},
+            {'type': 'message', 'role': 'assistant', 'content': 'Checking.'},
+            {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'sunny'},
+        ],
+    )
+
+    assert messages_from_input(request) == [
+        {'role': 'user', 'content': 'Check weather.'},
+        {
+            'role': 'assistant',
+            'content': 'Checking.',
+            'tool_calls': [{
+                'id': 'call_1',
+                'type': 'function',
+                'function': {'name': 'weather', 'arguments': '{}'},
+            }],
+        },
+        {'role': 'tool', 'tool_call_id': 'call_1', 'content': 'sunny'},
+    ]
+
+
+@pytest.mark.parametrize('order', [
+    ('call', 'msg', 'reason'),
+    ('call', 'reason', 'msg'),
+    ('reason', 'call', 'msg'),
+    ('reason', 'msg', 'call'),
+    ('msg', 'call', 'reason'),
+    ('msg', 'reason', 'call'),
+])
+def test_responses_merges_call_text_and_reasoning_in_any_order(order):
+    parts = {
+        'call': {'type': 'function_call', 'call_id': 'call_1', 'name': 'weather', 'arguments': '{}'},
+        'msg': {'type': 'message', 'role': 'assistant', 'content': 'Checking.'},
+        'reason': {'type': 'reasoning', 'id': 'rs_1', 'summary': [{'type': 'summary_text', 'text': 'Need tool.'}]},
+    }
+    request = ResponsesRequest(
+        model='fake-model',
+        input=[
+            {'role': 'user', 'content': 'Check weather.'},
+            *(parts[key] for key in order),
+            {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'sunny'},
+        ],
+    )
+
+    assert messages_from_input(request) == [
+        {'role': 'user', 'content': 'Check weather.'},
+        {
+            'role': 'assistant',
+            'content': 'Checking.',
+            'reasoning_content': 'Need tool.',
+            'tool_calls': [{
+                'id': 'call_1',
+                'type': 'function',
+                'function': {'name': 'weather', 'arguments': '{}'},
+            }],
+        },
+        {'role': 'tool', 'tool_call_id': 'call_1', 'content': 'sunny'},
+    ]
+
+
+@pytest.mark.parametrize(('items', 'expected'), [
+    (
+        [
+            {'role': 'user', 'content': 'Check.'},
+            {'type': 'function_call', 'call_id': 'call_1', 'name': 'lookup', 'arguments': '{}'},
+            {'role': 'assistant', 'content': 'First.'},
+            {'role': 'assistant', 'content': 'Second.'},
+            {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'ok'},
+        ],
+        [
+            {'role': 'user', 'content': 'Check.'},
+            {
+                'role': 'assistant',
+                'content': 'First.',
+                'tool_calls': [{
+                    'id': 'call_1',
+                    'type': 'function',
+                    'function': {'name': 'lookup', 'arguments': '{}'},
+                }],
+            },
+            {'role': 'assistant', 'content': 'Second.'},
+            {'role': 'tool', 'tool_call_id': 'call_1', 'content': 'ok'},
+        ],
+    ),
+    (
+        [
+            {'role': 'user', 'content': 'Check.'},
+            {'type': 'function_call', 'call_id': 'call_1', 'name': 'lookup', 'arguments': '{}'},
+            {'role': 'assistant', 'content': ''},
+            {'role': 'assistant', 'content': 'After empty.'},
+        ],
+        [
+            {'role': 'user', 'content': 'Check.'},
+            {
+                'role': 'assistant',
+                'content': '',
+                'tool_calls': [{
+                    'id': 'call_1',
+                    'type': 'function',
+                    'function': {'name': 'lookup', 'arguments': '{}'},
+                }],
+            },
+            {'role': 'assistant', 'content': 'After empty.'},
+        ],
+    ),
+    (
+        [
+            {'role': 'user', 'content': 'Check.'},
+            {'type': 'function_call', 'call_id': 'call_1', 'name': 'lookup', 'arguments': '{}'},
+            {'role': 'assistant', 'content': 'Calling.'},
+            {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'ok'},
+            {'role': 'assistant', 'content': 'Done.'},
+        ],
+        [
+            {'role': 'user', 'content': 'Check.'},
+            {
+                'role': 'assistant',
+                'content': 'Calling.',
+                'tool_calls': [{
+                    'id': 'call_1',
+                    'type': 'function',
+                    'function': {'name': 'lookup', 'arguments': '{}'},
+                }],
+            },
+            {'role': 'tool', 'tool_call_id': 'call_1', 'content': 'ok'},
+            {'role': 'assistant', 'content': 'Done.'},
+        ],
+    ),
+    (
+        [
+            {'role': 'user', 'content': 'Check.'},
+            {'type': 'function_call', 'call_id': 'call_1', 'name': 'lookup', 'arguments': '{}'},
+            {'role': 'developer', 'content': 'Be brief.'},
+            {'role': 'assistant', 'content': 'Next turn.'},
+        ],
+        [
+            {'role': 'system', 'content': 'Be brief.'},
+            {'role': 'user', 'content': 'Check.'},
+            {
+                'role': 'assistant',
+                'content': None,
+                'tool_calls': [{
+                    'id': 'call_1',
+                    'type': 'function',
+                    'function': {'name': 'lookup', 'arguments': '{}'},
+                }],
+            },
+            {'role': 'assistant', 'content': 'Next turn.'},
+        ],
+    ),
+    (
+        [
+            {'role': 'user', 'content': 'Check.'},
+            {'type': 'function_call', 'call_id': 'call_1', 'name': 'lookup', 'arguments': '{}'},
+            {'role': 'user', 'content': 'Stop and summarize.'},
+            {'role': 'assistant', 'content': 'Summary.'},
+        ],
+        [
+            {'role': 'user', 'content': 'Check.'},
+            {
+                'role': 'assistant',
+                'content': None,
+                'tool_calls': [{
+                    'id': 'call_1',
+                    'type': 'function',
+                    'function': {'name': 'lookup', 'arguments': '{}'},
+                }],
+            },
+            {'role': 'user', 'content': 'Stop and summarize.'},
+            {'role': 'assistant', 'content': 'Summary.'},
+        ],
+    ),
+], ids=[
+    'second_assistant_message',
+    'empty_assistant_content',
+    'after_tool_output',
+    'after_developer_message',
+    'after_user_message',
+])
+def test_responses_keeps_separate_assistant_turns_after_function_call(items, expected):
+    assert messages_from_input(ResponsesRequest(model='fake-model', input=items)) == expected
+
+
 def test_responses_groups_parallel_function_calls_into_one_message():
     request = ResponsesRequest(
         model='fake-model',
