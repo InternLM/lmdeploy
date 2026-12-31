@@ -784,7 +784,7 @@ def test_loader_flushes_leftover_through_rename_pipeline():
     loader._weight_type = 'safetensors'
     loader._prefix = None
     loader._runai_uri = None
-    loader._get_weights_iterator = lambda path: iter(shards[path])
+    loader._get_weights_iterator = lambda path, is_unused=None: iter(shards[path])
 
     loader.load_model_weights(model, normalize_quant=True)
 
@@ -963,7 +963,7 @@ def test_multi_shard_sym_gptq_without_qzeros_flushes_early_and_streams(tmp_path,
     loader._weight_type = 'safetensors'
     loader._prefix = None
     loader._runai_uri = None
-    loader._get_weights_iterator = lambda p: iter(fake_shards[p])
+    loader._get_weights_iterator = lambda p, is_unused=None: iter(fake_shards[p])
     loader.load_model_weights(
         SimpleNamespace(rename_weight=lambda n: n, load_weights=load_tracking, named_modules=lambda: iter(())),
         normalize_quant=True,
@@ -1108,7 +1108,7 @@ def test_loader_dispatches_ct_and_gptq_exclusively(monkeypatch):
         loader._weight_type = 'safetensors'
         loader._prefix = None
         loader._runai_uri = None
-        loader._get_weights_iterator = lambda _p: iter([('w', torch.zeros(1))])
+        loader._get_weights_iterator = lambda _p, is_unused=None: iter([('w', torch.zeros(1))])
         model = SimpleNamespace(
             rename_weight=lambda n: n,
             load_weights=lambda it: list(it),

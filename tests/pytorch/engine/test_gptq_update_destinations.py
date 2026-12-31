@@ -89,6 +89,9 @@ def test_hot_update_finalizes_each_destinations_checkpoint_format(monkeypatch):
     agent.spec_agent.get_model = lambda: draft_target
     agent.state = SimpleNamespace(is_sleeping=True)
     agent.reset_graph_runner = lambda: None
+    # Real agents initialize the flag in __init__; the __new__ double must
+    # match before _finalize_updated_weights reads it.
+    agent._weight_update_mutated = False
 
     formats = []
     finalize = agent_module.finalize_gptq_weights
