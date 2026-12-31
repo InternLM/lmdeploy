@@ -901,6 +901,7 @@ class InputsMakerAsync:
         self.forward_inputs = None
         self.running_seqs: list[SchedulerSequence] = []
         self.to_evict_seqs: list[SchedulerSequence] = []
+        self._inflight_decode_ids: set = set()
         self.long_context_chunker = LongContextChunker(self.config.max_prefill_token_num)
 
     def reset_runtime_state(self):
@@ -917,6 +918,7 @@ class InputsMakerAsync:
         self.forward_inputs = None
         self.running_seqs = []
         self.to_evict_seqs.clear()
+        self._inflight_decode_ids = set()
         self.long_context_chunker.clear()
 
     def _init_do_prefill(self, config: InputsMakerConfig):
@@ -1745,14 +1747,37 @@ class InputsMakerAsync:
         num_required_tokens = self.engine_strategy.get_num_required_tokens()
         max_q_seqlen = num_decode_tokens
         prealloc_size = self.engine_strategy.get_prealloc_size(True)
-        valid_mask = self.scheduler.schedule_running(self.running_seqs,
-                                                     num_required_tokens=num_required_tokens,
-                                                     prealloc_size=prealloc_size)
 
-        valid_mask = np.array(valid_mask)
+        # Sequences whose in-flight token already reaches max_new_tokens gain
+        # nothing from another decode forward: after the awaited output lands,
+        # the stopping criteria append nothing for them. Schedule the remaining
+        # sequences only, and keep the done ones out of invalid_seqs as well:
+        # invalid seqs are evicted, while these finish normally with the
+        # in-flight output. The +1 is conservative for speculative decoding,
+        # where the in-flight verify always accepts at least one token. The
+        # membership check comes first so lightweight stub sequences (which
+        # carry no sampling metadata) keep the legacy scheduling path.
+        inflight_ids = getattr(self, '_inflight_decode_ids', None)
+        done_mask = np.array([
+            inflight_ids is not None and seq.seq_id in inflight_ids
+            and getattr(seq, 'pd_prompt_tokens', None) is None
+            and seq.sampling_param.max_new_tokens > 0
+            and seq.num_new_tokens + 1 >= seq.sampling_param.max_new_tokens
+            for seq in self.running_seqs
+        ])
+        sched_indices = np.nonzero(~done_mask)[0]
+        valid_mask = np.zeros(batch_size, dtype=bool)
+        if len(sched_indices) > 0:
+            valid_mask[sched_indices] = self.scheduler.schedule_running(
+                [self.running_seqs[i] for i in sched_indices],
+                num_required_tokens=num_required_tokens,
+                prealloc_size=prealloc_size)
+
         indices_cpu = np.arange(0, batch_size)[valid_mask]
         valid_seqs: list[SchedulerSequence] = [self.running_seqs[i] for i in indices_cpu]
-        invalid_seqs: list[SchedulerSequence] = [self.running_seqs[i] for i in range(batch_size) if not valid_mask[i]]
+        invalid_seqs: list[SchedulerSequence] = [
+            self.running_seqs[i] for i in sched_indices if not valid_mask[i]
+        ]
         if len(valid_seqs) == 0:
             return None, valid_seqs, invalid_seqs
 
@@ -1831,9 +1856,30 @@ class InputsMakerAsync:
 
         return output, valid_seqs, invalid_seqs
 
+    def clear_inflight_decode_ids(self):
+        """Drop the in-flight decode marker once its output has been applied.
+
+        Called by EngineLoop after history advances, so input creation on the
+        send/protect paths (where no prefetch registered a fresh batch) never
+        mistakes an applied token for one still in flight.
+        """
+        self._inflight_decode_ids.clear()
+
     def update_running_seqs(self, running: 'SeqList', inputs: 'ModelInputs|None'):
         """Update running seqs."""
         is_decoding = inputs is None
+        # The awaited batch owns the only tokens in flight. Inputs created
+        # while it is awaited (prefetch) must treat these seqs' history as one
+        # decode step stale; seqs outside it are already up to date. Decode
+        # appends at least one token, and normal prefills and final chunks
+        # append exactly one; non-final chunks append none, so they must not
+        # be marked. Unknown chunk tails (no is_last_chunk flag) are treated
+        # as non-final to stay on the safe side.
+        appends_one = is_decoding or (inputs is not None
+                                      and (not getattr(inputs, 'is_chunk', False)
+                                           or getattr(inputs, 'is_last_chunk', False)))
+        self._inflight_decode_ids = (
+            {seq.seq_id for seq in running if hasattr(seq, 'seq_id')} if appends_one else set())
         if self.long_context_chunker.enabled() and not is_decoding and inputs.is_chunk:
             # long context chunk does not need to update running seqs
             if (not getattr(self.config, 'swa_alignment', 0)
