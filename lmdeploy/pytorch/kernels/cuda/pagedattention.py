@@ -73,6 +73,8 @@ def _fwd_grouped_split_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_DMODEL1: tl.constexpr,
     USE_PDL: tl.constexpr,
+    CAUSAL: tl.constexpr = False,
+    SUB_BLOCKS_PER_PAGE: tl.constexpr = 1,
 ):
     """First step kernel of split k attention."""
     cur_batch = tl.program_id(2)
@@ -85,7 +87,8 @@ def _fwd_grouped_split_kernel(
     cur_kv_head = tile_id // TILES_PER_GROUP
     offs_h = subtile_id * BLOCK_H + tl.arange(0, BLOCK_H)
     cur_head = cur_kv_head * kv_group_num + offs_h % kv_group_num
-    cur_token = cur_batch * seq_len + offs_h // kv_group_num
+    q_pos = offs_h // kv_group_num
+    cur_token = cur_batch * seq_len + q_pos
 
     mask_h = cur_head < cur_kv_head * kv_group_num + kv_group_num
     mask_h = mask_h & (cur_token < cur_batch * seq_len + seq_len)
@@ -143,26 +146,43 @@ def _fwd_grouped_split_kernel(
     # load block offset
     # dirty
     start_block_id = loop_start // BLOCK_N
-    if window_size > 0:
+    if CAUSAL and seq_len > 1:
+        q_kv_end = kv_seqlen - seq_len + q_pos
+        mask_start = kv_seqlen - seq_len
+        if window_size > 0:
+            start_block_id = tl.maximum(mask_start - window_size, loop_start) // BLOCK_N
+            kv_min_loc = tl.maximum(q_kv_end - window_size, 0)
+    elif window_size > 0:
         start_block_id = tl.maximum(history_len - window_size, loop_start) // BLOCK_N
         kv_min_loc = tl.maximum(history_len - window_size, 0)
 
     loop_start = start_block_id * BLOCK_N
-    block_offset_ptrs += start_block_id
+    if SUB_BLOCKS_PER_PAGE == 1:
+        block_offset_ptrs += start_block_id
     for start_n in range(loop_start, loop_end, BLOCK_N):
         start_n = tl.multiple_of(start_n, BLOCK_N)
-        b_offset = tl.load(block_offset_ptrs).to(tl.int64)
-        block_offset_ptrs += 1
+        if SUB_BLOCKS_PER_PAGE == 1:
+            b_offset = tl.load(block_offset_ptrs).to(tl.int64)
+            block_offset_ptrs += 1
+            k_slot_off = 0
+            v_slot_off = 0
+        else:
+            tile_n = start_n // BLOCK_N
+            page_id = tile_n // SUB_BLOCKS_PER_PAGE
+            slot_in_page = (tile_n % SUB_BLOCKS_PER_PAGE) * BLOCK_N
+            b_offset = tl.load(block_offset_ptrs + page_id).to(tl.int64)
+            k_slot_off = slot_in_page * stride_kbs
+            v_slot_off = slot_in_page * stride_vbs
 
         # -- compute qk ----
-        k = tl.load(k_ptrs + b_offset * stride_kp)
+        k = tl.load(k_ptrs + b_offset * stride_kp + k_slot_off)
         if BLOCK_DMODEL1 != 0:
-            k1 = tl.load(k1_ptrs + b_offset * stride_kp)
+            k1 = tl.load(k1_ptrs + b_offset * stride_kp + k_slot_off)
 
         if shared_kv:
             v = k.trans(1, 0)
         else:
-            v = tl.load(v_ptrs + b_offset * stride_vp)
+            v = tl.load(v_ptrs + b_offset * stride_vp + v_slot_off)
 
         qk = tl.zeros([BLOCK_H, BLOCK_N], dtype=tl.float32)
         qk += tl.dot(q, k)
@@ -175,7 +195,14 @@ def _fwd_grouped_split_kernel(
             qk = qk * logit_softcapping
         qk = qk * tl_log2(math.e)
         # NOTE: inf - inf = nan, and nan will leads to error
-        if start_n + BLOCK_N > history_len or window_size > 0:
+        if CAUSAL and seq_len > 1:
+            if start_n + BLOCK_N > mask_start or window_size > 0:
+                kv_pos = start_n + offs_n[None, :]
+                qk_mask = q_kv_end[:, None] >= kv_pos
+                if window_size > 0:
+                    qk_mask = qk_mask & (kv_pos >= kv_min_loc[:, None])
+                qk = tl.where(qk_mask, qk, -float('inf'))
+        elif start_n + BLOCK_N > history_len or window_size > 0:
             qk_mask = history_len >= (start_n + offs_n)
             if window_size > 0:
                 qk_mask = qk_mask & ((start_n + offs_n) >= kv_min_loc)
@@ -186,19 +213,25 @@ def _fwd_grouped_split_kernel(
             )
 
         if alibi_slopes_ptr is not None:
-            relative_pos = kv_seqlen - start_n - offs_n[None, :]
+            if CAUSAL and seq_len > 1:
+                relative_pos = (q_kv_end[:, None] + 1) - start_n - offs_n[None, :]
+            else:
+                relative_pos = kv_seqlen - start_n - offs_n[None, :]
             bias = -tl.abs(relative_pos).to(tl.float32) * alibi_slopes[:, None]
             qk += bias
 
         # -- compute p, m_i and l_i
         m_i_new = tl.maximum(m_i, tl.max(qk, 1))
-        p = tl_exp2(qk - m_i_new[:, None])
-        alpha = tl_exp2(m_i - m_i_new)
+        if (CAUSAL and seq_len > 1) or window_size > 0:
+            m_safe = tl.where(m_i_new > -float('inf'), m_i_new, 0.0)
+            p = tl_exp2(qk - m_safe[:, None])
+            alpha = tl_exp2(m_i - m_safe)
+            acc = tl.where((m_i > -float('inf'))[:, None], acc * alpha[:, None], 0.0)
+        else:
+            p = tl_exp2(qk - m_i_new[:, None])
+            alpha = tl_exp2(m_i - m_i_new)
+            acc = acc * alpha[:, None]
         l_i_new = alpha * l_i + tl.sum(p, 1)
-
-        # -- update output accumulator --
-        # scale acc
-        acc = acc * alpha[:, None]
 
         # update acc
         p, v = _convert_pv(p, v)
@@ -301,6 +334,7 @@ def _fwd_grouped_split_quant_kernel(
     stride_od: tl.constexpr,
     stride_boffb,
     kv_group_num: tl.constexpr,
+    seq_len: tl.constexpr,
     window_size: tl.constexpr,
     head_size: tl.constexpr,
     head_size_v: tl.constexpr,
@@ -313,6 +347,8 @@ def _fwd_grouped_split_quant_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_DMODEL1: tl.constexpr,
     USE_PDL: tl.constexpr,
+    CAUSAL: tl.constexpr = False,
+    SUB_BLOCKS_PER_PAGE: tl.constexpr = 1,
 ):
     """First step kernel of split k attention.
 
@@ -323,18 +359,21 @@ def _fwd_grouped_split_quant_kernel(
         stride_d: stride of head size dim
     """
     cur_batch = tl.program_id(2)
-    cur_kv_head = tl.program_id(0)
+    tile_id = tl.program_id(0)
     split_k_id = tl.program_id(1)
 
-    if BLOCK_H < kv_group_num:
-        HEAD_PER_CTA: tl.constexpr = BLOCK_H
-    else:
-        HEAD_PER_CTA: tl.constexpr = kv_group_num
-    cur_head = cur_kv_head * HEAD_PER_CTA + tl.arange(0, BLOCK_H)
-    mask_h = cur_head < cur_kv_head * HEAD_PER_CTA + HEAD_PER_CTA
+    HEADS_PER_REQ: tl.constexpr = kv_group_num * seq_len
+    TILES_PER_GROUP: tl.constexpr = tl.cdiv(HEADS_PER_REQ, BLOCK_H)
+    subtile_id = tile_id % TILES_PER_GROUP
+    cur_kv_head = tile_id // TILES_PER_GROUP
+    offs_h = subtile_id * BLOCK_H + tl.arange(0, BLOCK_H)
+    cur_head = cur_kv_head * kv_group_num + offs_h % kv_group_num
+    q_pos = offs_h // kv_group_num
+    cur_token = cur_batch * seq_len + q_pos
+
+    mask_h = cur_head < cur_kv_head * kv_group_num + kv_group_num
+    mask_h = mask_h & (cur_token < cur_batch * seq_len + seq_len)
     mask_h = mask_h & (cur_head < num_heads_q)
-    if BLOCK_H < kv_group_num:
-        cur_kv_head = (cur_kv_head * HEAD_PER_CTA) // kv_group_num
 
     q_seqlen = 1
     kv_seqlen = tl.load(cache_seqlens_ptr + cur_batch)
@@ -360,7 +399,7 @@ def _fwd_grouped_split_quant_kernel(
     off_ksz = (cur_kv_head * stride_kszh + offs_dsz[:, None] * stride_kszd + offs_n[None, :] * stride_kszbs)
     off_vsz = (cur_kv_head * stride_vszh + offs_dsz[None, :] * stride_vszd + offs_n[:, None] * stride_vszbs)
 
-    off_q = (cur_batch * stride_qbs + cur_head[:, None] * stride_qh + offs_d[None, :] * stride_qd)
+    off_q = (cur_token[:, None] * stride_qbs + cur_head[:, None] * stride_qh + offs_d[None, :] * stride_qd)
     q = tl.load(q_ptr + off_q, mask=mask_h[:, None] & mask_d[None, :], other=0)
 
     ksz_ptrs = KScalesZeros + off_ksz
@@ -370,7 +409,7 @@ def _fwd_grouped_split_quant_kernel(
         offs_d1 = BLOCK_DMODEL + tl.arange(0, BLOCK_DMODEL1)
         mask_d1 = offs_d1 < head_size
         offs_d1 = offs_d1 % head_size
-        off_q1 = (cur_batch * stride_qbs + cur_head[:, None] * stride_qh + offs_d1[None, :] * stride_qd)
+        off_q1 = (cur_token[:, None] * stride_qbs + cur_head[:, None] * stride_qh + offs_d1[None, :] * stride_qd)
         q1 = tl.load(q_ptr + off_q1, mask=mask_h[:, None] & mask_d1[None, :], other=0)
         off_k1 = (cur_kv_head * stride_kh + offs_d1[:, None] * stride_kd + offs_n[None, :] * stride_kbs)
 
@@ -432,24 +471,44 @@ def _fwd_grouped_split_quant_kernel(
     # load block offset
     # dirty
     start_block_id = loop_start // BLOCK_N
-    if window_size > 0:
+    if CAUSAL and seq_len > 1:
+        q_kv_end = kv_seqlen - seq_len + q_pos
+        mask_start = kv_seqlen - seq_len
+        if window_size > 0:
+            start_block_id = tl.maximum(mask_start - window_size, loop_start) // BLOCK_N
+            kv_min_loc = tl.maximum(q_kv_end - window_size, 0)
+    elif window_size > 0:
         start_block_id = tl.maximum(history_len - window_size, loop_start) // BLOCK_N
         kv_min_loc = tl.maximum(history_len - window_size, 0)
 
     loop_start = start_block_id * BLOCK_N
     for start_n in range(loop_start, loop_end, BLOCK_N):
         start_n = tl.multiple_of(start_n, BLOCK_N)
-        b_offset = tl.load(block_offset_ptrs + start_n // BLOCK_N).to(tl.int64)
+        if SUB_BLOCKS_PER_PAGE == 1:
+            b_offset = tl.load(block_offset_ptrs + start_n // BLOCK_N).to(tl.int64)
+            k_slot_off = 0
+            v_slot_off = 0
+            ksz_slot_off = 0
+            vsz_slot_off = 0
+        else:
+            tile_n = start_n // BLOCK_N
+            page_id = tile_n // SUB_BLOCKS_PER_PAGE
+            slot_in_page = (tile_n % SUB_BLOCKS_PER_PAGE) * BLOCK_N
+            b_offset = tl.load(block_offset_ptrs + page_id).to(tl.int64)
+            k_slot_off = slot_in_page * stride_kbs
+            v_slot_off = slot_in_page * stride_vbs
+            ksz_slot_off = slot_in_page * stride_kszbs
+            vsz_slot_off = slot_in_page * stride_vszbs
 
         # -- compute qk ----
         # k = tl.load(k_ptrs + b_offset * stride_kp)
-        k = tl.load(k_ptr + off_k + b_offset * stride_kp)
+        k = tl.load(k_ptr + off_k + b_offset * stride_kp + k_slot_off)
         if quant_policy == Q_POLICY_INT4 or quant_policy == Q_POLICY_TURBO:
             k = (k >> shift_kd) & 0x0F
 
         if quant_policy == Q_POLICY_TURBO:
-            kmse_norm = tl.load(ksz_ptrs + b_offset * stride_kszp)
-            kqjl_norm = tl.load(ksz_ptrs + b_offset * stride_kszp + stride_kszd)
+            kmse_norm = tl.load(ksz_ptrs + b_offset * stride_kszp + ksz_slot_off)
+            kqjl_norm = tl.load(ksz_ptrs + b_offset * stride_kszp + ksz_slot_off + stride_kszd)
 
             # k is 4-bit nibble: low 3 = mse_idx, high 1 = sign
             k_cent = _k4v2_k_centroid((k & 0x7), head_size)
@@ -459,18 +518,18 @@ def _fwd_grouped_split_quant_kernel(
             ks = tl.load(KScalesZeros).to(tl.float32)
             k = k.to(q.dtype)
         else:
-            ks = tl.load(ksz_ptrs + b_offset * stride_kszp)
-            kz = tl.load(ksz_ptrs + b_offset * stride_kszp + 1)
+            ks = tl.load(ksz_ptrs + b_offset * stride_kszp + ksz_slot_off)
+            kz = tl.load(ksz_ptrs + b_offset * stride_kszp + ksz_slot_off + 1)
             k = ((k - kz) * ks).to(q.dtype)
 
         if BLOCK_DMODEL1 != 0:
-            k1 = tl.load(k_ptr + off_k1 + b_offset * stride_kp)
+            k1 = tl.load(k_ptr + off_k1 + b_offset * stride_kp + k_slot_off)
             if quant_policy == Q_POLICY_INT4 or quant_policy == Q_POLICY_TURBO:
                 k1 = (k1 >> shift_k1d) & 0x0F
 
             if quant_policy == Q_POLICY_TURBO:
-                kmse_norm = tl.load(ksz_ptrs + b_offset * stride_kszp)
-                kqjl_norm = tl.load(ksz_ptrs + b_offset * stride_kszp + stride_kszd)
+                kmse_norm = tl.load(ksz_ptrs + b_offset * stride_kszp + ksz_slot_off)
+                kqjl_norm = tl.load(ksz_ptrs + b_offset * stride_kszp + ksz_slot_off + stride_kszd)
 
                 k1_cent = _k4v2_k_centroid((k1 & 0x7), head_size)
                 k1_sign = ((k1 >> 3) & 0x1).to(tl.float32) * 2.0 - 1.0
@@ -482,24 +541,24 @@ def _fwd_grouped_split_quant_kernel(
 
         # -- load / dequant v ----
         if quant_policy == Q_POLICY_TURBO:
-            v = tl.load(v_ptr + off_v + b_offset * stride_vp)
+            v = tl.load(v_ptr + off_v + b_offset * stride_vp + v_slot_off)
             v = (v >> shift_vd[None, :]) & 0x03
         elif quant_policy == Q_POLICY_INT4:
-            v = tl.load(v_ptr + off_v + b_offset * stride_vp)
+            v = tl.load(v_ptr + off_v + b_offset * stride_vp + v_slot_off)
             v = (v >> shift_vd[None, :]) & 0x0F
         else:
-            v = tl.load(v_ptr + off_v + b_offset * stride_vp)
+            v = tl.load(v_ptr + off_v + b_offset * stride_vp + v_slot_off)
 
         if quant_policy == Q_POLICY_TURBO:
-            vs = tl.load(vsz_ptrs + b_offset * stride_vszp)
+            vs = tl.load(vsz_ptrs + b_offset * stride_vszp + vsz_slot_off)
             v = _k4v2_v_centroid(v, head_size_v)
             v = (v * vs).to(q.dtype)
         elif quant_policy == Q_POLICY_FP8:
             vs = tl.load(VScalesZeros).to(tl.float32)
             v = v.to(q.dtype)
         else:
-            vs = tl.load(vsz_ptrs + b_offset * stride_vszp)
-            vz = tl.load(vsz_ptrs + b_offset * stride_vszp + 1)
+            vs = tl.load(vsz_ptrs + b_offset * stride_vszp + vsz_slot_off)
+            vz = tl.load(vsz_ptrs + b_offset * stride_vszp + vsz_slot_off + 1)
             v = ((v - vz) * vs).to(q.dtype)
 
         # -- compute qk ----
@@ -516,7 +575,14 @@ def _fwd_grouped_split_quant_kernel(
             qk = qk * logit_softcapping
         qk = qk * tl_log2(math.e)
         # NOTE: inf - inf = nan, and nan will leads to error
-        if start_n + BLOCK_N > history_len or window_size > 0:
+        if CAUSAL and seq_len > 1:
+            if start_n + BLOCK_N > mask_start or window_size > 0:
+                kv_pos = start_n + offs_n[None, :]
+                qk_mask = q_kv_end[:, None] >= kv_pos
+                if window_size > 0:
+                    qk_mask = qk_mask & (kv_pos >= kv_min_loc[:, None])
+                qk = tl.where(qk_mask, qk, -float('inf'))
+        elif start_n + BLOCK_N > history_len or window_size > 0:
             qk_mask = history_len >= (start_n + offs_n)
             if window_size > 0:
                 qk_mask = qk_mask & ((start_n + offs_n) >= kv_min_loc)
@@ -527,19 +593,25 @@ def _fwd_grouped_split_quant_kernel(
             )
 
         if alibi_slopes_ptr is not None:
-            relative_pos = kv_seqlen - start_n - offs_n[None, :]
+            if CAUSAL and seq_len > 1:
+                relative_pos = (q_kv_end[:, None] + 1) - start_n - offs_n[None, :]
+            else:
+                relative_pos = kv_seqlen - start_n - offs_n[None, :]
             bias = -tl.abs(relative_pos).to(tl.float32) * alibi_slopes[:, None]
             qk += bias
 
         # -- compute p, m_i and l_i
         m_i_new = tl.maximum(m_i, tl.max(qk, 1))
-        p = tl_exp2(qk - m_i_new[:, None])
-        alpha = tl_exp2(m_i - m_i_new)
+        if (CAUSAL and seq_len > 1) or window_size > 0:
+            m_safe = tl.where(m_i_new > -float('inf'), m_i_new, 0.0)
+            p = tl_exp2(qk - m_safe[:, None])
+            alpha = tl_exp2(m_i - m_safe)
+            acc = tl.where((m_i > -float('inf'))[:, None], acc * alpha[:, None], 0.0)
+        else:
+            p = tl_exp2(qk - m_i_new[:, None])
+            alpha = tl_exp2(m_i - m_i_new)
+            acc = acc * alpha[:, None]
         l_i_new = alpha * l_i + tl.sum(p, 1)
-
-        # -- update output accumulator --
-        # scale acc
-        acc = acc * alpha[:, None]
 
         # update acc
         if quant_policy == Q_POLICY_FP8:
@@ -557,16 +629,16 @@ def _fwd_grouped_split_quant_kernel(
 
     # initialize pointers to output
     if loop_end > loop_start:
-        off_acc = (cur_batch * stride_obs + split_k_id * stride_ok + cur_head[:, None] * stride_oh +
+        off_acc = (cur_token[:, None] * stride_obs + split_k_id * stride_ok + cur_head[:, None] * stride_oh +
                    offs_dv[None, :] * stride_od)
         tl.store(acc_out_ptr + off_acc, acc, mask=mask_h[:, None] & mask_dv[None, :])
 
     if quant_policy == Q_POLICY_INT4:
-        off_meta = (cur_batch * stride_obs + split_k_id * stride_ok + cur_head * stride_oh + head_size_v * 2)
+        off_meta = (cur_token * stride_obs + split_k_id * stride_ok + cur_head * stride_oh + head_size_v * 2)
     elif quant_policy == Q_POLICY_TURBO:
-        off_meta = (cur_batch * stride_obs + split_k_id * stride_ok + cur_head * stride_oh + head_size_v * 4)
+        off_meta = (cur_token * stride_obs + split_k_id * stride_ok + cur_head * stride_oh + head_size_v * 4)
     else:
-        off_meta = (cur_batch * stride_obs + split_k_id * stride_ok + cur_head * stride_oh + head_size_v)
+        off_meta = (cur_token * stride_obs + split_k_id * stride_ok + cur_head * stride_oh + head_size_v)
     tl.store(acc_out_ptr + off_meta, m_i, mask=mask_h)
     tl.store(acc_out_ptr + off_meta + 1, l_i, mask=mask_h)
 
@@ -613,12 +685,13 @@ def _reduce_split_kernel(
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
 
-    if lse_ptr is not None:
-        # Empty DCP shards do not write split scratch. Never read it.
-        if tl.load(cache_seqlens_ptr + cur_batch // SEQ_LEN) <= 0:
-            tl.store(out_ptr + offs_dv * stride_od, 0.0, mask=mask_dv)
+    # Empty rows (e.g. padded CUDA-graph slots with kv_seqlen == 0 or empty
+    # DCP shards) exit the producer before writing split scratch. Never read it.
+    if tl.load(cache_seqlens_ptr + cur_batch // SEQ_LEN) <= 0:
+        tl.store(out_ptr + offs_dv * stride_od, 0.0, mask=mask_dv)
+        if lse_ptr is not None:
             tl.store(lse_ptr + cur_batch * NUM_HEADS + cur_head, -float('inf'))
-            return
+        return
 
     m_k = tl.load(acc_ptr + offs_mi)
     l_k = tl.load(acc_ptr + offs_mi + 1)
@@ -626,7 +699,9 @@ def _reduce_split_kernel(
     acc_k = tl.load(acc_ptr + offs_acc, mask=mask_dv[None, :] & (m_k > -float('inf'))[:, None], other=0.0)
 
     m_max = tl.max(m_k, 0)
-    alpha = tl_exp2(m_k - m_max)
+    has_valid = m_max > -float('inf')
+    m_max_safe = tl.where(has_valid, m_max, 0.0)
+    alpha = tl_exp2(m_k - m_max_safe)
     acc_k = acc_k * alpha[:, None]
     l_k = l_k * alpha
 
@@ -635,10 +710,10 @@ def _reduce_split_kernel(
 
     if sinks_ptr is not None:
         sink = tl.load(sinks_ptr + cur_head).to(l_sum.dtype)
-        l_sum = l_sum + tl.exp2(sink * tl_log2(math.e) - m_max)
+        l_sum = tl.where(has_valid, l_sum + tl.exp2(sink * tl_log2(math.e) - m_max_safe), l_sum)
     if lse_ptr is not None:
         # Split accumulators use log2; the DCP merge consumes natural-log LSE.
-        lse = (m_max + tl_log2(l_sum)) / tl_log2(math.e)
+        lse = tl.where(has_valid, (m_max_safe + tl_log2(l_sum)) / tl_log2(math.e), -float('inf'))
         tl.store(lse_ptr + cur_batch * NUM_HEADS + cur_head, lse)
     acc = acc / (l_sum + 1e-10)
 
@@ -653,9 +728,16 @@ def _convert_pv(p, v):
     return p, v
 
 
-def _kernel_meta_default(BLOCK_DMODEL: int, BLOCK_H: int):
-    """Kernel meta default."""
-    return 4, 2
+def _kernel_meta_default(BLOCK_DMODEL: int, BLOCK_H: int, BLOCK_N: int = 64,
+                         BLOCK_DMODEL1: int = 0, BLOCK_DV: int = 0):
+    """Kernel meta default for pre-Ampere GPUs (SM70/SM75)."""
+    # Estimate one FP16 K+K1+V stage in bytes (including split head dims such
+    # as head_dim=192 -> 128+64 and BLOCK_DV=256). Keep num_stages=1 once a
+    # single stage exceeds 16 KB so two stages stay within Turing's 48/64 KB cap.
+    dv = BLOCK_DV if BLOCK_DV > 0 else BLOCK_DMODEL
+    stage_bytes = (BLOCK_DMODEL + BLOCK_DMODEL1 + dv) * BLOCK_N * 2
+    num_stages = 1 if stage_bytes > 16384 else 2
+    return 4, num_stages
 
 
 def _kernel_meta_sm8x(BLOCK_DMODEL: int, BLOCK_H: int):
@@ -718,6 +800,7 @@ def _fused_reduce_hadamard_kernel(
     acc_ptr,
     out_ptr,
     sinks_ptr,
+    cache_seqlens_ptr,
     stride_ak,
     stride_abs,
     stride_ah,
@@ -730,6 +813,7 @@ def _fused_reduce_hadamard_kernel(
     BLOCK_DV: tl.constexpr,
     LOG2_DV: tl.constexpr,
     USE_PDL: tl.constexpr,
+    SEQ_LEN: tl.constexpr,
 ):
     """Fused split-K reduce + inverse Hadamard transform for TURBO_QUANT.
 
@@ -749,6 +833,10 @@ def _fused_reduce_hadamard_kernel(
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
 
+    if tl.load(cache_seqlens_ptr + cur_batch // SEQ_LEN) <= 0:
+        tl.store(out_ptr + cur_batch * stride_obs + cur_head * stride_oh + offs_dv * stride_od, 0.0, mask=mask_dv)
+        return
+
     m_k = tl.load(acc_ptr + offs_mi)
     l_k = tl.load(acc_ptr + offs_mi + 1)
     acc_k = tl.load(acc_ptr + offs_acc,
@@ -756,7 +844,9 @@ def _fused_reduce_hadamard_kernel(
                     other=0.0)
 
     m_max = tl.max(m_k, 0)
-    alpha = tl_exp2(m_k - m_max)
+    has_valid = m_max > -float('inf')
+    m_max_safe = tl.where(has_valid, m_max, 0.0)
+    alpha = tl_exp2(m_k - m_max_safe)
     acc_k = acc_k * alpha[:, None]
     l_k = l_k * alpha
     acc = tl.sum(acc_k, 0)
@@ -764,7 +854,7 @@ def _fused_reduce_hadamard_kernel(
 
     if sinks_ptr is not None:
         sink = tl.load(sinks_ptr + cur_head).to(l_sum.dtype)
-        l_sum = l_sum + tl.exp2(sink * tl_log2(math.e) - m_max)
+        l_sum = tl.where(has_valid, l_sum + tl.exp2(sink * tl_log2(math.e) - m_max_safe), l_sum)
 
     acc = acc / (l_sum + 1e-10)
 
@@ -798,7 +888,7 @@ def flash_attn_with_kvcache(
     cu_seqlens_q: Tensor = None,  # not used, for align with fa
     max_seqlen_q: int = None,
     softmax_scale: float = None,
-    causal: bool = False,  # not used, for align with fa
+    causal: bool = False,
     window_size: int = None,
     softcap: float = None,
     scheduler_metadata: Tensor = None,  # not used, for align with fa
@@ -891,10 +981,10 @@ def flash_attn_with_kvcache(
         assert sinks.is_contiguous()
         assert sinks.numel() == head
 
-    BLOCK = k_cache.size(s_dim)
-    assert BLOCK >= 16
-    if Lq > 512 and BLOCK > 32:
-        logger.warning(f'`head_dim={Lq}` and `block_size={BLOCK}` '
+    page_size = k_cache.size(s_dim)
+    assert page_size >= 16
+    if Lq > 512 and page_size > 32:
+        logger.warning(f'`head_dim={Lq}` and `block_size={page_size}` '
                        'might leads to bad performance. '
                        'Please reduce `block_size`.')
 
@@ -904,16 +994,29 @@ def flash_attn_with_kvcache(
     if max_seqlen_q is not None:
         assert max_seqlen_q == seq_len, 'we only support decoding paged attention.'
 
-    BLOCK_DMODEL, BLOCK_DMODEL1, BLOCK_DV = _get_block_d(Lq, Lv)
-    HEADS_PER_REQ = kv_group_num * seq_len
-    BLOCK_H = max(16, min(BLOCK, triton.next_power_of_2(HEADS_PER_REQ)))
-    TILES_PER_GROUP = triton.cdiv(HEADS_PER_REQ, BLOCK_H)
-    grid_1 = TILES_PER_GROUP * num_kv_heads
-
     device_props = get_device_props(q.device.index)
     nv_cap = device_props['compute_capability']
+
+    BLOCK_DMODEL, BLOCK_DMODEL1, BLOCK_DV = _get_block_d(Lq, Lv)
+    eff_dv = BLOCK_DV * (2 if quant_policy == QuantPolicy.INT4 else 4 if quant_policy == QuantPolicy.TURBO_QUANT else 1)
+    total_d = max(BLOCK_DMODEL + BLOCK_DMODEL1, eff_dv)
+    BLOCK = page_size
     if nv_cap[0] < 8:
-        num_warps, num_stages = _kernel_meta_default(BLOCK_DMODEL, BLOCK_H)
+        # Sub-tile large KV pages on pre-Ampere GPUs (SM70/SM75) so K+V+Q tiles
+        # stay within the 48 KB default shared-memory limit (e.g. head_dim=256
+        # with block_size=64 -> BLOCK=32; head_dim=128 with block_size=128 -> 64).
+        while BLOCK > 32 and BLOCK % 2 == 0 and total_d * BLOCK >= 16384:
+            BLOCK //= 2
+    sub_blocks_per_page = page_size // BLOCK
+
+    HEADS_PER_REQ = kv_group_num * seq_len
+    BLOCK_H = max(16, min(BLOCK, triton.next_power_of_2(HEADS_PER_REQ)))
+    if nv_cap[0] < 8 and total_d * BLOCK >= 8192:
+        BLOCK_H = 16
+    TILES_PER_GROUP = triton.cdiv(HEADS_PER_REQ, BLOCK_H)
+    grid_1 = TILES_PER_GROUP * num_kv_heads
+    if nv_cap[0] < 8:
+        num_warps, num_stages = _kernel_meta_default(BLOCK_DMODEL, BLOCK_H, BLOCK, BLOCK_DMODEL1, eff_dv)
     elif nv_cap[0] < 9:
         num_warps, num_stages = _kernel_meta_sm8x(BLOCK_DMODEL, BLOCK_H)
     else:
@@ -992,6 +1095,7 @@ def flash_attn_with_kvcache(
                                               stride_od=acc.stride(-1),
                                               stride_boffb=page_table.stride(0),
                                               kv_group_num=kv_group_num,
+                                              seq_len=seq_len,
                                               window_size=window_size,
                                               head_size=Lq,
                                               head_size_v=Lv,
@@ -1004,6 +1108,8 @@ def flash_attn_with_kvcache(
                                               BLOCK_H=BLOCK_H,
                                               BLOCK_DMODEL1=BLOCK_DMODEL1,
                                               USE_PDL=use_pdl,
+                                              CAUSAL=bool(causal and seq_len > 1),
+                                              SUB_BLOCKS_PER_PAGE=sub_blocks_per_page,
                                               num_warps=num_warps,
                                               num_stages=num_stages)
 
@@ -1047,6 +1153,8 @@ def flash_attn_with_kvcache(
                                         BLOCK_H=BLOCK_H,
                                         BLOCK_DMODEL1=BLOCK_DMODEL1,
                                         USE_PDL=use_pdl,
+                                        CAUSAL=bool(causal and seq_len > 1),
+                                        SUB_BLOCKS_PER_PAGE=sub_blocks_per_page,
                                         num_warps=num_warps,
                                         num_stages=num_stages)
 
@@ -1065,6 +1173,7 @@ def flash_attn_with_kvcache(
         _fused_reduce_hadamard_kernel[grid](acc,
                                             o,
                                             sinks,
+                                            cache_seqlens,
                                             stride_ak=acc.stride(2),
                                             stride_abs=acc.stride(0),
                                             stride_ah=acc.stride(1),
@@ -1077,6 +1186,7 @@ def flash_attn_with_kvcache(
                                             BLOCK_DV=BLOCK_DV,
                                             LOG2_DV=LOG2_DV,
                                             USE_PDL=use_pdl,
+                                            SEQ_LEN=seq_len,
                                             num_warps=num_warps,
                                             num_stages=1,
                                             **pdl_launch)

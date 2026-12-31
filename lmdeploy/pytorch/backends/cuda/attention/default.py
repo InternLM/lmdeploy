@@ -249,13 +249,18 @@ class TritonAttentionImpl(AttentionImpl[TritonAttentionMetadata]):
     ) -> int:
         """Get max q seqlen."""
         if attn_metadata.is_decoding:
-            max_q_seqlen = self.block_sparse_size
-        else:
             if attn_metadata.max_q_seqlen is not None:
-                max_q_seqlen = attn_metadata.max_q_seqlen
-            else:
-                max_q_seqlen = query.numel() // (query.size(-1) * query.size(-2))
-        return max_q_seqlen
+                return attn_metadata.max_q_seqlen
+            if self.block_sparse_size > 1:
+                return self.block_sparse_size
+            num_tokens = query.numel() // (query.size(-1) * query.size(-2))
+            batch_size = attn_metadata.kv_seqlens.size(0)
+            if batch_size > 0 and num_tokens % batch_size == 0:
+                return num_tokens // batch_size
+            return self.block_sparse_size
+        if attn_metadata.max_q_seqlen is not None:
+            return attn_metadata.max_q_seqlen
+        return query.numel() // (query.size(-1) * query.size(-2))
 
     def _get_fill_meta(
         self,
@@ -348,6 +353,7 @@ class TritonAttentionImpl(AttentionImpl[TritonAttentionMetadata]):
             cu_seqlens_q=attn_metadata.cu_seqlens_q,
             max_seqlen_q=max_q_seqlen,
             softmax_scale=self.scale,
+            causal=self.causal and self.block_sparse_size == 1,
             softcap=self.logit_softcapping,
             window_size=self.sliding_window,
             # custom args

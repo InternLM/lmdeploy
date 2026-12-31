@@ -25,19 +25,26 @@ except Exception:
                  'https://github.com/Dao-AILab/flash-attention')
 
 
-def require_fa3_for_speculative_decoding() -> None:
-    """Require the FA3 backend used by multi-token speculative decode."""
-    if use_fa3:
-        return
+_warned_triton_spec_decode = False
 
-    sm = torch.cuda.get_device_capability()
-    cuda_ver = torch.version.cuda or 'N/A'
-    raise RuntimeError(
-        f'Speculative decoding on CUDA requires FlashAttention-3 (FA3), '
-        f'which needs SM80+ (Ampere and above) with CUDA >= 12.3 and '
-        f'flash-attn installed. Detected: SM{sm[0]}.{sm[1]}, CUDA {cuda_ver}. '
-        f'Please ensure your GPU meets SM80+, CUDA >= 12.3, and flash-attn '
-        f'is installed, or disable speculative decoding.')
+
+def use_fa3_for_speculative_decoding() -> bool:
+    """Return True if FA3 handles speculative decoding, else log Triton fallback."""
+    global _warned_triton_spec_decode
+    if use_fa3:
+        return True
+    if not _warned_triton_spec_decode:
+        _warned_triton_spec_decode = True
+        sm = torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
+        cuda_ver = torch.version.cuda or 'N/A'
+        logger.warning(
+            'FlashAttention-3 is unavailable (SM%d.%d, CUDA %s); falling back to '
+            'Triton paged attention for speculative decoding.',
+            sm[0],
+            sm[1],
+            cuda_ver,
+        )
+    return False
 
 
 @functools.lru_cache
