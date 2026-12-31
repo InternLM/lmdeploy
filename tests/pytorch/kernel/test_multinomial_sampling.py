@@ -64,6 +64,17 @@ class TestMultinomialSampling:
         output = multinomial_sampling(scores, seeds, offsets, indices)
         torch.testing.assert_close(output, gt)
 
+    def test_single_token(self):
+        from lmdeploy.pytorch.kernels.cuda import multinomial_sampling
+
+        scores = torch.ones((2, 1), device='cuda')
+        seeds = torch.arange(2, device='cuda')
+        offsets = torch.zeros_like(seeds)
+        indices = torch.tensor([[777], [888]], device='cuda')
+        output = multinomial_sampling(scores, seeds, offsets, indices)
+        torch.testing.assert_close(output, indices[:, 0])
+        torch.testing.assert_close(multinomial_sampling(scores, seeds, offsets), torch.zeros_like(seeds))
+
     def test_strided_rng_inputs(self):
         from lmdeploy.pytorch.kernels.cuda import multinomial_sampling
 
