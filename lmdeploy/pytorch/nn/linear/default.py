@@ -74,6 +74,7 @@ class BaseLinear(LinearBase):
                          tp_align_size=tp_align_size,
                          dp_gather=dp_gather,
                          layer_type=layer_type)
+        self.checkpoint_shape = (out_features, in_features)
         if self.is_tp:
             in_features, out_features = self._get_io_features(in_features, out_features, colwise)
         self.impl = get_backend().build_op(

@@ -200,6 +200,9 @@ if __name__ == '__main__':
     }
     if get_target_device() == 'cuda':
         extras_require['flashinfer-mla'] = parse_requirements('requirements/flashinfer_mla.txt')
+        extras_require['deepseek-v41'] = parse_requirements('requirements/deepseek_v41.txt')
+        extras_require['deepseek-v41-cu12'] = parse_requirements('requirements/deepseek_v41_cu12.txt')
+        extras_require['deepseek-v41-cu13'] = parse_requirements('requirements/deepseek_v41_cu13.txt')
 
     setup(
         name='lmdeploy',

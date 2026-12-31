@@ -6,7 +6,7 @@ import dataclasses
 import random
 import time
 from contextlib import asynccontextmanager
-from copy import deepcopy
+from copy import copy, deepcopy
 from typing import Any, Literal
 
 import torch
@@ -539,11 +539,9 @@ class AsyncEngine:
                 logger.exception(f'[safe_run] session {session.session_id} async_cancel failed.')
 
         try:
-            metrics_processor.increase_api_routed_requests()
             yield resumed_generator
         except (asyncio.CancelledError, GeneratorExit) as e:
             logger.info(f'[safe_run] session {session.session_id} cancelled: {type(e).__name__}')
-            metrics_processor.increase_failed_requests('cancel')
             await cleanup_after_exception()
             # Wrap as SafeRunException so that the outer `request_handle` context
             # manager in `session_manager.py` can distinguish a handled cancellation (caught by
@@ -553,13 +551,11 @@ class AsyncEngine:
             raise SafeRunException(f'Safe run exception for session {session.session_id}') from e
         except Exception as e:
             logger.exception(f'[safe_run] session {session.session_id} exception caught: {e}')
-            metrics_processor.increase_failed_requests('error')
             await cleanup_after_exception()
             raise RequestError(ErrorCode.INTERNAL_ERROR) from e
         finally:
             await resumed_generator.aclose()
             await generator.aclose()
-            metrics_processor.decrease_api_routed_requests()
 
     @trace_preprocess
     async def preprocess(
@@ -799,13 +795,44 @@ class AsyncEngine:
         migration = gen_config.migration_request
         pd_receive = migration is not None and migration.handoff is not None
         handle_scope = session.request_handle(pd_receive=True) if pd_receive else session.request_handle()
-        async with handle_scope as handle:
+        outcome_recorded = False
+
+        def finish(outcome):
+            nonlocal outcome_recorded
+            # Closing the stream after its terminal yield must not count a cancellation.
+            if outcome_recorded:
+                return
+            outcome_recorded = True
+            if outcome == 'success':
+                metrics_processor.increase_succeeded_requests()
+            else:
+                metrics_processor.increase_failed_requests(outcome)
+
+        @asynccontextmanager
+        async def measured_handle():
+            # Handle acquisition can fail before safe_run. Capture cancellation
+            # inside the scope because request_handle consumes SafeRunException.
+            try:
+                async with handle_scope as handle:
+                    try:
+                        yield handle
+                    except (asyncio.CancelledError, GeneratorExit, SafeRunException):
+                        finish('error' if getattr(session, 'output_error', False) else 'cancel')
+                        raise
+            except (asyncio.CancelledError, GeneratorExit):
+                finish('cancel')
+                raise
+            except Exception:
+                finish('error')
+                raise
+
+        async with measured_handle() as handle:
             if request.trace is not None:
                 request.trace.handle_ready = time.monotonic()
             if session.epoch is not None and session.epoch != self.epoch:
                 logger.info(f'[generate] session {session_id} got aborted before starting inference, '
                                f'session.epoch={session.epoch}, async_engine.epoch={self.epoch}')
-                metrics_processor.increase_failed_requests('abort')
+                finish('abort')
                 remove_session_once()
                 yield GenOut(response='',
                              input_token_len=input_len,
@@ -860,10 +887,19 @@ class AsyncEngine:
                 prompt_input.pop('multimodal', None)
                 logger.debug(f'[generate] session {session_id} started')
                 hit_stop_token = 0
-                req_stats = RequestStats(prompt_tokens=input_len)  # per-request stats
+                req_stats = RequestStats(prompt_tokens=input_len)
+                req_stats.pd_import = migration is not None
                 # We use this as default outputs in case the async_stream_infer of the Engine yields empty generator.
                 outputs = EngineOutput(ResponseType.INTERNAL_ENGINE_ERROR, [])
                 observe_output = request.trace.observe if request.trace is not None else None
+
+                def record_output(output, iteration, specdecode):
+                    # Settle at the same boundary used by the latency and token counters.
+                    metrics_processor.queue_update((output, req_stats, iteration, specdecode))
+                    if output.status == ResponseType.FINISH:
+                        finish('success')
+                    elif output.status == ResponseType.CANCEL:
+                        finish('abort')
 
                 read_ahead = None
                 resolve_separator = content_stop.resolve_separator if content_stop else None
@@ -879,7 +915,7 @@ class AsyncEngine:
                     specdecode_stats = SpeculativeDecodingStats(
                         self.num_spec_token) if self.num_spec_token > 0 else None
                     if content_stop is None:
-                        metrics_processor.queue_update((outputs, req_stats, iteration_stats, specdecode_stats))
+                        record_output(outputs, iteration_stats, specdecode_stats)
                     metric_output = outputs
                     try:
                         if is_error(outputs.status):
@@ -924,26 +960,29 @@ class AsyncEngine:
                                 else:
                                     outputs = EngineOutput(ResponseType.INTERNAL_ENGINE_ERROR, [])
                         status = outputs.status if is_error(outputs.status) else ResponseType.FINISH
-                        metric_output = dataclasses.replace(metric_output, status=status, token_ids=accepted)
+                        if len(accepted) < len(metric_output.token_ids) and req_metrics is not None:
+                            # The batch timestamp belongs to the discarded tail. Keep the first
+                            # boundary and prefill summary without mutating the engine's metrics.
+                            req_metrics = copy(req_metrics)
+                            req_metrics.token_timestamp = 0.0
+                        metric_output = dataclasses.replace(metric_output, status=status, token_ids=accepted,
+                                                            req_metrics=req_metrics)
                         if request.trace is not None and status == ResponseType.FINISH:
                             request.trace.terminal = True
                         break
                     finally:
                         if content_stop is not None:
                             # One event per engine batch. A content stop completes the request at its accepted prefix.
-                            metrics_processor.queue_update(
-                                (metric_output, req_stats, iteration_stats, specdecode_stats))
+                            record_output(metric_output, iteration_stats, specdecode_stats)
                 # end of generator loop
                 self.request_logger.log_response(session_id, response_chunks)
 
                 if not is_error(outputs.status):
                     if outputs.status == ResponseType.CANCEL and text_stop is None:
                         finish_reason = 'abort'
-                        metrics_processor.increase_failed_requests('abort')
                     else:
                         native_stop = outputs.token_ids and outputs.token_ids[-1] in stop_ids
                         finish_reason = 'stop' if text_stop or native_stop else 'length'
-                        metrics_processor.increase_succeeded_requests()
 
                     # utf-8 char at the end means it's a potential unfinished byte sequence
                     if content_stop is not None or not response.endswith('�'):
@@ -982,6 +1021,7 @@ class AsyncEngine:
                         stop_sequence = next((word for word in gen_config.stop_words or []
                                               if outputs.token_ids[-1] in
                                               self.tokenizer.indexes_containing_token(word)), None)
+                    finish('abort' if finish_reason == 'abort' else 'success')
                     yield GenOut(response,
                                  input_len,
                                  gen_len,
@@ -999,7 +1039,7 @@ class AsyncEngine:
                 else:
                     logger.error('session %s finished with status %s: %s', session_id, outputs.status,
                                  outputs.error_msg or 'engine returned no error detail')
-                    metrics_processor.increase_failed_requests('error')
+                    finish('error')
                     runtime_error = self._request_error_from_status(outputs.status)
         remove_session_once()
         if runtime_error is not None:

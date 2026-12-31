@@ -270,22 +270,31 @@ class DistContext:
     communicator_builder: Callable = None
 
     @classmethod
-    def _build_ep_group(cls, context: 'DistContext', timeout: timedelta, ccl_backend: str = 'nccl'):
+    def _build_ep_group(cls,
+                        context: 'DistContext',
+                        timeout: timedelta,
+                        ccl_backend: str = 'nccl',
+                        device_id: torch.device | None = None):
         """Build ep group."""
         dist_config = context.dist_config
         ep = dist_config.ep
         if ep <= 1:
             return
 
-        dp_rank = context.dp_rank
         world_size = dist_config.world_size
         ep_rank = context.rank % ep
-        ep_group_id = dp_rank // ep
+        ep_group_id = context.rank // ep
         ranks = range(world_size)
         ep_gpu_groups = []
+        # Keep the original signature for older torch versions and other backends.
         for start in range(0, world_size, ep):
             ep_ranks = ranks[start:start + ep]
-            group = dist.new_group(ranks=ep_ranks, timeout=timeout, backend=ccl_backend)
+            group_kwargs = (
+                {'device_id': device_id}
+                if (device_id is not None and context.rank in ep_ranks)
+                else {}
+            )
+            group = dist.new_group(ranks=ep_ranks, timeout=timeout, backend=ccl_backend, **group_kwargs)
             ep_gpu_groups.append(group)
         ep_gpu_group = ep_gpu_groups[ep_group_id]
 
@@ -298,7 +307,8 @@ class DistContext:
               rank: int = 0,
               dist_config: DistConfig = None,
               ccl_backend: str = 'nccl',
-              communicator_builder: Callable = None):
+              communicator_builder: Callable = None,
+              ep_device: torch.device | None = None):
         """Build dist context."""
         timeout = timedelta(days=35600)
         cpu_backend = 'gloo'
@@ -328,6 +338,18 @@ class DistContext:
         # cpu group
         context.cpu_group = dist.new_group(ranks=list(range(world_size)), timeout=timeout, backend=cpu_backend)
 
+        # All workers must agree before any rank can create or skip a TP subgroup.
+        # In particular, TP1 and TP2 frontends can share the same EP world size.
+        topology = dict(dp=dist_config.dp, ep=dist_config.ep, dcp=dist_config.dcp,
+                        attn_tp=dist_config.attn_tp, mlp_tp=dist_config.mlp_tp,
+                        moe_tp=dist_config.moe_tp, ccl_backend=ccl_backend)
+        topologies = [None] * world_size
+        dist.all_gather_object(topologies, topology, group=context.cpu_group)
+        if any(peer != topology for peer in topologies):
+            dist.destroy_process_group(context.cpu_group)
+            raise RuntimeError('Workers must agree on parallel topology before building subgroups. '
+                               f'Topologies by rank: {topologies}')
+
         # tp
         _build_tp_group(context, timeout, cpu_backend=cpu_backend, ccl_backend=ccl_backend)
 
@@ -338,7 +360,7 @@ class DistContext:
         _build_communicators(context)
 
         # ep
-        cls._build_ep_group(context, timeout, ccl_backend=ccl_backend)
+        cls._build_ep_group(context, timeout, ccl_backend=ccl_backend, device_id=ep_device)
 
         return context
 

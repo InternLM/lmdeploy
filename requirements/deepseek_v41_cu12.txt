@@ -1,0 +1,3 @@
+-r deepseek_v41.txt
+cuda-bindings>=12.8,<13.0; sys_platform == "linux"
+cuda-python>=12.8,<13.0; sys_platform == "linux"
