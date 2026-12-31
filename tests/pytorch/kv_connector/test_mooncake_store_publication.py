@@ -83,7 +83,7 @@ class CompactWire:
         self.lookup.key_metadata = self.metadata
         self.lookup.store = self.store
         self.lookup._store_routes = False
-        self.lookup._cache_config = SimpleNamespace(compact_state_capacity=object(), states_shapes=[True],
+        self.lookup._cache_config = SimpleNamespace(compact_state_capacity=object(), has_store_checkpoints=True,
                                                    state_lookup_alignment=1024)
 
     def key(self, rank, block=31, group=1):

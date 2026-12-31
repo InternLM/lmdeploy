@@ -115,6 +115,11 @@ def check_vl_llm(backend: str, config: dict) -> bool:
         return True
     elif arch in ['ChatGLMModel', 'ChatGLMForConditionalGeneration'] and 'vision_config' in config:
         return True
+    elif arch == 'DeepseekV41ForCausalLM' and bool(config.get('vision_config')):
+        vcfg = config['vision_config']
+        if isinstance(vcfg, dict) and vcfg.get('num_hidden_layers', 32) <= 0:
+            return False
+        return backend != 'turbomind'
     elif arch in turbomind_unsupported_archs and backend == 'turbomind':
         return False
     elif arch in supported_archs:

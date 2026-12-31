@@ -17,6 +17,7 @@ def test_full_graph_rebinds_dummy_and_unpadded_count(has_dp_meta, deepep_enabled
     from lmdeploy.pytorch.backends.cuda.moe.ep_utils import mask_invalid_tokens
 
     monkeypatch.setattr(full_graph, 'get_deepep_state', lambda: SimpleNamespace(enabled=lambda: deepep_enabled))
+    monkeypatch.setattr(full_graph, 'get_ep_world_rank', lambda: (1, 0))
 
     context = SimpleNamespace(dp_meta=object() if has_dp_meta else None, is_dummy=True, moe_valid_token_count=None)
     monkeypatch.setattr(inputs, 'get_step_ctx_manager',
@@ -25,12 +26,58 @@ def test_full_graph_rebinds_dummy_and_unpadded_count(has_dp_meta, deepep_enabled
     runner._graph = None
     runner._moe_valid_token_count = None
     runner._ctx_mgr = SimpleNamespace(current_context=lambda: context)
-    runner.meta = SimpleNamespace(device=torch.device('cuda'))
+    runner.meta = SimpleNamespace(device=torch.device('cuda'), max_batchs=8, max_tokens=8)
     runner.model = Mock()
     runner.model.fill_buffers_cudagraph.return_value = {'padded': True}
     original = torch.arange(64, device='cuda', dtype=torch.int64).view(8, 8)
     routes = original.clone()
     runner._bind_inputs(input_ids=torch.zeros(1, 4, device='cuda', dtype=torch.long))
+    assert context._cudagraph_max_batches == 8
+    assert context._cudagraph_max_tokens == 8
+    count = context.moe_valid_token_count
+    assert count is not None
+    mask_invalid_tokens(routes)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        mask_invalid_tokens(routes)
+    for dummy, tokens in [(True, 4), (False, 3), (False, 8), (True, 1), (False, 4)]:
+        context.is_dummy = dummy
+        runner._bind_inputs(input_ids=torch.zeros(1, tokens, device='cuda', dtype=torch.long))
+        assert context.moe_valid_token_count.data_ptr() == count.data_ptr()
+        routes.copy_(original)
+        graph.replay()
+        expected = original.clone()
+        expected[0 if dummy else tokens:] = -1
+        torch.testing.assert_close(routes, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
+def test_full_graph_ep_only_rebinds_valid_token_count(monkeypatch):
+    """EP-only (dp_meta=None, DeepEP disabled) must still bind and update valid
+    token count."""
+    import lmdeploy.pytorch.backends.cuda.graph_runner.full_graph as full_graph
+    import lmdeploy.pytorch.model_inputs as inputs
+    from lmdeploy.pytorch.backends.cuda.moe.ep_utils import mask_invalid_tokens
+
+    monkeypatch.setattr(full_graph, 'get_deepep_state', lambda: SimpleNamespace(enabled=lambda: False))
+    monkeypatch.setattr(full_graph, 'get_ep_world_rank', lambda: (4, 0))
+
+    context = SimpleNamespace(dp_meta=None, is_dummy=True, moe_valid_token_count=None)
+    monkeypatch.setattr(inputs, 'get_step_ctx_manager',
+                        lambda: SimpleNamespace(current_context=lambda: context))
+    runner = object.__new__(CUDASingleGraphRunner)
+    runner._graph = None
+    runner._moe_valid_token_count = None
+    runner._ctx_mgr = SimpleNamespace(current_context=lambda: context)
+    runner.meta = SimpleNamespace(device=torch.device('cuda'), max_batchs=8, max_tokens=8)
+    runner.model = Mock()
+    runner.model.fill_buffers_cudagraph.return_value = {'padded': True}
+    original = torch.arange(64, device='cuda', dtype=torch.int64).view(8, 8)
+    routes = original.clone()
+    runner._bind_inputs(input_ids=torch.zeros(1, 4, device='cuda', dtype=torch.long))
+    assert context._cudagraph_max_batches == 8
+    assert context._cudagraph_max_tokens == 8
     count = context.moe_valid_token_count
     assert count is not None
     mask_invalid_tokens(routes)
@@ -55,17 +102,20 @@ def test_full_graph_without_dp_or_deepep_skips_route_count(monkeypatch, is_dummy
 
     context = SimpleNamespace(dp_meta=None, is_dummy=is_dummy, moe_valid_token_count=None)
     monkeypatch.setattr(full_graph, 'get_deepep_state', lambda: SimpleNamespace(enabled=lambda: False))
+    monkeypatch.setattr(full_graph, 'get_ep_world_rank', lambda: (1, 0))
     runner = object.__new__(CUDASingleGraphRunner)
     runner._graph = None
     runner._moe_valid_token_count = None
     runner._ctx_mgr = SimpleNamespace(current_context=lambda: context)
-    runner.meta = SimpleNamespace(device=torch.device('cpu'))
+    runner.meta = SimpleNamespace(device=torch.device('cpu'), max_batchs=4, max_tokens=4)
     runner.model = Mock()
     runner.model.fill_buffers_cudagraph.return_value = {'padded': True}
     input_ids = torch.zeros(1, 4, dtype=torch.long)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(torch, 'empty', Mock(side_effect=AssertionError('Unexpected route-count allocation')))
         assert runner._bind_inputs(input_ids=input_ids) == {'padded': True}
+    assert context._cudagraph_max_batches == 4
+    assert context._cudagraph_max_tokens == 4
     assert runner._moe_valid_token_count is None
     assert context.moe_valid_token_count is None
     runner.model.update_context_cudagraph.assert_called_once_with(runner.meta, context)

@@ -31,6 +31,7 @@ from .packed_verification import PackedVerification
 from .proposers.base import (
     ProposalContext,
     ProposalMethod,
+    ProposalWarmupPlan,
     build_specdecode_proposer,
 )
 from .reject_sampler import RejectionSampler
@@ -367,23 +368,25 @@ class SpecModelAgent(BaseSpecModelAgent):
         """Do rejection sampling."""
 
         @torch.inference_mode()
-        def __compute_logprobs(raw_logprobs: torch.Tensor, token_ids: torch.LongTensor,
-                               max_num_logprobs: int):
-            """Compute logprobs."""
-            if raw_logprobs is None or max_num_logprobs <= 0:
+        def __compute_logprobs(raw_logprobs: torch.Tensor | None, token_ids: torch.LongTensor,
+                               max_num_logprobs: int | None):
+            """Compute logprobs for sampled tokens and optional top-k
+            alternatives."""
+            if raw_logprobs is None or max_num_logprobs is None or max_num_logprobs < 0:
                 return None
 
-            indices = token_ids.flatten().unsqueeze(-1)
-            clamped_indices = indices.clamp_min(0)
-            logprobs = raw_logprobs.gather(-1, clamped_indices)
-            topk_logprobs, topk_indices = _torch_topk(raw_logprobs, max_num_logprobs, dim=-1)
-            logprobs = torch.cat([logprobs, topk_logprobs], dim=-1)
-            indices = torch.cat([indices, topk_indices], dim=-1).to(torch.int32)
-            output_logprobs = BatchedLogProbs(
-                vals=logprobs,
-                indices=indices,
-            )
-            return output_logprobs
+            indices = token_ids.reshape(-1, 1)
+            selected = raw_logprobs.gather(1, indices.clamp_min(0))
+            if max_num_logprobs == 0:
+                result = BatchedLogProbs(vals=selected, indices=indices.int())
+                result.mask_invalid_(indices.flatten() < 0)
+                return result
+
+            top_vals, top_ids = _torch_topk(raw_logprobs, max_num_logprobs, dim=-1)
+            result = BatchedLogProbs(vals=torch.cat([selected, top_vals], dim=-1),
+                                     indices=torch.cat([indices, top_ids], dim=-1).int())
+            result.mask_invalid_(indices.flatten() < 0)
+            return result
 
         target_logits = extra_inputs.target_logits
         batch_size = model_inputs.seq_length.size(0)
@@ -703,7 +706,19 @@ class SpecModelAgent(BaseSpecModelAgent):
             inputs.dp_meta.dp_batches = [batch_size] * draft_dist_config.world_size
             inputs.dp_meta.dp_is_decoding = inputs.is_decoding
 
-    def warmup(self, max_batches: int, target_model_config: ModelConfig):
+    def get_warmup_plan(self, max_batches: int,
+                        target_model_config: ModelConfig) -> tuple[list[int], ProposalWarmupPlan | None]:
+        """Resolve draft shapes without executing any model or collective."""
+        with self.draft_context():
+            sizes = sorted(self.proposer.model.get_capture_batch_sizes(), reverse=True)
+            if not sizes and self.specdecode_config.enable_adaptive_verification:
+                sizes = sorted({1, max_batches}, reverse=True)
+            get_plan = getattr(self.proposer, 'get_warmup_plan', None)
+            cache_engine = getattr(self, 'cache_engine', None)
+            cache = cache_engine.cache_config if cache_engine is not None else None
+            return sizes, get_plan(max_batches, target_model_config, sizes, cache) if get_plan else None
+
+    def warmup(self, max_batches: int, target_model_config: ModelConfig, plan=None):
         """warmup."""
 
         with self.draft_context():
@@ -711,11 +726,10 @@ class SpecModelAgent(BaseSpecModelAgent):
             if dist_config.dp > 1:
                 dist.barrier(group=self.draft_dist_ctx.cpu_group)
 
-            capture_batch_sizes = self.proposer.model.get_capture_batch_sizes()
             adaptive = self.specdecode_config.enable_adaptive_verification
-            if adaptive and not capture_batch_sizes:
-                capture_batch_sizes = {1, max_batches}
-            capture_batch_sizes = sorted(capture_batch_sizes, reverse=True)
+            if plan is None:
+                plan = self.get_warmup_plan(max_batches, target_model_config)
+            capture_batch_sizes, warmup_plan = plan
 
             def _make_dummy(batch_size: int,
                             is_decoding: bool,
@@ -731,13 +745,6 @@ class SpecModelAgent(BaseSpecModelAgent):
                                                        meta=self.make_dummy_meta)
 
             cache_engine = getattr(self, 'cache_engine', None)
-            get_warmup_plan = getattr(self.proposer, 'get_warmup_plan', None)
-            warmup_plan = None
-            if get_warmup_plan is not None:
-                warmup_plan = get_warmup_plan(max_batches,
-                                              target_model_config,
-                                              capture_batch_sizes,
-                                              cache_engine.cache_config if cache_engine is not None else None)
             if warmup_plan is not None:
                 draft_model = self.proposer._draft_model() if hasattr(self.proposer, '_draft_model') else None
                 selector_graphs = getattr(draft_model, 'selector_graphs', {})

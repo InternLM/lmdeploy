@@ -91,7 +91,9 @@ def _load_fused_indexer_weight(name: str, loaded_weight: torch.Tensor, params_di
         return False
 
     buffer = load_buffers.setdefault(f'{indexer_prefix}.wk', {})
-    buffer['weight' if is_weight else 'scale'] = loaded_weight.to(fused_param.device)
+    # A checkpoint-engine bucket lends views into a buffer the next transfer overwrites,
+    # so a tensor kept until its partner arrives in another bucket must be owned.
+    buffer['weight' if is_weight else 'scale'] = loaded_weight.to(fused_param.device, copy=True)
     if 'weight' in buffer and 'scale' in buffer:
         wk = _dequantize_blocked_fp8(buffer['weight'], buffer['scale'], fused_param.dtype)
         fused_param.data[:wk.size(0)].copy_(wk)

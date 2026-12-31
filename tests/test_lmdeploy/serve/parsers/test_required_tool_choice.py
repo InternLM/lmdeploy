@@ -502,3 +502,93 @@ def test_deepseek_required_default_disables_reasoning_grammar(
     assert reasoning is None
     assert tool_calls is not None
     assert tool_calls[0].function.name == 'get_weather'
+
+
+def test_is_mandatory_tool_choice_helper():
+    from lmdeploy.serve.openai.protocol import AllowedToolChoice, AllowedTools, ToolChoice, ToolChoiceFuncName
+    from lmdeploy.serve.parsers.response_parser import is_mandatory_tool_choice
+
+    assert is_mandatory_tool_choice('required') is True
+    assert is_mandatory_tool_choice(ToolChoice(function=ToolChoiceFuncName(name='get_weather'))) is True
+    assert is_mandatory_tool_choice(AllowedToolChoice(
+        allowed_tools=AllowedTools(mode='required', tools=[{'type': 'function', 'function': {'name': 'get_weather'}}])
+    )) is True
+    assert is_mandatory_tool_choice('auto') is False
+    assert is_mandatory_tool_choice('none') is False
+    assert is_mandatory_tool_choice(AllowedToolChoice(
+        allowed_tools=AllowedTools(mode='auto', tools=[{'type': 'function', 'function': {'name': 'get_weather'}}])
+    )) is False
+
+
+@pytest.mark.parametrize('tool_choice', [
+    'required',
+    {'type': 'function', 'function': {'name': 'get_weather'}},
+    {
+        'type': 'allowed_tools',
+        'allowed_tools': {
+            'mode': 'required',
+            'tools': [{'type': 'function', 'function': {'name': 'get_weather'}}],
+        },
+    },
+])
+def test_mandatory_tool_choice_rejects_missing_tool_parser_upfront(monkeypatch, tool_choice):
+    parser_cls = ResponseParserManager.get('default')
+    monkeypatch.setattr(parser_cls, 'tool_parser_cls', None)
+    monkeypatch.setattr(parser_cls, 'reasoning_parser_cls', None)
+
+    with pytest.raises(ValueError, match='tool-call parser'):
+        parser_cls(_request(tool_choice=tool_choice))
+
+
+@pytest.mark.parametrize('tool_parser', ['qwen3', 'glm47', 'intern-s1'])
+@pytest.mark.parametrize('reasoning', [False, True])
+def test_allowed_tools_required_constrains_grammar_to_allowed_subset(
+    configured_parser, xgrammar_compiler, tool_parser, reasoning
+):
+    allowed_choice = {
+        'type': 'allowed_tools',
+        'allowed_tools': {
+            'mode': 'required',
+            'tools': [{'type': 'function', 'function': {'name': 'get_weather'}}],
+        },
+    }
+    parser = configured_parser(tool_parser=tool_parser, reasoning=reasoning, tool_choice=allowed_choice)
+    response_format = parser.request.response_format
+    assert response_format is not None
+    assert response_format['type'] == 'structural_tag'
+    assert 'get_weather' in str(response_format)
+    assert 'get_time' not in str(response_format)
+
+    xgr, compiler = xgrammar_compiler
+    grammar = compile_response_format(compiler, response_format)
+    separator = '\n\n' if tool_parser in ('qwen3', 'intern-s1') else ''
+    prefix = 'Need to check.</think>' + separator if reasoning else ''
+    allowed_call = _named_call(tool_parser, 'get_weather')
+    disallowed_call = _named_call(tool_parser, 'get_time')
+
+    for suffix, expected in [('', False), ('Hello', False), (allowed_call, True), (disallowed_call, False)]:
+        matcher = xgr.GrammarMatcher(grammar)
+        accepted = matcher.accept_string(prefix + suffix) and matcher.accept_token(0)
+        assert accepted is expected, (tool_parser, reasoning, suffix)
+
+
+def test_allowed_tools_required_falls_back_to_allowed_tools_definitions(configured_parser, xgrammar_compiler):
+    allowed_choice = {
+        'type': 'allowed_tools',
+        'allowed_tools': {
+            'mode': 'required',
+            'tools': [_tools()[0]],
+        },
+    }
+    parser = configured_parser(tools=None, tool_parser='qwen3', reasoning=False, tool_choice=allowed_choice)
+    response_format = parser.request.response_format
+    assert response_format is not None
+    assert 'get_weather' in str(response_format)
+    assert 'get_time' not in str(response_format)
+
+    xgr, compiler = xgrammar_compiler
+    grammar = compile_response_format(compiler, response_format)
+    matcher_ok = xgr.GrammarMatcher(grammar)
+    assert matcher_ok.accept_string(_named_call('qwen3', 'get_weather')) and matcher_ok.accept_token(0)
+    matcher_bad = xgr.GrammarMatcher(grammar)
+    assert not (matcher_bad.accept_string(_named_call('qwen3', 'get_time')) and matcher_bad.accept_token(0))
