@@ -183,10 +183,25 @@ class JsonToolParser(ToolParser):
                 self._finish_envelope(deltas)
                 break
 
-            if self._phase == 'payload_start':
+            if self._phase == 'key':
+                # Whitespace is valid here; extra commas are ignored while recovering the next field.
+                while pos < size and (text[pos].isspace() or text[pos] == ','):
+                    pos += 1
+            else:
                 pos = self._skip_ws(text, pos)
-                if pos == size:
+            if pos == size:
+                break
+            # Skipping JSON whitespace (or recovery commas) may expose an outer
+            # closing marker. Treat it as the protocol boundary before
+            # malformed-envelope recovery can consume its leading character.
+            if close_tag:
+                if text.startswith(close_tag, pos):
+                    self._finish_envelope(deltas)
                     break
+                if not final and size - pos < len(close_tag) and close_tag.startswith(text[pos:]):
+                    break
+
+            if self._phase == 'payload_start':
                 if text[pos] != '{':
                     # Recover from a malformed prefix by looking for a later envelope opener.
                     pos += 1
@@ -196,11 +211,6 @@ class JsonToolParser(ToolParser):
                 continue
 
             if self._phase == 'key':
-                # Whitespace is valid here; extra commas are ignored while recovering the next field.
-                while pos < size and (text[pos].isspace() or text[pos] == ','):
-                    pos += 1
-                if pos == size:
-                    break
                 if text[pos] == '}':
                     pos += 1
                     self._finish_envelope(deltas)
@@ -218,9 +228,6 @@ class JsonToolParser(ToolParser):
                 continue
 
             if self._phase == 'colon':
-                pos = self._skip_ws(text, pos)
-                if pos == size:
-                    break
                 if text[pos] != ':':
                     # Recover by scanning for the missing key/value separator.
                     pos += 1
@@ -230,9 +237,6 @@ class JsonToolParser(ToolParser):
                 continue
 
             if self._phase == 'value_start':
-                pos = self._skip_ws(text, pos)
-                if pos == size:
-                    break
                 if self._json_key == self.name_field and text[pos] == '"':
                     name, end = self._read_string(text, pos)
                     if end < 0:
@@ -256,15 +260,6 @@ class JsonToolParser(ToolParser):
                 continue
 
             if self._phase == 'after_value':
-                pos = self._skip_ws(text, pos)
-                if pos == size:
-                    break
-                # Skipping JSON whitespace may expose an outer closing marker.
-                # Treat it as the protocol boundary before malformed-envelope
-                # recovery can consume the marker's leading character.
-                if close_tag and text.startswith(close_tag, pos):
-                    self._finish_envelope(deltas)
-                    break
                 if text[pos] == ',':
                     pos += 1
                     self._phase = 'key'
