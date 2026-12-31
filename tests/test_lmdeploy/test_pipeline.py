@@ -1,3 +1,4 @@
+import asyncio
 import gc
 from types import SimpleNamespace
 
@@ -7,7 +8,7 @@ import torch
 from lmdeploy import GenerationConfig, PytorchEngineConfig, TurbomindEngineConfig, pipeline
 from lmdeploy.messages import Response
 from lmdeploy.pipeline import Pipeline, _EventLoopThread
-from lmdeploy.serve.core.async_engine import GenOut
+from lmdeploy.serve.core.async_engine import AsyncEngine, GenOut
 from lmdeploy.serve.core.exceptions import ErrorCode, RequestError
 from lmdeploy.serve.managers.session_manager import Session
 from lmdeploy.serve.processors import MultimodalProcessor
@@ -75,6 +76,28 @@ def test_chat_clears_response_before_streaming_and_records_history():
         ('My favorite color is blue.', 'blue'),
         ('What is my favorite color?', 'blue'),
     ]
+
+
+@pytest.mark.parametrize('use_pipeline', [True, False])
+def test_reward_score_with_one_token(use_pipeline):
+    async def get_logits(input_ids):
+        return [torch.tensor(ids, dtype=torch.float32).unsqueeze(-1) for ids in input_ids]
+
+    engine = AsyncEngine.__new__(AsyncEngine)
+    engine.arch = 'Qwen2ForRewardModel'
+    engine.async_get_logits = get_logits
+    inputs = [[7], [1, 2]]
+    if use_pipeline:
+        pipe = Pipeline.__new__(Pipeline)
+        pipe.async_engine = engine
+        pipe.internal_thread = _EventLoopThread()
+        try:
+            scores = pipe.get_reward_score(inputs)
+        finally:
+            pipe.internal_thread.close()
+    else:
+        scores = asyncio.run(engine.async_get_reward_score(inputs))
+    assert scores == [7.0, 2.0]
 
 
 def test_pipeline_batch_keeps_siblings_when_preprocess_fails():

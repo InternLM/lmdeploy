@@ -284,7 +284,6 @@ class Pipeline:
         # Make input_ids a list of token_id list
         input_ids = [input_ids] if isinstance(input_ids[0], int) else input_ids
         logits = self._run(coro=self.async_engine.async_get_logits(input_ids=input_ids)).result()
-        logits = [x.squeeze() for x in logits]
         scores = [x[-1].cpu().item() for x in logits]
         return scores
 
