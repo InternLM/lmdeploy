@@ -5,6 +5,7 @@ import os
 import os.path as osp
 import threading
 from contextlib import contextmanager
+from contextvars import ContextVar
 
 import numpy as np
 import torch
@@ -42,6 +43,59 @@ def _runai_option_environment(config):
                     os.environ[env_key] = value
 
 
+_active_coverage = ContextVar('weight_coverage', default=None)
+
+
+class WeightCoverage:
+    """Track local shards across buckets of one empty-model refresh."""
+
+    def __init__(self, main: torch.nn.Module, draft: torch.nn.Module | None = None):
+        self._pending = {}
+        for tag, model in [('main', main), ('draft', draft)]:
+            # Only loaders that route every required write through load_weight opt in.
+            if model is None:
+                continue
+            exclusions = getattr(model, 'weight_coverage_exclusions', None)
+            if exclusions is None or (excluded := exclusions()) is None:
+                logger.debug('Skipping weight coverage for %s (%s)', tag, type(model).__name__)
+                continue
+            skip = {id(param) for param in excluded}
+            for name, param in model.named_parameters():
+                if id(param) in skip or id(param) in self._pending:
+                    continue
+                owner = model.get_submodule(name.rpartition('.')[0])
+                shards = owner.weight_shards() if hasattr(owner, 'weight_shards') else (None, )
+                self._pending[id(param)] = (f'{tag}.{name}', dict.fromkeys(shards))
+
+    @contextmanager
+    def track(self):
+        token = _active_coverage.set(self)
+        try:
+            yield
+        finally:
+            _active_coverage.reset(token)
+
+    def record(self, param, shard_id=None, expert_id=None):
+        entry = self._pending.get(id(param))
+        if entry is not None:
+            key = shard_id if expert_id is None else (expert_id, shard_id)
+            entry[1].pop(key, None)
+
+    def error(self) -> str | None:
+        """Describe the local shards an update left unwritten, or None."""
+        missing = []
+        for name, shards in self._pending.values():
+            if shards:
+                missing.append(name if None in shards else f'{name}{list(shards)[:10]}')
+        if not missing:
+            return None
+        return f'update left {len(missing)} parameters unwritten: {missing[:20]}'
+
+    def check(self, rank: int):
+        if (error := self.error()) is not None:
+            raise RuntimeError(f'rank {rank}: {error}')
+
+
 def load_weight(param: torch.nn.Parameter, loaded_weight: torch.Tensor, **kwargs):
     """Load weight."""
     if getattr(param, 'require_matching_dtype', False) and loaded_weight.dtype != param.dtype:
@@ -51,6 +105,8 @@ def load_weight(param: torch.nn.Parameter, loaded_weight: torch.Tensor, **kwargs
     else:
         assert len(kwargs) == 0
         default_weight_loader(param, loaded_weight)
+    if (coverage := _active_coverage.get()) is not None:
+        coverage.record(param, kwargs.get('shard_id'), kwargs.get('expert_id'))
 
 
 def default_weight_loader(param: torch.nn.Parameter, loaded_weight: torch.Tensor):
