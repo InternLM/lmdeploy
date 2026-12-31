@@ -1316,9 +1316,10 @@ def test_interleaved_long_prompt_finishes_with_decode_and_new_arrivals():
 
 
 @pytest.mark.parametrize('prefetch', [False, True])
-def test_preempted_last_decode_releases_the_next_prefill_budget(prefetch):
+@pytest.mark.parametrize('budget_enabled', [False, True])
+def test_preempted_last_decode_releases_the_next_prefill_budget(prefetch, budget_enabled):
     scheduler, block = _make_scheduler_for_long_context_chunks(num_gpu_blocks=2)
-    maker = _make_hybrid_inputs_maker(scheduler, block)
+    maker = _make_hybrid_inputs_maker(scheduler, block if budget_enabled else 0)
     decode = scheduler.add_session(0).add_sequence(range(2 * block - 1))
     _submit_round(maker)
     decode.update_token_ids(torch.tensor([1]), mode=UpdateTokenMode.PREFILL)
@@ -1343,7 +1344,12 @@ def test_chunk_chain_budget_survives_load_changes(start_busy, budget_enabled):
         decode = scheduler.add_session(0).add_sequence([0])
         _submit_round(maker)
     seq = scheduler.add_session(1).add_sequence(range(5 * block))
-    maker.observe_dp_round(3 if budget_enabled else 4)
+    if start_busy:
+        # Round alignment protects decode even with the busy token budget disabled.
+        maker.observe_dp_round(2)
+        held, rows = _submit_round(maker)
+        assert rows == [decode] and held['delta'] is not None
+    maker.observe_dp_round(3)
     first, rows = _submit_round(maker)
     initial_budget = block if start_busy and budget_enabled else 2 * block
     assert rows == [seq] and first['inputs'].max_q_seqlen == initial_budget

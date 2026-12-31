@@ -233,6 +233,7 @@ class BatchedOutputs:
     ssm_state_access_id: int | None = None
     pd_state_ids: torch.Tensor | None = None
     dp_schedule_round: int | None = None
+    dp_prefill_target_round: int | None = None
     spec_state_committed: bool = False
     # A draft cache alone cannot prove the target rolled back to the stop.
     target_state_committed: bool = False
@@ -571,6 +572,8 @@ class BaseModelAgent:
         trust_remote_code (bool): Trust remote code
     """
 
+    _prefill_delayer_enabled = False
+
     def __init__(
         self,
         model_path: str,
@@ -613,7 +616,6 @@ class BaseModelAgent:
         self.cache_stream = torch.cuda.Stream()
 
         self.dist_ctx = dist_ctx
-        self._dp_schedule_round = 0
         self._dp_plan_graph = None
         self.device_ctx = device_ctx
 
@@ -621,6 +623,7 @@ class BaseModelAgent:
         self.backend_config = backend_config
         self.misc_config = misc_config
         self.dist_config = dist_ctx.dist_config
+        self._init_dp_schedule()
         rank = dist_ctx.rank
 
         self.model_path = model_path
@@ -726,9 +729,22 @@ class BaseModelAgent:
         self._prev_chunk_last_logit: torch.Tensor | None = None
         self._av_decode_slots_cpu: np.ndarray | None = None
 
+    def _init_dp_schedule(self):
+        self._dp_schedule_round = 0
+        self._dp_prefill_target_round = 0
+        self._dp_pure_decode_rounds = 0
+        dp = int(getattr(self.dist_config, 'dp', 1) or 1)
+        self._prefill_delayer_enabled = bool(getattr(self.misc_config, 'enable_prefill_delayer', False)) and dp > 1
+        min_ranks = getattr(self.misc_config, 'prefill_delayer_min_trigger_ranks', None)
+        self._prefill_delayer_min_trigger_ranks = int(min_ranks or dp)
+
     def reset_runtime_state(self):
         """Discard request-local decode and chunk state after sleep cancels
         sessions."""
+        # Sleep reaches this point after the DP rendezvous. Keep the shared
+        # clock monotonic, but discard any pending admission from before sleep.
+        self._dp_prefill_target_round = 0
+        self._dp_pure_decode_rounds = 0
         self.step_inputs = self.strategy_factory.build_step_inputs()
         self._decode_block_buffer = None
         self.ssm_state_cursor = None
@@ -1015,9 +1031,12 @@ class BaseModelAgent:
                 packed.finish_warmup(self)
                 if plan.capture_dp_plan:
                     from lmdeploy.pytorch.backends.cuda.graph_runner.dp_plan import DPPlanGraph
-                    # K=7 has up to nine forward and five fixed AV fields.
+                    # K=7 has up to nine forward (plus two optional delayer) and five fixed AV fields.
                     # Per request there is one mixed and up to two graph votes.
-                    self._dp_plan_graph = DPPlanGraph(self.dist_ctx.ep_gpu_group, 14 + 3 * plan.max_batches)
+                    delayer_fields = (len(DPForwardMeta.DELAYER_FIELDS)
+                                      if getattr(self, '_prefill_delayer_enabled', False) else 0)
+                    self._dp_plan_graph = DPPlanGraph(
+                        self.dist_ctx.ep_gpu_group, 14 + delayer_fields + 3 * plan.max_batches)
                     logger.info('Captured DP8 DFlash2 AV graph selection on the EP group.')
                 if self.need_output:
                     logger.info('DFlash2 Adaptive Verification: fixed D=%d, packed graph sizes=%s.',
@@ -1271,10 +1290,14 @@ class BaseModelAgent:
 
     def _push_output(self, output: BatchedOutputs):
         """Push output."""
-        if _envs.dp_prefill_period > 1 and self.dist_config.dp > 1:
+        delayer = bool(getattr(self, '_prefill_delayer_enabled', False))
+        dp = int(getattr(getattr(self, 'dist_config', None), 'dp', 1) or 1)
+        if (_envs.dp_prefill_period > 1 or delayer) and dp > 1:
             # Last nonempty collective, including when this reply only
             # reports connector progress. All-dummy polls leave it unchanged.
-            output.dp_schedule_round = self._dp_schedule_round
+            output.dp_schedule_round = getattr(self, '_dp_schedule_round', 0)
+        if delayer:
+            output.dp_prefill_target_round = getattr(self, '_dp_prefill_target_round', 0)
         event = torch.cuda.Event()
         event.record()
         self._out_que.put_nowait((output, self._stage_decode_output(output, event)))
@@ -1289,6 +1312,37 @@ class BaseModelAgent:
         with self.agent_strategy.broadcast_next_token(next_token_ids, extra_inputs, dist_ctx) as handle:
             yield handle
 
+    def _advance_dp_schedule(self, meta: GatheredDPForwardMeta, global_is_decoding: bool,
+                             all_num_tokens: list[int], trace_admission: bool):
+        """Advance once per nonempty collective, including locally idle
+        ranks."""
+        self._dp_schedule_round = getattr(self, '_dp_schedule_round', 0) + 1
+        round_id = self._dp_schedule_round
+        if getattr(self, '_prefill_delayer_enabled', False):
+            # Each engine replicates its signals across its attention TP group.
+            attn_tp = max(1, int(getattr(getattr(self, 'dist_config', None), 'attn_tp', 1) or 1))
+            num_waiting = int(meta.has_waiting_prefill.sum().item()) // attn_tp
+            any_must = bool(meta.must_prefill.any().item())
+            target_round = getattr(self, '_dp_prefill_target_round', 0)
+            min_trigger = getattr(self, '_prefill_delayer_min_trigger_ranks', 1)
+            if (global_is_decoding and target_round <= round_id and num_waiting > 0
+                    and (any_must or num_waiting >= min_trigger)):
+                # R+1 can already be queued. Keep the target fixed until R+2
+                # even if every engine reports another trigger on R+1.
+                self._dp_prefill_target_round = round_id + 2
+
+            pure_rounds = getattr(self, '_dp_pure_decode_rounds', 0)
+            self._dp_pure_decode_rounds = pure_rounds + 1 if global_is_decoding else 0
+            if trace_admission:
+                logger.debug('DP prefill delayer round=%d global_is_decoding=%s pure_decode_rounds=%d '
+                             'waiting_ranks=%d any_must=%s target_round=%d',
+                             round_id, bool(global_is_decoding), self._dp_pure_decode_rounds,
+                             num_waiting, any_must, getattr(self, '_dp_prefill_target_round', 0))
+        if trace_admission and not global_is_decoding:
+            prefill = ~meta.is_dummy.bool() & ~meta.is_decoding.bool()
+            logger.debug('DP admission round=%d time=%.6f prefill_ranks=%d tokens=%s',
+                         round_id, time.time(), int(prefill.sum()), all_num_tokens)
+
     @record_function('prepare_dp')
     async def _prepare_dp_v1(
         self,
@@ -1300,6 +1354,8 @@ class BaseModelAgent:
         extra_inputs_box: list | None = None,
         slots_cpu: np.ndarray | None = None,
         guided_active: bool = False,
+        dp_has_waiting_prefill: bool = False,
+        dp_must_prefill: bool = False,
     ):
         """Prepare dp.
 
@@ -1330,6 +1386,8 @@ class BaseModelAgent:
                                         batch_size=batch_size,
                                         max_kv_seqlen=inputs.max_kv_seqlen,
                                         draft_num_tokens=draft_num_tokens,
+                                        has_waiting_prefill=dp_has_waiting_prefill,
+                                        must_prefill=dp_must_prefill,
                                         block_query_ready=(not is_dummy
                                                            and not self._is_prefill_input_logprobs(inputs)
                                                            and (not inputs.is_chunk or inputs.is_last_chunk)))
@@ -1344,10 +1402,12 @@ class BaseModelAgent:
                     self.enable_microbatch_prefill_batchsize_threshold and \
                     tokens_num >= self.enable_microbatch_prefill_token_threshold
             dp_forward_meta.enable_microbatch = enable_microbatch
+        delayer_enabled = bool(getattr(self, '_prefill_delayer_enabled', False))
         fields = dp_forward_meta.values(
             is_spec_enabled=is_spec_enabled,
             is_microbatch_enabled=is_microbatch_enabled,
             is_block_spec_enabled=is_block_spec_enabled,
+            is_prefill_delayer_enabled=delayer_enabled,
         )
         values = fields if verification is None else fields + verification.values()
         plan_graph = getattr(self, '_dp_plan_graph', None)
@@ -1361,6 +1421,7 @@ class BaseModelAgent:
             is_spec_enabled=is_spec_enabled,
             is_microbatch_enabled=is_microbatch_enabled,
             is_block_spec_enabled=is_block_spec_enabled,
+            is_prefill_delayer_enabled=delayer_enabled,
         )
 
         # check is_decoding
@@ -1382,14 +1443,8 @@ class BaseModelAgent:
         # pad batch size for decoding
         all_num_tokens = gathered_meta.all_num_tokens
         trace_admission = self.rank == 0 and logger.isEnabledFor(logging.DEBUG)
-        if _envs.dp_prefill_period > 1 or trace_admission:
-            # Alignment counts the same collective on every rank, including
-            # locally dummy ranks. Rank zero can also trace a baseline run.
-            self._dp_schedule_round += 1
-            if trace_admission and not global_is_decoding:
-                prefill = (~gathered_meta.is_dummy.bool() & ~gathered_meta.is_decoding.bool()).tolist()
-                logger.debug('DP admission round=%d time=%.6f prefill_ranks=%d tokens=%s',
-                             self._dp_schedule_round, time.time(), sum(prefill), all_num_tokens)
+        if _envs.dp_prefill_period > 1 or delayer_enabled or trace_admission:
+            self._advance_dp_schedule(gathered_meta, global_is_decoding, all_num_tokens, trace_admission)
         if global_is_decoding:
             if av is not None:
                 padding_batch_size = max(all_batch_sizes)
@@ -1896,6 +1951,8 @@ class BaseModelAgent:
         extra_inputs: ExtraInputs = None,
         cache_inputs: CacheCheckpointInputs | None = None,
         kv_connector_metadata=None,
+        dp_has_waiting_prefill: bool = False,
+        dp_must_prefill: bool = False,
         _av_prefill_slots_cpu: np.ndarray | None = None,
     ):
         """Async forward task."""
@@ -1993,7 +2050,9 @@ class BaseModelAgent:
         unpacked_inputs = None
         dp_handled_av = False
         if dp > 1:
-            # update inputs for dp
+            # Resolve per-replica budgets and optional delayer signals in the existing metadata gather.
+            delayer_kwargs = (dict(dp_has_waiting_prefill=dp_has_waiting_prefill, dp_must_prefill=dp_must_prefill)
+                              if getattr(self, '_prefill_delayer_enabled', False) else {})
             if av is not None:
                 if inputs.is_decoding and not inputs.is_dummy:
                     unpacked_inputs = inputs
@@ -2023,13 +2082,14 @@ class BaseModelAgent:
                     extra_inputs_box=extra_inputs_box,
                     slots_cpu=slots_cpu,
                     guided_active=guided_active,
+                    **delayer_kwargs,
                 )
                 extra_inputs = extra_inputs_box[0]
                 dp_handled_av = True
             elif plan is not None:
-                inputs, is_all_sleeping = await self._prepare_dp_v1(inputs, plan)
+                inputs, is_all_sleeping = await self._prepare_dp_v1(inputs, plan, **delayer_kwargs)
             else:
-                inputs, is_all_sleeping = await self._prepare_dp_v1(inputs)
+                inputs, is_all_sleeping = await self._prepare_dp_v1(inputs, **delayer_kwargs)
             # skip dummy forward.
             if inputs is None:
                 start_kv_connector_save(self.kv_connector, connector_step)

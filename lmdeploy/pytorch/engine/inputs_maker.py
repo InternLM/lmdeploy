@@ -149,6 +149,11 @@ class InputsMakerConfig:
     interleaved_prefill_tokens: int = 0
     requires_single_prefill: bool = False
     dp_prefill_period: int = 0
+    enable_prefill_delayer: bool = False
+    prefill_delayer_max_delay_passes: int = 6
+    prefill_delayer_token_usage_low_watermark: float | None = None
+    prefill_delayer_min_trigger_ranks: int | None = None
+    prefill_delayer_queue_min_ratio: float | None = None
     enable_metrics: bool = False
     internal_prefill_checkpoint_stride: int = 0
     engram_prefix_lookback: int = 0
@@ -163,13 +168,15 @@ class InputsMakerConfig:
         cache_config = engine.cache_config
         model_config = engine.model_config
         single_prefill = getattr(cache_config, 'requires_single_prefill', False)
-        prefill_interval = engine.engine_config.prefill_interval
+        engine_config = engine.engine_config
+        prefill_interval = engine_config.prefill_interval
         kwargs = dict()
         if prefill_interval is not None:
             if not isinstance(prefill_interval, int) or prefill_interval <= 0:
                 raise ValueError('engine.engine_config.prefill_interval must be a positive int '
                                 f'or None, but got {prefill_interval!r}')
             kwargs['prefill_interval'] = prefill_interval
+        dp = int(getattr(getattr(engine, 'dist_config', None), 'dp', 1) or 1)
         return InputsMakerConfig(
             enable_metrics=getattr(engine.engine_config, 'enable_metrics', False),
             spec_decoding=engine.specdecode_config is not None,
@@ -183,11 +190,18 @@ class InputsMakerConfig:
             prefix_cache_decode_state_interval=cache_config.prefix_cache_decode_state_interval,
             is_ssm=len(cache_config.states_shapes) > 0,
             enable_decode_checkpoints=cache_config.enable_decode_checkpoints,
-            dp=engine.dist_config.dp,
+            dp=dp,
             enable_chunked_prefill=engine.misc_config.enable_chunked_prefill,
             requires_single_prefill=single_prefill,
             interleaved_prefill_tokens=0 if single_prefill else max(0, _envs.interleaved_prefill_tokens),
-            dp_prefill_period=max(0, _envs.dp_prefill_period),
+            dp_prefill_period=(max(0, _envs.dp_prefill_period)
+                               if dp > 1 and cache_config.role == EngineRole.Hybrid else 0),
+            enable_prefill_delayer=getattr(engine.misc_config, 'enable_prefill_delayer', False),
+            prefill_delayer_max_delay_passes=getattr(engine_config, 'prefill_delayer_max_delay_passes', 6),
+            prefill_delayer_token_usage_low_watermark=getattr(
+                engine_config, 'prefill_delayer_token_usage_low_watermark', None),
+            prefill_delayer_min_trigger_ranks=getattr(engine.misc_config, 'prefill_delayer_min_trigger_ranks', None),
+            prefill_delayer_queue_min_ratio=getattr(engine_config, 'prefill_delayer_queue_min_ratio', None),
             use_mrope=model_config.use_mrope,
             engram_prefix_lookback=getattr(model_config, 'engram_prefix_lookback', 0),
             engram_prefix_pad_id=getattr(model_config, 'engram_prefix_pad_id', 0),
@@ -532,6 +546,8 @@ class _ForwardInputsTask:
         if maker.config.role == EngineRole.Prefill:
             return False
         if not maker.long_context_chunker.enabled():
+            return False
+        if maker._delayer_should_release():
             return False
         if maker.long_context_chunker.is_last_chunk():
             if len(maker.running_seqs) == 0:
@@ -935,6 +951,8 @@ class InputsMakerAsync:
         self._decode_count = 0
         self._decode_turn_pending = False
         self._next_dp_round = None
+        self._dp_prefill_target_round: int | None = None
+        self._dp_last_unheld_round = 0
         self._deferred_prefill_rounds = 0
         self._last_forward_kind = None
         self._invalidate_decode_cache()
@@ -951,7 +969,8 @@ class InputsMakerAsync:
         sessions."""
         self._decode_count = 0
         self._decode_turn_pending = False
-        self._next_dp_round = None
+        self.observe_dp_round(None)
+        self._dp_last_unheld_round = 0
         self._deferred_prefill_rounds = 0
         self._last_forward_kind = None
         self._invalidate_decode_cache()
@@ -1995,36 +2014,125 @@ class InputsMakerAsync:
     def _interleaved_prefill_enabled(self):
         return getattr(self.config, 'interleaved_prefill_tokens', 0) > 0 and self.config.role == EngineRole.Hybrid
 
+    def _has_runnable_decode(self) -> bool:
+        return getattr(self.config, 'role', EngineRole.Hybrid) == EngineRole.Hybrid and any(
+            seq.status == MessageStatus.RUNNING for seq in self.running_seqs)
+
     def busy_prefill_budget(self) -> int | None:
         """Limit admission and first-chunk allocation only while real decode
         rows exist."""
         if not self._interleaved_prefill_enabled():
             return None
-        if not any(seq.status == MessageStatus.RUNNING for seq in self.running_seqs):
+        if not self._has_runnable_decode():
             return None
         return min(self.config.interleaved_prefill_tokens, self.config.max_prefill_token_num)
 
-    def observe_dp_round(self, round_id: int | None, prefetched_running: 'SeqList | None' = None):
+    def observe_dp_round(self, round_id: int | None, prefetched_running: 'SeqList | None' = None, *,
+                         target_round: int | None = None):
         """Estimate the next round from the last nonempty collective on the
         worker."""
+        if round_id is None:
+            self._next_dp_round = None
+            self._dp_prefill_target_round = None
+            return
         # None means no prefetch. An empty list means a queued connector
         # poll: only the workers know whether another rank supplied real work.
-        if round_id is None or prefetched_running == []:
+        if prefetched_running == []:
             self._next_dp_round = None
         else:
             self._next_dp_round = round_id + 1 + int(prefetched_running is not None)
+        if target_round is not None:
+            self._dp_prefill_target_round = max(getattr(self, '_dp_prefill_target_round', None) or 0, target_round)
+        if getattr(self, '_deferred_prefill_rounds', 0) == 0:
+            self._dp_last_unheld_round = max(getattr(self, '_dp_last_unheld_round', 0), round_id)
+
+    def _prefill_delayer_active(self) -> bool:
+        return (bool(getattr(self.config, 'enable_prefill_delayer', False))
+                and getattr(self.config, 'role', EngineRole.Hybrid) == EngineRole.Hybrid
+                and getattr(self.config, 'dp', 1) > 1)
+
+    def _dp_period_active(self) -> bool:
+        return (getattr(self.config, 'dp_prefill_period', 0) > 1
+                and getattr(self.config, 'role', EngineRole.Hybrid) == EngineRole.Hybrid)
+
+    def _dp_alignment_enabled(self) -> bool:
+        return self._dp_period_active() or self._prefill_delayer_active()
+
+    def _has_reclaimable_gpu_blocks(self) -> bool:
+        scheduler = self.scheduler
+        bm = getattr(scheduler, 'block_manager', None)
+        if bm is None or bm.get_num_free_gpu_blocks() > 0:
+            return True
+        block_trie = getattr(scheduler, 'block_trie', None)
+        if block_trie is not None and getattr(block_trie, 'enabled', False) and block_trie.has_evictable_blocks():
+            return True
+        load_coord = getattr(scheduler, 'kv_load_coordinator', None)
+        for seq in getattr(scheduler, 'hanging', ()):
+            if getattr(seq, 'num_blocks', 0) > 0 and (load_coord is None or not load_coord.is_remote_ready(seq)):
+                return True
+        return False
+
+    def _active_gpu_block_usage(self) -> float | None:
+        scheduler = self.scheduler
+        bm = getattr(scheduler, 'block_manager', None)
+        if bm is None:
+            return None
+        reserved = int(getattr(getattr(scheduler, 'cache_config', None), 'num_reserved_gpu_blocks', 0) or 0)
+        capacity = bm.num_gpu_blocks - reserved
+        if capacity <= 0:
+            return 0.0
+        block_trie = getattr(scheduler, 'block_trie', None)
+        has_cached_or_stopped = (
+            (block_trie is not None and getattr(block_trie, 'enabled', False))
+            or any(getattr(seq, 'num_blocks', 0) > 0 for seq in getattr(scheduler, 'hanging', ()))
+        )
+        if has_cached_or_stopped and hasattr(scheduler, '_get_request_cache_blocks'):
+            return scheduler._get_request_cache_blocks() / capacity
+        return (capacity - bm.get_num_free_gpu_blocks()) / capacity
+
+    def _has_prefillable_work(self) -> bool:
+        if self.has_pending_long_context_chunk() or bool(getattr(self, 'mixed_chunks', None)):
+            return True
+        scheduler = self.scheduler
+        if not scheduler.has_waiting() or scheduler.num_ready() + scheduler.num_running() >= self.config.max_batches:
+            return False
+        return self._has_reclaimable_gpu_blocks()
+
+    def _delayer_should_release(self) -> bool:
+        """A shared target overrides local interval, occupancy and chunk
+        gates."""
+        if not self._prefill_delayer_active():
+            return False
+        upcoming = getattr(self, '_next_dp_round', None)
+        target = getattr(self, '_dp_prefill_target_round', None)
+        return upcoming is not None and upcoming == target and self._has_prefillable_work()
+
+    def _delayer_should_hold(self) -> bool:
+        if (not self._prefill_delayer_active() or not self._has_runnable_decode()
+                or self._delayer_should_release() or not self._has_prefillable_work()):
+            return False
+        # Allow one bootstrap decode to learn the clock. Once synchronized,
+        # bound extra deferrals if feedback is late or a target is missed.
+        if getattr(self, '_next_dp_round', None) is None:
+            return self._deferred_prefill_rounds < 1
+        return self._deferred_prefill_rounds < getattr(self.config, 'prefill_delayer_max_delay_passes', 6) + 4
 
     def protect_decode_turn(self) -> bool:
         """Keep a submitted prompt or prefix chunk from repeatedly displacing
         decode."""
+        if self._prefill_delayer_active():
+            if self._delayer_should_release():
+                return False
+            if self._delayer_should_hold():
+                return True
+            return getattr(self, '_decode_turn_pending', False) and self.busy_prefill_budget() is not None
         period = getattr(self.config, 'dp_prefill_period', 0)
         upcoming = getattr(self, '_next_dp_round', None)
-        if period > 1 and upcoming is not None:
+        if self._dp_period_active() and upcoming is not None:
             # Delay only when the rank can do useful decode work. A local
             # bound still admits a waiter if asynchronous input delivery
             # repeatedly misses the shared phase.
-            return (upcoming % period != 0 and self._deferred_prefill_rounds < period
-                    and self.busy_prefill_budget() is not None)
+            return upcoming % period != 0 and self._deferred_prefill_rounds < period and self._has_runnable_decode()
         return getattr(self, '_decode_turn_pending', False) and self.busy_prefill_budget() is not None
 
     def do_prefill_pnode(self):
@@ -2035,6 +2143,8 @@ class InputsMakerAsync:
         scheduler = self.scheduler
         pending_last_chunk = self._has_pending_last_long_context_chunk()
 
+        if self._delayer_should_release():
+            return True
         # do decoding if not waiting
         if not scheduler.has_waiting() and not pending_last_chunk:
             self._decode_count = 0
@@ -2097,7 +2207,36 @@ class InputsMakerAsync:
 
         both dp=1 and dp>1 are supported.
         """
+        if self._delayer_should_release():
+            return True
         return not self.scheduler.has_ready() and not self.protect_decode_turn()
+
+    def _add_delayer_signals(self, forward_inputs: dict, kind: str):
+        """Report the wait before charging this submission to the delay
+        budget."""
+        # A newly admitted chunk is still READY until the engine activates it.
+        # Checking its liveness now would clear the continuation before dispatch.
+        has_waiting = kind == 'long_context_chunk' or self._has_prefillable_work()
+        must = False
+        if has_waiting and kind == 'decode':
+            low_wm = getattr(self.config, 'prefill_delayer_token_usage_low_watermark', None)
+            below_wm = False
+            if low_wm is not None:
+                usage = self._active_gpu_block_usage()
+                below_wm = usage is not None and usage < low_wm
+
+            upcoming = getattr(self, '_next_dp_round', None)
+            target = getattr(self, '_dp_prefill_target_round', None)
+            # Workers echo the last target, including zero before arming.
+            # Only a target missed during this wait should trigger a retry.
+            missed_target = (upcoming is not None and target is not None and upcoming > target
+                             and target > getattr(self, '_dp_last_unheld_round', 0)
+                             and self._deferred_prefill_rounds > 0)
+            max_passes = getattr(self.config, 'prefill_delayer_max_delay_passes', 6)
+            # Include this decode and the one that may already be prefetched.
+            must = self._deferred_prefill_rounds + 2 >= max_passes or below_wm or missed_target
+        forward_inputs['dp_has_waiting_prefill'] = bool(has_waiting)
+        forward_inputs['dp_must_prefill'] = bool(must)
 
     async def _send_next_inputs_impl(self, enable_empty: bool = False):
         try:
@@ -2134,6 +2273,10 @@ class InputsMakerAsync:
             if snapshot is not None:
                 batch_id, plan = snapshot
                 forward_inputs['cache_inputs'] = replace(carrier, decode_save_plan=plan, decode_save_id=batch_id)
+        kind = self._forward_kind(inputs, forward_inputs['delta'])
+        delayer = self._prefill_delayer_active()
+        if delayer and kind is not None and (inputs is None or not inputs.is_dummy):
+            self._add_delayer_signals(forward_inputs, kind)
         width = 0
         if hot is not None and hot.index.capacity:
             forward_inputs['cache_inputs'] = self._plan_hot_swa(
@@ -2179,9 +2322,11 @@ class InputsMakerAsync:
                 forward_inputs = dict(forward_inputs, hot_swa_receipt=receipt)
             else:
                 hot.dispatched(carrier.hot_swa_flush_plan + carrier.hot_swa_commit_plan, carrier.hot_swa_restore_plan)
-        self._last_forward_kind = self._forward_kind(inputs, forward_inputs['delta'])
+        self._last_forward_kind = kind
         if self._interleaved_prefill_enabled():
             self._record_interleaved_dispatch(inputs)
+        elif self._dp_period_active() or delayer:
+            self._record_dp_alignment_dispatch(inputs)
         self.scheduler.tick()
         self.forward_inputs = forward_inputs
         if trace_batch is not None:
@@ -2190,29 +2335,39 @@ class InputsMakerAsync:
             forward_inputs = dict(forward_inputs, prefill_trace=trace_batch)
         return forward_inputs, next_running
 
-    def _record_interleaved_dispatch(self, inputs: ModelInputs | None):
-        """Charge real work only after the executor accepts the forward."""
+    def _has_deferred_prefill_work(self) -> bool:
+        if self._prefill_delayer_active():
+            return self._has_prefillable_work()
+        chunker = getattr(self, 'long_context_chunker', None)
+        return (self.scheduler.has_waiting() or (chunker is not None and chunker.enabled())
+                or bool(getattr(self, 'mixed_chunks', None)))
+
+    def _record_dp_alignment_dispatch(self, inputs: ModelInputs | None) -> bool:
+        """Advance the local estimate only for accepted, nonempty forwards."""
         if self._last_forward_kind is None or (inputs is not None and inputs.is_dummy):
             self._next_dp_round = None
-            return
-        if self._next_dp_round is not None:
-            self._next_dp_round += 1
-        if self._last_forward_kind == 'decode':
-            self._decode_turn_pending = False
-            waiting = self.scheduler.has_waiting()
-            if waiting:
-                self._decode_count += 1
-            if self.config.dp_prefill_period > 1 and (waiting or self.long_context_chunker.enabled()):
-                self._deferred_prefill_rounds += 1
-            else:
-                self._deferred_prefill_rounds = 0
+            return False
+        if self._last_forward_kind == 'decode' and self._dp_alignment_enabled() and self._has_deferred_prefill_work():
+            self._deferred_prefill_rounds += 1
         else:
-            self._decode_turn_pending = True
             self._deferred_prefill_rounds = 0
+        if getattr(self, '_next_dp_round', None) is not None:
+            if not self._deferred_prefill_rounds:
+                self._dp_last_unheld_round = self._next_dp_round
+            self._next_dp_round += 1
+        return True
+
+    def _record_interleaved_dispatch(self, inputs: ModelInputs | None):
+        """Only interleaving moves decode interval accounting to dispatch."""
+        if not self._record_dp_alignment_dispatch(inputs):
+            return
+        self._decode_turn_pending = self._last_forward_kind != 'decode'
+        if not self._decode_turn_pending and self.scheduler.has_waiting():
+            self._decode_count += 1
 
     async def send_next_inputs(self):
         result = await self._send_next_inputs_impl()
-        if (result[1] is None and self._interleaved_prefill_enabled()
+        if (result[1] is None and (self._interleaved_prefill_enabled() or self._dp_alignment_enabled())
                 and self.to_evict_seqs and self.scheduler.has_waiting()):
             # No earlier forward is in flight on this entry point. Finish the
             # rejected decode rows before admitting any of them again. During

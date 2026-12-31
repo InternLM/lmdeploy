@@ -873,6 +873,11 @@ class BlockTrie:
         self._roots.clear()
         self._kv_lifecycle.leaves.clear()
 
+    def has_evictable_blocks(self) -> bool:
+        """Return whether at least one cached KV block can be evicted on
+        demand."""
+        return self.can_evict(1, {})
+
     def can_evict(self, num_blocks: int, projected_refs: dict[int, int]) -> bool:
         """Check GPU capacity after candidate releases without changing
         ownership."""

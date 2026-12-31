@@ -162,6 +162,11 @@ class SubCliServe:
         ArgumentHelper.prefix_cache_decode_store_last_only(pt_group)
         ArgumentHelper.prefill_save_alignment(pt_group)
         ArgumentHelper.prefill_save_last_only(pt_group)
+        ArgumentHelper.enable_prefill_delayer(pt_group)
+        ArgumentHelper.prefill_delayer_max_delay_passes(pt_group)
+        ArgumentHelper.prefill_delayer_token_usage_low_watermark(pt_group)
+        ArgumentHelper.prefill_delayer_min_trigger_ranks(pt_group)
+        ArgumentHelper.prefill_delayer_queue_min_ratio(pt_group)
         ArgumentHelper.mooncake_state_save_slots(pt_group)
         ArgumentHelper.enable_replayssm(pt_group)
         ArgumentHelper.replayssm_buffer_len(pt_group)
@@ -298,6 +303,11 @@ class SubCliServe:
                 prefix_cache_decode_store_last_only=args.prefix_cache_decode_store_last_only,
                 prefill_save_alignment=args.prefill_save_alignment,
                 prefill_save_last_only=args.prefill_save_last_only,
+                enable_prefill_delayer=args.enable_prefill_delayer,
+                prefill_delayer_max_delay_passes=args.prefill_delayer_max_delay_passes,
+                prefill_delayer_token_usage_low_watermark=args.prefill_delayer_token_usage_low_watermark,
+                prefill_delayer_min_trigger_ranks=args.prefill_delayer_min_trigger_ranks,
+                prefill_delayer_queue_min_ratio=args.prefill_delayer_queue_min_ratio,
                 mooncake_state_save_slots=args.mooncake_state_save_slots,
                 enable_replayssm=args.enable_replayssm,
                 replayssm_buffer_len=args.replayssm_buffer_len,

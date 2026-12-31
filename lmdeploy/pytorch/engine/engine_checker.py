@@ -28,6 +28,9 @@ class EngineChecker(BaseChecker):
         if dist_config is None:
             dist_config = DistConfig.from_engine_config(engine_config)
 
+        if engine_config.enable_prefill_delayer and (dist_config.dp <= 1 or engine_config.role != EngineRole.Hybrid):
+            logger.info('Ignoring enable_prefill_delayer outside hybrid DP serving.')
+
         dtype = engine_config.dtype
         device_type = engine_config.device_type
 
