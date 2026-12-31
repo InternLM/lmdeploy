@@ -2,10 +2,12 @@
 import asyncio
 import math
 from contextlib import asynccontextmanager
+from copy import copy
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from lmdeploy.messages import EngineOutput, ResponseType
+from lmdeploy.metrics.stats import SpeculativeDecodingStats
 from lmdeploy.pytorch.disagg.conn.protocol import (
     DistServeConnectionRequest,
     DistServeDropConnectionRequest,
@@ -313,7 +315,8 @@ class EngineOutputGather:
         if previous is None and not output.token_ids:
             return current
         # An empty FINISH can replace the last token batch in the mailbox.
-        latest = previous if output.token_ids and not result.token_ids else current
+        keep_previous = output.token_ids and not result.token_ids
+        latest = previous if keep_previous else current
         first = getattr(previous, 'first_token_timestamp', 0.0)
         if not first and previous is not None and len(output.token_ids) == 1:
             first = previous.token_timestamp
@@ -327,13 +330,12 @@ class EngineOutputGather:
                 return None
             # Keep the summary without attributing an earlier timestamp or draft to this batch.
             latest = replace(previous or current, token_timestamp=0.0, first_token_timestamp=first, spec_info=None)
-        elif prefill is latest.prefill and first == latest.first_token_timestamp:
-            return latest
-        else:
-            latest = replace(latest, first_token_timestamp=first)
-        if prefill is not None:
             latest.prefill = prefill
-        return latest
+        elif prefill is not latest.prefill or first != latest.first_token_timestamp:
+            latest = copy(latest)
+            latest.first_token_timestamp = first
+            latest.prefill = prefill
+        return latest if keep_previous else SpeculativeDecodingStats.coalesce(previous, latest)
 
     def add(self, stream_id, result):
         if not isinstance(result, EngineOutput):
