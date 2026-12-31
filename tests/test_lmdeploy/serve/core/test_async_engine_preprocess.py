@@ -314,6 +314,32 @@ def test_generate_rejects_raw_and_consumed_requests():
     asyncio.run(_run())
 
 
+def test_determine_gen_config_merges_template_stop_words():
+    class _Tokenizer:
+        eos_token_id = 2
+
+        def indexes_containing_token(self, word):
+            return {'<|im_end|>': [92542], '\n\n': [364]}[word]
+
+    engine = AsyncEngine.__new__(AsyncEngine)
+    engine.tokenizer = _Tokenizer()
+    engine.stop_words = [92542]
+    engine.hf_gen_cfg = {'eos_token_id': 2}
+    engine.session_len = 100
+
+    gc = engine._determine_gen_config([1, 2], GenerationConfig(stop_words=['\n\n']))
+    assert 92542 in gc.stop_token_ids and 364 in gc.stop_token_ids
+
+    gc = engine._determine_gen_config([1, 2], GenerationConfig(stop_token_ids=[7]))
+    assert 92542 in gc.stop_token_ids and 7 in gc.stop_token_ids
+
+    gc = engine._determine_gen_config([1, 2], GenerationConfig())
+    assert 92542 in gc.stop_token_ids
+
+    gc = engine._determine_gen_config([1, 2], GenerationConfig(stop_words=['<|im_end|>']))
+    assert gc.stop_token_ids.count(92542) == 1
+
+
 @pytest.mark.parametrize('start', [0, 2, 3])
 @pytest.mark.parametrize('tokenize', [False, True])
 def test_routed_experts_start_uses_processed_prompt_length(start, tokenize):
