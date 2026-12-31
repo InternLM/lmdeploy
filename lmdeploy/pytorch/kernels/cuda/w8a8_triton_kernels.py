@@ -235,7 +235,8 @@ def _per_token_quant_int8(
     This function converts the tensor values into signed 8-bit integers.
     """
     # Map the program id to the row of X and Y it should compute.
-    row = tl.program_id(0)
+    # int64: `row * stride` passes 2**31 elements for large M.
+    row = tl.program_id(0).to(tl.int64)
     y_ptr += row * y_stride
     y_q_ptr += row * yq_stride
     y_s_ptr += row
