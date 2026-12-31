@@ -123,7 +123,7 @@ def _quant_fp8_launcher(A: Tensor,
     round_scale = 1 if scale_fmt == 'ue8m0' else 0
     M, K = A.shape
     M_out = out.size(0)
-    if M_out == 0:
+    if M_out == 0 or K == 0 or out.numel() == 0 or scales.numel() == 0:
         return out, scales
 
     dtype = out.dtype
@@ -475,10 +475,12 @@ def blocked_gemm_fp8(A: Tensor,
     assert B_scale.dim() == 2
 
     M, K = A.shape
-    _, N = B.shape
-    C = A.new_empty(M, N, dtype=out_dtype)
+    K_b, N = B.shape
     if M == 0 or N == 0:
-        return C
+        return A.new_empty(M, N, dtype=out_dtype)
+    if K == 0 or K_b == 0 or A_scale.numel() == 0 or B_scale.numel() == 0:
+        return A.new_zeros(M, N, dtype=out_dtype)
+    C = A.new_empty(M, N, dtype=out_dtype)
 
     group_ak = triton.next_power_of_2(triton.cdiv(K, A_scale.size(1)))
     group_bk = triton.next_power_of_2(triton.cdiv(K, B_scale.size(0)))
