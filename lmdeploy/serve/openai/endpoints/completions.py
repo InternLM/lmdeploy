@@ -161,6 +161,9 @@ def check_request(request: CompletionRequest, server_context) -> str:
     except AttributeError:
         pass
 
+    if request.logprobs is not None:
+        return 'Completion logprobs are not supported.'
+
     if session_manager.has(request.session_id):
         return f'The session_id {request.session_id!r} is occupied.'
 
