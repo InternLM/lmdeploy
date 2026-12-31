@@ -327,6 +327,23 @@ def test_generate_keeps_decode_top_logprobs():
     assert result.meta_info.input_top_logprobs is None
 
 
+class _StopEngine(_DecodeEngine):
+
+    async def preprocess(self, **kwargs):
+        self.stop_words = kwargs['gen_config'].stop_words
+        return SimpleNamespace(input_token_len=2)
+
+
+@pytest.mark.parametrize('stop, expected', [('END', ['END']), (['END'], ['END']), (None, None)])
+def test_generate_normalizes_scalar_stop(stop, expected):
+    engine = _StopEngine()
+    context = _ServerContext(engine.backend_config, async_engine=engine)
+    generate = _make_generate(context)
+    request = GenerateReqInput(input_ids=[1, 2], max_tokens=2, stop=stop)
+    asyncio.run(generate(request, raw_request=_RawRequest()))
+    assert engine.stop_words == expected
+
+
 def test_generate_nonempty_input_logprobs_nonstream():
     routes = [[[0, 1]], [[2, 3]]]
     result = asyncio.run(_call_nonempty_route(stream=False, routed_experts=routes))

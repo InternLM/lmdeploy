@@ -149,12 +149,13 @@ def register(router: APIRouter, server_context) -> None:
             input_ids = None
 
         gen_logprobs = (request.top_logprobs_num or 1) if request.return_logprob else None
+        stop_words = [request.stop] if isinstance(request.stop, str) else request.stop
         gen_config = build_serving_generation_config(
             request,
             server_context,
             logprobs=gen_logprobs,
             logprob_start_len=request.logprob_start_len,
-            stop_words=request.stop,
+            stop_words=stop_words,
         )
 
         session = server_context.create_session(request.session_id)
