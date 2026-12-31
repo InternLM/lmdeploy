@@ -35,6 +35,7 @@ class LinearWeightsW8A8(LinearWeights):
             device=device,
             expert_list=expert_list,
         )
+        self._unpack_weight = None
         self.weight.require_matching_dtype = quant_dtype == torch.int8
         scale = torch.empty((num_experts, out_features, 1), dtype=torch.float32, device=device)
         scale = torch.nn.Parameter(scale, requires_grad=False)
@@ -45,8 +46,22 @@ class LinearWeightsW8A8(LinearWeights):
         else:
             self.scale.weight_loader = self.weight_loader_scale_tp
 
-    def update_weight(self, weight: torch.Tensor, scale: torch.Tensor):
+    def weight_loader_ep(self, param: torch.nn.Parameter, loaded_weight: torch.Tensor, expert_id: int, shard_id: str):
+        # Restore the checkpoint layout once, on the first local write. Keep
+        # the Parameter object used by the loader for the rest of this bucket.
+        if param is self.weight and expert_id in self.expert_map:
+            self.unpack_weight()
+        super().weight_loader_ep(param, loaded_weight, expert_id, shard_id)
+
+    def unpack_weight(self):
+        """Restore the checkpoint layout before reloading or moving weights."""
+        if self._unpack_weight is not None:
+            self.weight.data = self._unpack_weight(self.weight)
+            self._unpack_weight = None
+
+    def update_weight(self, weight: torch.Tensor, scale: torch.Tensor, *, unpack_weight=None):
         """Update weight."""
+        self._unpack_weight = unpack_weight
         super().update_weight(weight=weight)
         self.weight.require_matching_dtype = self.weight.dtype == torch.int8
         weight_loader = self.scale.weight_loader
@@ -148,13 +163,32 @@ class FusedMoEW8A8(FusedMoEBase):
         self.device = device
         self.all_reduce = all_reduce
 
+    def _apply(self, fn, recurse=True):
+        """Move finalized expert weights in their portable checkpoint
+        layout."""
+        if not recurse or (self.gate_up._unpack_weight is None and self.down._unpack_weight is None):
+            return super()._apply(fn, recurse=recurse)
+
+        # A CPU round trip discards device-specific formats but keeps tensor
+        # dimensions. Restore the logical axes before that information is lost.
+        self.gate_up.unpack_weight()
+        self.down.unpack_weight()
+        result = super()._apply(fn, recurse=recurse)
+        # A device change can replace Parameters and drop their loader hooks.
+        for layer in (self.gate_up, self.down):
+            layer.setup_weight_loader()
+            layer.scale.weight_loader = layer.weight_loader_ep if layer.ep else layer.weight_loader_scale_tp
+        self.update_weights()
+        return result
+
     def update_weights(self):
         """Update weights."""
         (gate_up_weights, down_weights, gate_up_scale,
          down_scale) = self.impl.update_weights(self.gate_up.weight, self.down.weight, self.gate_up.scale,
                                                 self.down.scale)
-        self.gate_up.update_weight(gate_up_weights, gate_up_scale)
-        self.down.update_weight(down_weights, down_scale)
+        unpack_weight = getattr(self.impl, 'unpack_weight', None)
+        self.gate_up.update_weight(gate_up_weights, gate_up_scale, unpack_weight=unpack_weight)
+        self.down.update_weight(down_weights, down_scale, unpack_weight=unpack_weight)
 
     def dispatch(self, state: dict):
         """dispatch."""
@@ -174,12 +208,16 @@ class FusedMoEW8A8(FusedMoEBase):
             raise NotImplementedError(f'Not supported moe type: {moe_type}')
         return recv_state
 
+    def forward_sequence_parallel(self, hidden_states, topk_weights, topk_ids, moe_metadata):
+        """Run EP directly on a TP shard without repeating split and gather."""
+        return self.impl.forward(hidden_states, topk_weights, topk_ids, self.gate_up.weight, self.gate_up.scale,
+                                 self.down.weight, self.down.scale, self.expert_list, moe_metadata=moe_metadata)
+
     def gemm(self, state: dict):
         """gemm."""
         hidden_states = state['hidden_states']
         topk_weights = state['topk_weights']
         topk_ids = state['topk_idx']
-
         ret = self.impl.forward(hidden_states, topk_weights, topk_ids, self.gate_up.weight, self.gate_up.scale,
                                 self.down.weight, self.down.scale, self.expert_list)
         return dict(hidden_states=ret, moe_type=state['moe_type'])

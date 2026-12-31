@@ -1,5 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import os
 from collections.abc import Callable
+from dataclasses import replace
 
 import torch
 
@@ -8,6 +10,8 @@ from lmdeploy.pytorch.kernels.ascend.fused_moe import (
     AscendMoeMetadata,  # noqa: F401
     fused_moe,
     fused_moe_w8a8,
+    pack_w8a8_scales,
+    weights_in_fused_layout,
 )
 from lmdeploy.pytorch.kernels.ascend.moe_gating_topk_softmax import moe_gating_topk_softmax
 from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
@@ -97,6 +101,13 @@ class AscendFusedMoEImpl(FusedMoEImpl):
 
         return gate_up_weights, down_weights
 
+    def _layer_metadata(self, metadata):
+        if metadata is None:
+            metadata = getattr(get_step_ctx_manager().current_context(), 'moe_metadata', None)
+        if metadata is None:
+            return None
+        return replace(metadata, expert_ids_per_ep_rank=self.expert_ids_per_ep_rank)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -108,15 +119,14 @@ class AscendFusedMoEImpl(FusedMoEImpl):
         down_bias: torch.Tensor = None,
         expert_list: list[int] = None,
         act_func: Callable = None,
+        *,
+        moe_metadata: AscendMoeMetadata | None = None,
     ):
         """forward."""
         assert gate_up_bias is None
         assert down_bias is None
 
-        step_context = get_step_ctx_manager().current_context()
-        moe_metadata = getattr(step_context, 'moe_metadata', None)
-        if moe_metadata is not None:
-            moe_metadata.expert_ids_per_ep_rank = self.expert_ids_per_ep_rank
+        moe_metadata = self._layer_metadata(moe_metadata)
         output = fused_moe(
             hidden_states,
             gate_up_weights,
@@ -168,6 +178,40 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
         self.out_dtype = out_dtype
         self.quant_dtype = quant_dtype
         self.act_func = act_func
+        self._fused_scales = None
+        self._fallback_scales = None
+        self._limit = getattr(act_func, 'keywords', {}).get('swiglu_limit')
+
+    def _can_pack(self, weight):
+        # Custom activations must keep their original implementation.
+        if (os.getenv('LMDEPLOY_ASCEND_FUSED_MOE') != '1' or weight.device.type != 'npu'
+                or self.ep_size <= 1 or self.out_dtype != torch.bfloat16
+                or self.renormalize or (self.act_func is not None and self._limit is None)):
+            return False
+        import torch_npu
+
+        # torch_npu 2.10 exposes allow_internal_format as a write-only option.
+        return (hasattr(torch.ops._C_ascend, 'dispatch_ffn_combine')
+                and torch_npu._C._npu_getOption('ALLOW_INTERNAL_FORMAT') == b'enable')
+
+    @staticmethod
+    def _to_nz(weight):
+        if weights_in_fused_layout(weight):
+            return weight
+        import torch_npu
+
+        return torch_npu.npu_format_cast(weight.detach().transpose(1, 2).contiguous(), 29)
+
+    @staticmethod
+    def unpack_weight(weight):
+        """Restore [expert, out, in] before a partial checkpoint reload."""
+        if not weights_in_fused_layout(weight):
+            return weight
+        import torch_npu
+
+        # Convert NZ to ND before transposing. Even a square gate-up needs
+        # the transpose, and copying directly into an NZ slice is unsafe.
+        return torch_npu.npu_format_cast(weight.detach(), 2).transpose(1, 2).contiguous()
 
     def update_weights(
         self,
@@ -176,11 +220,23 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
         gate_up_scale: torch.Tensor,
         down_scale: torch.Tensor,
     ):
-        """Keep OI weights and satisfy Ascend quant-GMM scale dtype rules."""
+        """Keep the ND layout unless the entire fused operator contract is
+        available."""
+        self._fused_scales = None
+        self._fallback_scales = None
         scale_dtype = torch.bfloat16 if self.out_dtype == torch.bfloat16 else torch.float32
-        gate_up_scale = gate_up_scale.to(scale_dtype)
-        down_scale = down_scale.to(scale_dtype)
-        return gate_up_weights, down_weights, gate_up_scale, down_scale
+        if self._can_pack(gate_up_weights):
+            gate_up_weights, down_weights = self._to_nz(gate_up_weights), self._to_nz(down_weights)
+            # Preserve FP32 checkpoint scales across partial updates. Only the
+            # grouped-matmul fallback consumes the rounded copies.
+            self._fused_scales = pack_w8a8_scales(gate_up_scale, down_scale)
+            self._fallback_scales = (gate_up_scale.to(scale_dtype), down_scale.to(scale_dtype))
+            return gate_up_weights, down_weights, gate_up_scale, down_scale
+        if gate_up_weights.device.type != 'npu':
+            # Level-one sleep keeps only the checkpoint tensors. Preserve FP32
+            # scales so wakeup can rebuild both packed and fallback scales.
+            return gate_up_weights, down_weights, gate_up_scale, down_scale
+        return gate_up_weights, down_weights, gate_up_scale.to(scale_dtype), down_scale.to(scale_dtype)
 
     def forward(
         self,
@@ -192,13 +248,15 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
         down_weights: torch.Tensor,
         down_scale: torch.Tensor,
         expert_list: list[int] = None,
+        *,
+        moe_metadata: AscendMoeMetadata | None = None,
     ):
-        """Forward through LMDeploy's public-op W8A8 fallback."""
-        step_context = get_step_ctx_manager().current_context()
-        moe_metadata = getattr(step_context, 'moe_metadata', None)
+        """Run the layer with global or already sequence-sharded inputs."""
+        moe_metadata = self._layer_metadata(moe_metadata)
         if moe_metadata is None:
             raise RuntimeError('Ascend W8A8 MoE requires moe_metadata in the current step context.')
-        moe_metadata.expert_ids_per_ep_rank = self.expert_ids_per_ep_rank
+        if self._fallback_scales is not None:
+            gate_up_scale, down_scale = self._fallback_scales
         output = fused_moe_w8a8(
             hidden_states,
             gate_up_weights,
@@ -211,6 +269,8 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
             self.renormalize,
             moe_metadata,
             act_func=self.act_func,
+            fused_scales=self._fused_scales,
+            swiglu_limit=self._limit or 0.0,
         )
         return output * self.output_scale if self.output_scale != 1.0 else output
 

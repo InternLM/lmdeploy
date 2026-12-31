@@ -241,7 +241,9 @@ def test_moe_dispatch_preserves_activation(monkeypatch, route, quantized):
     from lmdeploy.pytorch.kernels.ascend import npu_ops
     from lmdeploy.pytorch.kernels.ascend.types import MoECommType, MoeMetadata
 
-    def dispatch(x, *args, act_func):
+    def dispatch(x, *args, act_func, valid_rows=None, prequant=False):
+        if route == 'all2all':
+            assert valid_rows == x.size(0) and not prequant
         return act_func(x)
 
     monkeypatch.setattr(npu_ops.moe, f"fused_moe_{route}", dispatch)
@@ -487,22 +489,26 @@ def test_kda_padding_and_prefill_advancement():
     assert state[1, 1].item() == 1 and state.sum().item() == 1
 
 
-def test_kda_single_token_ring_uses_history():
+@pytest.mark.parametrize('ring', [False, True])
+def test_kda_single_token_strided_update(ring):
     from lmdeploy.pytorch.backends.ascend.causal_conv1d import AscendCausalConv1dImpl
 
     op = AscendCausalConv1dImpl.__new__(AscendCausalConv1dImpl)
     op.use_kda = True
+    op.use_fla_update = ring
     meta = SimpleNamespace(is_decoding=True, is_multi_token_decoding=False,
                            conv_state_indices=torch.tensor([1]), cache_seqlens=torch.tensor([9]))
 
     def update(x, *args, **kwargs):
-        assert kwargs['cache_seqlens'] is meta.cache_seqlens
+        assert kwargs['cache_seqlens'] is (meta.cache_seqlens if ring else None)
+        assert kwargs['conv_state_indices'] is meta.conv_state_indices
         assert kwargs['query_start_loc'] is None
         return x
 
     op.update_fn = update
     x = torch.ones(1, 1, 4)
-    assert torch.equal(op.forward(x, torch.ones(4, 4), None, torch.zeros(2, 7, 4), meta, 'silu'), x)
+    state = torch.zeros(2, 7 if ring else 3, 4)
+    assert torch.equal(op.forward(x, torch.ones(4, 4), None, state, meta, 'silu'), x)
 
 
 def test_zero_rope_cache_follows_storage_lifetime():

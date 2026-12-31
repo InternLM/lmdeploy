@@ -733,6 +733,10 @@ def fused_moe(
     chunked_moe_layout=None,
     act_func=None,
 ) -> Tensor:
+    # The step route is shared with quantized layers. BF16 still needs EP exchange.
+    comm_type = moe_metadata.moe_comm_type
+    if comm_type.requires_packed_weights:
+        comm_type = MoECommType.ALLTOALL
     topk_ids = topk_ids.to(torch.int32)
     (
         hidden_states,
@@ -748,12 +752,12 @@ def fused_moe(
         moe_metadata.tp_size,
         moe_metadata.ep_size,
         moe_metadata.tp_rank,
-        moe_metadata.moe_comm_type,
+        comm_type,
         topk_ids,
         topk_weights,
     )
 
-    if moe_metadata.moe_comm_type == MoECommType.MC2:
+    if comm_type == MoECommType.MC2:
         moe_output = moe.fused_moe_mc2(
             hidden_states,
             gate_up_weights,
@@ -768,7 +772,7 @@ def fused_moe(
             chunked_moe_layout,
             act_func=act_func,
         )
-    elif moe_metadata.moe_comm_type == MoECommType.ALLTOALL:
+    elif comm_type == MoECommType.ALLTOALL:
         moe_output = moe.fused_moe_all2all(
             hidden_states,
             gate_up_weights,
@@ -781,6 +785,7 @@ def fused_moe(
             moe_metadata.ep_group,
             moe_metadata.expert_ids_per_ep_rank,
             chunked_moe_layout,
+            valid_rows=moe_metadata.local_rows(num_tokens, hidden_states.size(0)),
             act_func=act_func,
         )
     # TODO: fused_moe_allgather
@@ -821,8 +826,13 @@ def fused_moe_w8a8(
     renormalize: bool,
     moe_metadata: MoeMetadata,
     act_func=None,
+    fused_scales=None,
+    swiglu_limit: float = 0.0,
 ) -> Tensor:
-    """Dynamic W8A8 MoE using only public torch_npu operators."""
+    """Dispatch dynamic W8A8 experts with per-layer fallback."""
+    comm_type = moe_metadata.moe_comm_type
+    if comm_type.requires_packed_weights and (fused_scales is None or moe_metadata.x_active_mask is None):
+        comm_type = MoECommType.ALLTOALL
     topk_ids = topk_ids.to(torch.int32)
     (
         hidden_states,
@@ -838,12 +848,24 @@ def fused_moe_w8a8(
         moe_metadata.tp_size,
         moe_metadata.ep_size,
         moe_metadata.tp_rank,
-        moe_metadata.moe_comm_type,
+        comm_type,
         topk_ids,
         topk_weights,
     )
 
-    if moe_metadata.moe_comm_type == MoECommType.MC2:
+    output_size = 0
+    if comm_type.uses_active_mask and fused_scales is not None and x_active_mask is not None:
+        output_size = moe.dfc_output_size(*topk_ids.shape, hidden_states.size(1), moe_metadata.ep_size)
+    if output_size:
+        tokens, ids, weights, mask = moe.prepare_dfc_inputs(hidden_states, topk_ids, topk_weights, x_active_mask)
+        moe_output = moe.fused_moe_mc2_w8a8(
+            tokens, gate_up_weights, fused_scales[0], down_weights, fused_scales[1], weights, ids,
+            moe_metadata.ep_size, moe_metadata.ep_rank, moe_metadata.moe_group_name, mask,
+            max_output_size=output_size, swiglu_limit=swiglu_limit)
+        # Discard the temporary duplicate before the TP gather.
+        moe_output = moe_output[:hidden_states.size(0)]
+        moe_output.masked_fill_(~x_active_mask[:, None], 0)
+    elif comm_type == MoECommType.MC2:
         moe_output = moe.fused_moe_mc2(
             hidden_states,
             gate_up_weights,
@@ -860,7 +882,7 @@ def fused_moe_w8a8(
             down_scales,
             act_func=act_func,
         )
-    elif moe_metadata.moe_comm_type == MoECommType.ALLTOALL:
+    elif comm_type in (MoECommType.ALLTOALL, MoECommType.DFC):
         moe_output = moe.fused_moe_all2all(
             hidden_states,
             gate_up_weights,
@@ -875,6 +897,8 @@ def fused_moe_w8a8(
             None,
             gate_up_scales,
             down_scales,
+            prequant=moe_metadata.prequant,
+            valid_rows=moe_metadata.local_rows(num_tokens, hidden_states.size(0)),
             act_func=act_func,
         )
     else:
@@ -892,7 +916,7 @@ def fused_moe_w8a8(
             act_func=act_func,
         )
 
-    return moe.moe_finalize(
+    moe_output = moe.moe_finalize(
         moe_output,
         num_tokens,
         paded_num_tokens,
@@ -900,6 +924,7 @@ def fused_moe_w8a8(
         moe_metadata.tp_size,
         moe_metadata.tp_group,
     )
+    return moe_output
 
 
 def linear(
