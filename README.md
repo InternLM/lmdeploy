@@ -17,6 +17,8 @@ English | [简体中文](https://github.com/InternLM/lmdeploy/blob/main/README_z
 
 ______________________________________________________________________
 
+[![Stars](https://img.shields.io/github/stars/=social)](https://github.com/InternLM/lmdeploy) [![Issues](https://img.shields.io/github/issues/InternLM/lmdeploy)](https://github.com/InternLM/lmdeploy/issues) [![License](https://img.shields.io/github/license/InternLM/lmdeploy)](https://github.com/InternLM/lmdeploy/blob/main/LICENSE)
+
 ## Latest News 🎉
 
 <details open>
