@@ -10,6 +10,7 @@ import shortuuid
 
 from lmdeploy.serve.core.generation_config import resolve_reasoning_effort_alias, validate_reasoning_effort
 from lmdeploy.serve.openai.protocol import ChatCompletionRequest, Tool, ToolChoice, ToolChoiceFuncName
+from lmdeploy.serve.parsers.response_parser import _normalize_request_messages
 from lmdeploy.serve.parsers.tool_parser.tool_parser import dump_tools
 
 from .protocol import (
@@ -412,18 +413,40 @@ def to_lmdeploy_messages(
     request: MessagesRequest | CountTokensRequest,
     *,
     merge_inline_system: bool = False,
-) -> list[dict[str, str]]:
+) -> list[dict[str, Any]]:
     """Convert Anthropic request messages into LMDeploy chat messages."""
 
-    lm_messages: list[dict[str, str]] = []
+    lm_messages: list[dict[str, Any]] = []
     if request.system is not None:
         lm_messages.extend(_convert_system_message(request.system))
     for idx, message in enumerate(request.messages):
         if message.role == 'system':
             lm_messages.extend(_convert_system_message(message.content))
             continue
+        if (message.role == 'user' and isinstance(message.content, list)
+                and any(_block_get(block, 'type') == 'tool_result' for block in message.content)):
+            user_blocks: list[ContentBlockParam | dict[str, Any]] = []
+            for block_idx, block in enumerate(message.content):
+                block_type = _block_get(block, 'type')
+                if block_type == 'text' and _block_get(block, 'text') is None:
+                    raise ValueError(
+                        f'Missing `text` in `messages[{idx}].content` content block at index {block_idx}.')
+                if block_type == 'tool_result':
+                    if user_blocks:
+                        user_text = _text_from_blocks(user_blocks, field_name=f'messages[{idx}].content')
+                        if user_text:
+                            lm_messages.append(dict(role='user', content=user_text))
+                        user_blocks = []
+                    lm_messages.extend(_convert_user_tool_result(block))
+                else:
+                    user_blocks.append(block)
+            if user_blocks:
+                user_text = _text_from_blocks(user_blocks, field_name=f'messages[{idx}].content')
+                if user_text:
+                    lm_messages.append(dict(role='user', content=user_text))
+            continue
         content = text_from_content(message.content, field_name=f'messages[{idx}].content')
-        lm_message = dict(role=message.role, content=content)
+        lm_message: dict[str, Any] = dict(role=message.role, content=content)
         if message.role == 'assistant' and isinstance(message.content, list):
             # structured like the generation path; thinking-mode templates
             # (deepseek) require reasoning_content/tool_calls on assistant turns
@@ -465,7 +488,11 @@ def resolve_thinking(
     return resolved_effort, {'enable_thinking': True}
 
 
-def render_count_tools(response_parser_cls, tools: list[Tool] | None) -> list[dict] | None:
+def render_count_tools(
+    response_parser_cls,
+    tools: list[Tool] | None,
+    tool_choice: ToolChoiceParam | None = None,
+) -> list[dict] | None:
     """Render tools the way this model's generation path renders them.
 
     Templates disagree on the shape they expect: most read the dumped
@@ -476,7 +503,13 @@ def render_count_tools(response_parser_cls, tools: list[Tool] | None) -> list[di
 
     if not tools:
         return None
-    request = ChatCompletionRequest(model='', messages=[], tools=tools)
+    choice_kwargs = {}
+    if tool_choice is not None:
+        normalized_choice = normalize_tool_choice(tool_choice)
+        if normalized_choice == 'none':
+            return None
+        choice_kwargs['tool_choice'] = normalized_choice
+    request = ChatCompletionRequest(model='', messages=[], tools=tools, **choice_kwargs)
     # no parser configured, or a lightweight stub injected by a test
     render = getattr(response_parser_cls, 'render_tools', None)
     if render is None:
@@ -494,6 +527,9 @@ def count_input_tokens(async_engine,
     # Tool schemas are rendered into the prompt by the chat template, so a
     # count that leaves them out is not the count the same request produces.
     # `tools` arrives in the model-specific shape `render_count_tools` builds.
+    normalized = _normalize_request_messages(messages)
+    if normalized is not None:
+        messages = normalized
     prompt = async_engine.chat_template.messages2prompt(messages,
                                                         tools=tools,
                                                         **(chat_template_kwargs or {}))

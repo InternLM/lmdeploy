@@ -422,6 +422,7 @@ class TestQwenResponseParserStreaming:
                 model=MODEL_ID,
                 messages=[],
                 stream=True,
+                tools=PARSER_TOOLS,
                 tool_choice='auto',
                 chat_template_kwargs={'enable_thinking': True},
             )
@@ -457,6 +458,7 @@ class TestQwenResponseParserStreaming:
                 model=MODEL_ID,
                 messages=[],
                 stream=True,
+                tools=PARSER_TOOLS,
                 tool_choice='auto',
                 chat_template_kwargs={'enable_thinking': True},
             )

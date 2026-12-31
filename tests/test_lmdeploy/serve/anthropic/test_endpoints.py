@@ -1479,6 +1479,9 @@ def search_tool_output():
 @pytest.mark.parametrize('options', [
     {},
     {'tools': []},
+    {'tool_choice': 'auto'},
+    {'tool_choice': {'type': 'auto'}},
+    {'tools': [], 'tool_choice': {'type': 'auto'}},
     {'tools': [SEARCH_TOOL], 'tool_choice': {'type': 'none'}},
 ])
 def test_messages_preserve_tool_markup_as_text(search_tool_output, stream, options):
@@ -1990,3 +1993,105 @@ def test_count_tokens_keeps_assistant_tool_calls_structured():
     assert tool_call['function']['name'] == 'get_weather'
     assert json.loads(tool_call['function']['arguments']) == {'city': 'Beijing'}
     assert lm_messages[-1]['content'] == 'checking'
+
+
+def test_count_tokens_filters_named_tool_and_validates_tool_choice(hf_media_template):
+    """count_tokens must filter tools for named tool_choice like generation and
+    validate missing/unknown tool_choice targets."""
+    weather_tool = {
+        'name': 'get_weather',
+        'description': 'Return the current local weather forecast for a given city name.',
+        'input_schema': {
+            'type': 'object',
+            'properties': {
+                'city': {
+                    'type': 'string'
+                },
+            },
+            'required': ['city'],
+        },
+    }
+
+    configs = [('qwen3_vl', _BasicParser)]
+    if GptOssResponseParser is not None:
+        configs.append(('gpt_oss', GptOssResponseParser))
+
+    for template_name, parser_cls in configs:
+        context = _FakeServerContext(
+            chat_template=hf_media_template(template_name),
+            response_parser_cls=parser_cls,
+        )
+        client = _make_client(server_context=context)
+        both = _post_count_tokens(client, tools=[SEARCH_TOOL, weather_tool])
+        single = _post_count_tokens(client, tools=[SEARCH_TOOL])
+        named = _post_count_tokens(
+            client,
+            tools=[SEARCH_TOOL, weather_tool],
+            tool_choice={'type': 'tool', 'name': 'search'},
+        )
+        assert both.status_code == 200, both.text
+        assert single.status_code == 200, single.text
+        assert named.status_code == 200, named.text
+        assert named.json()['input_tokens'] == single.json()['input_tokens']
+        assert named.json()['input_tokens'] < both.json()['input_tokens']
+
+    client = _make_client()
+    invalid_cases = [
+        ({'tool_choice': 'any'}, 'requires at least one tool'),
+        ({'tools': [], 'tool_choice': {'type': 'any'}}, 'requires at least one tool'),
+        ({'tool_choice': {'type': 'tool', 'name': 'search'}}, 'requires at least one tool'),
+        ({'tools': [SEARCH_TOOL], 'tool_choice': {'type': 'tool', 'name': 'missing'}},
+         "not found in `tools`: 'missing'"),
+    ]
+    for overrides, expected_fragment in invalid_cases:
+        response = _post_count_tokens(client, **overrides)
+        assert response.status_code == 400, response.text
+        assert expected_fragment in response.json()['error']['message']
+
+
+@pytest.mark.parametrize('tool_choice', [None, {'type': 'none'}])
+def test_count_tokens_normalizes_assistant_tool_call_arguments_for_glm_template(
+        hf_media_template, tool_choice):
+    """GLM-5.3-Flash count_tokens must normalize assistant tool_calls arguments
+    and preserve structured tool-result roles identically to generation."""
+    class Parser(BaseResponseParser):
+        tool_parser_cls = Qwen3CoderToolParser
+
+    template = hf_media_template()
+    context = _FakeServerContext(response_parser_cls=Parser, chat_template=template)
+    engine = context.async_engine
+    engine.arch = 'Glm5NextForConditionalGeneration'
+    engine.tokenizer.encode = Mock(wraps=engine.tokenizer.encode)
+    client = _make_client(server_context=context)
+    messages = [
+        {'role': 'user', 'content': 'What is the weather in Shanghai?'},
+        {'role': 'assistant', 'content': [
+            {'type': 'thinking', 'thinking': 'need search'},
+            {'type': 'tool_use', 'id': 'toolu_1', 'name': 'search', 'input': {'query': 'shanghai'}},
+        ]},
+        {'role': 'user', 'content': [
+            {'type': 'tool_result', 'tool_use_id': 'toolu_1', 'content': '24C sunny'},
+        ]},
+    ]
+    overrides = {'messages': messages, 'tools': [SEARCH_TOOL]}
+    if tool_choice is not None:
+        overrides['tool_choice'] = tool_choice
+
+    count = _post_count_tokens(client, **overrides)
+    assert count.status_code == 200, count.text
+    counted_prompt = engine.tokenizer.encode.call_args.args[0]
+
+    gen = _post_messages(client, **overrides)
+    assert gen.status_code == 200, gen.text
+    (args, kwargs), = engine.preprocess_calls
+    processor = MultimodalProcessor(engine.tokenizer, template)
+    prompt_input = asyncio.run(processor.get_prompt_input(
+        args[0],
+        do_preprocess=kwargs['do_preprocess'],
+        tools=kwargs['tools'],
+        reasoning_effort=kwargs['reasoning_effort'],
+        chat_template_kwargs=kwargs['chat_template_kwargs'],
+    ))
+    assert '<|observation|><tool_response>24C sunny</tool_response>' in counted_prompt
+    assert counted_prompt == prompt_input['prompt']
+    assert count.json()['input_tokens'] == len(prompt_input['input_ids'])

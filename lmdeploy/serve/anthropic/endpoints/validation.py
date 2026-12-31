@@ -9,7 +9,7 @@ from fastapi import Request
 
 from ..adapter import enabled_tools, get_model_list
 from ..errors import create_error_response
-from ..protocol import MessagesRequest
+from ..protocol import CountTokensRequest, MessagesRequest
 
 
 def check_request(request: MessagesRequest, raw_request: Request, server_context):
@@ -141,7 +141,8 @@ def _validate_input_request(request: MessagesRequest):
     return None
 
 
-def _validate_tool_choice_request(request: MessagesRequest, parser_cls):
+def validate_tool_choice_tools(request: MessagesRequest | CountTokensRequest):
+    """Validate ``tool_choice`` against declared ``tools``."""
     if _is_tool_choice_any(request.tool_choice) and not request.tools:
         return create_error_response(
             HTTPStatus.BAD_REQUEST,
@@ -159,20 +160,20 @@ def _validate_tool_choice_request(request: MessagesRequest, parser_cls):
                 HTTPStatus.BAD_REQUEST,
                 f"Tool choice 'tool' not found in `tools`: {tool_name!r}.")
 
+    return None
+
+
+def _validate_tool_choice_request(request: MessagesRequest, parser_cls):
+    tool_choice_error = validate_tool_choice_tools(request)
+    if tool_choice_error is not None:
+        return tool_choice_error
+
     if enabled_tools(request) and (parser_cls is None or parser_cls.tool_parser_cls is None):
         return create_error_response(
             HTTPStatus.BAD_REQUEST,
             'Please launch the api_server with --tool-call-parser if you want to use tool calling.')
 
     return None
-
-
-def _is_tool_choice_auto(tool_choice) -> bool:
-    if tool_choice is None:
-        return True
-    if isinstance(tool_choice, str):
-        return tool_choice == 'auto'
-    return tool_choice.type == 'auto'
 
 
 def _is_tool_choice_any(tool_choice) -> bool:

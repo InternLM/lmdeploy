@@ -68,9 +68,9 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
             except ValueError as err:
                 return create_error_response(HTTPStatus.BAD_REQUEST, str(err))
 
-        # Let ChatCompletionRequest choose its tools-dependent default when omitted.
+        # Let ChatCompletionRequest default to 'none' when no tools are enabled.
         choice_kwargs = {}
-        if request.tool_choice is not None:
+        if request.tool_choice is not None and enabled_tools(request):
             choice_kwargs['tool_choice'] = normalize_tool_choice(request.tool_choice)
         openai_request = ChatCompletionRequest(
             model=request.model,

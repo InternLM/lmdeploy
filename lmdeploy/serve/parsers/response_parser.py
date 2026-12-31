@@ -514,7 +514,7 @@ class BaseResponseParser(ResponseParser):
                 raise RuntimeError(f'Reasoning parser {name} must provide a reasoning end tag')
 
         self._tool_open_tag: str | None = None
-        if self.tool_parser is not None and self.request.tool_choice != 'none':
+        if self.tool_parser is not None and self.request.tool_choice != 'none' and bool(self.request.tools):
             self._tool_open_tag = self.tool_parser.get_tool_open_tag()
             if not self._tool_open_tag:
                 name = self.tool_parser.__class__.__name__
