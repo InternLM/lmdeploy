@@ -293,6 +293,9 @@ scrape_configs:
   healthy worker lacks a valid pair of block counts, the role shows mean utilization across all healthy workers.
 - **Rate Window** controls rolling rates, means and percentiles. Length heatmaps show observed request
   counts per bucket. Empty windows leave gaps. MTP needs speculative decoding.
+- Input and output length buckets depend on the session limit. When eligible workers use different boundaries,
+  the dashboard shows the mean and leaves percentiles and heatmaps blank. Select workers with matching
+  buckets under **DP Instance** to view their distributions.
 - **Request Queue Time** includes both old and new workers in the mean. Percentiles use only workers with
   fine buckets starting at 1 ms throughout the window. They can cover fewer workers during a rolling upgrade.
 - **External KV Tokens · Decode** separates queries and matches. PD admission and completion can occur in
