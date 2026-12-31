@@ -73,21 +73,22 @@ def prepare_query(proposer, inputs: ModelInputs, cache_engine) -> ModelInputs:
     # stateless block draft or its differently sized query graph.
     if inputs.ssm_state_meta is not None:
         inputs = inputs.clone(ssm_state_meta=None, ssm_prefill_meta=None, ssm_source_state_ids=None)
+    width = inputs.max_q_seqlen
+    batch = inputs.seq_length.numel()
+    real = batch if has_query(inputs) else 0
+    valid = inputs.seq_length.new_full((), real * width, dtype=torch.int32)
     if inputs.dp_meta is None:
+        inputs.moe_valid_token_count = valid
         return inputs
     source_meta = inputs.dp_meta
     plan = source_meta.block_plan
-    batch = inputs.seq_length.numel()
     bound = plan.batch_bound if plan else max(source_meta.dp_batches)
     global_decode = plan.global_is_decoding if plan else source_meta.dp_is_decoding
     model = proposer.model
     eager = model.backend_config.eager_mode
     if global_decode and not eager:
         bound = model._get_capture_tokens(bound)
-    width = inputs.max_q_seqlen
-    active = has_query(inputs)
-    # Warmup dummy rows also use block 0 and execute every collective.
-    real = batch if active else 0
+    bound = max(bound, 1)
     assert real <= bound
     cfg = cache_engine.cache_config
     pages_per_row = (width + cfg.kernel_block_size -
@@ -131,5 +132,6 @@ def prepare_query(proposer, inputs: ModelInputs, cache_engine) -> ModelInputs:
         sum_kv_seqlen=(inputs.sum_kv_seqlen if real else 0) +
         (bound - real) * width,
         dp_meta=meta,
+        moe_valid_token_count=valid,
     )
     return model.update_inputs(out)

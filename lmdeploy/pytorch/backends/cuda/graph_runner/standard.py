@@ -1,7 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -34,6 +34,17 @@ _FRAME_INPUT_NAMES = (
 _STANDARD_FORWARD_INPUT_NAMES = frozenset(_GRAPH_TOKEN_INPUT_AXES) | frozenset(_FRAME_INPUT_NAMES)
 _FORWARD_CONSTANT_TYPES = (bool, int, float, str, bytes, torch.dtype, torch.device)
 _DEFAULT_TOKEN_STRIDE = 512
+
+
+def get_capture_token_sizes(max_capture_tokens: int, exact_capture_tokens: Iterable[int] = (),
+                            token_stride: int = _DEFAULT_TOKEN_STRIDE) -> list[int]:
+    """Use the same capped, deduplicated plan for memory sizing and capture."""
+    if max_capture_tokens <= 0:
+        return []
+    sizes = set(range(token_stride, max_capture_tokens, token_stride))
+    sizes.add(max_capture_tokens)
+    sizes.update(size for size in exact_capture_tokens if 0 < size <= max_capture_tokens)
+    return sorted(sizes)
 
 
 @dataclass(frozen=True)
@@ -73,11 +84,7 @@ class StandardDecoderPiecewiseGraphRuntime:
 
     def get_capture_token_sizes(self) -> list[int]:
         """Return fixed-stride token buckets, including the configured cap."""
-        if self.max_capture_tokens == 0:
-            return []
-        sizes = list(range(self.token_stride, self.max_capture_tokens, self.token_stride))
-        sizes.append(self.max_capture_tokens)
-        return sorted(set(sizes) | self.exact_capture_tokens)
+        return get_capture_token_sizes(self.max_capture_tokens, self.exact_capture_tokens, self.token_stride)
 
     def get_piecewise_graph_descriptor(
         self,
@@ -90,17 +97,17 @@ class StandardDecoderPiecewiseGraphRuntime:
         if context.local_adapter_ids is not None and not context.is_dummy:
             return None
 
-        forward_constants = self._get_forward_constants(kwargs)
-        if forward_constants is None:
-            return None
-
+        # Reject unmatched exact lengths before sorting the model's extra arguments.
         raw_tokens = kwargs['input_ids'].size(1)
-        graph_input_names = tuple(name for name in _GRAPH_TOKEN_INPUT_AXES if kwargs.get(name) is not None)
         token_bucket = self._round_up_token_bucket(raw_tokens)
         if token_bucket is None:
             return None
         if raw_tokens != token_bucket and not getattr(self.model, 'piecewise_cuda_graph_token_padding', True):
             return None
+        forward_constants = self._get_forward_constants(kwargs)
+        if forward_constants is None:
+            return None
+        graph_input_names = tuple(name for name in _GRAPH_TOKEN_INPUT_AXES if kwargs.get(name) is not None)
         return _StandardGraphDescriptor(token_bucket, graph_input_names, forward_constants)
 
     def warmup(
@@ -217,7 +224,7 @@ class StandardDecoderPiecewiseGraphRuntime:
             value = inputs[name]
             shape = list(value.shape)
             shape[_GRAPH_TOKEN_INPUT_AXES[name]] = descriptor.token_bucket
-            bucket_inputs.append(value.new_zeros(shape))
+            bucket_inputs.append(value.new_empty(shape))
         bucket_inputs = tuple(bucket_inputs)
         cls._fill_bucket_inputs(bucket_inputs, inputs, descriptor)
         return bucket_inputs
@@ -232,8 +239,12 @@ class StandardDecoderPiecewiseGraphRuntime:
         for bucket_input, name in zip(bucket_inputs, descriptor.graph_input_names, strict=True):
             value = inputs[name]
             token_axis = _GRAPH_TOKEN_INPUT_AXES[name]
-            bucket_input.zero_()
-            bucket_input.narrow(token_axis, 0, value.size(token_axis)).copy_(value)
+            length = value.size(token_axis)
+            if length == bucket_input.size(token_axis):
+                bucket_input.copy_(value)
+            else:
+                bucket_input.narrow(token_axis, 0, length).copy_(value)
+                bucket_input.narrow(token_axis, length, bucket_input.size(token_axis) - length).zero_()
 
     def _forward_bucket(
         self,

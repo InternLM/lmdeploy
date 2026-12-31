@@ -301,10 +301,13 @@ class DraftConfidence:
         return DraftConfidence(torch.cat((self.current, other.current)), self.host, self.ready, pending)
 
 
-def cost_table(samples, limit, graph_limit, minimum=1e-6):
-    """Map batch sizes (draft) or token counts (verify) to execution costs."""
-    points = sorted(samples.items())
-    if not points or points[0][0] <= 0 or not np.isfinite([t for _, t in points]).all():
+def cost_table(samples, limit, graph_limit, minimum=1e-6, *, exact_sizes=()):
+    """Map batch sizes or token counts to execution costs.
+
+    Exact plans apply only at their measured size. They can be faster than smaller eager calls.
+    """
+    points = sorted((n, t) for n, t in samples.items() if n not in exact_sizes)
+    if not points or min(samples) <= 0 or not np.isfinite(list(samples.values())).all():
         raise ValueError('Adaptive verification needs finite warmup measurements.')
     sizes, times = np.asarray(points, dtype=np.float64).T
     times = np.maximum.accumulate(times)
@@ -318,6 +321,8 @@ def cost_table(samples, limit, graph_limit, minimum=1e-6):
     if len(points) > 1:
         slope = (times[-1] - times[-2]) / (sizes[-1] - sizes[-2])
         result += (lengths - sizes[-1]).clip(min=0) * slope
+    for size in exact_sizes:
+        result[size] = samples[size]
     return result.clip(min=minimum)
 
 
@@ -984,11 +989,26 @@ class PackedVerification:
         widths = range(1, self.width) if global_decode else sorted({1, self.width // 2, self.width - 1})
         samples = {width: {} for width in [*widths, self.width]}
         partial = {}
-        for batch in batches:
+        has_adapters = bool(getattr(agent, 'adapters', None))
+        replay_batches = set()
+        if not global_decode and getattr(agent.cache_config, 'dflash2_piecewise', False):
+            replay_batches = agent.patched_model.get_mixed_native_batch_sizes(self.width)
+        # Keep EP forwards in the same order on every rank, regardless of local
+        # adapters. Anchor the eager curve just below each run of exact plans,
+        # even if every configured decode batch happens to hit a plan.
+        probes = batches
+        if replay_batches:
+            anchors = {b - 1 for b in replay_batches}
+            probes = sorted(set(batches) | replay_batches | anchors, reverse=True)
+        for batch in probes:
             inputs = agent.inputs_strategy.make_dummy(batch, is_decoding=True, device=agent.device,
                                                        vocab_size=agent.model_config.vocab_size,
                                                        meta=agent.make_dummy_meta)
             profile = self.profile_inputs(agent, inputs, overrides)
+            # Dummy rows carry zero adapter IDs. Real adapter-free mixed steps
+            # omit them, which permits native verification to replay a prefill plan.
+            if not global_decode and not has_adapters:
+                profile.local_adapter_ids = None
 
             def measure(tokens):
                 query = profile
@@ -1005,12 +1025,14 @@ class PackedVerification:
                 return self._measure_target(agent, query, overrides)
 
             for width, curve in samples.items():
-                curve[batch] = measure(batch * width)
+                if width == self.width or batch in batches:
+                    curve[batch] = measure(batch * width)
             if self.width == 2 and batch > 1:
                 # K=1 has no uniform partial width between anchors and native.
                 partial[batch] = measure(2 * batch - 1)
 
-        native = cost_table(samples.pop(self.width), limit, 0)
+        # Adapter-bearing queries are eager even at an exact plan size.
+        native = cost_table(samples.pop(self.width), limit, 0, exact_sizes=() if has_adapters else replay_batches)
         curves = {width: cost_table(curve, limit, 0) for width, curve in samples.items()}
         if partial and 1 in samples[1]:
             partial[1] = samples[1][1]  # 2B - 1 is the anchor at B=1.
@@ -1194,6 +1216,14 @@ class PackedBatch:
     native_mask: int = 0
     graph_shape: tuple[int, int] | None = None
     full_rows: tuple[int, ...] = ()
+    staged_budget: tuple[torch.Tensor, object] | None = None
+
+    def stage_budget(self, stopping):
+        """Copy the previous prediction and exact post-stop caps before
+        proposing again."""
+        if self.layout is not None and self.rank == self.leader and not self.original.is_dummy:
+            self.staged_budget = DraftConfidence.stage(self.extra.draft_confidence.current,
+                                                       stopping.num_appendable_ids, self.policy.step)
 
     def values(self):
         """One owner vote for each possible global execution mode."""
@@ -1389,7 +1419,8 @@ class PackedBatch:
         estimator = self.policy.estimator
         previous = None
         predicted = None
-        predict_next = not (self.original.is_chunk and not self.original.is_last_chunk)
+        predict_next = getattr(self.original, 'is_mixed_batch', False) or not (
+            self.original.is_chunk and not self.original.is_last_chunk)
         if self.layout is not None:
             verified = self.layout.verified
             output.verified_lengths = verified
@@ -1403,6 +1434,9 @@ class PackedBatch:
         if predict_next:
             if predicted is None:
                 predicted = estimator.predict(extra.draft_features)
-            extra.draft_confidence = DraftConfidence.publish(predicted, stopping.num_appendable_ids,
-                                                            self.policy.step, previous)
+            if self.staged_budget is None:
+                extra.draft_confidence = DraftConfidence.publish(predicted, stopping.num_appendable_ids,
+                                                                self.policy.step, previous)
+            else:
+                extra.draft_confidence = DraftConfidence(predicted, *self.staged_budget)
         self.policy.step += 1

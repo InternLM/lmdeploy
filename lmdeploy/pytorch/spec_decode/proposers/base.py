@@ -68,14 +68,19 @@ def draft_model_forward(
         # forward
         ctx_mgr = model.ctx_mgr
         kv_caches = cache_engine.gpu_cache
+        state_engine = getattr(cache_engine, 'state_cache_engine', None)
         context = ctx_mgr.build_context(
             inputs=inputs,
             model_config=model_config,
             cache_config=cache_engine.cache_config,
             kv_caches=kv_caches,
+            state_caches=None if state_engine is None else state_engine.state_caches,
             kv_quant_policy=cache_engine.cache_config.quant_policy,
+            skip_meta_prepare=getattr(model, 'supports_deferred_step_meta', False),
         )
         context.block_caches = cache_engine.block_caches
+        if state_engine is not None:
+            context.named_state_caches = state_engine.named_state_caches
         with ctx_mgr.context(context):
             model_metas = None
             model_metas = model.update_model_metas(
@@ -91,6 +96,69 @@ def draft_model_forward(
                 outputs = dict(hidden_states=outputs)
             outputs.update(dict(model_metas=model_metas))
     return outputs
+
+
+def sample_draft_tokens_and_probs(
+    logits: torch.Tensor,
+    sampling_inputs: Any = None,
+    *,
+    step_offset: int = 0,
+    num_steps: int = 1,
+    rng_salt: int = 0xDFA51,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sample one draft step from ``logits`` ``[batch, vocab]`` and return
+    ``(token_ids, q)``.
+
+    Respects per-request ``temperature``, ``top_k == 1`` / ``max_top_k == 1`` greedy rows, and request-owned
+    ``(random_seeds, random_offsets)`` stateless RNG when supplied. Greedy rows emit exact point-mass probabilities in
+    ``q`` for rejection sampling.
+    """
+    batch, vocab = logits.shape
+    if batch == 0:
+        return (
+            logits.new_empty((0,), dtype=torch.long),
+            logits.new_empty((0, vocab), dtype=torch.float32),
+        )
+    temp = getattr(sampling_inputs, 'temperature', None) if sampling_inputs is not None else None
+    if temp is None:
+        temp_t = torch.ones((batch,), device=logits.device, dtype=torch.float32)
+    elif isinstance(temp, torch.Tensor):
+        temp_t = temp[:batch].to(device=logits.device, dtype=torch.float32)
+    else:
+        temp_t = torch.full((batch,), float(temp), device=logits.device, dtype=torch.float32)
+
+    has_finite = torch.isfinite(logits).any(dim=-1)
+    is_greedy = (temp_t <= 0) | (~has_finite)
+    if sampling_inputs is not None:
+        if getattr(sampling_inputs, 'max_top_k', None) == 1:
+            is_greedy = torch.ones((batch,), device=logits.device, dtype=torch.bool)
+        elif getattr(sampling_inputs, 'has_greedy', False) and getattr(sampling_inputs, 'top_k', None) is not None:
+            is_greedy = is_greedy | (sampling_inputs.top_k[:batch].to(device=logits.device) == 1)
+
+    greedy_ids = logits.argmax(dim=-1)
+    safe_logits = torch.where(has_finite.unsqueeze(-1), logits.float(), torch.zeros_like(logits, dtype=torch.float32))
+    q = torch.softmax(safe_logits / temp_t.clamp_min(1e-6).unsqueeze(-1), dim=-1)
+
+    seeds = getattr(sampling_inputs, 'random_seeds', None) if sampling_inputs is not None else None
+    offsets = getattr(sampling_inputs, 'random_offsets', None) if sampling_inputs is not None else None
+    if seeds is not None and offsets is not None:
+        sorted_q, order = q.sort(dim=-1, descending=True)
+        step_seeds = seeds[:batch].to(device=logits.device) ^ rng_salt
+        step_offsets = offsets[:batch].to(device=logits.device) * num_steps + step_offset
+        if logits.is_cuda:
+            from lmdeploy.pytorch.nn.multinomial_sampling import multinomial_sampling
+            sampled_ids = multinomial_sampling(sorted_q, step_seeds, step_offsets, order)
+        else:
+            from lmdeploy.pytorch.backends.default.multinomial_sampling import DefaultMultinomialSamplingImpl
+            sampled_ids = DefaultMultinomialSamplingImpl().forward(sorted_q, step_seeds, step_offsets, order)
+    else:
+        sampled_ids = (q / torch.empty_like(q).exponential_()).argmax(dim=-1)
+
+    chosen_ids = torch.where(is_greedy, greedy_ids, sampled_ids)
+    point_mass = torch.zeros_like(q)
+    point_mass.scatter_(-1, greedy_ids.unsqueeze(-1), 1.0)
+    q = torch.where(is_greedy.unsqueeze(-1), point_mass, q)
+    return chosen_ids, q
 
 
 class BaseSpecProposer:

@@ -94,6 +94,7 @@ from .checkpoint import (
 )
 from .checkpoint_lifecycle import StateCheckpointLifecycle
 from .compact_checkpoint import SSMStateCheckpointLifecycle
+from .hot_swa import HotSWALifecycle, max_hit_tokens, requires_exact
 from .kv_lifecycle import KVBlockLifecycle
 from .node import Node
 
@@ -149,12 +150,20 @@ class BlockTrie:
                  block_size: int,
                  enabled: bool,
                  preserve_writable_blocks: bool = False,
+                 cache_config=None,
                  checkpoint_state_manager: StateManager | SSMStateManager | None = None):
         self.allocator = allocator
         self.block_size = block_size
         self.enabled = enabled
         self._preserve_writable_blocks = preserve_writable_blocks
-        self._use_checkpoints = checkpoint_state_manager is not None
+        self.swa_config = cache_config if getattr(cache_config, 'swa_alignment', 0) else None
+        self.hot_swa = None
+        if enabled and self.swa_config is not None and cache_config.bounded_swa:
+            ttl_sec = 180.0 if cache_config.hot_swa_ttl_sec is None else cache_config.hot_swa_ttl_sec
+            self.hot_swa = HotSWALifecycle(self, checkpoint_state_manager, cache_config.hot_swa_pool_slots or 0,
+                                           ttl_sec)
+            self._preserve_writable_blocks = True
+        self._use_checkpoints = checkpoint_state_manager is not None and self.hot_swa is None
 
         # caches with different adapter should not be shared.
         self._roots: dict[str, Node] = dict()
@@ -176,7 +185,10 @@ class BlockTrie:
             **({'attach_decode_checkpoint': self.attach_decode_checkpoint}
                if isinstance(checkpoint_state_manager, SSMStateManager) else {}),
         )
-        self._kv_lifecycle = KVBlockLifecycle(self.allocator, self._state_checkpoints)
+        # Every sequence shares this lifecycle, even when local prefix caching
+        # is disabled. Keep request policy available to the inputs maker.
+        self._state_checkpoints.swa_config = self.swa_config
+        self._kv_lifecycle = KVBlockLifecycle(self.allocator, self._state_checkpoints, self.hot_swa)
         self.stats = PrefixCacheStats()
         # Cumulative trie-owned KV leaves freed by eviction. Kept out of
         # ``PrefixCacheStats`` because that struct is the tentative-match state
@@ -432,6 +444,13 @@ class BlockTrie:
         self._append_state_checkpoint_routed_experts(seq, node, initial_step)
 
         prefix_cache = seq.prefix_cache
+        if initial_step and not prefix_cache.trie_cursor.is_attached():
+            # A sparse hit can jump from an evicted cursor to a rebuilt
+            # path. Refresh private pages that allocation will now skip.
+            mapping = prefix_cache.recompute_overlap.trie_block_map
+            for block_idx in mapping:
+                if block_idx < len(matched_block_ids):
+                    mapping[block_idx] = matched_block_ids[block_idx]
         prefix_cache.restore.select(checkpoint.slot, node)
         prefix_cache.trie_cursor = node
         fresh_start_idx = step // self.block_size
@@ -464,8 +483,13 @@ class BlockTrie:
         recompute_blocks = max(0, seq.prefix_cache.recompute_overlap.recompute_blocks)
         overlap_end_step = -1
         max_step = seq.get_prefix_cache_max_candidate_step()
+        if self.swa_config is not None:
+            max_step = min(max_step, max_hit_tokens(
+                seq.num_valid_ids, 'exact', seq._seq_meta.prefix_cache_token_lookahead))
         candidate_steps = self._checkpoint_index.candidate_steps(seq.adapter_name, initial_step, max_step)
         for step in candidate_steps:
+            if self.swa_config is not None and step % self.swa_config.swa_alignment:
+                continue
             if not seq.is_prefix_cache_boundary_safe(step):
                 continue
             key = self._checkpoint_index.make_request_key(seq, step)
@@ -495,6 +519,46 @@ class BlockTrie:
         logger.debug('SSM prefix-cache miss: session_id=%s seq_id=%s initial_step=%s overlap_end_step=%s '
                      'max_step=%s published_steps=%s', seq.session_id, seq.seq_id, initial_step, overlap_end_step,
                      max_step, self._checkpoint_index.num_steps(seq.adapter_name))
+
+    def _select_swa_prefix(self, seq, nodes, initial_step, candidate):
+        """Select an aligned KV owner independently of the SWA compute
+        start."""
+        cfg = self.swa_config
+        align = cfg.swa_alignment
+        index = self.hot_swa.index
+        pc = seq.prefix_cache
+        limit = max_hit_tokens(seq.num_valid_ids, cfg.swa_recovery_policy,
+                               seq._seq_meta.prefix_cache_token_lookahead)
+        if align % self.block_size:
+            # A wider sharded logical page cannot be partially attached.
+            return initial_step, initial_step
+        step = seq.clamp_prefix_cache_match_step(min(candidate, limit), block_size=align)
+        hot = cfg.swa_recovery_policy == 'hot_swa_plus_bounded_replay'
+        missed = False
+        while step > initial_step:
+            assert seq.num_valid_ids > step and step % align == 0
+            node = nodes[(step - initial_step) // self.block_size - 1]
+            slot = index.lookup(node) if hot else None
+            if slot is not None:
+                pc.hot_swa_restore = (slot, step, node)
+                pc.swa_decoder_start = step
+                pc.swa_write_floor = step
+                index.hot_swa_hits += 1
+                return step, step
+            if hot and not missed:
+                index.hot_swa_misses += 1
+                missed = True
+            start = step - align
+            if (cfg.encoder_swa_bounded_replay != 'off' and start >= initial_step
+                    and seq.is_prefix_cache_boundary_safe(start)):
+                pc.swa_kv_floor = start
+                pc.swa_write_floor = step
+                index.encoder_bounded_replays += 1
+                return step, start
+            if not hot and cfg.encoder_swa_bounded_replay == 'off':
+                break
+            step = seq.clamp_prefix_cache_match_step(start, block_size=align)
+        return initial_step, initial_step
 
     def _match_block_prefix(self, seq: SchedulerSequence, *, kv_only_limit: int | None = None):
         """Match the reusable text/VLM block path for one sequence."""
@@ -548,11 +612,17 @@ class BlockTrie:
                 max_match_step = min(max_match_step, max(initial_step, candidate_step - rewind))
         clamped_step = seq.clamp_prefix_cache_match_step(min(candidate_step, max_match_step), block_size=block_size)
         accepted_step = max(initial_step, clamped_step)
+        compute_start = min(accepted_step, node.prefix_len)
+        if self.hot_swa is not None and kv_only_limit is None:
+            accepted_step, compute_start = self._select_swa_prefix(
+                seq, matched_nodes, initial_step, min(clamped_step, node.prefix_len))
         num_accepted_blocks = (accepted_step - initial_step) // block_size
         if num_accepted_blocks < len(matched_nodes):
             matched_nodes = matched_nodes[:num_accepted_blocks]
             node = matched_nodes[-1] if matched_nodes else initial_cursor
         matched_step = node.prefix_len
+        if self.hot_swa is None or kv_only_limit is not None:
+            compute_start = matched_step
 
         seq.prefix_cache.recompute_overlap.set_fresh_block_range(matched_step // block_size,
                                                                  candidate_step // block_size)
@@ -561,8 +631,9 @@ class BlockTrie:
             self.allocator.update_access_time(matched_block_ids)
             self.allocator.add_ref_count(matched_block_ids, 1)
             seq.logical_blocks.append(matched_block_ids)
-            seq.set_step(matched_step)
-            self._append_matched_routed_experts(seq, matched_nodes, initial_step)
+            seq.set_step(compute_start)
+            r3_nodes = matched_nodes[:max(0, (compute_start - initial_step) // block_size)]
+            self._append_matched_routed_experts(seq, r3_nodes, initial_step)
 
         self._record_match_stats(seq,
                                  query_tokens=seq.num_all_ids - initial_step,
@@ -590,6 +661,17 @@ class BlockTrie:
         seq.prefix_cache.recompute_overlap.clear_fresh_block_range()
         seq.prefix_cache.match_start_step = seq.num_history_ids
         seq.prefix_cache.restore.clear()
+        if self.hot_swa is not None:
+            if seq.num_history_ids > 0:
+                # Continuing a live session already owns its ring and block table.
+                return
+            self.hot_swa.release_restore(seq)
+            seq.prefix_cache.swa_kv_floor = seq.prefix_cache.swa_write_floor = 0
+            seq.prefix_cache.swa_decoder_start = 0
+            if requires_exact(seq, self.swa_config.swa_allow_approx_in_exact, self.swa_config):
+                # Bounded storage has no complete decoder checkpoint.
+                self._record_match_stats(seq, seq.num_all_ids - seq.num_history_ids)
+                return
         if self._use_checkpoints:
             self._match_state_checkpoint_prefix(seq)
             return
@@ -622,7 +704,7 @@ class BlockTrie:
         if match_start < 0:
             seq.cached_tokens = 0
             return
-        cached_end = seq.num_history_ids
+        cached_end = max(seq.num_history_ids, getattr(prefix_cache, 'swa_write_floor', 0))
         prompt_start = seq.input_start_pos
         prompt_end = seq.input_end_pos
         seq.cached_tokens = max(
@@ -787,12 +869,16 @@ class BlockTrie:
         nodes = list(self._roots.values())
         for node in nodes:
             nodes.extend(node.children.values())
+        if self.hot_swa is not None and any(entry.pin_count for entry in self.hot_swa.index.entries.values()):
+            raise RuntimeError('Cannot clear pinned Hot SWA checkpoints before worker drain.')
         if any(self._state_checkpoints.is_pinned(node) for node in nodes):
             raise RuntimeError('Cannot clear pinned prefix-cache checkpoints.')
         blocks = np.array([node.block_id for node in nodes if node.block_id >= 0], dtype=np.int64)
         if len(blocks) and np.any(self.allocator.get_ref_count(blocks) != 1):
             raise RuntimeError('Cannot clear referenced prefix-cache blocks.')
 
+        if self.hot_swa is not None:
+            self.hot_swa.clear()
         for node in reversed(nodes):
             self._state_checkpoints.release_checkpoint(node)
             node.detach_leaf()

@@ -161,15 +161,26 @@ class CacheEngine:
     def connector_kv_caches(self) -> Mapping[str, torch.Tensor]:
         """Return physical cache-pool rows for an external KV connector.
 
-        Each value is one owning-pool row containing all physical kernel pages for that row. Pool and row indices form
-        stable log-only keys; transfer identity comes from rank and content hashes. Both endpoints must realize the same
-        ordered layout.
+        Legacy values contain one owning-pool row. Block-only SWA values retain the leading consumer axis so each owner
+        allocation can be registered once. Both endpoints must realize the same ordered layout.
 
         Current connector registration requires row-major block pools whose movable kernel-page axis is 1. Empty pools
         are omitted. The returned mapping is structurally read-only, and callers must not retain its temporary row views
         beyond the cache engine's lifetime.
         """
         allocation = self.gpu_allocation
+
+        if getattr(getattr(self, 'cache_config', None), 'bounded_swa', False):
+            # Owner tensors are contiguous [consumer, block, ...]. Register
+            # each allocation once and scatter all its consumer rows per key.
+            owners = {}
+            for spec, tensor in zip(self.block_cache_plan.tensor_specs, allocation.tensor_views, strict=True):
+                if not spec.store_cacheable:
+                    continue
+                if not spec.per_row_contiguous or not tensor.is_contiguous() or spec.name in owners:
+                    raise ValueError(f'Expected one contiguous block pool for owner {spec.name!r}.')
+                owners[spec.name] = tensor
+            return MappingProxyType(owners)
 
         connector_caches: dict[str, torch.Tensor] = {}
         for pool_index, pool in enumerate(allocation.pools):

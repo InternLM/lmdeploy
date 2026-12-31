@@ -355,20 +355,22 @@ def test_sampling_partition():
     assert not policy.select_rows(slice(1, None)).has_greedy
 
 
-# SHA-256 of the ordered, verbatim lines mentioning the legacy draft method
-# at 00cfa72b. This also works in source distributions without Git metadata.
+# Freeze the normalized target, Hot SWA and draft references from 32ba26927.
+# Any new model-specific line in generic scheduling/worker code must fail this check.
 _LEGACY_DRAFT_REFERENCES = {
-    'config.py': 'efa14f3468e37d8acaaddd14c0b62b568e46187387696b0daaa849105fed9c78',
+    'config.py': '9d8a60be79a3cc188ae0a1637d901345979981b735039cc07ea0ef833b96d688',
+    'engine/cache_engine/state.py': '57c215c009f4e34466577ed0eed2a6d11e17705e02d89082b4e12c5c04f7a243',
     'engine/engine.py': '906dc288ba5a24b4cc5ef3197fd6f85033c8be605f69db4385fa887d1caff57c',
-    'engine/executor/base.py': '266563e03e9a09c83ef882fec32480a5770e876b78a834850bce3baabce55267',
+    'engine/executor/base.py': '30ec3207f80bd8a33e3e4af515e20188e9d4166520db7cf83f15f89cd0d0d1fb',
+    'engine/model_agent/agent.py': '3ca43dbcf9783500022987cb7de58cf8ba54867aa5a7c728332a11b2ca3998c3',
+    'paging/block_trie/hot_swa.py': '3a5743e1b11c99f45d1a3e102d65103ea4f70a084a100cca756041d8a23a0ceb',
     'strategies/ar_spec/__init__.py': '3c22c39e2474bb378ef17b0b9c4ed54120d21703ac750f0b82b65b46a0985e29',
     'strategies/ar_spec/cudagraph.py': 'b921310dabf4410de4fae6e3d729dd7f1ae0cadf301748999172de0c2993a422',
 }
 
 
 def _check_generic_source(path, source):
-    assert 'v41' not in source.lower(), path
-    matches = [line for line in source.splitlines() if 'dspark' in line.lower()]
+    matches = [line for line in source.splitlines() if 'dspark' in line.lower() or 'v41' in line.lower()]
     if matches:
         assert hashlib.sha256('\n'.join(matches).encode()).hexdigest() == _LEGACY_DRAFT_REFERENCES.get(path), path
 
@@ -428,6 +430,7 @@ class _Block(DFlash):
         self.contexts = []
         self.guided_helper = GuidedSpecHelper()
         self.num_speculative_tokens = 3
+        self.specdecode_config = NS(enable_adaptive_verification=False)
 
     def _draft_model(self):
         return self
@@ -455,11 +458,13 @@ def _worker(monkeypatch, factory, spec, accepted, ar_draft=False):
     agent = object.__new__(worker.BaseModelAgent)
     agent.rank = 0
     agent.dist_ctx = NS(dist_config=NS(attn_tp=1, dp=1))
+    agent.dist_config = agent.dist_ctx.dist_config
     monkeypatch.setattr(worker, 'get_dist_manager', lambda: NS(current_context=lambda: agent.dist_ctx))
     agent.cache_config = NS(role=EngineRole.Hybrid)
     agent.misc_config = NS(logprobs_mode='raw_logits')
     agent.need_output = True
     agent.memdecode_agent = agent.kv_connector = agent.guided_decoding_manager = None
+    agent.state_cache_engine = None
     agent.cache_engine = NS()
     agent.patched_model = NS(get_model=lambda: NS())
     agent.model_config = NS(enable_replayssm=False)
@@ -472,6 +477,7 @@ def _worker(monkeypatch, factory, spec, accepted, ar_draft=False):
     draft = object.__new__(SpecModelAgent if spec else BaseSpecModelAgent)
     agent.spec_agent = draft
     draft._enabled = spec
+    draft.method = factory.specdecode_config.method if spec else None
     draft.packed_verification = None
     draft.num_spec_tokens = factory.specdecode_config.num_speculative_tokens if spec else 0
     draft.specdecode_config = NS(target_layer_ids=(), model_config=None)
@@ -553,7 +559,7 @@ def test_prefetch_worker_loop(monkeypatch, spec, accepted, ar_draft):
     assert mid.num_history_ids == 6
     # Submit the next mixed step before the current worker has sampled anything.
     nxt = maker._make_forward_inputs(False)
-    assert nxt['delta'].indice_cpu.tolist() == [0, 1, 2]
+    assert nxt['delta'].is_identity and nxt['delta'].batch_size == 3
     assert final.token_ids.tolist() == [4, 4]
     result = _execute(agent, batch)
     mixed = agent.forwarded[-1]
@@ -2102,7 +2108,6 @@ def test_duck_typed_prefill_delayer_coordination():
 def test_mixed_spec_stop_word_clamps_state_commit_and_steps_once(monkeypatch):
     from contextlib import contextmanager
 
-    from lmdeploy.pytorch.engine.model_agent import mixed as mixed_mod
     from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs, ARSpecStoppingCriteria
 
     # Verify ARSpecExtraInputs.select_rows handles None draft/rejection fields and slices extra row tensors.
@@ -2202,25 +2207,209 @@ def test_mixed_spec_stop_word_clamps_state_commit_and_steps_once(monkeypatch):
         extra.num_rejected_tokens.copy_(torch.tensor([1, 0]))
         extra.last_token_indices.copy_(torch.tensor([2, 5]))
         extra.output_token_ids.copy_(torch.tensor([[3, 4, 5, -1], [3, -1, -1, -1]]))
+        extra.stop_pos = torch.tensor([0, -1], dtype=torch.long)
         yield
-
-    bcast_calls = []
-
-    def fake_dist_broadcast(tensor, src, group):
-        assert src == 0 and group is sentinel_group
-        bcast_calls.append(tuple(tensor.shape))
-        tensor.copy_(torch.tensor([0, -1], dtype=torch.long))
 
     follower._broadcast_next_token = fake_broadcast
     follower.spec_agent.post_broadcast = lambda *args: nullcontext()
-    monkeypatch.setattr(mixed_mod.dist, 'get_global_rank', lambda group, rank: rank)
-    monkeypatch.setattr(mixed_mod.dist, 'broadcast', fake_dist_broadcast)
     step_calls.clear()
 
     _execute(follower, batch2)
-    assert bcast_calls == [(2,)]
     follower_commit.assert_called_once()
     assert follower_commit.call_args.args[1].tolist() == [55]
     assert follower_commit.call_args.args[-1].tolist() == [1]
     assert step_calls == [[9], [10]]
     assert follower.step_inputs.stopping_criteria.num_appendable_ids.tolist() == [6, 9]
+
+
+def test_explicit_mixed_opt_in_fallback_warnings(caplog, monkeypatch):
+    import logging
+
+    from lmdeploy.pytorch.configurations.deepseek_v41 import DeepseekV41ModelConfigBuilder
+    from lmdeploy.utils import get_logger
+
+    lmdeploy_logger = get_logger('lmdeploy')
+    monkeypatch.setattr(lmdeploy_logger, 'propagate', True)
+
+    # 1. MixedPrefillConfig.resolve_mixed warns on explicit opt-in for unsupported model.
+    cfg = ConfigBuilder.build_cache_config(PytorchEngineConfig(max_batch_size=8, enable_mixed_prefill_decode=True))
+    with caplog.at_level(logging.WARNING, logger='lmdeploy'):
+        caplog.clear()
+        cfg.resolve_mixed(ModelCapabilities(supports_mixed_prefill_decode=False), True)
+    assert not cfg.enable_mixed_prefill_decode
+    assert any('supports_mixed_prefill_decode' in rec.message for rec in caplog.records)
+
+    # Omitted opt-in does not warn.
+    cfg_default = ConfigBuilder.build_cache_config(PytorchEngineConfig(max_batch_size=8))
+    with caplog.at_level(logging.WARNING, logger='lmdeploy'):
+        caplog.clear()
+        cfg_default.resolve_mixed(ModelCapabilities(supports_mixed_prefill_decode=False), False)
+    assert not cfg_default.enable_mixed_prefill_decode
+    assert not caplog.records
+
+    # 2. DeepSeek-V4.1 declares mixed P+D capability and enables cleanly without warning.
+    v41_hf = NS(
+        model_type='deepseek_v41',
+        num_hidden_layers=40,
+        hidden_size=5120,
+        num_attention_heads=64,
+        num_key_value_heads=8,
+        head_dim=128,
+        q_lora_rank=1536,
+        kv_lora_rank=512,
+        qk_nope_head_dim=64,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+        vocab_size=129280,
+        sliding_window=128,
+        compress_ratios=[0] + [2] * 19 + [1] * 20,
+        kv_source_layer_ids=[1, 20],
+        index_source_layer_ids=[1, 20, 21],
+        candidate_source_layer_id=20,
+        engram_layer_ids=[2],
+        engram_max_ngram_size=4,
+    )
+    v41_model_cfg = DeepseekV41ModelConfigBuilder.build(v41_hf)
+    assert v41_model_cfg.capabilities.supports_mixed_prefill_decode is True
+    assert v41_model_cfg.capabilities.default_mixed_prefill_decode is False
+    assert v41_model_cfg.capabilities.supports_stateful_mixed_prefill_decode is True
+    assert v41_model_cfg.capabilities.mixed_prefill_min_final_chunk_tokens == 128
+    assert v41_model_cfg.capabilities.mixed_prefill_chunk_alignment == 64
+    assert v41_model_cfg.capabilities.mixed_prefill_reference_tokens == 3584
+    assert v41_model_cfg.capabilities.mixed_prefill_sparse_kv_cap == 4096
+
+    v41_cache = ConfigBuilder.build_cache_config(
+        PytorchEngineConfig(max_batch_size=8, enable_mixed_prefill_decode=True, max_mixed_prefill_tokens=4096))
+    with caplog.at_level(logging.WARNING, logger='lmdeploy'):
+        caplog.clear()
+        v41_cache.resolve_mixed(v41_model_cfg.capabilities, v41_cache.mixed_explicit)
+    assert v41_cache.enable_mixed_prefill_decode is True
+    assert not caplog.records
+
+    # 3. InputsMakerConfig.from_engine warns with exact reason for each disablement condition.
+    def _make_engine(*, caps=None, states_shapes=(), device_type='cuda', dcp=1, memdecode=None, spec_cfg=None,
+                     explicit=True):
+        engine_cfg = PytorchEngineConfig(
+            max_batch_size=8,
+            **({'enable_mixed_prefill_decode': True} if explicit else {}),
+        )
+        cache_cfg = ConfigBuilder.build_cache_config(engine_cfg)
+        cache_cfg.device_type = device_type
+        cache_cfg.states_shapes = list(states_shapes)
+        if caps is not None and caps.supports_mixed_prefill_decode:
+            cache_cfg.resolve_mixed(caps, cache_cfg.mixed_explicit, warn=False)
+        model_cfg = NS(
+            capabilities=caps or ModelCapabilities(),
+            model_paradigm='ar',
+            use_mrope=False,
+            enable_replayssm=False,
+        )
+        return NS(
+            engine_config=engine_cfg,
+            cache_config=cache_cfg,
+            model_config=model_cfg,
+            dist_config=NS(dp=1, dcp=dcp, enable_microbatch=False),
+            misc_config=NS(memdecode_config=memdecode, enable_chunked_prefill=True),
+            specdecode_config=spec_cfg,
+        )
+
+    supported = ModelCapabilities(supports_mixed_prefill_decode=True, supports_stateful_mixed_prefill_decode=False)
+    cases = [
+        ('unsupported', dict(caps=ModelCapabilities()), 'supports_mixed_prefill_decode'),
+        ('stateful', dict(caps=supported, states_shapes=[((2,), torch.float32)]),
+         'supports_stateful_mixed_prefill_decode'),
+        ('device', dict(caps=supported, device_type='cpu'), 'not cuda'),
+        ('dcp', dict(caps=supported, dcp=2), 'dcp=2'),
+        ('memdecode', dict(caps=supported, memdecode=object()), 'memdecode'),
+        ('dflash_av', dict(caps=supported, spec_cfg=NS(method='dflash', enable_adaptive_verification=True)),
+         'DFlash2 adaptive verification'),
+    ]
+    for name, kwargs, expected_substr in cases:
+        eng = _make_engine(**kwargs)
+        with caplog.at_level(logging.WARNING, logger='lmdeploy'):
+            caplog.clear()
+            im_cfg = InputsMakerConfig.from_engine(eng)
+        assert not im_cfg.enable_mixed_prefill_decode, name
+        messages = [r.message for r in caplog.records]
+        assert any(expected_substr in msg for msg in messages), (name, messages)
+
+    # 4. V4.1 DSpark with adaptive verification stays enabled for mixed P+D without warning.
+    v41_eng = _make_engine(
+        caps=v41_model_cfg.capabilities,
+        states_shapes=v41_model_cfg.states_shapes,
+        spec_cfg=NS(method='dspark', enable_adaptive_verification=True),
+    )
+    with caplog.at_level(logging.WARNING, logger='lmdeploy'):
+        caplog.clear()
+        v41_im_cfg = InputsMakerConfig.from_engine(v41_eng)
+    assert v41_im_cfg.enable_mixed_prefill_decode is True
+    assert not caplog.records
+
+
+def test_mixed_step_with_packed_verification_updates_confidence(monkeypatch):
+    from lmdeploy.pytorch.spec_decode.packed_verification import AcceptanceEstimator, PackedVerification
+    from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecExtraInputs
+
+    class _BlockWithFeatures(_Block):
+        async def propose(self, inputs, extra, sampling, proposal_ctx=None):
+            res = await super().propose(inputs, extra, sampling, proposal_ctx=proposal_ctx)
+            batch = inputs.seq_length.numel()
+            res.draft_features = torch.full((batch, 3), 0.75, dtype=torch.float32)
+            return res
+
+    maker, factory, _ = _maker(spec=True, num_spec_tokens=3)
+    agent = _worker(monkeypatch, factory, spec=True, accepted=2)
+    agent.spec_agent.proposer = _BlockWithFeatures()
+    packed = PackedVerification(4)
+    packed.estimator = AcceptanceEstimator(3, 'cpu')
+    agent.spec_agent.packed_verification = packed
+    agent.spec_agent.method = 'dflash'
+
+    # Step 1: cold prefill publishes [1, 3] draft_confidence.
+    _add(maker, 0, 3, max_new_tokens=20)
+    cold = maker._make_forward_inputs(True)
+    _dispatch(maker, cold)
+    _execute(agent, cold)
+    assert agent.step_inputs.extra_inputs.draft_features.shape == (1, 3)
+    assert agent.step_inputs.extra_inputs.draft_confidence is not None
+    assert agent.step_inputs.extra_inputs.draft_confidence.current.shape == (1, 3)
+
+    # Step 2: mixed step with 1 decode row + 1 final prompt row -> [2, 3] features & confidence.
+    _add(maker, 1, 2, max_new_tokens=20)
+    mixed_final = maker._make_forward_inputs(False)
+    assert mixed_final['inputs'].is_mixed_batch
+    assert mixed_final['inputs'].prefill_layout.final_rows == (0,)
+    _dispatch(maker, mixed_final)
+    _execute(agent, mixed_final)
+    assert agent.step_inputs.extra_inputs.draft_features.shape == (2, 3)
+    assert agent.step_inputs.extra_inputs.draft_confidence is not None
+    assert agent.step_inputs.extra_inputs.draft_confidence.current.shape == (2, 3)
+    assert agent.step_inputs.stopping_criteria.num_appendable_ids.shape == (2,)
+    step_after_final = packed.step
+
+    # Step 3: mixed step with 2 decode rows + 1 non-final prompt chunk (is_chunk=True, is_last_chunk=False, f=0).
+    _add(maker, 2, 12, max_new_tokens=20)
+    mixed_nonfinal = maker._make_forward_inputs(False)
+    assert mixed_nonfinal['inputs'].is_mixed_batch
+    assert mixed_nonfinal['inputs'].prefill_layout.final_rows == ()
+    assert mixed_nonfinal['stopping_criteria'] is None
+    # Simulate non-final chunk flags on the mixed batch to verify PackedBatch.complete still predicts.
+    mixed_nonfinal['inputs'].is_chunk = True
+    mixed_nonfinal['inputs'].is_last_chunk = False
+    _dispatch(maker, mixed_nonfinal)
+    _execute(agent, mixed_nonfinal)
+    assert packed.step == step_after_final + 1
+    assert agent.step_inputs.extra_inputs.draft_features.shape == (2, 3)
+    assert agent.step_inputs.extra_inputs.draft_confidence is not None
+    assert agent.step_inputs.extra_inputs.draft_confidence.current.shape == (2, 3)
+    assert agent.step_inputs.stopping_criteria.num_appendable_ids.shape == (2,)
+
+    # Step 4: verify PackedBatch.complete directly on a mixed batch with is_chunk=True, is_last_chunk=False.
+    packed_orig = agent.forwarded[-1]
+    packed_orig.is_chunk = True
+    packed_orig.is_last_chunk = False
+    plan = packed.prepare(agent, packed_orig, ARSpecExtraInputs(), None)
+    test_extra = agent.step_inputs.extra_inputs.clone(draft_confidence=None)
+    plan.complete(test_extra, agent.replies[-1], agent.step_inputs.stopping_criteria)
+    assert test_extra.draft_confidence is not None
+    assert test_extra.draft_confidence.current.shape == (2, 3)

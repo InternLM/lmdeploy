@@ -241,6 +241,13 @@ def pack_mixed_model_inputs(decode: ModelInputs, prefill: ModelInputs) -> ModelI
             raise ValueError(f'Inconsistent mixed field {name}')
         return torch.cat((left, right))
 
+    # Per-request device fields use full batch coordinates. Host prompt
+    # geometry remains suffix-relative, including ragged verifier batches.
+    def prepend(value):
+        if value is None:
+            return None
+        return torch.cat((value.new_zeros((k, *value.shape[1:])), value))
+
     # Host offsets are known before H2D. Slice the device ends without
     # boolean indexing (nonzero) or a synchronous host-to-device index copy.
     projection = torch.arange(tokens, device=device)
@@ -252,6 +259,17 @@ def pack_mixed_model_inputs(decode: ModelInputs, prefill: ModelInputs) -> ModelI
         seq_length=cat('seq_length'), history_lengths=cat('history_lengths'),
         block_offsets=torch.cat((padded(decode.block_offsets), padded(prefill.block_offsets))),
         is_decoding=False, is_mixed_batch=True, num_decode_seqs=k,
+        mixed_decode_max_q=decode.max_q_seqlen, may_cross_swa_boundary=decode.may_cross_swa_boundary,
+        swa_kv_floor=prepend(prefill.swa_kv_floor), swa_write_floor=prepend(prefill.swa_write_floor),
+        swa_decoder_start=prepend(prefill.swa_decoder_start), swa_attach_pos=prepend(prefill.swa_attach_pos),
+        swa_hot_restore=prepend(prefill.swa_hot_restore),
+        swa_seed_replica=prefill.swa_seed_replica, swa_seed_pos=prepend(prefill.swa_seed_pos),
+        swa_q_lengths=prefill.swa_q_lengths, swa_start_pos=prefill.swa_start_pos,
+        swa_skip_lengths=prefill.swa_skip_lengths,
+        swa_save_offsets=(0,) * k + prefill.swa_save_offsets if prefill.swa_save_offsets else None,
+        swa_force_exact=prefill.swa_force_exact, swa_sum_uncompressed_kv=prefill.swa_sum_uncompressed_kv,
+        engram_prefix_ids=prepend(prefill.engram_prefix_ids), engram_prefix_len=prepend(prefill.engram_prefix_len),
+        engram_prefix_image_mask=prepend(prefill.engram_prefix_image_mask),
         num_ignored_history=cat('num_ignored_history'),
         max_q_seqlen=max(decode.max_q_seqlen, prefill.max_q_seqlen),
         max_kv_seqlen=max(decode.max_kv_seqlen, prefill.max_kv_seqlen),
@@ -267,7 +285,7 @@ def pack_mixed_model_inputs(decode: ModelInputs, prefill: ModelInputs) -> ModelI
 
 
 def select_prompt_rows(inputs: ModelInputs, *, decode_rows: int = 0, final: bool = True,
-                       skip_safe_tail: int = 0):
+                       skip_safe_tail: int = 0, context_window: int = 0):
     """Return a dense request view and its packed token slices without a GPU
     length read.
 
@@ -282,7 +300,8 @@ def select_prompt_rows(inputs: ModelInputs, *, decode_rows: int = 0, final: bool
         skip = not final and skip_safe_tail > 0 and layout.remaining[j] >= skip_safe_tail
         if not skip and (j in layout.final_rows) == final:
             rows.append(decode_rows + j)
-            spans.append(slice(start, start + size))
+            length = min(context_window, size) if context_window else size
+            spans.append(slice(start + size - length, start + size))
         start += size
     if not rows:
         return None, ()
@@ -295,7 +314,7 @@ def select_prompt_rows(inputs: ModelInputs, *, decode_rows: int = 0, final: bool
         return torch.cat([tensor[s] for s in row_slices])
 
     view = ModelInputs(
-        input_ids=(inputs.input_ids if len(rows) == inputs.seq_length.numel()
+        input_ids=(inputs.input_ids if not context_window and len(rows) == inputs.seq_length.numel()
                    else torch.cat([inputs.input_ids[:, span] for span in spans], dim=1)),
         seq_length=select(inputs.seq_length), history_lengths=select(inputs.history_lengths),
         block_offsets=select(inputs.block_offsets), is_decoding=False,
@@ -304,4 +323,11 @@ def select_prompt_rows(inputs: ModelInputs, *, decode_rows: int = 0, final: bool
         sum_kv_seqlen=inputs.sum_kv_seqlen, local_adapter_ids=select(inputs.local_adapter_ids),
         state_offsets=select(inputs.state_offsets), dp_meta=inputs.dp_meta,
         model_metas=[inputs.model_metas[i] for i in rows] if inputs.model_metas is not None else None)
+    if context_window:
+        # Advance the history rather than relabelling a tail as the first
+        # tokens of a prompt. Decode q is already bounded by verify width.
+        trimmed = (view.seq_length - context_window).clamp_min(0)
+        view.history_lengths = view.history_lengths + trimmed
+        view.seq_length = view.seq_length - trimmed
+        view.max_q_seqlen = min(view.max_q_seqlen, context_window)
     return view, spans

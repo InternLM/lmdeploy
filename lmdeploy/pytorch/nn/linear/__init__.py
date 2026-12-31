@@ -33,6 +33,15 @@ def _is_static_per_tensor_fp8(quant_config):
         and quant_config.weight_block_size is None
     )
 
+
+def _get_fp8_block_size(quant_config) -> int:
+    weight_block_size = getattr(quant_config, 'weight_block_size', None)
+    if not weight_block_size:
+        return 128
+    if len(weight_block_size) != 2 or weight_block_size[0] != weight_block_size[1]:
+        raise ValueError(f'Unsupported weight_block_size: {weight_block_size}; expected square [b, b].')
+    return int(weight_block_size[0])
+
 def build_linear(
     in_features: int,
     out_features: int,
@@ -138,6 +147,7 @@ def build_linear(
             all_reduce=all_reduce,
             dp_gather=dp_gather,
             layer_type=layer_type,
+            block_size=_get_fp8_block_size(quant_config),
         )
     else:
         raise RuntimeError(f'Unsupported quant method: {quant_method}')
@@ -306,6 +316,7 @@ def build_merged_colwise_linear(
             out_names=out_names,
             dp_gather=dp_gather,
             layer_type=layer_type,
+            block_size=_get_fp8_block_size(quant_config),
         )
     else:
         raise RuntimeError(f'Unsupported quant method: {quant_method}')
@@ -397,7 +408,8 @@ def build_qkv_proj(in_features: int,
                                   device=device,
                                   is_tp=is_tp,
                                   dp_gather=False,
-                                  num_replicate_kv_heads=num_replicate_kv_heads)
+                                  num_replicate_kv_heads=num_replicate_kv_heads,
+                                  block_size=_get_fp8_block_size(quant_config))
     else:
         raise RuntimeError(f'Unsupported quant method: {quant_method}')
 

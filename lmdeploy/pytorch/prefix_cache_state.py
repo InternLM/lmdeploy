@@ -216,6 +216,17 @@ class PrefixCacheState:
 
     # Trie cursor for the deepest prefix node reached by this sequence.
     trie_cursor: Any = field(default=None, repr=False)
+    hot_swa_restore: tuple[int, int, Any] | None = field(default=None, repr=False)
+    swa_kv_floor: int = 0
+    swa_write_floor: int = 0
+    swa_decoder_start: int = 0
+    swa_replica_step: int = 0
+    swa_committed_step: int = 0
+    swa_inflight_tokens: int = 0
+    swa_prefill_inflight: int = 0
+    swa_prefill_entry_pos: int = -1
+    swa_prefill_live_ring: bool = False
+    swa_prefill_attach_step: int = 0
 
     # SSM checkpoint state grouped by its distinct lifecycle phase.
     restore: StateCheckpointRestore = field(default_factory=StateCheckpointRestore)
@@ -256,10 +267,33 @@ class PrefixCacheState:
         self._decode_checkpoint_node = node
         self._decode_checkpoint_generation = node.state_checkpoint.generation if node is not None else None
 
-    def reset_decode_turn(self):
+    def reset_swa_prefill(self):
+        self.swa_prefill_entry_pos = -1
+        self.swa_prefill_inflight = 0
+        self.swa_prefill_live_ring = False
+        self.swa_prefill_attach_step = 0
+
+    def release_interrupted_swa(self, seq) -> bool:
+        """Never drop a write mask while retaining shared pages ahead of the
+        compute cursor."""
+        if not self.swa_prefill_inflight and self.swa_write_floor <= seq.num_history_ids:
+            return False
+        seq.state.release_paging_resources()
+        return True
+
+    def reset_decode_turn(self, seq):
         """Outstanding Store operations retain their own pins and leases."""
+        from lmdeploy.pytorch.consts import V41_SWA_ALIGNMENT
+        self.release_interrupted_swa(seq)
+        self.reset_swa_prefill()
         self.decode_checkpoint_node = None
         self.decode_kv_start_block = 0
         self.restored_store_prefix = StorePrefix()
         self.last_decode_save_step = -1
         self.decode_store_save_pending = False
+        self.swa_kv_floor = self.swa_write_floor = 0
+        # Preserve decoder read floor until a full 128-token decoder window has been built.
+        if self.swa_decoder_start <= 0 or seq.num_history_ids >= self.swa_decoder_start + V41_SWA_ALIGNMENT:
+            self.swa_decoder_start = 0
+        self.swa_replica_step = self.swa_committed_step = 0
+        self.swa_inflight_tokens = 0

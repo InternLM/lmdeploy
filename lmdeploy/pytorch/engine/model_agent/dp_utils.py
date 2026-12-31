@@ -98,7 +98,7 @@ class DPForwardMeta:
             'block_query_ready': int(self.block_query_ready),
         }
         return [
-            raw_values[name]
+            int(raw_values[name])
             for name in self.field_names(
                 is_spec_enabled=is_spec_enabled,
                 is_microbatch_enabled=is_microbatch_enabled,

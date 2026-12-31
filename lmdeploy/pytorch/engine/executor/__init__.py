@@ -148,10 +148,18 @@ def build_executor(
     capabilities = getattr(model_config, 'capabilities', None)
     if capabilities is not None:
         for config in (cache_config, misc_config):
-            config.resolve_mixed(capabilities, cache_config.mixed_explicit)
+            config.resolve_mixed(capabilities, cache_config.mixed_explicit, warn=(config is cache_config))
+        dflash_av = (specdecode_config is not None
+                     and getattr(specdecode_config, 'method', None) == 'dflash'
+                     and getattr(specdecode_config, 'enable_adaptive_verification', False))
+        if dflash_av and cache_config.enable_mixed_prefill_decode:
+            cache_config.enable_mixed_prefill_decode = False
+            misc_config.enable_mixed_prefill_decode = False
+        if getattr(cache_config, 'swa_alignment', 0) > 0 and not getattr(cache_config, 'bounded_swa', False):
+            cache_config.mixed_prefill_min_final_chunk_tokens = 0
         if specdecode_config is not None and specdecode_config.cache_config is not None:
             specdecode_config.cache_config.mixed_prefill_min_final_chunk_tokens = (
-                capabilities.mixed_prefill_min_final_chunk_tokens)
+                cache_config.mixed_prefill_min_final_chunk_tokens)
     hf_config = getattr(model_config, 'hf_config', None)
     # Validate resolved model dtypes before reinterpreting the user KV policy.
     for cfg in (model_config, getattr(specdecode_config, 'model_config', None)):

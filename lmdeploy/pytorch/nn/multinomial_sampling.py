@@ -2,9 +2,10 @@
 import torch
 
 from ..backends import get_backend
-from ..backends.multinomial_sampling import MultinomialSamplingBuildSpec
+from ..backends.multinomial_sampling import MultinomialSamplingBuildSpec, MultinomialSamplingImpl
 
 _MULTINOMIAL_SAMPLING_SPEC = MultinomialSamplingBuildSpec()
+_MULTINOMIAL_SAMPLING_IMPL_CACHE: dict[type, MultinomialSamplingImpl] = {}
 
 
 def multinomial_sampling(scores: torch.Tensor,
@@ -12,4 +13,9 @@ def multinomial_sampling(scores: torch.Tensor,
                          offsets: torch.LongTensor,
                          indices: torch.Tensor = None):
     """Multinomial sampling op."""
-    return get_backend().build_op(_MULTINOMIAL_SAMPLING_SPEC).forward(scores, seeds, offsets, indices)
+    backend = get_backend()
+    impl = _MULTINOMIAL_SAMPLING_IMPL_CACHE.get(backend)
+    if impl is None:
+        impl = backend.build_op(_MULTINOMIAL_SAMPLING_SPEC)
+        _MULTINOMIAL_SAMPLING_IMPL_CACHE[backend] = impl
+    return impl.forward(scores, seeds, offsets, indices)

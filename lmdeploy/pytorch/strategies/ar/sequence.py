@@ -1,4 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import itertools
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -55,7 +56,7 @@ class SchedulerSequenceDefault(SchedulerSequence):
             self.remote_prefill_cached_tokens = None
             self.prefix_cache.suppress_match_stats = False
             self.prefix_cache.match_start_step = -1
-            self.prefix_cache.reset_decode_turn()
+            self.prefix_cache.reset_decode_turn(self)
             self.input_start_pos = self.num_all_ids
             self.input_end_pos = self.input_start_pos + num_valid
             self.arrive_time = time.perf_counter()
@@ -125,23 +126,17 @@ class ARSequenceStrategy(SequenceStrategy):
                        delta: 'ModelInputsDelta') -> None:
         """Update running sequences."""
         next_token_ids = batched_outputs.next_token_ids
-        stopped = batched_outputs.stopped
-        stopped = stopped.tolist()
+        stopped = batched_outputs.stopped.numpy()
         model_metas = batched_outputs.model_metas
         if model_metas is None:
-            model_metas = [None] * len(running)
-
+            model_metas = itertools.repeat(None)
         next_token_ids = next_token_ids.numpy()
-        if model_inputs is None:
-            num_tokens = delta.seq_length.tolist()
-            is_decoding = delta.is_decoding
-        else:
-            num_tokens = model_inputs.seq_length.tolist()
-            is_decoding = model_inputs.is_decoding
-        all_routed_experts = [None] * len(num_tokens)
+        inputs = delta if model_inputs is None else model_inputs
+        is_decoding = inputs.is_decoding
+        all_routed_experts = itertools.repeat(None)
         if batched_outputs.all_routed_experts is not None:
-            all_routed_experts = batched_outputs.all_routed_experts.split(num_tokens, dim=0)
-            all_routed_experts = [experts.numpy() for experts in all_routed_experts]
+            chunks = batched_outputs.all_routed_experts.split(inputs.seq_length.tolist(), dim=0)
+            all_routed_experts = (experts.numpy() for experts in chunks)
         update_mode = UpdateTokenMode.DECODE if is_decoding else UpdateTokenMode.PREFILL
         for token, msg, stop, model_meta, routed_experts in zip(next_token_ids, running, stopped, model_metas,
                                                                 all_routed_experts):

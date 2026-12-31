@@ -91,14 +91,19 @@ class SchedulerSequenceARSpec(SchedulerSequenceDefault):
             self.history_cache.append(draft_token_ids)
 
     def _update_token_ids_decode(self, token_ids: np.ndarray, draft_token_ids: np.ndarray,
-                                 stop_pos: int = -1, routed_experts: np.ndarray = None):
+                                 stop_pos: int = -1, routed_experts: np.ndarray = None,
+                                 valid_prefix_length: int | None = None):
         """Update token ids for decode."""
-        # back to last valid position
         self.history_cache.resize(self.num_valid_ids)
-
-        valid_ids = token_ids[token_ids > -1]
-        if stop_pos > -1:
-            valid_ids = valid_ids[:stop_pos+1]
+        if stop_pos >= 0:
+            token_ids = token_ids[:stop_pos + 1]
+        if valid_prefix_length is not None:
+            valid_ids = token_ids[:valid_prefix_length]
+        else:
+            valid = token_ids >= 0
+            valid_ids = token_ids[valid]
+            if routed_experts is not None:
+                routed_experts = routed_experts[:len(valid)][valid]
 
         num_valid = len(valid_ids)
         self.num_new_tokens += num_valid
@@ -127,6 +132,7 @@ class SchedulerSequenceARSpec(SchedulerSequenceDefault):
                          mode: UpdateTokenMode = UpdateTokenMode.INPUTS,
                          routed_experts: np.ndarray = None,
                          stop_pos: int = -1,
+                         valid_prefix_length: int | None = None,
                          **kwargs):
         """Update token ids, old token ids will be added to history."""
         # update history image nums
@@ -147,7 +153,7 @@ class SchedulerSequenceARSpec(SchedulerSequenceDefault):
             self.remote_prefill_cached_tokens = None
             self.prefix_cache.suppress_match_stats = False
             self.prefix_cache.match_start_step = -1
-            self.prefix_cache.reset_decode_turn()
+            self.prefix_cache.reset_decode_turn(self)
             self._update_token_ids_inputs(token_ids)
             if self._recompute_compact_on_resume:
                 self.state.release_paging_resources()
@@ -156,8 +162,8 @@ class SchedulerSequenceARSpec(SchedulerSequenceDefault):
             self._update_token_ids_prefill(token_ids, draft_token_ids,
                                            stop_pos=stop_pos, routed_experts=routed_experts)
         else:
-            self._update_token_ids_decode(token_ids, draft_token_ids,
-                                          stop_pos=stop_pos, routed_experts=routed_experts)
+            self._update_token_ids_decode(token_ids, draft_token_ids, stop_pos=stop_pos,
+                                          routed_experts=routed_experts, valid_prefix_length=valid_prefix_length)
         if model_meta is not None:
             self.model_meta = model_meta
 
@@ -222,50 +228,58 @@ class ARSpecSequenceStrategy(ARSequenceStrategy):
         """Update running sequences."""
         next_token_ids = batched_outputs.next_token_ids
         extra_outputs = batched_outputs.extra_outputs
-        stopped = batched_outputs.stopped
-        stopped = stopped.tolist()
+        stopped = batched_outputs.stopped.numpy()
         model_metas = batched_outputs.model_metas
-        if model_metas is None:
-            model_metas = [None] * len(running)
-        stop_pos = batched_outputs.stop_pos
-
-        if model_inputs is None:
-            is_decoding = delta.is_decoding
-            num_tokens = delta.seq_length.tolist()
-        else:
-            is_decoding = model_inputs.is_decoding
-            num_tokens = model_inputs.seq_length.tolist()
-
-        all_routed_experts = [None] * len(num_tokens)
-        if batched_outputs.all_routed_experts is not None:
-            all_routed_experts = batched_outputs.all_routed_experts.split(num_tokens, dim=0)
-            all_routed_experts = [experts.numpy() for experts in all_routed_experts]
+        stop_pos = batched_outputs.stop_pos.numpy()
+        inputs = delta if model_inputs is None else model_inputs
+        is_decoding = inputs.is_decoding
+        all_routed_experts = batched_outputs.all_routed_experts
+        if all_routed_experts is not None:
+            if is_decoding and next_token_ids.ndim == 2 and all_routed_experts.size(0) == next_token_ids.numel():
+                # AV restored the target rows before export. The input lengths
+                # still describe the packed verifier, not this result.
+                all_routed_experts = all_routed_experts.split(next_token_ids.size(1), dim=0)
+            else:
+                all_routed_experts = all_routed_experts.split(inputs.seq_length.tolist(), dim=0)
 
         compact = batched_outputs.ssm_state_access_id is not None
+        spec_state_committed = bool(getattr(batched_outputs, 'spec_state_committed', False))
         batch_size = len(running)
         next_token_ids = next_token_ids.view(batch_size, -1).numpy()
+        prefix_lengths = None
+        if is_decoding:
+            # Verify the suffix-padding contract once per batch. A non-prefix
+            # row falls back to the original filter for all rows.
+            valid = next_token_ids >= 0
+            counts = np.count_nonzero(valid, axis=1)
+            if not (valid[:, 1:] & ~valid[:, :-1]).any():
+                prefix_lengths = counts
         if extra_outputs is None or extra_outputs.draft_token_ids is None:
-            draft_token_ids = [None] * batch_size
+            draft_token_ids = None
         else:
             draft_token_ids = extra_outputs.draft_token_ids.numpy()
-        stop_pos = stop_pos.tolist()
         update_mode = UpdateTokenMode.DECODE if is_decoding else UpdateTokenMode.PREFILL
 
         for idx, token in enumerate(next_token_ids):
-            routed_experts = all_routed_experts[idx]
             msg = running[idx]
             stop = stopped[idx]
-            model_meta = model_metas[idx]
             if msg.status != MessageStatus.RUNNING:
                 continue
+            routed_experts = all_routed_experts[idx].numpy() if all_routed_experts is not None else None
+            model_meta = model_metas[idx] if model_metas is not None else None
             if (not is_decoding and getattr(model_inputs, 'prefill_layout', None) is not None
                     and msg.sampling_param.max_new_tokens == 0):
                 msg.update_token_ids(np.empty(0, dtype=np.int64), model_meta=model_meta,
                                      mode=UpdateTokenMode.PREFILL, stop_pos=0, routed_experts=routed_experts)
                 msg.finish()
                 continue
-            cur_draft_tokens = draft_token_ids[idx]
-            if compact and is_decoding and 0 <= stop_pos[idx] < np.count_nonzero(token >= 0) - 1:
+            cur_draft_tokens = draft_token_ids[idx] if draft_token_ids is not None else None
+            pos = int(stop_pos[idx])
+            if (
+                (compact or (spec_state_committed and getattr(msg, 'logical_state', -1) >= 0))
+                and is_decoding
+                and 0 <= pos < counts[idx] - 1
+            ):
                 # The worker cursor advanced beyond the history retained by the host.
                 # Defer eviction until resume so this response and in-flight owners stay intact.
                 msg._recompute_compact_on_resume = True
@@ -275,6 +289,7 @@ class ARSpecSequenceStrategy(ARSequenceStrategy):
                                  model_meta=model_meta,
                                  mode=update_mode,
                                  routed_experts=routed_experts,
-                                 stop_pos=stop_pos[idx])
+                                 valid_prefix_length=None if prefix_lengths is None else int(prefix_lengths[idx]),
+                                 stop_pos=pos)
             if stop:
                 msg.finish()

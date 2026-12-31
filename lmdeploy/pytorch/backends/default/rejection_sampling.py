@@ -69,6 +69,8 @@ class DefaultRejectionSamplingImpl(RejectionSamplingImpl):
     ):
         return torch_greedy_rejection_sample(target_token_ids, draft_token_ids)
 
+    supports_target_row_map = True
+
     def forward(
         self,
         target_logits: torch.Tensor,
@@ -79,21 +81,34 @@ class DefaultRejectionSamplingImpl(RejectionSamplingImpl):
         random_seeds: torch.Tensor,
         random_offsets: torch.Tensor,
         draft_probs: torch.Tensor | None = None,
+        target_probs_precomputed: torch.Tensor | None = None,
+        target_row_map: torch.Tensor | None = None,
+        greedy_target_token_ids: torch.LongTensor | None = None,
     ):
         target_token_ids = None
         greedy_accepted = None
         if is_greedy is not None:
-            target_token_ids = target_logits.argmax(dim=-1)
+            if greedy_target_token_ids is not None:
+                target_token_ids = greedy_target_token_ids
+            else:
+                target_token_ids = target_logits.argmax(dim=-1)
+                if target_row_map is not None:
+                    target_token_ids = target_token_ids[target_row_map]
             greedy_accepted = draft_token_ids == target_token_ids
 
         batch_size, num_spec_tokens = draft_token_ids.shape
         vocab_size = target_logits.shape[-1]
-        target_probs = target_logits.softmax(dim=-1, dtype=torch.float32)
+        target_probs = target_probs_precomputed
+        if target_probs is None:
+            target_probs = target_logits.softmax(dim=-1, dtype=torch.float32)
         positions = random_offsets[:, None] + torch.arange(num_spec_tokens, device=target_logits.device)
         uniform_probs = rejection_uniform(random_seeds[:, None], positions, torch.zeros_like(positions), 1)
 
         draft_indices = draft_token_ids.unsqueeze(-1)
-        target_draft_probs = target_probs.gather(-1, draft_indices).squeeze(-1)
+        if target_row_map is None:
+            target_draft_probs = target_probs.gather(-1, draft_indices).squeeze(-1)
+        else:
+            target_draft_probs = target_probs[target_row_map, draft_token_ids]
         if draft_probs is None:
             random_accepted = target_draft_probs >= uniform_probs
         else:
@@ -106,11 +121,13 @@ class DefaultRejectionSamplingImpl(RejectionSamplingImpl):
         # Only the first rejection can contribute a recovered token.
         rejected_pos = (~random_accepted).int().argmax(dim=-1)
         rows = torch.arange(batch_size, device=target_logits.device)
-        recovered_probs = target_probs[rows, rejected_pos]
+        target = (target_probs[rows, rejected_pos] if target_row_map is None
+                  else target_probs[target_row_map[rows, rejected_pos]])
         if draft_probs is None:
-            recovered_probs.scatter_(1, draft_token_ids[rows, rejected_pos, None], 0.0)
+            residual = target.scatter(1, draft_token_ids[rows, rejected_pos, None], 0.0)
         else:
-            recovered_probs = (recovered_probs - draft_probs[rows, rejected_pos]).clamp_min_(0)
+            residual = (target - draft_probs[rows, rejected_pos]).clamp_min_(0)
+        recovered_probs = torch.where(residual.amax(dim=1, keepdim=True) > 0, residual, target)
         uniform = rejection_uniform(random_seeds[:, None], (random_offsets + rejected_pos)[:, None],
                                     torch.arange(vocab_size, device=target_logits.device), 2, dtype=torch.float32)
         recovered_scores = recovered_probs * (-torch.log1p(-uniform)).reciprocal()

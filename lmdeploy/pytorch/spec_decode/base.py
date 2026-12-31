@@ -34,6 +34,8 @@ def _build_draft_dist_ctx(dist_ctx: DistContext, specdecode_config: SpecDecodeCo
 class BaseSpecModelAgent:
     """Speculative model agent."""
 
+    packed_verification = None
+
     def __init__(
         self,
         specdecode_config: SpecDecodeConfig,
@@ -55,6 +57,8 @@ class BaseSpecModelAgent:
         self.device = device
         self.cache_engine = None
         self.block_cache_plan = None
+        self.state_cache_engine = None
+        self.adaptive_verification = None
         self.inputs_strategy = inputs_strategy
         self.agent_strategy = agent_strategy
         self.misc_config = misc_config
@@ -67,18 +71,45 @@ class BaseSpecModelAgent:
         return self._enabled
 
     def get_planned_draft_num_tokens(self, inputs: ModelInputs) -> int:
-        """Count physical first-stage tokens before the world metadata
-        exchange."""
-        from .proposers.base import ProposalMethod
-        if self.get_proposal_method() != ProposalMethod.DIFFUSION:
+        """Plan DP draft load before the target forward, using only host
+        metadata."""
+        count = getattr(inputs, 'num_draft_seqs', None)
+        if (count is None and hasattr(inputs, 'draft_batch_size') and hasattr(self, 'num_spec_tokens')
+                and (not inputs.is_mixed_batch or inputs.prefill_layout is not None)):
+            from .proposers.base import ProposalMethod
+            if self.get_proposal_method() != ProposalMethod.DIFFUSION:
+                return inputs.input_ids.numel()
+            width = getattr(getattr(self, 'proposer', None), 'draft_query_len', None)
+            if width is None:
+                # Proposer-less TP followers use the same method-specific geometry as the owner.
+                config = getattr(self, 'specdecode_config', None)
+                policy = getattr(config, self.method, config)
+                width = getattr(policy, 'draft_query_len', None) or self.num_spec_tokens + 1
+            return max(1, inputs.draft_batch_size()) * width
+        # Legacy schedulers may supply an explicit count or a CPU emission mask.
+        if getattr(self, 'method', None) != 'dspark':
             return inputs.input_ids.numel()
-        width = getattr(self.proposer, 'draft_query_len', None)
-        if width is None:
-            # Proposer-less TP followers use the same method-specific geometry as the owner.
-            config = getattr(self, 'specdecode_config', None)
-            policy = getattr(config, self.method, config)
-            width = getattr(policy, 'draft_query_len', None) or self.num_spec_tokens + 1
-        return max(1, inputs.draft_batch_size()) * width
+        if count is None and not getattr(inputs, 'is_mixed_batch', False):
+            return inputs.input_ids.numel()
+
+        def host_count(value):
+            if isinstance(value, torch.Tensor) and value.device.type != 'cpu':
+                raise ValueError('Mixed draft counts must be computed by the host scheduler.')
+            return int(value)
+
+        if count is None:
+            decode = host_count(inputs.num_decode_seqs)
+            final = getattr(inputs, 'num_final_prefill_seqs', None)
+            if final is None:
+                mask = getattr(inputs, 'seq_emits_token_mask', None)
+                if mask is None:
+                    mask = getattr(inputs, 'prefill_is_last_chunk', None)
+                if mask is None or (isinstance(mask, torch.Tensor) and mask.device.type != 'cpu'):
+                    raise ValueError('Mixed draft planning requires a host draft count or host emission mask.')
+                final = sum(bool(flag) for flag in mask[decode:])
+            count = decode + host_count(final)
+        # Even a rank with zero emitting sequences participates in draft EP.
+        return max(1, host_count(count)) * self.specdecode_config.dspark.draft_query_len
 
     def get_proposal_method(self):
         """Return the proposal protocol, including on proposer-less followers.
@@ -94,6 +125,31 @@ class BaseSpecModelAgent:
             raise ValueError(f'{self.method} not found in {SPEC_PROPOSERS.module_dict.keys()}')
         return proposer_cls.proposal_method
 
+    @property
+    def shares_target_weights(self) -> bool:
+        config = getattr(self, 'specdecode_config', None)
+        return getattr(getattr(config, 'dspark', None), 'bundled_draft', False) is True
+
+    def allows_frozen_weight_skip(self) -> bool:
+        from ..envs import is_v41_mtp_frozen
+        return self.shares_target_weights and is_v41_mtp_frozen()
+
+    def on_level2_sleep_prepare(self) -> bool:
+        """Return whether to park a detached draft on CPU."""
+        return False
+
+    def on_level2_wakeup_restore(self, target_model: torch.nn.Module) -> None:
+        """Restore any draft parked by on_level2_sleep_prepare."""
+
+    def on_cache_wakeup(self) -> None:
+        """Recreate draft-local scratch after weight restoration."""
+
+    def release_shared_weights(self) -> None:
+        """Drop references to any target-owned modules."""
+
+    def sync_shared_target_weights(self, target_model: torch.nn.Module) -> None:
+        """Optional rebinding hook for a rank with a target-sharing draft."""
+
     def split_updated_weights(self, weights: list[tuple[str, torch.Tensor]]):
         """Route HF-named update tensors before model-specific renaming."""
         if not self.is_enabled():
@@ -101,7 +157,9 @@ class BaseSpecModelAgent:
 
         method = self.method
         draft_names = ()
-        if method == 'qwen3_5_mtp':
+        bundled_dspark = (method == 'dspark' and self.specdecode_config.dspark is not None
+                          and self.specdecode_config.dspark.bundled_draft)
+        if method == 'qwen3_5_mtp' or bundled_dspark:
             draft_prefixes = ('mtp.', )
         elif method == 'deepseek_mtp':
             # DeepSeek/GLM store physical MTP layers after the main stack, not
@@ -177,7 +235,7 @@ class BaseSpecModelAgent:
         """Sample target logits and run rejection sampling."""
         pass
 
-    def warmup(self, max_batches: int, target_model_config: ModelConfig):
+    def warmup(self, max_batches: int, target_model_config: ModelConfig, plan=None):
         """warmup."""
         pass
 

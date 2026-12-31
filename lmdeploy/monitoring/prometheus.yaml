@@ -5,6 +5,8 @@ global:
 
 scrape_configs:
   - job_name: lmdeploy
+    scrape_protocols: [PrometheusText0.0.4]
     static_configs:
       - targets:
           - '127.0.0.1:23333'
+        labels: {pd_group: local, pd_role: hybrid, pd_instance: dp0}

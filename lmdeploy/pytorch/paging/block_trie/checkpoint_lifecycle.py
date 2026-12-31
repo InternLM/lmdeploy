@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import heapq
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -464,7 +464,7 @@ class StateCheckpointLifecycle:
             return checkpoint.store_prefix
         return StorePrefix()
 
-    def share_decode_snapshot(self, seq: SchedulerSequence, step: int):
+    def share_decode_snapshot(self, seq: SchedulerSequence, step: int, *, finishing_ids: Collection[int] = ()):
         """Point at an exact, disposable decode pair.
 
         Never adopt a prefill entry.
@@ -477,11 +477,16 @@ class StateCheckpointLifecycle:
         if self._index.verify_candidate(seq, node, key).status != StateCheckpointVerifyStatus.HIT:
             return
         prefix = seq.prefix_cache
-        if step > prefix.last_decode_save_step and self._release_replaceable_decode_checkpoint(seq, step):
+        if step > prefix.last_decode_save_step and self._release_replaceable_decode_checkpoint(
+                seq, step, finishing_ids=finishing_ids):
             prefix.decode_checkpoint_node = node
             prefix.last_decode_save_step = step
 
-    def _release_replaceable_decode_checkpoint(self, seq: SchedulerSequence, new_step: int):
+    def _release_replaceable_decode_checkpoint(self,
+                                               seq: SchedulerSequence,
+                                               new_step: int,
+                                               *,
+                                               finishing_ids: Collection[int] = ()):
         """Release the previous decode checkpoint when replacement is safe."""
         prefix_cache = seq.prefix_cache
         old_node = prefix_cache.decode_checkpoint_node
@@ -496,6 +501,11 @@ class StateCheckpointLifecycle:
 
         if old_checkpoint.pin_count > 0:
             return False
+        if self._pending_decode(old_node, finishing_ids=finishing_ids) and old_checkpoint.decode_producer() is not seq:
+            # Advancing a borrower only drops its own handle. The producer
+            # can still save the pair unless normal eviction reclaims it.
+            prefix_cache.decode_checkpoint_node = None
+            return True
         logger.debug('Release previous decode SSM prefix-cache checkpoint: session_id=%s seq_id=%s '
                      'old_step=%s old_state_idx=%s new_step=%s', seq.session_id, seq.seq_id, old_checkpoint.step,
                      old_checkpoint.slot, new_step)
@@ -504,13 +514,16 @@ class StateCheckpointLifecycle:
         return True
 
     @staticmethod
-    def _pending_decode(node: Node):
+    def _pending_decode(node: Node, *, finishing_ids: Collection[int] = ()):
         checkpoint = node.state_checkpoint
         if checkpoint.deferred_start_block is None or checkpoint.decode_producer is None:
             return False
         seq = checkpoint.decode_producer()
-        return (seq is not None and seq.status in (MessageStatus.RUNNING, MessageStatus.READY)
-                and seq.prefix_cache.decode_checkpoint_node is node and seq.seq_id in seq.session.sequences)
+        # Only borrower replacement sees the current forward's final saves.
+        # Eviction retains its usual priority for stopped requests.
+        return (seq is not None and seq.prefix_cache.decode_checkpoint_node is node
+                and seq.seq_id in seq.session.sequences
+                and (seq.status in (MessageStatus.RUNNING, MessageStatus.READY) or seq.seq_id in finishing_ids))
 
     def _evict_checkpoints(self, nodes: Iterable[Node], limit: int):
         if not self._state_checkpoints_enabled or limit <= 0:

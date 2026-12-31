@@ -166,7 +166,7 @@ class _PrefillReorderer:
         end = seq.num_history_ids + seq.num_token_ids
         remaining = end - first_chunk_end
         ordinary_chunks = 1 + (remaining + chunk_limit - 1) // chunk_limit
-        if seq._seq_meta.compact_prefill_checkpoint_stride:
+        if seq._seq_meta.compact_prefill_checkpoint_stride or seq._seq_meta.internal_prefill_checkpoint_stride:
             return ordinary_chunks
         if seq._seq_meta.prefill_save_last_only:
             save_step = get_last_prefill_save_step(seq)
@@ -337,6 +337,7 @@ class _TentativePrefixMatch:
         'is_ssm',
         '_preserve_existing_state',
         '_stats_snapshot',
+        '_swa_snapshot',
         '_state_snapshot',
         '_phase',
     )
@@ -354,6 +355,7 @@ class _TentativePrefixMatch:
         self.is_ssm = is_ssm
         self._preserve_existing_state = preserve_existing_state
         self._stats_snapshot = None
+        self._swa_snapshot = None
         self._state_snapshot: _PrefixMatchStateSnapshot | None = None
         self._phase = _PrefixMatchPhase.IDLE
 
@@ -371,6 +373,12 @@ class _TentativePrefixMatch:
         if self._phase is not _PrefixMatchPhase.IDLE or not self.block_trie.enabled:
             return
         self._stats_snapshot = self.block_trie.stats.snapshot()
+        hot = getattr(self.block_trie, 'hot_swa', None)
+        if hot is not None:
+            index = hot.index
+            pc = self.seq.prefix_cache
+            self._swa_snapshot = (pc.swa_kv_floor, pc.swa_write_floor, pc.swa_decoder_start,
+                                  index.hot_swa_hits, index.hot_swa_misses, index.encoder_bounded_replays)
         if self._preserve_existing_state:
             self._state_snapshot = _PrefixMatchStateSnapshot.capture(self.seq)
         self._phase = _PrefixMatchPhase.TRACKING
@@ -406,6 +414,13 @@ class _TentativePrefixMatch:
         logger.debug('Rollback tentative prefix-cache match: session_id=%s seq_id=%s reason=%s '
                      'num_history_ids=%s restore_state=%s', seq.session_id, seq.seq_id, reason, seq.num_history_ids,
                      seq.prefix_cache.restore.slot)
+        hot = getattr(self.block_trie, 'hot_swa', None)
+        if hot is not None:
+            hot.release_restore(seq)
+            index = hot.index
+            pc = seq.prefix_cache
+            (pc.swa_kv_floor, pc.swa_write_floor, pc.swa_decoder_start, index.hot_swa_hits,
+             index.hot_swa_misses, index.encoder_bounded_replays) = self._swa_snapshot
         self.block_trie.stats.restore(self._stats_snapshot)
         snapshot = self._state_snapshot
         if snapshot is None:
@@ -501,6 +516,18 @@ class _PrefillAdmissionAttempt:
 
     def run(self):
         """Apply policy, acquire resources, and commit one admission."""
+        cache = self.prefill_scheduler.cache_config
+        if getattr(cache, 'swa_alignment', 0) and not self._load_ready:
+            from .block_trie.hot_swa import requires_exact
+            pc = self.seq.prefix_cache
+            if pc.release_interrupted_swa(self.seq):
+                self.load_coordinator.release_tracking(self.seq)
+            elif (cache.bounded_swa and self.seq.num_history_ids
+                  and requires_exact(self.seq, cache.swa_allow_approx_in_exact)):
+                self.seq.state.release_paging_resources()
+            elif cache.bounded_swa and self.seq.num_history_ids and self.seq.logical_state >= 0:
+                # Private partial pages can bypass trie.match on a live turn.
+                pc.match_start_step = self.seq.num_history_ids
         if self.seq.replayssm_recompute_pending:
             # Accepted MTP inputs may extend beyond the retained stopped history,
             # including a folded checkpoint. Drop the entire private cache tuple.
@@ -541,6 +568,10 @@ class _PrefillAdmissionAttempt:
         return _PrefillAdmissionResult.load_started()
 
     def _admit_resources(self):
+        if self._load_ready and self.prefill_scheduler.cache_config.bounded_swa:
+            # This is a published load, even without local APC. Keep its
+            # blocks and any Hot SWA pin intact while waiting for a runtime slot.
+            return self._admit_matched_resources()
         if self.prefill_scheduler.block_trie.enabled:
             return self._admit_prefix_cache_resources()
         media_result = self._defer_missing_pd_media()
@@ -582,7 +613,8 @@ class _PrefillAdmissionAttempt:
         """Pin matched state, evict for KV, and reserve runtime state."""
         prefill = self.prefill_scheduler
         seq = self.seq
-        had_ssm_restore = prefill.is_ssm and seq.prefix_cache.restore.is_selected
+        had_ssm_restore = prefill.is_ssm and (seq.prefix_cache.restore.is_selected
+                                              or getattr(seq.prefix_cache, 'hot_swa_restore', None) is not None)
         if not self._prefix_match.pin_restore():
             gate_rejection = self._rollback_match_after_resource_failure(
                 'failed to pin SSM restore checkpoint')
@@ -598,6 +630,9 @@ class _PrefillAdmissionAttempt:
         """Evict for KV, retrying once without a pinned SSM restore."""
         if self._prepare_and_make_capacity():
             return None
+
+        if self._load_ready and self.prefill_scheduler.cache_config.bounded_swa:
+            return _PrefillAdmissionResult.stop()
 
         reason = 'eviction failed'
         if had_ssm_restore:
@@ -620,6 +655,10 @@ class _PrefillAdmissionAttempt:
         if (not prefill.is_ssm or prefill.state_manager.is_allocated(seq)
                 or state_checkpoints.make_runtime_state_available()):
             return None
+
+        if self._load_ready and prefill.cache_config.bounded_swa:
+            seq.kv_token_limit = None
+            return _PrefillAdmissionResult.stop()
 
         gate_rejection = self._rollback_match_after_resource_failure(
             'no runtime SSM state available')
@@ -708,7 +747,7 @@ class _PrefillAdmissionAttempt:
         return self._resource_rollback_rejection
 
     def _has_private_local_tail(self) -> bool:
-        """Whether a private partial block prevents another trie match.
+        """Whether a local match would append shared blocks out of position.
 
         A block beyond ``history // block_size`` occupies the logical range
         that another shared match would append, misaligning table positions.
@@ -716,7 +755,15 @@ class _PrefillAdmissionAttempt:
         destination.
         """
         seq = self.seq
-        return seq.num_blocks > int(seq.num_history_ids) // seq.block_size
+        if seq.num_blocks > int(seq.num_history_ids) // seq.block_size:
+            return True
+        if not self.prefill_scheduler.is_ssm:
+            return False
+        # Decode can fill a private page without advancing the trie cursor.
+        # A sparse hit appends from the cursor, even after preemption.
+        cursor = seq.prefix_cache.trie_cursor
+        cursor_step = cursor.prefix_len if cursor is not None else 0
+        return cursor_step != seq.num_blocks * self.prefill_scheduler.block_trie.block_size
 
     def _token_budget_rejection(self):
         if self.turn_policy.allows_nonfinal_long_prefill:
@@ -822,7 +869,7 @@ class _PrefillAdmissionAttempt:
         if prefill.is_ssm:
             prefill.state_manager.allocate(seq)
         if not self._load_ready and (prefill.block_trie.enabled or self.load_coordinator.connector is not None):
-            self.load_coordinator.record_cache_query(seq, seq.num_history_ids)
+            self.load_coordinator.record_cache_query(seq, KVLoadCoordinator._local_kv_step(seq))
             prefill.block_trie.finalize_match(seq)
         self.load_coordinator.track_prefill(
             seq,
@@ -831,7 +878,7 @@ class _PrefillAdmissionAttempt:
         if self._load_ready:
             # Preserve the load record through the remaining prefill so its
             # reservation can be released only after model output advances the
-            # sequence to input_end_pos.
+            # sequence to the frozen completion target.
             self.load_coordinator.mark_prefill_scheduled(seq)
         self._prefix_match.commit()
         if seq.pd_metadata_only:
@@ -861,7 +908,9 @@ class _PrefillScheduler:
         load_coordinator: KVLoadCoordinator,
     ) -> None:
         self.scheduler_config = scheduler_config
-        self.tail_floor = cache_config.mixed_prefill_min_final_chunk_tokens
+        self.tail_floor = (0 if (getattr(cache_config, 'swa_alignment', 0) > 0
+                                  and not getattr(cache_config, 'bounded_swa', False))
+                           else cache_config.mixed_prefill_min_final_chunk_tokens)
         self.mixed_capacity = None
         self.chunk_alignment = cache_config.mixed_prefill_chunk_alignment
         self.cache_config = cache_config
@@ -1075,12 +1124,12 @@ class _PrefillScheduler:
             waiting = _PrefillReorderer(self, token_budget).reorder(waiting, turn_policy=turn_policy)
         while waiting and len(running) < max_batches:
             seq = waiting.pop(0)
-            # The worker selects one output path for the entire forward.
-            if (running and self.cache_config.enable_mixed_prefill_decode
-                    and (seq.sampling_param.max_new_tokens > 0) != (running[0].sampling_param.max_new_tokens > 0)):
-                skipped_waiting.append(seq)
-                continue
-            if running and (seq.logprob_start_pos >= 0) != (running[0].logprob_start_pos >= 0):
+            # Keep scoring-only (input logprobs or max_new_tokens <= 0) separate from
+            # generation rows so host running_seqs and worker step_inputs never diverge.
+            if running and (
+                (seq.logprob_start_pos >= 0, seq.sampling_param.max_new_tokens <= 0)
+                != (running[0].logprob_start_pos >= 0, running[0].sampling_param.max_new_tokens <= 0)
+            ):
                 skipped_waiting.append(seq)
                 continue
             evictable_waiting = skipped_waiting + waiting
