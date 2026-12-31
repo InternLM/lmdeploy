@@ -165,6 +165,10 @@ def check_request(request: CompletionRequest, server_context) -> str:
         return f'The session_id {request.session_id!r} is occupied.'
 
     # check sampling settings
+    # Treat an explicit null as unspecified, matching the declared default and
+    # the behavior of the chat completions endpoint.
+    if request.n is None:
+        request.n = 1
     if request.n <= 0:
         return f'The n {request.n!r} must be a positive int.'
     if request.top_p is not None and not (0 < request.top_p <= 1):
