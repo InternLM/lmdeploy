@@ -6,6 +6,7 @@ from http import HTTPStatus
 
 from fastapi import APIRouter, Depends, Request
 
+from lmdeploy.model import HFChatTemplate
 from lmdeploy.serve.openai.errors import create_error_response
 from lmdeploy.serve.openai.protocol import (
     EmbeddingsRequest,
@@ -42,7 +43,10 @@ def register(router: APIRouter, server_context) -> None:
 
         def encode_one(prompt):
             if request.do_preprocess:
-                prompt = server_context.async_engine.chat_template.get_prompt(prompt)
+                template = server_context.async_engine.chat_template
+                if isinstance(template, HFChatTemplate) and template.uses_qwen4_encoder:
+                    return template.encode_qwen4_messages(prompt)
+                prompt = template.get_prompt(prompt)
             return server_context.async_engine.tokenizer.encode(prompt, add_bos=request.add_bos)
 
         if isinstance(request.input, str):

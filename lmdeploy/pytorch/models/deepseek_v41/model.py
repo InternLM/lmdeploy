@@ -3452,7 +3452,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         bucket = 1 << (target - 1).bit_length()
         return max(cur_blocks, min(bucket, cap))
 
-    def get_decode_warmup_variants(self) -> tuple[dict[str, int], ...]:
+    def get_decode_warmup_variants(self, batch_size: int | None = None) -> tuple[dict[str, int], ...]:
         """Pre-capture decode CUDA graph block-table buckets up to
         ``v41_cudagraph_warmup_max_len``."""
         context = self.ctx_mgr.current_context()

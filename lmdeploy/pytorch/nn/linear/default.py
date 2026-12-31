@@ -65,6 +65,8 @@ class BaseLinear(LinearBase):
         tp_align_size: int = 1,
         dp_gather: bool = False,
         layer_type: str = 'attn',
+        *,
+        small_m_fastpath: bool = False,
     ):
         super().__init__(dtype=dtype,
                          device=device,
@@ -81,7 +83,8 @@ class BaseLinear(LinearBase):
             LinearBuildSpec(in_features=in_features,
                             out_features=out_features,
                             bias=bias,
-                            dtype=self.dtype),
+                            dtype=self.dtype,
+                            small_m_fastpath=small_m_fastpath),
             enable_deterministic=get_build_model_context().enable_deterministic,
         )
         weight, bias = self.create_weights(in_features, out_features, bias, self.dtype, self.device)

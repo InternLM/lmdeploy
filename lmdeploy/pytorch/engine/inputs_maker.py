@@ -9,7 +9,7 @@ metadata, dispatches it to the executor, and updates local running state.
 import asyncio
 import logging
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -143,6 +143,7 @@ class InputsMakerConfig:
     use_mrope: bool = False
     prefill_interval: int = 16
     enable_replayssm: bool = False
+    prefill_checkpoint_planner: Callable | None = None
     interleaved_prefill_tokens: int = 0
     requires_single_prefill: bool = False
     dp_prefill_period: int = 0
@@ -193,6 +194,7 @@ class InputsMakerConfig:
             hot_swa_enabled=getattr(cache_config, 'hot_swa_enabled', False),
             swa_allow_approx_in_exact=getattr(cache_config, 'swa_allow_approx_in_exact', False),
             enable_replayssm=model_config.enable_replayssm,
+            prefill_checkpoint_planner=getattr(cache_config, 'prefill_checkpoint_planner', None),
             internal_prefill_checkpoint_stride=int(getattr(cache_config, 'internal_prefill_checkpoint_stride', 0) or 0),
             **kwargs,
         )
@@ -232,6 +234,7 @@ class LongContextChunker:
         """Set the sequence currently being chunked."""
         self.seq = seq
         self.next_step = seq.num_history_ids
+        self.paging_epoch = getattr(seq, '_paging_epoch', 0)
         self.entry_step = self.next_step
 
         input_mm = seq.get_input_multimodals()
@@ -268,13 +271,21 @@ class LongContextChunker:
         self.seq: SchedulerSequence = None
         self.multimodals: MultiModalInputs = defaultdict(list)
         self.next_step: int = 0
+        self.paging_epoch: int | None = None
         self.entry_step = 0
         self.max_prefill_num: int = self.max_prefill_token_num
         self.has_multimodal = False
 
+    def _is_seq_stale(self) -> bool:
+        return self.paging_epoch is not None and (
+            getattr(self.seq, '_paging_epoch', 0) != self.paging_epoch or self.seq.num_history_ids != self.next_step)
+
     def update_step(self, inputs: ModelInputs):
         """Step chunker."""
         if self.seq is None:
+            return
+        if self._is_seq_stale() or self.seq.status == MessageStatus.STOPPED:
+            self.clear()
             return
         if self.is_last_chunk():
             # last chunk should be treated as normal prefill
@@ -293,10 +304,10 @@ class LongContextChunker:
     def check_enable(self):
         if not self.enabled():
             return
-        if self.seq.status != MessageStatus.RUNNING:
-            # A stopped long request no longer has a valid continuation.  We do
-            # not send a cleanup-only worker forward here. Avoiding a no-work
-            # forward also keeps DP ranks aligned.
+        if self.seq.status not in (MessageStatus.RUNNING, MessageStatus.READY) or self._is_seq_stale():
+            # A stopped or reset long request no longer has a valid
+            # continuation. We do not send a cleanup-only worker forward here.
+            # Avoiding a no-work forward also keeps DP ranks aligned.
             self.clear()
 
 
@@ -856,6 +867,8 @@ class InputsMakerAsync:
     decoding paths interpret them downstream.
     """
 
+    compact_state_manager: 'SSMStateManager | None' = None
+
     def __init__(
         self,
         executor: 'ExecutorBase',
@@ -1253,6 +1266,8 @@ class InputsMakerAsync:
                     torch.tensor(submitted_banks, dtype=torch.int64))
         state = None
         prefill = None
+        prefill_options = {}
+        indexed_checkpoint = False
         if inputs is not None:
             if inputs.ssm_state_meta is not None:
                 raise ValueError('Fresh compact packets must be unbound.')
@@ -1277,6 +1292,13 @@ class InputsMakerAsync:
                         checkpoint = restore.node.state_checkpoint
                         if checkpoint is None or checkpoint.step != history:
                             raise ValueError('Compact source boundary must equal the prefill history length.')
+                planner = self.config.prefill_checkpoint_planner
+                if planner is not None:
+                    restores = [seq.prefix_cache.restore for seq in running]
+                    indexed_restores = tuple(restore.is_selected and restore.node.state_checkpoint.indexed_gdn
+                                             for restore in restores)
+                    steps, prefill_options, indexed_checkpoint = planner(
+                        lengths, histories, steps, is_chunk=inputs.is_chunk, indexed_restores=indexed_restores)
             offsets = None if steps is None else [step - history if step else 0
                                                   for step, history in zip(steps, histories)]
             # Validate every export BEFORE reserving units, binding sources or
@@ -1331,8 +1353,18 @@ class InputsMakerAsync:
                     sources.append(self.state_checkpoints.bind_restore(seq))
                     bound.append((bank, restore, checkpoint, was_pinned))
                 restore_pairs, save_pairs = self.state_checkpoints.prepare_prefill(running, steps)
-                checkpoints = tuple(seq.prefix_cache.pending_save.node.state_checkpoint.state_reference
-                                    if seq.prefix_cache.pending_save.is_pending else None for seq in running)
+                checkpoints = []
+                for seq in running:
+                    pending = seq.prefix_cache.pending_save
+                    if not pending.is_pending:
+                        checkpoints.append(None)
+                        continue
+                    checkpoint = pending.node.state_checkpoint
+                    reference = checkpoint.state_reference
+                    if indexed_checkpoint and reference.phase == 'reserved':
+                        checkpoint.indexed_gdn = True
+                    checkpoints.append(reference)
+                checkpoints = tuple(checkpoints)
                 if connector_token_lens is not None:
                     store_steps = self.scheduler.kv_connector.plan_compact_save_steps(
                         running, connector_token_lens, steps, skipped=store_skipped)
@@ -1347,7 +1379,7 @@ class InputsMakerAsync:
                             store_only.append(reference)
                     checkpoints = tuple(checkpoints)
                 ids = [reference.unit_id if reference is not None else -1 for reference in checkpoints]
-                prefill = replace(prefill, checkpoint_ids=torch.tensor(ids, dtype=torch.int64))
+                prefill = replace(prefill, checkpoint_ids=torch.tensor(ids, dtype=torch.int64), **prefill_options)
                 source_ids = torch.tensor(sources, dtype=torch.int64)
                 carrier = replace(carrier,
                                   kv_restore_plan=(self._make_kv_prefix_cache_copy_plan(restore_pairs)
@@ -1834,14 +1866,17 @@ class InputsMakerAsync:
     def update_running_seqs(self, running: 'SeqList', inputs: 'ModelInputs|None'):
         """Update running seqs."""
         is_decoding = inputs is None
-        if self.long_context_chunker.enabled() and not is_decoding and inputs.is_chunk:
-            # long context chunk does not need to update running seqs
-            if (not getattr(self.config, 'swa_alignment', 0)
-                    or self.long_context_chunker.seq.status == MessageStatus.RUNNING):
-                self.long_context_chunker.update_step(inputs)
-            else:
-                self.long_context_chunker.clear()
-            return
+        if not is_decoding and inputs.is_chunk:
+            if self.long_context_chunker.enabled() and running == [self.long_context_chunker.seq]:
+                # long context chunk does not need to update running seqs
+                if (not getattr(self.config, 'swa_alignment', 0)
+                        or self.long_context_chunker.seq.status == MessageStatus.RUNNING):
+                    self.long_context_chunker.update_step(inputs)
+                else:
+                    self.long_context_chunker.clear()
+                return
+            if not getattr(inputs, 'is_last_chunk', True):
+                return
 
         # Prefill workers must advance chunk history above, but must not add
         # completed prefills to the decode-running list.
@@ -2021,7 +2056,8 @@ class InputsMakerAsync:
         if swa_prefill:
             for seq in next_running:
                 seq.prefix_cache.swa_prefill_inflight += 1
-        if next_running and getattr(self.config, 'role', None) == EngineRole.Decode:
+        if next_running and (getattr(self.config, 'role', None) == EngineRole.Decode
+                             or self.compact_state_manager is not None):
             # Session cancellation can run during forward_async. The new
             # forward already owns its block table at that point.
             forward_id = self.scheduler.sequence_lifecycle.submit_pd_forward(next_running)

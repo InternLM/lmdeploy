@@ -15,6 +15,8 @@ def make_agent(extra=None, world_size=1, rank=0):
     agent.kv_connector = None
     agent.dist_config = SimpleNamespace(world_size=world_size)
     agent.dist_ctx = SimpleNamespace(rank=rank, cpu_group=object())
+    agent.memdecode_agent = None
+    agent.state = SimpleNamespace(is_sleeping=True)
     return agent
 
 
@@ -212,7 +214,7 @@ def test_update_params_commits_request_version_only_after_finalization(finished,
     assert agent.can_reuse_weight_version('private')
     model = SimpleNamespace(load_weights=Mock())
     agent.patched_model = SimpleNamespace(get_model=lambda: model)
-    agent.spec_agent = SimpleNamespace(get_model=lambda: None)
+    agent.spec_agent = SimpleNamespace(get_model=lambda: None, reset_graph_runner=lambda: None)
     agent._split_updated_weights = lambda weights: (weights, [])
     agent.all_context = nullcontext
     bucket = FlattenedTensorBucket([('weight', module.torch.ones(1))])
@@ -289,7 +291,7 @@ def _exercise_failed_tp_commit(rank, rendezvous):
         model = torch.nn.Linear(1, 1, bias=False)
         model.load_weights = lambda weights: model.load_state_dict(dict(weights))
         a.patched_model = SimpleNamespace(get_model=lambda: model)
-        a.spec_agent = SimpleNamespace(get_model=lambda: None)
+        a.spec_agent = SimpleNamespace(get_model=lambda: None, reset_graph_runner=lambda: None)
         a._split_updated_weights = lambda weights: (weights, [])
         a.all_context = nullcontext
         cfg = a.cache_config.kv_transfer_config.kv_connector_extra_config

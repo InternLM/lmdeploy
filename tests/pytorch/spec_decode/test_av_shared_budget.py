@@ -190,6 +190,7 @@ def test_plain_text_keeps_adaptive_budget(monkeypatch, mixed, response_format):
         inputs = make_dummy_inputs(1, 8 if decode else 30, decode)
         inputs.is_dummy = False
         agent = SimpleNamespace(rank=rank, need_output=True, dist_config=config, spec_agent=spec, kv_connector=None,
+                                _cleanup_guided_sessions=lambda _: None,
                                 _prepare_inputs_prefill=lambda x, delta: x, _prepare_dp_v1=capture)
         stopping = SimpleNamespace(num_appendable_ids=remaining)
         asyncio.run(model_agent.BaseModelAgent._async_step(

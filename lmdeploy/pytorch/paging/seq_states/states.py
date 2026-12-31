@@ -157,6 +157,7 @@ class SequenceLifecycle:
         if seq.logical_state >= 0:
             self._state_manager.free(seq)
         seq.set_step(0)
+        seq._paging_epoch = getattr(seq, '_paging_epoch', 0) + 1
 
     def disable_connector(self) -> None:
         self._connector = None

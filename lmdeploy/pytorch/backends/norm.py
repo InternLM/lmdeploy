@@ -22,6 +22,26 @@ class RMSNormBuildSpec(BuildSpec[RMSNormImpl]):
 
     hidden_size: int
     eps: float = 1e-6
+    num_groups: int = 1
+    variant: str = 'standard'
+    unfolded_offset: bool = False
+
+    def __post_init__(self):
+        if self.hidden_size <= 0:
+            raise ValueError('hidden_size must be positive.')
+        if self.num_groups <= 0:
+            raise ValueError('num_groups must be positive.')
+        valid_variants = (
+            'standard',
+            'gemma',
+            'gemma_tiled',
+            'gemma_untiled',
+            'ple_grouped',
+            'ple_conv',
+            'qsa_main',
+        )
+        if self.variant not in valid_variants:
+            raise ValueError(f'Unsupported RMSNorm variant: {self.variant}')
 
 
 class LayerNormImpl(ABC):

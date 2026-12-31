@@ -14,6 +14,9 @@ def register_config(model_type: str):
     if model_type == 'glm5_next':
         from .configuration_glm5_next import Glm5NextConfig
         AutoConfig.register(Glm5NextConfig.model_type, Glm5NextConfig)
+    elif model_type == 'qwen4_moe':
+        from .configuration_qwen4_moe import Qwen4MoeConfig
+        AutoConfig.register(Qwen4MoeConfig.model_type, Qwen4MoeConfig)
     elif model_type == 'kimi_k2':
         # Standalone Kimi EAGLE checkpoints do not provide an auto_map.
         from .configuration_kimi_k2 import KimiK2Config

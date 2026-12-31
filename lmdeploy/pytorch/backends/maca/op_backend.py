@@ -53,23 +53,30 @@ class MacaOpsBackend(DefaultOpsBackend):
             from .apply_rotary_emb import MacaApplyRotaryEmbImpl
 
             return cast(ImplT, MacaApplyRotaryEmbImpl(enable_fp32_compute=spec.enable_fp32_compute))
-        if isinstance(spec, RMSNormBuildSpec):
+        if (isinstance(spec, RMSNormBuildSpec)
+                and spec.num_groups == 1 and spec.variant == 'standard' and not spec.unfolded_offset):
             from .norm import MacaRMSNormImpl
 
             return cast(ImplT, MacaRMSNormImpl(spec.hidden_size, spec.eps))
-        if isinstance(spec, RMSNormGatedBuildSpec):
+        if isinstance(spec, RMSNormGatedBuildSpec) and spec.activation != 'sigmoid':
             from .norm import MacaRMSNormGatedImpl
 
             return cast(ImplT, MacaRMSNormGatedImpl(spec.hidden_size, spec.eps, spec.activation))
         if isinstance(spec, CausalConv1dBuildSpec):
+            if spec.indexed_state:
+                raise NotImplementedError('MacaOpsBackend does not support indexed CausalConv1dBuildSpec.')
             from .causal_conv1d import MacaCausalConv1dImpl
 
             return cast(ImplT, MacaCausalConv1dImpl())
         if isinstance(spec, GatedDeltaMetaBuildSpec):
+            if spec.indexed_state:
+                raise NotImplementedError('MacaOpsBackend does not support indexed GatedDeltaMetaBuildSpec.')
             from .gated_delta_rule import MacaGatedDeltaMetaImpl
 
             return cast(ImplT, MacaGatedDeltaMetaImpl())
         if isinstance(spec, GatedDeltaRuleBuildSpec):
+            if spec.indexed_state:
+                raise NotImplementedError('MacaOpsBackend does not support indexed GatedDeltaRuleBuildSpec.')
             from .gated_delta_rule import MacaGatedDeltaRuleImpl
 
             return cast(ImplT, MacaGatedDeltaRuleImpl())
@@ -114,7 +121,8 @@ class MacaOpsBackend(DefaultOpsBackend):
             from .moe import _build_fused_moe
 
             return cast(ImplT, _build_fused_moe(spec))
-        if isinstance(spec, SoftmaxTopKBuildSpec):
+        if (isinstance(spec, SoftmaxTopKBuildSpec)
+                and not spec.renormalize and not spec.deterministic_tie_break):
             from .moe import MacaSoftmaxTopKImpl
 
             return cast(ImplT, MacaSoftmaxTopKImpl(spec.top_k, spec.dim, spec.n_groups))

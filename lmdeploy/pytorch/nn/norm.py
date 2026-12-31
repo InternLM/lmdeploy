@@ -94,9 +94,18 @@ class RMSNorm(nn.Module):
         prefix: str = '',
         all_reduce_group: str | None = None,
         offset_weight: bool = False,
+        num_groups: int = 1,
+        variant: str = 'standard',
+        unfolded_offset: bool = False,
     ):
         super().__init__()
         backend = get_backend()
+        unfolded_variants = ('gemma', 'gemma_tiled', 'gemma_untiled', 'ple_grouped', 'ple_conv')
+        if variant in unfolded_variants:
+            if offset_weight:
+                raise ValueError(f'RMSNorm variant {variant!r} applies (1 + weight) at runtime; '
+                                 'do not combine with offset_weight=True.')
+            unfolded_offset = True
 
         quant_method = None
         if quant_config is not None:
@@ -110,21 +119,34 @@ class RMSNorm(nn.Module):
             hidden_size = get_distribute_size(hidden_size, world_size, rank, align=align)
 
         # Ascend's fused residual RMSNorm requires the scale and activations to have the same dtype.
-        self._fold_offset_in_fp32 = offset_weight and backend.get_name() != 'ascend'
+        self._fold_offset_in_fp32 = offset_weight and not unfolded_offset and backend.get_name() != 'ascend'
         if self._fold_offset_in_fp32:
             dtype = torch.float32
-        self.register_parameter('weight', self.create_weight(hidden_size, dtype, device))
+        self.register_parameter(
+            'weight',
+            self.create_weight(hidden_size, dtype, device, num_groups=num_groups, unfolded_offset=unfolded_offset),
+        )
         if w8a8_flag:
             spec = RMSNormW8A8BuildSpec(hidden_size, eps, quant_dtype=quant_config.quant_dtype)
         else:
-            spec = RMSNormBuildSpec(hidden_size, eps)
+            spec = RMSNormBuildSpec(
+                hidden_size,
+                eps,
+                num_groups=num_groups,
+                variant=variant,
+                unfolded_offset=unfolded_offset,
+            )
         self.impl = backend.build_op(
             spec,
             enable_deterministic=get_build_model_context().enable_deterministic,
         )
 
-        if tp or offset_weight:
+        if tp or (offset_weight and not unfolded_offset):
             self.weight.weight_loader = self.weight_loader
+        self.hidden_size = hidden_size
+        self.num_groups = num_groups
+        self.variant = variant
+        self.unfolded_offset = unfolded_offset
         self.tp = tp
         self.offset_weight = offset_weight
         self.align = align
@@ -143,7 +165,7 @@ class RMSNorm(nn.Module):
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
         """Weight loader."""
-        if self.offset_weight:
+        if self.offset_weight and not self.unfolded_offset:
             if self._fold_offset_in_fp32:
                 loaded_weight = loaded_weight.float()
             loaded_weight = loaded_weight + 1
@@ -153,13 +175,21 @@ class RMSNorm(nn.Module):
         default_weight_loader(param, loaded_weight)
 
     @staticmethod
-    def create_weight(hidden_size: int, dtype: torch.dtype | None = None, device: torch.device | None = None):
+    def create_weight(
+        hidden_size: int,
+        dtype: torch.dtype | None = None,
+        device: torch.device | None = None,
+        num_groups: int = 1,
+        unfolded_offset: bool = False,
+    ):
         """Create weight."""
         if dtype is None:
             dtype = torch.float16
         if device is None:
             device = 'cuda'
-        weight = torch.nn.Parameter(torch.ones(hidden_size, dtype=dtype, device=device), requires_grad=False)
+        weight_size = num_groups * hidden_size
+        init = torch.zeros if unfolded_offset else torch.ones
+        weight = torch.nn.Parameter(init(weight_size, dtype=dtype, device=device), requires_grad=False)
         return weight
 
     def forward(self, x: torch.Tensor, residual: torch.Tensor = None):

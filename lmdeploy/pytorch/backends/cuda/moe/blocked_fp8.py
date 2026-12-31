@@ -19,7 +19,7 @@ from lmdeploy.pytorch.backends.moe import FusedMoEBlockedF8BuildSpec, FusedMoEBl
 from lmdeploy.pytorch.distributed import get_dist_manager
 from lmdeploy.pytorch.kernels.cuda.activation import silu_and_mul_masked_post_quant_fwd
 from lmdeploy.pytorch.kernels.cuda.blocked_gemm_fp8 import per_token_group_quant_fp8, quant_fp8
-from lmdeploy.pytorch.kernels.cuda.moe.blocked_fp8 import fused_moe_blocked_fp8
+from lmdeploy.pytorch.kernels.cuda.moe.blocked_fp8 import fused_moe_blocked_fp8, fused_moe_blocked_fp8_ue8m0
 from lmdeploy.pytorch.kernels.cuda.moe.ep_fp8 import fused_moe_v3_fp8
 from lmdeploy.pytorch.kernels.cuda.moe.fused_moe import _renormalize
 from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
@@ -370,7 +370,9 @@ class TritonFusedMoEBlockedF8Impl(FusedMoEBlockedF8Impl):
                  block_size: int = 128,
                  out_dtype: torch.dtype = torch.float16,
                  output_scale: float = 1.0,
-                 fp32_acc: bool = False):
+                 fp32_acc: bool = False,
+                 act_scale_fmt: str | None = None,
+                 layer_idx: int = 0):
         super().__init__()
         self.num_experts = num_experts
         self.top_k = top_k
@@ -379,6 +381,36 @@ class TritonFusedMoEBlockedF8Impl(FusedMoEBlockedF8Impl):
         self.out_dtype = out_dtype
         self.output_scale = output_scale
         self.fp32_acc = fp32_acc
+        self.act_scale_fmt = act_scale_fmt
+        self.layer_idx = layer_idx
+        self.use_qwen4_fp8 = False
+
+    def update_weights(self, gate_up_weights: torch.Tensor, down_weights: torch.Tensor,
+                       gate_up_scale: torch.Tensor, down_scale: torch.Tensor):
+        """Select the Hopper UE8M0 FP8 schedule when the loaded layout
+        matches."""
+        self.use_qwen4_fp8 = False
+        if (type(self) is TritonFusedMoEBlockedF8Impl
+                and self.act_scale_fmt == 'ue8m0'
+                and gate_up_weights.is_cuda and torch.version.cuda is not None
+                and torch.cuda.get_device_capability(gate_up_weights.device) == (9, 0)
+                and self.block_size == 128 and self.scale_fmt is None
+                and self.top_k == 8 and self.num_experts == 256
+                and not self.renormalize and not self.fp32_acc and self.output_scale == 1.0
+                and gate_up_weights.dtype == down_weights.dtype == torch.float8_e4m3fn
+                and gate_up_scale.dtype == down_scale.dtype == torch.float32
+                and gate_up_weights.shape == (256, 1024, 2048)
+                and down_weights.shape == (256, 2048, 512)
+                and gate_up_scale.shape == (256, 8, 16)
+                and down_scale.shape == (256, 16, 4)):
+            import triton
+            from packaging.version import Version
+
+            if Version(triton.__version__) >= Version('3.7.0'):
+                self.use_qwen4_fp8 = True
+                if self.layer_idx == 0:
+                    logger.info('Using Qwen4 SM90 UE8M0 FP8 experts.')
+        return gate_up_weights, down_weights, gate_up_scale, down_scale
 
     def ep_expert_list(self, world_size: int, rank: int):
         """Experts list of current rank."""
@@ -387,6 +419,34 @@ class TritonFusedMoEBlockedF8Impl(FusedMoEBlockedF8Impl):
         first_expert = rank * expert_per_rank
         last_expert = min(first_expert + expert_per_rank, num_experts)
         return list(range(first_expert, last_expert))
+
+    def supports_qwen4_fp8(self, hidden_states: torch.Tensor, topk_weights: torch.Tensor | torch.dtype | None,
+                           expert_list: list[int] | None = None,
+                           gate_up_bias: torch.Tensor = None,
+                           down_bias: torch.Tensor = None,
+                           act_func: Callable = None) -> bool:
+        if not self.use_qwen4_fp8 or not hidden_states.is_cuda:
+            return False
+        topk_dtype = topk_weights.dtype if isinstance(topk_weights, torch.Tensor) else topk_weights
+        return (hidden_states.dtype == torch.bfloat16 and hidden_states.stride(-1) == 1
+                and topk_dtype == torch.float32 and expert_list is None
+                and gate_up_bias is None and down_bias is None and act_func is None)
+
+    def forward_qwen4_routes(self,
+                             hidden_states: torch.Tensor,
+                             topk_weights: torch.Tensor,
+                             topk_ids: torch.Tensor | None,
+                             gate_up_weights: torch.Tensor,
+                             gate_up_scale: torch.Tensor,
+                             down_weights: torch.Tensor,
+                             down_scale: torch.Tensor,
+                             *,
+                             prequantized_a1: tuple[torch.Tensor, torch.Tensor] | None = None,
+                             precomputed_routing: tuple[torch.Tensor, ...] | None = None) -> torch.Tensor:
+        return fused_moe_blocked_fp8_ue8m0(hidden_states, gate_up_weights, gate_up_scale, down_weights,
+                                           down_scale, topk_weights, topk_ids, return_routes=True,
+                                           prequantized_a1=prequantized_a1,
+                                           precomputed_routing=precomputed_routing)
 
     def forward(self,
                 hidden_states: torch.Tensor,
@@ -403,10 +463,17 @@ class TritonFusedMoEBlockedF8Impl(FusedMoEBlockedF8Impl):
         """forward."""
         input_size = hidden_states.shape
         hidden_states = hidden_states.flatten(0, -2)
+        if self.supports_qwen4_fp8(hidden_states, topk_weights, expert_list, gate_up_bias, down_bias, act_func):
+            output = fused_moe_blocked_fp8_ue8m0(hidden_states, gate_up_weights, gate_up_scale, down_weights,
+                                                 down_scale, topk_weights, topk_ids)
+            return output.unflatten(0, input_size[:-1])
+        input_scale_fmt = self.act_scale_fmt if self.act_scale_fmt is not None else self.scale_fmt
+        ue8m0_min_scale = 1e-10 if self.act_scale_fmt == 'ue8m0' else None
         input_quant, input_scale = quant_fp8(hidden_states,
                                              self.block_size,
                                              dtype=gate_up_weights.dtype,
-                                             scale_fmt=self.scale_fmt)
+                                             scale_fmt=input_scale_fmt,
+                                             ue8m0_min_scale=ue8m0_min_scale)
         expert_offset = 0
         num_experts = None
         if expert_list is not None and len(expert_list) != self.num_experts:
@@ -429,7 +496,9 @@ class TritonFusedMoEBlockedF8Impl(FusedMoEBlockedF8Impl):
                                        renormalize=self.renormalize,
                                        act_func=act_func,
                                        output_scale=self.output_scale,
-                                       fp32_acc=self.fp32_acc)
+                                       fp32_acc=self.fp32_acc,
+                                       act_scale_fmt=self.act_scale_fmt,
+                                       ue8m0_min_scale=ue8m0_min_scale)
         output = output.unflatten(0, input_size[:-1])
         return output
 
@@ -679,6 +748,8 @@ def _build_fused_moe_blocked_f8(spec: FusedMoEBlockedF8BuildSpec) -> FusedMoEBlo
             out_dtype=spec.output_dtype,
             output_scale=spec.output_scale,
             fp32_acc=spec.fp32_acc,
+            act_scale_fmt=spec.act_scale_fmt,
+            layer_idx=spec.layer_idx,
         )
     impl.set_scale_fmt(spec.scale_fmt)
     return impl

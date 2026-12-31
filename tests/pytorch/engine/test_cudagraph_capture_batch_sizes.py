@@ -73,6 +73,11 @@ def test_graph_runner_reset_clears_padding_batch_size(monkeypatch):
     assert runner.get_meta().padding_batch_size is None
     assert runner._full_graph_runners == {}
 
+    reset_calls = []
+    runner.model = SimpleNamespace(reset_cudagraph=lambda: reset_calls.append(True))
+    runner.reset()
+    assert reset_calls == [True]
+
 
 def test_model_context_kwarg_does_not_collide_with_graph_routing(monkeypatch):
     from lmdeploy.pytorch.backends.cuda.graph_runner import runner as cuda_graph_runner

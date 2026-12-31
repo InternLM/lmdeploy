@@ -203,6 +203,10 @@ class CacheConfig:
     mooncake_state_save_slots: int = 8
     # Model-owned checkpoint validity constraint, independent of prefill chunking.
     prefix_cache_block_aligned: bool = False
+    # Preserve the producer's physical KV path and wait for compact state completion.
+    prefix_cache_exact_kv: bool = False
+    # Model hook for checkpoint exports that observe the ordinary prefill plan.
+    prefill_checkpoint_planner: Callable | None = None
     prefix_cache_token_lookahead: int = 0
     # Model-supported non-compact internal prefill checkpoint stride (0 keeps legacy cuts).
     internal_prefill_checkpoint_stride: int = 0
@@ -830,6 +834,7 @@ class ModelConfig:
         model_format: str = None,
         device_type: str = 'auto',
         block_size: int = 64,
+        language_model_only: bool = False,
     ):
         """Instantiate one of the configuration classes of the library from a
         pretrained model configuration.
@@ -842,6 +847,7 @@ class ModelConfig:
                 activations. Refer to `PyTorchEngineConfig` for details
             hf_overrides (dict[str, Any]): overrides for the HF config.
             model_format (str): the quantization format of the model.
+            language_model_only (bool): configure the model for text-only inputs.
         """
         from transformers import AutoConfig
 
@@ -875,6 +881,7 @@ class ModelConfig:
             enable_replayssm=enable_replayssm,
             replayssm_buffer_len=replayssm_buffer_len,
             device_type=device_type,
+            language_model_only=language_model_only,
         )
         fp32_lm_head = bool(getattr(model_config, 'fp32_lm_head', False))
         if hf_overrides is not None:
@@ -916,6 +923,7 @@ class ModelConfig:
         num_spec_tokens: int = 0,
         enable_replayssm: bool = False,
         replayssm_buffer_len: int = 16,
+        language_model_only: bool = False,
     ):
         """From huggingface config."""
         from lmdeploy.pytorch.configurations import AutoModelConfigBuilder
@@ -935,6 +943,7 @@ class ModelConfig:
             enable_replayssm=enable_replayssm,
             replayssm_buffer_len=replayssm_buffer_len,
             device_type=device_type,
+            language_model_only=language_model_only,
         )
 
         if model_config.k_head_dim is None:

@@ -415,12 +415,29 @@ class MultimodalProcessor:
                                      **kwargs):
         """Keep small strings inline and move chat rendering and encoding off
         the event loop."""
-        args = (prompt, do_preprocess, adapter_name, tools, reasoning_effort, chat_template_kwargs)
+        args = (
+            prompt,
+            do_preprocess,
+            adapter_name,
+            tools,
+            reasoning_effort,
+            chat_template_kwargs,
+            kwargs.get('need_prompt_text', True),
+        )
         if isinstance(prompt, list) or len(prompt) >= 2048 or tools or chat_template_kwargs:
             return await asyncio.to_thread(self._encode_text_prompt, *args)
         return self._encode_text_prompt(*args)
 
-    def _encode_text_prompt(self, prompt, do_preprocess, adapter_name, tools, reasoning_effort, chat_template_kwargs):
+    def _encode_text_prompt(
+        self,
+        prompt,
+        do_preprocess,
+        adapter_name,
+        tools,
+        reasoning_effort,
+        chat_template_kwargs,
+        need_prompt_text: bool = True,
+    ):
         if do_preprocess:
             # use adapter's chat template if possible
             chat_template = self.chat_template
@@ -430,11 +447,12 @@ class MultimodalProcessor:
             chat_template = BaseChatTemplate()
         chat_template_kwargs = dict(chat_template_kwargs or {})
         if isinstance(prompt, list):
-            # GLM-5.3 and DeepSeek-V4.1 render structured content parts directly
-            # instead of pre-joining them with "\n". Explicit request-level
-            # overrides retain the existing string-content input contract.
+            # GLM-5.3, DeepSeek-V4.1, and Qwen4 render structured content parts
+            # directly instead of pre-joining them with "\n". Explicit
+            # request-level overrides retain the string-content input contract.
             preserve_parts = (
-                ((isinstance(chat_template, HFChatTemplate) and chat_template.is_glm5_next)
+                ((isinstance(chat_template, HFChatTemplate)
+                  and (chat_template.is_glm5_next or chat_template.uses_qwen4_encoder))
                  or getattr(chat_template, 'preserves_content_parts', False))
                 and chat_template_kwargs.get('chat_template') is None
             )
@@ -444,6 +462,15 @@ class MultimodalProcessor:
             template_reasoning_effort = chat_template_kwargs.pop('reasoning_effort', None)
         else:
             chat_template_kwargs.pop('reasoning_effort', None)
+        if isinstance(chat_template, HFChatTemplate) and chat_template.uses_qwen4_encoder:
+            ids = chat_template.encode_qwen4_messages(
+                prompt, tools=tools, reasoning_effort=template_reasoning_effort, **chat_template_kwargs)
+            need_prompt = need_prompt_text
+            if not need_prompt:
+                from lmdeploy.utils import REQUEST_LOG_LEVEL, get_logger
+                if get_logger('lmdeploy').isEnabledFor(REQUEST_LOG_LEVEL):
+                    need_prompt = True
+            return dict(prompt=chat_template.tokenizer.decode(ids) if need_prompt else None, input_ids=ids)
         prompt = chat_template.messages2prompt(prompt,
                                                tools=tools,
                                                reasoning_effort=template_reasoning_effort,
@@ -489,7 +516,9 @@ class MultimodalProcessor:
                                                           media_io_kwargs,
                                                           allowed_media_domains=self.allowed_media_domains,
                                                           defer_image_decode=defer_image_decode)
-        messages = chat_template.prepare_multimodal_messages(messages)
+        if not (getattr(chat_template, 'uses_qwen4_encoder', False)
+                and chat_template_kwargs.get('chat_template') is not None):
+            messages = chat_template.prepare_multimodal_messages(messages)
 
         if self.vl_encoder._uses_new_preprocess:
             input_prompt = await asyncio.to_thread(
@@ -519,6 +548,8 @@ class MultimodalProcessor:
                                                            **expanded_kwargs)
                 if image_tokens_expanded and results['input_ids'] != supplied_ids:
                     raise RuntimeError('Expanded image preprocessing changed the submitted token IDs.')
+                if kwargs.get('need_prompt_text', False) and results.get('prompt') is None and 'input_ids' in results:
+                    results['prompt'] = self.tokenizer.decode(results['input_ids'])
             else:
                 results = await self.vl_encoder.preprocess(messages,
                                                            mm_processor_kwargs=mm_processor_kwargs)

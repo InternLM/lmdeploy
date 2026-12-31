@@ -47,3 +47,4 @@ class LinearBuildSpec(BuildSpec[LinearImpl]):
     out_features: int
     bias: bool
     dtype: torch.dtype | None
+    small_m_fastpath: bool = False

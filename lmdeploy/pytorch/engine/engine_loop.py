@@ -70,9 +70,8 @@ class RunableEventAsync:
 
     def has_unfinished(self):
         """Check whether scheduler or engine-local state has runnable work."""
-        if self.scheduler.has_unfinished():
-            return True
-        return self.extra_runable_checker is not None and self.extra_runable_checker()
+        extra_unfinished = self.extra_runable_checker is not None and self.extra_runable_checker()
+        return self.scheduler.has_unfinished() or extra_unfinished
 
     async def wait(self):
         """Wait event."""
@@ -124,6 +123,8 @@ class EngineLoopConfig:
 
 class EngineLoop:
     """Engine loop manager should be created in an async context."""
+
+    compact_state_manager: 'SSMStateManager | None' = None
 
     def __init__(self,
                  req_manager: 'RequestManager',
@@ -420,9 +421,9 @@ class EngineLoop:
         if model_inputs is not None and (model_inputs.is_chunk and not model_inputs.is_last_chunk):
             # chunk long context does not need to update seqs and outputs
             seq = running[0]
+            if seq.status != MessageStatus.RUNNING:
+                return dict()
             if swa_prefill:
-                if seq.status != MessageStatus.RUNNING:
-                    return {}
                 # Chunker advanced the host cursor before prefetch, but the
                 # matching GPU output has only now been consumed.
                 pc = seq.prefix_cache
@@ -796,6 +797,14 @@ class EngineLoop:
                 pc = seq.prefix_cache
                 pc.swa_inflight_tokens = max(0, pc.swa_inflight_tokens - delta.max_q_seqlen)
         step_outputs = self._finish_forward_output(out, running, model_inputs, delta)
+        if (next_running and forward_inputs is not None and forward_inputs['delta'] is not None
+                and self.compact_state_manager is not None
+                and self.compact_state_manager.capacity.bank_width == 1):
+            for seq in next_running:
+                if seq.status == MessageStatus.STOPPED:
+                    # The queued decode can advance the single native state
+                    # unit past the prefix retained by the stopped sequence.
+                    seq._recompute_compact_on_resume = True
         if step_outputs and out.pd_state_ids is not None:
             for index, seq in enumerate(running):
                 response = step_outputs.get(seq.session_id)

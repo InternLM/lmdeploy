@@ -2884,6 +2884,9 @@ class TestMemDecodeModelAgentLifecycle:
 def weight_update_agent(request):
     agent = BaseModelAgent.__new__(BaseModelAgent)
     agent.cache_config = SimpleNamespace(compact_state_capacity=None, kv_transfer_config=None)
+    agent.dist_config = SimpleNamespace(world_size=1)
+    agent.memdecode_agent = None
+    agent.state = SimpleNamespace(is_sleeping=True)
     config = SimpleNamespace(num_hidden_layers=5, num_nextn_predict_layers=2)
     # Follower ranks have the draft config but no local proposer.
     agent.spec_agent = BaseSpecModelAgent.__new__(BaseSpecModelAgent)

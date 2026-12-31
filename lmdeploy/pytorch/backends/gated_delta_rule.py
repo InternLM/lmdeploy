@@ -388,6 +388,66 @@ class GatedDeltaRuleImpl(ABC):
             use_qk_l2norm_in_kernel,
         )
 
+    @staticmethod
+    def hopper_chunk_gdn():
+        """Return the native SM90 chunk gated-delta-rule entrypoint when
+        available."""
+        return None
+
+    @staticmethod
+    def supports_periodic_checkpoints() -> bool:
+        """Return whether native prefill supports periodic checkpoint
+        export."""
+        return False
+
+    def update_weights(
+        self,
+        in_proj_qkv_w: torch.Tensor | None,
+        in_proj_z_w: torch.Tensor | None,
+        in_proj_ba_w: torch.Tensor | None,
+    ) -> None:
+        """Build or refresh optional packed projection buffers after loading or
+        reload."""
+
+    def invalidate_packed_cache(self) -> None:
+        """Drop any cached packed projection buffers owned by this
+        implementation."""
+
+    def release_resources(self) -> None:
+        """Release any cached buffers or execution resources owned by this
+        implementation."""
+        self.invalidate_packed_cache()
+
+    def forward_compact(
+        self,
+        hidden_states: torch.Tensor,
+        in_proj_qkv_w: torch.Tensor | None,
+        in_proj_z_w: torch.Tensor | None,
+        in_proj_ba_w: torch.Tensor | None,
+        conv_weight: torch.Tensor,
+        conv_bias: torch.Tensor | None,
+        conv_activation: str,
+        a_log: torch.Tensor,
+        a_log_exp: torch.Tensor | None,
+        dt_bias: torch.Tensor,
+        conv_state: torch.Tensor | GatedDeltaReplayState,
+        recurrent_state: torch.Tensor | GatedDeltaReplayState,
+        gated_delta_meta: GatedDeltaMeta,
+        *,
+        num_k_heads: int,
+        num_v_heads: int,
+        head_k_dim: int,
+        head_v_dim: int,
+        conv_kernel_size: int,
+        is_chunk: bool = False,
+        fallback_qkvzba_fn: Callable[
+            [torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        ] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Run compact-state projection, conv1d, and recurrence returning
+        ``(core_out, z)``, or ``None``."""
+        return None
+
     @abstractmethod
     def chunk_gated_delta_rule(
         self,

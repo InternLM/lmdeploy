@@ -519,6 +519,7 @@ class StepContext:
     packed_q_lengths: torch.Tensor | None = None
     # Shared physical capacities (request state rows, packed target queries).
     packed_graph_shape: tuple[int, int] | None = None
+    _deferred_meta: bool = False
 
     # Prefill only. Prefix IDs and image flags are right-aligned [B, lookback].
     engram_prefix_ids: torch.Tensor | None = None
@@ -549,6 +550,8 @@ class StepContext:
         state_caches: list | None = None,
         kv_quant_policy: QuantPolicy = QuantPolicy.NONE,
         require_all_logits: bool = False,
+        *,
+        skip_meta_prepare: bool = False,
     ):
         """Build step context.
 
@@ -637,7 +640,10 @@ class StepContext:
             has_logits_indices=inputs.logits_indices is not None,
         )
 
-        ret = get_backend().update_step_context(ret)
+        if skip_meta_prepare:
+            ret = get_backend().update_step_context(ret, defer_prepare=True)
+        else:
+            ret = get_backend().update_step_context(ret)
         return ret
 
     def global_is_decoding(self) -> bool:
@@ -763,6 +769,8 @@ class StepContextManager(CtxMgrBase[StepContext]):
         state_caches: list | None = None,
         kv_quant_policy: QuantPolicy = QuantPolicy.NONE,
         require_all_logits: bool = False,
+        *,
+        skip_meta_prepare: bool = False,
     ):
         """Build context."""
         return StepContext.new(
@@ -773,6 +781,7 @@ class StepContextManager(CtxMgrBase[StepContext]):
             state_caches,
             kv_quant_policy,
             require_all_logits=require_all_logits,
+            skip_meta_prepare=skip_meta_prepare,
         )
 
 

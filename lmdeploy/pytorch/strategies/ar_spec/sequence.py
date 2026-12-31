@@ -31,7 +31,6 @@ class SchedulerSequenceARSpec(SchedulerSequenceDefault):
         """Post init."""
         super().__post_init__()
         self._num_valid_ids: int = len(self.history_cache)
-        self._recompute_compact_on_resume = False
         self._strategy: ARSpecSequenceStrategy = self._seq_meta.strategy
         # MTP cache identity includes the next token used to complete the
         # draft checkpoint. Other methods retain the configured rewind policy.
@@ -149,9 +148,7 @@ class SchedulerSequenceARSpec(SchedulerSequenceDefault):
             self.prefix_cache.match_start_step = -1
             self.prefix_cache.reset_decode_turn(self)
             self._update_token_ids_inputs(token_ids)
-            if self._recompute_compact_on_resume:
-                self.state.release_paging_resources()
-                self._recompute_compact_on_resume = False
+            self._discard_stale_compact_state()
         elif mode == UpdateTokenMode.PREFILL:
             self._update_token_ids_prefill(token_ids, draft_token_ids,
                                            stop_pos=stop_pos, routed_experts=routed_experts)

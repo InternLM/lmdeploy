@@ -176,7 +176,8 @@ class FusedMoEBlockedF8(FusedMoEBase):
                  layer_idx: int = 0,
                  act_func: Callable = None,
                  output_scale: float = 1.0,
-                 fp32_acc: bool = False):
+                 fp32_acc: bool = False,
+                 act_scale_fmt: str | None = None):
 
         device = device or torch.device('cpu')
         dtype = dtype or torch.float16
@@ -184,6 +185,8 @@ class FusedMoEBlockedF8(FusedMoEBase):
         self.block_size = 128
         self.init_dist_args(all_reduce)
         self.scale_fmt = scale_fmt
+        self.act_scale_fmt = act_scale_fmt
+        self.supports_shared_router_pack = act_scale_fmt == 'ue8m0'
 
         super().__init__(
             tp=self.tp,
@@ -211,6 +214,7 @@ class FusedMoEBlockedF8(FusedMoEBase):
                 scale_fmt=scale_fmt,
                 output_scale=output_scale,
                 fp32_acc=fp32_acc,
+                act_scale_fmt=act_scale_fmt,
             ),
             enable_deterministic=build_ctx.enable_deterministic,
         )

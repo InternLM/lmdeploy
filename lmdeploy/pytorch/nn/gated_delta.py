@@ -141,6 +141,76 @@ class GatedDelta:
             allow_fused_prefill,
         )
 
+    def forward_compact(
+        self,
+        hidden_states: torch.Tensor,
+        in_proj_qkv_w: torch.Tensor | None,
+        in_proj_z_w: torch.Tensor | None,
+        in_proj_ba_w: torch.Tensor | None,
+        conv_weight: torch.Tensor,
+        conv_bias: torch.Tensor | None,
+        conv_activation: str,
+        a_log: torch.Tensor,
+        a_log_exp: torch.Tensor | None,
+        dt_bias: torch.Tensor,
+        conv_state: torch.Tensor | GatedDeltaReplayState,
+        recurrent_state: torch.Tensor | GatedDeltaReplayState,
+        gated_delta_meta: GatedDeltaMeta,
+        *,
+        num_k_heads: int,
+        num_v_heads: int,
+        head_k_dim: int,
+        head_v_dim: int,
+        conv_kernel_size: int,
+        is_chunk: bool = False,
+        fallback_qkvzba_fn: Callable[
+            [torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        ] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Run compact-state projection, conv1d, and recurrence when
+        supported."""
+        return self.impl.forward_compact(
+            hidden_states,
+            in_proj_qkv_w,
+            in_proj_z_w,
+            in_proj_ba_w,
+            conv_weight,
+            conv_bias,
+            conv_activation,
+            a_log,
+            a_log_exp,
+            dt_bias,
+            conv_state,
+            recurrent_state,
+            gated_delta_meta,
+            num_k_heads=num_k_heads,
+            num_v_heads=num_v_heads,
+            head_k_dim=head_k_dim,
+            head_v_dim=head_v_dim,
+            conv_kernel_size=conv_kernel_size,
+            is_chunk=is_chunk,
+            fallback_qkvzba_fn=fallback_qkvzba_fn,
+        )
+
+    def pack_weights(
+        self,
+        in_proj_qkv_w: torch.Tensor | None,
+        in_proj_z_w: torch.Tensor | None,
+        in_proj_ba_w: torch.Tensor | None,
+    ) -> None:
+        """Build or refresh optional packed projection buffers in the backend
+        impl."""
+        self.impl.update_weights(in_proj_qkv_w, in_proj_z_w, in_proj_ba_w)
+
+    def invalidate_packed_cache(self) -> None:
+        """Invalidate any cached packed projection buffer in the backend
+        impl."""
+        self.impl.invalidate_packed_cache()
+
+    def release_resources(self) -> None:
+        """Release any backend-owned cached buffers or streams."""
+        self.impl.release_resources()
+
 
 class CausalConv1d(nn.Module):
     """Causal conv1d wrapper."""

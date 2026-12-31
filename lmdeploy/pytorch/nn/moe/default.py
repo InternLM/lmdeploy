@@ -9,6 +9,7 @@ from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.moe import FusedMoEBuildSpec
 from lmdeploy.pytorch.distributed import get_dist_manager, get_ep_world_rank, get_tp_world_rank
 from lmdeploy.pytorch.models.patch import get_build_model_context
+from lmdeploy.pytorch.weight_loader.model_weight_loader import default_weight_loader
 
 from .base import DispatchInputs, FusedMoEBase, MoeType, moe_gather_inputs, moe_reduce, update_dims
 
@@ -132,7 +133,8 @@ class FusedMoE(FusedMoEBase):
                  layer_idx: int = 0,
                  act_func: Callable = None,
                  output_scale: float = 1.0,
-                 fp32_acc: bool = False):
+                 fp32_acc: bool = False,
+                 gate_up_layout: str = 'gate_up'):
 
         device = device or torch.device('cpu')
         dtype = dtype or torch.float16
@@ -149,6 +151,8 @@ class FusedMoE(FusedMoEBase):
         dist_ctx = get_dist_manager().current_context()
         self.ep_size, rank = get_ep_world_rank()
         build_ctx = get_build_model_context()
+        local_ffn_dim = ffn_dim if self.ep_size > 1 else ffn_dim // self.tp
+        effective_layout = gate_up_layout if (self.tp == 1 and self.ep_size == 1) else 'gate_up'
         self.impl = get_backend().build_op(
             FusedMoEBuildSpec(
                 top_k=top_k,
@@ -158,10 +162,12 @@ class FusedMoE(FusedMoEBase):
                 ep_size=self.ep_size,
                 ep_group=dist_ctx.ep_gpu_group,
                 layer_idx=layer_idx,
-                output_dtype=torch.bfloat16,
+                output_dtype=dtype if self.ep_size == 1 else torch.bfloat16,
                 num_max_dispatch_tokens_per_rank=build_ctx.deep_ep_max_tokens_per_rank,
                 output_scale=output_scale,
                 fp32_acc=fp32_acc,
+                ffn_dim=local_ffn_dim,
+                gate_up_layout=effective_layout,
             ),
             enable_deterministic=build_ctx.enable_deterministic,
         )
@@ -200,6 +206,12 @@ class FusedMoE(FusedMoEBase):
             expert_list=expert_list,
             expert_id_mapper=expert_id_mapper,
         )
+        if gate_up_layout == 'interleaved_up_gate_32' and hasattr(self.impl, 'load_gate_up'):
+            self.gate_up.weight.weight_loader = self.impl.load_gate_up
+            self.down.weight.weight_loader = default_weight_loader
+        elif gate_up_layout == 'interleaved_up_gate_32' and self.tp == 1 and self.ep_size == 1:
+            self.gate_up.weight.weight_loader = default_weight_loader
+            self.down.weight.weight_loader = default_weight_loader
 
         self.hidden_dim = hidden_dim
         self.ffn_dim = ffn_dim
@@ -207,6 +219,8 @@ class FusedMoE(FusedMoEBase):
         self.dtype = dtype
         self.device = device
         self.act_func = act_func
+        self.gate_up_layout = gate_up_layout
+        self.supports_shared_router_pack = False
 
     def update_weights(self):
         """Update weights."""

@@ -40,6 +40,8 @@ class NodeStateCheckpoint:
     last_access_time: float = 0.0
     # Unified mode owns a physical immutable unit, not a reusable snapshot slot.
     state_reference: StateReference | None = None
+    # Qwen4 can continue a short restore with the producer's indexed GDN.
+    indexed_gdn: bool = False
     # A final Store save can use the immutable trie path from this block
     # through the checkpoint. None means ineligible or already submitted.
     deferred_start_block: int | None = None

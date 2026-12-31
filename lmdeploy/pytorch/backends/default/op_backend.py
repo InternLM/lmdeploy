@@ -21,15 +21,25 @@ class DefaultOpsBackend(OpsBackend):
         from ..attention import V41AttentionBuildSpec
         from ..awq_modules import LinearW4A16BuildSpec
         from ..blockedf8_modules import V41GroupedWoABuildSpec
+        from ..causal_conv1d import CausalConv1dBuildSpec
         from ..compressor import V41CompressorBuildSpec
         from ..embedding import EmbeddingBuildSpec
+        from ..gated_delta_rule import GatedDeltaMetaBuildSpec, GatedDeltaRuleBuildSpec
+        from ..gated_residual import GatedResidualBuildSpec
         from ..hc_prepost import HCPrePostBuildSpec
         from ..indexer import V41IndexerBuildSpec
         from ..linear import LinearBuildSpec
-        from ..moe import SoftmaxTopKBuildSpec
+        from ..moe import (
+            FusedMoEBlockedF8BuildSpec,
+            FusedMoEBuildSpec,
+            SharedMoECombineBuildSpec,
+            SoftmaxTopKBuildSpec,
+        )
         from ..moe_router import RouterGemmBuildSpec, RouterNoauxTCBuildSpec
         from ..multinomial_sampling import MultinomialSamplingBuildSpec
         from ..norm import LayerNormBuildSpec, RMSNormBuildSpec, RMSNormGatedBuildSpec
+        from ..ple import PLEBuildSpec
+        from ..qsa import QSAAttentionBuildSpec
         from ..rejection_sampling import RejectionSamplingBuildSpec
         from ..rotary_embedding import RotaryEmbeddingBuildSpec
         from ..v41_engram import V41EngramOpsBuildSpec
@@ -66,7 +76,16 @@ class DefaultOpsBackend(OpsBackend):
             return cast(ImplT, DefaultApplyRotaryEmbImpl(enable_fp32_compute=spec.enable_fp32_compute))
         if isinstance(spec, RMSNormBuildSpec):
             from .norm import DefaultRMSNormImpl
-            return cast(ImplT, DefaultRMSNormImpl(spec.hidden_size, spec.eps))
+            return cast(
+                ImplT,
+                DefaultRMSNormImpl(
+                    spec.hidden_size,
+                    spec.eps,
+                    num_groups=spec.num_groups,
+                    variant=spec.variant,
+                    unfolded_offset=spec.unfolded_offset,
+                ),
+            )
         if isinstance(spec, RMSNormGatedBuildSpec):
             from .norm import DefaultRMSNormGatedImpl
             return cast(ImplT, DefaultRMSNormGatedImpl(spec.hidden_size, spec.eps, spec.activation))
@@ -81,7 +100,94 @@ class DefaultOpsBackend(OpsBackend):
             return cast(ImplT, DefaultRejectionSamplingImpl())
         if isinstance(spec, SoftmaxTopKBuildSpec):
             from .moe import DefaultSoftmaxTopKImpl
-            return cast(ImplT, DefaultSoftmaxTopKImpl(spec.top_k, spec.dim, n_groups=spec.n_groups))
+            return cast(
+                ImplT,
+                DefaultSoftmaxTopKImpl(
+                    spec.top_k,
+                    spec.dim,
+                    n_groups=spec.n_groups,
+                    renormalize=spec.renormalize,
+                    deterministic_tie_break=spec.deterministic_tie_break,
+                ),
+            )
+        if isinstance(spec, FusedMoEBuildSpec):
+            from .moe import DefaultFusedMoEImpl
+            return cast(
+                ImplT,
+                DefaultFusedMoEImpl(
+                    spec.top_k,
+                    spec.num_experts,
+                    renormalize=spec.renormalize,
+                    output_scale=spec.output_scale,
+                    fp32_acc=spec.fp32_acc,
+                    gate_up_layout=spec.gate_up_layout,
+                ),
+            )
+        if isinstance(spec, FusedMoEBlockedF8BuildSpec):
+            from .moe import DefaultFusedMoEBlockedF8Impl
+            impl = DefaultFusedMoEBlockedF8Impl(
+                spec.top_k,
+                spec.num_experts,
+                renormalize=spec.renormalize,
+                block_size=spec.block_size,
+                out_dtype=spec.output_dtype,
+                output_scale=spec.output_scale,
+                fp32_acc=spec.fp32_acc,
+                act_scale_fmt=spec.act_scale_fmt,
+            )
+            impl.set_scale_fmt(spec.scale_fmt)
+            return cast(ImplT, impl)
+        if isinstance(spec, SharedMoECombineBuildSpec):
+            from .moe import DefaultSharedMoECombineImpl
+            return cast(
+                ImplT,
+                DefaultSharedMoECombineImpl(
+                    spec.num_experts,
+                    spec.top_k,
+                    spec.hidden_dim,
+                    spec.shared_ffn_dim,
+                ),
+            )
+        if isinstance(spec, CausalConv1dBuildSpec):
+            from .gated_delta_rule import DefaultCausalConv1dImpl
+            return cast(ImplT, DefaultCausalConv1dImpl(indexed_state=spec.indexed_state))
+        if isinstance(spec, GatedDeltaMetaBuildSpec):
+            from .gated_delta_rule import DefaultGatedDeltaMetaImpl
+            return cast(ImplT, DefaultGatedDeltaMetaImpl(indexed_state=spec.indexed_state, use_kda=spec.use_kda))
+        if isinstance(spec, GatedDeltaRuleBuildSpec):
+            from .gated_delta_rule import DefaultGatedDeltaRuleImpl
+            return cast(ImplT, DefaultGatedDeltaRuleImpl(indexed_state=spec.indexed_state))
+        if isinstance(spec, GatedResidualBuildSpec):
+            from .gated_residual import DefaultGatedResidualImpl
+            return cast(
+                ImplT,
+                DefaultGatedResidualImpl(
+                    spec.hidden_size,
+                    spec.hc_count,
+                    spec.hc_lowrank,
+                    spec.eps,
+                    use_combine=spec.use_combine,
+                    tiled_norm=spec.tiled_norm,
+                ),
+            )
+        if isinstance(spec, PLEBuildSpec):
+            from .ple import DefaultPLEImpl
+            return cast(
+                ImplT,
+                DefaultPLEImpl(
+                    spec.hidden_size,
+                    spec.hc_count,
+                    spec.ple_embed_dim,
+                    spec.ngram_size,
+                    spec.heads_per_ngram,
+                    spec.ple_conv_kernel_size,
+                    spec.eos_token_id,
+                    eps=spec.eps,
+                ),
+            )
+        if isinstance(spec, QSAAttentionBuildSpec):
+            from .qsa import DefaultQSAAttentionImpl
+            return cast(ImplT, DefaultQSAAttentionImpl(spec))
         if isinstance(spec, EmbeddingBuildSpec):
             from .embedding import DefaultEmbeddingImpl
             return cast(ImplT, DefaultEmbeddingImpl(spec.start_index, spec.end_index))

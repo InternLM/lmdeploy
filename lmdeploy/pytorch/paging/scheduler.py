@@ -123,6 +123,7 @@ class Scheduler:
         seq_meta.compact_prefill_checkpoint_stride = (
             64 if compact_capacity is not None and (cache_config.enable_prefix_caching
                                                    or cache_config.num_store_state_caches) else 0)
+        seq_meta.preserve_prefill_chunks = cache_config.prefill_checkpoint_planner is not None
         seq_meta.internal_prefill_checkpoint_stride = (
             int(getattr(cache_config, 'internal_prefill_checkpoint_stride', 0) or 0)
             if compact_capacity is None and self.is_ssm and cache_config.enable_prefix_caching
@@ -154,7 +155,8 @@ class Scheduler:
                                    enabled=self.cache_config.enable_prefix_caching,
                                    cache_config=cache_config,
                                    preserve_writable_blocks=bool(cache_config.num_store_state_caches),
-                                   checkpoint_state_manager=checkpoint_state_manager)
+                                   checkpoint_state_manager=checkpoint_state_manager,
+                                   exact_kv=cache_config.prefix_cache_exact_kv)
         self.hot_swa = self.block_trie.hot_swa
         self.sequence_lifecycle = SequenceLifecycle(
             seq_manager=self.seq_manager,
@@ -528,6 +530,15 @@ class Scheduler:
                 continue
             if self.kv_load_coordinator.defer_stop_if_loading(seq):
                 continue
+            state_manager = self.state_manager
+            if (isinstance(state_manager, SSMStateManager) and state_manager.capacity.bank_width == 1
+                    and state_manager.is_allocated(seq)
+                    and (not seq.state.can_release_blocks()
+                         or any(access.bank_ids for access in state_manager.bank_for(seq).accesses))):
+                # A queued forward can outlive cancellation and advance the
+                # single native state unit; physical KV blocks are held by
+                # SequenceLifecycle until forward completion.
+                seq._recompute_compact_on_resume = True
             self.finish_swa(seq)
             seq.state.stop()
 

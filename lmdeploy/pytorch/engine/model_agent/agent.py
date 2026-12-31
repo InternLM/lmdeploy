@@ -373,6 +373,13 @@ def model_forward(
     with torch.cuda.stream(stream), step_ctx_manager(model.ctx_mgr):
         # forward
         ctx_mgr = model.ctx_mgr
+        can_defer_meta = (
+            getattr(model, 'supports_deferred_step_meta', False)
+            and getattr(get_backend(), 'supports_deferred_step_meta', False)
+            and inputs.is_decoding and inputs.max_q_seqlen == 1
+            and not inputs.is_dummy and inputs.vision_inputs is None
+            and inputs.dp_meta is None and not inputs.enable_microbatch
+        )
         context = ctx_mgr.build_context(
             inputs=inputs,
             model_config=model_config,
@@ -381,6 +388,7 @@ def model_forward(
             state_caches=state_cache_engine.state_caches,
             kv_quant_policy=cache_engine.cache_config.quant_policy,
             require_all_logits=require_all_logits,
+            skip_meta_prepare=can_defer_meta,
         )
 
         # Attach operator-owned block caches and configured state caches.
@@ -882,7 +890,7 @@ class BaseModelAgent:
                     torch.cuda.synchronize()
                     logger.debug('Warmup extra prefill batch=%d q_len=%d done.', extra_bs, extra_q)
 
-    def _decode_warmup_variants(self):
+    def _decode_warmup_variants(self, batch_size: int | None = None):
         runner = self.patched_model
         backend = getattr(runner, 'backend_config', None)
         if (getattr(self.spec_agent, 'packed_verification', None) is not None
@@ -891,8 +899,9 @@ class BaseModelAgent:
             # Eager GLM still has two KPool paths even without graph capture.
             variants = getattr(runner.get_model(), 'get_decode_warmup_variants', None)
             if variants is not None:
-                return variants()
-        return runner.get_decode_warmup_variants()
+                return variants() if batch_size is None else variants(batch_size)
+        return runner.get_decode_warmup_variants() if batch_size is None else runner.get_decode_warmup_variants(
+            batch_size)
 
     def warmup(self):
         """warmup."""
@@ -933,7 +942,9 @@ class BaseModelAgent:
                     inputs.build_dp_meta([num_tokens] * world_size)
                     inputs.dp_meta.dp_is_decoding = True
                 logger.debug(f'Warmup decoding num_tokens={num_tokens} start.')
-                for overrides in plan.decode_variants:
+                decode_variants = plan.decode_variants if self._is_dflash2_ep8() else self._decode_warmup_variants(
+                    num_tokens)
+                for overrides in decode_variants:
                     if packed is not None and packed.graphs:
                         packed.warmup_native(self, inputs, overrides)
                     else:
@@ -1089,9 +1100,20 @@ class BaseModelAgent:
             logprobs=input_logprobs,
         )
 
+    def _cleanup_guided_sessions(self, sampling_inputs: SamplingInputs | None) -> None:
+        """Drain finished guided-decoding sessions before any early return."""
+        to_cleanup = getattr(sampling_inputs, 'session_to_cleanup', None)
+        if to_cleanup:
+            manager = getattr(self, 'guided_decoding_manager', None)
+            if manager is not None:
+                for session_id in to_cleanup:
+                    manager.remove_processor(session_id)
+            sampling_inputs.session_to_cleanup = []
+
     async def async_sampling_logits(self, logits: torch.Tensor, inputs: ModelInputs,
                                     extra_inputs: ExtraInputs, sampling_inputs: SamplingInputs):
         """Sampling logits."""
+        self._cleanup_guided_sessions(sampling_inputs)
         if self.spec_agent.is_enabled():
             target_logits = getattr(extra_inputs, 'target_logits', None)
             if target_logits is not None and target_logits.device.type == 'npu':
@@ -1555,6 +1577,7 @@ class BaseModelAgent:
         kv_connector_metadata=None,
     ):
         """Asyc forward task."""
+        self._cleanup_guided_sessions(sampling_inputs)
 
         dist_ctx = get_dist_manager().current_context()
         dist_config = dist_ctx.dist_config
@@ -1603,6 +1626,7 @@ class BaseModelAgent:
                 delta,
                 sampling_inputs,
             )
+            self._cleanup_guided_sessions(sampling_inputs)
         elif not inputs.is_dummy:
             # Propagate the batch maximum for callers that bypass scheduler metadata.
             cache = getattr(self, 'cache_config', None)
