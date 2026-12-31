@@ -512,7 +512,8 @@ def test_scheduler_preserves_usage_after_decode_preemption_and_admission_rollbac
     assert scheduler.block_manager.get_num_free_gpu_blocks() == 0
     assert scheduler.schedule_running([seq]) == [False]
     assert seq.status == MessageStatus.WAITING
-    assert seq.num_blocks == 3
+    # A preempted hybrid row cannot resume its in-place state slot.
+    assert seq.num_blocks == (0 if ssm else 3)
     assert seq.cached_tokens == expected_cached_tokens
     assert scheduler.schedule(is_prefill=True).running == []
     assert seq.num_history_ids == seq.num_blocks == 0

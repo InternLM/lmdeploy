@@ -693,13 +693,21 @@ class Scheduler:
 
     def preempt_seqs(self, seqs: Iterable[SchedulerSequence]) -> None:
         """Return invalid decode sequences to their evictable queue states."""
+        # The legacy state cache is updated in place by every dispatched
+        # forward. Prefetch schedules one step ahead, so the forward already
+        # queued for a running row may have consumed the input token whose
+        # output is now dropped. Re-prefilling that token on the retained slot
+        # would apply it twice: KV rewrites are idempotent, recurrent updates
+        # are not. Recompute such rows instead of resuming the retained state.
+        drop_running_state = self.is_ssm and not isinstance(self.state_manager, SSMStateManager)
         for seq in seqs:
             # Prefetch cleanup also visits finished rows and rows that were
             # already evicted by schedule_running in the same turn.
             active = seq.status in (MessageStatus.READY, MessageStatus.RUNNING)
             if seq.prefill_trace is not None:
                 seq.prefill_trace.preempt()
-            if seq.status == MessageStatus.RUNNING:
+            was_running = seq.status == MessageStatus.RUNNING
+            if was_running:
                 seq.state.deactivate()
             # A prefill retry can roll back retained blocks before another
             # request reclaims them through the eviction helper.
@@ -709,6 +717,8 @@ class Scheduler:
             seq.state.evict()
             if active and seq.status == MessageStatus.WAITING:
                 self._num_preemptions += 1
+            if was_running and drop_running_state:
+                seq.state.release_paging_resources()
 
     @contextmanager
     def seqs_migration_activation(self, running: SeqList):
