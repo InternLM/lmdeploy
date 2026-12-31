@@ -57,6 +57,7 @@ class ARSpecExtraInputs(ExtraInputs):
     stop_pos: torch.Tensor | None = None
     target_state_committed: bool = False
     logprobs: Any = None
+    context_lengths: torch.Tensor | None = None
     # Per-step decision after stop handling and attention TP broadcast.
     effective_accepted: torch.Tensor | None = None
     swa_stopped: torch.Tensor | None = None
@@ -164,6 +165,7 @@ class ARSpecExtraInputs(ExtraInputs):
         next_token_ids = self.next_token_ids[indices] if self.next_token_ids is not None else None
         last_token_indices = self.last_token_indices[indices] if self.last_token_indices is not None else None
         stop_pos = self.stop_pos[indices] if self.stop_pos is not None else None
+        context_lengths = self.context_lengths[indices] if self.context_lengths is not None else None
         effective_accepted = self.effective_accepted[indices] if self.effective_accepted is not None else None
         swa_stopped = self.swa_stopped[indices] if self.swa_stopped is not None else None
         new_probs = None
@@ -188,6 +190,7 @@ class ARSpecExtraInputs(ExtraInputs):
                                  output_token_ids=output_token_ids,
                                  stop_pos=stop_pos,
                                  target_state_committed=self.target_state_committed,
+                                 context_lengths=context_lengths,
                                  effective_accepted=effective_accepted,
                                  swa_stopped=swa_stopped,
                                  proposal=self.proposal.select(indices) if self.proposal is not None else None,

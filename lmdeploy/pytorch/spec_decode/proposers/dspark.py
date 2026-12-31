@@ -103,6 +103,31 @@ class DSpark(DFlash):
             self._draft_model().warmup_decode(cache_engine, inputs.input_ids.device, eager_mode=eager)
         return super().prepare_warmup_forward(inputs, cache_engine)
 
+    def __init__(self, specdecode_config, device=None):
+        super().__init__(specdecode_config, device=device)
+        self.skip_nonfinal_context = self._is_bundled()
+
+    @property
+    def context_window(self):
+        if not self._is_bundled():
+            return 0
+        from ...consts import V41_WINDOW_SIZE
+        return V41_WINDOW_SIZE
+
+    def _can_skip_context(self, inputs, cache_engine):
+        if self._is_bundled() and (inputs.swa_force_exact or inputs.state_save_dst_slots is not None
+                                   or getattr(cache_engine.cache_config, 'has_store_checkpoints', False)):
+            return False
+        return super()._can_skip_context(inputs, cache_engine)
+
+    def materialize_context(self, model_inputs, extra_inputs, cache_engine):
+        if not self._is_bundled():
+            return super().materialize_context(model_inputs, extra_inputs, cache_engine)
+        if self._can_skip_context(model_inputs, cache_engine) or model_inputs.is_dummy:
+            return
+        context, hidden, lengths, _ = self._prepare_context_materialization(model_inputs, extra_inputs)
+        self._materialize_context(context, hidden, cache_engine, accepted_lengths=lengths)
+
     def _is_bundled(self) -> bool:
         return getattr(getattr(self.specdecode_config, 'dspark', None), 'bundled_draft', False)
 
@@ -175,8 +200,9 @@ class DSpark(DFlash):
             self._prepare_context_materialization(model_inputs, extra_inputs)
         query_inputs = self._build_query_inputs(model_inputs, context_lengths, extra_inputs.next_token_ids,
                                                 query_start_positions=query_starts)
-        self._materialize_context(context_inputs, target_hidden, cache_engine,
-                                  **({'accepted_lengths': context_lengths} if self._is_bundled() else {}))
+        if not model_inputs.is_dummy and not self._can_skip_context(model_inputs, cache_engine):
+            self._materialize_context(context_inputs, target_hidden, cache_engine,
+                                      **({'accepted_lengths': context_lengths} if self._is_bundled() else {}))
         query_inputs = prepare_query(self, query_inputs, cache_engine)
         outputs = self._forward(query_inputs, cache_engine=cache_engine)
         from ...models.deepseek_v41.dspark import run_dspark_propose_epilogue

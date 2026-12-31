@@ -238,6 +238,7 @@ class SequenceMeta:
     store_checkpoint_interval: int = 0
     prefix_cache_checkpoint_block_size: int = 0
     prefix_cache_token_lookahead: int = 0
+    mixed_prefill_min_final_chunk_tokens: int = 0
     enable_metrics: bool = False
 
 

@@ -73,25 +73,43 @@ class BaseSpecModelAgent:
     def get_planned_draft_num_tokens(self, inputs: ModelInputs) -> int:
         """Plan DP draft load before the target forward, using only host
         metadata."""
-        from .proposers.base import ProposalMethod
-        if self.method != 'dspark' and self.get_proposal_method() != ProposalMethod.DIFFUSION:
-            return inputs.input_ids.numel()
         count = getattr(inputs, 'num_draft_seqs', None)
-        if count is not None:
-            if isinstance(count, torch.Tensor) and count.device.type != 'cpu':
-                raise ValueError('Planned draft counts must be computed by the host scheduler.')
-            num_seqs = int(count)
-        elif hasattr(inputs, 'draft_batch_size'):
-            num_seqs = inputs.draft_batch_size()
-        else:
+        if (count is None and hasattr(inputs, 'draft_batch_size') and hasattr(self, 'num_spec_tokens')
+                and (not inputs.is_mixed_batch or inputs.prefill_layout is not None)):
+            from .proposers.base import ProposalMethod
+            if self.get_proposal_method() != ProposalMethod.DIFFUSION:
+                return inputs.input_ids.numel()
+            width = getattr(getattr(self, 'proposer', None), 'draft_query_len', None)
+            if width is None:
+                # Proposer-less TP followers use the same method-specific geometry as the owner.
+                config = getattr(self, 'specdecode_config', None)
+                policy = getattr(config, self.method, config)
+                width = getattr(policy, 'draft_query_len', None) or self.num_spec_tokens + 1
+            return max(1, inputs.draft_batch_size()) * width
+        # Legacy schedulers may supply an explicit count or a CPU emission mask.
+        if getattr(self, 'method', None) != 'dspark':
             return inputs.input_ids.numel()
-        width = getattr(getattr(self, 'proposer', None), 'draft_query_len', None)
-        if width is None:
-            config = getattr(self, 'specdecode_config', None)
-            policy = getattr(config, self.method, config)
-            width = getattr(policy, 'draft_query_len', None) or getattr(self, 'num_spec_tokens', 0) + 1
+        if count is None and not getattr(inputs, 'is_mixed_batch', False):
+            return inputs.input_ids.numel()
+
+        def host_count(value):
+            if isinstance(value, torch.Tensor) and value.device.type != 'cpu':
+                raise ValueError('Mixed draft counts must be computed by the host scheduler.')
+            return int(value)
+
+        if count is None:
+            decode = host_count(inputs.num_decode_seqs)
+            final = getattr(inputs, 'num_final_prefill_seqs', None)
+            if final is None:
+                mask = getattr(inputs, 'seq_emits_token_mask', None)
+                if mask is None:
+                    mask = getattr(inputs, 'prefill_is_last_chunk', None)
+                if mask is None or (isinstance(mask, torch.Tensor) and mask.device.type != 'cpu'):
+                    raise ValueError('Mixed draft planning requires a host draft count or host emission mask.')
+                final = sum(bool(flag) for flag in mask[decode:])
+            count = decode + host_count(final)
         # Even a rank with zero emitting sequences participates in draft EP.
-        return max(1, num_seqs) * width
+        return max(1, host_count(count)) * self.specdecode_config.dspark.draft_query_len
 
     def get_proposal_method(self):
         """Return the proposal protocol, including on proposer-less followers.
@@ -240,7 +258,9 @@ class BaseSpecModelAgent:
 
         is_decoding = model_inputs.is_decoding
 
-        if not is_decoding:
+        if getattr(model_inputs, 'is_mixed_batch', False):
+            hidden_states = hidden_states.index_select(1, model_inputs.logits_indices)
+        elif not is_decoding:
             logits_indices = model_inputs.seq_length.cumsum(0) - 1
             hidden_states = hidden_states[:, logits_indices]
         aux = output.pop('aux_hidden_states', None)

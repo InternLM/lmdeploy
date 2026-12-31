@@ -76,6 +76,9 @@ class ARStoppingCriteria(StoppingCriteria):
         new_num_appendable = torch.cat([self.num_appendable_ids, other.num_appendable_ids], dim=0)
         return ARStoppingCriteria(num_appendable_ids=new_num_appendable)
 
+    def select_rows(self, rows):
+        return ARStoppingCriteria(num_appendable_ids=self.num_appendable_ids[rows])
+
     def update(self, delta: ModelInputsDelta):
         """Update stopping criteria."""
         if delta.is_identity and delta.indices is None:

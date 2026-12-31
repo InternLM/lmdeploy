@@ -1419,7 +1419,8 @@ class PackedBatch:
         estimator = self.policy.estimator
         previous = None
         predicted = None
-        predict_next = not (self.original.is_chunk and not self.original.is_last_chunk)
+        predict_next = getattr(self.original, 'is_mixed_batch', False) or not (
+            self.original.is_chunk and not self.original.is_last_chunk)
         if self.layout is not None:
             verified = self.layout.verified
             output.verified_lengths = verified

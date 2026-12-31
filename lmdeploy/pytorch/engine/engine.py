@@ -224,6 +224,11 @@ class Engine(EngineBase):
             trust_remote_code=trust_remote_code,
         )
         self.executor.init()
+        scheduler_config.resolve_mixed(self.model_config.capabilities, cache_config.mixed_explicit, warn=False)
+        scheduler_config.enable_mixed_prefill_decode = self.executor.cache_config.enable_mixed_prefill_decode
+        scheduler_config.mixed_prefill_min_final_chunk_tokens = (
+            self.executor.cache_config.mixed_prefill_min_final_chunk_tokens)
+        scheduler_config.max_prefill_token_num = self.executor.cache_config.max_prefill_token_num
 
         # strategies
         self.strategy_factory = build_strategy_factory(self.model_config, self.executor.misc_config,
@@ -377,7 +382,15 @@ class Engine(EngineBase):
 
     def _get_max_session_len(self):
         """Get max session len."""
-        return self.cache_config.resolve_session_len(self.scheduler_config.max_session_len)
+        # A wide speculative verifier can require more than a full page
+        # even with interval preallocation disabled.
+        required = 0
+        if getattr(self, 'specdecode_config', None) is not None:
+            required = self.engine_strategy.get_num_required_tokens()
+        return self.cache_config.resolve_session_len(
+            self.scheduler_config.max_session_len,
+            min_reserved_tokens=required,
+        )
 
     def _on_add_session(self, reqs: list[Request], **kwargs):
         """On add session callback."""

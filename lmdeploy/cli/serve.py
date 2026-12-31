@@ -185,6 +185,7 @@ class SubCliServe:
         ep_act = ArgumentHelper.ep(pt_group)
         ArgumentHelper.dcp(pt_group)
         ArgumentHelper.enable_microbatch(pt_group)
+        ArgumentHelper.mixed_prefill_decode(pt_group)
         ArgumentHelper.enable_eplb(pt_group)
         pt_group.add_argument('--moe-backend',
                               choices=['default', 'deepgemm_mega_moe'],
@@ -309,6 +310,9 @@ class SubCliServe:
                 piecewise_cudagraph_max_tokens=args.piecewise_cudagraph_max_tokens,
                 cudagraph_capture_batch_sizes=args.cudagraph_capture_batch_sizes,
                 enable_microbatch=args.enable_microbatch,
+                max_mixed_prefill_tokens=getattr(args, 'max_mixed_prefill_tokens', 0),
+                **({'enable_mixed_prefill_decode': True}
+                   if getattr(args, 'enable_mixed_prefill_decode', False) else {}),
                 enable_eplb=args.enable_eplb,
                 moe_backend=moe_backend,
                 enable_metrics=not args.disable_metrics,

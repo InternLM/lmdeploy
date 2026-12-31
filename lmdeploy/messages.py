@@ -489,6 +489,21 @@ def validate_sm90_mega_moe_topology(dp: int, ep: int, tp: int, device_type: str 
         raise ValueError('SM90 MegaMoE requires moe_tp_size=1 for unsharded routed experts.')
 
 
+def _track_mixed_override(cls):
+    """Distinguish an omitted keyword from an explicit False without changing
+    the public default."""
+    from functools import wraps
+    init = cls.__init__
+
+    @wraps(init)
+    def configured(self, *args, **kwargs):
+        self._mixed_explicit = 'enable_mixed_prefill_decode' in kwargs
+        init(self, *args, **kwargs)
+
+    cls.__init__ = configured
+    return cls
+
+
 class _UnsetInt(int):
     """Integer default sentinel equal to its base int until resolved."""
 
@@ -500,6 +515,7 @@ _TRACKED_CACHE_DEFAULTS: dict[str, Any] = {
 }
 
 
+@_track_mixed_override
 @dataclass
 class PytorchEngineConfig:
     """PyTorch Engine Config.
@@ -534,6 +550,10 @@ class PytorchEngineConfig:
             would be allocate according to current environment.
         adapters: The path configs to lora adapters.
         max_prefill_token_num: tokens per iteration.
+        enable_mixed_prefill_decode: allow compatible prompts to share a decode forward.
+        max_mixed_prefill_tokens: Soft prefill budget per mixed step. Zero selects a dynamic budget.
+            A protected final chunk may raise it to min(available room, 2 * mixed_prefill_min_final_chunk_tokens - 1).
+            Available room is max_prefill_token_num minus decode verification tokens.
         piecewise_cudagraph_max_tokens: Enable piecewise CUDA graph and set its
             maximum captured prefill token bucket. If not specified, piecewise
             CUDA graph is disabled.
@@ -644,6 +664,8 @@ class PytorchEngineConfig:
     moe_tp_size: int = None
     cache_max_entry_count: float = 0.8
     prefill_interval: int = 16
+    enable_mixed_prefill_decode: bool = field(default=False, kw_only=True)
+    max_mixed_prefill_tokens: int = field(default=0, kw_only=True)
     block_size: int = 64
     kernel_block_size: int = -1
     num_cpu_blocks: int = 0
@@ -719,6 +741,8 @@ class PytorchEngineConfig:
 
     def __post_init__(self):
         """Check input validation."""
+        if self.max_mixed_prefill_tokens < 0:
+            raise ValueError('max_mixed_prefill_tokens must be non-negative')
         if self.moe_backend not in ('default', 'deepgemm_mega_moe'):
             raise ValueError(f'Unsupported PyTorch MoE backend: {self.moe_backend!r}.')
         if self.moe_backend != 'default':

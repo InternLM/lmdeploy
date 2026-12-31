@@ -310,9 +310,19 @@ class EngramHasher(nn.Module):
         prefix_ids: torch.Tensor,
         prefix_len: torch.Tensor,
         prefix_image_mask: torch.Tensor | None = None,
+        *,
+        num_decode_seqs: int = 0,
     ) -> None:
-        """Replace stale history using left-padded raw IDs immediately
-        preceding this chunk."""
+        """Seed prompt histories only.
+
+        The verifier uses the live history in its transaction.
+        """
+        if num_decode_seqs:
+            state_ids = state_ids[num_decode_seqs:]
+            prefix_ids = prefix_ids[num_decode_seqs:]
+            prefix_len = prefix_len[num_decode_seqs:]
+            if prefix_image_mask is not None:
+                prefix_image_mask = prefix_image_mask[num_decode_seqs:]
         width = self.hist_width
         batch = state_ids.numel()
         if not width or not batch:

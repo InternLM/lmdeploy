@@ -267,6 +267,12 @@ class ARSpecSequenceStrategy(ARSequenceStrategy):
                 continue
             routed_experts = all_routed_experts[idx].numpy() if all_routed_experts is not None else None
             model_meta = model_metas[idx] if model_metas is not None else None
+            if (not is_decoding and getattr(model_inputs, 'prefill_layout', None) is not None
+                    and msg.sampling_param.max_new_tokens == 0):
+                msg.update_token_ids(np.empty(0, dtype=np.int64), model_meta=model_meta,
+                                     mode=UpdateTokenMode.PREFILL, stop_pos=0, routed_experts=routed_experts)
+                msg.finish()
+                continue
             cur_draft_tokens = draft_token_ids[idx] if draft_token_ids is not None else None
             pos = int(stop_pos[idx])
             if (

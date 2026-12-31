@@ -12,7 +12,7 @@ from ...model_inputs import ModelInputs, step_ctx_manager
 from ...strategies.ar_spec.model_agent import ARSpecExtraInputs
 from ...strategies.base.model_agent import effective_accepted_lengths
 from ..block_parallel import context_inputs as prepare_context_inputs
-from ..block_parallel import prepare_query
+from ..block_parallel import has_query, prepare_query
 from ..packed_verification import PackedVerification, median_latency
 from ..packed_verification import VerificationLayout as PackedVerificationLayout
 from ..proposal import CandidateProposal
@@ -149,6 +149,8 @@ class DFlash(BaseSpecProposer):
 
     def _context_lengths(self, model_inputs: ModelInputs, extra_inputs: ARSpecExtraInputs):
         """Resolve committed context lengths visible to DFlash."""
+        if getattr(extra_inputs, 'context_lengths', None) is not None:
+            return extra_inputs.context_lengths
         if extra_inputs.num_rejected_tokens is None:
             return model_inputs.seq_length
         rejected = extra_inputs.num_rejected_tokens.to(dtype=model_inputs.seq_length.dtype)
@@ -323,6 +325,12 @@ class DFlash(BaseSpecProposer):
         )
         return context_inputs, target_hidden, context_lengths, query_start_positions
 
+    def _can_skip_context(self, inputs: ModelInputs, cache_engine: CacheEngine) -> bool:
+        if not getattr(self, 'skip_nonfinal_context', False):
+            return False
+        floor = getattr(getattr(cache_engine, 'cache_config', None), 'mixed_prefill_min_final_chunk_tokens', 0)
+        return inputs.has_safe_nonfinal_tail(floor)
+
     def materialize_context(
         self,
         model_inputs: ModelInputs,
@@ -334,6 +342,8 @@ class DFlash(BaseSpecProposer):
         if cache_engine is None:
             raise RuntimeError('DFlash requires a draft cache engine for context K/V materialization.')
 
+        if self._can_skip_context(model_inputs, cache_engine):
+            return
         context_inputs, target_hidden, _, _ = self._prepare_context_materialization(model_inputs, extra_inputs)
         self._materialize_context(context_inputs, target_hidden, cache_engine)
 
@@ -395,9 +405,10 @@ class DFlash(BaseSpecProposer):
         query_inputs = self._build_query_inputs(model_inputs, context_lengths, extra_inputs.next_token_ids,
                                                 query_start_positions=query_start_positions)
 
-        self._materialize_context(context_inputs, target_hidden, cache_engine)
+        if not self._can_skip_context(model_inputs, cache_engine):
+            self._materialize_context(context_inputs, target_hidden, cache_engine)
         local_batch = model_inputs.seq_length.numel()
-        active = not model_inputs.is_dummy and not (model_inputs.is_chunk and not model_inputs.is_last_chunk)
+        active = has_query(model_inputs)
         query_inputs = prepare_query(self, query_inputs, cache_engine)
         with record_function('dflash_query_forward'):
             outputs = self._forward(query_inputs, cache_engine=cache_engine)
@@ -495,8 +506,7 @@ class DFlash(BaseSpecProposer):
         extra_inputs.draft_features = None
         extra_inputs.draft_probs = None
         plan = model_inputs.dp_meta.block_plan if model_inputs.dp_meta is not None else None
-        skip_query = (not plan.run_query if plan is not None else
-                      model_inputs.is_dummy or (model_inputs.is_chunk and not model_inputs.is_last_chunk))
+        skip_query = not plan.run_query if plan is not None else not has_query(model_inputs)
         if skip_query:
             self.materialize_context(model_inputs, extra_inputs, proposal_ctx.cache_engine)
             output_draft_ids = model_inputs.input_ids.new_zeros(model_inputs.seq_length.size(0),
@@ -504,7 +514,8 @@ class DFlash(BaseSpecProposer):
         else:
             draft_model = self._draft_model()
             default_method = 'probabilistic' if hasattr(draft_model, 'select_proposal') else 'greedy'
-            sample_method = getattr(self.specdecode_config, 'draft_sample_method', None) or default_method
+            sample_method = (getattr(getattr(self, 'specdecode_config', None), 'draft_sample_method', None)
+                             or default_method)
             pass_sampling = (
                 hasattr(draft_model, 'select_proposal')
                 or hasattr(draft_model, 'sample_proposal')

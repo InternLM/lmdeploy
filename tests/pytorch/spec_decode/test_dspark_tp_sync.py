@@ -32,7 +32,7 @@ def _agent(ctx):
     agent.method = 'dspark'
     agent.dist_ctx = agent.draft_dist_ctx = ctx
     agent.agent_strategy = ARSpecModelAgentStrategy(5)
-    agent.cache_engine = object()
+    agent.cache_engine = SimpleNamespace(cache_config=SimpleNamespace(has_store_checkpoints=False))
     return agent
 
 
@@ -52,7 +52,7 @@ def test_post_broadcast_only_skips_current_synced_ids():
 
 
 @pytest.mark.parametrize('case', ['same', 'owner_only', 'other_group', 'no_group', 'other_method',
-                                  'dummy', 'chunk', 'prefill'])
+                                  'mixed', 'dummy', 'chunk', 'prefill'])
 def test_post_broadcast_topology_and_phase(case):
     group = Mock()
     group.size.return_value = 2
@@ -63,9 +63,11 @@ def test_post_broadcast_topology_and_phase(case):
         agent.draft_dist_ctx = _context(object())
     elif case == 'other_method':
         agent.method = 'dflash'
-    inputs = SimpleNamespace(is_dummy=case == 'dummy', is_chunk=case == 'chunk', is_decoding=case != 'prefill')
+    inputs = SimpleNamespace(is_mixed_batch=case == 'mixed', is_dummy=case == 'dummy', is_chunk=case == 'chunk',
+                             is_decoding=case != 'prefill')
     extra = ARSpecExtraInputs(output_draft_token_ids=torch.ones(1, 5), draft_tokens_tp_synced=True)
     agent.proposer = SimpleNamespace(proposal_method=ProposalMethod.DIFFUSION, propose=AsyncMock(return_value=extra))
+    agent._prepare_mixed_block_inputs = lambda *args: args
     result = asyncio.run(agent.async_model_forward(inputs, extra, None))
     assert result.draft_tokens_tp_synced == (case == 'same')
 

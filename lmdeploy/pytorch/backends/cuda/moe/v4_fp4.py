@@ -579,6 +579,11 @@ class TritonFusedMoEV4FP4EPImpl(FusedMoEV4FP4Impl):
 
         step_ctx = get_step_ctx_manager().current_context()
         low_latency_mode = step_ctx.global_is_decoding()
+        if not low_latency_mode and (getattr(step_ctx, 'moe_valid_token_count', None) is not None
+                                     or getattr(step_ctx, 'is_dummy', False)):
+            # NORMAL also sees padded block drafts and empty replay tails.
+            from lmdeploy.pytorch.backends.cuda.moe.ep_utils import mask_invalid_tokens
+            mask_invalid_tokens(topk_ids)
         hidden_states, topk_weights, topk_ids, split_size = \
             split_inputs_by_attn_tp(hidden_states, topk_weights, topk_ids, mask_padding=low_latency_mode)
         moe = self.fusedmoe_build(low_latency_mode)

@@ -198,11 +198,15 @@ class CUDASingleGraphRunner:
             getattr(self, '_use_graph', False) and getattr(self, '_graph', None) is not None
         )
         # DP1 can still use DeepEP or EP MegaMoE; keep dummy route masking dynamic during replay.
-        if context.dp_meta is not None or get_deepep_state().enabled() or get_ep_world_rank()[0] > 1:
+        valid = getattr(context, 'moe_valid_token_count', None)
+        if (valid is not None or context.dp_meta is not None or get_deepep_state().enabled()
+                or get_ep_world_rank()[0] > 1):
             if self._moe_valid_token_count is None:
                 self._moe_valid_token_count = torch.empty((), dtype=torch.int32, device=self.meta.device)
-            valid_tokens = 0 if context.is_dummy else kwargs['input_ids'].numel()
-            self._moe_valid_token_count.fill_(valid_tokens)
+            if valid is not None and valid is not self._moe_valid_token_count and not context.is_dummy:
+                self._moe_valid_token_count.copy_(valid)
+            else:
+                self._moe_valid_token_count.fill_(0 if context.is_dummy else kwargs['input_ids'].numel())
             context.moe_valid_token_count = self._moe_valid_token_count
         padded_kwargs = self.model.fill_buffers_cudagraph(self.meta, **kwargs)
         self.model.update_context_cudagraph(self.meta, context)

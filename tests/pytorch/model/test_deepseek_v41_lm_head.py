@@ -75,6 +75,10 @@ def _check_agent(model, hidden, full):
         result = asyncio.run(agent._async_model_forward(inputs, return_logits))
         expected = full if is_decoding else full[:, torch.tensor([1, 3, 6])]
         torch.testing.assert_close(result['logits'], expected, rtol=0, atol=0)
+    indices = torch.tensor([1, 3, 6], dtype=torch.long)
+    mixed = SimpleNamespace(is_dummy=False, is_decoding=False, is_mixed_batch=True, logits_indices=indices)
+    result = asyncio.run(agent._async_model_forward(mixed, True))
+    torch.testing.assert_close(result['logits'], full[:, indices], rtol=0, atol=0)
     indices = torch.tensor([1, 4], dtype=torch.long)
     inputs = SimpleNamespace(is_dummy=False, is_decoding=False,
                              seq_length=torch.tensor([2, 2, 3]),

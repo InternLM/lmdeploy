@@ -410,7 +410,11 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
             active = q_seqlens > 0
             if slot is not None:
                 active = active & (slot >= 0)
-            if not getattr(step_ctx, 'is_chunk', False) or getattr(step_ctx, 'is_last_chunk', False):
+            final_mask = getattr(step_ctx, 'prefill_is_last_chunk', None)
+            if final_mask is not None:
+                torch._assert_async(((~active) | (~final_mask) | (kv_seqlens > write_floor)).all(),
+                                    'Final prefill must extend beyond write_floor.')
+            elif not getattr(step_ctx, 'is_chunk', False) or getattr(step_ctx, 'is_last_chunk', False):
                 torch._assert_async(((~active) | (kv_seqlens > write_floor)).all(),
                                     'Final prefill must extend beyond write_floor.')
             if kv_floor is not None:
@@ -439,6 +443,10 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
             window_snapshot_fn=window_snapshot_fn,
             force_exact_swa=bool(force_exact_swa or getattr(step_ctx, 'force_exact_swa', False)),
         )
+
+        if getattr(step_ctx, 'is_mixed_batch', False):
+            meta._split_mixed(step_ctx, window_size, slot)
+            return meta
 
         if window_size > 0 and slot is not None:
             if is_decoding:

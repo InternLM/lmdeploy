@@ -7,7 +7,7 @@ from functools import partial
 import torch
 
 from lmdeploy.pytorch import envs
-from lmdeploy.pytorch.config import ModelConfig, StateCacheSpec
+from lmdeploy.pytorch.config import ModelCapabilities, ModelConfig, StateCacheSpec
 from lmdeploy.pytorch.consts import (
     V4_PACKED_TOKEN_DIM,
     V41_BLOCK_SIZE,
@@ -164,6 +164,9 @@ def update_cache_config(cache_config, *, state_specs=None, force_exact=False, ho
     cfg.swa_alignment = V41_SWA_ALIGNMENT
     cfg.swa_allow_approx_in_exact = override
     cfg.swa_recovery_policy = policy
+    if exact:
+        # Exact exports may checkpoint inside the final decoder window.
+        cfg.mixed_prefill_min_final_chunk_tokens = 0
     defaulted_decoder = getattr(cfg, '_decoder_swa_replay_defaulted', None)
     if defaulted_decoder is not None and getattr(cfg, 'decoder_swa_bounded_replay', None) == defaulted_decoder:
         cfg._decoder_swa_replay_explicit = (
@@ -397,6 +400,15 @@ class DeepseekV41ModelConfigBuilder(AutoModelConfigBuilder):
 
         config.check_env_func = _check_env_v41
         config.swa_alignment = V41_SWA_ALIGNMENT
+        config.capabilities = ModelCapabilities(
+            supports_mixed_prefill_decode=True,
+            default_mixed_prefill_decode=False,
+            supports_stateful_mixed_prefill_decode=True,
+            mixed_prefill_min_final_chunk_tokens=V41_WINDOW_SIZE,
+            mixed_prefill_chunk_alignment=V41_BLOCK_SIZE,
+            mixed_prefill_reference_tokens=3584,
+            mixed_prefill_sparse_kv_cap=4096,
+        )
         force_exact = bool(kwargs.get('enable_deterministic') or kwargs.get('enable_return_routed_experts')
                            or getattr(dist_config, 'enable_deterministic', False))
         cache_config = kwargs.get('cache_config')

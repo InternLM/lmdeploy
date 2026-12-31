@@ -23,6 +23,7 @@ from ..engine.cache_engine.plan import build_block_cache_plan
 from ..engine.logits_process import FusedLogitsProcessor, SamplingInputs, _torch_topk
 from ..engine.model_agent.agent import BatchedLogProbs
 from ..model_inputs import DPMeta, ModelInputs
+from ..strategies.ar.model_inputs import select_prompt_rows
 from ..strategies.ar_spec.model_agent import ARSpecExtraInputs
 from ..strategies.base.model_agent import ExtraInputs
 from .base import BaseSpecModelAgent
@@ -197,8 +198,32 @@ class SpecModelAgent(BaseSpecModelAgent):
             # make dummy meta
             self.make_dummy_meta = self.inputs_strategy.create_make_dummy_meta(self.model_config)
 
+    def _check_block_draft_topology(self):
+        """Fail before entering incompatible expert collectives on a bundled
+        draft."""
+        if not self.shares_target_weights:
+            return
+        target = self.dist_ctx.dist_config
+        draft = self.draft_dist_ctx.dist_config
+        if target.dp <= 1:
+            return
+        width = self.proposer.draft_query_len
+        geometry = (draft.dp, draft.attn_tp, draft.ep, draft.moe_tp, width)
+        expected = (target.dp, target.attn_tp, target.ep, target.moe_tp,
+                    self.specdecode_config.dspark.draft_query_len)
+        if dist.is_initialized():
+            group = self.dist_ctx.cpu_group
+            local = torch.tensor(geometry, dtype=torch.int64, device='cpu')
+            peers = local.new_empty((dist.get_world_size(group), len(geometry)))
+            dist.all_gather_into_tensor(peers.flatten(), local, group=group)
+            if not torch.equal(peers, local.expand_as(peers)):
+                raise ValueError('Block draft DP/EP topology or query width differs across ranks.')
+        if geometry != expected:
+            raise ValueError(f'Block draft topology {geometry} does not match target plan {expected}.')
+
     def build_model(self, empty_init: bool, target_model=None, build_model_ctx=None):
         """Build draft model."""
+        self._check_block_draft_topology()
         with self.draft_context():
             self.proposer.build_model(empty_init, target_model=target_model, build_model_ctx=build_model_ctx)
             from ..models.deepseek_v41.dspark import alloc_dspark_draft_probs_scratch
@@ -279,7 +304,11 @@ class SpecModelAgent(BaseSpecModelAgent):
         all_num_tokens = list(all_num_tokens)
         with self.draft_context():
             draft_dp_meta = DPMeta.build(input_ids.numel(), all_num_tokens)
+        # The shifted pass still has the target's physical rows, including
+        # both rows of a microbatch dummy. Defer compaction until it finishes.
         draft_dp_meta.dp_batches = dp_meta.dp_batches
+        draft_dp_meta.dp_num_decode_seqs = dp_meta.dp_num_decode_seqs
+        draft_dp_meta.dp_num_final_prefill_seqs = dp_meta.dp_num_final_prefill_seqs
         draft_dp_meta.dp_is_decoding = dp_meta.dp_is_decoding
         return draft_dp_meta
 
@@ -294,6 +323,18 @@ class SpecModelAgent(BaseSpecModelAgent):
             next_token_ids = model_inputs.prefill_next_token_ids
         last_token_indices = extra_inputs.last_token_indices
         replacement_indices = last_token_indices if model_inputs.is_decoding else None
+        if model_inputs.is_mixed_batch:
+            # The first shifted pass writes every prompt KV. Its last input
+            # is either a sampled anchor or the next known prompt token.
+            k = model_inputs.num_decode_seqs
+            replacement_indices = model_inputs.seq_length.cumsum(0) - 1
+            replacement_indices[:k] = last_token_indices[:k]
+            anchors = model_inputs.prefill_next_token_ids.clone()
+            anchors[:k] = next_token_ids[:k]
+            final = model_inputs.prefill_layout.final_rows
+            for i, j in enumerate(final):
+                anchors[k + j] = next_token_ids[k + i]
+            next_token_ids = anchors
         input_ids = self._shift_packed_prefill_inputs(
             model_inputs.input_ids, model_inputs.seq_length, next_token_ids, replacement_indices)
         target_inputs_embeds = extra_inputs.target_inputs_embeds
@@ -324,6 +365,12 @@ class SpecModelAgent(BaseSpecModelAgent):
             is_first_chunk=model_inputs.is_first_chunk,
             is_last_chunk=model_inputs.is_last_chunk,
             is_dummy=model_inputs.is_dummy,
+            is_mixed_batch=model_inputs.is_mixed_batch,
+            num_decode_seqs=model_inputs.num_decode_seqs,
+            prefill_layout=model_inputs.prefill_layout,
+            prefill_is_last_chunk=model_inputs.prefill_is_last_chunk,
+            seq_emits_token_mask=model_inputs.seq_emits_token_mask,
+            remaining_prompt_tokens=model_inputs.remaining_prompt_tokens,
             dp_meta=dp_meta,
         )
 
@@ -687,6 +734,48 @@ class SpecModelAgent(BaseSpecModelAgent):
         with record_function('spec_rejection_sampling'):
             return await self._rejection_sampling(model_inputs, extra_inputs, sampling_inputs)
 
+    @staticmethod
+    def _select_draft_emitters(inputs, extra, draft_ids, metas, hidden):
+        """Compact the context pass to decode and graduating prompt rows.
+
+        A proposer can already have gathered last_token_indices (emitters only) for its IDs and hidden states while
+        returning full metadata.
+        """
+        k = inputs.num_decode_seqs
+        batch = inputs.seq_length.numel()
+        rows = [*range(k), *(k + j for j in inputs.prefill_layout.final_rows)]
+
+        def select(value, dim=0):
+            if value is None or value.size(dim) == len(rows):
+                return value
+            assert value.size(dim) == batch
+            return torch.cat([value.narrow(dim, i, 1) for i in rows], dim=dim)
+
+        if metas is not None and len(metas) == batch:
+            metas = [metas[i] for i in rows]
+        view, spans = select_prompt_rows(inputs, decode_rows=k)
+        if inputs.mrope_pos_ids is not None:
+            view.mrope_pos_ids = torch.cat([inputs.mrope_pos_ids[:, s] for s in spans], dim=1)
+        selected = extra.clone(num_rejected_tokens=select(extra.num_rejected_tokens),
+                               last_token_indices=select(extra.last_token_indices))
+        return view, selected, select(draft_ids), metas, select(hidden, 1)
+
+    @staticmethod
+    def _dummy_draft_input(inputs, hidden):
+        """Join each peer draft pass with one token and no real paging
+        identities."""
+        if hidden is None:
+            hidden = inputs.target_hidden_states
+        return ModelInputs(
+            input_ids=inputs.input_ids.new_zeros((1, 1)), seq_length=inputs.seq_length.new_ones(1),
+            history_lengths=inputs.history_lengths.new_zeros(1),
+            num_ignored_history=inputs.num_ignored_history.new_zeros(1),
+            block_offsets=inputs.block_offsets.new_zeros((1, inputs.block_offsets.size(1))),
+            state_offsets=inputs.state_offsets.new_full((1,), -1) if inputs.state_offsets is not None else None,
+            target_hidden_states=hidden.new_zeros((1, 1, hidden.size(-1))) if hidden is not None else None,
+            max_q_seqlen=1, max_kv_seqlen=1, sum_kv_seqlen=1,
+            is_decoding=True, is_dummy=True, dp_meta=inputs.dp_meta)
+
     async def _async_autoregressive_model_forward(self, inputs: ModelInputs, extra_inputs: ARSpecExtraInputs,
                                                   sampling_inputs: SamplingInputs):
         """Default autoregressive draft model forward.
@@ -702,12 +791,16 @@ class SpecModelAgent(BaseSpecModelAgent):
             if dp_meta is None:
                 return dp_meta, None
 
-            padding_batch_size = max(dp_meta.dp_batches)
-            new_dpmeta = DPMeta.build(inputs.input_ids.numel(), dp_meta.dp_batches)
+            batches = dp_meta.dp_batches
+            if dp_meta.dp_num_decode_seqs is not None:
+                batches = [max(1, k + f) for k, f in zip(
+                    dp_meta.dp_num_decode_seqs, dp_meta.dp_num_final_prefill_seqs, strict=True)]
+            padding_batch_size = max(batches)
+            new_dpmeta = DPMeta.build(inputs.input_ids.numel(), batches)
             # The first draft keeps the target's global phase. All ranks have
             # switched to single-token AR decoding before rebuilding this meta.
+            new_dpmeta.dp_batches = batches
             new_dpmeta.dp_is_decoding = True
-            new_dpmeta.dp_batches = dp_meta.dp_batches
             return new_dpmeta, padding_batch_size
 
         def _update_dp_model_inputs(inputs: ModelInputs, dp_meta: DPMeta, padding_batch_size: int | None):
@@ -722,6 +815,10 @@ class SpecModelAgent(BaseSpecModelAgent):
             inputs = self.proposer.model.update_inputs(inputs)
             return inputs
 
+        batch = inputs.seq_length.numel()
+        if inputs.dp_meta is not None:
+            assert batch <= max(inputs.dp_meta.dp_batches), 'Shifted draft batch exceeds the physical DP plan'
+
         def _pop_step_draft_probs():
             probs = getattr(self.proposer, '_last_step_draft_probs', None)
             if hasattr(self.proposer, '_last_step_draft_probs'):
@@ -734,10 +831,12 @@ class SpecModelAgent(BaseSpecModelAgent):
         )
         draft_probs = None
         outputs = self._forward_impl(inputs)
-        if inputs.dp_meta is None and inputs.is_chunk and not inputs.is_last_chunk:
-            # DP=1 non-last chunks do not consume draft tokens, so skip the
-            # remaining speculative forwards.
-            output_draft_ids = inputs.input_ids.new_zeros(inputs.seq_length.size(0), self.num_spec_tokens)
+        planned_rows = (inputs.is_mixed_batch or inputs.prefill_layout is not None
+                        or getattr(inputs.dp_meta, 'dp_num_decode_seqs', None) is not None)
+        active = inputs.draft_batch_size() if planned_rows else batch
+        if inputs.dp_meta is None and (not active or (inputs.is_chunk and not inputs.is_last_chunk)):
+            # A context-only local forward never needs a speculative query.
+            output_draft_ids = inputs.input_ids.new_zeros(batch, self.num_spec_tokens)
         else:
             # Fork guided processors for draft model.
             draft_guided_processors = None
@@ -758,20 +857,36 @@ class SpecModelAgent(BaseSpecModelAgent):
                 outputs, inputs, extra_inputs,
                 guided_processors=draft_guided_processors,
                 **step_kwargs)
+            step0_probs = _pop_step_draft_probs() if use_probabilistic else None
+            # Even an all-final mixed pass must shed the mixed target flags
+            # before ModelInputs.step enters the single-token decode phase.
+            if active and (inputs.is_mixed_batch or active < batch):
+                if step0_probs is not None and step0_probs.size(0) == batch and active < batch:
+                    k = inputs.num_decode_seqs
+                    rows = [*range(k), *(k + j for j in inputs.prefill_layout.final_rows)]
+                    step0_probs = torch.cat([step0_probs.narrow(0, i, 1) for i in rows], dim=0)
+                inputs, extra_inputs, draft_token_ids, model_metas, target_hidden_states = self._select_draft_emitters(
+                    inputs, extra_inputs, draft_token_ids, model_metas, target_hidden_states)
             draft_tokens_li = [draft_token_ids]
-            draft_probs_li = [_pop_step_draft_probs()] if use_probabilistic else []
+            draft_probs_li = [step0_probs] if use_probabilistic else []
             if loop_count > 0:
-                inputs = self.proposer.update_inputs_decoding(inputs, extra_inputs, draft_token_ids.transpose(0, 1),
-                                                              target_hidden_states, model_metas)
-                # set last_token_indices to None for decoding
+                if not active:
+                    inputs = self._dummy_draft_input(inputs, target_hidden_states)
+                    draft_guided_processors = None
+                else:
+                    inputs = self.proposer.update_inputs_decoding(
+                        inputs, extra_inputs, draft_token_ids.transpose(0, 1), target_hidden_states, model_metas)
+                    if inputs.dp_meta is not None and inputs.is_chunk and not inputs.is_last_chunk:
+                        # Legacy callers without an emitter plan retain their original batch.
+                        inputs.block_offsets = torch.nn.functional.pad(inputs.block_offsets, (0, 1), value=0)
                 extra_inputs.last_token_indices = None
-                # for dp > 1, need to update dp_meta and model inputs for next loop
                 dp_meta, padding_batch_size = __build_dp_meta(inputs)
-                # pad block_offsets for non-last chunks dummy run when dp>1
-                if dp_meta is not None and inputs.is_chunk and not inputs.is_last_chunk:
-                    inputs.block_offsets = torch.nn.functional.pad(inputs.block_offsets, (0, 1), value=0)
                 for loop_idx in range(loop_count):
                     inputs = _update_dp_model_inputs(inputs, dp_meta, padding_batch_size)
+                    if dp_meta is not None:
+                        planned = (dp_meta.dp_token_counts or dp_meta.dp_batches)[self.rank]
+                        assert inputs.input_ids.numel() == planned, (
+                            f'Draft rank {self.rank} expected {planned} tokens, got {inputs.input_ids.numel()}')
                     outputs = self._forward_impl(inputs)
                     step_kwargs = (
                         dict(sampling_inputs=sampling_inputs, step_offset=loop_idx + 1, num_steps=self.num_spec_tokens)
@@ -781,6 +896,9 @@ class SpecModelAgent(BaseSpecModelAgent):
                         outputs, inputs,
                         guided_processors=draft_guided_processors,
                         **step_kwargs)
+                    if not active:
+                        # Keep the dummy at position zero on reserved block 0.
+                        continue
                     draft_tokens_li.append(draft_token_ids)
                     if use_probabilistic:
                         draft_probs_li.append(_pop_step_draft_probs())
@@ -792,8 +910,9 @@ class SpecModelAgent(BaseSpecModelAgent):
                         if inputs.target_position_ids is not None:
                             inputs.target_position_ids += 1
 
-            output_draft_ids = torch.cat(draft_tokens_li, dim=-1)
-            if use_probabilistic and draft_probs_li and all(p is not None for p in draft_probs_li):
+            output_draft_ids = (torch.cat(draft_tokens_li, dim=-1) if active
+                                else inputs.input_ids.new_zeros(batch, self.num_spec_tokens))
+            if active and use_probabilistic and draft_probs_li and all(p is not None for p in draft_probs_li):
                 draft_probs = torch.stack(draft_probs_li, dim=1)
 
         # create new extra inputs
@@ -826,13 +945,16 @@ class SpecModelAgent(BaseSpecModelAgent):
             proposal_ctx = ProposalContext(
                 cache_engine=self.cache_engine,
             )
+            mixed = getattr(model_inputs, 'is_mixed_batch', False)
             with self.draft_context():
+                if mixed:
+                    model_inputs, extra_inputs = self._prepare_mixed_block_inputs(model_inputs, extra_inputs)
                 result = await self.proposer.propose(model_inputs, extra_inputs, sampling_inputs,
                                                      proposal_ctx=proposal_ctx)
             if getattr(result, 'draft_tokens_tp_synced', False) is True:
                 result.draft_tokens_tp_synced = (
-                    self.method == 'dspark' and model_inputs.is_decoding and not model_inputs.is_dummy
-                    and not model_inputs.is_chunk and self._same_draft_tp_group())
+                    self.method == 'dspark' and not mixed and model_inputs.is_decoding
+                    and not model_inputs.is_dummy and not model_inputs.is_chunk and self._same_draft_tp_group())
             return result
         raise RuntimeError(f'Unsupported speculative proposal method: {proposal_method!r}.')
 
@@ -847,6 +969,70 @@ class SpecModelAgent(BaseSpecModelAgent):
                 and draft.dist_config.attn_tp == target.dist_config.attn_tp > 1
                 and group is not None and draft.attn_tp_group.gpu_group is group
                 and group.size() == target.dist_config.attn_tp)
+
+    def prepare_mixed_verification(self, dense: ModelInputs, extra: ARSpecExtraInputs,
+                                   sampling: SamplingInputs) -> tuple[ModelInputs, ARSpecExtraInputs]:
+        """Pack only the retained decode rows.
+
+        TP budget selection happens before target DP planning.
+        """
+        av = getattr(self, 'adaptive_verification', None)
+        if av is None:
+            return dense, extra
+        guided_active = bool(
+            sampling is not None
+            and (any(rf is not None for rf in (getattr(sampling, 'response_formats', None) or ()))
+                 or any(getattr(sampling, 'logits_processors', None) or ()))
+        )
+        return av.pack_verify_inputs(dense, extra, dist_ctx=self.dist_ctx,
+                                     slots_cpu=getattr(sampling, 'verification_slots_cpu', None),
+                                     guided_active=guided_active)
+
+    def _prepare_mixed_block_inputs(self, inputs, extra):
+        """Context projection is local.
+
+        Only the emitters participate in the shared query.
+        """
+        k = inputs.num_decode_seqs
+
+        def select(final):
+            floor = 0
+            if not final and getattr(self.proposer, 'skip_nonfinal_context', False):
+                cache = getattr(self, 'cache_config', None)
+                floor = getattr(cache, 'mixed_prefill_min_final_chunk_tokens', 0) or 128
+            tail = getattr(self.proposer, 'context_window', 0)
+            view, spans = select_prompt_rows(inputs, decode_rows=k, final=final, skip_safe_tail=floor,
+                                             context_window=tail)
+            if view is None:
+                return None, None
+
+            def gather(value):
+                if value is None or view.input_ids.numel() == inputs.input_ids.numel():
+                    return value
+                return torch.cat([value[:, s] for s in spans], dim=1)
+
+            return view, extra.clone(
+                target_hidden_states=gather(extra.target_hidden_states),
+                target_position_ids=gather(extra.target_position_ids),
+                target_inputs_embeds=gather(extra.target_inputs_embeds),
+                num_rejected_tokens=extra.num_rejected_tokens if final else None)
+
+        pending, features = select(False)
+        if pending is not None:
+            features.context_lengths = pending.seq_length
+            self.proposer.materialize_context(pending, features, self.cache_engine)
+        emit, features = select(True)
+        # The context view stays prefill-shaped, but its proposals replace
+        # the complete decode batch, including when no prompt graduates.
+        emit.num_decode_seqs = k
+        # Logical rejection counts include unverified drafts. Convert them
+        # to physical suffixes for paged draft context visibility only.
+        physical = features.num_rejected_tokens.clone()
+        physical[:k] -= self.num_spec_tokens + 1 - emit.seq_length[:k]
+        features.context_lengths = emit.seq_length - physical
+        if extra.effective_accepted is not None:
+            features.context_lengths[:k] = extra.effective_accepted[:k]
+        return emit, features
     def _build_warmup_dp_meta(self, inputs: ModelInputs):
         """Build dp_meta for warmup dummy inputs.
 

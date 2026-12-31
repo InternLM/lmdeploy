@@ -2,11 +2,13 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
+from types import SimpleNamespace
 from typing import Generic, TypeVar
 
 import torch
 
 from lmdeploy.messages import QuantPolicy
+from lmdeploy.pytorch.consts import V41_MAX_VERIFY_Q
 
 from .base import BuildSpec
 
@@ -152,6 +154,49 @@ class V41AttentionMetadata(V4AttentionMetadata):
     bidirectional: bool = False
     window_snapshot_fn: object = None
     force_exact_swa: bool = False
+    num_decode_seqs: int = 0
+    decode_part: 'V41AttentionMetadata | None' = None
+    prefill_part: 'V41AttentionMetadata | None' = None
+    replay_slots: torch.Tensor | None = None
+    replay_placeholder: bool = False
+
+    def _split_mixed(self, step_ctx, window_size, slot):
+        """Build local attention domains using the active backend's metadata
+        class.
+
+        The verifier occupies the packed prefix. Only the prompt suffix can allocate flattened KV, and each domain owns
+        its indexer caches.
+        """
+        layout = step_ctx.prefill_layout
+        k = self.num_decode_seqs = step_ctx.num_decode_seqs
+        batch = self.q_seqlens.numel()
+        prompt_tokens = sum(layout.lengths)
+        n = self.sum_q_seqlen - prompt_tokens
+        if not 0 < k < batch or len(layout.lengths) != batch - k or n < k:
+            raise ValueError('Invalid mixed verifier geometry.')
+        width = getattr(step_ctx, 'mixed_decode_max_q', 0) or min(V41_MAX_VERIFY_Q, n - k + 1)
+        if width > V41_MAX_VERIFY_Q or n > k * width or slot is None:
+            raise ValueError('Mixed verification requires valid state slots and a supported query width.')
+
+        def build_part(decode, rows, tokens, bound):
+            starts = None if decode else getattr(step_ctx, 'swa_start_pos', None)
+            local_ctx = SimpleNamespace(
+                cache_config=step_ctx.cache_config, is_decoding=decode, max_q_seqlen=bound,
+                max_kv_seqlen=(max(s + q for s, q in zip(starts, layout.lengths, strict=True))
+                               if starts else self.max_kv_seqlen),
+                sum_kv_seqlen=sum(starts) + tokens if starts else self.sum_kv_seqlen,
+                is_chunk=not decode, is_last_chunk=False,
+                swa_sum_uncompressed_kv=getattr(step_ctx, 'swa_sum_uncompressed_kv', None))
+            attn = AttentionMetadata(is_decoding=decode, block_offsets=self.block_offsets[rows],
+                                     q_seqlens=self.q_seqlens[rows], kv_seqlens=self.kv_seqlens[rows])
+            return type(self).from_step_context(
+                attn, local_ctx, window_size, slot[rows], ring_storage_capacity=self.ring_storage_capacity,
+                kv_floor=None if decode or self.kv_floor is None else self.kv_floor[rows],
+                write_floor=None if decode or self.write_floor is None else self.write_floor[rows],
+                total_tokens=tokens, force_exact_swa=self.force_exact_swa)
+
+        self.decode_part = build_part(True, slice(k), n, width)
+        self.prefill_part = build_part(False, slice(k, None), prompt_tokens, max(layout.lengths))
 
     def get_ratio_meta(self, ratio: int):
         return self.ratio_meta.get(ratio)
@@ -199,8 +244,15 @@ class V41AttentionMetadata(V4AttentionMetadata):
         meta.write_floor = write_floor if write_floor is not None else getattr(step_ctx, 'swa_write_floor', None)
         meta.bidirectional = bidirectional
         meta.window_snapshot_fn = window_snapshot_fn
+        if meta.cu_q_seqlens is None:
+            meta.cu_q_seqlens = torch.nn.functional.pad(meta.q_seqlens.cumsum(0, dtype=torch.int32), (1, 0))
+        if total_tokens is None:
+            ids = getattr(step_ctx, 'input_ids', None)
+            total_tokens = ids.numel() if ids is not None else getattr(step_ctx, 'sum_q_seqlen', None)
         meta.sum_q_seqlen = total_tokens
         meta.force_exact_swa = bool(force_exact_swa or getattr(step_ctx, 'force_exact_swa', False))
+        if getattr(step_ctx, 'is_mixed_batch', False):
+            meta._split_mixed(step_ctx, window_size, slot)
         return meta
 
     @classmethod

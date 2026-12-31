@@ -2479,7 +2479,7 @@ def run_dspark_propose_epilogue(
                 query_inputs,
                 sampling_inputs,
                 local_batch,
-                is_decoding_step=model_inputs.is_decoding,
+                is_decoding_step=model_inputs.is_decoding or bool(getattr(model_inputs, 'num_decode_seqs', 0)),
             )
             probs_base = getattr(draft_model, '_draft_probs_scratch', None)
             expected_batch = local_batch

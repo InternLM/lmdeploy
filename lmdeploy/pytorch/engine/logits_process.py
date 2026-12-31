@@ -254,6 +254,8 @@ class SamplingInputs:
     # for repetition_penalty and ngram
     generated_ids: torch.Tensor | None = None
     generated_ids_cpu: np.ndarray | None = None
+    # Worker-local slot mirror for host budget selection, never derived from CUDA IDs.
+    verification_slots_cpu: np.ndarray | None = None
 
     # n gram
     repetition_ngram_size: torch.Tensor | None = None
@@ -301,6 +303,71 @@ class SamplingInputs:
                  or not self.has_ignore_eos)
             and not any(f is not None for f in self.response_formats or ())
         )
+
+    def select_rows(self, indices_or_slice) -> 'SamplingInputs':
+        """Select complete request policies.
+
+        Batch extrema remain conservative on GPU.
+        """
+        rows = indices_or_slice
+        if isinstance(rows, slice):
+            host = range(self.batch_size)[rows]
+        else:
+            host = rows.tolist() if isinstance(rows, (torch.Tensor, np.ndarray)) else list(rows)
+            if host and isinstance(host[0], (bool, np.bool_)):
+                host = [i for i, keep in enumerate(host) if keep]
+            rows = host
+        values = {}
+        for f in fields(self):
+            value = getattr(self, f.name)
+            if f.name not in ('session_to_cleanup', 'logprob_extra_token_ids'):
+                if isinstance(value, (torch.Tensor, np.ndarray)) and value.ndim and len(value) == self.batch_size:
+                    value = value[rows]
+                elif isinstance(value, (list, tuple)) and len(value) == self.batch_size:
+                    value = type(value)(value[i] for i in host)
+            values[f.name] = value
+        values['batch_size'] = len(host)
+        result = SamplingInputs(**values)
+        if host and result.top_k is not None and not result.top_k.is_cuda:
+            top_k = result.top_k.tolist()
+            result.max_top_k = max(top_k) if min(top_k) > 0 else 0
+            result.has_greedy = 1 in top_k
+            result.has_random_top_k = max(top_k) > 1
+        if host and result.top_p is not None and not result.top_p.is_cuda:
+            result.min_top_p = result.top_p.min().item()
+        if host and result.repetition_ngram_size is not None and not result.repetition_ngram_size.is_cuda:
+            result.max_repetition_ngram_size = result.repetition_ngram_size.max().item()
+        return result
+
+    def overlay_decode_delta(self, delta: SamplingInputsDelta, num_decode_seqs: int):
+        """Replace stale decode state while preserving initial prompt
+        counters."""
+        k = num_decode_seqs
+        for f in fields(delta):
+            old = getattr(delta, f.name)
+            if old is None:
+                continue
+            if f.name == 'max_ignore_eos':
+                cur = getattr(self, 'max_ignore_eos', None)
+                self.max_ignore_eos = max(old, cur or 0)
+                if hasattr(self, 'has_ignore_eos'):
+                    self.has_ignore_eos = self.max_ignore_eos > 0
+                continue
+            if not isinstance(old, torch.Tensor):
+                continue
+            fresh = getattr(self, f.name)
+            if old.size(0) != k or not 0 <= k <= self.batch_size:
+                raise ValueError('Invalid decode sampling row count.')
+            if fresh is None:
+                tail = old.new_full((self.batch_size - k, *old.shape[1:]), -1)
+            else:
+                tail = fresh[k:]
+            if f.name in ('all_ids', 'generated_ids'):
+                width = max(old.size(1), tail.size(1))
+                old = torch.nn.functional.pad(old, (0, width - old.size(1)), value=-1)
+                tail = torch.nn.functional.pad(tail, (0, width - tail.size(1)), value=-1)
+            setattr(self, f.name, torch.cat((old, tail)))
+        return self
 
     def select_sampling_rows(self, rows: slice) -> 'SamplingInputs':
         """Select the fields consumed by raw token sampling."""
