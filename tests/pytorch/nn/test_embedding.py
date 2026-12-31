@@ -252,7 +252,15 @@ def test_internlm2_repeated_weight_refresh(tied):
         model = InternLM2ForCausalLM(config, None, dtype=torch.float32, device='cpu')
     for value in (1., 2.):
         embedding = torch.full((128, 64), value)
-        model.load_weights([('model.tok_embeddings.weight', embedding), ('output.weight', -embedding)])
+        weights = [('model.tok_embeddings.weight', embedding), ('output.weight', -embedding)]
+        model.load_weights(weights if value == 1. else reversed(weights))
         process_weights_after_loading(model)
         assert (model.output.weight is model.get_input_embeddings().weight) == tied
         torch.testing.assert_close(model.output.weight, embedding if tied else -embedding)
+
+    output = torch.full((128, 64), 3.)
+    model.load_weights(iter([('output.weight', output)]))
+    process_weights_after_loading(model)
+    torch.testing.assert_close(model.output.weight, output)
+    torch.testing.assert_close(model.get_input_embeddings().weight, output if tied else embedding)
+    assert (model.output.weight is model.get_input_embeddings().weight) == tied
