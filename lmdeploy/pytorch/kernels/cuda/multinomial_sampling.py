@@ -47,15 +47,42 @@ def _multinomial_sampling_kernel(Scores, Seeds, Offsets, Indices, Outputs, strid
     tl.store(Outputs + batch_id, output)
 
 
+@triton.jit
+def _sample_vocab_kernel(Scores, Seeds, Offsets, Outputs, stride_b, stride_v, stride_seed, stride_offset,
+                         vocab, BLOCK: tl.constexpr):
+    """Inverse CDF in vocabulary order.
+
+    Masked tokens must never win, even at u=0.
+    """
+    row = tl.program_id(0)
+    seed = tl.load(Seeds + row * stride_seed)
+    offset = tl.load(Offsets + row * stride_offset).to(tl.int32)
+    u = tl.rand(seed, offset)
+    cumulative = 0.0
+    last = 0
+    start = 0
+    token = vocab
+    while (start < vocab) & (token == vocab):
+        ids = start + tl.arange(0, BLOCK)
+        p = tl.load(Scores + row * stride_b + ids * stride_v, ids < vocab, 0.).to(tl.float32)
+        cdf = cumulative + tl.cumsum(p, 0)
+        token = tl.min(tl.where((p > 0) & (cdf > u), ids, vocab), 0)
+        start += BLOCK
+        cumulative = tl.max(cdf, 0)
+        last = tl.maximum(last, tl.max(tl.where(p > 0, ids, 0), 0))
+    # FP32 rounding may leave the last cumulative probability just short of 1.
+    tl.store(Outputs + row, tl.where(token < vocab, token, last))
+
+
 def multinomial_sampling(scores: torch.Tensor,
                          seeds: torch.LongTensor,
                          offsets: torch.LongTensor,
                          indices: torch.Tensor = None):
     """Multinomial sampling.
 
-    Note that this kernel assumes the input scores are already sorted in descending order.
+    Without indices, sample directly in vocabulary order.
 
-    scores: [batch_size, num_tokens], sorted softmax scores
+    scores: [batch_size, num_tokens], softmax scores
     seeds: [batch_size]
     offsets: [batch_size]
     indices: [batch_size, num_tokens], original token indices before sorting
@@ -64,12 +91,14 @@ def multinomial_sampling(scores: torch.Tensor,
     batch_size, num_tokens = scores.size()
     device = scores.device
 
-    if num_tokens == 1:
-        return torch.zeros_like(scores, dtype=torch.long)
-
     if indices is None:
-        indices = torch.arange(num_tokens, device=device)
-        indices = indices.expand_as(scores)
+        outputs = torch.empty(batch_size, dtype=torch.long, device=device)
+        if batch_size:
+            _sample_vocab_kernel[(batch_size,)](scores, seeds, offsets, outputs, *scores.stride(), seeds.stride(0),
+                                                offsets.stride(0), num_tokens, BLOCK=1024)
+        return outputs
+    if num_tokens == 1:
+        return indices[:, 0].clone()
 
     assert indices.dim() == 2
     assert indices.size() == scores.size()

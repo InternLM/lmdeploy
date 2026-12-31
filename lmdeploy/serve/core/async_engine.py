@@ -7,7 +7,7 @@ import inspect
 import random
 import time
 from contextlib import asynccontextmanager
-from copy import deepcopy
+from copy import copy, deepcopy
 from typing import Any, Literal
 
 import numpy as np
@@ -585,7 +585,9 @@ class AsyncEngine:
         if policy_version is not None:
             if type(policy_version) is not int or policy_version < 0:
                 raise RequestError(ErrorCode.INVALID_REQUEST, 'policy_version must be a non-negative integer.')
-        tags = tags or list(self.sleeping_tags)
+        if not self.sleeping_tags or tags == []:
+            return
+        tags = list(self.sleeping_tags) if tags is None else tags
         if any(tag not in self.sleeping_tags for tag in tags):
             logger.warning(f'some tag in {tags} not in sleeping tags {self.sleeping_tags}')
             return
@@ -670,11 +672,9 @@ class AsyncEngine:
                 logger.exception(f'[safe_run] session {session.session_id} async_cancel failed.')
 
         try:
-            metrics_processor.increase_api_routed_requests()
             yield resumed_generator
         except (asyncio.CancelledError, GeneratorExit) as e:
             logger.info(f'[safe_run] session {session.session_id} cancelled: {type(e).__name__}')
-            metrics_processor.increase_failed_requests('cancel')
             await cleanup_after_exception()
             # Wrap as SafeRunException so that the outer `request_handle` context
             # manager in `session_manager.py` can distinguish a handled cancellation (caught by
@@ -684,13 +684,11 @@ class AsyncEngine:
             raise SafeRunException(f'Safe run exception for session {session.session_id}') from e
         except Exception as e:
             logger.exception(f'[safe_run] session {session.session_id} exception caught: {e}')
-            metrics_processor.increase_failed_requests('error')
             await cleanup_after_exception()
             raise RequestError(ErrorCode.INTERNAL_ERROR) from e
         finally:
             await resumed_generator.aclose()
             await generator.aclose()
-            metrics_processor.decrease_api_routed_requests()
 
     @trace_preprocess
     async def preprocess(
@@ -959,11 +957,13 @@ class AsyncEngine:
         response = ''
         response_chunks: list[str] = []
         finish_reason = None
+        prompt_cached_tokens: int | None = None
         cached_tokens = 0
         gen_len = 0
         text_stop = None
         hit_stop_token = 0
         req_stats = RequestStats(prompt_tokens=input_len)
+        req_stats.pd_import = migration is not None
         observe_output = request.trace.observe if request.trace is not None else None
         resolve_separator = content_stop.resolve_separator if content_stop else None
         first_segment = True
@@ -972,8 +972,6 @@ class AsyncEngine:
         r3_arrays: list[Any] = []
         captured_r3_end = gen_config.routed_experts_start_len
         r3_delivered = False
-        final_outputs: EngineOutput | None = None
-        final_extra_stop_token = 0
         aborted = False
 
         def decode_batch(batch: EngineOutput, rows: slice | None = None) -> GenOut:
@@ -1010,17 +1008,44 @@ class AsyncEngine:
             else:
                 weight_spans.append([int(version), int(count)])
 
-        terminal_recorded = False
+        outcome_recorded = False
 
-        def record_terminal(kind: str) -> None:
-            nonlocal terminal_recorded
-            if terminal_recorded:
+        def finish(outcome: str) -> None:
+            nonlocal outcome_recorded
+            # Closing the stream after its terminal yield must not count a cancellation.
+            if outcome_recorded:
                 return
-            terminal_recorded = True
-            if kind == 'success':
+            outcome_recorded = True
+            if outcome == 'success':
                 metrics_processor.increase_succeeded_requests()
             else:
-                metrics_processor.increase_failed_requests(kind)
+                metrics_processor.increase_failed_requests(outcome)
+
+        def record_output(output, iteration, specdecode):
+            # Settle at the same boundary used by the latency and token counters.
+            metrics_processor.queue_update((output, req_stats, iteration, specdecode))
+            if output.status == ResponseType.FINISH:
+                finish('success')
+            elif output.status == ResponseType.CANCEL:
+                finish('abort')
+
+        @asynccontextmanager
+        async def measured_handle(handle_scope):
+            # Handle acquisition can fail before safe_run. Capture cancellation
+            # inside the scope because request_handle consumes SafeRunException.
+            try:
+                async with handle_scope as handle:
+                    try:
+                        yield handle
+                    except (asyncio.CancelledError, GeneratorExit, SafeRunException):
+                        finish('error' if getattr(session, 'output_error', False) else 'cancel')
+                        raise
+            except (asyncio.CancelledError, GeneratorExit):
+                finish('cancel')
+                raise
+            except Exception:
+                finish('error')
+                raise
 
         session._active_request = True
         try:
@@ -1033,12 +1058,12 @@ class AsyncEngine:
                     break
                 stale = self._if_session_stale(session, input_len)
                 if stale is not None:
-                    record_terminal('abort')
+                    finish('abort')
                     yield stale
                     return
                 handle_scope = (session.request_handle(pd_receive=True) if first_segment and pd_receive
                                 else session.request_handle())
-                async with handle_scope as handle:
+                async with measured_handle(handle_scope) as handle:
                     if not resume_event.is_set():
                         continue
                     if await self._check_aborted(session, abort_event):
@@ -1066,104 +1091,110 @@ class AsyncEngine:
                         logger.debug(f'[generate] session {session_id} started')
                     hit_stop_token = 0
                     read_ahead = None
-                    in_safe_run = False
-                    try:
-                        async with self.safe_run(handle,
-                                                 session=session,
-                                                 recompute_prompt=request.recompute_prompt if is_first else None,
-                                                 **seg_inputs,
-                                                 gen_config=seg_cfg,
-                                                 adapter_name=adapter_name,
-                                                 stream_output=stream_response) as gen:
-                            in_safe_run = True
-                            # We use this as default outputs in case the async_stream_infer of the Engine yields
-                            # empty generator.
-                            outputs = EngineOutput(ResponseType.INTERNAL_ENGINE_ERROR, [])
-                            gen_for_iter = gen
-                            if resolve_separator is not None:
-                                read_ahead = BufferedEngineStream(gen)
-                                gen_for_iter = read_ahead
-                            async for outputs in gen_for_iter:
-                                if observe_output is not None:
-                                    observe_output(outputs)
-                                if isinstance(getattr(outputs, 'routed_experts', None), str):
-                                    if outputs.routed_experts not in r3_keys:
-                                        r3_keys.append(outputs.routed_experts)
-                                req_metrics = outputs.req_metrics
-                                cached_tokens = req_metrics.cached_tokens if req_metrics is not None else 0
-                                iteration_stats = IterationStats()  # per-iteration stats
-                                specdecode_stats = SpeculativeDecodingStats(
-                                    self.num_spec_token) if self.num_spec_token > 0 else None
-                                if content_stop is None:
-                                    metrics_processor.queue_update(
-                                        (outputs, req_stats, iteration_stats, specdecode_stats))
-                                metric_output = outputs
-                                try:
-                                    if is_error(outputs.status):
-                                        break
-                                    if hit_stop_token or not outputs.token_ids:
-                                        continue
-                                    hit_stop_token = outputs.token_ids[-1] in stop_ids
-                                    visible_len = len(outputs.token_ids) - hit_stop_token
-                                    before_batch = gen_len
-                                    if (content_stop is not None and visible_len > 1
-                                            and (state.prev_tokens is None
-                                                 or state.read_offset != len(state.prev_tokens)
-                                                 or not content_stop.can_skip_token_steps(
-                                                     outputs.token_ids[:visible_len]))):
-                                        steps = (slice(i, i + 1) for i in range(visible_len))
+                    async with self.safe_run(handle,
+                                             session=session,
+                                             recompute_prompt=request.recompute_prompt if is_first else None,
+                                             **seg_inputs,
+                                             gen_config=seg_cfg,
+                                             adapter_name=adapter_name,
+                                             stream_output=stream_response) as gen:
+                        # We use this as default outputs in case the async_stream_infer of the Engine yields
+                        # empty generator.
+                        outputs = EngineOutput(ResponseType.INTERNAL_ENGINE_ERROR, [])
+                        gen_for_iter = gen
+                        if resolve_separator is not None:
+                            read_ahead = BufferedEngineStream(gen)
+                            gen_for_iter = read_ahead
+                        async for outputs in gen_for_iter:
+                            if observe_output is not None:
+                                observe_output(outputs)
+                            if isinstance(getattr(outputs, 'routed_experts', None), str):
+                                if outputs.routed_experts not in r3_keys:
+                                    r3_keys.append(outputs.routed_experts)
+                            req_metrics = outputs.req_metrics
+                            if req_metrics is not None:
+                                if prompt_cached_tokens is None:
+                                    prompt_cached_tokens = req_metrics.cached_tokens or 0
+                                if (req_metrics.cached_tokens or 0) != prompt_cached_tokens:
+                                    req_metrics = copy(req_metrics)
+                                    req_metrics.cached_tokens = prompt_cached_tokens
+                                    if dataclasses.is_dataclass(outputs):
+                                        outputs = dataclasses.replace(outputs, req_metrics=req_metrics)
                                     else:
-                                        steps = (slice(None, -1) if hit_stop_token else None,)
-                                    for rows in steps:
-                                        out = decode_batch(outputs, rows)
-                                        if (resolve_separator is not None and read_ahead is not None and out.response
-                                                and not out.response.strip('\n')
-                                                and content_stop.can_match_separator()):
-                                            offset = gen_len - before_batch
-                                            if state.emitted_prefix_chars:
-                                                # This ID already starts a non-newline UTF-8 character after separator.
-                                                offset -= 1
-                                            following = read_ahead.following_ids(outputs, offset, stop_ids)
-                                            await resolve_separator(following)
-                                        yield out
-                                        if content_stop is not None and content_stop.matched:
-                                            break
-
-                                    if (content_stop is None or not content_stop.matched
-                                            or outputs.status == ResponseType.CANCEL):
-                                        continue
-                                    text_stop = content_stop.matched
-                                    accepted = outputs.token_ids[:gen_len - before_batch]
-                                    if outputs.status == ResponseType.SUCCESS:
-                                        await handle.async_cancel(session_id)
-                                        if gen_config.return_routed_experts:
-                                            # Expert data is published only on FINISH or CANCEL.
-                                            async for terminal in gen_for_iter:
-                                                if isinstance(getattr(terminal, 'routed_experts', None), str):
-                                                    if terminal.routed_experts not in r3_keys:
-                                                        r3_keys.append(terminal.routed_experts)
-                                                if terminal.status != ResponseType.SUCCESS:
-                                                    outputs = terminal
-                                                    break
-                                            else:
-                                                outputs = EngineOutput(ResponseType.INTERNAL_ENGINE_ERROR, [])
-                                    status = outputs.status if is_error(outputs.status) else ResponseType.FINISH
-                                    metric_output = dataclasses.replace(
-                                        metric_output, status=status, token_ids=accepted)
-                                    if request.trace is not None and status == ResponseType.FINISH:
-                                        request.trace.terminal = True
+                                        outputs = copy(outputs)
+                                        outputs.req_metrics = req_metrics
+                            cached_tokens = prompt_cached_tokens or 0
+                            iteration_stats = IterationStats()  # per-iteration stats
+                            specdecode_stats = SpeculativeDecodingStats(
+                                self.num_spec_token) if self.num_spec_token > 0 else None
+                            if content_stop is None:
+                                record_output(outputs, iteration_stats, specdecode_stats)
+                            metric_output = outputs
+                            try:
+                                if is_error(outputs.status):
                                     break
-                                finally:
-                                    if content_stop is not None:
-                                        # One event per engine batch. A content stop completes the request at its
-                                        # accepted prefix.
-                                        metrics_processor.queue_update(
-                                            (metric_output, req_stats, iteration_stats, specdecode_stats))
-                            in_safe_run = False
-                    except (SafeRunException, RequestError):
-                        if in_safe_run:
-                            terminal_recorded = True
-                        raise
+                                if hit_stop_token or not outputs.token_ids:
+                                    continue
+                                hit_stop_token = outputs.token_ids[-1] in stop_ids
+                                visible_len = len(outputs.token_ids) - hit_stop_token
+                                before_batch = gen_len
+                                if (content_stop is not None and visible_len > 1
+                                        and (state.prev_tokens is None
+                                             or state.read_offset != len(state.prev_tokens)
+                                             or not content_stop.can_skip_token_steps(
+                                                 outputs.token_ids[:visible_len]))):
+                                    steps = (slice(i, i + 1) for i in range(visible_len))
+                                else:
+                                    steps = (slice(None, -1) if hit_stop_token else None,)
+                                for rows in steps:
+                                    out = decode_batch(outputs, rows)
+                                    if (resolve_separator is not None and read_ahead is not None and out.response
+                                            and not out.response.strip('\n')
+                                            and content_stop.can_match_separator()):
+                                        offset = gen_len - before_batch
+                                        if state.emitted_prefix_chars:
+                                            # This ID already starts a non-newline UTF-8 character after separator.
+                                            offset -= 1
+                                        following = read_ahead.following_ids(outputs, offset, stop_ids)
+                                        await resolve_separator(following)
+                                    yield out
+                                    if content_stop is not None and content_stop.matched:
+                                        break
+
+                                if (content_stop is None or not content_stop.matched
+                                        or outputs.status == ResponseType.CANCEL):
+                                    continue
+                                text_stop = content_stop.matched
+                                accepted = outputs.token_ids[:gen_len - before_batch]
+                                if outputs.status == ResponseType.SUCCESS:
+                                    await handle.async_cancel(session_id)
+                                    if gen_config.return_routed_experts:
+                                        # Expert data is published only on FINISH or CANCEL.
+                                        async for terminal in gen_for_iter:
+                                            if isinstance(getattr(terminal, 'routed_experts', None), str):
+                                                if terminal.routed_experts not in r3_keys:
+                                                    r3_keys.append(terminal.routed_experts)
+                                            if terminal.status != ResponseType.SUCCESS:
+                                                outputs = terminal
+                                                break
+                                        else:
+                                            outputs = EngineOutput(ResponseType.INTERNAL_ENGINE_ERROR, [])
+                                status = outputs.status if is_error(outputs.status) else ResponseType.FINISH
+                                if len(accepted) < len(metric_output.token_ids) and req_metrics is not None:
+                                    # The batch timestamp belongs to the discarded tail. Keep the first
+                                    # boundary and prefill summary without mutating the engine's metrics.
+                                    req_metrics = copy(req_metrics)
+                                    req_metrics.token_timestamp = 0.0
+                                metric_output = dataclasses.replace(
+                                    metric_output, status=status, token_ids=accepted, req_metrics=req_metrics)
+                                if request.trace is not None and status == ResponseType.FINISH:
+                                    request.trace.terminal = True
+                                break
+                            finally:
+                                if content_stop is not None:
+                                    # One event per engine batch. A content stop completes the request at its
+                                    # accepted prefix.
+                                    record_output(metric_output, iteration_stats, specdecode_stats)
                     # end of generator loop
                     self.request_logger.log_response(session_id, response_chunks)
                     seg_outputs = outputs
@@ -1174,7 +1205,7 @@ class AsyncEngine:
                     if is_error(seg_status):
                         logger.error('session %s finished with status %s: %s', session_id, seg_status,
                                      seg_outputs.error_msg or 'engine returned no error detail')
-                        record_terminal('error')
+                        finish('error')
                         raise self._request_error_from_status(seg_status)
                     seg_count = gen_len - seg_start_gen
                     seg_finish = self._finish_reason(seg_outputs, hit_stop_token, text_stop, stop_ids)
@@ -1217,89 +1248,83 @@ class AsyncEngine:
                     record_span(seg_version, seg_count + extra_stop_token)
                     if suspended:
                         continue
-                    final_outputs = seg_outputs
-                    final_extra_stop_token = extra_stop_token
                     finish_reason = seg_finish
-                    break
+                    finish('abort' if finish_reason == 'abort' else 'success')
+
+                    # utf-8 char at the end means it's a potential unfinished byte sequence
+                    if content_stop is not None or not response.endswith('�'):
+                        # avoid returning the last response twice
+                        response = ''
+                    token_ids_out = []
+                    logits = None
+                    last_hidden_state = None
+                    logprobs = None
+                    if input_logprobs_requested:
+                        logprobs = seg_outputs.logprobs
+                    elif (gen_config.include_stop_str_in_output and finish_reason == 'stop' and not text_stop):
+                        # return the eos token id (MUST be in a list), eos string, eos token's logits and so on
+                        token_ids_out = seg_outputs.token_ids[-1:] if seg_outputs.token_ids else []
+                        response = (self.tokenizer.decode(token_ids_out, skip_special_tokens=False)
+                                    if token_ids_out else '')
+                        logits = (seg_outputs.logits[-1:]
+                                  if seg_outputs.logits is not None and len(seg_outputs.logits) else None)
+                        last_hidden_state = (seg_outputs.last_hidden_state[-1:]
+                                             if seg_outputs.last_hidden_state else None)
+                        logprobs = seg_outputs.logprobs[-1:] if seg_outputs.logprobs else None
+                        gen_len += extra_stop_token
+
+                    final_r3: Any = None
+                    if r3_arrays:
+                        final_r3 = r3_arrays[0] if len(r3_arrays) == 1 else np.concatenate(r3_arrays, axis=0)
+                    elif r3_keys:
+                        final_r3 = r3_keys[0] if len(r3_keys) == 1 else list(r3_keys)
+                    logger.info(f'session {session_id} finished, reason '
+                                f'"{finish_reason}", input_tokens '
+                                f'{input_len}, output_tokens {gen_len}')
+                    stop_sequence = text_stop
+                    if finish_reason == 'stop' and stop_sequence is None:
+                        # Match against the same token IDs used by GenerationConfig,
+                        # before the terminal token is discarded from visible output.
+                        last_token_id = (seg_outputs.token_ids[-1] if seg_outputs.token_ids
+                                         else (full_token_ids[-1] if full_token_ids else None))
+                        if last_token_id is not None:
+                            stop_sequence = next((word for word in gen_config.stop_words or []
+                                                  if last_token_id in
+                                                  self.tokenizer.indexes_containing_token(word)), None)
+                    emit_spans = weight_spans if weight_spans and self.policy_version is not None else None
+                    yield GenOut(response,
+                                 input_len,
+                                 gen_len,
+                                 finish_reason,
+                                 token_ids=token_ids_out,
+                                 logprob_token_ids=logprob_token_ids,
+                                 logprobs=logprobs,
+                                 logits=logits,
+                                 last_hidden_state=last_hidden_state,
+                                 routed_experts=final_r3,
+                                 cache_block_ids=seg_outputs.cache_block_ids,
+                                 pd_handoff=seg_outputs.pd_handoff,
+                                 cached_tokens=cached_tokens,
+                                 stop_sequence=stop_sequence,
+                                 weight_version_spans=emit_spans)
+                    r3_delivered = True
+                    return
                 # request_handle suppresses SafeRunException/CancelledError:
                 # exit without resubmitting the cancelled request.
                 return
             if aborted:
-                record_terminal('abort')
-                yield GenOut('', input_len, gen_len, 'abort', token_ids=[])
+                finish('abort')
+                yield GenOut('', input_len, gen_len, 'abort', token_ids=[], cached_tokens=cached_tokens)
                 return
-            assert final_outputs is not None
-            if finish_reason == 'abort':
-                record_terminal('abort')
-            else:
-                record_terminal('success')
-
-            # utf-8 char at the end means it's a potential unfinished byte sequence
-            if content_stop is not None or not response.endswith('�'):
-                # avoid returning the last response twice
-                response = ''
-            token_ids_out = []
-            logits = None
-            last_hidden_state = None
-            logprobs = None
-            if input_logprobs_requested:
-                logprobs = final_outputs.logprobs
-            elif (gen_config.include_stop_str_in_output and finish_reason == 'stop' and not text_stop):
-                # return the eos token id (MUST be in a list), eos string, eos token's logits and so on
-                token_ids_out = final_outputs.token_ids[-1:] if final_outputs.token_ids else []
-                response = (self.tokenizer.decode(token_ids_out, skip_special_tokens=False)
-                            if token_ids_out else '')
-                logits = (final_outputs.logits[-1:]
-                          if final_outputs.logits is not None and len(final_outputs.logits) else None)
-                last_hidden_state = (final_outputs.last_hidden_state[-1:]
-                                     if final_outputs.last_hidden_state else None)
-                logprobs = final_outputs.logprobs[-1:] if final_outputs.logprobs else None
-                gen_len += final_extra_stop_token
-
-            final_r3: Any = None
-            if r3_arrays:
-                final_r3 = r3_arrays[0] if len(r3_arrays) == 1 else np.concatenate(r3_arrays, axis=0)
-            elif r3_keys:
-                final_r3 = r3_keys[0] if len(r3_keys) == 1 else list(r3_keys)
-            logger.info(f'session {session_id} finished, reason '
-                        f'"{finish_reason}", input_tokens '
-                        f'{input_len}, output_tokens {gen_len}')
-            stop_sequence = text_stop
-            if finish_reason == 'stop' and stop_sequence is None:
-                # Match against the same token IDs used by GenerationConfig,
-                # before the terminal token is discarded from visible output.
-                last_token_id = (final_outputs.token_ids[-1] if final_outputs.token_ids
-                                 else (full_token_ids[-1] if full_token_ids else None))
-                if last_token_id is not None:
-                    stop_sequence = next((word for word in gen_config.stop_words or []
-                                          if last_token_id in
-                                          self.tokenizer.indexes_containing_token(word)), None)
-            emit_spans = weight_spans if weight_spans and self.policy_version is not None else None
-            yield GenOut(response,
-                         input_len,
-                         gen_len,
-                         finish_reason,
-                         token_ids=token_ids_out,
-                         logprob_token_ids=logprob_token_ids,
-                         logprobs=logprobs,
-                         logits=logits,
-                         last_hidden_state=last_hidden_state,
-                         routed_experts=final_r3,
-                         cache_block_ids=final_outputs.cache_block_ids,
-                         pd_handoff=final_outputs.pd_handoff,
-                         cached_tokens=cached_tokens,
-                         stop_sequence=stop_sequence,
-                         weight_version_spans=emit_spans)
-            r3_delivered = True
         except (asyncio.CancelledError, GeneratorExit):
-            record_terminal('cancel')
+            finish('cancel')
             raise
         except Exception:
-            record_terminal('error')
+            finish('error')
             raise
         finally:
-            if not terminal_recorded:
-                record_terminal('cancel')
+            if not outcome_recorded:
+                finish('cancel')
             session._active_request = False
             if hasattr(session, 'unbind_abort'):
                 session.unbind_abort(abort_event)

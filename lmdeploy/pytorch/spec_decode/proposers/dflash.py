@@ -10,9 +10,11 @@ from ...distributed import get_tp_world_rank
 from ...engine.cache_engine import CacheEngine
 from ...model_inputs import ModelInputs, step_ctx_manager
 from ...strategies.ar_spec.model_agent import ARSpecExtraInputs
+from ...strategies.base.model_agent import effective_accepted_lengths
 from ..block_parallel import context_inputs as prepare_context_inputs
 from ..block_parallel import prepare_query
 from ..packed_verification import PackedVerification, median_latency
+from ..packed_verification import VerificationLayout as PackedVerificationLayout
 from ..proposal import CandidateProposal
 from .base import (
     SPEC_PROPOSERS,
@@ -21,6 +23,7 @@ from .base import (
     ProposalMethod,
     ProposalWarmupCase,
     ProposalWarmupPlan,
+    sample_draft_tokens_and_probs,
 )
 
 logger = get_logger('lmdeploy')
@@ -119,7 +122,8 @@ class DFlash(BaseSpecProposer):
             return None
         query_inputs = self._build_query_inputs(inputs, context_lengths, extra_inputs.next_token_ids,
                                                 query_start_positions=query_start_positions)
-        if self.specdecode_config.enable_adaptive_verification:
+        if (self.specdecode_config.enable_adaptive_verification
+                and getattr(self.specdecode_config, 'method', 'dflash') == 'dflash'):
             # Apply the history to the final query, before DP discards dummy
             # rows. Its width already includes the anchor.
             query_inputs = PackedVerification.profile_kv(query_inputs, cache_engine.cache_config,
@@ -145,10 +149,16 @@ class DFlash(BaseSpecProposer):
 
     def _context_lengths(self, model_inputs: ModelInputs, extra_inputs: ARSpecExtraInputs):
         """Resolve committed context lengths visible to DFlash."""
-        context_lengths = model_inputs.seq_length
-        if extra_inputs.num_rejected_tokens is not None:
-            context_lengths = context_lengths - extra_inputs.num_rejected_tokens.to(context_lengths)
-        return context_lengths
+        if extra_inputs.num_rejected_tokens is None:
+            return model_inputs.seq_length
+        rejected = extra_inputs.num_rejected_tokens.to(dtype=model_inputs.seq_length.dtype)
+        if model_inputs.is_decoding:
+            accepted = getattr(extra_inputs, 'effective_accepted', None)
+            if accepted is not None:
+                return accepted
+            raw = (self.num_speculative_tokens + 1) - rejected
+            return effective_accepted_lengths(raw, getattr(extra_inputs, 'stop_pos', None))
+        return model_inputs.seq_length - rejected
 
     def _query_start_positions(self, model_inputs: ModelInputs, context_lengths: torch.Tensor):
         """Resolve DFlash query start positions without ragged compaction.
@@ -259,7 +269,7 @@ class DFlash(BaseSpecProposer):
         context_lengths = self._context_lengths(model_inputs, extra_inputs)
         if model_inputs.is_decoding:
             layout = getattr(extra_inputs, 'verification_layout', None)
-            if layout is not None:
+            if isinstance(layout, PackedVerificationLayout):
                 # The target produced no hidden states for unverified
                 # suffixes. Materialize precisely the packed query ranges;
                 # rejected trial KV is hidden by the committed history.
@@ -417,12 +427,13 @@ class DFlash(BaseSpecProposer):
             temperature = sampling_inputs.temperature
             if temperature is None:
                 temperature = logits.new_ones(batch_size, dtype=torch.float32)
-            if sampling_inputs.max_top_k == 1:
+            sample_method = getattr(self.specdecode_config, 'draft_sample_method', None) or 'probabilistic'
+            if sample_method == 'greedy' or sampling_inputs.max_top_k == 1:
                 greedy = torch.ones(batch_size, device=logits.device, dtype=torch.bool)
-            elif sampling_inputs.has_greedy:
-                greedy = sampling_inputs.top_k == 1
             else:
-                greedy = torch.zeros(batch_size, device=logits.device, dtype=torch.bool)
+                greedy = temperature <= 0
+                if sampling_inputs.has_greedy and sampling_inputs.top_k is not None:
+                    greedy = greedy | (sampling_inputs.top_k == 1)
             with record_function('dflash2_selector'):
                 adaptive = self.specdecode_config.enable_adaptive_verification
                 selected = draft_model.select_proposal(
@@ -441,7 +452,27 @@ class DFlash(BaseSpecProposer):
                 torch.full((batch_size,), not model_inputs.is_dummy, device=logits.device, dtype=torch.bool),
                 sequence_ids=sampling_inputs.sequence_ids.clone())
             return draft_token_ids
-        draft_token_ids = logits.argmax(dim=-1).view(batch_size, length)
+        sample_method = getattr(self.specdecode_config, 'draft_sample_method', None) or 'greedy'
+        logits_3d = logits.view(batch_size, length, -1)
+        if sample_method == 'probabilistic':
+            if get_tp_world_rank('attn')[1] != 0:
+                return extra_inputs.next_token_ids.new_zeros(batch_size, length)
+            if sampling_inputs is not None and getattr(sampling_inputs, 'max_top_k', None) == 1:
+                return logits_3d.argmax(dim=-1)[:local_batch]
+            tokens_li, probs_li = [], []
+            for pos in range(length):
+                step_ids, step_q = sample_draft_tokens_and_probs(
+                    logits_3d[:, pos],
+                    sampling_inputs,
+                    step_offset=pos,
+                    num_steps=length,
+                    rng_salt=0xDFA51,
+                )
+                tokens_li.append(step_ids)
+                probs_li.append(step_q)
+            extra_inputs.draft_probs = torch.stack(probs_li, dim=1)
+            return torch.stack(tokens_li, dim=1)[:local_batch]
+        draft_token_ids = logits_3d.argmax(dim=-1)
         return draft_token_ids[:local_batch]
 
     async def propose(self,
@@ -462,6 +493,7 @@ class DFlash(BaseSpecProposer):
 
         extra_inputs.proposal = None
         extra_inputs.draft_features = None
+        extra_inputs.draft_probs = None
         plan = model_inputs.dp_meta.block_plan if model_inputs.dp_meta is not None else None
         skip_query = (not plan.run_query if plan is not None else
                       model_inputs.is_dummy or (model_inputs.is_chunk and not model_inputs.is_last_chunk))
@@ -470,7 +502,15 @@ class DFlash(BaseSpecProposer):
             output_draft_ids = model_inputs.input_ids.new_zeros(model_inputs.seq_length.size(0),
                                                                 self.num_speculative_tokens)
         else:
-            kwargs = dict(sampling_inputs=sampling_inputs) if hasattr(self._draft_model(), 'select_proposal') else {}
+            draft_model = self._draft_model()
+            default_method = 'probabilistic' if hasattr(draft_model, 'select_proposal') else 'greedy'
+            sample_method = getattr(self.specdecode_config, 'draft_sample_method', None) or default_method
+            pass_sampling = (
+                hasattr(draft_model, 'select_proposal')
+                or hasattr(draft_model, 'sample_proposal')
+                or sample_method == 'probabilistic'
+            )
+            kwargs = dict(sampling_inputs=sampling_inputs) if pass_sampling else {}
             output_draft_ids = await self.propose_block(model_inputs, extra_inputs, proposal_ctx.cache_engine, **kwargs)
 
         return ARSpecExtraInputs(
@@ -479,8 +519,12 @@ class DFlash(BaseSpecProposer):
             next_token_ids=extra_inputs.next_token_ids,
             num_rejected_tokens=extra_inputs.num_rejected_tokens,
             output_token_ids=extra_inputs.output_token_ids,
+            stop_pos=getattr(extra_inputs, 'stop_pos', None),
+            effective_accepted=getattr(extra_inputs, 'effective_accepted', None),
+            swa_stopped=getattr(extra_inputs, 'swa_stopped', None),
             logprobs=extra_inputs.logprobs,
             proposal=extra_inputs.proposal,
+            draft_probs=getattr(extra_inputs, 'draft_probs', None),
         )
 
     async def get_outputs(self,

@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import math
+from pathlib import PurePosixPath
 from typing import Any, NamedTuple
 
 from lmdeploy.pytorch import envs as _envs
@@ -25,6 +26,7 @@ from lmdeploy.pytorch.consts import (
 from lmdeploy.pytorch.disagg.config import EngineRole, MigrationBackend
 from lmdeploy.pytorch.disagg.conn.protocol import DistServeInitRequest, DistServeKVTransferEndpointInfo
 from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch
+from lmdeploy.pytorch.engine.weight_update import WeightUpdateState
 from lmdeploy.utils import get_logger
 
 logger = get_logger('lmdeploy')
@@ -68,6 +70,8 @@ class ExecutorBase:
         self.cache_config = cache_config
         self.backend_config = backend_config
         self.dist_config = dist_config
+        if getattr(backend_config, 'enable_deterministic', False) and hasattr(dist_config, 'enable_deterministic'):
+            dist_config.enable_deterministic = True
         self.misc_config = misc_config
         self.dp = dist_config.dp
         self.world_size = dist_config.world_size
@@ -77,6 +81,21 @@ class ExecutorBase:
         cache_config.prefix_cache_token_lookahead = int(
             specdecode_config is not None
             and specdecode_config.method in ('deepseek_mtp', 'qwen3_5_mtp', 'hy3_mtp'))
+        dspark_bundled = (specdecode_config is not None and specdecode_config.method == 'dspark'
+                          and bool(getattr(getattr(specdecode_config, 'dspark', None), 'bundled_draft', False)))
+        if getattr(model_config, 'swa_alignment', 0):
+            cache_config.swa_require_exact |= bool(
+                getattr(backend_config, 'enable_deterministic', False)
+                or getattr(misc_config, 'enable_return_routed_experts', False)
+                or (getattr(cache_config.kv_transfer_config, 'kv_connector_extra_config', None)
+                    or {}).get('store_routed_experts', False))
+            self._adjust_block_size()
+            if dspark_bundled and (cache_config.enable_prefix_caching or cache_config.use_mooncake_store):
+                logger.info('Bundled draft prefix recovery uses %s with %s.', cache_config.swa_recovery_policy,
+                            'tail reconstruction' if cache_config.bounded_swa else 'paired state checkpoints')
+        specs = getattr(model_config, 'state_cache_specs', None)
+        if specs or (specs is not None and not getattr(model_config, 'states_shapes', ())):
+            cache_config.bind_store_state_specs(specs)
         self._validate_compact_state_config()
         cache_config.validate_decode_store_layout()
         from lmdeploy.pytorch.spec_decode.dflash_utils import (
@@ -90,15 +109,34 @@ class ExecutorBase:
             # Replace its conservative method-only rejection after pair validation.
             model_config.prefix_caching_unsupported_reason = None
         from lmdeploy.pytorch.spec_decode.dspark_utils import validate_dspark_prefix_config
-        validate_dspark_prefix_config(model_config, cache_config, specdecode_config, dist_config)
+        # Defer budget check until update_configs() when a model cache-config hook
+        # populates prefix_cache_state_budget (e.g. DeepSeek-V4.1 default=1024).
+        if not self._has_cache_update_hook() or cache_config.prefix_cache_state_budget > 0:
+            validate_dspark_prefix_config(model_config, cache_config, specdecode_config, dist_config)
+        elif (specdecode_config is not None and specdecode_config.method == 'dspark'
+              and (cache_config.enable_prefix_caching or (cache_config.use_mooncake_store
+                                                          and model_config.states_shapes))):
+            from lmdeploy.pytorch.models.deepseek_v41.dspark import (
+                is_deepseek_v41_bundled_dspark,
+                validate_v41_dspark_prefix_config,
+            )
+            if is_deepseek_v41_bundled_dspark(getattr(specdecode_config.model_config, 'hf_config', None)):
+                validate_v41_dspark_prefix_config(
+                    model_config, cache_config, specdecode_config, dist_config, check_state_budget=False
+                )
+            else:
+                validate_dspark_prefix_config(model_config, cache_config, specdecode_config, dist_config)
         store = cache_config.use_mooncake_store
         # CacheConfig.states_shapes is bound later; use the resolved target here.
         checkpoints_enabled = store or (cache_config.enable_prefix_caching and (
             cache_config.prefix_cache_decode_save_first or cache_config.prefix_cache_decode_state_interval > 0))
-        needs_state_checkpoints = checkpoints_enabled and bool(model_config.states_shapes)
+        has_checkpoints = (cache_config.has_store_checkpoints if cache_config.store_state_specs is not None
+                           else bool(getattr(model_config, 'states_shapes', ())) and not cache_config.bounded_swa)
+        needs_state_checkpoints = checkpoints_enabled and has_checkpoints
         dspark_store = store and specdecode_config is not None and specdecode_config.method == 'dspark'
         dflash2_store = uses_paired_dflash2_store(model_config, cache_config, specdecode_config)
-        if specdecode_config is not None and needs_state_checkpoints and not (dspark_store or dflash2_store):
+        if (specdecode_config is not None and needs_state_checkpoints
+                and not (dspark_store or dspark_bundled or dflash2_store)):
             supported_mtp = (specdecode_config.method == 'qwen3_5_mtp'
                              or (specdecode_config.method == 'deepseek_mtp'
                                  and model_config.hf_config.model_type == 'glm5_next'))
@@ -256,6 +294,15 @@ class ExecutorBase:
         """Update params."""
         raise NotImplementedError('Not Implemented.')
 
+    def get_weight_update_state(self) -> WeightUpdateState:
+        """Return dirty state, committed epoch and outstanding transaction
+        owner."""
+        raise NotImplementedError('Not Implemented.')
+
+    def has_dirty_weight_update(self) -> bool:
+        """Whether any worker may have uncommitted in-place writes."""
+        raise NotImplementedError('Not Implemented.')
+
     def get_checkpoint_engine_status(self):
         """Get checkpoint-engine readiness from every local worker."""
         raise NotImplementedError('Not Implemented.')
@@ -268,7 +315,7 @@ class ExecutorBase:
         """Init disaggregated weights-update process group."""
         raise NotImplementedError('Not Implemented.')
 
-    def update_weights_from_distributed(self, request: Any):
+    def update_weights_from_distributed(self, request: Any, reject_reason: str | None = None):
         """Receive weights through the disaggregated process group."""
         raise NotImplementedError('Not Implemented.')
 
@@ -305,6 +352,9 @@ class ExecutorBase:
         """Stop isolated workers without releasing live allocations in-
         process."""
         raise RuntimeError('Cannot terminate an in-process executor with live PD holds; stop the host process.')
+
+    # A failed/cancelled RPC can still be executing on a subset of workers.
+    may_partially_submit = True
 
     async def forward_async(self, inputs):
         """Start forward."""
@@ -570,6 +620,12 @@ class ExecutorBase:
             )
             self._replayssm_memory_logged = True
         mems *= num_state_caches
+        if getattr(cache_config, 'hot_swa_enabled', False) and model_config is self.model_config:
+            from lmdeploy.pytorch.engine.cache_engine.state import V41HotSWAStorage
+            count = num_state_caches
+            if cache_config.hot_swa_pool_backend == 'hbm':
+                count += cache_config.hot_swa_pool_slots
+            mems += count * V41HotSWAStorage.slot_bytes(cache_config.hot_swa_layers)
 
         return mems
 
@@ -623,7 +679,9 @@ class ExecutorBase:
         return free_mems
 
     def _reserve_state_cache_mem(self, free_mems: list[int],
-                                 cache_plan_sizes: list[_WorkerCachePlanSizes] | None = None) -> list[int]:
+                                 cache_plan_sizes: list[_WorkerCachePlanSizes] | None = None,
+                                 spec_cache_config: CacheConfig | None = None,
+                                 spec_model_config: ModelConfig | None = None) -> list[int]:
         """Reserve non-pageable state cache memory from free memory."""
         if self.cache_config.compact_state_capacity is not None:
             if (cache_plan_sizes is None or len(cache_plan_sizes) != len(free_mems)
@@ -634,6 +692,14 @@ class ExecutorBase:
                 raise RuntimeError('Compact state does not fit at the unchanged request capacity.')
             return free_mems
         state_cache_mem = self._get_state_cache_mem() + self._get_mem_state_cache_mem()
+        if spec_cache_config is not None and spec_model_config is not None and spec_cache_config.states_shapes:
+            if self.cache_config.states_shapes:
+                spec_cache_config.num_state_caches = self.cache_config.num_state_caches
+                spec_cache_config.prefix_cache_state_budget = self.cache_config.prefix_cache_state_budget
+            state_cache_mem += self._get_state_cache_mem(
+                cache_config=spec_cache_config,
+                model_config=spec_model_config,
+            )
         # State cache is allocated as a separate pool and is not governed by
         # cache_max_entry_count, so subtract it from every rank first.
         free_mems = [free_mem - state_cache_mem for free_mem in free_mems]
@@ -733,16 +799,84 @@ class ExecutorBase:
         if spec_cache_config is not None:
             spec_cache_config.num_gpu_blocks = self.cache_config.num_gpu_blocks
 
+    @staticmethod
+    def _read_host_mem_available_bytes() -> int | None:
+        limits = []
+        try:
+            with open('/proc/meminfo', encoding='utf-8') as meminfo:
+                for line in meminfo:
+                    if line.startswith('MemAvailable:'):
+                        limits.append(int(line.split()[1]) * 1024)
+                        break
+        except (OSError, ValueError, IndexError):
+            pass
+        # A job's tightest constraint can be any ancestor of the process,
+        # even when the worker's own cgroup has an unlimited memory.max.
+        paths = {1: PurePosixPath('.'), 2: PurePosixPath('.')}
+        try:
+            with open('/proc/self/cgroup', encoding='utf-8') as groups:
+                for line in groups:
+                    parts = line.strip().split(':', 2)
+                    if len(parts) != 3:
+                        continue
+                    hierarchy, controllers, name = parts
+                    path = PurePosixPath(name.lstrip('/'))
+                    if '..' in path.parts:
+                        continue
+                    if hierarchy == '0' and not controllers:
+                        paths[2] = path
+                    elif 'memory' in controllers.split(','):
+                        paths[1] = path
+        except OSError:
+            pass
+
+        for version, base, limit_file, usage_file in (
+            (2, '/sys/fs/cgroup', 'memory.max', 'memory.current'),
+            (1, '/sys/fs/cgroup/memory', 'memory.limit_in_bytes', 'memory.usage_in_bytes'),
+        ):
+            leaf = paths[version]
+            for relative in (leaf, *leaf.parents):
+                directory = PurePosixPath(base) / relative
+                try:
+                    with open(str(directory / limit_file), encoding='utf-8') as f:
+                        limit = int(f.read().strip())  # v2 "max" is unbounded
+                    if limit < 0 or limit >= 1 << 60:  # v1 PAGE_COUNTER_MAX
+                        continue
+                    with open(str(directory / usage_file), encoding='utf-8') as f:
+                        limits.append(max(0, limit - int(f.read().strip())))
+                except (OSError, ValueError):
+                    continue
+        return min(limits, default=None)
+
+    def _cap_hot_swa_pool(self, ranks: int) -> None:
+        cfg = self.cache_config
+        if not getattr(cfg, 'hot_swa_enabled', False) or cfg.hot_swa_pool_backend != 'host':
+            return
+        from lmdeploy.pytorch.engine.cache_engine.state import V41HotSWAStorage
+        available = self._read_host_mem_available_bytes()
+        if available is None:
+            logger.warning('MemAvailable unavailable, leaving the configured Hot SWA budget unchanged.')
+            return
+        cap = available // (4 * max(1, ranks) * V41HotSWAStorage.slot_bytes(cfg.hot_swa_layers))
+        if cap < cfg.hot_swa_pool_slots:
+            logger.warning('Capping Hot SWA host pool from %d to %d slots across %d ranks.',
+                           cfg.hot_swa_pool_slots, cap, ranks)
+            cfg.hot_swa_pool_slots = cap
+
     def update_configs(self) -> None:
         """Update cache config."""
         self._adjust_block_size()
         self._maybe_disable_unsupported_prefix_caching()
+        from lmdeploy.pytorch.spec_decode.dspark_utils import validate_dspark_prefix_config
+        validate_dspark_prefix_config(self.model_config, self.cache_config, self.specdecode_config, self.dist_config)
         self._sync_spec_cache_block_size()
         self._validate_memdecode_configs()
         self.cache_config.states_shapes = self.model_config.states_shapes
+        if getattr(self.model_config, 'state_cache_specs', None):
+            self.cache_config.bind_store_state_specs(self.model_config.state_cache_specs)
         self._validate_compact_state_config()
         self._validate_decode_snapshot_backend()
-        if (self.cache_config.states_shapes and self.cache_config.needs_prefix_cache_identity
+        if (self.cache_config.has_store_checkpoints and self.cache_config.needs_prefix_cache_identity
                 and self.cache_config.prefill_save_alignment % self.cache_config.block_size != 0):
             raise ValueError('prefill_save_alignment must be a multiple of block_size')
         # Model/backend hooks may change block size after constructor validation.
@@ -750,10 +884,20 @@ class ExecutorBase:
             raise ValueError('prefix_cache_decode_state_interval must be a multiple of block_size')
 
         spec_cache_config, spec_model_config = self._get_spec_configs()
+        if spec_cache_config is not None and spec_model_config is not None:
+            spec_cache_config.states_shapes = spec_model_config.states_shapes
+            if spec_cache_config.states_shapes and self.cache_config.states_shapes:
+                # Target and bundled draft share one state-slot namespace for prefix checkpoints.
+                self._get_state_cache_mem()
+                spec_cache_config.num_state_caches = self.cache_config.num_state_caches
+                spec_cache_config.prefix_cache_state_budget = self.cache_config.prefix_cache_state_budget
         cache_block_sizes = self._prepare_worker_cache_plans(self.cache_config, spec_cache_config)
+        self._cap_hot_swa_pool(max(len(cache_block_sizes), getattr(self, 'world_size', 1)))
 
         free_mems = self._get_free_gpu_mems()
-        free_mems = self._reserve_state_cache_mem(free_mems, cache_block_sizes)
+        free_mems = self._reserve_state_cache_mem(
+            free_mems, cache_block_sizes, spec_cache_config=spec_cache_config, spec_model_config=spec_model_config
+        )
         free_mems = self._reserve_runtime_mem(free_mems, cache_block_sizes, spec_cache_config)
         self._update_num_gpu_blocks(free_mems, cache_block_sizes, spec_cache_config)
         if self.cache_config.max_session_len is None:

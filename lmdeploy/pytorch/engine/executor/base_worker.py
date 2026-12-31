@@ -12,6 +12,7 @@ from lmdeploy.pytorch.disagg.conn.protocol import DistServeInitRequest, DistServ
 from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch
 from lmdeploy.pytorch.distributed import DistContext
 from lmdeploy.pytorch.engine.model_agent import build_model_agent
+from lmdeploy.pytorch.engine.weight_update import WeightUpdateState
 from lmdeploy.utils import get_logger
 
 from .dist_utils import init_process_group, setup_master_addr
@@ -69,12 +70,18 @@ class WorkerWrapperBase:
 
         backend = get_backend(self.device_type)
         ep_device = None
-        if (self.device_type == 'cuda' and self.dist_config.ep > 1
-                and self.backend_config.moe_backend == 'deepgemm_mega_moe'):
-            # MegaMoE calls an EP barrier without a device before DeepEP
-            # exchanges tensors. Ray's local CUDA index can differ from rank.
-            ep_device = torch.device('cuda', torch.cuda.current_device())
-            logger.info('Binding the MegaMoE EP group for rank %d to %s.', rank, ep_device)
+        if self.device_type == 'cuda' and self.dist_config.ep > 1:
+            from lmdeploy.pytorch.backends.cuda.comm.policy import requires_ep_device_binding
+
+            if requires_ep_device_binding(
+                self.dist_config,
+                self.backend_config.moe_backend,
+                model_config=getattr(self, 'model_config', None),
+            ):
+                # MegaMoE calls an EP barrier without a device before DeepEP
+                # exchanges tensors. Ray's local CUDA index can differ from rank.
+                ep_device = torch.device('cuda', torch.cuda.current_device())
+                logger.info('Binding the MegaMoE EP group for rank %d to %s.', rank, ep_device)
         self.dist_ctx = DistContext.build(
             rank=self.rank,
             dist_config=self.dist_config,
@@ -138,6 +145,15 @@ class WorkerWrapperBase:
         """Update params."""
         self.model_agent.update_params(request)
 
+    def get_weight_update_state(self) -> WeightUpdateState:
+        """Return dirty state, committed epoch and outstanding transaction
+        owner."""
+        return self.model_agent.get_weight_update_state()
+
+    def has_dirty_weight_update(self) -> bool:
+        """Whether any worker may have uncommitted in-place writes."""
+        return self.model_agent.has_dirty_weight_update()
+
     def get_checkpoint_engine_status(self):
         """Get local checkpoint-engine readiness."""
         return self.model_agent.get_checkpoint_engine_status()
@@ -150,9 +166,9 @@ class WorkerWrapperBase:
         """Init disaggregated weights-update process group."""
         return self.model_agent.init_weights_update_group(request)
 
-    def update_weights_from_distributed(self, request: Any):
+    def update_weights_from_distributed(self, request: Any, reject_reason: str | None = None):
         """Receive weights through the disaggregated process group."""
-        return self.model_agent.update_weights_from_distributed(request)
+        return self.model_agent.update_weights_from_distributed(request, reject_reason)
 
     def destroy_weights_update_group(self, request: Any):
         """Tear down a previously initialized weights-update process group."""
@@ -175,7 +191,7 @@ class WorkerWrapperBase:
 
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
-        self.model_agent.wakeup(tags)
+        return self.model_agent.wakeup(tags)
 
     def get_input_processor(self):
         """Build cache engine."""

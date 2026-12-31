@@ -10,6 +10,47 @@ from .base import BuildSpec
 class HCPrePostImpl(ABC):
     """Backend interface for DeepSeek-V4 hyper-connection reductions."""
 
+    shifted_mhc_max_tokens = 48
+
+    @abstractmethod
+    def split_sinkhorn(self, mixes, hc_scale, hc_base):
+        """Return collapse, expansion and residual mixing coefficients."""
+        raise NotImplementedError
+
+    def can_use_shifted_mhc(self, num_tokens, hc_mult, dim, sinkhorn_iters, dtype, device) -> bool:
+        return False
+
+    def supports_shifted_mhc_prefill_fusion(self) -> bool:
+        return False
+
+    def split_hc_fn_bf16x2(self, fn: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
+        return None
+
+    def presum_hc_fn(self, fn: torch.Tensor, hc_mult: int) -> torch.Tensor | None:
+        return None
+
+    def l0_hc_mixes(self, *args, **kwargs):
+        return None
+
+    def hc_mixes_prefill(self, *args, **kwargs):
+        return None
+
+    def hc_post_expand_rms_norm(self, *args, **kwargs):
+        return None
+
+    def hc_post_expand_aux_mean(self, *args, **kwargs):
+        return None
+
+    def shifted_post_proj_norm(self, out, residual, prev_pre, prev_post, prev_comb, next_hc_fn, next_hc_scale,
+                               next_hc_base, norm_weight, rms_norm_eps, hc_eps=None):
+        return None
+
+    def warmup_shifted_mhc_5120(self, device, rms_norm_eps=1e-20) -> None:
+        """Prepare optional shifted mHC-5120 decode kernels."""
+
+    def warmup_shifted_mhc(self, device, rms_norm_eps=1e-20, dim=5120) -> None:
+        """Prepare optional shifted mHC kernels."""
+
     def supports_fused_decode(self, x: torch.Tensor, norm_weight: torch.Tensor) -> bool:
         return False
 

@@ -39,6 +39,8 @@ class StepInputs(ABC):
         """Reindex retained state, then bind this forward's write
         permissions."""
         self.reindex(delta)
+        if self.model_inputs is not None:
+            self.model_inputs.may_cross_swa_boundary = getattr(delta, 'may_cross_swa_boundary', False)
         if delta.ssm_checkpoint_state_ids is not None and (delta.ssm_state_ids is None or delta.max_q_seqlen != 1):
             raise ValueError('Compact decode checkpoint binding requires a single-token bank delta.')
         if delta.ssm_state_ids is not None:

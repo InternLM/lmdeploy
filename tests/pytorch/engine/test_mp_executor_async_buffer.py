@@ -281,13 +281,16 @@ def test_version_check_while_output_rpc_is_pending(monkeypatch):
                 pending.set()
                 return await output.get()
 
-            worker = SimpleNamespace(get_outputs=get_outputs, can_reuse_weight_version=lambda version: version == 'v1')
+            state = (False, 3, ('distributed', 'active'))
+            worker = SimpleNamespace(get_outputs=get_outputs, can_reuse_weight_version=lambda version: version == 'v1',
+                                     get_weight_update_state=lambda: state)
             proc = mod.ExecutorProc(0, ctx)
             loop = asyncio.create_task(proc._main_loop_impl(0, commands, replies, worker, votes))
             prefetch = asyncio.create_task(executor._prefetch_outputs())
             try:
                 await asyncio.wait_for(pending.wait(), 3)
                 assert not await asyncio.wait_for(executor.can_reuse_weight_version('stale'), 3)
+                assert await asyncio.wait_for(asyncio.to_thread(executor.get_weight_update_state), 3) == state
                 assert executor.remote_outs.empty() and not prefetch.done()
                 await output.put('generated-token')
                 assert await asyncio.wait_for(executor.get_output_async(), 3) == 'generated-token'

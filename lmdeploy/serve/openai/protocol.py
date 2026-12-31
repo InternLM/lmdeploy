@@ -2,10 +2,10 @@
 # Modified from
 # https://github.com/lm-sys/FastChat/blob/168ccc29d3f7edc50823016105c024fe2282732a/fastchat/protocol/openai_api_protocol.py
 import time
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import shortuuid
-from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, StrictInt
 
 
 class ErrorResponse(BaseModel):
@@ -114,6 +114,12 @@ class Tool(BaseModel):
     """Function wrapper."""
     type: str = Field(default='function', examples=['function'])
     function: Function
+    # Read the recipe extension without changing other models' serialized tool schemas.
+    defer_loading: bool = Field(
+        default=False,
+        exclude=True,
+        validation_alias=AliasChoices('defer_loading', AliasPath('function', 'defer_loading')),
+    )
 
 
 class ToolChoiceFuncName(BaseModel):
@@ -208,7 +214,11 @@ class ChatCompletionRequest(BaseModel):
     presence_penalty: float | None = 0.0
     frequency_penalty: float | None = 0.0
     user: str | None = None
-    reasoning_effort: Literal['low', 'medium', 'high', 'max'] | None = None
+    reasoning_effort: (
+        Literal['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+        | Annotated[StrictInt, Field(ge=1, le=100)]
+        | None
+    ) = None
     response_format: ResponseFormat | None = Field(default=None, examples=[None])
     # additional argument of lmdeploy
     repetition_penalty: float | None = Field(default=None, gt=0, allow_inf_nan=False)

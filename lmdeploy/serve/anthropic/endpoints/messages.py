@@ -139,6 +139,7 @@ def register(router: APIRouter, server_context, *, merge_inline_system: bool = F
         except RequestError as error:
             return create_request_error_response(error)
         if res.finish_reason == 'abort':
+            await chat_runner.discard_routed_experts(res.routed_experts)
             return create_request_error_response(
                 RequestError(ErrorCode.REQUEST_CANCELLED, 'Request was aborted before completion.'))
 

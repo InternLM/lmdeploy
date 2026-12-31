@@ -34,6 +34,8 @@ def _build_draft_dist_ctx(dist_ctx: DistContext, specdecode_config: SpecDecodeCo
 class BaseSpecModelAgent:
     """Speculative model agent."""
 
+    packed_verification = None
+
     def __init__(
         self,
         specdecode_config: SpecDecodeConfig,
@@ -55,6 +57,8 @@ class BaseSpecModelAgent:
         self.device = device
         self.cache_engine = None
         self.block_cache_plan = None
+        self.state_cache_engine = None
+        self.adaptive_verification = None
         self.inputs_strategy = inputs_strategy
         self.agent_strategy = agent_strategy
         self.misc_config = misc_config
@@ -65,6 +69,29 @@ class BaseSpecModelAgent:
 
     def is_enabled(self):
         return self._enabled
+
+    def get_planned_draft_num_tokens(self, inputs: ModelInputs) -> int:
+        """Plan DP draft load before the target forward, using only host
+        metadata."""
+        from .proposers.base import ProposalMethod
+        if self.method != 'dspark' and self.get_proposal_method() != ProposalMethod.DIFFUSION:
+            return inputs.input_ids.numel()
+        count = getattr(inputs, 'num_draft_seqs', None)
+        if count is not None:
+            if isinstance(count, torch.Tensor) and count.device.type != 'cpu':
+                raise ValueError('Planned draft counts must be computed by the host scheduler.')
+            num_seqs = int(count)
+        elif hasattr(inputs, 'draft_batch_size'):
+            num_seqs = inputs.draft_batch_size()
+        else:
+            return inputs.input_ids.numel()
+        width = getattr(getattr(self, 'proposer', None), 'draft_query_len', None)
+        if width is None:
+            config = getattr(self, 'specdecode_config', None)
+            policy = getattr(config, self.method, config)
+            width = getattr(policy, 'draft_query_len', None) or getattr(self, 'num_spec_tokens', 0) + 1
+        # Even a rank with zero emitting sequences participates in draft EP.
+        return max(1, num_seqs) * width
 
     def get_proposal_method(self):
         """Return the proposal protocol, including on proposer-less followers.
@@ -80,6 +107,31 @@ class BaseSpecModelAgent:
             raise ValueError(f'{self.method} not found in {SPEC_PROPOSERS.module_dict.keys()}')
         return proposer_cls.proposal_method
 
+    @property
+    def shares_target_weights(self) -> bool:
+        config = getattr(self, 'specdecode_config', None)
+        return getattr(getattr(config, 'dspark', None), 'bundled_draft', False) is True
+
+    def allows_frozen_weight_skip(self) -> bool:
+        from ..envs import is_v41_mtp_frozen
+        return self.shares_target_weights and is_v41_mtp_frozen()
+
+    def on_level2_sleep_prepare(self) -> bool:
+        """Return whether to park a detached draft on CPU."""
+        return False
+
+    def on_level2_wakeup_restore(self, target_model: torch.nn.Module) -> None:
+        """Restore any draft parked by on_level2_sleep_prepare."""
+
+    def on_cache_wakeup(self) -> None:
+        """Recreate draft-local scratch after weight restoration."""
+
+    def release_shared_weights(self) -> None:
+        """Drop references to any target-owned modules."""
+
+    def sync_shared_target_weights(self, target_model: torch.nn.Module) -> None:
+        """Optional rebinding hook for a rank with a target-sharing draft."""
+
     def split_updated_weights(self, weights: list[tuple[str, torch.Tensor]]):
         """Route HF-named update tensors before model-specific renaming."""
         if not self.is_enabled():
@@ -87,7 +139,9 @@ class BaseSpecModelAgent:
 
         method = self.method
         draft_names = ()
-        if method == 'qwen3_5_mtp':
+        bundled_dspark = (method == 'dspark' and self.specdecode_config.dspark is not None
+                          and self.specdecode_config.dspark.bundled_draft)
+        if method == 'qwen3_5_mtp' or bundled_dspark:
             draft_prefixes = ('mtp.', )
         elif method == 'deepseek_mtp':
             # DeepSeek/GLM store physical MTP layers after the main stack, not

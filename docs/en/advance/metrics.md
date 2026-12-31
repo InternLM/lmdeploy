@@ -8,6 +8,24 @@ excluded. This default is useful for comparing request load when routing across 
 `LMDEPLOY_ENABLE_REQUEST_CACHE_USAGE_METRIC=0` before starting the server to report total logical GPU-block occupancy
 instead, including blocks retained for prefix reuse.
 
+## Scheduler progress and PyTorch queue pressure
+
+- `lmdeploy:kv_cache_blocks` excludes GPU blocks reserved for padding. `kind="capacity"` is the number
+  available to the allocator. `kind="allocated"` includes blocks retained for reuse. `kind="used"` counts
+  unique blocks referenced by active requests, or all allocated blocks when request-only accounting is disabled.
+  `lmdeploy:gpu_cache_usage_perc` is used divided by capacity. Across workers divide total used by total capacity.
+- `lmdeploy:preemptions_total` counts ready or running sequences returned to the waiting queue.
+  Repeated preemptions count separately. Cleanup of finished or already waiting sequences does not
+  increment it. `lmdeploy:evicted_blocks_total` counts prefix cache blocks evicted.
+- `lmdeploy:oldest_waiting_seconds` measures the current stay of the oldest ordinary waiting sequence. It
+  resets on requeue and excludes separate PD, media and remote load queues.
+- On PyTorch and TurboMind, `lmdeploy:scheduler_last_progress_timestamp_seconds` is zero before the first
+  successful poll. That poll establishes a baseline even at tick zero. Later polls update it on a tick change.
+  A tick tracks scheduler dispatch, including connector-only work. Use token throughput to check model output.
+  Compare with `lmdeploy:scheduler_last_update_timestamp_seconds` and queued work since idle workers may have old ticks.
+
+## Prefix caching
+
 The PyTorch backend reports local prefix caching and Mooncake Store separately, using cumulative counts per engine:
 
 - `Prefix cache hit rate` / `lmdeploy:prefix_cache_hit_rate` is the ratio of local hit tokens to locally queried tokens.
@@ -33,6 +51,26 @@ The following Prometheus metrics carry `model_name` and `engine` labels:
 | `lmdeploy:external_prefix_cache_load_failures_total` | Counter | Failed load operations that triggered local fallback                   |
 | `lmdeploy:external_prefix_cache_save_failures_total` | Counter | Completed save operations with a failure on any worker                 |
 
+For a completed PyTorch request with an accepted prefill summary, `lmdeploy:prompt_tokens_by_source_total`
+partitions the current prompt into tokens reused locally (`source="local"`), reused after a successful external
+load (`source="external"`) and the remainder (`source="uncached"`). The partition uses the first dispatch.
+Repeated work after preemption does not count as new input. Imported Decode prompts and missing summaries
+are excluded. Compare the sum of these counters with `lmdeploy:request_prompt_tokens_sum` on input workers
+to check coverage.
+
+For example, if 600 of 1,000 tokens are local and another 200 are loaded, the total reuse is 80%.
+The external contribution is 20% of the prompt. The conditional external lookup rate is 200 / 400 = 50%
+if all matches are loaded. Use the existing hits and queries counters for the conditional rate.
+A failed external load can still have a lookup hit. After a retry, the first prefill dispatch determines
+how much of the current prompt was actually reused, including any longer local match after eviction.
+Local and external reuse add up to the cached tokens reported in API usage and the Prefill handoff.
+Failed loads contribute no external reuse.
+
+`lmdeploy:prefill_computed_tokens_total` counts all positions executed through the first accepted prefill
+output. `lmdeploy:prefill_recomputed_tokens_total` counts the subset repeated after rollback during that
+initial prefill. The summary freezes at acceptance and excludes later replay caused by Decode preemption.
+Both counters update when a request finishes, so several chunks may appear at once.
+
 The throughput log also reports the three cumulative transfer counters as
 `External KV (loaded tokens/load failures/save failures)`. Loaded tokens include
 block overlap and retry transfers. Load failures exclude cancelled requests.
@@ -50,6 +88,49 @@ For the Turbomind backend, `lmdeploy:gpu_cache_usage_perc` is the number of byte
 checkpoint objects divided by the configured cache-region size. Prefix-cache hit metrics count prompt tokens that
 the engine actually skips when a request is first scheduled. Turbomind currently reports scheduler metrics for DP 1;
 per-rank Turbomind metrics with DP greater than 1 are not yet supported.
+
+## Request latency
+
+Use `lmdeploy:request_tpot_seconds` for the distribution of time per output token (TPOT) across completed requests.
+Each completed request with at least two generated tokens and valid timing contributes one sample.
+Divide the interval between the first and last nonempty outputs by the number of tokens after the first.
+An empty terminal response does not extend the interval. An engine stop token can count even if omitted from API usage.
+If a text stop discards the tail of a batch, the last accepted token may have no timestamp. Keep the accepted
+token count and E2E latency and omit intervals whose end time is unknown.
+The first query weights requests equally and the second weights them by the number of tokens after the first.
+For split deployments, restrict all TPOT queries to Decode workers using your scrape labels.
+
+```promql
+sum by (model_name) (rate(lmdeploy:request_tpot_seconds_sum[5m]))
+/
+sum by (model_name) (rate(lmdeploy:request_tpot_seconds_count[5m]))
+```
+
+```promql
+sum by (model_name) (rate(lmdeploy:request_tpot_decode_seconds_total[5m]))
+/
+sum by (model_name) (rate(lmdeploy:request_tpot_tokens_total[5m]))
+```
+
+Requests with zero or one output token have no inter-token interval. They are excluded from TPOT means and
+percentiles and counted in `lmdeploy:request_tpot_skipped_total{reason="too_short"}`.
+
+- PyTorch measures Decode from the first to the last token and Inference from the first schedule to the last token.
+  A single token has zero Decode time. Scoring uses engine completion for Prefill and falls back to API
+  completion when the engine timestamp is unavailable.
+- A merged first batch with several tokens needs a valid first-token timestamp for Prefill, Decode and TPOT.
+  Inference still uses the last token if its timestamp is available.
+- PyTorch uses wall-clock timestamps. TurboMind timestamps outputs when Python reads them, so its intervals can include delivery delays.
+- `lmdeploy:request_tpot_skipped_total` counts short requests, missing boundaries and invalid timestamps by reason.
+- `lmdeploy:iter_token_latency` measures the interval between consecutive nonempty outputs seen by the API.
+  `lmdeploy:time_per_output_token_seconds` divides that interval by the number of new tokens in the output.
+  One output can contain several speculative tokens. Merging iterations hides their individual intervals.
+- Worker TTFT ends when the API process receives its first nonempty output. Worker E2E ends at the final response.
+  Both start at dispatch after handle acquisition. Client measurements also reflect routing and transport.
+- On Decode, an imported first token is timestamped locally once KV is ready. The worker skips local queue,
+  prefill and inference histograms for imported prompts. Select Prefill workers for these phases.
+- `lmdeploy:request_timing_invalid_total` counts omitted phase samples. Queue time now has buckets below 300 ms.
+  During a rolling upgrade, calculate quantiles separately for each bucket layout.
 
 ## Dedicated monitoring port
 
@@ -179,23 +260,51 @@ http://$host_ip:$api_server_port2
 
 2. **Modify the Prometheus configuration**
 
-When `DP > 1`, LMDeploy will launch one API server for each DP rank. If you want to monitor a specific API server, e.g. `http://$host_ip:$api_server_port1`, modify the configuration file `lmdeploy/monitoring/prometheus.yaml` as follows.
+Scrape each worker once using its advertised address. Set the same `pd_group` for all workers in one
+deployment. Use `pd_role: hybrid` for colocated inference. For split inference assign `prefill` or
+`decode` to each endpoint. Use `pd_instance` for the rank within its role. When upgrading an existing
+Prometheus job, add these target labels and reload the configuration before importing the dashboard.
 
-> Note that you should use the actual host machine IP instead of `127.0.0.1` here, since LMDeploy starts the API server using the actual host IP when `DP > 1`
-
-```
+```yaml
 global:
   scrape_interval: 5s
   evaluation_interval: 30s
 
 scrape_configs:
   - job_name: lmdeploy
+    scrape_protocols: [PrometheusText0.0.4]
     static_configs:
-      - targets:
-          - '$host_ip:$api_server_port1' # <= Modify this
+      - targets: ['$host_ip:$api_server_port1']
+        labels: {pd_group: prod, pd_role: hybrid, pd_instance: dp0}
+      - targets: ['$host_ip:$api_server_port2']
+        labels: {pd_group: prod, pd_role: hybrid, pd_instance: dp1}
 ```
 
 3. **Navigate to the monitoring folder and perform the same steps as described above**
+
+### Reading the dashboard
+
+- Choose a deployment and model. **DP Instance** filters every panel by scrape address. Select both roles
+  for split inference. TTFT and prompt throughput use input workers. TPOT and output throughput use output workers.
+  Worker E2E excludes routing and time on other workers. **Worker RPS** counts engine FINISH events.
+- **Ranking Pool** narrows the top and bottom lists. Click a bar to open the selected instance's history.
+  Unreachable targets and scheduler snapshots older than 45 seconds are excluded from rankings.
+- **KV Cache Usage** uses total used blocks divided by total capacity for each role. During upgrades, if any
+  healthy worker lacks a valid pair of block counts, the role shows mean utilization across all healthy workers.
+- **Rate Window** controls rolling rates, means and percentiles. Length heatmaps show observed request
+  counts per bucket. Empty windows leave gaps. MTP needs speculative decoding.
+- **Request Queue Time** includes both old and new workers in the mean. Percentiles use only workers with
+  fine buckets starting at 1 ms throughout the window. They can cover fewer workers during a rolling upgrade.
+- **External KV Tokens · Decode** separates queries and matches. PD admission and completion can occur in
+  different windows. These counters may also include Store traffic. Their ratio cannot measure PD success.
+- Means, percentiles, heatmaps and token ratios use observed changes between scrapes. A worker needs at
+  least two samples with matching coverage across the counters used in a calculation. A reset on either
+  side excludes the worker from both sides of that ratio. **Scrape Targets** shows detected process restarts.
+  Affected workers rejoin when the restart leaves the window. Per-second rates use Prometheus extrapolation.
+- **Prefix Cache Hit Rate · Input** uses the same attributed prompts for Overall and Local. If there are
+  no attributed tokens, only Overall falls back to cached tokens divided by prompt tokens. External lookup
+  always uses the additional tokens queried after local reuse.
+- Edit `lmdeploy/monitoring/grafana/generate_dashboard.py` and run it with Python to regenerate the provisioned JSON.
 
 ## Troubleshooting
 
@@ -214,8 +323,10 @@ global:
 
 scrape_configs:
   - job_name: lmdeploy
+    scrape_protocols: [PrometheusText0.0.4]
     static_configs:
-      - targets:
+      - labels: {pd_group: local, pd_role: hybrid, pd_instance: dp0}
+        targets:
           - '127.0.0.1:23333' # <= Modify this LMDeploy server port 23333, need to match the running server port
 ```
 
@@ -267,3 +378,24 @@ python3 benchmark/profile_restful_api.py --backend lmdeploy --num-prompts 5000 -
 ```
 
 After refreshing, you should be able to see data on the dashboard.
+
+## Request outcomes and API queueing
+
+`lmdeploy:requests_started_total` counts generation attempts, including preprocessing failures.
+`lmdeploy:requests_finished_total` has one terminal `outcome` per attempt. The values are `success`,
+`error`, `abort` (engine cancellation or a stale session) and `cancel` (caller cancellation).
+An engine FINISH settles generation even if the caller disconnects before the final API response.
+Streaming parser or tool validation failures before FINISH count as errors. Later parsing and HTTP or SSE
+delivery failures do not change an already completed generation. In split deployments,
+count completions on Decode for output throughput and inspect Prefill failures separately.
+
+- `lmdeploy:num_api_requests_routed` counts checked-out handles until return, including scoring, pooling and PD receives.
+  `lmdeploy:num_api_requests_waiting` and `lmdeploy:api_handle_waiters` count requests waiting for an ordinary handle.
+  `lmdeploy:api_handle_oldest_wait_seconds` measures the age of the oldest waiter.
+  `lmdeploy:api_handle_wait_seconds` measures successful acquisitions before engine queueing.
+  PD receive handles bypass this queue. Their admission limit is tracked by `lmdeploy:pd_handle_rejections_total`.
+- `lmdeploy:serving` is zero during sleep or drain. An awake worker can still stall.
+  Check `lmdeploy:scheduler_last_update_timestamp_seconds` alongside the scrape target's `up` value.
+- `lmdeploy:metrics_update_failures_total` separates scheduler polling failures from output processing failures.
+  `lmdeploy:metrics_queue_depth` counts pending output batches. Queue depth, handle waits and serving state
+  are available at scrape time even when scheduler polling stalls.

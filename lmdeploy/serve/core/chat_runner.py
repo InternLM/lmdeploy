@@ -11,7 +11,8 @@ from typing import Any
 
 from lmdeploy.messages import GenerationConfig
 from lmdeploy.serve.core.generation_config import build_generation_config
-from lmdeploy.serve.openai.protocol import ChatCompletionRequest, DeltaMessage, ToolChoice
+from lmdeploy.serve.openai.protocol import AllowedToolChoice, ChatCompletionRequest, DeltaMessage, ToolChoice
+from lmdeploy.serve.parsers.response_parser import is_mandatory_tool_choice
 from lmdeploy.serve.parsers.tool_parser.tool_parser import ToolParser
 from lmdeploy.serve.utils.request_cleanup import cleanup_result_generators
 from lmdeploy.utils import get_logger
@@ -113,7 +114,10 @@ class ChatRunner:
                 matches = sum(tool.function.name == name for tool in request.tools or [])
                 if matches != 1:
                     raise ValueError(f'Named tool_choice {name!r} must match exactly one declared tool.')
-            if request.tool_choice == 'required' and not parser_cls.supports_required_tool_choice:
+            if ((request.tool_choice == 'required'
+                 or (isinstance(request.tool_choice, AllowedToolChoice)
+                     and request.tool_choice.allowed_tools.mode == 'required'))
+                    and not parser_cls.supports_required_tool_choice):
                 raise ValueError(
                     f'Response parser {parser_cls.__name__!r} does not support `tool_choice="required"`.')
             response_parser = parser_cls(request)
@@ -127,7 +131,9 @@ class ChatRunner:
             options.gen_config_kwargs,
         )
         content_stop = None
-        if (options.match_glm_content_stop and gen_config.stop_words and not gen_config.ignore_eos
+        # Recipe supports the same parsed-content stops on all chat-like endpoints.
+        match_content = options.match_glm_content_stop or getattr(response_parser, 'match_content_stop', False)
+        if (match_content and gen_config.stop_words and not gen_config.ignore_eos
                 and getattr(response_parser, 'supports_glm_content_stop', False)):
             engine_words = []
             multi_token_words = []
@@ -241,7 +247,7 @@ class ChatRunner:
         finally:
             self.session._is_disconnected = previous
 
-    async def _discard_routed_experts(self, raw_routes: Any) -> None:
+    async def discard_routed_experts(self, raw_routes: Any) -> None:
         keys = _routed_expert_keys(raw_routes)
         if not keys or self.engine is None:
             return
@@ -250,12 +256,14 @@ class ChatRunner:
         except BaseException:
             logger.exception('[chat_runner] failed to discard routed-expert keys')
 
+    _discard_routed_experts = discard_routed_experts
+
     async def stream(self, *, collect_token_metadata: bool = False,
                      raw_request=None) -> AsyncGenerator[ChatStreamChunk, None]:
         """Yield parser-normalized streaming chunks and clean up the
         session."""
         streaming_tools = False
-        named_calls: dict[int, str] | None = {} if isinstance(self.request.tool_choice, ToolChoice) else None
+        tracked_calls: dict[int, str | None] | None = {} if self._tracks_tool_calls() else None
         return_token_metadata = bool(
             collect_token_metadata
             or self.request.return_token_ids
@@ -271,6 +279,9 @@ class ChatRunner:
                         parser_kwargs = {}
                         if getattr(self.response_parser, 'requires_output_chunks', False):
                             parser_kwargs['engine_final'] = res.finish_reason is not None
+                            # Older output-chunk parsers accept only the two final flags.
+                            if getattr(self.response_parser, 'requires_finish_reason', False):
+                                parser_kwargs['finish_reason'] = res.finish_reason
                         stream_deltas = self.response_parser.stream_chunk(
                             delta_text,
                             delta_token_ids,
@@ -298,7 +309,7 @@ class ChatRunner:
                             stream_deltas = [(DeltaMessage(role='assistant', content=''), False)]
 
                     except Exception as err:
-                        await self._discard_routed_experts(getattr(res, 'routed_experts', None))
+                        await self.discard_routed_experts(getattr(res, 'routed_experts', None))
                         raise RequestError(ErrorCode.INVALID_REQUEST, f'Failed to parse output: {err}') from err
 
                     for delta_index, (delta_message, tool_emitted) in enumerate(stream_deltas):
@@ -311,15 +322,21 @@ class ChatRunner:
                         if (finish_reason in ('length', 'stop') and self.content_stop is not None
                                 and self.content_stop.matched):
                             finish_reason, stop_sequence = 'stop', self.content_stop.matched
-                        if named_calls is not None:
-                            for call in delta_message.tool_calls or []:
-                                if call.function is not None and call.function.name:
-                                    named_calls[call.index] = call.function.name
+                        if tracked_calls is not None:
                             try:
-                                self._validate_named_tool_output(
-                                    list(named_calls.values()), finish_reason, stop_sequence)
+                                if delta_message.tool_calls:
+                                    for call in delta_message.tool_calls:
+                                        name = call.function.name if call.function is not None else None
+                                        if name:
+                                            tracked_calls[call.index] = name
+                                        else:
+                                            tracked_calls.setdefault(call.index, None)
+                                        self._validate_emitted_tool_calls(list(tracked_calls.values()))
+                                if (self._requires_tool_call() and finish_reason in ('stop', 'tool_calls')
+                                        and stop_sequence is None):
+                                    self._validate_tool_output([name or '' for name in tracked_calls.values()])
                             except BaseException:
-                                await self._discard_routed_experts(getattr(res, 'routed_experts', None))
+                                await self.discard_routed_experts(getattr(res, 'routed_experts', None))
                                 raise
                         if (
                                 self.request.tool_choice != 'none'
@@ -348,6 +365,12 @@ class ChatRunner:
                                 getattr(res, 'weight_version_spans', None)
                                 if is_last_delta and finish_reason is not None else None),
                         )
+        except Exception:
+            # Closing an unfinished engine stream after a parser or validation
+            # failure must not look like a client disconnect.
+            if hasattr(self.session, 'output_error'):
+                self.session.output_error = True
+            raise
         finally:
             await self.close()
 
@@ -465,7 +488,11 @@ class ChatRunner:
 
         try:
             try:
-                parser_kwargs = {'output_chunks': output_chunks} if output_chunks is not None else {}
+                parser_kwargs = {}
+                if output_chunks is not None:
+                    parser_kwargs['output_chunks'] = output_chunks
+                    if getattr(self.response_parser, 'requires_finish_reason', False):
+                        parser_kwargs['finish_reason'] = final_res.finish_reason
                 text, tool_calls, reasoning_content = self.response_parser.parse_complete(
                     text, final_token_ids, **parser_kwargs)
                 if (isinstance(tool_calls, list) and len(tool_calls) and final_res.finish_reason == 'stop'
@@ -474,13 +501,16 @@ class ChatRunner:
             except Exception as err:
                 raise RequestError(ErrorCode.INVALID_REQUEST, f'Failed to parse output: {err}') from err
 
-            if isinstance(self.request.tool_choice, ToolChoice):
+            if self._tracks_tool_calls():
                 names = [call['function']['name'] if isinstance(call, dict) else call.function.name
                          for call in tool_calls or []]
-                self._validate_named_tool_output(names, final_res.finish_reason,
-                                                 getattr(final_res, 'stop_sequence', None))
+                if names:
+                    self._validate_emitted_tool_calls(names)
+                if (self._requires_tool_call() and final_res.finish_reason in ('stop', 'tool_calls')
+                        and getattr(final_res, 'stop_sequence', None) is None):
+                    self._validate_tool_output(names)
         except BaseException:
-            await self._discard_routed_experts(getattr(final_res, 'routed_experts', None))
+            await self.discard_routed_experts(getattr(final_res, 'routed_experts', None))
             raise
         finally:
             if self.trace is not None:
@@ -505,18 +535,42 @@ class ChatRunner:
             weight_version_spans=getattr(final_res, 'weight_version_spans', None),
         )
 
-    def _validate_named_tool_output(self, names: list[str], finish_reason: str | None,
-                                    stop_sequence: str | None) -> None:
-        """Do not report successful named generation without its parsed
-        call."""
-        tool_choice = self.request.tool_choice
-        assert isinstance(tool_choice, ToolChoice)
-        name = tool_choice.function.name
-        invalid_calls = len(names) > 1 or any(generated != name for generated in names)
-        missing_call = finish_reason in ('stop', 'tool_calls') and stop_sequence is None and not names
-        if invalid_calls or missing_call:
-            raise RequestError(ErrorCode.INTERNAL_ERROR,
-                               f'Generated output did not contain exactly one call to the named tool {name!r}.')
+    def _requires_tool_call(self) -> bool:
+        return is_mandatory_tool_choice(self.request.tool_choice)
+
+    def _tracks_tool_calls(self) -> bool:
+        return self._requires_tool_call() or isinstance(self.request.tool_choice, AllowedToolChoice)
+
+    def _validate_emitted_tool_calls(self, names: list[str | None]) -> None:
+        """Validate emitted tool call names and cardinality immediately,
+        regardless of how generation terminates."""
+        choice = self.request.tool_choice
+        if isinstance(choice, ToolChoice):
+            expected = choice.function.name
+            if len(names) > 1 or any(name is not None and name != expected for name in names):
+                raise RequestError(ErrorCode.INTERNAL_ERROR,
+                                   f'Generated output did not contain exactly one call to the named tool {expected!r}.')
+        elif isinstance(choice, AllowedToolChoice):
+            allowed = {
+                t['function']['name']
+                for t in choice.allowed_tools.tools
+                if isinstance(t, dict) and isinstance(t.get('function'), dict) and 'name' in t['function']
+            }
+            if any(name is not None and name not in allowed for name in names):
+                raise RequestError(ErrorCode.INTERNAL_ERROR, 'Generated output contained a disallowed tool call.')
+
+    def _validate_tool_output(self, names: list[str]) -> None:
+        """Validate mandatory calls on normal completion, before reporting
+        success."""
+        self._validate_emitted_tool_calls(names)
+        choice = self.request.tool_choice
+        if isinstance(choice, ToolChoice):
+            name = choice.function.name
+            if names != [name]:
+                raise RequestError(ErrorCode.INTERNAL_ERROR,
+                                   f'Generated output did not contain exactly one call to the named tool {name!r}.')
+        elif self._requires_tool_call() and (not names or not all(names)):
+            raise RequestError(ErrorCode.INTERNAL_ERROR, 'Generated output did not contain a required tool call.')
 
 
 def _routed_expert_keys(value: Any) -> list[str]:

@@ -86,6 +86,7 @@ def test_worker_consumes_bindings_before_forward(monkeypatch, decoding):
 
     agent = module.BaseModelAgent.__new__(module.BaseModelAgent)
     agent.rank = 0
+    agent._av_decode_slots_cpu = None
     agent.kv_connector = agent.memdecode_agent = None
     agent.cache_engine = SimpleNamespace()
     agent.spec_agent = SimpleNamespace(packed_verification=None, cache_engine=None)
@@ -444,6 +445,7 @@ def test_async_step_continues_chunks_from_final_with_current_bank(monkeypatch, w
                                 state_caches=[reference.conv, reference.recurrent], named_state_caches={})
     agent = module.BaseModelAgent.__new__(module.BaseModelAgent)
     agent.dist_config = SimpleNamespace(attn_tp=1, dp=1)
+    agent._av_decode_slots_cpu = None
     agent.rank = 1 if path == 'non_output_rank' else 0
     agent.need_output = path != 'non_output_rank'
     agent.kv_connector = agent.memdecode_agent = None
@@ -456,7 +458,8 @@ def test_async_step_continues_chunks_from_final_with_current_bank(monkeypatch, w
     agent._out_que = asyncio.Queue()
     agent.agent_strategy = SimpleNamespace(slice_extra_inputs=lambda extra, *_: extra)
     agent._slice_outs = lambda logits, lengths: logits[-1:]
-    agent._get_outputs_with_logprobs = lambda *_, **kwargs: SimpleNamespace(kv_connector_output=None)
+    agent._get_outputs_with_logprobs = lambda *_, **kwargs: SimpleNamespace(
+        kv_connector_output=None, next_token_ids=None)
     actual = []
     merged = []
     updates = []
@@ -474,9 +477,11 @@ def test_async_step_continues_chunks_from_final_with_current_bank(monkeypatch, w
 
     agent.ssm_state_cursor.advance = record
     agent._push_output = push_after_record
-    agent.step_inputs = SimpleNamespace(merge_prefill=lambda inputs, *_: merged.append(
-        get_model_inputs_next_decoding(inputs, torch.zeros((1, width), device='cuda', dtype=torch.long), width, None,
-                                       ssm_state_cursor=agent.ssm_state_cursor)))
+    agent.step_inputs = SimpleNamespace(
+        model_inputs=None,
+        merge_prefill=lambda inputs, *_: merged.append(
+            get_model_inputs_next_decoding(inputs, torch.zeros((1, width), device='cuda', dtype=torch.long), width,
+                                           None, ssm_state_cursor=agent.ssm_state_cursor)))
     monkeypatch.setattr(module, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: SimpleNamespace(
         dist_config=agent.dist_config)))
 
@@ -488,9 +493,10 @@ def test_async_step_continues_chunks_from_final_with_current_bank(monkeypatch, w
                     seq_length=inputs.seq_length)
 
     async def sample(logits, all_logits, inputs, sampling, stopping, metas, broadcast, **kwargs):
-        return inputs, None, None, None, torch.zeros(1, device='cuda', dtype=torch.long), SimpleNamespace()
+        return (inputs, None, None, None, torch.zeros(1, device='cuda', dtype=torch.long),
+                SimpleNamespace(next_token_ids=None))
 
-    async def without_output(inputs, *args):
+    async def without_output(inputs, *args, **kwargs):
         return inputs, torch.zeros(1, device='cuda', dtype=torch.long), None, None
 
     agent._async_model_forward = forward
@@ -665,7 +671,10 @@ def test_compact_worker_rebind_requires_cursor():
     from lmdeploy.pytorch.strategies.base.step_inputs import StepInputs
     agent.step_inputs = SimpleNamespace(reindex=lambda delta: None, model_inputs=inputs, ssm_state_cursor=None)
     agent.step_inputs.apply_delta = lambda delta: StepInputs.apply_delta(agent.step_inputs, delta)
-    delta = SimpleNamespace(ssm_state_ids=original.state_ids, ssm_checkpoint_state_ids=None, max_q_seqlen=1)
+    delta = SimpleNamespace(ssm_state_ids=original.state_ids,
+                            ssm_checkpoint_state_ids=None,
+                            max_q_seqlen=1,
+                            is_identity=False)
     with pytest.raises(ValueError, match='rebind requires the worker cursor'):
         agent._get_inputs_from_delta(delta, None)
     assert inputs.ssm_state_meta is original

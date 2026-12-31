@@ -429,8 +429,9 @@ class ASGITests(RecordTestCase):
 # This catches integration bugs in the modified generate path and safe_run cleanup.
 def load_engine():
     namespace = dict(enum=enum, asyncio=asyncio, inspect=inspect, time=time, dataclasses=dataclasses, Any=object,
-                     asynccontextmanager=asynccontextmanager, logger=logging.getLogger('test'),
-                     trace_preprocess=obs.trace_preprocess, trace_generate=obs.trace_generate)
+                     copy=__import__('copy').copy, asynccontextmanager=asynccontextmanager,
+                     logger=logging.getLogger('test'), trace_preprocess=obs.trace_preprocess,
+                     trace_generate=obs.trace_generate)
     def exec_nodes(path, names):
         tree = ast.parse(path.read_text())
         nodes = [n for n in tree.body if isinstance(n, (ast.ClassDef, ast.FunctionDef)) and n.name in names]
@@ -477,9 +478,8 @@ class EngineIntegrationTests(RecordTestCase):
         ns['DetokenizeState'] = lambda input_len, **kwargs: NS(ids_offset=input_len, **kwargs)
         ns['RequestStats'] = lambda **kw: NS(**kw)
         ns['IterationStats'] = lambda: NS()
-        ns['metrics_processor'] = NS(**{name: lambda *a: None for name in (
-            'increase_total_requests', 'increase_api_routed_requests', 'increase_failed_requests',
-            'increase_succeeded_requests', 'decrease_api_routed_requests', 'queue_update')})
+        ns['metrics_processor'] = NS(enable_metrics=False, **{name: lambda *a: None for name in (
+            'increase_total_requests', 'increase_failed_requests', 'increase_succeeded_requests', 'queue_update')})
         class Handle:
             cancelled = False
             async def async_stream_infer(self, session_id, **kw):
@@ -674,7 +674,7 @@ class AdditionalIntegrationTests(RecordTestCase):
         path = SOURCE / 'lmdeploy/pytorch/paging/kv_load_coordinator.py'
         tree = ast.parse(path.read_text())
         coordinator = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'KVLoadCoordinator')
-        methods = ('__init__', '_allocate_and_start_load', 'start_load', 'apply_load_results')
+        methods = ('__init__', '_bounded_swa_config', '_allocate_and_start_load', 'start_load', 'apply_load_results')
         coordinator.body = [n for n in coordinator.body if getattr(n, 'name', '') in methods]
         helper_names = ('_LoadPhase', '_DeferredLoadCleanup', '_LoadRecord')
         helpers = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name in helper_names]
@@ -847,7 +847,8 @@ class ReviewedScopeTests(RecordTestCase):
         for remote_tokens, prefetched in ((0, False), (8, False), (0, True), (8, True), (6, True)):
             c = names['MooncakeStoreScheduler']()
             c._cache_config = NS(block_size=4, prefix_cache_token_lookahead=0,
-                                 state_lookup_alignment=4, max_batches=8, store_checkpoint_interval=0)
+                                 state_lookup_alignment=4, lookup_alignment=4, bounded_swa=False,
+                                 max_batches=8, store_checkpoint_interval=0)
             c._is_hybrid = remote_tokens == 6
             c._compact_capacity = None
             c._compact_loads = {}

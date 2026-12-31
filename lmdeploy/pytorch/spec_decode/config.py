@@ -36,12 +36,16 @@ def build_specdecode_config(target_model,
 
     specdecode_config = None
     if speculative_config is not None:
-        if speculative_config.enable_adaptive_verification:
+        if speculative_config.enable_adaptive_verification and speculative_config.method == 'dflash':
             from lmdeploy.pytorch.spec_decode.dflash_utils import validate_adaptive_verification_config
             validate_adaptive_verification_config(engine_config, cache_config, dist_config)
         if speculative_config.method == 'dspark':
             if engine_config.empty_init:
-                raise ValueError('DSpark requires checkpoint-loaded draft weights; empty_init is not supported.')
+                from lmdeploy.pytorch.models.deepseek_v41.dspark_config import has_bundled_v41_dspark_config
+                if ((speculative_config.model and speculative_config.model != target_model)
+                        or not has_bundled_v41_dspark_config(target_model, trust_remote_code=trust_remote_code,
+                                                            allow_remote=False)):
+                    raise ValueError('DSpark empty_init requires a bundled V4.1 checkpoint.')
             if cache_config.role != EngineRole.Hybrid:
                 raise ValueError('DSpark does not support P/D disaggregation: migration omits draft KV.')
         draft_model = speculative_config.model
@@ -74,6 +78,9 @@ def build_specdecode_config(target_model,
             model_format=draft_model_format,
             hf_overrides=engine_config.hf_overrides,
             dist_config=draft_dist_config,
+            enable_adaptive_verification=speculative_config.enable_adaptive_verification,
+            draft_sample_method=speculative_config.draft_sample_method,
+            confidence_threshold=speculative_config.confidence_threshold,
         )
     if specdecode_config is not None and speculative_config.method in ('dflash', 'dspark'):
         if dist_config.dp > 1 or dist_config.ep > 1:

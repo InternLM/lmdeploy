@@ -71,8 +71,12 @@ def test_pd_context_fallback(tokenizer):
     assert tokenizer.detokenize_context(prompt, True) == prompt
 
 
-@pytest.mark.parametrize('pd', [False, True])
-def test_pd_generate_preserves_input_and_output_counts(tokenizer, pd):
+@pytest.mark.parametrize('pd', ['local', 'legacy', 'handoff'])
+def test_pd_generate_preserves_input_and_output_counts(tokenizer, pd, monkeypatch):
+    from lmdeploy.serve.core.async_engine import metrics_processor
+
+    updates = []
+    monkeypatch.setattr(metrics_processor, 'queue_update', updates.append)
     prompt = list(b'Z' * 1024)
     contexts = []
     decode_step = tokenizer.detokenize_incrementally
@@ -85,7 +89,7 @@ def test_pd_generate_preserves_input_and_output_counts(tokenizer, pd):
 
     @asynccontextmanager
     async def request_handle(pd_receive=False):
-        assert pd_receive is pd
+        assert pd_receive == (pd == 'handoff')
         yield object()
 
     @asynccontextmanager
@@ -106,8 +110,8 @@ def test_pd_generate_preserves_input_and_output_counts(tokenizer, pd):
     engine.safe_run = safe_run
     engine.request_logger = SimpleNamespace(log_response=lambda *args: None)
     config = GenerationConfig(max_new_tokens=3, logprobs=0, logprob_start_len=17)
-    if pd:
-        config.migration_request = SimpleNamespace(handoff=object())
+    if pd != 'local':
+        config.migration_request = SimpleNamespace(handoff=object() if pd == 'handoff' else None)
     request = PreprocessedRequest(session=session, inputs={'input_ids': prompt}, input_token_len=len(prompt),
                                   gen_config=config, adapter_name=None)
 
@@ -116,7 +120,8 @@ def test_pd_generate_preserves_input_and_output_counts(tokenizer, pd):
 
     out = asyncio.run(run())
     assert prompt == list(b'Z' * 1024)
-    assert contexts[0] == (16 if pd else 1024)
+    assert contexts[0] == (16 if pd == 'handoff' else 1024)
+    assert updates[-1][1].pd_import == (pd != 'local')
     assert all(chunk.input_token_len == 1024 for chunk in out)
     assert [chunk.generate_token_len for chunk in out] == [1, 3, 3]
     assert ''.join(chunk.response for chunk in out) == 'ABC'

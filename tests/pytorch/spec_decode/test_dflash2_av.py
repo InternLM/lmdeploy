@@ -21,8 +21,8 @@ def test_adaptive_verification_is_opt_in():
     assert enabled.enable_adaptive_verification and enabled.num_speculative_tokens == 7
     with pytest.raises(ValueError, match='requires --speculative-algorithm'):
         get_speculative_config(parser.parse_args([flag]))
-    for method in ('dspark', 'mtp'):
-        with pytest.raises(ValueError, match='requires the dflash method'):
+    for method in ('eagle3', 'mtp'):
+        with pytest.raises(ValueError, match='requires the dflash or dspark method'):
             SpeculativeConfig(method=method, enable_adaptive_verification=True)
     with pytest.raises(ValueError, match='positive integer'):
         SpeculativeConfig(method='dflash', num_speculative_tokens=0, enable_adaptive_verification=True)

@@ -11,6 +11,7 @@ from torch.profiler import record_function
 
 from lmdeploy.pytorch.backends.deepep_state import get_deepep_state
 from lmdeploy.pytorch.config import ModelConfig
+from lmdeploy.pytorch.distributed import get_ep_world_rank
 from lmdeploy.pytorch.envs import enable_decode_torch_compile, fake_capture
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta
 from lmdeploy.utils import get_logger
@@ -190,8 +191,14 @@ class CUDASingleGraphRunner:
     def _bind_inputs(self, **kwargs) -> dict[str, Any]:
         """Fill stable buffers and bind the current step context to them."""
         context = self._ctx_mgr.current_context()
-        # DP1 can still use DeepEP; keep dummy route masking dynamic during replay.
-        if context.dp_meta is not None or get_deepep_state().enabled():
+        # Use the same bucket bounds on all EP ranks during warmup and capture.
+        context._cudagraph_max_batches = self.meta.max_batchs
+        context._cudagraph_max_tokens = self.meta.max_tokens
+        context._cudagraph_is_replay = bool(
+            getattr(self, '_use_graph', False) and getattr(self, '_graph', None) is not None
+        )
+        # DP1 can still use DeepEP or EP MegaMoE; keep dummy route masking dynamic during replay.
+        if context.dp_meta is not None or get_deepep_state().enabled() or get_ep_world_rank()[0] > 1:
             if self._moe_valid_token_count is None:
                 self._moe_valid_token_count = torch.empty((), dtype=torch.int32, device=self.meta.device)
             valid_tokens = 0 if context.is_dummy else kwargs['input_ids'].numel()

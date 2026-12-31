@@ -206,7 +206,7 @@ def test_sampling_prefix_xgrammar_and_generation_config():
     seq2 = add_session(2, 6)
     seq2.sampling_param.internal_output_prefix_len = 2
     assert _gather_generated_ids(
-        0, [seq2], ARSamplingStrategy(0).make_sampling_inputs([seq2])).tolist() == [[4, 5]]
+        [seq2], ARSamplingStrategy(0).make_sampling_inputs([seq2])).tolist() == [[4, 5]]
 
     vocab = {'<unk>': 0, '<eos>': 1, '<user>': 2, '<observation>': 3, 'ok': 4, 'bad': 5}
     tokenizer = PreTrainedTokenizerFast(
@@ -1156,7 +1156,7 @@ def test_ray_executor_sleep_waits_in_flight_forward_and_frees_inputs(monkeypatch
     asyncio.run(run())
 
 
-def test_ray_executor_sleep_propagates_prev_out_failure_and_frees_inputs(monkeypatch):
+def test_ray_executor_sleep_continues_after_prev_out_exception_and_frees_inputs(monkeypatch):
     pytest.importorskip('ray')
     from collections import deque
 
@@ -1166,23 +1166,36 @@ def test_ray_executor_sleep_propagates_prev_out_failure_and_frees_inputs(monkeyp
         events = []
         failed = asyncio.get_running_loop().create_future()
         failed.set_exception(RuntimeError('forward dispatch failed'))
+        slow_release = asyncio.Event()
+
+        async def slow_rank():
+            await slow_release.wait()
+            events.append('slow_done')
+
+        slow_task = asyncio.create_task(slow_rank())
         executor = ray_executor_module.RayExecutor.__new__(ray_executor_module.RayExecutor)
-        executor._prev_out, executor._prev_inputs = [failed], 'prev-inputs'
+        executor._prev_out, executor._prev_inputs = [failed, slow_task], 'prev-inputs'
         executor._output_steps = deque([(False, None)])
         executor._kv_output_aggregator = SimpleNamespace(clear=lambda: events.append('clear_agg'))
         calls = []
 
         async def collective_rpc_async(method, args):
             calls.append((method, args))
+            events.append(('rpc', method, args))
 
         executor.collective_rpc_async = collective_rpc_async
         monkeypatch.setattr(
             ray_executor_module.ray.internal, 'free', lambda refs, local_only=False: events.append(('free', refs)))
-        with pytest.raises(RuntimeError, match='forward dispatch failed'):
-            await executor.sleep()
-        assert events == [('free', 'prev-inputs')]
+        sleep_task = asyncio.create_task(executor.sleep())
+        await asyncio.sleep(0.01)
+        assert not sleep_task.done() and events == []
+        slow_release.set()
+        await asyncio.wait_for(sleep_task, timeout=1)
+        assert events.index('slow_done') < events.index(('free', 'prev-inputs'))
+        assert events.index(('free', 'prev-inputs')) < events.index(('rpc', 'sleep', (1, )))
         assert executor._prev_out is None and executor._prev_inputs is None
-        assert calls == []
+        assert calls == [('sleep', (1, ))]
+        assert not executor._output_steps and 'clear_agg' in events
 
     asyncio.run(run())
 
@@ -2311,8 +2324,9 @@ def test_parked_task_cancellation_restores_waiting_and_routed_metrics():
             handle.async_stream_infer = stream_fn
             return ae
 
-        # 1) Direct Task.cancel() while parked at _wait_for_resume restores waiting/routed to baseline
-        #    and records cancellation exactly once.
+        # 1) Direct Task.cancel() while parked at _wait_for_resume restores uncompleted/waiting/routed
+        #    to baseline and records cancellation exactly once.
+        base_uncompleted = stats.num_uncompleted_reqs
         base_waiting = stats.num_api_waiting_reqs
         base_routed = stats.num_api_routed_reqs
         base_cancelled = stats.num_cancelled_reqs
@@ -2334,17 +2348,19 @@ def test_parked_task_cancellation_restores_waiting_and_routed_metrics():
             session, GenerationConfig(max_new_tokens=8, return_routed_experts=True))))
         await asyncio.wait_for(parked.wait(), timeout=1)
         await asyncio.sleep(0.02)
-        assert stats.num_api_waiting_reqs == base_waiting + 1
+        assert stats.num_uncompleted_reqs == base_uncompleted + 1
         assert stats.num_api_routed_reqs == base_routed
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+        assert stats.num_uncompleted_reqs == base_uncompleted
         assert stats.num_api_waiting_reqs == base_waiting
         assert stats.num_api_routed_reqs == base_routed
         assert stats.num_cancelled_reqs == base_cancelled + 1
         assert handle.discarded == ['k-park']
 
         # 2) Direct Task.cancel() INSIDE real safe_run records cancellation exactly once (no double count).
+        base_uncompleted = stats.num_uncompleted_reqs
         base_waiting = stats.num_api_waiting_reqs
         base_routed = stats.num_api_routed_reqs
         base_cancelled = stats.num_cancelled_reqs
@@ -2363,14 +2379,17 @@ def test_parked_task_cancellation_restores_waiting_and_routed_metrics():
         await asyncio.sleep(0.02)
         task2.cancel()
         await asyncio.wait_for(asyncio.gather(task2, return_exceptions=True), timeout=1)
+        assert stats.num_uncompleted_reqs == base_uncompleted
         assert stats.num_api_waiting_reqs == base_waiting
         assert stats.num_api_routed_reqs == base_routed
         assert stats.num_cancelled_reqs == base_cancelled + 1
 
-        # 3) Direct Task.cancel() during handle.trim_routed_experts (outside safe_run, suppressed by
-        #    request_handle) also records cancellation exactly once and restores waiting/routed.
+        # 3) Direct Task.cancel() during handle.trim_routed_experts after ResponseType.FINISH settles
+        #    exactly once (as success at FINISH), restores uncompleted/waiting/routed, and discards keys.
+        base_uncompleted = stats.num_uncompleted_reqs
         base_waiting = stats.num_api_waiting_reqs
         base_routed = stats.num_api_routed_reqs
+        base_succeeded = stats.num_succeeded_reqs
         base_cancelled = stats.num_cancelled_reqs
         block_trim = asyncio.Event()
         handle3 = _Handle(block_trim=block_trim)
@@ -2386,9 +2405,11 @@ def test_parked_task_cancellation_restores_waiting_and_routed_metrics():
         await asyncio.wait_for(handle3.trim_started.wait(), timeout=1)
         task3.cancel()
         await asyncio.wait_for(asyncio.gather(task3, return_exceptions=True), timeout=1)
+        assert stats.num_uncompleted_reqs == base_uncompleted
         assert stats.num_api_waiting_reqs == base_waiting
         assert stats.num_api_routed_reqs == base_routed
-        assert stats.num_cancelled_reqs == base_cancelled + 1
+        assert stats.num_succeeded_reqs == base_succeeded + 1
+        assert stats.num_cancelled_reqs == base_cancelled
         assert handle3.discarded == ['k-trim']
 
     asyncio.run(run())
@@ -2508,5 +2529,233 @@ def test_non_streaming_anthropic_messages_abort_returns_protocol_error():
             ok_body = ok_resp.json()
             assert ok_body['stop_reason'] == 'stop_sequence'
             assert ok_body['stop_sequence'] == '</s>'
+
+    asyncio.run(run())
+
+
+def test_resumed_prefill_preserves_original_prompt_cached_tokens_and_anthropic_usage(monkeypatch):
+    from lmdeploy.messages import RequestMetrics
+    from lmdeploy.serve.anthropic.protocol import MessageUsage
+
+    async def run():
+        queued_cached = []
+        orig_queue_update = metrics_processor.queue_update
+
+        def spy_queue_update(item):
+            output = item[0]
+            if getattr(output, 'req_metrics', None) is not None:
+                queued_cached.append(output.req_metrics.cached_tokens)
+            return orig_queue_update(item)
+
+        monkeypatch.setattr(metrics_processor, 'queue_update', spy_queue_update)
+
+        # 1) Original prompt (len=4) hits cached_tokens=2 in segment 0, suspends (req_metrics=None),
+        #    then resumes on extended input (len=6) reporting cached_tokens=5 (> input_len=4).
+        #    Original prompt cache accounting (2) must be preserved for GenOut, metrics_processor,
+        #    and Anthropic MessageUsage (non-negative input_tokens).
+        seg_calls = 0
+
+        @asynccontextmanager
+        async def safe_run_preserve(handle, *, session, input_ids, gen_config, **kwargs):
+            nonlocal seg_calls
+            seg_calls += 1
+            call = seg_calls
+
+            async def gen():
+                if call == 1:
+                    yield EngineOutput(
+                        ResponseType.SUCCESS, [1, 2],
+                        req_metrics=RequestMetrics(token_timestamp=1.0, cached_tokens=2))
+                    yield EngineOutput(ResponseType.SUSPENDED, [])
+                else:
+                    yield EngineOutput(
+                        ResponseType.FINISH, [3, 9],
+                        req_metrics=RequestMetrics(token_timestamp=2.0, cached_tokens=5))
+
+            yield gen()
+
+        handle = _Handle()
+        ae = _make_engine(handle, safe_run_preserve, policy_version=0)
+        outs = await _collect(
+            ae,
+            _prep(_make_session(handle), GenerationConfig(max_new_tokens=8), inputs={'input_ids': [10, 11, 12, 13]}),
+        )
+        assert outs[-1].cached_tokens == 2
+        assert queued_cached == [2, 2]
+        usage = MessageUsage.build(
+            input_tokens=outs[-1].input_token_len,
+            output_tokens=outs[-1].generate_token_len,
+            cached_tokens=outs[-1].cached_tokens,
+        )
+        assert usage.input_tokens == 2 and usage.cache_read_input_tokens == 2
+
+        # 2) Suspended BEFORE first prefill (req_metrics=None): resumed segment runs real first prefill
+        #    of the original prompt and records cached_tokens=3.
+        queued_cached.clear()
+        seg_calls = 0
+
+        @asynccontextmanager
+        async def safe_run_pre_prefill_suspend(handle, *, session, input_ids, gen_config, **kwargs):
+            nonlocal seg_calls
+            seg_calls += 1
+            call = seg_calls
+
+            async def gen():
+                if call == 1:
+                    yield EngineOutput(ResponseType.SUSPENDED, [])
+                else:
+                    yield EngineOutput(
+                        ResponseType.FINISH, [3, 9],
+                        req_metrics=RequestMetrics(token_timestamp=2.0, cached_tokens=3))
+
+            yield gen()
+
+        ae2 = _make_engine(handle, safe_run_pre_prefill_suspend, policy_version=0)
+        outs2 = await _collect(
+            ae2,
+            _prep(_make_session(handle), GenerationConfig(max_new_tokens=8), inputs={'input_ids': [10, 11, 12, 13]}),
+        )
+        assert outs2[-1].cached_tokens == 3
+        assert queued_cached == [3]
+
+        # 3) Cold first prefill (cached_tokens=0) followed by resumed prefill hit (cached_tokens=5):
+        #    0 must stay locked so Anthropic input_tokens stays 4 (not -1).
+        queued_cached.clear()
+        seg_calls = 0
+
+        @asynccontextmanager
+        async def safe_run_cold_zero(handle, *, session, input_ids, gen_config, **kwargs):
+            nonlocal seg_calls
+            seg_calls += 1
+            call = seg_calls
+
+            async def gen():
+                if call == 1:
+                    yield EngineOutput(
+                        ResponseType.SUCCESS, [1, 2],
+                        req_metrics=RequestMetrics(token_timestamp=1.0, cached_tokens=0))
+                    yield EngineOutput(ResponseType.SUSPENDED, [])
+                else:
+                    yield EngineOutput(
+                        ResponseType.FINISH, [3, 9],
+                        req_metrics=RequestMetrics(token_timestamp=2.0, cached_tokens=5))
+
+            yield gen()
+
+        ae3 = _make_engine(handle, safe_run_cold_zero, policy_version=0)
+        outs3 = await _collect(
+            ae3,
+            _prep(_make_session(handle), GenerationConfig(max_new_tokens=8), inputs={'input_ids': [10, 11, 12, 13]}),
+        )
+        assert outs3[-1].cached_tokens == 0
+        assert queued_cached == [0, 0]
+        usage3 = MessageUsage.build(
+            input_tokens=outs3[-1].input_token_len,
+            output_tokens=outs3[-1].generate_token_len,
+            cached_tokens=outs3[-1].cached_tokens,
+        )
+        assert usage3.input_tokens == 4 and usage3.cache_read_input_tokens == 0
+
+    asyncio.run(run())
+
+
+def test_non_streaming_anthropic_messages_abort_after_resume_discards_routed_experts():
+    from lmdeploy.messages import PytorchEngineConfig
+    from lmdeploy.serve.managers.session_manager import SessionManager
+
+    async def run():
+        handle = _Handle()
+        mgr = SessionManager()
+        mgr.build_request_handle_pool(SimpleNamespace(create_instance=lambda: handle), 2)
+
+        seg_calls = 0
+
+        @asynccontextmanager
+        async def safe_run(h, *, session, input_ids, gen_config, **kwargs):
+            nonlocal seg_calls
+            seg_calls += 1
+            call = seg_calls
+
+            async def gen():
+                if call == 1:
+                    yield EngineOutput(ResponseType.SUCCESS, [1, 2])
+                    yield EngineOutput(ResponseType.SUSPENDED, [], routed_experts='k-seg0')
+                else:
+                    yield EngineOutput(ResponseType.SUCCESS, [3])
+                    yield EngineOutput(ResponseType.CANCEL, [], routed_experts='k-seg1')
+
+            yield gen()
+
+        ae = _make_engine(handle, safe_run, policy_version=0)
+        ae.session_mgr = mgr
+        ae.session_len = 64
+        ae.stop_words = []
+        ae.hf_gen_cfg = {}
+        ae.model_name = 'demo'
+        ae.backend = 'pytorch'
+        ae.backend_config = PytorchEngineConfig(
+            session_len=64, max_batch_size=2, enable_return_routed_experts=True)
+        ae.request_logger = SimpleNamespace(log_prompt=lambda *a, **kw: None,
+                                            log_inputs=lambda *a, **kw: None,
+                                            log_response=lambda *a, **kw: None)
+
+        def _determine_gen_config(input_ids, gen_config=None):
+            if gen_config.max_new_tokens is None:
+                gen_config.max_new_tokens = 16
+            return gen_config
+
+        ae._determine_gen_config = _determine_gen_config
+
+        async def get_prompt_input(**kw):
+            return {'input_ids': [10, 11], 'prompt': 'hi'}
+
+        ae.prompt_processor = SimpleNamespace(get_prompt_input=get_prompt_input)
+        discarded = []
+
+        async def discard_keys(keys):
+            discarded.extend(keys)
+
+        ae.engine = SimpleNamespace(
+            sleep=AsyncMock(),
+            wakeup=Mock(),
+            get_sleep_error=AsyncMock(return_value=None),
+            discard_routed_experts_keys=AsyncMock(side_effect=discard_keys),
+        )
+        ae.get_health_status = AsyncMock(return_value={'alive': True})
+        ae.get_schedule_metrics = Mock()
+
+        app = FastAPI()
+        ctx = SimpleNamespace(
+            async_engine=ae,
+            engine_config=ae.backend_config,
+            default_gen_config={},
+            session_manager=mgr,
+            create_session=lambda sid=None: mgr.get(sid),
+            response_parser_cls=_Parser,
+            model_names=['demo'],
+            tokenizer=ae.tokenizer,
+            api_keys=None,
+            is_speculative_decoding=False,
+            enable_abort_handling=True,
+        )
+        router = APIRouter()
+        anthropic_messages.register(router, ctx)
+        app.include_router(router)
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+            resp = await client.post(
+                '/v1/messages',
+                headers={'anthropic-version': '2023-06-01'},
+                json={
+                    'model': 'demo',
+                    'max_tokens': 16,
+                    'messages': [{'role': 'user', 'content': 'hi'}],
+                    'stream': False,
+                    'return_routed_experts': True,
+                },
+            )
+            assert resp.status_code == 499
+            assert resp.json()['type'] == 'error'
+            assert discarded == ['k-seg0', 'k-seg1']
 
     asyncio.run(run())

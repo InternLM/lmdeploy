@@ -116,6 +116,7 @@ ENV PYTHON_VERSION=${PYTHON_VERSION}
 # the matching PyTorch CUDA index before local wheels resolve dependencies.
 # Some dependencies such as timm (required by InternVL models) are listed in requirements/serve.txt.
 COPY requirements/common.txt requirements/runtime_cuda.txt requirements/serve.txt requirements/flashinfer_mla.txt /tmp/requirements/
+COPY requirements/deepseek_v41.txt requirements/deepseek_v41_cu13.txt /tmp/requirements/
 COPY requirements/docker /tmp/requirements/docker
 COPY requirements/runai_streamer.txt /tmp/requirements/
 COPY docker/install.sh /tmp/install.sh
