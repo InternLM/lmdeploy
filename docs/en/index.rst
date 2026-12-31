@@ -124,6 +124,7 @@ Documentation
    advance/pd_disaggregation.md
    advance/replayssm.md
    advance/spec_decoding.md
+   advance/spec_decoding_new_method.md
    advance/update_weights.md
    advance/checkpoint_engine.md
    advance/runai_model_streamer.md
