@@ -20,7 +20,7 @@ def mask_invalid_routes(topk_idx: torch.Tensor, valid_tokens: torch.Tensor) -> N
     ``valid_tokens`` is a graph-owned device scalar updated before every replay.
     It is zero for a dummy step, even when the captured graph has padded tokens.
     """
-    if topk_idx.numel() == 0:
+    if topk_idx.numel() == 0 or valid_tokens.numel() == 0:
         return
     assert topk_idx.is_contiguous() and topk_idx.ndim == 2
     _mask_invalid_routes_kernel[(triton.cdiv(topk_idx.numel(), 256),)](

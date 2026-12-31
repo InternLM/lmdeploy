@@ -80,7 +80,13 @@ def build_decode_window_sparse_indices(
     window_pos = torch.empty((bsz, ), dtype=torch.int32, device=kv_seqlens.device)
     disabled_indices = torch.empty((bsz, 1, block), dtype=torch.int32, device=kv_seqlens.device)
     disabled_topk_length = torch.empty((bsz, ), dtype=torch.int32, device=kv_seqlens.device)
-    if bsz == 0:
+    if bsz == 0 or start_pos.numel() == 0 or is_padded.numel() == 0:
+        if bsz > 0:
+            indices.fill_(-1)
+            topk_length.zero_()
+            window_pos.zero_()
+            disabled_indices.fill_(-1)
+            disabled_topk_length.zero_()
         return indices, topk_length, window_pos, disabled_indices, disabled_topk_length
 
     grid = (bsz, triton.cdiv(padded_window_size, block))
@@ -178,7 +184,9 @@ def build_decode_compressed_sparse_indices(
     topk = logical_topk.size(-1)
     padded_topk = triton.cdiv(topk, block) * block
     out = torch.empty((bsz, 1, padded_topk), dtype=torch.int32, device=logical_topk.device)
-    if bsz == 0:
+    if bsz == 0 or topk == 0 or logical_topk.numel() == 0 or block_offsets.numel() == 0:
+        if out.numel() > 0:
+            out.fill_(-1)
         return out
 
     grid = (bsz, triton.cdiv(padded_topk, block))
@@ -255,7 +263,9 @@ def build_decode_prefix_compressed_sparse_indices(
     padded_topk = triton.cdiv(max_topk, block) * block
     bsz = num_compressed.numel()
     out = torch.empty((bsz, 1, padded_topk), dtype=torch.int32, device=num_compressed.device)
-    if bsz == 0:
+    if bsz == 0 or block_offsets.numel() == 0:
+        if out.numel() > 0:
+            out.fill_(-1)
         return out
 
     grid = (bsz, triton.cdiv(padded_topk, block))
@@ -380,14 +390,22 @@ def build_prefill_sparse_indices(
     assert token_pos.dim() == 1
     num_tokens = token_seq.numel()
     has_compress = compress_ratio != 0
-    dummy_compress_topk = token_seq  # Pointer is never loaded when HAS_COMPRESS_TOPK is false.
+    compress_topk_missing_rows = (
+        has_compress and compress_topk is not None and compress_topk.size(0) == 0
+    )
+    dummy_compress_topk = token_seq  # Pointer is never loaded when HAS_COMPRESS_TOPK is false or width is 0.
     if has_compress:
         assert compress_ratio > 0
         if compress_topk is not None:
             assert compress_topk.dim() == 2
             compress_width = compress_topk.size(1)
-            stride_c_t = compress_topk.stride(0)
-            stride_c_k = compress_topk.stride(1)
+            if compress_width > 0:
+                stride_c_t = compress_topk.stride(0)
+                stride_c_k = compress_topk.stride(1)
+            else:
+                compress_topk = dummy_compress_topk
+                stride_c_t = 0
+                stride_c_k = 0
             has_compress_topk = True
         else:
             assert compress_width is not None and compress_width >= 0
@@ -406,7 +424,18 @@ def build_prefill_sparse_indices(
     padded_topk = triton.cdiv(max(total_topk, 1), block) * block
     out = torch.empty((num_tokens, 1, padded_topk), dtype=torch.int32, device=token_seq.device)
     topk_length = torch.empty((num_tokens, ), dtype=torch.int32, device=token_seq.device)
-    if num_tokens == 0:
+    if (
+        num_tokens == 0
+        or token_pos.numel() == 0
+        or start_pos.numel() == 0
+        or total_lens.numel() == 0
+        or cu_seqlens_k.numel() == 0
+        or uncompressed_kv_lens.numel() == 0
+        or compress_topk_missing_rows
+    ):
+        if num_tokens > 0:
+            out.fill_(-1)
+            topk_length.zero_()
         return out, topk_length
 
     has_kv_floor = kv_floor is not None
