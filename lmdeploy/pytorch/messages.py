@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import enum
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -274,6 +275,8 @@ class SequenceManager:
         status_map = self._status_seq_map[status]
         self._seq_map[seq_id] = seq
         status_map[seq_id] = seq
+        if status == MessageStatus.WAITING:
+            seq.waiting_since = time.monotonic()
 
     def unregister_sequence(self, seq: 'SchedulerSequence'):
         """Remove a sequence from the global and status indexes."""
@@ -295,6 +298,8 @@ class SequenceManager:
         if seq_id in old_status_map:
             old_status_map.pop(seq_id)
             new_status_map[seq_id] = seq
+            if new_status == MessageStatus.WAITING:
+                seq.waiting_since = time.monotonic()
 
 
 def _to_ndarray(token_ids) -> np.ndarray:
@@ -721,6 +726,7 @@ class SchedulerSequence:
     # Keep usage stable across later chunks and replays even without a trace.
     prompt_cache_pending: bool = False
     prefill_trace: 'PrefillTrace | None' = None
+    waiting_since: float = 0.0
 
     def reset_prefill_trace(self):
         """Start independent cache usage and an optional summary for each input

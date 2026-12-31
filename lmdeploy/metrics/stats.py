@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from lmdeploy.messages import EngineEvent, EngineOutput, ResponseType, ScheduleMetrics
+from lmdeploy.messages import EngineEvent, EngineOutput, ResponseType, ScheduleMetrics, SchedulerPressure
 
 
 @dataclass
@@ -78,6 +78,8 @@ class SchedulerStats:
     external_prefix_cache_loaded_tokens: int = 0
     external_prefix_cache_load_failures: int = 0
     external_prefix_cache_save_failures: int = 0
+    scheduler_tick: int = 0
+    pressure: SchedulerPressure | None = None
 
     @property
     def num_failed_reqs(self) -> int:
@@ -117,6 +119,8 @@ class SchedulerStats:
                 ')')
 
     def update_from_schedule_metrics(self, scheduled_metrics: ScheduleMetrics):
+        self.scheduler_tick = scheduled_metrics.scheduler_tick
+        self.pressure = scheduled_metrics.pressure
         self.num_running_reqs = scheduled_metrics.active_seqs
         self.num_waiting_reqs = scheduled_metrics.waiting_seqs
         self.num_pd_queued_reqs = scheduled_metrics.pd_queued_seqs
