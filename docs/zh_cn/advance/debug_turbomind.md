@@ -6,6 +6,14 @@ Turbomind 使用 C++ 实现，不像 Python 一样易于调试。该文档提供
 
 首先，根据构建[命令](../get_started/installation.md)完成源码编译和安装。
 
+## 使用 NVTX 分析 TurboMind 性能
+
+编译时使用 CMake 选项 `USE_NVTX=ON`（默认值）。启动推理进程时设置 `FT_NVTX=ON`，即可在 NVIDIA Nsight Systems 中记录 TurboMind 的 `ffn` 等计算区间。
+
+```bash
+FT_NVTX=ON nsys profile --trace=cuda,nvtx lmdeploy chat /path/to/model --backend turbomind
+```
+
 ## 配置 Python 调试环境
 
 由于目前许多大公司在线上生产环境中使用 Centos 7，我们将以 Centos 7 为例来说明配置过程。
