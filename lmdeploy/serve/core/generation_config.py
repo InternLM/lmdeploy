@@ -158,11 +158,13 @@ def build_generation_config(
     """Build ``GenerationConfig`` from merged sampling defaults and request
     values."""
     request_gen_config = extract_request_gen_config(request)
-    for key in extra_kwargs:
-        request_gen_config.pop(key, None)
     merged = merge_gen_config(request_gen_config, _filter_gen_config(default_gen_config))
     merged.pop('max_new_tokens', None)
     merged.pop('do_sample', None)
+    # Caller-supplied values win over both the request and the server
+    # defaults, so drop any overlap before unpacking both dicts.
+    for key in extra_kwargs:
+        merged.pop(key, None)
     return GenerationConfig(
         max_new_tokens=max_new_tokens,
         do_sample=True,
