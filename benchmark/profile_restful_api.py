@@ -22,7 +22,7 @@ import time
 import traceback
 import warnings
 from argparse import ArgumentParser
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -493,6 +493,12 @@ def count_prompt_tokens(prompt: str,
             add_generation_prompt=True,
             **(chat_template_kwargs or {}),
         )
+        if isinstance(prompt_token_ids, Mapping):
+            prompt_token_ids = prompt_token_ids['input_ids']
+        if getattr(prompt_token_ids, 'ndim', 1) == 2:
+            return prompt_token_ids.shape[-1]
+        if len(prompt_token_ids) == 1 and isinstance(prompt_token_ids[0], list):
+            return len(prompt_token_ids[0])
     else:
         prompt_token_ids = tokenizer.encode(prompt)
     return len(prompt_token_ids)
