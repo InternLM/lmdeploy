@@ -7,7 +7,7 @@ import os
 import time
 from collections import deque
 from collections.abc import Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from copy import copy
 from dataclasses import asdict, dataclass, field, fields
 from functools import partial
@@ -540,6 +540,12 @@ def _record_forward_input_stream(forward_inputs: Mapping[str, Any], stream: torc
 SwapMap = dict[int, int]
 
 
+def _clear_dummy_cache(agent):
+    maker = getattr(agent, '_inputs_maker', None)
+    if maker is not None:
+        maker.clear_dummy_cache()
+
+
 @dataclass(frozen=True)
 class _WarmupPlan:
     """Ordered inputs for the target and draft warmup loops."""
@@ -599,6 +605,8 @@ class BaseModelAgent:
         self._pre_in_que = None
         self._in_que = None
         self._out_que = None
+        self._input_wake_event: asyncio.Event | None = None
+        self._input_wake_loop: asyncio.AbstractEventLoop | None = None
         self._background_task = None
         self._preprocess_task = None
         self._postprocess_task = None
@@ -729,6 +737,7 @@ class BaseModelAgent:
     def reset_runtime_state(self):
         """Discard request-local decode and chunk state after sleep cancels
         sessions."""
+        _clear_dummy_cache(self)
         self.step_inputs = self.strategy_factory.build_step_inputs()
         self._decode_block_buffer = None
         self.ssm_state_cursor = None
@@ -758,6 +767,7 @@ class BaseModelAgent:
 
     def set_cache_config(self, cache_config: CacheConfig, spec_cache_config: CacheConfig = None):
         """Set all cache config."""
+        _clear_dummy_cache(self)
         old_transfer = self.cache_config.kv_transfer_config
         new_transfer = cache_config.kv_transfer_config
         if (old_transfer is not None and new_transfer is not None
@@ -782,6 +792,7 @@ class BaseModelAgent:
 
     def set_model_config(self, model_config: ModelConfig, spec_model_config: ModelConfig | None = None):
         """Set model config."""
+        _clear_dummy_cache(self)
         self.model_config = model_config
         self.spec_agent.set_model_config(spec_model_config)
         self.make_dummy_meta = self.inputs_strategy.create_make_dummy_meta(model_config)
@@ -2024,7 +2035,7 @@ class BaseModelAgent:
                     slots_cpu=slots_cpu,
                     guided_active=guided_active,
                 )
-                extra_inputs = extra_inputs_box[0]
+                extra_inputs = extra_inputs_box.pop()
                 dp_handled_av = True
             elif plan is not None:
                 inputs, is_all_sleeping = await self._prepare_dp_v1(inputs, plan)
@@ -2037,6 +2048,7 @@ class BaseModelAgent:
                 if connector_output is not None:
                     self._push_output(BatchedOutputs.connector_only(connector_output))
                 if is_all_sleeping:
+                    extra_inputs = None
                     if (step_idle := getattr(self, '_step_idle', None)) is not None:
                         step_idle.set()
                     self.state.to_sleep.set()
@@ -2308,25 +2320,31 @@ class BaseModelAgent:
             input_maker = build_inputs_maker(self)
             self._step_idle = asyncio.Event()
             self._step_idle.set()
+            try:
+                while True:
+                    forward_inputs = await input_maker.get()
+                    self._step_idle.clear()
+                    try:
+                        h2d_transfer = forward_inputs.pop(_H2D_TRANSFER_KEY, None)
+                        if h2d_transfer is not None:
+                            self._keep_h2d_transfer(h2d_transfer)
+                            self.stream.wait_event(h2d_transfer.event)
+                            _record_forward_input_stream(forward_inputs, self.stream)
 
-            while True:
-                forward_inputs = await input_maker.get()
-                self._step_idle.clear()
-                try:
-                    h2d_transfer = forward_inputs.pop(_H2D_TRANSFER_KEY, None)
-                    if h2d_transfer is not None:
-                        self._keep_h2d_transfer(h2d_transfer)
-                        self.stream.wait_event(h2d_transfer.event)
-                        _record_forward_input_stream(forward_inputs, self.stream)
+                        # The step may suspend until wakeup. Don't pin the dummy
+                        # tensors in this frame after the sleep rendezvous.
+                        step = self._async_step(**forward_inputs)
+                        del forward_inputs
+                        await step
+                        if forward_event is not None:
+                            forward_event.set()
 
-                    await self._async_step(**forward_inputs, )
-                    if forward_event is not None:
-                        forward_event.set()
-
-                    input_maker.step()
-                    self._release_completed_h2d_transfers()
-                finally:
-                    self._step_idle.set()
+                        input_maker.step()
+                        self._release_completed_h2d_transfers()
+                    finally:
+                        self._step_idle.set()
+            finally:
+                input_maker.close()
 
     def _keep_h2d_transfer(self, transfer: _H2DTransfer | None):
         """Keep H2D source refs alive until their async copies finish."""
@@ -2354,29 +2372,35 @@ class BaseModelAgent:
         non_blocking = True
         while True:
             forward_inputs = await self._pre_in_que.get()
-            forward_inputs_cuda = {}
-            forward_inputs_cuda.update(forward_inputs)
-            raw_in = forward_inputs.get('inputs')
-            if (raw_in is not None and getattr(raw_in, 'state_offsets', None) is not None
-                    and not raw_in.state_offsets.is_cuda):
-                forward_inputs_cuda['_av_prefill_slots_cpu'] = raw_in.state_offsets.detach().numpy().copy()
-            h2d_refs = {
-                key: forward_inputs_cuda[key]
-                for key in _H2D_INPUT_KEYS if forward_inputs_cuda.get(key) is not None
-            }
-            logger.debug('preprocessing forward inputs.')
-            with torch.cuda.stream(self.out_stream), torch.inference_mode(), record_function('inputs_H2D'):
-                for key in _H2D_INPUT_KEYS:
-                    if key not in forward_inputs_cuda:
-                        continue
-                    forward_inputs_cuda[key] = _try_to_cuda(forward_inputs_cuda[key], non_blocking=non_blocking)
-                h2d_event = torch.cuda.Event()
-                h2d_event.record()
-                forward_inputs_cuda[_H2D_TRANSFER_KEY] = _H2DTransfer(h2d_event, h2d_refs)
-            logger.debug('preprocessing forward inputs done.')
-            self._in_que.put_nowait(forward_inputs_cuda)
-            if forward_event is not None:
-                forward_event.clear()
+            try:
+                forward_inputs_cuda = {}
+                forward_inputs_cuda.update(forward_inputs)
+                raw_in = forward_inputs.get('inputs')
+                if (raw_in is not None and getattr(raw_in, 'state_offsets', None) is not None
+                        and not raw_in.state_offsets.is_cuda):
+                    forward_inputs_cuda['_av_prefill_slots_cpu'] = raw_in.state_offsets.detach().numpy().copy()
+                h2d_refs = {
+                    key: forward_inputs_cuda[key]
+                    for key in _H2D_INPUT_KEYS if forward_inputs_cuda.get(key) is not None
+                }
+                logger.debug('preprocessing forward inputs.')
+                with torch.cuda.stream(self.out_stream), torch.inference_mode(), record_function('inputs_H2D'):
+                    for key in _H2D_INPUT_KEYS:
+                        if key not in forward_inputs_cuda:
+                            continue
+                        forward_inputs_cuda[key] = _try_to_cuda(forward_inputs_cuda[key], non_blocking=non_blocking)
+                    h2d_event = torch.cuda.Event()
+                    h2d_event.record()
+                    forward_inputs_cuda[_H2D_TRANSFER_KEY] = _H2DTransfer(h2d_event, h2d_refs)
+                logger.debug('preprocessing forward inputs done.')
+                self._in_que.put_nowait(forward_inputs_cuda)
+                if forward_event is not None:
+                    forward_event.clear()
+            finally:
+                # The queue and _H2DTransfer own the payload until consumption.
+                # Drop frame references before suspending on the next input.
+                forward_inputs = raw_in = forward_inputs_cuda = h2d_refs = None
+                self._notify_input_ready()
 
     def start(self, forward_event: asyncio.Event = None):
         """Start event loop."""
@@ -2384,6 +2408,8 @@ class BaseModelAgent:
         self._pre_in_que = asyncio.Queue()
         self._in_que = asyncio.Queue()
         self._out_que = asyncio.Queue()
+        self._input_wake_event = asyncio.Event()
+        self._input_wake_loop = event_loop
 
         # forward task
         logger.debug('Create task ModelAgentLoop.')
@@ -2457,10 +2483,30 @@ class BaseModelAgent:
         if self.guided_decoding_manager:
             self.guided_decoding_manager.clear()
 
+    def _notify_input_ready(self):
+        """Wake an idle DP inputs maker waiting on new inputs, drain, or
+        sleep."""
+        event = getattr(self, '_input_wake_event', None)
+        if not isinstance(event, asyncio.Event):
+            return
+        loop = getattr(self, '_input_wake_loop', None)
+        if loop is not None:
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is not loop:
+                if not loop.is_closed():
+                    with suppress(RuntimeError):
+                        loop.call_soon_threadsafe(event.set)
+                return
+        event.set()
+
     def set_forward_inputs(self, inputs):
         """Set forward inputs."""
         assert self._pre_in_que is not None, ('Please start backendground task before forward.')
         self._pre_in_que.put_nowait(inputs)
+        self._notify_input_ready()
 
     def _discard_outputs(self):
         self._reset_d2h_buffers()
@@ -2485,6 +2531,7 @@ class BaseModelAgent:
                     break
                 if isinstance(item, dict):
                     self._keep_h2d_transfer(item.pop(_H2D_TRANSFER_KEY, None))
+        self._notify_input_ready()
 
     async def get_output_async(self):
         """Wait for the output copy and publish CPU tensors independent of the
@@ -4329,6 +4376,8 @@ class BaseModelAgent:
         self._pending_weight_group = None
         self._update_params_pending = False
         self.state.is_sleeping = True
+        _clear_dummy_cache(self)
+        self._notify_input_ready()
         if self.dist_config.dp > 1:
             await self.state.to_sleep.wait()
         step_idle = getattr(self, '_step_idle', None)
@@ -4525,6 +4574,7 @@ class BaseModelAgent:
         """Wakeup."""
         if self.memdecode_agent is not None:
             raise NotImplementedError('MemDecode sleep/wakeup is not supported yet.')
+        _clear_dummy_cache(self)
         if tags is None:
             tags = ['weights', 'kv_cache']
 
