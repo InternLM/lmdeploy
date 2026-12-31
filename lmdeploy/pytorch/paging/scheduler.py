@@ -2,17 +2,19 @@
 # modify from: https://github.com/vllm-project/vllm
 """Public paging scheduler and sequence-lifecycle facade."""
 
+import time
 from collections import OrderedDict
 from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import chain, islice
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 import numpy as np
 from torch.profiler import record_function
 
-from lmdeploy.messages import ScheduleMetrics
+from lmdeploy.messages import ScheduleMetrics, SchedulerPressure
 from lmdeploy.pytorch import envs as _envs
 from lmdeploy.utils import get_logger
 
@@ -105,13 +107,16 @@ class Scheduler:
         seq_meta.enable_mooncake_store = cache_config.use_mooncake_store
         seq_meta.prefill_save_alignment = (
             cache_config.prefill_save_alignment
-            if self.is_ssm and (cache_config.enable_prefix_caching or cache_config.num_store_state_caches) else 0)
+            if cache_config.has_store_checkpoints
+            and (cache_config.enable_prefix_caching or cache_config.num_store_state_caches) else 0)
         seq_meta.prefill_save_last_only = bool(seq_meta.prefill_save_alignment) and cache_config.prefill_save_last_only
         seq_meta.prefix_cache_decode_save_first = cache_config.prefix_cache_decode_save_first
         seq_meta.prefix_cache_decode_state_interval = cache_config.prefix_cache_decode_state_interval
         seq_meta.prefix_cache_checkpoint_block_size = (
             cache_config.block_size
             if cache_config.enable_prefix_caching and cache_config.prefix_cache_block_aligned else 0)
+        seq_meta.prefix_reuse_alignment = cache_config.swa_alignment
+        seq_meta.prefix_replay_tail = cache_config.swa_window_size if cache_config.bounded_swa else 1
         seq_meta.prefix_cache_token_lookahead = (
             cache_config.prefix_cache_token_lookahead
             if cache_config.enable_prefix_caching or cache_config.use_mooncake_store else 0)
@@ -120,6 +125,10 @@ class Scheduler:
         seq_meta.compact_prefill_checkpoint_stride = (
             64 if compact_capacity is not None and (cache_config.enable_prefix_caching
                                                    or cache_config.num_store_state_caches) else 0)
+        seq_meta.internal_prefill_checkpoint_stride = (
+            int(getattr(cache_config, 'internal_prefill_checkpoint_stride', 0) or 0)
+            if compact_capacity is None and self.is_ssm and cache_config.enable_prefix_caching
+            and not cache_config.use_mooncake_store else 0)
         seq_meta.store_checkpoint_interval = cache_config.store_checkpoint_interval
         self.seq_meta = seq_meta
         self.seq_manager = SequenceManager(seq_meta)
@@ -145,13 +154,16 @@ class Scheduler:
         self.block_trie = BlockTrie(allocator=self.block_manager.allocator,
                                    block_size=scheduler_block_size,
                                    enabled=self.cache_config.enable_prefix_caching,
+                                   cache_config=cache_config,
                                    preserve_writable_blocks=bool(cache_config.num_store_state_caches),
                                    checkpoint_state_manager=checkpoint_state_manager)
+        self.hot_swa = self.block_trie.hot_swa
         self.sequence_lifecycle = SequenceLifecycle(
             seq_manager=self.seq_manager,
             block_manager=self.block_manager,
             state_manager=self.state_manager,
             state_checkpoints=self.block_trie.state_checkpoints,
+            hot_swa=self.hot_swa,
             prefix_cache_enabled=self.block_trie.enabled,
             is_ssm=self.is_ssm,
             connector=kv_connector,
@@ -165,7 +177,8 @@ class Scheduler:
             block_manager=self.block_manager,
             block_trie=self.block_trie,
             sessions=self.sessions,
-            state_manager=self.state_manager if self.is_ssm else None,
+            state_manager=self.state_manager if cache_config.has_store_checkpoints else None,
+            cache_config=cache_config,
         )
         self.eviction_helper = build_eviction_helper(
             self.scheduler_config.eviction_type,
@@ -195,6 +208,8 @@ class Scheduler:
 
         self.pd_coordinator = PDCoordinator(self.block_manager, self.state_manager)
         self.scheduler_tick = 0
+        self._scheduler_id = uuid4().hex
+        self._num_preemptions = 0
 
     def tick(self):
         """Mark one scheduler progress step (once per forward dispatch)."""
@@ -218,6 +233,9 @@ class Scheduler:
         self.kv_load_coordinator.shutdown()
         self.decode_checkpoints.clear()
         self.kv_save_coordinator.clear()
+        hot_swa = getattr(self, 'hot_swa', None)
+        if hot_swa is not None:
+            hot_swa.clear()
         if not compact and connector is not None:
             connector.shutdown()
 
@@ -481,6 +499,18 @@ class Scheduler:
             valid_mask[idx] = False
         return valid_mask
 
+    def finish_swa(self, seq: SchedulerSequence) -> None:
+        """Queue short-lived local state and durable owner KV independently of
+        each other."""
+        if self.cache_config.swa_alignment and seq.prefix_cache.release_interrupted_swa(seq):
+            return
+        if self.hot_swa is not None:
+            self.hot_swa.finish(seq)
+        config = self.cache_config
+        if (config.bounded_swa and self.kv_connector is not None and config.use_mooncake_store
+                and config.kv_transfer_config.is_kv_producer):
+            self.decode_checkpoints.save_owner_blocks(seq)
+
     def stop_session(self, session_id: int):
         """Stop session.
 
@@ -500,6 +530,7 @@ class Scheduler:
                 continue
             if self.kv_load_coordinator.defer_stop_if_loading(seq):
                 continue
+            self.finish_swa(seq)
             seq.state.stop()
 
     def end_session(self, session_id: int):
@@ -523,6 +554,7 @@ class Scheduler:
             if self.kv_load_coordinator.defer_end_if_loading(seq):
                 continue
             # stop session so it won't get scheduled again
+            self.finish_swa(seq)
             seq.state.stop()
             session.end_sequence(seq)
         if not session.sequences:
@@ -539,6 +571,7 @@ class Scheduler:
             or self.has_waiting()
             or self.has_remote_loading()
             or self.has_migration_done()
+            or bool(getattr(self, 'hot_swa', None) and self.hot_swa.pending)
             or self.kv_save_coordinator.has_pending()
         )
 
@@ -647,6 +680,9 @@ class Scheduler:
         if self.kv_connector is not None:
             self.kv_connector.finish_transfers_after_worker_drain()
         self.kv_save_coordinator.clear()
+        hot_swa = getattr(self, 'hot_swa', None)
+        if hot_swa is not None:
+            hot_swa.clear()
 
     def reset_cache_after_worker_drain(self) -> None:
         """Invalidate local cache identity after sleep discards worker storage.
@@ -690,6 +726,9 @@ class Scheduler:
     def preempt_seqs(self, seqs: Iterable[SchedulerSequence]) -> None:
         """Return invalid decode sequences to their evictable queue states."""
         for seq in seqs:
+            # Prefetch cleanup also visits finished rows and rows that were
+            # already evicted by schedule_running in the same turn.
+            active = seq.status in (MessageStatus.READY, MessageStatus.RUNNING)
             if seq.prefill_trace is not None:
                 seq.prefill_trace.preempt()
             if seq.status == MessageStatus.RUNNING:
@@ -698,8 +737,11 @@ class Scheduler:
             # request reclaims them through the eviction helper.
             if self.block_trie.enabled or self.kv_connector is not None:
                 seq.prefix_cache.suppress_match_stats = True
+            self.finish_swa(seq)
             self.kv_load_coordinator.release_tracking(seq)
             seq.state.evict()
+            if active and seq.status == MessageStatus.WAITING:
+                self._num_preemptions += 1
 
     @contextmanager
     def seqs_migration_activation(self, running: SeqList):
@@ -738,12 +780,10 @@ class Scheduler:
                     raise RuntimeError('PD receive lost its reserved decode state capacity.')
         return running
 
-    def _get_request_cache_usage(self, total_blocks: int):
+    def _get_request_cache_blocks(self) -> int:
         """Return GPU KV blocks referenced by requests, counted once."""
-        if total_blocks == 0:
-            return 0.0
-
-        num_logical_blocks = total_blocks + self.block_manager.num_cpu_blocks
+        # Logical IDs span the full address space, including the reserved GPU range.
+        num_logical_blocks = self.block_manager.num_gpu_blocks + self.block_manager.num_cpu_blocks
         request_block_mask = np.zeros(num_logical_blocks, dtype=np.bool_)
         seen_prefix_anchors = set()
         block_size = self.cache_config.block_size
@@ -778,16 +818,14 @@ class Scheduler:
             request_block_mask[logical_blocks] = True
 
         logical_block_ids = np.flatnonzero(request_block_mask)
-        num_request_gpu_blocks = self.block_manager.allocator.count_gpu_blocks(logical_block_ids)
-        return float(num_request_gpu_blocks) / total_blocks
+        return self.block_manager.allocator.count_gpu_blocks(logical_block_ids)
 
     @property
     def schedule_metrics(self):
-        total_blocks = self.block_manager.num_gpu_blocks
-        free_blocks = self.block_manager.get_num_free_gpu_blocks()
-        cache_usage = 1.0 - free_blocks / total_blocks if total_blocks else 0.0
-        if _envs.enable_request_cache_usage_metric:
-            cache_usage = self._get_request_cache_usage(total_blocks)
+        capacity = self.block_manager.num_gpu_blocks - self.cache_config.num_reserved_gpu_blocks
+        allocated = capacity - self.block_manager.get_num_free_gpu_blocks()
+        used = self._get_request_cache_blocks() if capacity and _envs.enable_request_cache_usage_metric else allocated
+        cache_usage = used / capacity if capacity else 0.0
         external_stats = self.kv_load_coordinator.prefix_cache_stats
         external_prefix_cache_queries = (
             external_stats.num_query_tokens + self.pd_coordinator.external_prefix_cache_queries)
@@ -805,7 +843,19 @@ class Scheduler:
         waiting = (self.num_waiting() + self.num_ready() + self.num_remote_loading()
                    + num_sequences(MessageStatus.WAITING_FOR_MULTIMODALS)
                    + pd_queued + pd_receiving + pd_ready)
+        # Queue entries are inserted in order, including re-admission after preemption.
+        queue = self.seq_manager.get_sequences(MessageStatus.WAITING)
+        oldest = next(iter(queue.values()), None)
+        pressure = SchedulerPressure(
+            capacity=capacity,
+            allocated=allocated,
+            used=used,
+            preemptions=self._num_preemptions,
+            oldest_waiting_seconds=time.monotonic() - oldest.waiting_since if oldest is not None else 0.0,
+            scheduler_id=self._scheduler_id,
+        )
         return ScheduleMetrics(
+            pressure=pressure,
             active_seqs=self.num_running(),
             waiting_seqs=waiting,
             pd_queued_seqs=pd_queued,

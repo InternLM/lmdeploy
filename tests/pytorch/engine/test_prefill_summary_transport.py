@@ -101,7 +101,60 @@ def test_mp_coalescing_preserves_first_prefill_summary(last_status):
     output = polled.output
     assert output.status == last_status
     assert output.token_ids == [1, 2]
+    assert output.req_metrics.first_token_timestamp == 10.0
     assert output.req_metrics.token_timestamp == 12.0
     assert output.req_metrics.prefill == first.req_metrics.prefill
     assert 7 not in server._engine_output_gather._output
     assert 7 not in server.stream_output
+
+
+@pytest.mark.parametrize('last_metrics', [RequestMetrics(12, first_token_timestamp=10), RequestMetrics(12), None])
+def test_mp_empty_finish_keeps_last_nonempty_token_time(last_metrics):
+    gather = EngineOutputGather()
+    first = EngineOutput(ResponseType.SUCCESS, [1], req_metrics=RequestMetrics(10, first_token_timestamp=10))
+    first.req_metrics.prefill = summary()
+    first.req_metrics.spec_info = dict(num_draft_tokens=2, num_accepted_tokens=1)
+    last = EngineOutput(ResponseType.SUCCESS, [2, 3], req_metrics=last_metrics)
+    terminal = EngineOutput(ResponseType.FINISH, [], req_metrics=RequestMetrics(15))
+    for out in (first, last, terminal):
+        gather.add(7, out)
+    result = gather.pop(7, terminal)
+    assert result.status == ResponseType.FINISH
+    assert result.token_ids == [1, 2, 3]
+    assert result.req_metrics.first_token_timestamp == 10
+    assert result.req_metrics.token_timestamp == (12 if last_metrics else 0)
+    assert result.req_metrics.prefill == first.req_metrics.prefill
+    assert result.req_metrics.spec_info is None
+    if last_metrics:
+        assert last_metrics.prefill is None
+
+
+def test_mp_late_prefill_summary_does_not_advance_token_time():
+    gather = EngineOutputGather()
+    first = EngineOutput(ResponseType.SUCCESS, [1], req_metrics=RequestMetrics(10))
+    terminal = EngineOutput(ResponseType.FINISH, [], req_metrics=RequestMetrics(15))
+    terminal.req_metrics.prefill = summary()
+    gather.add(7, first)
+    gather.add(7, terminal)
+    result = gather.pop(7, terminal)
+    assert result.req_metrics.prefill == summary()
+    assert result.req_metrics.token_timestamp == 10
+    assert first.req_metrics.prefill is None
+
+
+@pytest.mark.parametrize('first_timestamp', [0, 3])
+def test_mp_merge_does_not_hide_a_reversed_first_boundary(first_timestamp):
+    from lmdeploy.metrics.stats import IterationStats, RequestStats
+
+    gather = EngineOutputGather()
+    first = EngineOutput(ResponseType.SUCCESS, [1, 2],
+                         req_metrics=RequestMetrics(2, first_token_timestamp=first_timestamp))
+    last = EngineOutput(ResponseType.FINISH, [3], req_metrics=RequestMetrics(4, first_token_timestamp=3))
+    gather.add(7, first)
+    gather.add(7, last)
+    req = RequestStats(arrival_time=.5)
+    req.scheduled_time = 1
+    IterationStats().update_from_output(gather.pop(7, last), req)
+    assert req.first_token_time == 0 and req.invalid_token_time
+    assert req.token_generation_interval is None
+    assert req.inference_time_interval == 3

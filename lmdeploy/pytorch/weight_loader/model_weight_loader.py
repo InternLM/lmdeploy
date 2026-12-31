@@ -21,6 +21,7 @@ logger = get_logger('lmdeploy')
 QUANT_SAFE_WEIGHTS_NAME = 'quant_model_weights.safetensors'
 QUANT_SAFE_WEIGHTS_INDEX_NAME = 'quant_model_weights.safetensors.index.json'
 _runai_env_lock = threading.RLock()
+_LOAD_WEIGHT_CALLS = 0
 
 
 @contextmanager
@@ -42,10 +43,17 @@ def _runai_option_environment(config):
                     os.environ[env_key] = value
 
 
+def get_load_weight_calls() -> int:
+    """Count parameter loads dispatched by this worker."""
+    return _LOAD_WEIGHT_CALLS
+
+
 def load_weight(param: torch.nn.Parameter, loaded_weight: torch.Tensor, **kwargs):
     """Load weight."""
+    global _LOAD_WEIGHT_CALLS
     if getattr(param, 'require_matching_dtype', False) and loaded_weight.dtype != param.dtype:
         raise TypeError(f'Expected {param.dtype} checkpoint weight, got {loaded_weight.dtype}.')
+    _LOAD_WEIGHT_CALLS += 1
     if hasattr(param, 'weight_loader'):
         param.weight_loader(param, loaded_weight, **kwargs)
     else:
@@ -147,10 +155,12 @@ def _get_weight_path(model_path: str, weight_type: str, weight_name: str | None 
     return weight_path, weight_name
 
 
-def _get_safetensors_weights_iterator(file: str, prefix: str):
+def _get_safetensors_weights_iterator(file: str, prefix: str, is_unused=None):
     """Get safeternsors weights iterator."""
     with safe_open(file, framework='pt') as f:
         for name in f.keys():
+            if is_unused is not None and is_unused(name):
+                continue
             param = f.get_tensor(name)
             if prefix is not None:
                 name = f'{prefix}{name}'
@@ -204,10 +214,10 @@ class ModelWeightLoader:
             path, _ = _get_weight_path(model_path, weight_type, names[0])
             return (path, )
 
-    def _get_weights_iterator(self, path: str):
+    def _get_weights_iterator(self, path: str, is_unused=None):
         """Get weights iterator."""
         if self._weight_type == 'safetensors':
-            weights_iterator = _get_safetensors_weights_iterator(path, self._prefix)
+            weights_iterator = _get_safetensors_weights_iterator(path, self._prefix, is_unused=is_unused)
         else:
             weights_iterator = _get_pt_weights_iterator(path, self._prefix)
         return weights_iterator
@@ -251,15 +261,24 @@ class ModelWeightLoader:
             if getattr(mod, '_is_dummy_mod', False):
                 dummy_prefix.append(f'{name}.')
 
+        is_unused = getattr(model, 'is_unused_checkpoint_weight', None)
+        if is_unused is not None and self._is_sharded and self._weight_type == 'safetensors':
+            weight_map = _get_weight_map(self.model_path, 'safetensors')
+            used_shards = {weight_map[name] for name in weight_map if not is_unused(name)}
+            paths = tuple(f'{self.model_path}/{name}' for name in used_shards)
+
         paths = sorted(paths)
         if _envs.random_load_weight:
             np.random.shuffle(paths)
         for path in tqdm(paths, desc='Loading weights from safetensors', disable=disable_tqdm):
-            weights_iterator = self._get_weights_iterator(path)
+            weights_iterator = self._get_weights_iterator(path, is_unused=is_unused)
             weights_iterator = self._rename_weights_iterator(weights_iterator, model)
             if len(dummy_prefix) > 0:
                 weights_iterator = self._skip_dummy_iterator(weights_iterator, dummy_prefix)
             model.load_weights(weights_iterator)
+        load_ext = getattr(model, 'load_external_weights', None)
+        if load_ext is not None:
+            load_ext(self.model_path, runai_uri=self._runai_uri, device=device, runai_config=runai_config)
         if device is not None:
             model.to(device)
 
@@ -333,6 +352,9 @@ class ModelWeightLoader:
                     detail = f'expected {files[0]} to exist and contain the model weights'
                 raise RuntimeError(f'Failed to load S3 safetensors for {self._runai_uri}; {detail}.') from exc
             logger.info('Run:ai processed %d checkpoint bytes from %d files.', streamer.total_size, len(files))
+        load_ext = getattr(model, 'load_external_weights', None)
+        if load_ext is not None:
+            load_ext(self.model_path, runai_uri=self._runai_uri, device=device, runai_config=runai_config)
         if device is not None:
             model.to(device)
 
@@ -340,6 +362,9 @@ class ModelWeightLoader:
 @torch.inference_mode()
 def process_weights_after_loading(model: torch.nn.Module):
     """Run module weight updates followed by dependent post-load hooks."""
+    if getattr(model, 'owns_weight_finalization', False) is True:
+        model.process_weights_after_loading()
+        return
     for _, mod in model.named_modules():
         if not hasattr(mod, 'update_weights'):
             continue

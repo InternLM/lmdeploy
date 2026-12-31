@@ -29,7 +29,12 @@ def fast_pow2(x):
 
 @triton.jit
 def fast_round_scale(amax, fp8_max_inv):
-    return fast_pow2(fast_log2_ceil(amax * fp8_max_inv))
+    val = amax * fp8_max_inv
+    bits_val = tl.cast(val, tl.uint32, bitcast=True)
+    is_nonfinite = ((bits_val >> 23) & 0xFF) == 0xFF
+    safe_val = tl.where(is_nonfinite, 1.0, val)
+    exp = tl.minimum(tl.maximum(fast_log2_ceil(safe_val), -126), 127)
+    return tl.where(is_nonfinite, 1.0, fast_pow2(exp))
 
 
 @triton.jit(do_not_specialize=['M', 'M_out'])
@@ -118,6 +123,8 @@ def _quant_fp8_launcher(A: Tensor,
     round_scale = 1 if scale_fmt == 'ue8m0' else 0
     M, K = A.shape
     M_out = out.size(0)
+    if M_out == 0:
+        return out, scales
 
     dtype = out.dtype
     finfo = torch.finfo(dtype)
@@ -250,7 +257,7 @@ def _gemm_fp8_tma_pre_hook(nargs):
         'BLOCK_N': 64,
     }, num_stages=3, num_warps=4, pre_hook=_gemm_fp8_tma_pre_hook)
 ],
-                 key=['N', 'K'])
+                 key=['N', 'K', 'group_bn', 'BLOCK_K'])
 @triton.jit
 def _gemm_fp8_tma_kernel(
     desc_a,
@@ -287,39 +294,53 @@ def _gemm_fp8_tma_kernel(
     pid_n = (pid % num_pid_in_group) // group_size_m
 
     offs_am = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)) % M
-
-    offs_bsn = pid_n * BLOCK_N // group_bn
     as_ptrs = a_scale_ptr + offs_am * stride_asm
-    bs_ptrs = b_scale_ptr + offs_bsn * stride_bsn
-
-    acc_scale = tl.load(as_ptrs) * tl.load(bs_ptrs)
-    acc_ratio = 1 / acc_scale
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     off_m = pid_m * BLOCK_M
     off_n = pid_n * BLOCK_N
     off_k = 0
-    for k in range(0, tl.cdiv(K, BLOCK_K)):
-        # load scales
-        k_start = (k + 1) * BLOCK_K
-        offs_ksa = k_start // group_ak
-        offs_ksb = k_start // group_bk
-        a_scale = tl.load(as_ptrs + offs_ksa * stride_ask, mask=k_start < K, other=1.0)
-        b_scale = tl.load(bs_ptrs + offs_ksb * stride_bsk, mask=k_start < K, other=1.0)
+    if group_bn >= BLOCK_N:
+        offs_bsn = pid_n * BLOCK_N // group_bn
+        bs_ptrs = b_scale_ptr + offs_bsn * stride_bsn
 
-        # load ab
-        a = desc_a.load([off_m, off_k])
-        b = desc_b.load([off_n, off_k]).T
+        acc_scale = tl.load(as_ptrs) * tl.load(bs_ptrs)
+        acc_ratio = 1 / acc_scale
+        for k in range(0, tl.cdiv(K, BLOCK_K)):
+            # load scales
+            k_start = (k + 1) * BLOCK_K
+            offs_ksa = k_start // group_ak
+            offs_ksb = k_start // group_bk
+            a_scale = tl.load(as_ptrs + offs_ksa * stride_ask, mask=k_start < K, other=1.0)
+            b_scale = tl.load(bs_ptrs + offs_ksb * stride_bsk, mask=k_start < K, other=1.0)
 
-        # mma
-        accumulator = tl.dot(a, b, acc=accumulator * acc_ratio[:, None])
+            # load ab
+            a = desc_a.load([off_m, off_k])
+            b = desc_b.load([off_n, off_k]).T
 
-        # update scales and ratio
-        new_acc_scale = a_scale * b_scale
-        acc_ratio = acc_scale / new_acc_scale
-        acc_scale = new_acc_scale
+            # mma
+            accumulator = tl.dot(a, b, acc=accumulator * acc_ratio[:, None])
 
-        off_k += BLOCK_K
-    c = accumulator * (acc_ratio * acc_scale)[:, None]
+            # update scales and ratio
+            new_acc_scale = a_scale * b_scale
+            acc_ratio = acc_scale / new_acc_scale
+            acc_scale = new_acc_scale
+
+            off_k += BLOCK_K
+        c = accumulator * (acc_ratio * acc_scale)[:, None]
+    else:
+        offs_bn = (off_n + tl.arange(0, BLOCK_N)) % N
+        offs_bsn = offs_bn // group_bn
+        bs_ptrs = b_scale_ptr + offs_bsn * stride_bsn
+        for k in range(0, tl.cdiv(K, BLOCK_K)):
+            offs_ksa = off_k // group_ak
+            offs_ksb = off_k // group_bk
+            a_scale = tl.load(as_ptrs + offs_ksa * stride_ask)
+            b_scale = tl.load(bs_ptrs + offs_ksb * stride_bsk)
+            a = desc_a.load([off_m, off_k])
+            b = desc_b.load([off_n, off_k]).T
+            accumulator += tl.dot(a, b) * (a_scale[:, None] * b_scale[None, :])
+            off_k += BLOCK_K
+        c = accumulator
 
     offs_cm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_cn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -338,7 +359,7 @@ def _gemm_fp8_tma_kernel(
         'BLOCK_N': 64,
     }, num_stages=3, num_warps=4)
 ],
-                 key=['N', 'K'])
+                 key=['N', 'K', 'group_bn', 'BLOCK_K'])
 @triton.jit
 def _gemm_fp8_kernel(
     A,
@@ -384,36 +405,52 @@ def _gemm_fp8_kernel(
     a_ptrs = A + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
     b_ptrs = B + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
 
-    offs_bsn = pid_n * BLOCK_N // group_bn
     as_ptrs = a_scale_ptr + offs_am * stride_asm
-    bs_ptrs = b_scale_ptr + offs_bsn * stride_bsn
-
-    acc_scale = tl.load(as_ptrs) * tl.load(bs_ptrs)
-    acc_ratio = 1 / acc_scale
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for k in range(0, tl.cdiv(K, BLOCK_K)):
-        # load scales
-        k_start = (k + 1) * BLOCK_K
-        offs_ksa = k_start // group_ak
-        offs_ksb = k_start // group_bk
-        a_scale = tl.load(as_ptrs + offs_ksa * stride_ask, mask=k_start < K, other=1.0)
-        b_scale = tl.load(bs_ptrs + offs_ksb * stride_bsk, mask=k_start < K, other=1.0)
+    if group_bn >= BLOCK_N:
+        offs_bsn = pid_n * BLOCK_N // group_bn
+        bs_ptrs = b_scale_ptr + offs_bsn * stride_bsn
 
-        # load ab
-        a = tl.load(a_ptrs, mask=offs_k[None, :] < K - k * BLOCK_K, other=0.0)
-        b = tl.load(b_ptrs, mask=offs_k[:, None] < K - k * BLOCK_K, other=0.0)
+        acc_scale = tl.load(as_ptrs) * tl.load(bs_ptrs)
+        acc_ratio = 1 / acc_scale
+        for k in range(0, tl.cdiv(K, BLOCK_K)):
+            # load scales
+            k_start = (k + 1) * BLOCK_K
+            offs_ksa = k_start // group_ak
+            offs_ksb = k_start // group_bk
+            a_scale = tl.load(as_ptrs + offs_ksa * stride_ask, mask=k_start < K, other=1.0)
+            b_scale = tl.load(bs_ptrs + offs_ksb * stride_bsk, mask=k_start < K, other=1.0)
 
-        # mma
-        accumulator = tl.dot(a, b, acc=accumulator * acc_ratio[:, None])
+            # load ab
+            a = tl.load(a_ptrs, mask=offs_k[None, :] < K - k * BLOCK_K, other=0.0)
+            b = tl.load(b_ptrs, mask=offs_k[:, None] < K - k * BLOCK_K, other=0.0)
 
-        # update scales and ratio
-        new_acc_scale = a_scale * b_scale
-        acc_ratio = acc_scale / new_acc_scale
-        acc_scale = new_acc_scale
+            # mma
+            accumulator = tl.dot(a, b, acc=accumulator * acc_ratio[:, None])
 
-        a_ptrs += BLOCK_K * stride_ak
-        b_ptrs += BLOCK_K * stride_bk
-    c = accumulator * (acc_ratio * acc_scale)[:, None]
+            # update scales and ratio
+            new_acc_scale = a_scale * b_scale
+            acc_ratio = acc_scale / new_acc_scale
+            acc_scale = new_acc_scale
+
+            a_ptrs += BLOCK_K * stride_ak
+            b_ptrs += BLOCK_K * stride_bk
+        c = accumulator * (acc_ratio * acc_scale)[:, None]
+    else:
+        offs_bsn = offs_bn // group_bn
+        bs_ptrs = b_scale_ptr + offs_bsn * stride_bsn
+        for k in range(0, tl.cdiv(K, BLOCK_K)):
+            k_start = k * BLOCK_K
+            offs_ksa = k_start // group_ak
+            offs_ksb = k_start // group_bk
+            a_scale = tl.load(as_ptrs + offs_ksa * stride_ask)
+            b_scale = tl.load(bs_ptrs + offs_ksb * stride_bsk)
+            a = tl.load(a_ptrs, mask=offs_k[None, :] < K - k_start, other=0.0)
+            b = tl.load(b_ptrs, mask=offs_k[:, None] < K - k_start, other=0.0)
+            accumulator += tl.dot(a, b) * (a_scale[:, None] * b_scale[None, :])
+            a_ptrs += BLOCK_K * stride_ak
+            b_ptrs += BLOCK_K * stride_bk
+        c = accumulator
 
     offs_cm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_cn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -439,19 +476,23 @@ def blocked_gemm_fp8(A: Tensor,
 
     M, K = A.shape
     _, N = B.shape
-
-    group_ak = triton.cdiv(K, A_scale.size(1))
-    group_bk = triton.cdiv(K, B_scale.size(0))
-    group_bn = triton.cdiv(N, B_scale.size(1))
-
     C = A.new_empty(M, N, dtype=out_dtype)
+    if M == 0 or N == 0:
+        return C
 
-    BLOCK_K = max(group_ak, group_bk)
+    group_ak = triton.next_power_of_2(triton.cdiv(K, A_scale.size(1)))
+    group_bk = triton.next_power_of_2(triton.cdiv(K, B_scale.size(0)))
+    group_bn = triton.next_power_of_2(triton.cdiv(N, B_scale.size(1)))
+    if B_scale.size(1) == 1:
+        group_bn = max(group_bn, group_bk)
+
+    BLOCK_K = min(group_ak, group_bk) if min(group_ak, group_bk) >= 32 else max(group_ak, group_bk)
 
     from .utils import supports_tma
 
     run_tma = supports_tma(A.device.index)
-    run_tma = run_tma and A.is_contiguous() and B.T.is_contiguous()
+    run_tma = (run_tma and A.is_contiguous() and B.T.is_contiguous()
+               and K % 16 == 0 and A.data_ptr() % 16 == 0 and B.data_ptr() % 16 == 0)
 
     # run_tma = False
     if run_tma:

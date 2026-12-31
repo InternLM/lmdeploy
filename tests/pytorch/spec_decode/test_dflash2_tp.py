@@ -69,7 +69,8 @@ def _worker(rank, world, rendezvous):
                 positions = torch.full((batch,), 7 + step, dtype=torch.long)
                 inputs = SimpleNamespace(is_dummy=False, is_chunk=False, seq_length=torch.full((batch,), 4))
                 query = SimpleNamespace(seq_length=torch.full((batch,), 4), history_lengths=positions,
-                                        dp_meta=None, ssm_state_meta=None)
+                                        dp_meta=None, ssm_state_meta=None, max_q_seqlen=4,
+                                        is_dummy=False, is_chunk=False)
                 proposer._prepare_context_materialization = lambda *args: (None, None, None, None)
                 proposer._build_query_inputs = lambda *args, **kwargs: query
                 proposer._forward = lambda *args, **kwargs: {'hidden_states': hidden}

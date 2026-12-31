@@ -1,10 +1,12 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 
+import importlib
+
 import torch
 
-from lmdeploy.pytorch.kernels.cuda import multinomial_sampling
-
 from ..multinomial_sampling import MultinomialSamplingImpl
+
+_multinomial_sampling_mod = importlib.import_module('lmdeploy.pytorch.kernels.cuda.multinomial_sampling')
 
 
 class TritonMultinomialSamplingImpl(MultinomialSamplingImpl):
@@ -15,4 +17,4 @@ class TritonMultinomialSamplingImpl(MultinomialSamplingImpl):
                 offsets: torch.LongTensor,
                 indices: torch.Tensor = None):
         """forward."""
-        return multinomial_sampling(scores, seeds, offsets, indices)
+        return _multinomial_sampling_mod.multinomial_sampling(scores, seeds, offsets, indices)

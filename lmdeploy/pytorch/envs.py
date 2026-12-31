@@ -279,6 +279,7 @@ with set_envs():
     # cudagraph
     # fake capture flag for debug cudagraph padding behavior
     fake_capture = env_to_bool('LMDEPLOY_FAKE_CUDA_GRAPH_CAPTURE', False)
+    piecewise_graph_trace = env_to_bool('LMDEPLOY_PIECEWISE_GRAPH_TRACE', False)
     enable_decode_torch_compile = env_to_bool('LMDEPLOY_ENABLE_DECODE_TORCH_COMPILE', False)
 
     # cuda communicator
@@ -299,6 +300,58 @@ with set_envs():
     opt_ttft_policy = env_to_choice('LMDEPLOY_PT_TTFT_POLICY', 'size', {'fifo', 'size'})
     opt_ttft_short_turns = max(1, env_to_int('LMDEPLOY_PT_TTFT_SHORT_TURNS', 3))
     opt_ttft_aging_sec = env_to_float('LMDEPLOY_PT_TTFT_AGING_SEC', 2.0)
+
+    # DeepSeek-V4.1 MXFP4 MoE
+    v41_moe_backend = env_to_choice(
+        'LMDEPLOY_V41_MOE_BACKEND',
+        'auto',
+        {
+            'auto',
+            'deepgemm_mega_moe',
+            'flashinfer_humming',
+            'flashinfer_w4a16',
+            'humming',
+            'humming_indexed',
+            'mega_moe',
+            'triton',
+        },
+    )
+    v41_moe_autotune = env_to_bool('LMDEPLOY_V41_MOE_AUTOTUNE', False)
+    v41_moe_autotune_cache = os.getenv('LMDEPLOY_V41_MOE_AUTOTUNE_CACHE', None)
+    # DeepSeek-V4.1 decoder SWA bounded 128-token tail replay at the last KV-source layer (cut=20).
+    # Default-ON for serving throughput (matching vLLM #59894 and SGLang #44403). Note that 20 stacked
+    # SWA layers have a theoretical receptive field of 1 + 20 * 127 = 2541 tokens; callers requiring
+    # strict multi-layer receptive-field prefill equivalence (e.g., RL logprob evaluation) should set
+    # LMDEPLOY_V41_DECODER_REPLAY=0 or enable_deterministic=True.
+    v41_swa_recovery_policy = os.getenv('LMDEPLOY_V41_SWA_RECOVERY_POLICY')
+    v41_encoder_swa_bounded_replay = os.getenv('LMDEPLOY_V41_ENCODER_SWA_BOUNDED_REPLAY')
+    v41_decoder_swa_bounded_replay = os.getenv('LMDEPLOY_V41_DECODER_SWA_BOUNDED_REPLAY')
+    v41_hot_swa_pool_backend = os.getenv('LMDEPLOY_V41_HOT_SWA_POOL_BACKEND')
+    v41_hot_swa_pool_slots = env_to_int('LMDEPLOY_V41_HOT_SWA_POOL_SLOTS', None)
+    v41_hot_swa_ttl_sec = env_to_float('LMDEPLOY_V41_HOT_SWA_TTL_SEC', 180.0)
+    v41_allow_approx_replay_in_exact = env_to_bool('LMDEPLOY_V41_ALLOW_APPROX_REPLAY_IN_EXACT', False)
+    v41_decoder_replay = env_to_bool('LMDEPLOY_V41_DECODER_REPLAY', True)
+    v41_decoder_replay_min_dropped = max(0, env_to_int('LMDEPLOY_V41_DECODER_REPLAY_MIN_DROPPED', 64))
+    v41_decoder_replay_cudagraph = env_to_bool('LMDEPLOY_V41_DECODER_REPLAY_CUDAGRAPH', True)
+    # DeepSeek-V4.1 GEMV / LM-head / Engram / Prefix-cache / CUDA-graph controls.
+    v41_fp8_b32_gemv = env_to_bool('LMDEPLOY_V41_FP8_B32_GEMV', True)
+    v41_engram_frozen = env_to_bool('LMDEPLOY_V41_ENGRAM_FROZEN', True)
+    v41_mtp_frozen = env_to_bool('LMDEPLOY_V41_MTP_FROZEN', True)
+    v41_prefix_cache_state_budget = max(0, env_to_int('LMDEPLOY_V41_PREFIX_CACHE_STATE_BUDGET', 1024))
+    v41_prefill_save_last_only = env_to_bool('LMDEPLOY_V41_PREFILL_SAVE_LAST_ONLY', True)
+    v41_prefill_save_alignment = max(0, env_to_int('LMDEPLOY_V41_PREFILL_SAVE_ALIGNMENT', 128))
+    v41_cudagraph_warmup_max_len = max(0, env_to_int('LMDEPLOY_V41_CUDAGRAPH_WARMUP_MAX_LEN', 262144))
+    engram_placement = env_to_choice('LMDEPLOY_ENGRAM_PLACEMENT', 'auto', {'auto', 'cpu', 'gpu'})
+    engram_gpu_peer = env_to_bool('LMDEPLOY_ENGRAM_GPU_PEER', True)
+    engram_cpu_uva = env_to_bool('LMDEPLOY_ENGRAM_CPU_UVA', True)
+    engram_chunk_mb = env_to_int('LMDEPLOY_ENGRAM_CHUNK_MB', None)
+    engram_reload_on_wakeup = env_to_bool('LMDEPLOY_ENGRAM_RELOAD_ON_WAKEUP', True)
+    engram_load_on_empty_init = env_to_bool('LMDEPLOY_ENGRAM_LOAD_ON_EMPTY_INIT', True)
+
+
+def is_v41_mtp_frozen() -> bool:
+    """Resolve the actor's MTP policy at the weight lifecycle boundary."""
+    return env_to_bool('LMDEPLOY_V41_MTP_FROZEN', v41_mtp_frozen)
 
 
 def get_all_envs():

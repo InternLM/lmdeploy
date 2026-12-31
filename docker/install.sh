@@ -126,6 +126,9 @@ fi
 if [ -f /tmp/requirements/runai_streamer.txt ]; then
     python -m pip install -r /tmp/requirements/runai_streamer.txt
 fi
+if [[ "${CUDA_VERSION_SHORT}" == cu13* ]] && [ -f /tmp/requirements/deepseek_v41_cu13.txt ]; then
+    pip install -r /tmp/requirements/deepseek_v41_cu13.txt
+fi
 
 # PyTorch cu130 pins an older NCCL release in its wheel metadata. Check the
 # declared dependencies before intentionally upgrading NCCL for GIN support.

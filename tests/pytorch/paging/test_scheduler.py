@@ -109,6 +109,47 @@ class TestScheduler:
 
         assert scheduler.has_unfinished()
 
+    def test_pressure_requeue_and_preemption(self, scheduler, monkeypatch, num_gpu_blocks):
+        from types import SimpleNamespace
+
+        clock = SimpleNamespace(monotonic=lambda: 10.)
+        monkeypatch.setattr('lmdeploy.pytorch.messages.time', clock)
+        monkeypatch.setattr('lmdeploy.pytorch.paging.scheduler.time', clock)
+        seq = scheduler.add_session(0).add_sequence([1, 2, 3])
+        clock.monotonic = lambda: 12.
+        assert scheduler.schedule_metrics.pressure.oldest_waiting_seconds == 2
+        scheduler.schedule(is_prefill=True)
+        pressure = scheduler.schedule_metrics.pressure
+        assert pressure.capacity == num_gpu_blocks
+        assert pressure.allocated == pressure.used == 1
+        assert pressure.oldest_waiting_seconds == 0
+        scheduler.preempt_seqs([seq])
+        clock.monotonic = lambda: 13.
+        assert scheduler.schedule_metrics.pressure.oldest_waiting_seconds == 1
+        assert scheduler.schedule_metrics.pressure.preemptions == 1
+        scheduler.preempt_seqs([seq])  # The same rejection can reach prefetch cleanup.
+        assert scheduler.schedule_metrics.pressure.preemptions == 1
+
+    def test_finished_decode_cleanup_is_not_preemption(self, scheduler):
+        seq = scheduler.add_session(0).add_sequence([1, 2, 3])
+        scheduler.schedule(is_prefill=True)
+        seq.state.activate()
+        seq.state.finish()
+        assert seq.status == MessageStatus.STOPPED
+        scheduler.preempt_seqs([seq])
+        assert scheduler.schedule_metrics.pressure.preemptions == 0
+
+    def test_failed_decode_growth_counts_one_preemption(self, scheduler, monkeypatch):
+        seq = scheduler.add_session(0).add_sequence([1, 2, 3])
+        scheduler.schedule(is_prefill=True)
+        seq.state.activate()
+        monkeypatch.setattr(scheduler.block_manager, 'num_required_blocks', lambda *args: 1)
+        monkeypatch.setattr(scheduler.eviction_helper, 'try_make_capacity_for', lambda *args: False)
+        assert scheduler.schedule_running([seq]) == [False]
+        assert seq.status == MessageStatus.WAITING
+        scheduler.preempt_seqs([seq])
+        assert scheduler.schedule_metrics.pressure.preemptions == 1
+
     def test_schedule_metrics_without_gpu_blocks(self, cache_config, scheduler_config, seq_meta):
         cache_config.num_gpu_blocks = 0
         scheduler = Scheduler(scheduler_config=scheduler_config, cache_config=cache_config, seq_meta=seq_meta)
@@ -164,14 +205,37 @@ class TestScheduler:
         other = scheduler.add_session(1).add_sequence(changed)
         assert seq.get_prefix_cache_extra_identity(16, 32) != other.get_prefix_cache_extra_identity(16, 32)
 
+    @pytest.mark.parametrize('request_only', [False, True])
+    def test_reserved_blocks_excluded_from_usage(self, cache_config, scheduler_config, seq_meta, block_size,
+                                                 monkeypatch, request_only):
+        monkeypatch.setattr(scheduler_module._envs, 'enable_request_cache_usage_metric', request_only)
+        cache_config.num_reserved_gpu_blocks = 1
+        scheduler = Scheduler(scheduler_config, cache_config, seq_meta)
+        idle = scheduler.schedule_metrics
+        assert idle.pressure.capacity == 3
+        assert idle.pressure.allocated == idle.pressure.used == idle.cache_usage == 0
+        scheduler.add_session(0).add_sequence(torch.arange(block_size * 2))
+        scheduler.schedule(is_prefill=True)
+        busy = scheduler.schedule_metrics
+        assert busy.pressure.scheduler_id == idle.pressure.scheduler_id
+        assert busy.pressure.capacity == 3
+        assert busy.pressure.allocated == busy.pressure.used == 2
+        assert busy.cache_usage == 2 / 3
+
+    def test_no_usable_cache_blocks(self, cache_config, scheduler_config, seq_meta):
+        cache_config.num_reserved_gpu_blocks = cache_config.num_gpu_blocks
+        stats = Scheduler(scheduler_config, cache_config, seq_meta).schedule_metrics
+        assert stats.pressure.capacity == stats.pressure.allocated == stats.pressure.used == 0
+        assert stats.cache_usage == 0
+
     def test_request_only_cache_usage_disabled_skips_scan(self, cache_config, scheduler_config, seq_meta, monkeypatch):
         monkeypatch.setattr(scheduler_module._envs, 'enable_request_cache_usage_metric', False)
         scheduler = Scheduler(scheduler_config=scheduler_config, cache_config=cache_config, seq_meta=seq_meta)
-        get_request_cache_usage = Mock(return_value=0.5)
-        monkeypatch.setattr(scheduler, '_get_request_cache_usage', get_request_cache_usage)
+        get_request_cache_blocks = Mock()
+        monkeypatch.setattr(scheduler, '_get_request_cache_blocks', get_request_cache_blocks)
 
         assert scheduler.schedule_metrics.cache_usage == 0.0
-        get_request_cache_usage.assert_not_called()
+        get_request_cache_blocks.assert_not_called()
 
     def test_cache_usage_includes_prefix_only_blocks_when_request_mode_disabled(self, cache_config, scheduler_config,
                                                                                 seq_meta, block_size, num_gpu_blocks,

@@ -35,6 +35,8 @@ class DlinferOpsBackend(DefaultOpsBackend):
         from ..qmodules import LinearW8A8BuildSpec, RMSNormW8A8BuildSpec
         from ..rotary_embedding import RotaryEmbeddingBuildSpec
         if isinstance(spec, SiluAndMulBuildSpec):
+            if spec.swiglu_limit is not None:
+                return super().build_op(spec, enable_deterministic=enable_deterministic)
             from .activation import DlinferSiluAndMulImpl
             return cast(ImplT, DlinferSiluAndMulImpl())
         if isinstance(spec, ApplyRotaryEmbBuildSpec):

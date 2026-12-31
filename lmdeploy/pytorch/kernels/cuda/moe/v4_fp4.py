@@ -11,6 +11,25 @@ from ..blocked_gemm_fp8 import quant_fp8
 from .fused_moe import _get_sorted_idx, _make_intermediate, _renormalize, moe_reduce
 from .v4_swiglu_quant import v4_swiglu_and_quant_fp8
 
+_UE8M0_CODE0_FP32_BITS = 0x00400000
+_UE8M0_NAN_FP32_BITS = 0x7FC00000
+
+
+def decode_ue8m0_to_fp32(codes: torch.Tensor) -> torch.Tensor:
+    """Decode UE8M0 scale bytes to IEEE-754 float32 (code 0 -> 2^-127, code 255
+    -> NaN)."""
+    e8m0_dtype = getattr(torch, 'float8_e8m0fnu', None)
+    if e8m0_dtype is not None and codes.dtype == e8m0_dtype:
+        raw = codes.view(torch.uint8).to(torch.int32)
+    else:
+        raw = codes.to(torch.int32) & 0xFF
+    bits = torch.where(
+        raw == 0,
+        torch.full_like(raw, _UE8M0_CODE0_FP32_BITS),
+        torch.where(raw == 255, torch.full_like(raw, _UE8M0_NAN_FP32_BITS), raw << 23),
+    )
+    return bits.view(torch.float32)
+
 
 @triton.jit
 def fused_moe_v4_fp4_kernel(
@@ -170,7 +189,13 @@ def fused_moe_v4_fp4_kernel(
         a_scale = tl.load(A_scale + offs_am * stride_asm + offs_ksa * stride_ask, mask=mask_sid, other=1.0)
         b_scale = tl.load(B_scale + stride_bse * exp_id + offs_bn * stride_bsn + offs_ksb * stride_bsk)
         if B_SCALE_E8M0:
-            b_scale = (b_scale.to(tl.int32) << 23).to(tl.float32, bitcast=True)
+            raw_e8m0 = b_scale.to(tl.int32) & 0xFF
+            b_scale_bits = tl.where(
+                raw_e8m0 == 0,
+                0x00400000,
+                tl.where(raw_e8m0 == 255, 0x7FC00000, raw_e8m0 << 23),
+            )
+            b_scale = b_scale_bits.to(tl.float32, bitcast=True)
 
         accumulator += tl.dot(a, b) * a_scale[:, None] * b_scale[None, :]
         a_ptrs += BLOCK_SIZE_K * stride_ak

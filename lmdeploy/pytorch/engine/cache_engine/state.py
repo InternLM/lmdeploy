@@ -9,12 +9,19 @@ from operator import index as as_index
 import torch
 
 from lmdeploy.pytorch.backends import get_backend
+from lmdeploy.pytorch.consts import V4_PACKED_TOKEN_DIM, V41_HOT_SWA_LAYERS, V41_REPLICA_ROWS, V41_WINDOW_KV_CACHE_NAME
+from lmdeploy.utils import get_logger
 
 from ...config import CacheConfig, ModelConfig, SSMStateCapacity, StateCacheSpec
 from ...kv_connector.base import KVCachePool
 from .layout import CacheAllocation, CachePool, PackedStateCacheLayout
 from .schema import CacheTensorSpec, build_state_cache_tensor_specs
 from .view import NamedCacheView
+
+
+def swa_window_cache(named_state_caches):
+    """Resolve the window shared by runtime restore and boundary capture."""
+    return named_state_caches[V41_WINDOW_KV_CACHE_NAME]
 
 
 def _allocate_state_caches(tensor_specs: Sequence[CacheTensorSpec], num_caches: int,
@@ -171,6 +178,13 @@ class StateCacheEngine:
                 for spec, cache in zip(tensor_specs, self._cache_tensors)
             }
 
+        self.hot_swa = None
+        if getattr(cache_config, 'hot_swa_enabled', False):
+            window = swa_window_cache(self._named_state_caches)
+            self.hot_swa = V41HotSWAStorage(
+                window.size(1), cache_config.hot_swa_pool_slots, cache_config.hot_swa_pool_backend,
+                device=window.device, num_layers=cache_config.hot_swa_layers)
+
     @staticmethod
     def get_state_slot_nbytes(state_shapes: Sequence[tuple[tuple[int, ...], torch.dtype]],
                               state_specs: Sequence[StateCacheSpec] | None = None) -> int:
@@ -192,6 +206,8 @@ class StateCacheEngine:
     @property
     def connector_state_cache_pools(self) -> tuple[KVCachePool, ...]:
         """Return owning pools and the slot bytes persisted by the Store."""
+        if not self.cache_config.has_store_checkpoints:
+            return ()
         pools = self.unit_allocation.pools if self.compact_plan is not None else self.allocation.pools
         return tuple(KVCachePool(pool.tensor, pool.entry_axis, pool.transfer_ranges) for pool in pools)
 
@@ -295,3 +311,180 @@ class StateCacheEngine:
         """Freeze accepted state rings before the next forward can overwrite
         them."""
         get_backend().get_cache_backend().copy_decode_slots(self._checkpoint_slot_tensors, plan, copy_mask)
+
+
+class _HostSWAPool:
+    """Lazy, page-locked 2D byte slabs.
+
+    Slot numbers are assigned by the scheduler.
+    """
+
+    def __init__(self, capacity: int, row_bytes: int, slab_size: int = 64):
+        self.capacity = capacity
+        self.row_bytes = row_bytes
+        self.slab_size = slab_size
+        self.slabs: list[torch.Tensor] = []
+        self._pageable = False
+
+    def row(self, slot: int) -> torch.Tensor:
+        if not 0 <= slot < self.capacity:
+            raise IndexError(f'Hot SWA slot {slot} outside pool capacity {self.capacity}.')
+        slab, row = divmod(slot, self.slab_size)
+        while len(self.slabs) <= slab:
+            count = min(self.slab_size, self.capacity - len(self.slabs) * self.slab_size)
+            shape = (count, self.row_bytes)
+            try:
+                data = torch.empty(shape, dtype=torch.uint8, device='cpu', pin_memory=not self._pageable)
+            except (RuntimeError, MemoryError) as exc:
+                if self._pageable:
+                    raise
+                get_logger('lmdeploy').warning('Hot SWA pinned allocation failed (%s). Using pageable RAM.', exc)
+                self._pageable = True
+                data = torch.empty(shape, dtype=torch.uint8, device='cpu')
+            self.slabs.append(data)
+        return self.slabs[slab][row]
+
+
+class V41HotSWAStorage:
+    """One canonical replica per live sequence and a separate immutable
+    checkpoint tier."""
+
+    @staticmethod
+    def slot_bytes(num_layers: int = V41_HOT_SWA_LAYERS) -> int:
+        return num_layers * V41_REPLICA_ROWS * V4_PACKED_TOKEN_DIM
+
+    def __init__(self, num_runtime_slots: int, pool_slots: int, backend: str = 'host', *,
+                 device='cuda', num_layers: int = V41_HOT_SWA_LAYERS):
+        if backend not in ('hbm', 'host') or pool_slots < 0:
+            raise ValueError('Invalid Hot SWA pool configuration.')
+        self.num_layers = num_layers
+        self.backend = backend
+        self.pool_slots = pool_slots
+        shape = (num_layers, V41_REPLICA_ROWS, V4_PACKED_TOKEN_DIM)
+        self.replica_buf = torch.empty((num_runtime_slots, *shape), device=device, dtype=torch.float8_e4m3fn)
+        self.device = self.replica_buf.device
+        self.hbm_pool = self.host_pool = self.d2h_stream = None
+        if backend == 'hbm':
+            self.hbm_pool = torch.empty((pool_slots, *shape), device=device, dtype=torch.float8_e4m3fn)
+        else:
+            self.host_pool = _HostSWAPool(pool_slots, self.slot_bytes(num_layers))
+            if self.replica_buf.is_cuda:
+                self.d2h_stream = torch.cuda.Stream(device=self.device)
+        self.host_d2h_events = {}
+        self.host_h2d_events = {}
+        self.replica_d2h_events = {}
+
+    def wait_replica_d2h(self, runtime_slots, stream):
+        """GPU wait before reusing a replica.
+
+        Decode has only device-side slot IDs.
+        """
+        pending = self.replica_d2h_events
+        if not pending:
+            return
+        for slot in tuple(pending) if runtime_slots is None else runtime_slots:
+            event = pending.pop(slot, None)
+            if event is not None:
+                stream.wait_event(event)
+
+    def commit_replica(self, pairs: Sequence[tuple[int, int]], stream=None):
+        """Queue (runtime, pool) copies after the last producer on the compute
+        stream."""
+        if not pairs:
+            return
+        if any(not 0 <= src < self.replica_buf.size(0) or not 0 <= dst < self.pool_slots for src, dst in pairs):
+            raise IndexError('Invalid Hot SWA commit slot.')
+        if not self.replica_buf.is_cuda:
+            for src, dst in pairs:
+                target = self.host_pool.row(dst) if self.host_pool else self.hbm_pool[dst].view(torch.uint8)
+                target.copy_(self.replica_buf[src].view(torch.uint8).view_as(target))
+            return
+        stream = stream or torch.cuda.current_stream(self.device)
+        transfer = self.d2h_stream or stream
+        if self.d2h_stream is not None:
+            transfer.wait_event(stream.record_event())
+            self.replica_buf.record_stream(transfer)
+        with torch.cuda.stream(transfer):
+            for src, dst in pairs:
+                for events in (self.host_h2d_events, self.host_d2h_events):
+                    previous = events.pop(dst, None)
+                    if previous is not None:
+                        transfer.wait_event(previous)
+                if self.host_pool is None:
+                    self.hbm_pool[dst].copy_(self.replica_buf[src], non_blocking=True)
+                else:
+                    self.host_pool.row(dst).copy_(self.replica_buf[src].view(torch.uint8).flatten(), non_blocking=True)
+                done = transfer.record_event()
+                self.host_d2h_events[dst] = done
+                self.replica_d2h_events[src] = done
+
+    def restore_to_ring(self, pairs: Sequence[tuple[int, int, int]], window_state_fp8, stream=None, *,
+                        also_seed_replica: Sequence[tuple[int, int, int]] = ()):
+        """Stage host pages directly into request replicas, then scatter all
+        layers once."""
+        if not pairs:
+            return
+        from contextlib import nullcontext
+
+        from lmdeploy.pytorch.kernels.cuda.v4_pack_window import restore_replica_to_ring_fp8
+
+        cuda = self.replica_buf.is_cuda
+        if cuda:
+            stream = stream or torch.cuda.current_stream(self.device)
+        with torch.cuda.stream(stream) if cuda else nullcontext():
+            self.wait_replica_d2h((d for _, d, _ in pairs), stream)
+            seeds = set(also_seed_replica)
+            indices = []
+            for src, dst, step in pairs:
+                if not 0 <= src < self.pool_slots or not 0 <= dst < self.replica_buf.size(0):
+                    raise IndexError('Invalid Hot SWA restore slot.')
+                event = self.host_d2h_events.get(src)
+                if event is not None:
+                    stream.wait_event(event)
+                if self.host_pool is not None:
+                    self.replica_buf[dst].view(torch.uint8).flatten().copy_(self.host_pool.row(src), non_blocking=True)
+                    indices.append((dst, dst, step))
+                else:
+                    if (src, dst, step) in seeds:
+                        self.replica_buf[dst].copy_(self.hbm_pool[src], non_blocking=True)
+                    indices.append((src, dst, step))
+            # One small pinned transfer, independent of layer count. The copy
+            # kernel accepts strided slot vectors, so unbind needs no copies.
+            use_pinned = cuda and (self.host_pool is None or not self.host_pool._pageable)
+            try:
+                plan = torch.tensor(indices, dtype=torch.int64, device='cpu', pin_memory=use_pinned)
+            except (RuntimeError, MemoryError):
+                if not use_pinned:
+                    raise
+                get_logger('lmdeploy').warning('Hot SWA restore plan could not be pinned. Using pageable memory.')
+                if self.host_pool is not None:
+                    self.host_pool._pageable = True
+                plan = torch.tensor(indices, dtype=torch.int64, device='cpu')
+            src, dst, step = plan.to(self.device, non_blocking=True).unbind(1)
+            source = self.replica_buf if self.host_pool is not None else self.hbm_pool
+            restore_replica_to_ring_fp8(source, window_state_fp8, src, dst, step, num_layers=self.num_layers)
+            if cuda:
+                done = stream.record_event()
+                for src, _, _ in pairs:
+                    self.host_h2d_events[src] = done
+
+    def drain_events(self):
+        """Retire transfers for the old weights before invalidating their slot
+        identities."""
+        for events in (self.host_d2h_events, self.host_h2d_events, self.replica_d2h_events):
+            for event in events.values():
+                event.synchronize()
+            events.clear()
+
+    def capture_decode(self, window, slots, history_lengths, accepted_lengths, stream=None):
+        """Capture the last crossed boundary after speculative rollback, with
+        no D2H predicate."""
+        from lmdeploy.pytorch.kernels.cuda.v4_pack_window import copy_ring_to_replica_fp8
+
+        if self.replica_buf.is_cuda and stream is None:
+            stream = torch.cuda.current_stream(self.device)
+        self.wait_replica_d2h(None, stream)
+        end = history_lengths + accepted_lengths
+        step = end - end % V41_REPLICA_ROWS
+        attach = torch.where((step > history_lengths) & (slots >= 0), step, 0)
+        copy_ring_to_replica_fp8(window, self.replica_buf, slots, slots, attach, num_layers=self.num_layers)

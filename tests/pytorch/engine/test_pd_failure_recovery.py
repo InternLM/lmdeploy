@@ -697,6 +697,8 @@ def test_preempted_metadata_only_decode_waits_for_media_without_holding_blocks(p
         output = loop.resp_queue.get_nowait()[seq.session_id]
         assert output.input_multimodals_request == seq.seq_id
         assert output.token_ids.tolist() == [8]
+        assert output.req_metrics.first_token_timestamp == first.req_metrics.token_timestamp > 0
+        assert output.req_metrics.token_timestamp == first.req_metrics.token_timestamp
         loop._request_pd_media_recompute()
         assert loop.resp_queue.empty()
         loop._send_resps([first, output])
