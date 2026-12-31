@@ -424,6 +424,29 @@ returned lengths rather than silently appending a full-history response.
 This reduces repeated returned routing rows, not GPU-to-CPU collection,
 internal cache storage, or the final full history required by training.
 
+### Reading routed experts
+
+Pass the final response field to `resolve_routed_experts`, regardless of which
+HTTP client you use. For example, given a decoded `/generate` response:
+
+```python
+from lmdeploy import discard_routed_experts, resolve_routed_experts
+
+value = response['meta_info'].get('routed_experts')
+if keep_result:
+    routes = await resolve_routed_experts(value)
+else:
+    await discard_routed_experts(value)
+```
+
+The result is a NumPy array (possibly a read-only view), or `None` for missing
+data. Inline JSON lists and local arrays need no Ray connection. A string is
+an opaque **single-use** key: connect to the same Ray cluster as the server
+before resolving or discarding it. Resolve before the producer exits when
+using direct transfer. Only the valid rows are returned. Expired keys and
+failed reads raise errors; do not retry a claim. Copy the result if you need
+a writable array.
+
 ## FAQ
 
 1. When user got `"finish_reason":"length"`, it means the session is too long to be continued. The session length can be
