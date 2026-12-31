@@ -45,6 +45,9 @@ class HCPrePostImpl(ABC):
                                next_hc_base, norm_weight, rms_norm_eps, hc_eps=None):
         return None
 
+    def warmup_shifted_mhc_5120(self, device, rms_norm_eps=1e-20) -> None:
+        """Prepare optional shifted mHC-5120 decode kernels."""
+
     def warmup_shifted_mhc(self, device, rms_norm_eps=1e-20, dim=5120) -> None:
         """Prepare optional shifted mHC kernels."""
 

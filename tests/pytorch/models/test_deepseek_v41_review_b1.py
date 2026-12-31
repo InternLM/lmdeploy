@@ -613,8 +613,8 @@ def test_logits_processor_protects_topk1_rows_from_low_temp_saturation():
     proc_mixed = FusedLogitsProcessor(mixed_inputs)
     out_mixed, _ = asyncio.run(proc_mixed(mixed_logits.clone()))
     assert out_mixed[0].argmax().item() == 1
-    torch.testing.assert_close(out_mixed[0], mixed_logits[0])
-    torch.testing.assert_close(out_mixed[1], mixed_logits[1] / 0.5)
+    torch.testing.assert_close(out_mixed[0], mixed_logits[0].float())
+    torch.testing.assert_close(out_mixed[1], mixed_logits[1].float() / 0.5)
 
 
 def test_flashinfer_allreduce_fp32_acc_and_graph_capture_guard(monkeypatch):

@@ -15,6 +15,7 @@ from lmdeploy.pytorch.backends.blockedf8_modules import V41GroupedWoABuildSpec
 from lmdeploy.pytorch.backends.compressor import V41CompressorBuildSpec
 from lmdeploy.pytorch.backends.cuda.op_backend import CudaOpsBackend
 from lmdeploy.pytorch.backends.default.op_backend import DefaultOpsBackend
+from lmdeploy.pytorch.backends.dspark import DSparkOpsBuildSpec
 from lmdeploy.pytorch.backends.hc_prepost import HCPrePostBuildSpec
 from lmdeploy.pytorch.backends.indexer import V41IndexerBuildSpec
 from lmdeploy.pytorch.backends.moe_router import RouterNoauxTCBuildSpec
@@ -23,8 +24,11 @@ from lmdeploy.pytorch.backends.v41_engram import V41EngramOpsBuildSpec
 
 def test_model_device_independence_and_cached_dispatch():
     root = Path(__file__).resolve().parents[3] / 'lmdeploy/pytorch/models/deepseek_v41'
-    forbidden = re.compile(r'(?:backends|kernels)\.(?:cuda|ascend|maca)|(?:import|from) triton|torch_npu|@triton')
-    assert (root / 'model.py').is_file()
+    forbidden = re.compile(
+        r'(?:backends|kernels)\.(?:cuda|ascend|maca)|(?:import|from) triton|torch_npu|@triton|importlib\.import_module'
+    )
+    for expected in ('model.py', 'engram.py', 'dspark.py', 'dspark_av.py', 'dspark_sampling.py', 'dspark_config.py'):
+        assert (root / expected).is_file(), expected
     for path in root.rglob('*.py'):
         source = path.read_text()
         assert not forbidden.search(source), path
@@ -221,3 +225,189 @@ def test_default_fp8_window_and_partial_replica():
     meta = V41AttentionMetadata(is_decoding=True, kv_seqlens=torch.tensor([5]), cu_q_seqlens=torch.tensor([0, 1]))
     out = impl(torch.zeros(1, 1, 1, 512), kv[:1], torch.zeros(1), meta, ring, None, slots)
     torch.testing.assert_close(out, torch.ones_like(out))
+
+
+def test_dspark_ops_backend_cpu_and_cuda_contracts():
+    from lmdeploy.pytorch.kernels.cuda.step_metadata.fill_graph_common_inputs import (
+        fill_v41_dspark_decode_graph_inputs,
+    )
+
+    default_ops = DefaultOpsBackend.build_op(DSparkOpsBuildSpec())
+    cuda_ops = CudaOpsBackend.build_op(DSparkOpsBuildSpec())
+    assert default_ops.decode_graph_staging is None
+    assert cuda_ops.decode_graph_staging is fill_v41_dspark_decode_graph_inputs
+    assert not default_ops.supports_triton_kernels
+
+    # Window pack/unpack + reference sparse attention.
+    ring = torch.zeros(1, 8, 584, dtype=torch.uint8)
+    kv = torch.ones(2, 512, dtype=torch.bfloat16)
+    kv[1] *= 2
+    default_ops.pack_window_tokens_fp8(kv, ring, torch.tensor([0, 0]), torch.tensor([0, 1]))
+    unpacked = default_ops.unpack_window_tokens_fp8_ref(ring)
+    torch.testing.assert_close(unpacked[0, 0], torch.ones(512))
+    torch.testing.assert_close(unpacked[0, 1], torch.full((512,), 2.0))
+
+    idx, topk_len = default_ops.build_draft_sparse_indices(
+        torch.tensor([2]), torch.tensor([0]), query_len=2, window_size=4, ring_capacity=8, flashmla_pad_len=0, block=8
+    )
+    assert idx.shape == (2, 1, 8) and topk_len.tolist() == [4, 4]
+    assert idx[0, 0, :4].tolist() == [0, 1, 4, 5]
+
+    attn_out = default_ops.draft_sparse_attention(
+        torch.zeros(1, 2, 512), ring, torch.tensor([[[0, 1, -1, -1]]], dtype=torch.int32),
+        torch.tensor([2], dtype=torch.int32), torch.full((2,), -1e9), softmax_scale=512**-0.5,
+    )
+    torch.testing.assert_close(attn_out, torch.full((1, 2, 512), 1.5), atol=1e-4, rtol=1e-4)
+
+    # Context metadata prep.
+    pos = torch.empty(4, dtype=torch.int64)
+    slot = torch.empty(4, dtype=torch.int64)
+    ring_pos = torch.empty(4, dtype=torch.int64)
+    default_ops.prepare_ctx_meta(
+        torch.tensor([3, 5]), torch.tensor([2, 1]), torch.tensor([1, 1]), torch.tensor([0, 2]),
+        None, 3, 4, 2, 4, pos, slot, ring_pos,
+    )
+    assert pos.tolist() == [3, 4, 5, 0]
+    assert slot.tolist() == [0, -1, 2, -1]
+    assert ring_pos.tolist() == [3, -1, 1, -1]
+
+    # Argmax packing + tie breaking.
+    base = torch.tensor([[1.0, 2.0, 2.0, 0.5]])
+    bias = torch.zeros_like(base)
+    packed = default_ops.fused_add_argmax_vocab_i64(base, bias, vocab_start=10, valid_local_v=4)
+    assert (0xFFFFFF - (packed.item() & 0xFFFFFF)) == 11
+
+    # Sharded Gumbel draw + normalize on DefaultOpsBackend (pure PyTorch).
+    z = torch.empty(2, 4, dtype=torch.float32)
+    mx = torch.empty(1, 2, dtype=torch.float32)
+    mass = torch.empty(1, 2, dtype=torch.float32)
+    out_p = torch.empty(1, dtype=torch.int64)
+    default_ops.sharded_gumbel_draw(
+        base, bias, torch.tensor([1.0]), torch.tensor([True]), out_p, z, mx, mass,
+        seed=7, counter=1, step=0, start=0, valid=4, shard=4, steps=2,
+    )
+    assert (0xFFFFFF - (out_p.item() & 0xFFFFFF)) == 1
+    default_ops.sharded_gumbel_draw(
+        base, bias, torch.tensor([1.0]), torch.tensor([True]), out_p, z, mx, mass,
+        seed=7, counter=2, step=1, start=0, valid=4, shard=4, steps=2,
+    )
+    default_ops.sharded_normalize(z, mx, mass, shard=4, valid=4, total_rows=2)
+    torch.testing.assert_close(z[0], torch.softmax(base[0], dim=-1))
+
+    # AV budget assignment + layout packing.
+    conf = torch.tensor([[0.9, 0.8, 0.5], [0.95, 0.2, 0.1]])
+    caps = torch.tensor([3, 3], dtype=torch.int32)
+    default_ops.assign_draft_token_budget(conf, torch.tensor([0, 1]), caps, draft_budget=3)
+    assert caps.tolist() == [2, 1]
+    dense = torch.arange(8).view(2, 4)
+    packed_ids = torch.empty(5, dtype=torch.long)
+    ver, ql, off, rows, cols, restore = default_ops.pack_layout(caps, 4, 5, dense, packed_ids)
+    assert ver.tolist() == [2, 1] and ql.tolist() == [3, 2] and off.tolist() == [0, 3, 5]
+    assert packed_ids.tolist() == [0, 1, 2, 4, 5]
+    assert restore.tolist() == [[0, 1, 2, 2], [3, 4, 4, 4]]
+
+
+def test_dspark_model_caches_ops_without_altering_module_hierarchy():
+    from lmdeploy.hf_configs.configuration_deepseek_v41 import DeepseekV41Config
+    from lmdeploy.pytorch.backends.dspark import DSparkOpsImpl
+    from lmdeploy.pytorch.model_inputs import BuildModelContext, SpecModelBuildContext, StepContextManager
+    from lmdeploy.pytorch.models.deepseek_v41.dspark import (
+        DeepseekV41DSparkModel,
+        prepare_v41_dspark_hf_config,
+    )
+    from lmdeploy.pytorch.models.patch import build_model_context
+    from lmdeploy.pytorch.spec_decode.dspark_utils import parse_dspark_config
+
+    raw_cfg = DeepseekV41Config(
+        architectures=['DeepseekV41ForCausalLM'],
+        dtype='bfloat16',
+        text_config={
+            'model_type': 'deepseek_v41_text',
+            'vocab_size': 256,
+            'hidden_size': 128,
+            'moe_intermediate_size': 64,
+            'num_hidden_layers': 4,
+            'num_attention_heads': 8,
+            'num_key_value_heads': 1,
+            'head_dim': 512,
+            'qk_rope_head_dim': 64,
+            'q_lora_rank': 64,
+            'o_lora_rank': 64,
+            'o_groups': 4,
+            'n_routed_experts': 4,
+            'n_shared_experts': 1,
+            'num_experts_per_tok': 2,
+            'sliding_window': 128,
+            'compress_ratios': [0] * 7,
+            'kv_source_layer_ids': [],
+            'index_source_layer_ids': [],
+            'hc_mult': 4,
+            'hc_sinkhorn_iters': 4,
+            'engram_layer_ids': [],
+            'num_nextn_predict_layers': 3,
+            'dspark_block_size': 5,
+            'dspark_noise_token_id': 254,
+            'dspark_target_layer_ids': [1, 2, 3],
+            'dspark_markov_rank': 32,
+            'dspark_n_routed_experts': 4,
+            'dspark_num_experts_per_tok': 2,
+        },
+    )
+    draft_hf = prepare_v41_dspark_hf_config(raw_cfg)
+    dspark_cfg = parse_dspark_config(draft_hf, num_speculative_tokens=5, target_num_layers=4)
+    for k, v in (
+        ('markov_rank', dspark_cfg.markov_rank),
+        ('markov_head_type', dspark_cfg.markov_head_type),
+        ('draft_vocab_size', dspark_cfg.draft_vocab_size),
+        ('dspark_sample_from_anchor', dspark_cfg.sample_from_anchor),
+        ('dspark_draft_query_len', dspark_cfg.draft_query_len),
+        ('dspark_num_speculative_tokens', 5),
+        ('dspark_draft_sample_method', 'greedy'),
+    ):
+        setattr(draft_hf, k, v)
+    bm_ctx = BuildModelContext(
+        enable_deterministic=False,
+        spec_model_ctx=SpecModelBuildContext(
+            target_aux_hidden_state_layers=dspark_cfg.target_layer_ids,
+            speculative_mask_token_id=dspark_cfg.mask_token_id,
+        ),
+    )
+    with build_model_context(bm_ctx):
+        model = DeepseekV41DSparkModel(draft_hf, StepContextManager(bm_ctx), dtype=torch.bfloat16, device='cpu')
+    assert isinstance(model._dspark_ops, DSparkOpsImpl)
+    assert all(isinstance(layer.attn._dspark_ops, DSparkOpsImpl) for layer in model.layers)
+    assert not any('_dspark_ops' in name for name, _ in model.named_modules())
+    assert not any('_dspark_ops' in name for name, _ in model.named_parameters())
+    assert not any('_dspark_ops' in name for name in model.state_dict())
+
+
+def test_multinomial_sampling_caches_impl_per_backend(monkeypatch):
+    from lmdeploy.pytorch.nn import multinomial_sampling as ms_mod
+
+    builds = 0
+    calls = 0
+
+    class _FakeImpl:
+
+        def forward(self, scores, seeds, offsets, indices=None):
+            nonlocal calls
+            calls += 1
+            return torch.zeros(scores.size(0), dtype=torch.long)
+
+    class _FakeBackend:
+
+        @classmethod
+        def build_op(cls, spec):
+            nonlocal builds
+            builds += 1
+            return _FakeImpl()
+
+    monkeypatch.setattr(ms_mod, 'get_backend', lambda: _FakeBackend)
+    try:
+        scores = torch.ones((2, 4))
+        seeds = torch.zeros(2, dtype=torch.long)
+        ms_mod.multinomial_sampling(scores, seeds, seeds)
+        ms_mod.multinomial_sampling(scores, seeds, seeds)
+        assert builds == 1 and calls == 2
+    finally:
+        ms_mod._MULTINOMIAL_SAMPLING_IMPL_CACHE.pop(_FakeBackend, None)

@@ -97,6 +97,9 @@ def _rejection_random_sample_kernel(
     draft_token_ids_ptr,
     draft_probs_ptr,
     target_probs_ptr,
+    row_map_ptr,
+    map_stride_b,
+    map_stride_s,
     bonus_token_ids_ptr,
     random_seeds_ptr,
     random_offsets_ptr,
@@ -133,10 +136,10 @@ def _rejection_random_sample_kernel(
                     draft_probs_ptr
                     + (req_idx * draft_stride + pos) * vocab_size
                     + draft_token_id)
-            target_prob = tl.load(
-                target_probs_ptr
-                + (req_idx * draft_stride + pos) * vocab_size
-                + draft_token_id)
+            target_idx = req_idx * draft_stride + pos
+            if row_map_ptr is not None:
+                target_idx = tl.load(row_map_ptr + req_idx * map_stride_b + pos * map_stride_s)
+            target_prob = tl.load(target_probs_ptr + target_idx * vocab_size + draft_token_id)
             uniform_prob = _rejection_uniform(seed, offset + pos, tl.full((), 0, tl.uint32), 1, tl.float64)
 
             if draft_prob > 0 and target_prob / draft_prob >= uniform_prob:
@@ -174,6 +177,9 @@ def _sample_recovered_tokens_kernel(
     draft_token_ids_ptr,
     draft_probs_ptr,
     target_probs_ptr,
+    row_map_ptr,
+    map_stride_b,
+    map_stride_s,
     random_seeds_ptr,
     random_offsets_ptr,
     is_greedy_ptr,
@@ -202,7 +208,10 @@ def _sample_recovered_tokens_kernel(
     position = tl.load(random_offsets_ptr + req_idx * offset_stride) + pos
     vocab_offset = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     vocab_mask = vocab_offset < vocab_size
-    target_prob = tl.load(target_probs_ptr + token_idx * vocab_size + vocab_offset,
+    target_idx = token_idx
+    if row_map_ptr is not None:
+        target_idx = tl.load(row_map_ptr + req_idx * map_stride_b + pos * map_stride_s)
+    target_prob = tl.load(target_probs_ptr + target_idx * vocab_size + vocab_offset,
                           mask=vocab_mask, other=0.0)
     if NO_DRAFT_PROBS:
         draft_token_id = tl.load(draft_token_ids_ptr + token_idx)
@@ -213,10 +222,18 @@ def _sample_recovered_tokens_kernel(
         prob = tl.maximum(target_prob - draft_prob, 0.0)
 
     uniform = _rejection_uniform(seed, position, vocab_offset, 2, tl.float32)
-    score = tl.where(vocab_mask, prob * (-1.0 / libdevice.log1p(-uniform)), float('-inf'))
+    # Reuse the same exponential race for both distributions. A block
+    # with no positive residual must never outrank a nonempty block.
+    inv_noise = -1.0 / libdevice.log1p(-uniform)
+    score = tl.where(vocab_mask, prob * inv_noise, float('-inf'))
     value, index = tl.max(score, axis=0, return_indices=True)
-    tl.store(partial_scores_ptr + req_idx * num_vocab_blocks + block_idx, value)
-    tl.store(partial_tokens_ptr + req_idx * num_vocab_blocks + block_idx, block_idx * BLOCK_SIZE + index)
+    partial = req_idx * 2 * num_vocab_blocks + block_idx
+    tl.store(partial_scores_ptr + partial, value)
+    tl.store(partial_tokens_ptr + partial, block_idx * BLOCK_SIZE + index)
+    fallback = tl.where(vocab_mask, target_prob * inv_noise, float('-inf'))
+    p_value, p_index = tl.max(fallback, axis=0, return_indices=True)
+    tl.store(partial_scores_ptr + partial + num_vocab_blocks, p_value)
+    tl.store(partial_tokens_ptr + partial + num_vocab_blocks, block_idx * BLOCK_SIZE + p_index)
 
 
 @triton.jit
@@ -239,10 +256,16 @@ def _store_recovered_tokens_kernel(
         if tl.load(is_greedy_ptr + req_idx):
             return
     blocks = tl.arange(0, BLOCK_SIZE)
-    scores = tl.load(partial_scores_ptr + req_idx * num_vocab_blocks + blocks,
-                     mask=blocks < num_vocab_blocks, other=float('-inf'))
-    block_idx = tl.argmax(scores, axis=0)
-    token_id = tl.load(partial_tokens_ptr + req_idx * num_vocab_blocks + block_idx)
+    base = req_idx * 2 * num_vocab_blocks
+    scores = tl.load(partial_scores_ptr + base + blocks, mask=blocks < num_vocab_blocks, other=float('-inf'))
+    best, block_idx = tl.max(scores, axis=0, return_indices=True)
+    if best <= 0:
+        # Roundoff or an inconsistent proposal can leave (p - q)+ empty.
+        # Only in this case draw from p itself instead of returning token 0.
+        fallback = tl.load(partial_scores_ptr + base + num_vocab_blocks + blocks,
+                           mask=blocks < num_vocab_blocks, other=float('-inf'))
+        block_idx = num_vocab_blocks + tl.argmax(fallback, axis=0)
+    token_id = tl.load(partial_tokens_ptr + base + block_idx)
     pos = num_spec_tokens - num_rejected
     tl.store(output_token_ids_ptr + req_idx * (num_spec_tokens + 1) + pos, token_id)
     tl.store(last_token_ids_ptr + req_idx, token_id)
@@ -290,9 +313,14 @@ def random_rejection_sample(
     random_seeds: torch.Tensor,
     random_offsets: torch.Tensor,
     is_greedy: torch.Tensor | None,
+    *,
+    target_probs_precomputed: torch.Tensor | None = None,
+    target_row_map: torch.Tensor | None = None,
 ):
     """Launch probabilistic rejection for non-greedy rows."""
     batch_size, num_spec_tokens = draft_token_ids.shape
+    if target_probs_precomputed is not None:
+        target_probs = target_probs_precomputed
     vocab_size = target_probs.shape[-1]
     _rejection_random_sample_kernel[(batch_size, )](
         output_token_ids,
@@ -301,6 +329,8 @@ def random_rejection_sample(
         draft_token_ids,
         draft_probs,
         target_probs,
+        target_row_map,
+        *(target_row_map.stride() if target_row_map is not None else (0, 0)),
         bonus_token_ids,
         random_seeds,
         random_offsets,
@@ -323,14 +353,19 @@ def sample_recovered_tokens(
     random_seeds: torch.Tensor,
     random_offsets: torch.Tensor,
     is_greedy: torch.Tensor | None,
+    *,
+    target_probs_precomputed: torch.Tensor | None = None,
+    target_row_map: torch.Tensor | None = None,
 ):
     """Fill the first rejected token after prefix verification."""
     batch_size, num_spec_tokens = draft_token_ids.shape
+    if target_probs_precomputed is not None:
+        target_probs = target_probs_precomputed
     vocab_size = target_probs.shape[-1]
     block_size = 1024
     num_vocab_blocks = triton.cdiv(vocab_size, block_size)
-    partial_scores = target_probs.new_empty((batch_size, num_vocab_blocks))
-    partial_tokens = draft_token_ids.new_empty((batch_size, num_vocab_blocks))
+    partial_scores = target_probs.new_empty((batch_size, 2, num_vocab_blocks))
+    partial_tokens = draft_token_ids.new_empty((batch_size, 2, num_vocab_blocks))
     _sample_recovered_tokens_kernel[(batch_size, num_vocab_blocks)](
         partial_scores,
         partial_tokens,
@@ -338,6 +373,8 @@ def sample_recovered_tokens(
         draft_token_ids,
         draft_probs,
         target_probs,
+        target_row_map,
+        *(target_row_map.stride() if target_row_map is not None else (0, 0)),
         random_seeds,
         random_offsets,
         is_greedy,

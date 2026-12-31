@@ -31,11 +31,14 @@ from lmdeploy.pytorch.long_context import (
 )
 from lmdeploy.pytorch.messages import MessageStatus
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta, VisionModelInputs
+from lmdeploy.pytorch.strategies.ar.engine import AREngineStrategy
+from lmdeploy.pytorch.strategies.ar_spec.engine import ARSpecEngineStrategy
 from lmdeploy.pytorch.trace import begin_prefill, discard_prefill
 from lmdeploy.trace import ENABLED as TRACE_ENABLED
 from lmdeploy.utils import get_logger
 
 from .cache_inputs import CacheCheckpointInputs, StateCacheCopyPlan
+from .logits_process import SamplingInputs
 
 if TYPE_CHECKING:
     from lmdeploy.pytorch.adapter.adapter import AdapterManager
@@ -784,10 +787,15 @@ class _ForwardInputsTask:
         maker = self.maker
         result = self.result
         has_model_work = result.inputs is not None or result.delta is not None
-        if has_model_work:
-            sampling_inputs = maker.sampling_strategy.make_sampling_inputs(result.running)
-        else:
+        if result.inputs is not None or not has_model_work:
+            maker._invalidate_decode_cache()
+        if not has_model_work:
             sampling_inputs = None
+        elif result.inputs is None and getattr(result.delta, 'is_identity', False):
+            sampling_inputs = maker._make_decode_sampling_inputs(result.running)
+        else:
+            maker._last_sampling_sig = None
+            sampling_inputs = maker.sampling_strategy.make_sampling_inputs(result.running)
         if result.inputs is not None:
             stopping_criteria = maker.model_agent_strategy.make_stopping_criteria(result.running)
         else:
@@ -888,6 +896,40 @@ class InputsMakerAsync:
         self._short_prefill_turns_per_long_chunk = max(1, _envs.opt_ttft_short_turns)
         self._init_runtime_state()
 
+    # Monotonic per maker, including across sleep and failed submissions.
+    _block_table_version = 0
+    _sampling_epoch = 0
+    _last_decode_block_sig = None
+    _last_sampling_sig = None
+
+    def _invalidate_decode_cache(self):
+        self._last_sampling_sig = self._last_decode_block_sig = None
+
+    def _make_decode_sampling_inputs(self, running: 'SeqList') -> SamplingInputs:
+        # Request policies are immutable during a decode run. Only counters
+        # and history advance, both owned by the worker's sampling delta.
+        strategy = self.sampling_strategy
+        eligible = (not getattr(strategy, 'session_to_cleanup', None)
+                    and all(seq.num_new_tokens >= seq.sampling_param.min_new_tokens
+                            and not seq.sampling_param.logits_processors and seq.sampling_param.response_format is None
+                            and seq.sampling_param.repetition_penalty == 1.0
+                            and seq.sampling_param.repetition_ngram_size == 0 for seq in running))
+        sig = tuple(seq.seq_id for seq in running) if eligible else None
+        if sig is not None and sig == self._last_sampling_sig:
+            return SamplingInputs(reuse_static=True, batch_size=len(running), static_cache_epoch=self._sampling_epoch)
+
+        self._last_sampling_sig = None
+        sampling = strategy.make_sampling_inputs(running)
+        if (eligible and isinstance(sampling, SamplingInputs) and sampling.generated_ids_cpu is None
+                and sampling.generated_ids is None and sampling.repetition_penalty is None
+                and not sampling.max_repetition_ngram_size and not any(sampling.logits_processors or ())
+                and not sampling.session_to_cleanup
+                and not any(f is not None for f in sampling.response_formats or ())):
+            self._sampling_epoch += 1
+            sampling.static_cache_epoch = self._sampling_epoch
+            self._last_sampling_sig = sig
+        return sampling
+
     def _init_runtime_state(self):
         """Initialize request-local scheduling state."""
         self._decode_count = 0
@@ -895,6 +937,7 @@ class InputsMakerAsync:
         self._next_dp_round = None
         self._deferred_prefill_rounds = 0
         self._last_forward_kind = None
+        self._invalidate_decode_cache()
         self._last_compact_decode_banks = None
         self._short_prefill_turns_since_long_chunk = 0
         self.next_is_prefill = True
@@ -911,6 +954,7 @@ class InputsMakerAsync:
         self._next_dp_round = None
         self._deferred_prefill_rounds = 0
         self._last_forward_kind = None
+        self._invalidate_decode_cache()
         self._last_compact_decode_banks = None
         self._short_prefill_turns_since_long_chunk = 0
         self.next_is_prefill = True
@@ -1287,7 +1331,8 @@ class InputsMakerAsync:
                     checkpoint_offsets=offsets)
             if prefill is not None and prefill.cu_seqlens.numel() != len(banks) + 1:
                 raise ValueError('Compact prefill lengths must match admitted request count.')
-        elif delta.block_offsets.shape[0] != len(banks) or delta.ssm_state_ids is not None:
+        elif ((delta.block_offsets.size(0) if delta.block_offsets is not None else delta.batch_size) != len(banks)
+              or delta.ssm_state_ids is not None):
             raise ValueError('Compact decode delta must match admitted request count and be unbound.')
         if inputs is None and steps is not None:
             if self.spec_decoding or delta.max_q_seqlen != 1 or owner.capacity.max_update_tokens != 1:
@@ -1735,6 +1780,63 @@ class InputsMakerAsync:
             or (getattr(seq, 'num_token_ids', 0) > max_q and seq.num_valid_ids % align + max_q >= align)
             for seq in seqs))
 
+    def _decode_block_table(self, valid_seqs: 'SeqList', identity: bool):
+        """Return the changed table and any proven append from the previous
+        dispatch."""
+        sig = None
+        if identity:
+            sig = tuple((seq.seq_id, blocks._uid, blocks.version, len(blocks))
+                        for seq in valid_seqs if (blocks := getattr(seq, 'logical_blocks', None)) is not None)
+            if len(sig) != len(valid_seqs):
+                sig = None
+        prev = self._last_decode_block_sig if getattr(self, '_last_forward_kind', None) == 'decode' else None
+        if sig is not None and sig == prev:
+            return None, 0, 0
+
+        parent_version = copy_start = 0
+        if sig is not None and prev is not None and len(prev) == len(sig):
+            # A shorter row can grow into existing padding without changing
+            # the table width. Find the earliest changed kernel column.
+            starts = []
+            for seq, old, new in zip(valid_seqs, prev, sig):
+                if old[:2] != new[:2] or seq.logical_blocks.last_remap_version > old[2] or new[3] < old[3]:
+                    break
+                if new[3] > old[3]:
+                    starts.append(old[3])
+            else:
+                if starts:
+                    parent_version = self._block_table_version
+                    copy_start = min(starts) * self.kernel_blocks_per_kv
+        tables = self.scheduler.get_block_tables(valid_seqs)
+        block_offsets = self._map_to_kernel_block_offsets(_tensorlize_block_offsets(tables, self.torch_int_dtype))
+        self._block_table_version += 1
+        self._last_decode_block_sig = sig
+        return block_offsets, parent_version, copy_start
+
+    @staticmethod
+    def _history_bounds(seqs, max_step_tokens: int) -> tuple[int, int]:
+        """Bound worker histories using survivors only, never a device
+        length."""
+        generated = total = 0
+        penalty = ngram = False
+        for seq in seqs:
+            valid = getattr(seq, 'num_valid_ids', None)
+            if valid is None:
+                valid = seq.num_all_ids
+            generated = max(generated, getattr(seq, 'num_new_tokens', valid))
+            total = max(total, valid)
+            policy = getattr(seq, 'sampling_param', None)
+            penalty |= getattr(policy, 'repetition_penalty', 1.) not in (None, 1.)
+            ngram |= bool(getattr(policy, 'repetition_ngram_size', 0))
+        # Repetition penalty needs every generated token. Only n-gram has
+        # a sliding window. Custom processors consume the full prompt too.
+        if ngram and not penalty and _envs.repetition_window_size > 0:
+            generated = min(generated, _envs.repetition_window_size)
+        # The host may still be consuming the previous output when it
+        # dispatches this step. Reserve both full verification widths.
+        slack = 2 * max_step_tokens
+        return int(generated + slack), int(total + slack)
+
     @torch.inference_mode()
     @record_function('create_model_inputs_delta')
     def create_model_inputs_delta(self):
@@ -1749,21 +1851,23 @@ class InputsMakerAsync:
                                                      num_required_tokens=num_required_tokens,
                                                      prealloc_size=prealloc_size)
 
-        valid_mask = np.array(valid_mask)
-        indices_cpu = np.arange(0, batch_size)[valid_mask]
-        valid_seqs: list[SchedulerSequence] = [self.running_seqs[i] for i in indices_cpu]
-        invalid_seqs: list[SchedulerSequence] = [self.running_seqs[i] for i in range(batch_size) if not valid_mask[i]]
-        if len(valid_seqs) == 0:
-            return None, valid_seqs, invalid_seqs
+        identity = isinstance(self.engine_strategy, (AREngineStrategy, ARSpecEngineStrategy)) and all(valid_mask)
+        if identity:
+            indices_cpu = None
+            valid_seqs, invalid_seqs = list(self.running_seqs), []
+        else:
+            self._invalidate_decode_cache()
+            indices_cpu = np.flatnonzero(valid_mask)
+            valid_seqs = [self.running_seqs[i] for i in indices_cpu]
+            invalid_seqs = [seq for seq, valid in zip(self.running_seqs, valid_mask) if not valid]
+            if not valid_seqs:
+                return None, valid_seqs, invalid_seqs
 
-        # block offsets
-        block_offsets = self.scheduler.get_block_tables(valid_seqs)
-        block_offsets = _tensorlize_block_offsets(block_offsets, dtype=self.torch_int_dtype)
-        block_offsets = self._map_to_kernel_block_offsets(block_offsets)
-
-        # sliding window
+        block_offsets, parent_version, copy_start = self._decode_block_table(valid_seqs, identity)
         if self.config.window_size > 0:
             num_ignored_history = torch.tensor([msg.num_ignored_history for msg in valid_seqs])
+        elif identity:
+            num_ignored_history = None
         else:
             num_ignored_history = torch.zeros(len(valid_seqs), dtype=torch.long)
 
@@ -1777,7 +1881,10 @@ class InputsMakerAsync:
         sum_kv_seqlen = sum(kv_seqlens)
         max_kv_seqlen = max(kv_seqlens)
 
+        max_generated_len, max_all_len = self._history_bounds(valid_seqs, max_q_seqlen)
         output = ModelInputsDelta(
+            max_generated_len=max_generated_len,
+            max_all_len=max_all_len,
             indices=None,
             block_offsets=block_offsets,
             indice_cpu=indices_cpu,
@@ -1786,6 +1893,11 @@ class InputsMakerAsync:
             sum_kv_seqlen=sum_kv_seqlen,
             num_ignored_history=num_ignored_history,
             may_cross_swa_boundary=self._may_cross_swa_boundary(valid_seqs, max_q_seqlen),
+            is_identity=identity,
+            batch_size=len(valid_seqs),
+            block_table_version=self._block_table_version,
+            block_table_parent_version=parent_version,
+            block_copy_col_start=copy_start,
         )
         return output, valid_seqs, invalid_seqs
 
@@ -1818,7 +1930,10 @@ class InputsMakerAsync:
             sum_kv_seqlen = sum(kv_seqlens)
             max_kv_seqlen = max(kv_seqlens)
 
+        max_generated_len, max_all_len = self._history_bounds(valid_seqs, max_q_seqlen)
         output = ModelInputsDelta(
+            max_generated_len=max_generated_len,
+            max_all_len=max_all_len,
             indices=None,
             block_offsets=None,
             indice_cpu=indices_cpu,
@@ -1827,6 +1942,7 @@ class InputsMakerAsync:
             sum_kv_seqlen=sum_kv_seqlen,
             num_ignored_history=None,
             may_cross_swa_boundary=self._may_cross_swa_boundary(valid_seqs, max_q_seqlen),
+            batch_size=len(valid_seqs),
         )
 
         return output, valid_seqs, invalid_seqs
@@ -1860,6 +1976,7 @@ class InputsMakerAsync:
         to_evict_seqs = self.to_evict_seqs
         if len(to_evict_seqs) == 0:
             return
+        self._invalidate_decode_cache()
         # A prefill fallback can already have readmitted a rejected decode or
         # moved it to media/remote I/O in this same prefetch turn. Its new owner
         # must not be evicted by the old decode rejection list.
@@ -1983,6 +2100,15 @@ class InputsMakerAsync:
         return not self.scheduler.has_ready() and not self.protect_decode_turn()
 
     async def _send_next_inputs_impl(self, enable_empty: bool = False):
+        try:
+            return await self._dispatch_inputs(enable_empty)
+        except BaseException:
+            # Neither local preparation failures nor failed/cancelled RPCs
+            # establish a worker-side predecessor for either cache.
+            self._invalidate_decode_cache()
+            raise
+
+    async def _dispatch_inputs(self, enable_empty: bool):
         self.scheduler.resume_completed_migrations()
         prefill = self.do_prefill()
         forward_inputs = self._make_forward_inputs(prefill, enable_empty)

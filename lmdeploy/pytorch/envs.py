@@ -335,6 +335,7 @@ with set_envs():
     # DeepSeek-V4.1 GEMV / LM-head / Engram / Prefix-cache / CUDA-graph controls.
     v41_fp8_b32_gemv = env_to_bool('LMDEPLOY_V41_FP8_B32_GEMV', True)
     v41_engram_frozen = env_to_bool('LMDEPLOY_V41_ENGRAM_FROZEN', True)
+    v41_mtp_frozen = env_to_bool('LMDEPLOY_V41_MTP_FROZEN', True)
     v41_prefix_cache_state_budget = max(0, env_to_int('LMDEPLOY_V41_PREFIX_CACHE_STATE_BUDGET', 1024))
     v41_prefill_save_last_only = env_to_bool('LMDEPLOY_V41_PREFILL_SAVE_LAST_ONLY', True)
     v41_prefill_save_alignment = max(0, env_to_int('LMDEPLOY_V41_PREFILL_SAVE_ALIGNMENT', 128))
@@ -345,6 +346,11 @@ with set_envs():
     engram_chunk_mb = env_to_int('LMDEPLOY_ENGRAM_CHUNK_MB', None)
     engram_reload_on_wakeup = env_to_bool('LMDEPLOY_ENGRAM_RELOAD_ON_WAKEUP', True)
     engram_load_on_empty_init = env_to_bool('LMDEPLOY_ENGRAM_LOAD_ON_EMPTY_INIT', True)
+
+
+def is_v41_mtp_frozen() -> bool:
+    """Resolve the actor's MTP policy at the weight lifecycle boundary."""
+    return env_to_bool('LMDEPLOY_V41_MTP_FROZEN', v41_mtp_frozen)
 
 
 def get_all_envs():

@@ -46,6 +46,7 @@ def _model():
     model.enable_return_routed_experts = model._any_rank_return_routed_experts = False
     model.enable_deterministic = False
     model._loaded_external_keys = set()
+    model._online_engram_invalidated_layers = set()
     model._are_weights_materialized = lambda: True
     return model
 
@@ -241,6 +242,8 @@ def _agent():
     agent, *_ = _Wakeup._make_level2_agent((256, 128))
     agent.all_context = nullcontext
     agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+    agent.backend_config = SimpleNamespace(eager_mode=False)
+    agent.state = SimpleNamespace(is_sleeping=True)
     agent.kv_connector = None
     agent.dist_config = SimpleNamespace(dp=1, world_size=1)
     agent.dist_ctx = SimpleNamespace(rank=0, tp_group=SimpleNamespace(rank=0))
@@ -751,7 +754,7 @@ def test_sleep_one_publishes_only_after_collective_repack(monkeypatch, failure, 
         events.append('vote')
         votes[:] = [local, local]
         if failure == 'peer':
-            votes[1] = (True, True, 'peer repack failed')
+            votes[1] = (local[0], 'peer repack failed')
 
     agent.dist_config.world_size = 2
     agent.dist_ctx.cpu_group = object()
@@ -877,21 +880,25 @@ def test_failed_offloaded_weight_restore_keeps_kv_wakeup_blocked(monkeypatch):
     assert agent._pending_offloaded_restore
 
     engine = Engine.__new__(Engine)
-    engine.executor = SimpleNamespace(wakeup=agent.wakeup, model_agent=agent)
+    engine.executor = SimpleNamespace(
+        wakeup=agent.wakeup,
+        model_agent=agent,
+        get_weight_update_state=agent.get_weight_update_state,
+    )
     engine._sleeping_tags = {'weights', 'kv_cache'}
-    engine._weight_update_state = 'ready'
-    engine._weight_update_owner = None
-    engine._weight_update_blocked = None
+    engine._live_update_blocked = None
     engine._engine_loop = None
     engine.scheduler = None
     engine._refresh_hot_swa_capacity = Mock()
     engine._unblock_new_inputs = Mock()
     engine.req_manager = SimpleNamespace(unblock_request_types=Mock())
 
+    engine.complete_weights_update()
+    assert engine._sleeping_tags == {'kv_cache'}
     with pytest.raises(RuntimeError, match='restore failed'):
-        engine._wakeup(['weights'])
+        engine._wakeup(['kv_cache'])
     assert agent.has_dirty_weight_update()
-    assert engine._weight_update_state == 'dirty'
+    assert engine._sleeping_tags == {'kv_cache'}
 
     with pytest.raises(RuntimeError, match=r'dirty weight update|committed target/draft weight update'):
         engine._wakeup(['kv_cache'])

@@ -1270,6 +1270,7 @@ class TestDeepseekV41TinyForward:
                 'layers.1.engram.embed.scale',
             })
             fake_model._loaded_external_keys = set()
+            fake_model._online_engram_invalidated_layers = set()
             fake_model.layers = [
                 SimpleNamespace(layer_id=0, engram=None),
                 SimpleNamespace(layer_id=1, engram=_FakeEngram()),
@@ -3285,7 +3286,8 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         if old_comp_hi is not None:
             assert not torch.equal(model.layers[1].attn.compressor._wkv_hi, old_comp_hi)
 
-        # on_sleep(1) preserves _load_buffers and forwards to engram; on_sleep(2) clears _load_buffers.
+        # on_sleep(1) drops transient pre-write _load_buffers without invalidating materialized weights,
+        # and forwards sleep/wakeup lifecycle events to engram.
         engram_events: list = []
 
         class _FakeEngram:
@@ -3301,6 +3303,7 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         assert 'layers.0.attn.wo_a.weight' in model._load_buffers
         model.on_sleep(1)
         assert not model._load_buffers
+        assert model._weights_materialized and model._has_completed_initial_load
         model.on_wakeup()
         model.on_sleep(2)
         assert not model._load_buffers
@@ -3951,7 +3954,8 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         with build_model_context(bm_ctx):
             model = DeepseekV41ForCausalLM(cfg, StepContextManager(bm_ctx), dtype=torch.bfloat16, device='cpu')
         model.set_external_weights_context({'model_path': str(ckpt_dir), 'runai_uri': None, 'runai_config': None})
-        tensors = dict(_make_v41_checkpoint_tensors(model))
+        from tests.pytorch.v41_checkpoint import checkpoint_tensors
+        tensors = dict(checkpoint_tensors(model))
         dummy = tensors['embed.weight']
         expected = sorted(model.expected_checkpoint_weight_names(include_external=False))
         _val_for = tensors.__getitem__
@@ -4081,8 +4085,10 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
 
         # N05: every dense projection synthesizes its own scale. A second
         # write in the same transaction must not replace that scale implicitly.
-        dense = dict(_make_v41_checkpoint_tensors(model, dense=True))
-        native = dict(_make_v41_checkpoint_tensors(model))
+        from tests.pytorch.v41_checkpoint import checkpoint_tensors
+
+        dense = dict(checkpoint_tensors(model, dense=True))
+        native = dict(checkpoint_tensors(model))
         key = 'layers.0.attn.wq_b.weight'
         scale = 'layers.0.attn.wq_b.scale'
         model.begin_weight_update()
@@ -4868,6 +4874,8 @@ class TestDeepseekV41TurboHotfixes:
         cfg = _make_engram_v41_config(hidden_size=256, hc_sinkhorn_iters=5, engram_layer_ids=[1])
 
         monkeypatch.setenv('LMDEPLOY_V41_SWA_RECOVERY_POLICY', 'exact')
+        if not HAS_CUDA:
+            monkeypatch.setattr('lmdeploy.pytorch.config.is_bf16_supported', lambda device: True)
         # P0-1 env overrides for prefill_save_last_only=0 and prefill_save_alignment=1024.
         monkeypatch.setenv('LMDEPLOY_V41_PREFILL_SAVE_LAST_ONLY', '0')
         monkeypatch.setenv('LMDEPLOY_V41_PREFILL_SAVE_ALIGNMENT', '1024')
@@ -5000,8 +5008,8 @@ class TestDeepseekV41TurboHotfixes:
         # P0-3 / Wave-3: default envs for replay (ON), replay CG (ON, guarded for NCCL TP>1), warmup_max_len=262144.
         assert envs.v41_decoder_replay is True or 'LMDEPLOY_V41_DECODER_REPLAY' in os.environ
         assert envs.v41_decoder_replay_cudagraph is True or 'LMDEPLOY_V41_DECODER_REPLAY_CUDAGRAPH' in os.environ
-        assert v41_model_mod._V41_REPLAY_TAIL_GRAPH_MAX_ENTRIES == 32
-        assert v41_model_mod._V41_REPLAY_TAIL_GRAPH_MAX_KV_SEQLEN == 65536
+        assert v41_model_mod._V41_REPLAY_TAIL_GRAPH_MAX_ENTRIES == 48
+        assert v41_model_mod._V41_REPLAY_TAIL_GRAPH_MAX_KV_SEQLEN == 262144
         assert envs.v41_cudagraph_warmup_max_len == 262144 or 'LMDEPLOY_V41_CUDAGRAPH_WARMUP_MAX_LEN' in os.environ
         for kname in (
             '_update_engram_history_kernel',
@@ -5018,6 +5026,7 @@ class TestDeepseekV41TurboHotfixes:
         with build_model_context(bm_ctx):
             model = DeepseekV41ForCausalLM(cfg, StepContextManager(bm_ctx), dtype=torch.bfloat16, device='cpu')
         assert model.get_extra_prefill_warmup_shapes(SimpleNamespace(max_prefill_token_num=8192)) == (
+            (1, 8192),
             (1, 1536),
             (1, 32),
             (1, 24),
@@ -6038,7 +6047,9 @@ def test_replay_bucket_preserves_live_lengths_and_branch_boundaries():
     shared = V41SharedStepState(main_kv=torch.empty(1), index_k=torch.empty(1))
     for length, expected in ((512, 512), (513, 2048), (4096, 4096), (4100, 8704), (8182, 8704), (8192, 8704),
                              (8196, 8704), (8704, 8704), (8705, 16384), (16384, 16384), (16385, 32767),
-                             (32768, 33280), (33280, 33280), (33281, 65536)):
+                             (32768, 33280), (33280, 33280), (33281, 65536), (65536, 65536),
+                             (65537, 131072), (91008, 131072), (131072, 131072), (131073, 262144),
+                             (200000, 262144), (262144, 262144)):
         pages = (length + 63) // 64
         kv = torch.tensor([length])
         q = torch.tensor([128])
@@ -6122,8 +6133,9 @@ def test_replay_bucket_graph_reuse_eager_parity(monkeypatch):
         model(**inputs)
     graphs = dict(model._replay_tail_graphs)
     expected_buckets = {(q, k) for q in (128, 192, 1)
-                        for k in (2048, 4096, 8704, 16384, 32767, 33280, 65536) if q != 1 or k >= 8704}
-    assert len(graphs) == 19
+                        for k in (2048, 4096, 8704, 16384, 32767, 33280, 65536, 131072, 262144)
+                        if q != 1 or k >= 8704}
+    assert len(graphs) == 25
     assert {(k[2].q, k[2].kv) for k in graphs} == expected_buckets
 
     def reset():
@@ -6716,7 +6728,8 @@ def test_online_update_fences_forward_and_graph_fill(monkeypatch):
     dev = 'cuda' if torch.cuda.is_available() else 'cpu'
     model = _gate2_cpu_model(device=dev)
     if dev == 'cpu':
-        monkeypatch.setattr(model, 'norm', torch.nn.Identity())
+        # The deployment RMSNorm backend dispatches directly to a CUDA kernel.
+        model.norm = torch.nn.RMSNorm(model.args.dim, dtype=torch.bfloat16)
     calls = []
     hidden = torch.zeros(1, 1, model.args.dim, dtype=torch.bfloat16, device=dev)
     with model.ctx_mgr.context(SimpleNamespace(global_is_decoding=lambda: True)):

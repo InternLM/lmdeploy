@@ -428,7 +428,7 @@ def test_mtp_replayssm_commit_uses_rejection_count_not_stop_position(monkeypatch
     assert calls[0][-2:] == (8, 4)
 
 
-def test_mtp_replayssm_commit_precedes_stop_processing_with_output():
+def test_stop_processing_precedes_mtp_replayssm_commit_with_output():
     from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 
     events = []
@@ -468,7 +468,7 @@ def test_mtp_replayssm_commit_precedes_stop_processing_with_output():
             need_broadcast_next=False,
             extra_inputs=extra_inputs))
 
-    assert events == ['commit', 'stop']
+    assert events == ['stop', 'commit']
 
 
 def test_mtp_replayssm_commit_runs_on_no_output_follower():
@@ -2884,6 +2884,9 @@ class TestMemDecodeModelAgentLifecycle:
 def weight_update_agent(request):
     agent = BaseModelAgent.__new__(BaseModelAgent)
     agent.cache_config = SimpleNamespace(compact_state_capacity=None, kv_transfer_config=None)
+    agent.backend_config = SimpleNamespace(eager_mode=False)
+    agent.dist_config = SimpleNamespace(dp=1, world_size=1)
+    agent.state = SimpleNamespace(is_sleeping=False)
     config = SimpleNamespace(num_hidden_layers=5, num_nextn_predict_layers=2)
     # Follower ranks have the draft config but no local proposer.
     agent.spec_agent = BaseSpecModelAgent.__new__(BaseSpecModelAgent)
@@ -3473,7 +3476,6 @@ def _exercise_finalize_failure_skips_collective_graph_reset(rank, rendezvous):
             assert reset_calls == 0
 
             # 2. update_params(finished=True)
-            agent._weight_update_dirty = False
             payload = base64.b64encode(pickle.dumps([])).decode()
             req = UpdateParamsRequest(serialized_named_tensors=payload, finished=True, weight_version='v2')
             with pytest.raises(RuntimeError, match='rank 1: RuntimeError: missing weights on rank 1'):
@@ -3502,6 +3504,7 @@ def _exercise_finalize_failure_skips_collective_graph_reset(rank, rendezvous):
             patch.object(torch.cuda, 'empty_cache'),
             patch.object(agent_mod, 'process_weights_after_loading', lambda _t: None),
         ):
+            agent._load_updated_weight_bucket([('weight', torch.ones(1, 1))], 'reload')
             agent._finalize_updated_weights(weight_version='v4')
             assert reset_calls == 1
             assert transfer.kv_connector_extra_config['weight_version'] == 'v4'
@@ -3592,15 +3595,14 @@ def _exercise_non_store_finalize_error_skips_collective_graph_reset(rank, rendez
             # 1. _finalize_updated_weights without Mooncake Store versioning.
             with pytest.raises(RuntimeError, match='non-store finalize failure on rank 1'):
                 agent._finalize_updated_weights()
-            assert reset_calls == 0 and aborts == 1
+            assert reset_calls == 0 and aborts == 0  # No weight bucket was written.
 
             # 2. update_params(finished=True) without Mooncake Store versioning.
-            agent._weight_update_dirty = False
             payload = base64.b64encode(pickle.dumps([])).decode()
             req = UpdateParamsRequest(serialized_named_tensors=payload, finished=True)
             with pytest.raises(RuntimeError, match='non-store finalize failure on rank 1'):
                 agent.update_params(req)
-            assert reset_calls == 0 and aborts == 2
+            assert reset_calls == 0 and aborts == 0  # Empty final marker.
 
             # 3. update_weights_from_ipc without Mooncake Store versioning (rank 1 missing ZMQ handle).
             ipc_req = UpdateWeightsFromIPCRequest(zmq_handles={'GPU-0': 'ep0'})
@@ -3616,16 +3618,33 @@ def _exercise_non_store_finalize_error_skips_collective_graph_reset(rank, rendez
             ):
                 ok, msg = agent.update_weights_from_ipc(ipc_req)
             assert not ok and 'No checkpoint-engine ZMQ handle' in msg
-            assert reset_calls == 0 and aborts == 3
+            assert reset_calls == 0 and aborts == 1  # Only the target was touched globally.
 
-        # 4. When both ranks succeed, both enter collective graph reset cleanly without aborting.
+            # 4. If one rank cannot decode an intermediate bucket, there may be
+            # no final RPC. Both ranks must abort the role written by rank 0.
+            from lmdeploy.utils import FlattenedTensorBucket
+            bucket = FlattenedTensorBucket([('weight', torch.tensor([[3.]]))])
+            agent._update_params_ipc_tensor = bucket.get_flattened_tensor()
+            payload = base64.b64encode(pickle.dumps({'metadata': bucket.metadata})).decode()
+            req = UpdateParamsRequest(serialized_named_tensors=[payload, 'invalid'],
+                                      load_format='flattened_bucket', finished=False)
+            with pytest.raises(RuntimeError, match='Weight update failed on rank 1'):
+                agent.update_params(req)
+            assert reset_calls == 0 and aborts == 2
+
+        # 5. When both ranks succeed, both enter collective graph reset cleanly without aborting.
         with (
             patch.object(torch.cuda, 'synchronize'),
             patch.object(torch.cuda, 'empty_cache'),
             patch.object(agent_mod, 'process_weights_after_loading', lambda _t: None),
         ):
-            agent._finalize_updated_weights()
-            assert reset_calls == 1 and aborts == 3
+            with pytest.raises(RuntimeError, match='Missing target reload'):
+                empty = base64.b64encode(pickle.dumps([])).decode()
+                agent.update_params(UpdateParamsRequest(serialized_named_tensors=empty, finished=True))
+            agent._update_params_ipc_tensor = bucket.get_flattened_tensor()
+            agent.update_params(UpdateParamsRequest(serialized_named_tensors=payload, load_format='flattened_bucket',
+                                                    finished=True))
+            assert reset_calls == 1 and aborts == 2
     finally:
         dist.destroy_process_group()
 
@@ -3776,7 +3795,6 @@ def _exercise_two_group_load_failure_before_tp_finalize(rank, rendezvous):
             assert tp_finalizes == 0 and commits == 0 and aborts == 1
 
             # 3. update_weights_from_distributed(finished=True): rank 1 rejects; rank 0 must NOT enter tp_pg.
-            agent._weight_update_dirty = False
             dist_req = UpdateWeightsFromDistributedRequest(
                 names=[], shapes=[], dtypes=[], group_name='g', finished=True,
             )
@@ -3786,16 +3804,15 @@ def _exercise_two_group_load_failure_before_tp_finalize(rank, rendezvous):
             assert not ok and 'rank 1 load failed' in msg
             assert tp_finalizes == 0 and commits == 0
 
-            # 4. Success paths for all 3 methods: both ranks run tp_pg finalize and call commit_weight_update().
-            agent._weight_update_dirty = False
-            req_ok = UpdateParamsRequest(serialized_named_tensors=[good_payload, good_payload], finished=True)
-            agent.update_params(req_ok)
-            assert tp_finalizes == 1 and commits == 1
-
+            # 4. Success paths for all 3 methods: reload via IPC first to clear the dirty role, then all 3 commit.
             ipc_ok = UpdateWeightsFromIPCRequest(zmq_handles={'GPU-0': 'ep0', 'GPU-1': 'ep1'})
             with patch.object(agent_mod.importlib, 'import_module', return_value=fake_worker):
                 ok, _ = agent.update_weights_from_ipc(ipc_ok)
-            assert ok and tp_finalizes == 2 and commits == 2
+            assert ok and tp_finalizes == 1 and commits == 1
+
+            req_ok = UpdateParamsRequest(serialized_named_tensors=[good_payload, good_payload], finished=True)
+            agent.update_params(req_ok)
+            assert tp_finalizes == 2 and commits == 2
 
             ok, _ = agent.update_weights_from_distributed(dist_req)
             assert ok and tp_finalizes == 3 and commits == 3
@@ -3850,6 +3867,7 @@ def _exercise_non_store_graph_refresh_failure_skips_commit(rank, rendezvous):
         model = _Model()
         agent.patched_model = SimpleNamespace(get_model=lambda: model)
         agent.spec_agent = SimpleNamespace(get_model=lambda: None)
+        agent._target_weights_touched = True
 
         def _fail_refresh_rank1():
             if rank == 1:

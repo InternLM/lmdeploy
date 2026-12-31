@@ -99,6 +99,7 @@ class DefaultBlockManager(BaseBlockManager):
 
             gpu_allocator.free(old_blocks)
             self.allocator.update_phy_map(logical_blocks.get_real_blocks(), new_blocks)
+            logical_blocks.bump_version()
             return True, swap_map
 
         if not _can_swap():
@@ -145,6 +146,7 @@ class DefaultBlockManager(BaseBlockManager):
 
             cpu_allocator.free(old_blocks)
             self.allocator.update_phy_map(logical_blocks.get_real_blocks(), new_blocks)
+            logical_blocks.bump_version()
             return True, swap_map
 
         if not _can_swap():

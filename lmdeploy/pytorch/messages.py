@@ -231,6 +231,8 @@ class SequenceMeta:
     compact_prefill_checkpoint_stride: int = 0
     # Non-compact model-supported internal prefill checkpoint export stride (0 keeps legacy cuts).
     internal_prefill_checkpoint_stride: int = 0
+    prefix_reuse_alignment: int = 0
+    prefix_replay_tail: int = 1
     # Max unaligned tail length allowed past an internal prefill checkpoint boundary before cutting.
     internal_prefill_checkpoint_max_tail: int = 128
     store_checkpoint_interval: int = 0
@@ -1001,6 +1003,11 @@ class SchedulerSequence:
 
         block_size = self.block_size if block_size is None else block_size
         lookahead = self._seq_meta.prefix_cache_token_lookahead
+        alignment = self._seq_meta.prefix_reuse_alignment
+        if alignment:
+            from math import lcm
+            block_size = lcm(block_size, alignment)
+            step = min(step, max(0, self.num_valid_ids - max(lookahead, self._seq_meta.prefix_replay_tail)))
         spans = [(max(0, span.start - lookahead), span.end) for span in self.prefix_cache.multimodal_spans]
         spans.extend((max(0, emb.start - lookahead), emb.end) for emb in self.history_embeddings.embeddings)
         if len(spans) == 0:

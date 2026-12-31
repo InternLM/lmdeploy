@@ -297,7 +297,9 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
             if window is not None:
                 ring_storage_capacity = window.size(-2)  # [L, S, R, 584] or [S, R, 584]
             else:
-                ring_storage_capacity = V41_SWA_RING_CAPACITY if window_size == V41_WINDOW_SIZE else window_size
+                default = V41_SWA_RING_CAPACITY if window_size == V41_WINDOW_SIZE else window_size
+                ring_storage_capacity = getattr(getattr(step_ctx, 'model_config', None),
+                                                'v4_ring_storage_capacity', None) or default
         ring_cap = int(ring_storage_capacity)
         if window_size > 0 and ring_cap < window_size:
             raise ValueError(f'ring_storage_capacity ({ring_cap}) must be >= window_size ({window_size}).')
@@ -346,17 +348,23 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
         if is_decoding:
             max_kv_seqlen = block_offsets.size(1) * block_size
             sum_kv_seqlen = step_ctx.sum_kv_seqlen
-            raw_max_q = getattr(step_ctx, 'max_q_seqlen', None)
-            if q_seqlens_was_none and raw_max_q is None:
-                max_q_seqlen = 1
-            elif raw_max_q is not None:
-                max_q_seqlen = int(raw_max_q)
-            elif sum_q_seqlen is not None and int(sum_q_seqlen) == bsz and cu_q_seqlens is None:
-                max_q_seqlen = 1
-            else:
-                max_q_seqlen = int(q_seqlens.max().item()) if bsz > 0 else 0
-
-            is_single = (max_q_seqlen <= 1) and not bidirectional
+            input_ids = getattr(step_ctx, 'input_ids', None)
+            if sum_q_seqlen is None and input_ids is not None:
+                sum_q_seqlen = input_ids.numel()
+            raw_max_q = getattr(step_ctx, 'max_q_seqlen', None) or getattr(attn_metadata, 'max_q_seqlen', None)
+            if raw_max_q is None:
+                if q_seqlens_was_none or sum_q_seqlen == bsz:
+                    raw_max_q = 1
+                elif bsz == 1 and sum_q_seqlen is not None:
+                    raw_max_q = sum_q_seqlen
+                else:
+                    raise ValueError('Packed decode requires a host max_q_seqlen bound.')
+            max_q_seqlen = int(raw_max_q)
+            if sum_q_seqlen is None:
+                if max_q_seqlen > 1 and bsz:
+                    raise ValueError('Multi-token decode requires input_ids or the packed token count.')
+                sum_q_seqlen = bsz
+            sum_q_seqlen = int(sum_q_seqlen)
             if slot is not None:
                 # A prefetched verify may include already stopped rows. Keep
                 # the table readable while suppressing all owner writes.
@@ -366,28 +374,11 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
                 else:
                     write_floor = write_floor.masked_fill(slot < 0, torch.iinfo(write_floor.dtype).max)
             if cu_q_seqlens is None:
-                if is_single and q_seqlens_was_none:
-                    cu_q_seqlens = torch.arange(bsz + 1, dtype=torch.int32, device=device)
-                elif is_single and sum_q_seqlen in (None, bsz):
+                if max_q_seqlen == 1 and sum_q_seqlen == bsz:
                     cu_q_seqlens = torch.arange(bsz + 1, dtype=torch.int32, device=device)
                 else:
                     cu_q_seqlens = torch.zeros(bsz + 1, dtype=torch.int32, device=device)
-                    if bsz > 0:
-                        torch.cumsum(q_seqlens.to(torch.int32), dim=0, out=cu_q_seqlens[1:])
-
-            if sum_q_seqlen is None:
-                if is_single:
-                    sum_q_seqlen = bsz
-                else:
-                    input_ids = getattr(step_ctx, 'input_ids', None)
-                    if input_ids is not None:
-                        sum_q_seqlen = int(input_ids.numel())
-                    elif bsz > 0:
-                        sum_q_seqlen = int(cu_q_seqlens[-1].item())
-                    else:
-                        sum_q_seqlen = 0
-            else:
-                sum_q_seqlen = int(sum_q_seqlen)
+                    torch.cumsum(q_seqlens, dim=0, out=cu_q_seqlens[1:])
         else:
             if cu_q_seqlens is None:
                 cu_q_seqlens = torch.zeros(bsz + 1, dtype=torch.int32, device=device)
@@ -401,8 +392,7 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
                 elif int(cu_q_seqlens[-1]) != explicit_total_tokens:
                     raise ValueError(
                         f'Inconsistent total_tokens={explicit_total_tokens} != '
-                        f'cu_q_seqlens[-1]={int(cu_q_seqlens[-1])}'
-                    )
+                        f'cu_q_seqlens[-1]={int(cu_q_seqlens[-1])}')
             max_kv_seqlen = step_ctx.max_kv_seqlen
             if max_kv_seqlen is None:
                 max_kv_seqlen = int(kv_seqlens.max().item()) if bsz > 0 else 0

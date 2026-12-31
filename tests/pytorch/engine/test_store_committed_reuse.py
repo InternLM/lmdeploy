@@ -115,6 +115,17 @@ async def _post_bucket(agent, request):
     frontend.complete_weights_update.assert_not_called()
 
 
+async def _drain_failed_baseline(agent, request):
+    from tests.pytorch.engine.test_engine_sleep import _build_sleeping_test_engine
+
+    engine, _ = _build_sleeping_test_engine(asyncio.get_running_loop())
+    engine.executor.get_weight_update_state = Mock(side_effect=RuntimeError('baseline unavailable'))
+    engine.executor.update_weights_from_distributed = agent.update_weights_from_distributed
+    ok, reason = await engine.update_weights_from_distributed(request)
+    assert not ok and 'baseline unavailable' in reason
+    assert not engine.events and agent.get_weight_update_state() == (False, 0, None)
+
+
 def _exercise_live_receiver(rank, rendezvous):
     """Use a real CPU broadcast with the same sender/receiver ordering as
     NCCL."""
@@ -135,6 +146,16 @@ def _exercise_live_receiver(rank, rendezvous):
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(torch.cuda, 'current_device', lambda: 'cpu')
             patch.setattr(torch.cuda, 'synchronize', lambda: None)
+            # A failed baseline RPC must not strand the sender or shift the
+            # next bucket's collective sequence. Reuse this group afterwards.
+            if rank == 0:
+                dist.broadcast(torch.full((2, 2), 11.), src=0)
+            else:
+                req = UpdateWeightsFromDistributedRequest(names=['weight'], dtypes=['float32'], shapes=[[2, 2]],
+                                                          group_name='g', finished=True, weight_version='ignored')
+                asyncio.run(_drain_failed_baseline(a, req))
+                assert (model.weight == 1.).all() and a.can_reuse_weight_version('committed-v1')
+            dist.barrier()
             if rank == 0:
                 dist.broadcast(torch.full((2, 2), 9.), src=0)
             else:
@@ -143,6 +164,7 @@ def _exercise_live_receiver(rank, rendezvous):
                                                           group_name='g', finished=True, weight_version='')
                 asyncio.run(_post_bucket(a, req))
                 assert (model.weight == 1.).all() and a.can_reuse_weight_version('committed-v1')
+                assert a.get_weight_update_state() == (False, 0, None)
             dist.barrier()
             for fmt, active, finished in [(None, True, True), ('flattened_bucket', True, True),
                                           (None, False, False), (None, False, True)]:
@@ -161,6 +183,9 @@ def _exercise_live_receiver(rank, rendezvous):
                     assert (model.weight == (1. if active else 7.)).all()
                     assert a.can_reuse_weight_version('committed-v1') == active
                     assert a.can_reuse_weight_version('v2') == (not active and finished)
+                    owner = ('distributed', 'g') if not active and not finished else None
+                    assert a.get_weight_update_state() == (not active and not finished, int(not active and finished),
+                                                           owner)
                     if not active and not finished:
                         with pytest.raises(RuntimeError, match='successful Store weight commit'):
                             asyncio.run(a.sleep(1, 'committed-v1'))

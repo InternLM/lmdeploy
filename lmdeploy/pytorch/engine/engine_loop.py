@@ -385,7 +385,7 @@ class EngineLoop:
         def __get_logprobs(logprobs, stop_positions, batch_size: int):
             """Get valid logprobs."""
             if logprobs is None:
-                return [None for _ in range(batch_size)]
+                return None
             num_decode_tokens = logprobs.indices.shape[0] // batch_size
             results = [[] for _ in range(batch_size)]
             range_tensor = torch.arange(num_decode_tokens, device=logprobs.indices.device)
@@ -439,7 +439,7 @@ class EngineLoop:
 
         all_logprobs = __get_logprobs(logprobs, batched_outputs.stop_pos, len(running))
 
-        seq_length = [seq.num_token_ids for seq in running]
+        seq_length = [seq.num_token_ids for seq in running] if logits is not None else None
         is_run = [seq.status == MessageStatus.RUNNING for seq in running]
         hot = getattr(getattr(self, 'scheduler', None), 'hot_swa', None)
         hot_cap = getattr(getattr(hot, 'index', None), 'capacity', 0)
@@ -465,6 +465,12 @@ class EngineLoop:
                 if prev // alignment < end // alignment:
                     seq.prefix_cache.swa_replica_step = end // alignment * alignment
                     hot.finish(seq)
+
+        # Count the already-transferred verification rows once for the whole batch.
+        accepted = None
+        if self.config.num_speculative_tokens is not None and model_inputs is None and self.config.enable_metrics:
+            tokens = batched_outputs.next_token_ids.numpy().reshape(len(running), -1)
+            accepted = np.count_nonzero(tokens >= 0, axis=1) - 1
 
         # Generate output and freeze newly accepted owner blocks before a
         # response can release its session, including when local APC is off.
@@ -502,13 +508,10 @@ class EngineLoop:
 
             # get spec stats info
             spec_info = None
-            if self.config.num_speculative_tokens is not None and model_inputs is None and self.config.enable_metrics:
-                tokens = batched_outputs.next_token_ids[idx]
+            num_draft_tokens = self.config.num_speculative_tokens
+            if accepted is not None:
+                spec_info = dict(num_draft_tokens=num_draft_tokens, num_accepted_tokens=max(0, int(accepted[idx])))
                 verified_lengths = getattr(batched_outputs, 'verified_lengths', None)
-                # AV trims verification after the full proposal has been drawn.
-                proposed = self.config.num_speculative_tokens
-                accepted = max(0, (tokens > -1).sum().item() - 1)
-                spec_info = dict(num_draft_tokens=proposed, num_accepted_tokens=accepted)
                 if verified_lengths is not None:
                     spec_info['num_verified_tokens'] = int(verified_lengths[idx])
             # Preserve the first native timestamp even if API reads coalesce outputs.

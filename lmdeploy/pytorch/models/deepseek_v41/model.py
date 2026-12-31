@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from __future__ import annotations
 
+import math
 import os
 import re
 from collections.abc import Iterable, Mapping
@@ -19,6 +20,7 @@ from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.attention import V41AttentionBuildSpec, V41AttentionMetadata
 from lmdeploy.pytorch.backends.blockedf8_modules import V41GroupedWoABuildSpec
 from lmdeploy.pytorch.backends.compressor import V41CompressorBuildSpec
+from lmdeploy.pytorch.backends.dspark import DSparkOpsBuildSpec, default_dspark_ops
 from lmdeploy.pytorch.backends.hc_prepost import HCPrePostBuildSpec, HCPrePostImpl
 from lmdeploy.pytorch.backends.indexer import V41IndexerBuildSpec
 from lmdeploy.pytorch.backends.moe_router import RouterNoauxTCBuildSpec
@@ -54,9 +56,10 @@ from lmdeploy.pytorch.model_inputs import DPMeta, StepContext, StepContextManage
 from lmdeploy.pytorch.models.deepseek_v4 import DeepseekV4BMM, V4Caches, _load_vector_shard
 from lmdeploy.pytorch.models.patch import get_build_model_context
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta, CudaGraphMixin
-from lmdeploy.pytorch.models.utils.model import DeployModelMixinV1, build_embedding
+from lmdeploy.pytorch.models.utils.model import DeployModelMixinV1
 from lmdeploy.pytorch.multimodal.data_type import MultiModalData
 from lmdeploy.pytorch.nn import ApplyRotaryEmb, HcPrePost, RMSNorm, SiluAndMul
+from lmdeploy.pytorch.nn.embedding import DEFAULT_VOCAB_PADDING_SIZE, ParallelEmbedding, ParallelLMHead, pad_vocab_size
 from lmdeploy.pytorch.nn.linear import (
     build_colwise_linear,
     build_merged_colwise_linear,
@@ -108,10 +111,11 @@ _STACKED_SHARED_EXPERT_MAPPING = (
 _V41_CUDAGRAPH_MIN_BLOCK_BUCKET = 256
 _DENSE_FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _V41_WO_A_FP8_DEFAULT_MAX_TOKENS = 24
-_V41_REPLAY_TAIL_GRAPH_MAX_ENTRIES = 32
-_V41_REPLAY_TAIL_GRAPH_MAX_KV_SEQLEN = 65536
+_V41_REPLAY_TAIL_GRAPH_MAX_ENTRIES = 48
+_V41_REPLAY_TAIL_GRAPH_MAX_KV_SEQLEN = 262144
 # Candidate-only WGMMA is selected at >=32768, not >32768.
-_V41_REPLAY_KV_BUCKETS = (512, 2048, 4096, 8704, 16384, 32767, 33280, 65536)
+_V41_LONG_PREFILL_WARMUP = 8192
+_V41_REPLAY_KV_BUCKETS = (512, 2048, 4096, 8704, 16384, 32767, 33280, 65536, 131072, 262144)
 _V41_FLASHINFER_MAX_TOKEN_NUM = 2048
 _V41_WINDOW_VAL_BYTES = V4_FLASHMLA_D_NOPE + 2 * V4_FLASHMLA_D_ROPE  # 576 bytes/token
 _V41_WINDOW_SCALE_BYTES = V4_PACKED_TOKEN_DIM - _V41_WINDOW_VAL_BYTES  # 8 bytes/token
@@ -305,6 +309,25 @@ def _local_expert_id(experts, eid: int) -> int | None:
         if not 0 <= eid - experts.expert_offset < experts.gate_up.num_local_experts:
             return None
     return eid - getattr(experts, 'expert_offset', 0)
+
+
+def _local_update_key(model, name: str) -> str | None:
+    """Normalize a rank-local EP shard for manifest comparison.
+
+    A full HF stream is compared verbatim on every rank. For local streams, accept a different global expert ID only
+    within this rank's owned range. TP splits the tensor, so its checkpoint key remains unchanged.
+    """
+    match = _EXPERT_PARAM_RE.search(name)
+    if match is None:
+        return name
+    layer = model.layers[int(name.split('.')[1])]
+    experts = layer.ffn.experts
+    if getattr(experts, 'ep_size', 1) <= 1:
+        return name
+    local_id = _local_expert_id(experts, int(match.group(1)))
+    if local_id is None:
+        return None
+    return name[:match.start(1)] + str(local_id) + name[match.end(1):]
 
 
 def _map_v41_expert_param_name(name: str) -> tuple[str, int, str] | None:
@@ -1039,6 +1062,35 @@ class _V41ReplayTailGraphEntry:
     keepalive: tuple[Any, ...] = ()
 
 
+class _V41ReplayBuffers:
+    """Static I/O shared by the serial graphs primed in one warmup.
+
+    The same stream stages inputs, replays one graph and consumes its outputs before staging another. Entries retain
+    their own contiguous views, so retiring a graph pool also retains the underlying storage until the fence.
+    """
+
+    def __init__(self, max_kv: int):
+        self.pages = (max_kv + V41_BLOCK_SIZE - 1) // V41_BLOCK_SIZE
+        self.storage: dict[str, torch.Tensor] = {}
+
+    def view(self, name, src, shape):
+        if name == 'r1_idx_block_offsets':
+            capacity = 192 * self.pages
+        elif name in ('h', 'pre_mix', 'pre_attn_in', 'out_h', 'out_aux'):
+            capacity = 192 * math.prod(shape[2:])
+        elif name in ('cos_c', 'sin_c', 'neg_sin_c'):
+            capacity = 192 * math.prod(shape[1:])
+        else:
+            # Small metadata stays private to each graph.
+            return src.new_empty(shape)
+        if name not in self.storage:
+            self.storage[name] = src.new_empty(capacity)
+        buf = self.storage[name]
+        if buf.dtype != src.dtype or buf.device != src.device or buf.numel() < math.prod(shape):
+            raise ValueError(f'Incompatible replay buffer for {name}')
+        return buf[:math.prod(shape)].view(shape)
+
+
 class _V41ReplayBucket(NamedTuple):
     """Host-only graph capacities.
 
@@ -1073,35 +1125,41 @@ class _V41ReplayBucket(NamedTuple):
         kv = target or next(cap for cap in _V41_REPLAY_KV_BUCKETS if length <= cap)
         if kv < length:
             raise ValueError('Replay KV capacity is smaller than the live prompt')
+        if kv > _V41_REPLAY_TAIL_GRAPH_MAX_KV_SEQLEN:
+            raise ValueError('Replay KV capacity exceeds the maximum bucket')
         # An exactly aligned prompt may save the preceding block (delta=64).
         # Keep the same second sequence with zero rows in that case.
         dummy = q > 128
         return cls(kv, 192 if dummy else q, dummy)
 
-    def copy_inputs(self, live, length, buffers=None):
+    def copy_inputs(self, live, length, buffers=None, *, shared: _V41ReplayBuffers | None = None):
         """Create buffers once, then only update slices in-place on the caller
         stream."""
         q = live['ps_token_seq'].numel()
         pad = self.q - q
         bsz = 2 if self.dummy else 1
         pages = (self.kv + V41_BLOCK_SIZE - 1) // V41_BLOCK_SIZE
+        live_pages = (length + V41_BLOCK_SIZE - 1) // V41_BLOCK_SIZE
+        if not 0 < length <= self.kv or not 0 <= pad < V41_BLOCK_SIZE or (pad and not self.dummy):
+            raise ValueError('Invalid replay length or query padding')
         allocate = buffers is None
         if allocate:
             buffers = {}
 
         def buffer(name, src, shape):
             if allocate:
-                buffers[name] = src.new_empty(shape)
+                buffers[name] = src.new_empty(shape) if shared is None else shared.view(name, src, shape)
             return buffers[name]
 
         for name, src in live.items():
             if name in ('block_offsets', 'r1_idx_block_offsets'):
                 n = bsz if name == 'block_offsets' else self.q
                 dst = buffer(name, src, (n, pages))
-                cols = min((length + V41_BLOCK_SIZE - 1) // V41_BLOCK_SIZE, src.size(1))
-                dst[:src.size(0), :cols].copy_(src[:, :cols])
-                if cols < pages:
-                    dst[:, cols:].fill_(-1)
+                if src.size(1) < live_pages or src.size(0) != (1 if name == 'block_offsets' else q):
+                    raise ValueError(f'Incomplete replay page table for {name}')
+                dst[:src.size(0), :live_pages].copy_(src[:, :live_pages])
+                if live_pages < pages:
+                    dst[:, live_pages:].fill_(-1)
                 if self.dummy:
                     # Flatten loads compressed KV even for a negative slot. Only
                     # the first page is used (pad <= 63). Read an initialized
@@ -2326,7 +2384,7 @@ class V41CheckpointMixin:
     _checkpoint_label = 'DeepSeek-V4.1'
 
     def graph_capture_signature(self) -> tuple | None:
-        """Describe unregistered graph inputs shared by the target and draft
+        """Describe unregistered graph inputs shared by the target and DSpark
         loaders."""
         # Shared draft aliases bypass Module registration. Their weights and buffers
         # are already covered by the target, but sync can change the bindings.
@@ -2463,7 +2521,7 @@ class V41CheckpointMixin:
             ctx_name = 'context_wkv_proj.' + dest.rsplit('.', 1)[1]
             ctx_param = params.get(ctx_name)
             if ctx_param is None or ctx_param.dtype != param.dtype:
-                raise ValueError(f'Mismatched auxiliary context_wkv_proj dtype for {raw_name}')
+                raise ValueError(f'Mismatched DSpark context_wkv_proj dtype for {raw_name}')
             targets.append((ctx_param, context_stage))
 
         if self._in_online_weight_update:
@@ -2649,6 +2707,7 @@ class V41CheckpointMixin:
 class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, CudaGraphMixin):
     """DeepSeek-V4.1-Flash causal language model."""
 
+    supports_deferred_step_meta = True
     prefer_pageable_cpu_offload: bool = True
 
     def __init__(
@@ -2748,14 +2807,19 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             )
 
         tie_word_embeddings = bool(getattr(self.config, 'tie_word_embeddings', False))
-        self.embed = build_embedding(
-            args.vocab_size,
-            args.dim,
-            None,
-            device=self.device,
-            dtype=self.dtype,
-            is_tp=tie_word_embeddings,
+        cfg_fp32_lm_head = getattr(
+            config, 'fp32_lm_head', getattr(getattr(config, 'text_config', config), 'fp32_lm_head', False)
         )
+        use_fp32_lm_head = bool(getattr(build_ctx, 'fp32_lm_head', False) or cfg_fp32_lm_head)
+        head_dtype = torch.float32 if use_fp32_lm_head else self.dtype
+        # Quantization applies to the backbone. The checkpoint head is dense,
+        # and its partition must match both tied embeddings and Markov logits.
+        tp, _ = get_tp_world_rank('attn')
+        can_partition = (not build_ctx.has_adapters and head_dtype in _DENSE_FLOAT_DTYPES
+                         and pad_vocab_size(args.vocab_size, DEFAULT_VOCAB_PADDING_SIZE) % tp == 0)
+        self.embed = ParallelEmbedding(args.vocab_size, args.dim, None, device=self.device, dtype=self.dtype,
+                                       is_tp=tie_word_embeddings and can_partition,
+                                       force_dtype=head_dtype if tie_word_embeddings else None)
         self.layers = nn.ModuleList([
             V41Block(
                 config,
@@ -2769,18 +2833,11 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             for layer_idx in range(args.n_layers)
         ])
         self.norm = RMSNorm(args.dim, args.norm_eps, dtype=self.dtype, device=self.device)
-        cfg_fp32_lm_head = getattr(
-            config, 'fp32_lm_head', getattr(getattr(config, 'text_config', config), 'fp32_lm_head', False)
-        )
-        use_fp32_lm_head = bool(getattr(build_ctx, 'fp32_lm_head', False) or cfg_fp32_lm_head)
-        head_dtype = torch.float32 if use_fp32_lm_head else self.dtype
-        self.head = self.build_lm_head(
-            args.dim,
-            args.vocab_size,
-            bias=False,
-            dtype=head_dtype,
-            device=self.device,
-        )
+        if tp > 1 and can_partition:
+            self.head = ParallelLMHead(args.vocab_size, args.dim, bias=False, dtype=head_dtype,
+                                       device=self.device, is_tp=True, layer_type='attn')
+        else:
+            self.head = self.build_lm_head(args.dim, args.vocab_size, bias=False, dtype=head_dtype, device=self.device)
         if self.has_vision:
             assert self.vision_args is not None
             self.vision: V41VisionModel | None = V41VisionModel(
@@ -2809,6 +2866,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         self._attn_metadata_cls = backend.get_v41_attention_metadata_cls()
         self._attn_impl = backend.build_op(
             V41AttentionBuildSpec(args.head_dim, args.head_dim**-0.5, args.window_size, 0, self.enable_deterministic))
+        self._dspark_ops = backend.build_op(DSparkOpsBuildSpec())
         self._hc_impl = self.layers[0].hc_prepost.impl if self.layers else backend.build_op(
             HCPrePostBuildSpec(args.hc_mult, args.hc_sinkhorn_iters, args.hc_eps),
             enable_deterministic=self.enable_deterministic)
@@ -2952,9 +3010,16 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         self._replay_tail_graph_blacklist.clear()
         self._replay_tail_graph_pool = None
         self._replay_tail_cache_ptrs = None
+
+    def clear_spec_cudagraph_state(self) -> None:
+        """Release captured speculative rollback snapshots paired with decode
+        CUDA graphs."""
         self._pending_spec_tx = None
         self._pending_spec_verify_input_ids = None
-        self._graph_spec_txs.clear()
+        self._expect_spec_tx = False
+        graph_txs = getattr(self, '_graph_spec_txs', None)
+        if graph_txs is not None:
+            graph_txs.clear()
 
     def _iter_unique_moe_workspace_owners(self):
         """Yield deduplicated MegaMoE runners/impls owning shared symmetric
@@ -3068,6 +3133,9 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             if max_pf > 0:
                 cap = min(cap, max_pf)
         shapes: list[tuple[int, int]] = []
+        # Exercise long-prefill dispatch only when a full 8K chunk is admitted.
+        if cap >= _V41_LONG_PREFILL_WARMUP:
+            shapes.append((1, _V41_LONG_PREFILL_WARMUP))
         # 1536 (>512 even after r=2 compression) warms sparse topk/MQA/FlashMLA/Humming/BF16 GEMM;
         # 32/24/16/8/4 warm CuTe MXFP8 GEMV, Humming small-M tiles, router/r=2 compressor/engram
         # across unaligned tail chunks (e.g. T=4 on 8K/32K prompts, T=8..32 on multi-turn prefill).
@@ -3076,6 +3144,8 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             if q_len > 1 and (1, q_len) not in shapes:
                 shapes.append((1, q_len))
         return tuple(shapes)
+
+    local_weight_update_key = _local_update_key
 
     @property
     def _online_weights_mutated(self):
@@ -3166,6 +3236,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                 self._online_engram_touched_layers = pre_online_engram.copy()
             return
         self._clear_replay_tail_graphs()
+        self.clear_spec_cudagraph_state()
         self._in_online_weight_update = False
         self._weights_materialized = False
         self._online_update_aborted = True
@@ -3452,6 +3523,31 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         bucket = 1 << (target - 1).bit_length()
         return max(cur_blocks, min(bucket, cap))
 
+    @staticmethod
+    def _graph_warmup_max_len() -> int:
+        return (
+            max(0, envs.env_to_int('LMDEPLOY_V41_CUDAGRAPH_WARMUP_MAX_LEN', 262144))
+            if 'LMDEPLOY_V41_CUDAGRAPH_WARMUP_MAX_LEN' in os.environ
+            else int(envs.v41_cudagraph_warmup_max_len)
+        )
+
+    def _replay_tail_warmup_targets(self) -> tuple[int, ...]:
+        """Include the bucket containing the last permitted live KV length."""
+        cap = min(_V41_REPLAY_TAIL_GRAPH_MAX_KV_SEQLEN, self.args.max_position_embeddings)
+        limit = min(cap, self._graph_warmup_max_len())
+        ctx = self.ctx_mgr.current_context()
+        cache = getattr(ctx, 'cache_config', None) or self._cache_config
+        for value in (self._session_len, getattr(cache, 'session_len', None), getattr(cache, 'max_session_len', None),
+                      getattr(getattr(ctx, 'model_config', None), 'session_len', None)):
+            if value is not None and int(value) > 0:
+                limit = min(limit, int(value))
+        if limit <= 0:
+            return ()
+        # 512 is below the startup dummy length. Round a non-aligned session
+        # limit up, e.g. 91K needs the 128K graph even on a 91K server.
+        last = next(kv for kv in _V41_REPLAY_KV_BUCKETS if kv >= limit)
+        return tuple(kv for kv in _V41_REPLAY_KV_BUCKETS[1:] if kv <= min(cap, last))
+
     def get_decode_warmup_variants(self) -> tuple[dict[str, int], ...]:
         """Pre-capture decode CUDA graph block-table buckets up to
         ``v41_cudagraph_warmup_max_len``."""
@@ -3459,11 +3555,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         cache_cfg = (None if context is None else getattr(context, 'cache_config', None)) or self._cache_config
         bs_raw = getattr(cache_cfg, 'block_size', None)
         bs = int(bs_raw) if bs_raw is not None and int(bs_raw) > 0 else V41_BLOCK_SIZE
-        warmup_max_len = (
-            max(0, envs.env_to_int('LMDEPLOY_V41_CUDAGRAPH_WARMUP_MAX_LEN', 262144))
-            if 'LMDEPLOY_V41_CUDAGRAPH_WARMUP_MAX_LEN' in os.environ
-            else int(envs.v41_cudagraph_warmup_max_len)
-        )
+        warmup_max_len = self._graph_warmup_max_len()
         max_pos_blocks = max(1, (self.args.max_position_embeddings + bs - 1) // bs)
         model_cfg = None if context is None else getattr(context, 'model_config', None)
         session_len = (
@@ -3593,15 +3685,38 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                 raise ValueError(
                     f'block_offsets width {bo.size(1)} exceeds CUDA graph bucket capacity {graph_cols}.'
                 )
+        dspark_ops = getattr(self, '_dspark_ops', None)
+        if dspark_ops is None:
+            dspark_ops = default_dspark_ops()
         new_inputs = super().fill_buffers_cudagraph(
-            graph_meta, input_ids, position_ids, past_key_values, attn_metadata, inputs_embeds, **kwargs
+            graph_meta, input_ids, position_ids, past_key_values, attn_metadata, inputs_embeds,
+            decode_staging=dspark_ops.decode_graph_staging, **kwargs
         )
-        if self._graph_spec_txs:
-            in_ids_buf = new_inputs.get('input_ids')
-            if in_ids_buf is not None:
-                saved_tx = self._graph_spec_txs.get(int(in_ids_buf.data_ptr()))
-                if saved_tx is not None:
-                    self._pending_spec_tx, self._pending_spec_verify_input_ids = saved_tx
+        in_ids_buf = new_inputs.get('input_ids')
+        if in_ids_buf is not None:
+            saved_tx = self._graph_spec_txs.get(int(in_ids_buf.data_ptr()))
+            if saved_tx is not None:
+                self._pending_spec_tx, self._pending_spec_verify_input_ids = saved_tx
+                self._expect_spec_tx = True
+            else:
+                self._pending_spec_tx = None
+                self._pending_spec_verify_input_ids = None
+                self._expect_spec_tx = False
+                context = self.ctx_mgr.current_context()
+                default_replay = bool(graph_meta.output_buffers)
+                is_replay = (
+                    bool(getattr(context, '_cudagraph_is_replay', default_replay))
+                    if context is not None
+                    else default_replay
+                )
+                if (
+                    is_replay
+                    and in_ids_buf.numel() > graph_meta.max_batchs
+                    and (self.args.window_size > 0 or self._has_r2_layers or self.engram_layout is not None)
+                ):
+                    raise RuntimeError(
+                        'DeepSeek-V4.1 multi-token decode CUDA graph is missing its speculative rollback snapshot.'
+                    )
         return new_inputs
 
     def get_outputs_cudagraph(
@@ -4394,7 +4509,10 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         if self._in_online_weight_update:
             self._sync_distributed_capabilities()
         if getattr(self.config, 'tie_word_embeddings', False):
-            self.head.weight = self.embed.weight
+            if isinstance(self.head, ParallelLMHead):
+                self.head.tie_weights(self.embed)
+            else:
+                self.head.weight = self.embed.weight
         # Child modules are visited individually by model_weight_loader.process_weights_after_loading;
         # avoid re-running their update_weights() here (standalone process_weights_after_loading()
         # still refreshes all children when _updated_since_load is False).
@@ -4413,8 +4531,11 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
     def on_sleep(self, level: int = 1) -> None:
         """Clear graphs and offload auxiliary model state on engine sleep."""
         self._clear_replay_tail_graphs()
+        self.clear_spec_cudagraph_state()
         if level >= 1:
             self._l0_hc_attn_fn_sum = self._l0_hc_attn_fn_sum_hilo = None
+            if isinstance(self.head, ParallelLMHead):
+                self.head.release_gather_workspace()
             self._reset_decoder_floors()
         if level >= 1 and (self._in_online_weight_update or self._load_buffers):
             self.abort_weight_update(force=False)
@@ -4446,6 +4567,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         collectives."""
         self._reset_decoder_floors()
         self._clear_replay_tail_graphs()
+        self.clear_spec_cudagraph_state()
         if self._l0_hc_attn_fn_sum is None:
             self._refresh_l0_hc_presum()
         for layer in self.layers:
@@ -4461,6 +4583,8 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
     def on_wakeup_sync(self) -> None:
         """Restore collective-dependent wakeup state and synchronize
         distributed capabilities."""
+        if isinstance(self.head, ParallelLMHead):
+            self.head.prepare_gather_workspace()
         for layer in self.layers:
             if layer.engram is not None:
                 sync_wake = getattr(layer.engram, 'on_wakeup_sync', None)
@@ -4488,6 +4612,9 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         self._reset_decoder_floors()
         self._reset_online_update()
         self._clear_replay_tail_graphs()
+        self.clear_spec_cudagraph_state()
+        if isinstance(self.head, ParallelLMHead):
+            self.head.release_gather_workspace()
         self._weights_materialized = False
         self._load_buffers.clear()
         self._auto_quantized_scale_keys.clear()
@@ -4804,6 +4931,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             else:
                 self._pending_spec_tx = spec_tx
                 self._pending_spec_verify_input_ids = input_ids
+                self._expect_spec_tx = True
 
         if (
             self.has_vision
@@ -5015,6 +5143,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             replay_cut = self._decoder_replay_cut
 
         aux_layers = self._get_target_aux_layers()
+        # Use the same adapter-free dummy context for the TP dispatch gates.
         sp = self._prefill_sp(replay_context, v41_meta, h_emb, replay_cut, aux_layers, all_routed_experts,
                               reference_prefill, use_fused_mhc)
         full_image_mask = image_mask
@@ -5032,7 +5161,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         # the next interior boundary when shifted_mhc_post_proj_norm is active.
         pending_post: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         shared_state = V41SharedStepState(
-            allow_tp_shard=not _has_lora(context),
+            allow_tp_shard=not _has_lora(replay_context),
             internal_save_dst_slots=save_dst_slots,
             internal_save_offsets=save_offsets,
             internal_win_save=(
@@ -5674,8 +5803,12 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
     def _warmup_replay_tail(self, **kwargs):
         """Prime the common prefix, internal checkpoint and intermediate chunk
         shapes."""
-        self._prepare_replay_graphs = False
         meta = kwargs['v41_meta']
+        # Run the long dummy eagerly, reserving one-shot graph preparation
+        # for the 1536-token dummy. A live 8K length would skip 2K/4K buckets.
+        if meta.max_kv_seqlen == _V41_LONG_PREFILL_WARMUP:
+            return None
+        self._prepare_replay_graphs = False
         if (_V41ReplayBucket.select(self.args, meta) is None or meta.max_kv_seqlen > 8704
                 or meta.max_q_seqlen != 128):
             return self._maybe_run_replay_tail_cudagraph(**kwargs)
@@ -5686,8 +5819,10 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         slots = torch.full_like(kwargs['safe_state_ids'], -1)
         result = None
         primed = []
-        targets = (2048, 4096, 8704, 16384, 32767, 33280, 65536)
-        cap = min(_V41_REPLAY_TAIL_GRAPH_MAX_KV_SEQLEN, self.args.max_position_embeddings)
+        targets = self._replay_tail_warmup_targets()
+        if not targets:
+            return None
+        shared_io = _V41ReplayBuffers(targets[-1])
         for q in (128, 132, 1):
             step = dict(kwargs)
             step['safe_state_ids'] = slots
@@ -5705,9 +5840,10 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                 step['rotary_pos_emb_compress'] = tuple(
                     x.new_zeros((q, *x.shape[1:])) for x in kwargs['rotary_pos_emb_compress'])
             for target in targets:
-                if target > cap or target < meta.max_kv_seqlen or (q == 1 and target < 8704):
+                if target < meta.max_kv_seqlen or (q == 1 and target < 8704):
                     continue
-                output = self._maybe_run_replay_tail_cudagraph(**step, warmup_kv=target, allow_capture=True)
+                output = self._maybe_run_replay_tail_cudagraph(
+                    **step, warmup_kv=target, allow_capture=True, shared_io=shared_io)
                 if output is not None:
                     primed.append((192 if q > 128 else q, target))
                     if q == 128:
@@ -5870,6 +6006,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         write_window: bool = True,
         warmup_kv: int | None = None,
         allow_capture: bool = False,
+        shared_io: _V41ReplayBuffers | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
         """Replay or capture a CUDA graph for the compacted decoder replay
         tail."""
@@ -5975,9 +6112,14 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
             if self._replay_tail_graph_warmup > 0:
                 return None
 
+        shared_h = shared_aux = None
         with torch.inference_mode(False), torch.no_grad():
             if bucket is not None:
-                static_inputs = bucket.copy_inputs(live_inputs, v41_meta.max_kv_seqlen)
+                static_inputs = bucket.copy_inputs(live_inputs, v41_meta.max_kv_seqlen, shared=shared_io)
+                if shared_io is not None:
+                    shared_h = shared_io.view('out_h', h, (1, bucket.q, h.size(-1)))
+                    if aux_layers:
+                        shared_aux = shared_io.view('out_aux', h, (1, bucket.q, h.size(-1) * len(aux_layers)))
             else:
                 static_inputs = {k: v.detach().clone() for k, v in live_inputs.items()}
         g_meta = _static_replay_meta(v41_meta, static_inputs, bucket)
@@ -6021,6 +6163,10 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                 capture_error_mode='thread_local',
             ):
                 out_h, out_aux = self._run_replay_tail_eager(**tail_args, shared_state=g_shared)
+                if shared_h is not None:
+                    out_h = shared_h.copy_(out_h)
+                    if shared_aux is not None:
+                        out_aux = shared_aux.copy_(out_aux)
         except RuntimeError as exc:
             logger.warning('V4.1 replay tail CUDA graph capture skipped (%s); continuing eagerly.', exc)
             capture_ok = False
@@ -6034,12 +6180,13 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         outputs: dict[str, torch.Tensor] = {'h': out_h}
         if out_aux is not None:
             outputs['aux'] = out_aux
+        # Only external storage and scheduler handles need pinning. Temporaries
+        # produced inside capture (gathered index K, candidates, sparse indices)
+        # belong to the private graph pool and can be reused by later captures.
+        keepalive = ((g_shared.main_kv, g_shared.index_k, g_meta.flash_mla_sched_cache)
+                     if shared_h is not None else (g_meta, g_shared))
         self._replay_tail_graphs[key] = _V41ReplayTailGraphEntry(
-            graph=graph,
-            inputs=static_inputs,
-            outputs=outputs,
-            keepalive=(g_meta, g_shared),
-        )
+            graph=graph, inputs=static_inputs, outputs=outputs, keepalive=keepalive)
         graph.replay()
         if warmup_kv is not None:
             # The dummy output can outlive the next capture in the shared pool.
@@ -6246,7 +6393,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         verify_compressed_ids: torch.Tensor | None = None,
         verify_image_mask: torch.Tensor | None = None,
         verify_r2_states: Mapping[int, tuple[torch.Tensor, torch.Tensor]] | None = None,
-    ) -> None:
+    ) -> bool:
         """Commit accepted verify positions and roll back rejected V4.1 mutable
         state slots.
 
@@ -6256,13 +6403,21 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         ``r2`` parity, ``engram_history``, and negative padded ``state_offsets``.
         """
         if snapshot is None:
+            expected = getattr(self, '_expect_spec_tx', False)
+            self._expect_spec_tx = False
             snapshot = self._pending_spec_tx
             self._pending_spec_tx = None
             if verify_input_ids is None and verify_compressed_ids is None:
                 verify_input_ids = self._pending_spec_verify_input_ids
             self._pending_spec_verify_input_ids = None
             if snapshot is None:
-                return
+                if expected and seq_length.numel() > 0 and bool((seq_length > 1).any().item()):
+                    raise RuntimeError(
+                        'DeepSeek-V4.1 multi-token speculative verification is missing its rollback snapshot.'
+                    )
+                return False
+        else:
+            self._expect_spec_tx = False
 
         if not isinstance(snapshot, Mapping):
             win_t = self._resolve_stacked_state_cache(state_caches, V41_WINDOW_KV_CACHE_NAME, expected_ndim=4)
@@ -6289,7 +6444,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                 verify_compressed_ids=comp_ids,
                 dead_token_id=EngramHasher.DEAD,
             )
-            return
+            return True
 
         slots_host = [int(x) for x in state_offsets.reshape(-1).tolist()]
         hist_host = [int(x) for x in history_lengths.reshape(-1).tolist()]
@@ -6412,6 +6567,7 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
                     accepted_comp = comp_ids[cu_q_host[b] : cu_q_host[b] + a]
                     combined = torch.cat((eng_snap_dev[b], accepted_comp), dim=0)
                     eng_cache[slot].copy_(combined[-hist_w:])
+        return True
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         """Return whether ``name`` is excluded from Pass-1 streaming (symmetric
@@ -6531,18 +6687,6 @@ class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, 
         """Return whether the model configuration enables weight
         quantization."""
         return getattr(self.config, 'quantization_config', None) is not None
-
-    def local_weight_update_key(self, name: str) -> str | None:
-        """Normalize an owned expert key to its local index for rank
-        comparisons."""
-        match = _EXPERT_PARAM_RE.search(name)
-        if match is None:
-            return name
-        experts = self.layers[int(name.split('.')[1])].ffn.experts
-        local_id = _local_expert_id(experts, int(match.group(1)))
-        if local_id is None:
-            return None
-        return name[:match.start(1)] + str(local_id) + name[match.end(1):]
 
     def expected_checkpoint_weight_names(self, include_external: bool = False) -> set[str]:
         """Return the exact set of checkpoint tensor names owned by this

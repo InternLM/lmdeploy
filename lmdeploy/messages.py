@@ -617,7 +617,7 @@ class PytorchEngineConfig:
             It can be used to override the default config of the model,
         language_model_only: Whether to run as text-only LLM without loading
             vision/multimodal encoder modules. Default to False.
-        logprobs_mode: The mode of logprob, options: ['raw_logits', 'raw_logprobs']
+        logprobs_mode: The mode of logprob, options: ['raw_logits', 'raw_logprobs', 'processed_logprobs']
         dllm_block_length: Block size of block diffusion model.
         dllm_unmasking_strategy: Dllm unmasking strategy, options:
             ['low_confidence_dynamic', 'low_confidence_static', 'sequential'].
@@ -1072,9 +1072,26 @@ class SpeculativeConfig:
     num_speculative_tokens: int = 1
     dflash_block_size: int | None = None
     enable_adaptive_verification: bool = False
+    draft_sample_method: str | None = None
+    confidence_threshold: float | None = None
 
     def __post_init__(self):
         """Validate method-specific options and resolve the draft window."""
+        supported_sample_methods = ('deepseek_mtp', 'qwen3_5_mtp', 'hy3_mtp', 'dspark', 'dflash')
+        if self.draft_sample_method is not None:
+            if self.method not in supported_sample_methods:
+                raise ValueError(
+                    'draft_sample_method is supported only for MTP, dspark, and dflash speculative methods.'
+                )
+            if self.draft_sample_method not in ('greedy', 'probabilistic'):
+                raise ValueError(
+                    f'Unsupported draft_sample_method={self.draft_sample_method!r}; '
+                    'expected "greedy" or "probabilistic".'
+                )
+        if self.confidence_threshold is not None and self.method != 'dspark':
+            raise ValueError('confidence_threshold is supported only when method="dspark".')
+        if self.confidence_threshold is not None and not (0.0 <= float(self.confidence_threshold) <= 1.0):
+            raise ValueError(f'confidence_threshold must be in [0, 1], got {self.confidence_threshold!r}.')
         if self.dflash_block_size is not None:
             if self.method != 'dflash':
                 raise ValueError('dflash_block_size is supported only when method="dflash".')
@@ -1084,7 +1101,8 @@ class SpeculativeConfig:
             # slot zero followed by the newly proposed draft tokens.
             self.num_speculative_tokens = self.dflash_block_size - 1
         if self.enable_adaptive_verification:
-            if self.method != 'dflash':
-                raise ValueError('Adaptive verification requires the dflash method with a DFlash2 draft.')
+            if self.method not in ('dflash', 'dspark'):
+                raise ValueError(
+                    'enable_adaptive_verification requires the dflash or dspark method.')
             if type(self.num_speculative_tokens) is not int or self.num_speculative_tokens < 1:
                 raise ValueError('Adaptive verification requires a positive integer num_speculative_tokens.')

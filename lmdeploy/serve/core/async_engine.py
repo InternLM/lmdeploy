@@ -459,7 +459,9 @@ class AsyncEngine:
                 wake_up should be called with all tags (or None) before the
                 engine is used again.
         """
-        tags = tags or list(self.sleeping_tags)
+        if not self.sleeping_tags or tags == []:
+            return
+        tags = list(self.sleeping_tags) if tags is None else tags
         if any(tag not in self.sleeping_tags for tag in tags):
             logger.warning(f'some tag in {tags} not in sleeping tags {self.sleeping_tags}')
             return

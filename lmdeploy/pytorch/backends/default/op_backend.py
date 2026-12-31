@@ -22,6 +22,7 @@ class DefaultOpsBackend(OpsBackend):
         from ..awq_modules import LinearW4A16BuildSpec
         from ..blockedf8_modules import V41GroupedWoABuildSpec
         from ..compressor import V41CompressorBuildSpec
+        from ..dspark import DSparkOpsBuildSpec
         from ..embedding import EmbeddingBuildSpec
         from ..hc_prepost import HCPrePostBuildSpec
         from ..indexer import V41IndexerBuildSpec
@@ -49,6 +50,9 @@ class DefaultOpsBackend(OpsBackend):
         if isinstance(spec, V41EngramOpsBuildSpec):
             from .v41_engram import DefaultV41EngramOpsImpl
             return cast(ImplT, DefaultV41EngramOpsImpl())
+        if isinstance(spec, DSparkOpsBuildSpec):
+            from .dspark import DefaultDSparkOpsImpl
+            return cast(ImplT, DefaultDSparkOpsImpl())
         if isinstance(spec, HCPrePostBuildSpec):
             from .hc_prepost import DefaultHCPrePostImpl
             return cast(ImplT, DefaultHCPrePostImpl(spec.hc_mult, spec.sinkhorn_iters, spec.eps))

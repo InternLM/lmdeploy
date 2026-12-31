@@ -18,6 +18,7 @@ from lmdeploy.pytorch.config import BackendConfig, CacheConfig, DistConfig, Misc
 from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
 from lmdeploy.pytorch.disagg.conn.protocol import DistServeInitRequest, DistServeKVTransferEndpointInfo
 from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch
+from lmdeploy.pytorch.engine.weight_update import WeightUpdateState, aggregate_weight_update_state
 from lmdeploy.pytorch.kv_connector import KVConnectorOutputAggregator
 from lmdeploy.pytorch.ray import WORKER_CUDA_PEERS, RayContext, get_device_str
 from lmdeploy.pytorch.utils import wait_for_async_tasks
@@ -453,13 +454,16 @@ class RayExecutor(ExecutorBase):
 
     def update_params(self, request: Any):
         """Update params."""
-        from ..weight_update import WeightUpdateRejected
-        results = self.collective_rpc('update_params', (request, ))
-        rejected = [r for r in results if isinstance(r, WeightUpdateRejected)]
-        if rejected:
-            if len(rejected) == len(results):
-                return rejected[0]
-            raise RuntimeError(f'Weight bucket rejected on a subset of workers: {rejected[0].message}')
+        self.collective_rpc('update_params', (request, ))
+
+    def get_weight_update_state(self) -> WeightUpdateState:
+        """Return dirty state, committed epoch and outstanding transaction
+        owner."""
+        return aggregate_weight_update_state(self.collective_rpc('get_weight_update_state'))
+
+    def has_dirty_weight_update(self) -> bool:
+        """Whether any worker may have uncommitted in-place writes."""
+        return any(self.collective_rpc('has_dirty_weight_update'))
 
     def get_checkpoint_engine_status(self):
         """Get checkpoint-engine readiness from all workers."""

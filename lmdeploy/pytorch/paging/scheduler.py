@@ -115,6 +115,8 @@ class Scheduler:
         seq_meta.prefix_cache_checkpoint_block_size = (
             cache_config.block_size
             if cache_config.enable_prefix_caching and cache_config.prefix_cache_block_aligned else 0)
+        seq_meta.prefix_reuse_alignment = cache_config.swa_alignment
+        seq_meta.prefix_replay_tail = cache_config.swa_window_size if cache_config.bounded_swa else 1
         seq_meta.prefix_cache_token_lookahead = (
             cache_config.prefix_cache_token_lookahead
             if cache_config.enable_prefix_caching or cache_config.use_mooncake_store else 0)
