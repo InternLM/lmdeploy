@@ -613,11 +613,12 @@ def _reduce_split_kernel(
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
 
-    if lse_ptr is not None:
+    if cache_seqlens_ptr is not None:
         # Empty DCP shards do not write split scratch. Never read it.
         if tl.load(cache_seqlens_ptr + cur_batch // SEQ_LEN) <= 0:
             tl.store(out_ptr + offs_dv * stride_od, 0.0, mask=mask_dv)
-            tl.store(lse_ptr + cur_batch * NUM_HEADS + cur_head, -float('inf'))
+            if lse_ptr is not None:
+                tl.store(lse_ptr + cur_batch * NUM_HEADS + cur_head, -float('inf'))
             return
 
     m_k = tl.load(acc_ptr + offs_mi)
@@ -626,7 +627,10 @@ def _reduce_split_kernel(
     acc_k = tl.load(acc_ptr + offs_acc, mask=mask_dv[None, :] & (m_k > -float('inf'))[:, None], other=0.0)
 
     m_max = tl.max(m_k, 0)
-    alpha = tl_exp2(m_k - m_max)
+    if sinks_ptr is not None:
+        sink_log2 = tl.load(sinks_ptr + cur_head).to(m_max.dtype) * tl_log2(math.e)
+        m_max = tl.maximum(m_max, sink_log2)
+    alpha = tl.where(m_k > -float('inf'), tl_exp2(m_k - m_max), 0.0)
     acc_k = acc_k * alpha[:, None]
     l_k = l_k * alpha
 
@@ -634,11 +638,10 @@ def _reduce_split_kernel(
     l_sum = tl.sum(l_k, 0)
 
     if sinks_ptr is not None:
-        sink = tl.load(sinks_ptr + cur_head).to(l_sum.dtype)
-        l_sum = l_sum + tl.exp2(sink * tl_log2(math.e) - m_max)
+        l_sum = l_sum + tl.where(sink_log2 > -float('inf'), tl_exp2(sink_log2 - m_max), 0.0)
     if lse_ptr is not None:
         # Split accumulators use log2; the DCP merge consumes natural-log LSE.
-        lse = (m_max + tl_log2(l_sum)) / tl_log2(math.e)
+        lse = tl.where(l_sum > 0.0, (m_max + tl_log2(l_sum)) / tl_log2(math.e), -float('inf'))
         tl.store(lse_ptr + cur_batch * NUM_HEADS + cur_head, lse)
     acc = acc / (l_sum + 1e-10)
 
@@ -730,6 +733,8 @@ def _fused_reduce_hadamard_kernel(
     BLOCK_DV: tl.constexpr,
     LOG2_DV: tl.constexpr,
     USE_PDL: tl.constexpr,
+    cache_seqlens_ptr=None,
+    SEQ_LEN: tl.constexpr = 1,
 ):
     """Fused split-K reduce + inverse Hadamard transform for TURBO_QUANT.
 
@@ -749,6 +754,12 @@ def _fused_reduce_hadamard_kernel(
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
 
+    out_offs = cur_batch * stride_obs + cur_head * stride_oh + offs_dv * stride_od
+    if cache_seqlens_ptr is not None:
+        if tl.load(cache_seqlens_ptr + cur_batch // SEQ_LEN) <= 0:
+            tl.store(out_ptr + out_offs, 0.0, mask=mask_dv)
+            return
+
     m_k = tl.load(acc_ptr + offs_mi)
     l_k = tl.load(acc_ptr + offs_mi + 1)
     acc_k = tl.load(acc_ptr + offs_acc,
@@ -756,15 +767,17 @@ def _fused_reduce_hadamard_kernel(
                     other=0.0)
 
     m_max = tl.max(m_k, 0)
-    alpha = tl_exp2(m_k - m_max)
+    if sinks_ptr is not None:
+        sink_log2 = tl.load(sinks_ptr + cur_head).to(m_max.dtype) * tl_log2(math.e)
+        m_max = tl.maximum(m_max, sink_log2)
+    alpha = tl.where(m_k > -float('inf'), tl_exp2(m_k - m_max), 0.0)
     acc_k = acc_k * alpha[:, None]
     l_k = l_k * alpha
     acc = tl.sum(acc_k, 0)
     l_sum = tl.sum(l_k, 0)
 
     if sinks_ptr is not None:
-        sink = tl.load(sinks_ptr + cur_head).to(l_sum.dtype)
-        l_sum = l_sum + tl.exp2(sink * tl_log2(math.e) - m_max)
+        l_sum = l_sum + tl.where(sink_log2 > -float('inf'), tl_exp2(sink_log2 - m_max), 0.0)
 
     acc = acc / (l_sum + 1e-10)
 
@@ -785,7 +798,6 @@ def _fused_reduce_hadamard_kernel(
     INV_SQRT_D: tl.constexpr = 1.0 / (head_size_v ** 0.5)
     acc = acc * INV_SQRT_D
 
-    out_offs = cur_batch * stride_obs + cur_head * stride_oh + offs_dv * stride_od
     tl.store(out_ptr + out_offs, acc, mask=mask_dv)
 
 
@@ -1077,6 +1089,8 @@ def flash_attn_with_kvcache(
                                             BLOCK_DV=BLOCK_DV,
                                             LOG2_DV=LOG2_DV,
                                             USE_PDL=use_pdl,
+                                            cache_seqlens_ptr=cache_seqlens,
+                                            SEQ_LEN=seq_len,
                                             num_warps=num_warps,
                                             num_stages=1,
                                             **pdl_launch)

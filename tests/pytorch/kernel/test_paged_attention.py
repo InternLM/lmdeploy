@@ -1172,3 +1172,37 @@ class TestPagedAttentionFP16vsQuant42(TestPagedAttentionBase):
         # Note: SNR is low due to scale differences between FP16 and quant42
         # (quant42 outputs in original domain after inverse rotation, but with different scale)
         # The important thing is that cosine similarity is high
+
+
+@pytest.mark.parametrize('fused', [False, True])
+@pytest.mark.parametrize('case', ['masked', 'empty', 'sink'])
+def test_paged_attention_reduce(case, fused):
+    from lmdeploy.pytorch.kernels.cuda.pagedattention import _fused_reduce_hadamard_kernel, _reduce_split_kernel
+
+    acc = torch.zeros((1, 1, 4, 130), device='cuda')
+    acc[..., 128] = -float('inf')
+    out = torch.ones((1, 1, 128), device='cuda')
+    lengths = torch.tensor([0 if case == 'empty' else 4], device='cuda', dtype=torch.int32)
+    sinks = None
+    expected = 0.0
+    if case == 'empty':
+        acc.fill_(5.0)  # Empty shards may leave stale split data.
+    elif case == 'sink':
+        sinks = torch.zeros(1, device='cuda')
+        acc[0, 0, :2, :128] = 2e38
+        acc[0, 0, :2, 128] = -125.0
+        acc[0, 0, :2, 129] = 1.0
+        expected = 2 * 2e38 * 2**-125
+
+    strides = (acc.stride(2), acc.stride(0), acc.stride(1), acc.stride(3), *out.stride())
+    if fused:
+        _fused_reduce_hadamard_kernel[(1, 1)](acc, out, sinks, *strides, 128, 4, 128, 7, False,
+                                               cache_seqlens_ptr=lengths, num_warps=2)
+        expected *= math.sqrt(128)
+    else:
+        lse = None if case == 'empty' else torch.ones((1, 1), device='cuda')
+        _reduce_split_kernel[(1, 1)](acc, out, sinks, lse, lengths, *strides, 128, 4, 128, False, 1, 1, num_warps=2)
+        if lse is not None:
+            assert lse.item() == (0.0 if case == 'sink' else -float('inf'))
+    assert out[0, 0, 0].item() == pytest.approx(expected, rel=1e-4)
+    assert (out[..., 1:] == (0.0 if fused else out[..., :1])).all()
