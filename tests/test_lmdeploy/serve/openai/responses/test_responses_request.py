@@ -318,6 +318,11 @@ def test_responses_maps_function_call_output_text_parts():
     request = ResponsesRequest(
         model='fake-model',
         input=[{
+            'type': 'function_call',
+            'call_id': 'call_123',
+            'name': 'lookup',
+            'arguments': '{}',
+        }, {
             'type': 'function_call_output',
             'call_id': 'call_123',
             'output': [{
@@ -327,11 +332,23 @@ def test_responses_maps_function_call_output_text_parts():
         }],
     )
 
-    assert messages_from_input(request) == [{
+    assert messages_from_input(request)[1:] == [{
         'role': 'tool',
         'tool_call_id': 'call_123',
         'content': '{"result":"ok"}',
     }]
+
+
+@pytest.mark.parametrize('call_ids', [[], ['call_other']])
+def test_responses_rejects_function_call_output_without_earlier_call(call_ids):
+    calls = [dict(type='function_call', call_id=c, name='lookup', arguments='{}') for c in call_ids]
+    output = dict(type='function_call_output', call_id='call_123', output='ok')
+    # A matching call that only comes after the output does not count.
+    late = dict(type='function_call', call_id='call_123', name='lookup', arguments='{}')
+    request = ResponsesRequest(model='fake-model', input=[*calls, output, late])
+
+    with pytest.raises(ValueError, match='No earlier function_call'):
+        messages_from_input(request)
 
 
 def test_responses_maps_function_tools_to_openai_tools():

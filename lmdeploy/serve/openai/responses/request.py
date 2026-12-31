@@ -310,6 +310,7 @@ def messages_from_input(request: ResponsesRequest) -> list[dict[str, Any]]:
     system_parts: list[str] = []
     messages: list[dict[str, Any]] = []
     assistant_turn: dict[str, Any] | None = None
+    call_ids: set[str] = set()
     if request.instructions:
         system_parts.append(request.instructions)
 
@@ -346,11 +347,15 @@ def messages_from_input(request: ResponsesRequest) -> list[dict[str, Any]]:
                 assistant_turn = dict(role='assistant', content=None)
                 messages.append(assistant_turn)
             assistant_turn.setdefault('tool_calls', []).append(call)
+            call_ids.add(call_id)
             continue
         if item_type == 'function_call_output':
             call_id = item.get('call_id')
             if not call_id:
                 raise ValueError(f'Missing `call_id` in function_call_output item at index {idx}.')
+            if call_id not in call_ids:
+                raise ValueError(f'No earlier function_call with `call_id` {call_id!r} for '
+                                 f'function_call_output item at index {idx}.')
             messages.append(
                 dict(
                     role='tool',
