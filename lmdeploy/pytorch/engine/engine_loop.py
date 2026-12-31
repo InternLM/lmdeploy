@@ -15,7 +15,7 @@ from lmdeploy.pytorch.disagg.config import PD_RENEW_INTERVAL, PD_SHUTDOWN_TIMEOU
 from lmdeploy.pytorch.disagg.conn.protocol import PDControlRequest
 from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch, PDTransferResult
 from lmdeploy.pytorch.messages import MessageStatus, UpdateTokenMode
-from lmdeploy.pytorch.trace import complete_prefill, discard_prefill
+from lmdeploy.pytorch.trace import complete_prefill, discard_prefill, is_pd_import
 from lmdeploy.pytorch.utils import cancel_async_tasks, wait_for_async_tasks
 from lmdeploy.trace import ENABLED as TRACE_ENABLED
 from lmdeploy.utils import get_logger
@@ -468,11 +468,17 @@ class EngineLoop:
 
             # get spec stats info
             spec_info = None
-            num_draft_tokens = self.config.num_speculative_tokens
-            if num_draft_tokens is not None and model_inputs is None and self.config.enable_metrics:
-                num_accepted_tokens = (batched_outputs.next_token_ids[idx] > -1).sum() - 1
-                spec_info = dict(num_draft_tokens=num_draft_tokens, num_accepted_tokens=num_accepted_tokens.item())
-            if TRACE_ENABLED and len(token_ids) and not msg.resp.first_token_timestamp:
+            if self.config.num_speculative_tokens is not None and model_inputs is None and self.config.enable_metrics:
+                tokens = batched_outputs.next_token_ids[idx]
+                verified_lengths = getattr(batched_outputs, 'verified_lengths', None)
+                # AV trims verification after the full proposal has been drawn.
+                proposed = self.config.num_speculative_tokens
+                accepted = max(0, (tokens > -1).sum().item() - 1)
+                spec_info = dict(num_draft_tokens=proposed, num_accepted_tokens=accepted)
+                if verified_lengths is not None:
+                    spec_info['num_verified_tokens'] = int(verified_lengths[idx])
+            # Preserve the first native timestamp even if API reads coalesce outputs.
+            if (TRACE_ENABLED or self.config.enable_metrics) and len(token_ids) and not msg.resp.first_token_timestamp:
                 msg.resp.first_token_timestamp = new_token_timestamp
             cached_tokens = msg.cached_tokens
             if msg.remote_prefill_cached_tokens is not None:
@@ -482,10 +488,10 @@ class EngineLoop:
             # The service may complete a content stop before native FINISH.
             # Retain the summary on the response until its first API read, so
             # coalesced SUCCESS outputs cannot discard it.
-            prefill_trace = msg.prefill_trace if TRACE_ENABLED else None
+            prefill_trace = msg.prefill_trace if TRACE_ENABLED or self.config.enable_metrics else None
             if prefill_trace is not None:
                 if model_inputs is not None and not model_inputs.is_decoding:
-                    prefill_trace.accept()
+                    prefill_trace.accept(pd_import=is_pd_import(msg))
                 if prefill_trace.summary is not None and not prefill_trace.published:
                     msg.resp.prefill_summary = prefill_trace.summary
                     prefill_trace.published = True
@@ -494,6 +500,8 @@ class EngineLoop:
                                          spec_info=spec_info,
                                          cached_tokens=cached_tokens,
                                          first_token_timestamp=msg.resp.first_token_timestamp)
+            if msg.remote_prefill_cached_tokens is not None:
+                msg.resp.req_metrics = req_metrics
             out = InferOutput(session_id=session_id,
                               resp=msg.resp,
                               finish=finish,
@@ -523,11 +531,10 @@ class EngineLoop:
         for seq in self.scheduler.take_multimodal_requests():
             logger.info('PD multimodal recompute requested: session=%s seq=%s generated=%s',
                         seq.session_id, seq.seq_id, seq.num_new_tokens)
-            # Queue after earlier decode outputs so coalescing preserves their tokens and logprobs.
+            # A coalesced media request carries prior tokens. Keep their original timing.
             output = InferOutput(session_id=seq.session_id, resp=seq.resp,
                                  token_ids=seq.generated_ids.copy(), input_multimodals_request=seq.seq_id,
-                                 req_metrics=RequestMetrics(time.time(), seq.engine_events,
-                                                            cached_tokens=seq.remote_prefill_cached_tokens))
+                                 req_metrics=seq.resp.req_metrics)
             self.resp_queue.put_nowait({seq.session_id: output})
         self.has_runable_event.set()
 
@@ -746,16 +753,22 @@ class EngineLoop:
                         attn_tp=self.config.attn_tp,
                         draft_token_ids=drafts, first_token_logprobs=response.logprobs)
                     response.pd_handoff = handoff.model_dump()
-        if cache_inputs is not None and cache_inputs.decode_save_id is not None:
-            self.scheduler.decode_checkpoints.finish(
-                cache_inputs.decode_save_id, out.decode_checkpoint_mask if out is not None else None)
+        # A producer may have stopped in this forward while a borrower
+        # advances. Keep its final save eligible through confirmation.
+        final_saves = {}
         if step_outputs and self.config.defer_decode_store_save:
-            # Queue before the response can release the session, even when
-            # this forward produced no new checkpoint.
             for seq in running:
                 response = step_outputs.get(seq.session_id)
                 if response is not None and response.finish and seq.status == MessageStatus.STOPPED:
-                    self.scheduler.decode_checkpoints.save_last(seq)
+                    final_saves[seq.seq_id] = seq
+        if cache_inputs is not None and cache_inputs.decode_save_id is not None:
+            self.scheduler.decode_checkpoints.finish(
+                cache_inputs.decode_save_id, out.decode_checkpoint_mask if out is not None else None,
+                finishing_ids=final_saves.keys())
+        # Queue before the response can release the session, even when
+        # this forward produced no new checkpoint.
+        for seq in final_saves.values():
+            self.scheduler.decode_checkpoints.save_last(seq)
         if step_outputs is not None:
             self.resp_queue.put_nowait(step_outputs)
         # out might come from shared memory, need to explicitly delete to release memory in time
@@ -859,7 +872,9 @@ class EngineLoop:
             token_ids = [msg.migration_request.remote_token_id]
             # MUST be a wall-clock time
             new_token_timestamp = time.time()
-            req_metrics = RequestMetrics(new_token_timestamp, msg.engine_events)
+            msg.resp.first_token_timestamp = new_token_timestamp
+            req_metrics = RequestMetrics(new_token_timestamp, msg.engine_events,
+                                         first_token_timestamp=new_token_timestamp)
             out = InferOutput(
                 session_id=session_id,
                 resp=msg.resp,
@@ -1055,10 +1070,14 @@ class EngineLoop:
             seq.state.deactivate()
             finished = (seq.sampling_param.max_new_tokens <= 1
                         or handoff.first_token_id in seq.sampling_param.stop_words)
+            # This token is generated by P. Anchor both ends of D's TPOT on D's local clock.
+            first = time.time()
+            seq.resp.first_token_timestamp = first
+            seq.resp.req_metrics = RequestMetrics(first, seq.engine_events, first_token_timestamp=first,
+                                                  cached_tokens=seq.remote_prefill_cached_tokens)
             output = InferOutput(session_id=seq.session_id, resp=seq.resp, finish=finished,
                                  token_ids=seq.generated_ids.copy(), logprobs=handoff.first_token_logprobs,
-                                 req_metrics=RequestMetrics(time.time(), seq.engine_events,
-                                                            cached_tokens=seq.remote_prefill_cached_tokens))
+                                 req_metrics=seq.resp.req_metrics)
             self.resp_queue.put_nowait({seq.session_id: output})
             if finished:
                 seq.pd_decode_pending = False

@@ -2,6 +2,7 @@
 # Copyright (c) 2026, DeepLink. All rights reserved.
 
 import math
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -13,6 +14,7 @@ pytestmark = pytest.mark.lmdeploy
 if not torch.npu.is_available():
     pytest.skip('Ascend NPU is required', allow_module_level=True)
 
+from lmdeploy.pytorch.backends.ascend.graph_runner import _fill_kv_seqlens_cpu
 from lmdeploy.pytorch.kernels.ascend.attention import decode_attention_mla
 from lmdeploy.pytorch.kernels.ascend.npu_ops import prefill_attention
 from lmdeploy.pytorch.kernels.ascend.ops import paged_prefill_attention
@@ -303,6 +305,38 @@ def test_paged_prefill_attention_mla_graph_replay(fai_causal_mask):
 
         assert actual.data_ptr() == output.data_ptr()
         torch.testing.assert_close(actual.cpu().float(), expected, rtol=5e-3, atol=5e-3)
+    finally:
+        graph.reset()
+
+
+def test_paged_graph_replay_updates_deferred_lengths(fai_causal_mask):
+    torch.manual_seed(20261221)
+    query = _randn((4, NUM_Q_HEADS, STANDARD_HEAD_DIM)).to(DEVICE)
+    cache = _randn((1, 128, NUM_KV_HEADS, STANDARD_HEAD_DIM)).to(DEVICE)
+    table = torch.tensor([[0]], dtype=torch.int32, device=DEVICE)
+    host = torch.tensor([9], dtype=torch.int32)
+    q_len = torch.tensor([4], dtype=torch.int32)
+
+    def attention(lengths):
+        return paged_prefill_attention(
+            query, query[:, :1], query[:, :1], cache, cache, table, 128, q_len, lengths,
+            max_q_seq_len=4, max_kv_seq_len=9, num_q_heads=NUM_Q_HEADS, num_kv_heads=NUM_KV_HEADS,
+            attn_mask=[fai_causal_mask], softmax_scale=STANDARD_SOFTMAX_SCALE)
+
+    expected = attention(torch.tensor([7], dtype=torch.int32))
+    initial = attention(host)
+    assert not torch.equal(initial, expected)
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    try:
+        with torch.npu.graph(graph, auto_dispatch_capture=True, stream=torch.npu.Stream()):
+            actual = attention(host)
+        meta = SimpleNamespace(kv_seqlens_cpu=None, kv_seqlens=torch.tensor([7], dtype=torch.int32, device=DEVICE))
+        _fill_kv_seqlens_cpu(host, meta)
+        graph.replay()
+        graph.update(cpu_update_input=[{'actual_seq_lengths_kv': host}])
+        torch.npu.synchronize()
+        torch.testing.assert_close(actual.cpu(), expected.cpu())
     finally:
         graph.reset()
 

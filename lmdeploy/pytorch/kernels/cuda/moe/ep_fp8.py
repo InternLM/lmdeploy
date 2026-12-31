@@ -175,10 +175,8 @@ def fused_moe_v3_fp8(
     if all_tokens <= 0:
         return torch.zeros_like(hidden_states_fp8, dtype=torch.bfloat16)
     from lmdeploy.pytorch.third_party.deep_gemm import get_mn_major_tma_aligned_tensor
-    m, k = hidden_states_fp8.size()
+    k = hidden_states_fp8.size(1)
     block_size = k // hidden_states_scale.size(1)
-    # Keep DeepEP's BF16 transport dtype independent of local accumulation precision.
-    gather_out = torch.empty_like(hidden_states_fp8, dtype=torch.bfloat16)
     input_tensor = torch.empty((all_tokens, k), device=hidden_states_fp8.device, dtype=hidden_states_fp8.dtype)
     input_tensor_scale = torch.empty((all_tokens, k // block_size),
                                     device=hidden_states_fp8.device,
@@ -192,7 +190,6 @@ def fused_moe_v3_fp8(
     expert_start_loc = torch.empty_like(num_recv_tokens_per_expert_gpu)
     ep_scatter_fp8(hidden_states_fp8, hidden_states_scale, topk_idx, num_recv_tokens_per_expert_gpu, expert_start_loc,
                    input_tensor, input_tensor_scale, m_indices, output_index)
-    del hidden_states_fp8
 
     input_tensor_scale = get_mn_major_tma_aligned_tensor(input_tensor_scale)
     packed_input = input_tensor, input_tensor_scale
@@ -200,10 +197,17 @@ def fused_moe_v3_fp8(
         down_input = project_gate_up(packed_input, w13_weight_fp8, m_indices, act_func)
     else:
         down_input = gate_up_projection(packed_input, w13_weight_fp8, m_indices)
+    # Expert-expanded buffers can each exceed a GiB on a skewed prefill.
+    # Allow same-stream reuse before allocating the down projection output.
+    del packed_input, input_tensor, input_tensor_scale
     down_input_fp8, down_input_scale = per_token_group_quant_fp8(down_input, block_size, scale_fmt=scale_fmt)
+    del down_input
     down_input_scale = get_mn_major_tma_aligned_tensor(down_input_scale)
-    down_output = torch.empty((all_tokens, k), device=gather_out.device, dtype=torch.bfloat16)
+    down_output = torch.empty((all_tokens, k), device=hidden_states_fp8.device, dtype=torch.bfloat16)
     _deepgemm_grouped_fp8_nt_contiguous((down_input_fp8, down_input_scale), w2_weight_fp8, down_output, m_indices)
+    del down_input_fp8, down_input_scale
+    # Keep DeepEP's BF16 transport dtype independent of local accumulation precision.
+    gather_out = torch.empty_like(hidden_states_fp8, dtype=torch.bfloat16)
     ep_gather(down_output, topk_idx, topk_weights, output_index, gather_out,
               fp32_acc=fp32_acc, output_scale=output_scale)
     return gather_out

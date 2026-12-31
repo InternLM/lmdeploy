@@ -145,6 +145,7 @@ class InputsMakerConfig:
     interleaved_prefill_tokens: int = 0
     requires_single_prefill: bool = False
     dp_prefill_period: int = 0
+    enable_metrics: bool = False
 
     @staticmethod
     def from_engine(engine: 'Engine'):
@@ -159,6 +160,7 @@ class InputsMakerConfig:
                                 f'or None, but got {prefill_interval!r}')
             kwargs['prefill_interval'] = prefill_interval
         return InputsMakerConfig(
+            enable_metrics=getattr(engine.engine_config, 'enable_metrics', False),
             spec_decoding=engine.specdecode_config is not None,
             max_batches=cache_config.max_batches,
             max_prefill_token_num=cache_config.max_prefill_token_num,
@@ -1739,7 +1741,8 @@ class InputsMakerAsync:
             forward_id = self.scheduler.sequence_lifecycle.submit_pd_forward(next_running)
             carrier = forward_inputs['cache_inputs'] or CacheCheckpointInputs()
             forward_inputs['cache_inputs'] = replace(carrier, pd_forward_id=forward_id)
-        trace_batch = begin_prefill(next_running, inputs) if TRACE_ENABLED else None
+        observe = TRACE_ENABLED or getattr(self.config, 'enable_metrics', False)
+        trace_batch = begin_prefill(next_running, inputs, observe=observe)
         try:
             await self.executor.forward_async(forward_inputs)
         except BaseException as exc:

@@ -2,17 +2,19 @@
 # modify from: https://github.com/vllm-project/vllm
 """Public paging scheduler and sequence-lifecycle facade."""
 
+import time
 from collections import OrderedDict
 from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import chain, islice
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 import numpy as np
 from torch.profiler import record_function
 
-from lmdeploy.messages import ScheduleMetrics
+from lmdeploy.messages import ScheduleMetrics, SchedulerPressure
 from lmdeploy.pytorch import envs as _envs
 from lmdeploy.utils import get_logger
 
@@ -195,6 +197,8 @@ class Scheduler:
 
         self.pd_coordinator = PDCoordinator(self.block_manager, self.state_manager)
         self.scheduler_tick = 0
+        self._scheduler_id = uuid4().hex
+        self._num_preemptions = 0
 
     def tick(self):
         """Mark one scheduler progress step (once per forward dispatch)."""
@@ -697,6 +701,9 @@ class Scheduler:
         # are not. Recompute such rows instead of resuming the retained state.
         drop_running_state = self.is_ssm and not isinstance(self.state_manager, SSMStateManager)
         for seq in seqs:
+            # Prefetch cleanup also visits finished rows and rows that were
+            # already evicted by schedule_running in the same turn.
+            active = seq.status in (MessageStatus.READY, MessageStatus.RUNNING)
             if seq.prefill_trace is not None:
                 seq.prefill_trace.preempt()
             was_running = seq.status == MessageStatus.RUNNING
@@ -708,6 +715,8 @@ class Scheduler:
                 seq.prefix_cache.suppress_match_stats = True
             self.kv_load_coordinator.release_tracking(seq)
             seq.state.evict()
+            if active and seq.status == MessageStatus.WAITING:
+                self._num_preemptions += 1
             if was_running and drop_running_state:
                 seq.state.release_paging_resources()
 
@@ -748,12 +757,10 @@ class Scheduler:
                     raise RuntimeError('PD receive lost its reserved decode state capacity.')
         return running
 
-    def _get_request_cache_usage(self, total_blocks: int):
+    def _get_request_cache_blocks(self) -> int:
         """Return GPU KV blocks referenced by requests, counted once."""
-        if total_blocks == 0:
-            return 0.0
-
-        num_logical_blocks = total_blocks + self.block_manager.num_cpu_blocks
+        # Logical IDs span the full address space, including the reserved GPU range.
+        num_logical_blocks = self.block_manager.num_gpu_blocks + self.block_manager.num_cpu_blocks
         request_block_mask = np.zeros(num_logical_blocks, dtype=np.bool_)
         seen_prefix_anchors = set()
         block_size = self.cache_config.block_size
@@ -788,16 +795,14 @@ class Scheduler:
             request_block_mask[logical_blocks] = True
 
         logical_block_ids = np.flatnonzero(request_block_mask)
-        num_request_gpu_blocks = self.block_manager.allocator.count_gpu_blocks(logical_block_ids)
-        return float(num_request_gpu_blocks) / total_blocks
+        return self.block_manager.allocator.count_gpu_blocks(logical_block_ids)
 
     @property
     def schedule_metrics(self):
-        total_blocks = self.block_manager.num_gpu_blocks
-        free_blocks = self.block_manager.get_num_free_gpu_blocks()
-        cache_usage = 1.0 - free_blocks / total_blocks if total_blocks else 0.0
-        if _envs.enable_request_cache_usage_metric:
-            cache_usage = self._get_request_cache_usage(total_blocks)
+        capacity = self.block_manager.num_gpu_blocks - self.cache_config.num_reserved_gpu_blocks
+        allocated = capacity - self.block_manager.get_num_free_gpu_blocks()
+        used = self._get_request_cache_blocks() if capacity and _envs.enable_request_cache_usage_metric else allocated
+        cache_usage = used / capacity if capacity else 0.0
         external_stats = self.kv_load_coordinator.prefix_cache_stats
         external_prefix_cache_queries = (
             external_stats.num_query_tokens + self.pd_coordinator.external_prefix_cache_queries)
@@ -815,7 +820,19 @@ class Scheduler:
         waiting = (self.num_waiting() + self.num_ready() + self.num_remote_loading()
                    + num_sequences(MessageStatus.WAITING_FOR_MULTIMODALS)
                    + pd_queued + pd_receiving + pd_ready)
+        # Queue entries are inserted in order, including re-admission after preemption.
+        queue = self.seq_manager.get_sequences(MessageStatus.WAITING)
+        oldest = next(iter(queue.values()), None)
+        pressure = SchedulerPressure(
+            capacity=capacity,
+            allocated=allocated,
+            used=used,
+            preemptions=self._num_preemptions,
+            oldest_waiting_seconds=time.monotonic() - oldest.waiting_since if oldest is not None else 0.0,
+            scheduler_id=self._scheduler_id,
+        )
         return ScheduleMetrics(
+            pressure=pressure,
             active_seqs=self.num_running(),
             waiting_seqs=waiting,
             pd_queued_seqs=pd_queued,

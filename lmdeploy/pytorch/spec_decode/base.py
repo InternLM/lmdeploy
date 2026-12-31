@@ -44,6 +44,7 @@ class BaseSpecModelAgent:
         dist_ctx: DistContext,
         device: str = 'cuda',
     ):
+        self.packed_verification = None
         self._enabled = specdecode_config is not None
         self.specdecode_config = specdecode_config
         self.num_spec_tokens = specdecode_config.num_speculative_tokens if specdecode_config is not None else 0
@@ -162,7 +163,7 @@ class BaseSpecModelAgent:
         """Sample target logits and run rejection sampling."""
         pass
 
-    def warmup(self, max_batches: int, target_model_config: ModelConfig):
+    def warmup(self, max_batches: int, target_model_config: ModelConfig, plan=None):
         """warmup."""
         pass
 
