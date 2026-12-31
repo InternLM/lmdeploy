@@ -113,6 +113,20 @@ def test_qwen_literal_tool_argument(vocabulary, complete, batch, skip):
         '', '', [('save_note', {'text': value})])
 
 
+def test_qwen_stream_split_parameter_close(vocabulary):
+    v = vocabulary
+    parser = make_parser(v, reasoning='deepseek-v3', stream=True)
+    assert not parser.requires_output_chunks
+    ids = []
+    for text in ('A</paramX', 'B'):
+        body = CALL.removeprefix('<tool_call>').removesuffix('</tool_call>').replace('hello', text)
+        ids.extend(v.ctl('<tool_call>') + v.enc(body) + v.ctl('</tool_call>'))
+
+    # The byte-level vocabulary splits every inner tag, including the lookalike in the first value.
+    assert parse_ids(v, parser, ids, batch=1, complete=False) == (
+        '', '', [('save_note', {'text': 'A</paramX'}), ('save_note', {'text': 'B'})])
+
+
 @pytest.mark.parametrize(('reasoning', 'tool', 'terminals'), [
     ('default', 'qwen3coder', CONTROL_TAGS),
     ('default', None, CONTROL_TAGS[:2]),
