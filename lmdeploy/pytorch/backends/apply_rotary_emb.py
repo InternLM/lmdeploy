@@ -27,3 +27,4 @@ class ApplyRotaryEmbBuildSpec(BuildSpec[ApplyRotaryEmbImpl]):
     """Request construction of an apply-RoPE operator."""
 
     enable_fp32_compute: bool = False
+    flash_attn_order: bool = False

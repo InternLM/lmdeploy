@@ -10,6 +10,11 @@ from .base import BuildSpec
 class FlashAttentionImpl(ABC):
     """FlashAttention implementation."""
 
+    def forward_packed(self, query: Tensor, key: Tensor, value: Tensor, cu_seqlens: Tensor, max_seqlen: int):
+        starts = cu_seqlens[:-1]
+        lengths = cu_seqlens[1:] - starts
+        return self.forward(query, key, value, starts, lengths, starts, lengths, max_seqlen)
+
     def forward(self,
                 query: Tensor,
                 key: Tensor,
@@ -35,3 +40,4 @@ class FlashAttentionBuildSpec(BuildSpec[FlashAttentionImpl]):
     causal: bool
     sliding_window: int | tuple[int, int] | None
     logit_softcapping: float
+    backend: str | None = None

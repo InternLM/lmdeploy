@@ -1,7 +1,36 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from torch import Tensor
 
-from ..flash_attention import FlashAttentionImpl
+from ..flash_attention import FlashAttentionBuildSpec, FlashAttentionImpl
+
+
+class FA3FlashAttentionImpl(FlashAttentionImpl):
+    """Non-causal self-attention over packed sequences."""
+
+    def __init__(self, spec: FlashAttentionBuildSpec):
+        if spec.causal or spec.sliding_window is not None or spec.logit_softcapping or spec.v_head_dim != spec.head_dim:
+            raise ValueError('FA3 packed attention requires non-causal full attention with equal Q/K/V head dimensions')
+        from .attention import use_fa3
+        if not use_fa3:
+            raise RuntimeError('FA3 packed attention requires FlashAttention-3 on a supported CUDA device')
+        from lmdeploy.pytorch.third_party.flash_attn_interface import flash_attn_varlen_func
+        self.flash_attention_fwd = flash_attn_varlen_func
+        self.scale = spec.head_dim**-0.5 if spec.scale is None else spec.scale
+
+    def forward(self, *args, **kwargs):
+        raise ValueError('FA3 packed attention requires forward_packed with cu_seqlens')
+
+    def forward_packed(self, query: Tensor, key: Tensor, value: Tensor, cu_seqlens: Tensor, max_seqlen: int):
+        return self.flash_attention_fwd(query,
+                                        key,
+                                        value,
+                                        cu_seqlens_q=cu_seqlens,
+                                        cu_seqlens_k=cu_seqlens,
+                                        max_seqlen_q=max_seqlen,
+                                        max_seqlen_k=max_seqlen,
+                                        softmax_scale=self.scale,
+                                        causal=False,
+                                        num_splits=1)
 
 
 class TritonFlashAttentionImpl(FlashAttentionImpl):

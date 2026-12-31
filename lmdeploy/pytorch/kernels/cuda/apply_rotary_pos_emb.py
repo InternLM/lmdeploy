@@ -6,13 +6,16 @@ from torch import Tensor
 
 
 @triton.jit
-def _apply_rotary_impl(x_l, x_h, cos_l, cos_h, sin_l, sin_h, ENABLE_FP32_COMPUTE: tl.constexpr = False):
+def _apply_rotary_impl(x_l, x_h, cos_l, cos_h, sin_l, sin_h, ENABLE_FP32_COMPUTE: tl.constexpr = False,
+                       FLASH_ATTN_ORDER: tl.constexpr = False):
     """Apply rotary positional embedding implementation."""
     # x_l, x_h: [BLOCK, BLOCK_N]
     # cos_l, cos_h, sin_l, sin_h: [BLOCK, BLOCK_N]
 
     if ENABLE_FP32_COMPUTE:
-        # Match FlashAttention RoPE's FP32 multiply-add path.
+        if FLASH_ATTN_ORDER:
+            # Round the sine product first; LLVM can commute a plain sum of products.
+            return x_l * cos_l - x_h * sin_l, tl.fma(x_h, cos_h, x_l * sin_h)
         return x_l * cos_l - x_h * sin_l, x_h * cos_h + x_l * sin_h
 
     # triton 3.4 would do fma 3 times to perform the above computation,
@@ -52,6 +55,7 @@ def apply_rotary_pos_emb_qk_kernel(
     BLOCK_N: tl.constexpr,
     COMPLEX: tl.constexpr = False,
     ENABLE_FP32_COMPUTE: tl.constexpr = False,
+    FLASH_ATTN_ORDER: tl.constexpr = False,
 ):
     """Apply rotary on key AND query kernel."""
     seq_block_id = tl.program_id(1)
@@ -105,7 +109,8 @@ def apply_rotary_pos_emb_qk_kernel(
         if ENABLE_FP32_COMPUTE:
             q_l, q_h = q_l.to(tl.float32), q_h.to(tl.float32)
 
-        qe_l, qe_h = _apply_rotary_impl(q_l, q_h, cos_l, cos_h, sin_l, sin_h, ENABLE_FP32_COMPUTE)
+        qe_l, qe_h = _apply_rotary_impl(q_l, q_h, cos_l, cos_h, sin_l, sin_h, ENABLE_FP32_COMPUTE,
+                                         FLASH_ATTN_ORDER)
 
         tl.store(qel_ptrs, qe_l, mask=seq_mask)
         tl.store(qeh_ptrs, qe_h, mask=seq_mask)
@@ -126,7 +131,8 @@ def apply_rotary_pos_emb_qk_kernel(
         if ENABLE_FP32_COMPUTE:
             k_l, k_h = k_l.to(tl.float32), k_h.to(tl.float32)
 
-        ke_l, ke_h = _apply_rotary_impl(k_l, k_h, cos_l, cos_h, sin_l, sin_h, ENABLE_FP32_COMPUTE)
+        ke_l, ke_h = _apply_rotary_impl(k_l, k_h, cos_l, cos_h, sin_l, sin_h, ENABLE_FP32_COMPUTE,
+                                         FLASH_ATTN_ORDER)
 
         tl.store(kel_ptrs, ke_l, mask=seq_mask)
         tl.store(keh_ptrs, ke_h, mask=seq_mask)
@@ -139,7 +145,8 @@ def apply_rotary_pos_emb(q: Tensor,
                          q_embed: Tensor = None,
                          k_embed: Tensor = None,
                          complex_mode: bool = False,
-                         enable_fp32_compute: bool = False):
+                         enable_fp32_compute: bool = False,
+                         flash_attn_order: bool = False):
     """Apply rotary positional embedding on query and key.
 
     Args:
@@ -156,6 +163,7 @@ def apply_rotary_pos_emb(q: Tensor,
             cos/sin should be (seq_len, dim).
         enable_fp32_compute (bool): Compute Q/K and table products in FP32,
             then cast on store. Defaults to False.
+        flash_attn_order: Use FlashAttention's product order for FP32 rotation.
 
     Returns:
         tuple[Tensor, Tensor]: Embedded query and key.
@@ -228,6 +236,7 @@ def apply_rotary_pos_emb(q: Tensor,
                                          BLOCK_N=BLOCK_N,
                                          COMPLEX=complex_mode,
                                          ENABLE_FP32_COMPUTE=enable_fp32_compute,
+                                         FLASH_ATTN_ORDER=flash_attn_order,
                                          num_warps=num_warps,
                                          num_stages=num_stages)
 
