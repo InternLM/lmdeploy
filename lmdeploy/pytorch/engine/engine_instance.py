@@ -276,12 +276,16 @@ class EngineInstance(EngineInstanceBase):
         with _shared_store() as store:
             return await store.truncate.remote(key, num_rows)
 
-    async def _get_extra_outputs(self, resp: Response, num_all_ids: int, routed_experts_start_len: int = 0):
+    async def _get_extra_outputs(self,
+                                 resp: Response,
+                                 num_all_ids: int,
+                                 routed_experts_start_len: int = 0,
+                                 routed_experts_format: str = 'auto'):
         """Get extra outputs."""
         outputs = dict(routed_experts=None)
         routed_experts = resp.data.get('routed_experts', None) if resp.data else None
         if routed_experts is not None and resp.type in [ResponseType.FINISH, ResponseType.CANCEL]:
-            if self._enable_transfer_obj_ref:
+            if self._enable_transfer_obj_ref and routed_experts_format != 'base64':
                 # validate experts
                 num_expected_experts = num_all_ids - 1
                 if routed_experts.shape[0] != num_expected_experts:
@@ -356,6 +360,8 @@ class EngineInstance(EngineInstanceBase):
                 raise ValueError(f'logprob_extra_token_ids must be in [0, {vocab_size})')
         if gen_config.routed_experts_start_len > len(input_ids):
             raise ValueError('routed_experts_start_len must not exceed the prompt length')
+        if gen_config.routed_experts_format == 'ray' and not self._enable_transfer_obj_ref:
+            raise ValueError('routed_experts_format="ray" requires a Ray executor with routed experts transfer')
         sampling_param = SamplingParam.from_gen_config(gen_config=gen_config)
         session_added = False
         try:
@@ -424,7 +430,7 @@ class EngineInstance(EngineInstanceBase):
                     # Sleep cleanup can mark the shared response CANCEL while registration is pending.
                     terminal_type = resp.type
                     extra_outputs = await self._get_extra_outputs(
-                        resp, num_all_ids, gen_config.routed_experts_start_len)
+                        resp, num_all_ids, gen_config.routed_experts_start_len, gen_config.routed_experts_format)
                     routed_experts = extra_outputs.get('routed_experts', None)
 
                     logger.debug(f'session[{session_id}] finish: num_out_ids={num_ids}.')

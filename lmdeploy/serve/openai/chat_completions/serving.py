@@ -15,6 +15,7 @@ from lmdeploy.serve.core.chat_runner import (
 )
 from lmdeploy.serve.core.exceptions import RequestError
 from lmdeploy.serve.core.pd import parse_pd_request
+from lmdeploy.serve.core.routed_experts import encode_routed_experts_for_http
 from lmdeploy.serve.observability.request_trace import trace_frame
 from lmdeploy.serve.openai.endpoints.common import validate_request
 from lmdeploy.serve.openai.errors import (
@@ -252,7 +253,7 @@ def register(router: APIRouter, server_context) -> None:
                 logprobs=logprobs,
                 output_token_logprobs=output_token_logprobs,
                 output_ids=output_ids,
-                routed_experts=routed_experts)
+                routed_experts=encode_routed_experts_for_http(routed_experts, request.routed_experts_format))
             choice_data = maybe_filter_parallel_tool_calls(
                 choice_data, request)
             response = ChatCompletionStreamResponse(
@@ -380,8 +381,8 @@ def register(router: APIRouter, server_context) -> None:
             output_token_logprobs=output_token_logprobs,
             finish_reason=res.finish_reason,
             output_ids=res.token_ids if request.return_token_ids else None,
-            routed_experts=res.routed_experts
-            if request.return_routed_experts else None,
+            routed_experts=(encode_routed_experts_for_http(res.routed_experts, request.routed_experts_format)
+                            if request.return_routed_experts else None),
         )
         choice_data = maybe_filter_parallel_tool_calls(choice_data, request)
         choices.append(choice_data)

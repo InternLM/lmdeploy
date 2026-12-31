@@ -7,6 +7,8 @@ from http import HTTPStatus
 
 from fastapi import Request
 
+from lmdeploy.serve.core.routed_experts import validate_routed_experts_format
+
 from ..adapter import enabled_tools, get_model_list
 from ..errors import create_error_response
 from ..protocol import MessagesRequest
@@ -78,6 +80,9 @@ def _validate_extended_outputs(request: MessagesRequest, server_context):
             HTTPStatus.BAD_REQUEST,
             ('routed experts requested but not configured in engine configuration. '
              'May start the api_server with --enable-return-routed-experts flag.'))
+    format_error = validate_routed_experts_format(engine_config, request.routed_experts_format)
+    if format_error is not None:
+        return create_error_response(HTTPStatus.BAD_REQUEST, format_error)
 
     return None
 

@@ -10,7 +10,8 @@ import shortuuid
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_core import PydanticCustomError
 
-RoutedExperts = list[list[list[int]]] | str | None
+from lmdeploy.messages import RoutedExpertsFormat, RoutedExpertsPayload
+
 MessageStopReason = Literal['end_turn', 'max_tokens', 'stop_sequence', 'tool_use', 'parse_error']
 ReasoningEffort = Literal['low', 'medium', 'high', 'xhigh', 'max']
 LOCAL_THINKING_SIGNATURE = 'lmdeploy-local'
@@ -166,6 +167,10 @@ class MessagesRequest(BaseModel):
         default=0, ge=0, strict=True,
         description='Absolute start position of returned routing rows; does not limit prefix caching.',
     )
+    routed_experts_format: RoutedExpertsFormat = Field(
+        default='auto',
+        description='Transport/encoding of routed experts: auto, ray or base64.',
+    )
     return_token_ids: bool | None = Field(
         default=False,
         description=('Whether to include output token IDs in the response. '
@@ -252,7 +257,7 @@ class MessagesResponse(BaseModel):
     output_ids: list[int] | None = None
     prompt_token_ids: list[int] | None = None
     output_token_logprobs: list[tuple[float, int]] | None = None  # (logprob, token_id)
-    routed_experts: RoutedExperts = None
+    routed_experts: RoutedExpertsPayload = None
 
 
 class StreamTextBlock(BaseModel):
@@ -373,7 +378,7 @@ class MessageDeltaEvent(BaseModel):
     type: Literal['message_delta'] = 'message_delta'
     delta: MessageDelta
     usage: MessageDeltaUsage
-    routed_experts: RoutedExperts = None
+    routed_experts: RoutedExpertsPayload = None
 
 
 class MessageStopEvent(BaseModel):

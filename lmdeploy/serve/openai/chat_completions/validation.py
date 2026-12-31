@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from lmdeploy.messages import PytorchEngineConfig
+from lmdeploy.serve.core.routed_experts import validate_routed_experts_format
 from lmdeploy.serve.openai.protocol import ChatCompletionRequest
 
 # Upper bound for `n` (number of choices). Each choice is a separate
@@ -119,5 +120,8 @@ def check_request(request: ChatCompletionRequest,
             return (
                 'routed experts requested but not configured in engine configuration. '
                 'May start api_server with --enable-return-routed-experts flag.')
+    format_error = validate_routed_experts_format(engine_config, request.routed_experts_format)
+    if format_error is not None:
+        return format_error
 
     return ''
