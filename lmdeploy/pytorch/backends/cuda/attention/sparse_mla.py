@@ -454,13 +454,24 @@ class TileLangSparseMLAImpl(FlashMLASparseImpl):
         block_size = k_cache.size(1)
         max_q_seqlen = self._get_max_q_seqlen(query, attn_metadata)
 
-        # BF16 MLA stores no separate V payload, so physical K blocks are contiguous.
-        storage_k = k_cache.view(-1, *k_cache.shape[2:])
-        indices = self.index_mapper.map_paged_decode(
+        # Zero-copy page-major view: the pool may stride pages beyond their
+        # payload, so expose each 64-token-aligned row through as_strided
+        # instead of flattening with view().
+        index_stride = self._BF16_CACHE_INDEX_STRIDE
+        block_stride, token_stride = k_cache.stride()[:2]
+        last_token_offset = ((k_cache.size(0) - 1) * block_stride
+                             + (block_size - 1) * token_stride)
+        storage_rows = last_token_offset // index_stride + 1
+        storage_k = k_cache.as_strided((storage_rows, *k_cache.shape[2:]),
+                                       (index_stride, *k_cache.stride()[2:]))
+        indices = self.index_mapper.map_strided_decode(
             nsa_indices,
             attn_metadata.block_offsets,
             max_q_seqlen,
             block_size,
+            block_stride,
+            token_stride,
+            index_stride,
         )
         indices = indices.flatten(0, 1)[:, None]
         return self._tilelang_sparse_mla_forward(query, storage_k, indices,
@@ -508,4 +519,6 @@ def build_sparse_decode_impl(**kwargs):
     if envs.sparse_mla_backend == 'flashinfer':
         from .flashinfer_sparse import FlashInferSparseMLAImpl
         return FlashInferSparseMLAImpl(**kwargs)
+    if envs.sparse_mla_backend == 'tilelang':
+        return TileLangSparseMLAImpl(**kwargs)
     return FlashMLASparseImpl(**kwargs)
