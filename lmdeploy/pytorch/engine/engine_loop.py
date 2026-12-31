@@ -681,6 +681,11 @@ class EngineLoop:
         # _make_infer_outputs advances history; only then can soft reservations
         # be released.
         self.scheduler.release_completed_prefill_reservations(running)
+        # History has advanced: this batch's tokens are no longer in flight.
+        # The next awaited batch re-registers itself in update_running_seqs.
+        inputs_maker = getattr(self, 'inputs_maker', None)
+        if inputs_maker is not None and hasattr(inputs_maker, 'clear_inflight_decode_ids'):
+            inputs_maker.clear_inflight_decode_ids()
         return step_outputs
 
     async def _main_loop_get_outputs(
