@@ -105,6 +105,23 @@ def test_scale_mixes_boundary_and_graph_updates(rows, eps):
         torch.testing.assert_close(out, rms_scale(mixes, x, eps=eps), atol=0, rtol=0)
 
 
+def test_scale_mixes_rejects_non_contiguous_inputs():
+    from lmdeploy.pytorch.kernels.cuda.dsv4.hc_pre_fused import hc_scale_mixes
+
+    mixes = torch.randn(2, 24, device='cuda', dtype=torch.float32)
+    x = torch.randn(2, 16384, device='cuda', dtype=torch.float32)
+
+    mixes_padded = torch.empty(2, 48, device='cuda', dtype=torch.float32)
+    mixes_padded[:, ::2] = mixes
+    with pytest.raises(AssertionError, match='mixes must be contiguous'):
+        hc_scale_mixes(mixes_padded[:, ::2], x, 1e-6)
+
+    x_padded = torch.empty(2, 2 * 16384, device='cuda', dtype=torch.float32)
+    x_padded[:, ::2] = x
+    with pytest.raises(AssertionError, match='x_fp32 must be contiguous'):
+        hc_scale_mixes(mixes, x_padded[:, ::2], 1e-6)
+
+
 @pytest.mark.parametrize('rows', ROWS)
 @pytest.mark.parametrize('cached_fp32', [False, True])
 @torch.inference_mode()
