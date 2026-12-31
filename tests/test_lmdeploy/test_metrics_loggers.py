@@ -321,6 +321,32 @@ def test_progress_starts_at_first_snapshot_even_at_tick_zero(with_pressure):
         assert _get_sample_value(updated, {}) == now
 
 
+def test_pd_receive_ages_are_snapshot_gauges():
+    import pickle
+
+    from lmdeploy.messages import SchedulerPressure
+
+    logger = PrometheusStatLogger('test-model', max_model_len=16)
+    stats = SchedulerStats()
+    pressure = SchedulerPressure(16, 0, 0, 0, 0)
+    labels = {'model_name': 'test-model', 'engine': '0'}
+    name = 'lmdeploy:pd_oldest_request_seconds'
+
+    def record(ages):
+        pressure.pd_stage_ages = ages
+        snapshot = pickle.loads(pickle.dumps(ScheduleMetrics(pressure=pressure)))
+        stats.update_from_schedule_metrics(snapshot)
+        logger.record_schedule(stats)
+
+    record(None)
+    assert prometheus_client.REGISTRY.get_sample_value(name, labels | {'stage': 'queued'}) is None
+    for sample in [(1., 2., 3.), (1., 2., 3.), (0., 0., 0.)]:
+        ages = dict(zip(('queued', 'receiving', 'ready'), sample))
+        record(ages)
+        for stage, value in ages.items():
+            assert _get_sample_value(name, labels | {'stage': stage}) == value
+
+
 def test_scheduler_pressure_tracks_progress_and_engine_restarts():
     from lmdeploy.messages import SchedulerPressure
 

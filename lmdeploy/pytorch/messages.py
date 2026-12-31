@@ -209,6 +209,10 @@ class MessageStatus(enum.Enum):
     MIGRATION_DONE = enum.auto()
 
 
+PD_RECEIVING_STATES = (MessageStatus.MIGRATION_READY, MessageStatus.MIGRATION_RUNNING)
+_TIMED_QUEUES = (MessageStatus.WAITING, MessageStatus.MIGRATION_WAITING, *PD_RECEIVING_STATES,
+                 MessageStatus.MIGRATION_DONE)
+
 SeqMap = dict[int, 'SchedulerSequence']
 
 
@@ -275,7 +279,7 @@ class SequenceManager:
         status_map = self._status_seq_map[status]
         self._seq_map[seq_id] = seq
         status_map[seq_id] = seq
-        if status == MessageStatus.WAITING:
+        if status in _TIMED_QUEUES:
             seq.waiting_since = time.monotonic()
 
     def unregister_sequence(self, seq: 'SchedulerSequence'):
@@ -298,7 +302,9 @@ class SequenceManager:
         if seq_id in old_status_map:
             old_status_map.pop(seq_id)
             new_status_map[seq_id] = seq
-            if new_status == MessageStatus.WAITING:
+            # Preparation and transfer form one receiving stage, including in the existing counts.
+            if new_status in _TIMED_QUEUES and not (old_status in PD_RECEIVING_STATES
+                                                    and new_status in PD_RECEIVING_STATES):
                 seq.waiting_since = time.monotonic()
 
 

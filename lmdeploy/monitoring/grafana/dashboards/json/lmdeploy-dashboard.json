@@ -4831,6 +4831,220 @@
         },
         "overrides": []
       }
+    },
+    {
+      "id": 60,
+      "type": "row",
+      "title": "07   PD Decode · KV Receive",
+      "collapsed": true,
+      "panels": [
+        {
+          "id": 61,
+          "type": "timeseries",
+          "title": "Pending KV Receives",
+          "description": "Requests on healthy Decode workers awaiting admission, preparing or transferring KV, or ready for scheduling. All three stages are included in Waiting Requests.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum((lmdeploy:num_pd_requests_queued{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"decode\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - (lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"} > 0)) < 45))",
+              "legendFormat": "Queued",
+              "editorMode": "code",
+              "instant": false,
+              "range": true,
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "format": "time_series"
+            },
+            {
+              "refId": "B",
+              "expr": "sum((lmdeploy:num_pd_requests_receiving{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"decode\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - (lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"} > 0)) < 45))",
+              "legendFormat": "Receiving",
+              "editorMode": "code",
+              "instant": false,
+              "range": true,
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "format": "time_series"
+            },
+            {
+              "refId": "C",
+              "expr": "sum((lmdeploy:num_pd_requests_ready{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"decode\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - (lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"} > 0)) < 45))",
+              "legendFormat": "Ready",
+              "editorMode": "code",
+              "instant": false,
+              "range": true,
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "format": "time_series"
+            }
+          ],
+          "gridPos": {
+            "x": 0,
+            "y": 145,
+            "w": 12,
+            "h": 8
+          },
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "min": 0,
+              "noValue": "N/A",
+              "color": {
+                "mode": "palette-classic"
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "value": null,
+                    "color": "green"
+                  }
+                ]
+              },
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 4,
+                "showPoints": "never",
+                "spanNulls": false,
+                "lineInterpolation": "linear",
+                "drawStyle": "line",
+                "axisCenteredZero": false
+              }
+            },
+            "overrides": []
+          }
+        },
+        {
+          "id": 62,
+          "type": "timeseries",
+          "title": "Oldest Request by Receive Stage",
+          "description": "Longest current stay in each stage across healthy Decode workers reporting ages. Receiving includes preparation and transfer. Empty stages report zero. Short stays between scheduler snapshots may be missed.",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "max((lmdeploy:pd_oldest_request_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"queued\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"decode\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - (lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"} > 0)) < 45))",
+              "legendFormat": "Queued",
+              "editorMode": "code",
+              "instant": false,
+              "range": true,
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "format": "time_series"
+            },
+            {
+              "refId": "B",
+              "expr": "max((lmdeploy:pd_oldest_request_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"receiving\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"decode\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - (lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"} > 0)) < 45))",
+              "legendFormat": "Receiving",
+              "editorMode": "code",
+              "instant": false,
+              "range": true,
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "format": "time_series"
+            },
+            {
+              "refId": "C",
+              "expr": "max((lmdeploy:pd_oldest_request_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\",stage=\"ready\"}) and on (pd_group,pd_role,job,instance) (up{pd_group=\"$pd_group\",instance=~\"$instance\",pd_role=~\"decode\"} == 1) and on (pd_group,pd_role,job,instance,model_name,engine) ((time() - (lmdeploy:scheduler_last_update_timestamp_seconds{pd_group=\"$pd_group\",instance=~\"$instance\",model_name=\"$model_name\",pd_role=~\"decode\"} > 0)) < 45))",
+              "legendFormat": "Ready",
+              "editorMode": "code",
+              "instant": false,
+              "range": true,
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "format": "time_series"
+            }
+          ],
+          "gridPos": {
+            "x": 12,
+            "y": 145,
+            "w": 12,
+            "h": 8
+          },
+          "options": {
+            "legend": {
+              "calcs": [
+                "lastNotNull"
+              ],
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "min": 0,
+              "noValue": "N/A",
+              "color": {
+                "mode": "palette-classic"
+              },
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "value": null,
+                    "color": "green"
+                  }
+                ]
+              },
+              "custom": {
+                "lineWidth": 2,
+                "fillOpacity": 4,
+                "showPoints": "never",
+                "spanNulls": false,
+                "lineInterpolation": "linear",
+                "drawStyle": "line",
+                "axisCenteredZero": false
+              }
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "gridPos": {
+        "x": 0,
+        "y": 144,
+        "w": 24,
+        "h": 1
+      }
     }
   ]
 }

@@ -21,7 +21,14 @@ from lmdeploy.utils import get_logger
 from ..config import CacheConfig, SchedulerConfig, SSMStateCapacity
 from ..disagg.config import EngineRole
 from ..kv_connector import KVConnectorStepInput
-from ..messages import MessageStatus, SchedulerSequence, SchedulerSession, SequenceManager, SequenceMeta
+from ..messages import (
+    PD_RECEIVING_STATES,
+    MessageStatus,
+    SchedulerSequence,
+    SchedulerSession,
+    SequenceManager,
+    SequenceMeta,
+)
 from .block_manager import build_block_manager
 from .block_trie import BlockTrie
 from .compact_state import SSMStateManager
@@ -820,6 +827,24 @@ class Scheduler:
         logical_block_ids = np.flatnonzero(request_block_mask)
         return self.block_manager.allocator.count_gpu_blocks(logical_block_ids)
 
+    def _oldest_queue_age(self, status: MessageStatus, now: float) -> float:
+        """Read the first entry in queue order, including re-admission after
+        preemption."""
+        oldest = next(iter(self.seq_manager.get_sequences(status).values()), None)
+        return now - oldest.waiting_since if oldest is not None else 0.0
+
+    def _pd_stage_ages(self, now: float) -> dict[str, float] | None:
+        """Measure pending Decode receives at the same instant as the ordinary
+        queue."""
+        if self.cache_config.role != EngineRole.Decode:
+            return None
+        # Receivers can start transfer out of admission order. Only scan the admitted set.
+        starts = (seq.waiting_since for state in PD_RECEIVING_STATES
+                  for seq in self.seq_manager.get_sequences(state).values())
+        return dict(queued=self._oldest_queue_age(MessageStatus.MIGRATION_WAITING, now),
+                    receiving=now - min(starts, default=now),
+                    ready=self._oldest_queue_age(MessageStatus.MIGRATION_DONE, now))
+
     @property
     def schedule_metrics(self):
         capacity = self.block_manager.num_gpu_blocks - self.cache_config.num_reserved_gpu_blocks
@@ -837,21 +862,19 @@ class Scheduler:
         ) if external_prefix_cache_enabled else None
         num_sequences = self.seq_manager.num_sequences
         pd_queued = num_sequences(MessageStatus.MIGRATION_WAITING)
-        pd_receiving = (num_sequences(MessageStatus.MIGRATION_READY)
-                        + num_sequences(MessageStatus.MIGRATION_RUNNING))
+        pd_receiving = sum(num_sequences(state) for state in PD_RECEIVING_STATES)
         pd_ready = num_sequences(MessageStatus.MIGRATION_DONE)
         waiting = (self.num_waiting() + self.num_ready() + self.num_remote_loading()
                    + num_sequences(MessageStatus.WAITING_FOR_MULTIMODALS)
                    + pd_queued + pd_receiving + pd_ready)
-        # Queue entries are inserted in order, including re-admission after preemption.
-        queue = self.seq_manager.get_sequences(MessageStatus.WAITING)
-        oldest = next(iter(queue.values()), None)
+        now = time.monotonic()
         pressure = SchedulerPressure(
             capacity=capacity,
             allocated=allocated,
             used=used,
             preemptions=self._num_preemptions,
-            oldest_waiting_seconds=time.monotonic() - oldest.waiting_since if oldest is not None else 0.0,
+            oldest_waiting_seconds=self._oldest_queue_age(MessageStatus.WAITING, now),
+            pd_stage_ages=self._pd_stage_ages(now),
             scheduler_id=self._scheduler_id,
         )
         return ScheduleMetrics(

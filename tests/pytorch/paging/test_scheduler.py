@@ -156,6 +156,58 @@ class TestScheduler:
 
         assert scheduler.schedule_metrics.cache_usage == 0.0
 
+    def test_pd_stage_ages_follow_current_membership(self, scheduler, monkeypatch):
+        from lmdeploy.pytorch.disagg.config import EngineRole
+
+        now = 10.
+        clock = SimpleNamespace(monotonic=lambda: now)
+        monkeypatch.setattr('lmdeploy.pytorch.messages.time', clock)
+        monkeypatch.setattr('lmdeploy.pytorch.paging.scheduler.time', clock)
+        assert scheduler.schedule_metrics.pressure.pd_stage_ages is None
+        scheduler.cache_config.role = EngineRole.Decode
+
+        def receive(sid):
+            request = MigrationRequest(protocol=MigrationProtocol.RDMA, remote_engine_id='prefill',
+                                       remote_session_id=sid, remote_token_id=8, remote_block_ids=[1])
+            return scheduler.add_session(sid).add_sequence([1], migration_request=request)
+
+        def check(queued=0, receiving=0, ready=0):
+            metrics = scheduler.schedule_metrics
+            assert metrics.waiting_seqs == metrics.pd_queued_seqs + metrics.pd_receiving_seqs + metrics.pd_ready_seqs
+            assert metrics.pressure.oldest_waiting_seconds == 0
+            assert metrics.pressure.pd_stage_ages == dict(queued=queued, receiving=receiving, ready=ready)
+
+        first = receive(1)
+        now = 12.
+        second = receive(2)
+        check(queued=2)
+        first.state.activate()
+        now = 13.
+        check(queued=1, receiving=1)
+        second.state.activate()
+        second.state.activate()
+        now = 15.
+        # Transfer starts out of admission order. Both stay in the same receiving stage.
+        first.state.activate()
+        check(receiving=3)
+        first.state.finish()
+        now = 17.
+        check(receiving=4, ready=2)
+        scheduler.end_session(2)
+        check(ready=2)
+        scheduler.end_session(1)
+        check()
+
+        third = receive(3)
+        now = 20.
+        third.state.activate()
+        now = 21.
+        third.state.evict()
+        now = 23.
+        check(queued=2)
+        scheduler.end_session(3)
+        check()
+
     def test_waiting_metrics_cover_pd_and_media_but_exclude_preserved_exports(self, scheduler):
         from lmdeploy.pytorch.paging.seq_states import StateBase
 

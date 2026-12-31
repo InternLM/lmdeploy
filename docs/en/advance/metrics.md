@@ -19,6 +19,10 @@ instead, including blocks retained for prefix reuse.
   increment it. `lmdeploy:evicted_blocks_total` counts prefix cache blocks evicted.
 - `lmdeploy:oldest_waiting_seconds` measures the current stay of the oldest ordinary waiting sequence. It
   resets on requeue and excludes separate PD, media and remote load queues.
+- On PyTorch Decode workers, `lmdeploy:pd_oldest_request_seconds{stage}` reports the longest current stay
+  in each receive stage. `queued` waits for admission, `receiving` includes preparation and KV transfer,
+  and `ready` waits for scheduling after import. Re-entry restarts the timer. An empty stage reports zero.
+  Short stays can fall between scheduler snapshots.
 - On PyTorch and TurboMind, `lmdeploy:scheduler_last_progress_timestamp_seconds` is zero before the first
   successful poll. That poll establishes a baseline even at tick zero. Later polls update it on a tick change.
   A tick tracks scheduler dispatch, including connector-only work. Use token throughput to check model output.
@@ -295,6 +299,9 @@ scrape_configs:
   counts per bucket. Empty windows leave gaps. MTP needs speculative decoding.
 - **Request Queue Time** includes both old and new workers in the mean. Percentiles use only workers with
   fine buckets starting at 1 ms throughout the window. They can cover fewer workers during a rolling upgrade.
+- Expand **PD Decode · KV Receive** for the pending count and maximum age by stage on healthy Decode workers.
+  The stage counts are included in **Waiting Requests**. During an upgrade, only workers reporting ages
+  contribute to the maximum. The row stays collapsed by default for Hybrid deployments.
 - **External KV Tokens · Decode** separates queries and matches. PD admission and completion can occur in
   different windows. These counters may also include Store traffic. Their ratio cannot measure PD success.
 - Means, percentiles, heatmaps and token ratios use observed changes between scrapes. A worker needs at

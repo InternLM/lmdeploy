@@ -17,6 +17,9 @@ LMDeploy 通过 Prometheus 暴露监控指标，并通过 Grafana 提供可视�
   `lmdeploy:evicted_blocks_total` 统计淘汰的前缀缓存块数。
 - `lmdeploy:oldest_waiting_seconds` 统计普通等待队列中最早入队序列本次等待的时间。重新排队重新计时，
   独立的 PD、媒体和远程加载队列不计入该指标。
+- PyTorch Decode 实例的 `lmdeploy:pd_oldest_request_seconds{stage}` 展示每个接收阶段中当前停留最久的请求已停留的秒数。
+  `queued` 表示等待准入，`receiving` 包含准备和传输 KV 的时间，`ready` 表示导入后等待调度。
+  重新进入阶段时重新计时，阶段为空时归零。两次调度采样之间完成的短请求可能不会出现在快照中。
 - PyTorch 和 TurboMind 的 `lmdeploy:scheduler_last_progress_timestamp_seconds` 在首次成功采集前为零。
   首次采集即使 tick 为零也会记录基准时间，之后在 tick 变化时更新。仅处理连接器任务也会推进调度 tick，模型输出请查看 Token 吞吐。
   结合 `lmdeploy:scheduler_last_update_timestamp_seconds` 和积压请求判断，空闲实例可能长时间没有调度。
@@ -259,6 +262,8 @@ scrape_configs:
 - `Rate Window` 控制速率、均值和分位数的滚动窗口。长度热力图展示每个桶的实测请求数。缺少样本时曲线留空。
   MTP 需要开启投机解码。`Worker RPS` 统计引擎 FINISH 事件速率。
 - `Request Queue Time` 的均值同时覆盖新旧实例。分位数仅合并窗口内持续提供从 1 毫秒起分桶的实例，滚动升级期间覆盖范围可能更小。
+- 展开 `PD Decode · KV Receive` 可查看健康 Decode 实例按阶段汇总的请求数和最长停留时间。
+  各阶段请求数已计入 `Waiting Requests`。滚动升级期间，最长时间仅覆盖已上报时长的实例。该区域默认折叠，方便混合部署使用。
 - `External KV Tokens · Decode` 分别展示外部查询与命中速率。PD 接收的准入与完成可能落在不同窗口，
   计数也可能包含 Store 流量，因此两者相除无法得到 PD 接收成功率。
 - 均值、分位数、热力图和 Token 比例使用采样间的实测增量。同一实例参与计算的计数器至少要有两个采样且采样数一致。

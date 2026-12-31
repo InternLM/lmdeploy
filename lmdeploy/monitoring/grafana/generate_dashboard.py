@@ -177,10 +177,11 @@ def choices(name, label, values):
 
 
 class Dashboard:
-    """Classic Grafana JSON, with expanded rows and deterministic panel IDs."""
+    """Classic Grafana JSON with deterministic panel IDs."""
 
     def __init__(self):
         self.panels = []
+        self._section = self.panels
         self.variables = [
             dict(
                 name='DS_PROMETHEUS',
@@ -231,11 +232,12 @@ class Dashboard:
         self.height = max(self.height, h)
         return pos
 
-    def row(self, pid, title):
-        """Start an expanded section spanning the full Grafana grid."""
-        self.panels.append(
-            dict(id=pid, type='row', title=title, collapsed=False, panels=[], gridPos=self._position(pid, 24, 1))
-        )
+    def row(self, pid, title, *, collapsed=False):
+        """Grafana stores collapsed panels inside their row and expanded panels
+        at the top level."""
+        row = dict(id=pid, type='row', title=title, collapsed=collapsed, panels=[], gridPos=self._position(pid, 24, 1))
+        self.panels.append(row)
+        self._section = row['panels'] if collapsed else self.panels
 
     def panel(
         self,
@@ -325,7 +327,7 @@ class Dashboard:
             )
             if kind == 'bargauge':
                 options.update(displayMode='basic', showUnfilled=True, valueMode='text', namePlacement='top')
-        self.panels.append(
+        self._section.append(
             dict(
                 id=pid,
                 type=kind,
@@ -565,10 +567,28 @@ def health(d):
             'ops', desc='Failed output processing or scheduler polling attempts per second.')
 
 
+def pd_receive(d):
+    """Keep split-only diagnostics out of the default Hybrid view."""
+    d.row(60, '07   PD Decode · KV Receive', collapsed=True)
+    counts, ages = [], []
+    for stage in ('queued', 'receiving', 'ready'):
+        count = selector('num_pd_requests_' + stage, 'decode')
+        age = selector('pd_oldest_request_seconds', 'decode', f'stage="{stage}"')
+        counts.append((stage.title(), aggregate(healthy(count, 'decode'))))
+        ages.append((stage.title(), aggregate(healthy(age, 'decode'), op='max')))
+    d.panel(61, 'Pending KV Receives', counts,
+            desc='Requests on healthy Decode workers awaiting admission, preparing or transferring KV, '
+            'or ready for scheduling. All three stages are included in Waiting Requests.')
+    d.panel(62, 'Oldest Request by Receive Stage', ages, 's',
+            desc='Longest current stay in each stage across healthy Decode workers reporting ages. '
+            'Receiving includes preparation and transfer. Empty stages report zero. '
+            'Short stays between scheduler snapshots may be missed.')
+
+
 def build():
     """Assemble the provisioned dashboard without writing to disk."""
     d = Dashboard()
-    for section in (overview, latency, cache, load, profile, health):
+    for section in (overview, latency, cache, load, profile, health, pd_receive):
         section(d)
     return d
 
