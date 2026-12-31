@@ -176,12 +176,17 @@ async def async_request_openai_completions(
             'ignore_eos': not args.disable_ignore_eos,
             **request_func_input.extra_request_body,
         }
+        if payload['stream']:
+            # The server only reports token usage for streams on request
+            payload.setdefault('stream_options', {'include_usage': True})
         headers = {'Authorization': f"Bearer {os.environ.get('OPENAI_API_KEY')}"}
 
         output = RequestFuncOutput()
         output.prompt_len = request_func_input.prompt_len
 
         generated_text = ''
+        # Fall back to the requested length if the server reports no usage
+        output_len = request_func_input.output_len
         ttft = 0.0
         st = time.perf_counter()
         most_recent_timestamp = st
@@ -201,9 +206,10 @@ async def async_request_openai_completions(
                             data = json.loads(chunk)
 
                             # NOTE: Some completion API might have a last
-                            # usage summary response without a token so we
-                            # want to check a token was generated
-                            if data['choices'][0]['text']:
+                            # usage summary response without a token, or
+                            # with empty choices, so we want to check a
+                            # token was generated
+                            if data['choices'] and data['choices'][0]['text']:
                                 timestamp = time.perf_counter()
                                 # First token
                                 if ttft == 0.0:
@@ -217,10 +223,12 @@ async def async_request_openai_completions(
                                 most_recent_timestamp = timestamp
                                 generated_text += data['choices'][0]['text']
 
+                            output_len = (data.get('usage') or {}).get('completion_tokens', output_len)
+
                     output.generated_text = generated_text
                     output.success = True
                     output.latency = latency
-                    output.output_len = request_func_input.output_len
+                    output.output_len = output_len
                 else:
                     output.error = response.reason or ''
                     output.success = False
