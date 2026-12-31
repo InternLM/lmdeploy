@@ -2240,6 +2240,22 @@ class TestResetGraphRunner:
 
 class TestModelAgentWakeup:
 
+    def test_level1_trims_after_both_weight_moves(self, monkeypatch):
+        from lmdeploy.pytorch.engine.model_agent import agent as module
+
+        events = []
+        agent, _, _, _ = self._make_level2_agent((256, 128))
+        model = torch.nn.Linear(1, 1)
+        model.to = lambda device: events.append('target')
+        agent.patched_model.model = model
+        agent.spec_agent.get_model = lambda: SimpleNamespace(to=lambda device: events.append('draft'))
+        monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
+        monkeypatch.setattr(module, 'trim_cpu_memory', lambda: events.append('trim'))
+
+        agent.wakeup(['weights'])
+
+        assert events == ['target', 'draft', 'trim']
+
     @staticmethod
     def _make_level2_agent(rebuilt_block_nbytes, compact=False):
         from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
@@ -2322,8 +2338,8 @@ class TestModelAgentWakeup:
         assert agent.misc_config.empty_init is False
 
     @pytest.mark.parametrize('dp', [1, 2])
-    @pytest.mark.parametrize('pageable_offload', [False, True])
-    def test_sleep_clears_middle_chunk_carryover_state(self, event_loop, monkeypatch, pageable_offload, dp):
+    @pytest.mark.parametrize('level', [1, 2])
+    def test_sleep_clears_middle_chunk_carryover_state(self, event_loop, monkeypatch, level, dp):
         from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, SleepWakeupState
         from lmdeploy.pytorch.spec_decode.spec_agent import SpecModelAgent
 
@@ -2370,7 +2386,6 @@ class TestModelAgentWakeup:
         spec_agent = SpecModelAgent.__new__(SpecModelAgent)
         spec_agent.packed_verification = None
         spec_agent.proposer = type('Proposer', (), {'model': _SpecGraphRunner()})()
-        spec_agent.proposer.model.model.prefer_pageable_cpu_offload = pageable_offload
         spec_agent.cache_engine = object()
 
         @contextmanager
@@ -2416,7 +2431,7 @@ class TestModelAgentWakeup:
         monkeypatch.setattr(torch.cuda, 'synchronize', lambda: events.append('cuda_synchronize'))
         monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: events.append('cuda_empty_cache'))
 
-        task = event_loop.create_task(model_agent.sleep(level=1))
+        task = event_loop.create_task(model_agent.sleep(level=level))
         if dp > 1:
             event_loop.run_until_complete(asyncio.sleep(0))
             assert model_agent.state.is_sleeping and not task.done()
@@ -2441,10 +2456,11 @@ class TestModelAgentWakeup:
         assert 'build_step_inputs' in events
         moves = [event for event in events if isinstance(event, tuple) and len(event) == 4 and event[1] == 'to']
         assert len(moves) == 2
-        assert all(event[3] == dict(device='cpu', non_blocking=not pageable_offload) for event in moves)
+        expected = dict(device='cpu', non_blocking=False) if level == 1 else dict(device='meta', non_blocking=True)
+        assert all(event[3] == expected for event in moves)
 
     @pytest.mark.parametrize('empty_init', [False, True])
-    def test_dp_kv_cache_wakeup_warms_before_releasing_forward_task(self, empty_init):
+    def test_dp_kv_cache_wakeup_warms_before_releasing_forward_task(self, monkeypatch, empty_init):
         from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, SleepWakeupState
 
         events = []
@@ -2453,7 +2469,14 @@ class TestModelAgentWakeup:
         model_agent.state = SleepWakeupState(is_sleeping=True)
         if empty_init:
             model_agent.state.to_sleep.set()
-        model_agent.dist_config = SimpleNamespace(dp=2)
+        model_agent.dist_config = SimpleNamespace(dp=2, world_size=2)
+        model_agent.dist_ctx = SimpleNamespace(cpu_group=object())
+
+        def confirm_ready(errors, local_error, group):
+            assert group is model_agent.dist_ctx.cpu_group and local_error is None
+            events.append('ready')
+
+        monkeypatch.setattr(torch.distributed, 'all_gather_object', confirm_ready)
         model_agent.memdecode_agent = None
         model_agent.patched_model = SimpleNamespace(get_model=lambda: object())
         model_agent.build_cache_engine = lambda: events.append('build_cache_engine')
@@ -2470,6 +2493,7 @@ class TestModelAgentWakeup:
         assert model_agent.state.to_wakeup.is_set()
         assert events == [
             'build_cache_engine',
+            'ready',
             ('warmup', True, False),
         ]
 
@@ -3908,7 +3932,7 @@ def test_p1_s1_dp_sleep_does_not_deadlock_on_step_idle():
         agent.cache_engine = None
         agent.pd_runtime = None
         agent.state_cache_engine = None
-        agent.shutdown_kv_connector = lambda: None
+        agent.shutdown_kv_connector = lambda **kwargs: None
         agent._close_pd_runtime = lambda: None
         agent._advance_rl_store_weight_version = lambda **kw: None
         agent.reset_graph_runner = lambda: None

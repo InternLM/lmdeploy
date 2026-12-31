@@ -2649,8 +2649,6 @@ class V41CheckpointMixin:
 class DeepseekV41ForCausalLM(V41CheckpointMixin, nn.Module, DeployModelMixinV1, CudaGraphMixin):
     """DeepSeek-V4.1-Flash causal language model."""
 
-    prefer_pageable_cpu_offload: bool = True
-
     def __init__(
         self,
         config: Any,

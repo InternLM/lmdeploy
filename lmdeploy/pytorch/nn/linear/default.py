@@ -156,6 +156,9 @@ class BaseLinear(LinearBase):
     def update_weights(self):
         """Update weights."""
         weight, bias = self.impl.update_weights(self.weight, self.bias)
+        # Rewrapping an unchanged tied embedding splits its storage on the next device move.
+        if weight is self.weight and bias is self.bias:
+            return
         self.register_all_parameters(weight, bias)
 
     def get_unquantized_weight(self, out_dtype: torch.dtype) -> torch.Tensor:

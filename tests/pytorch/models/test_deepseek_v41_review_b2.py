@@ -747,6 +747,10 @@ def test_sleep_one_publishes_only_after_collective_repack(monkeypatch, failure, 
     assert not agent.can_reuse_weight_version('old') and not agent.can_reuse_weight_version('new')
 
     def vote(votes, local, group):
+        if local is None:
+            assert extra['weight_version'] == 'new'
+            events.append('cache-ready')
+            return
         assert extra['weight_version'] == 'old'
         events.append('vote')
         votes[:] = [local, local]
@@ -768,12 +772,12 @@ def test_sleep_one_publishes_only_after_collective_repack(monkeypatch, failure, 
         agent.build_cache_engine.assert_not_called()
     else:
         agent.wakeup(tags)
-        assert events == ['move', 'vote', 'wake', 'vote']
         assert agent._pending_weight_version is None and agent.can_reuse_weight_version('new')
         model.commit_weight_update.assert_called_once()
         if tags == ['weights']:
             agent.build_cache_engine.assert_not_called()
             agent.wakeup(['kv_cache'])
+        assert events == ['move', 'vote', 'wake', 'vote', 'cache-ready']
         agent.build_cache_engine.assert_called_once()
 
 

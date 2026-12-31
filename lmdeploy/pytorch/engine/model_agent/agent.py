@@ -48,7 +48,7 @@ from lmdeploy.pytorch.spec_decode.packed_verification import PackedBatch
 from lmdeploy.pytorch.spec_decode.proposers.base import ProposalMethod, ProposalWarmupPlan
 from lmdeploy.pytorch.strategies import build_strategy_factory
 from lmdeploy.pytorch.strategies.base.model_agent import ExtraInputs, ExtraOutputs, StoppingCriteria
-from lmdeploy.pytorch.utils import get_gpu_memory, monkey_patch_hf_modules_cache, wait_for_async_tasks
+from lmdeploy.pytorch.utils import get_gpu_memory, monkey_patch_hf_modules_cache, trim_cpu_memory, wait_for_async_tasks
 from lmdeploy.pytorch.weight_loader.model_weight_loader import (
     ModelWeightLoader,
     get_load_weight_calls,
@@ -606,6 +606,7 @@ class BaseModelAgent:
         self._cache_plan_block_nbytes: tuple[int, int]
         self.state_cache_engine = None
         self.kv_connector = None
+        self._store_session = None
         self.profiler: AgentProfiler = None
         try:
             self.guided_decoding_manager = GuidedDecodingManager(
@@ -2238,19 +2239,26 @@ class BaseModelAgent:
             self._postprocess_task = None
         self.shutdown_kv_connector()
 
-    def shutdown_kv_connector(self):
-        """Drain and close the local connector without releasing the model."""
+    def shutdown_kv_connector(self, *, preserve_store: bool = False):
+        """Drain the connector before detaching its Store or closing it
+        outright."""
         self._drain_queues()
         torch.cuda.synchronize()
         self._release_completed_h2d_transfers()
-        self._shutdown_kv_connector()
+        if not preserve_store:
+            self._shutdown_kv_connector()
+        elif self.kv_connector is not None:
+            self._store_session = self.kv_connector.suspend()
+            self.kv_connector = None
 
     def _shutdown_kv_connector(self):
         """Shutdown the connector before releasing its registered caches."""
-        if self.kv_connector is None:
-            return
-        self.kv_connector.shutdown()
-        self.kv_connector = None
+        if getattr(self, '_store_session', None) is not None:
+            session, self._store_session = self._store_session, None
+            session.close()
+        if self.kv_connector is not None:
+            self.kv_connector.shutdown()
+            self.kv_connector = None
 
     def _close_pd_runtime(self):
         if self.pd_runtime is not None:
@@ -2370,7 +2378,8 @@ class BaseModelAgent:
         """Build cache engine."""
         with self.all_context():
             self._validate_mtp_parallel_config()
-            self._shutdown_kv_connector()
+            if self.kv_connector is not None:
+                self._shutdown_kv_connector()
             self._close_pd_runtime()
             dist_ctx = get_dist_manager().current_context()
             dist_cfg = self.dist_config
@@ -2408,6 +2417,7 @@ class BaseModelAgent:
                                                   self.spec_agent.specdecode_config)
             schema = self._get_compact_store_schema()
 
+            session = getattr(self, '_store_session', None)
             self.kv_connector = build_kv_connector(
                 KVConnectorRole.WORKER,
                 self.cache_config,
@@ -2415,7 +2425,11 @@ class BaseModelAgent:
                 tp_rank=tp_rank,
                 tp_size=tp,
                 kv_head_replica_num=self._get_connector_kv_head_replica_num(),
+                store_session=session,
             )
+            if session is not None and self.kv_connector is None:
+                raise RuntimeError('Mooncake Store disabled during sleep')
+            self._store_session = None
             if self.kv_connector is not None:
                 self.kv_connector.register_kv_caches(
                     self._get_connector_kv_caches(),
@@ -2536,6 +2550,9 @@ class BaseModelAgent:
         shared = transfer.kv_connector_extra_config.get('rl_share_across_engines', False)
         version = (self._resolve_rl_store_weight_version(version, local_error)
                    if reason == 'weights' else self._private_store_version())
+        if (getattr(self, '_store_session', None) is not None
+                and version != transfer.kv_connector_extra_config.get('weight_version')):
+            self._shutdown_kv_connector()
         transfer.kv_connector_extra_config['weight_version'] = version
         # Rotating the namespace on sleep does not finish a partial update.
         if reason == 'weights':
@@ -3658,7 +3675,7 @@ class BaseModelAgent:
             device = 'cpu' if level == 1 else 'meta'
             # Stop producers of GPU work and wait for queued work before closing the
             # connector threads that still reference registered cache addresses.
-            self.shutdown_kv_connector()
+            self.shutdown_kv_connector(preserve_store=weight_version is not None)
             self._close_pd_runtime()
             if weight_version is None:
                 self._advance_rl_store_weight_version(reason='sleep')
@@ -3668,15 +3685,8 @@ class BaseModelAgent:
             self.reset_graph_runner()
             model = self.patched_model.get_model()
             spec_model = self.spec_agent.get_model()
-            # Nonblocking D2H uses pinned host allocations. Their power-of-two
-            # rounding can exceed host capacity for large models (e.g. GLM DFlash2,
-            # DeepSeek-V4.1) even when exact parameter bytes fit. Use pageable CPU
-            # offload whenever either model or spec_model opts in; other models and
-            # level-2 meta moves stay unchanged.
-            prefer_pageable = getattr(model, 'prefer_pageable_cpu_offload', False) or getattr(
-                spec_model, 'prefer_pageable_cpu_offload', False
-            )
-            non_blocking = not (level == 1 and prefer_pageable)
+            # Blocking D2H avoids leaving weights in the pinned host allocator cache after wakeup.
+            non_blocking = level != 1
             model.to(device=device, non_blocking=non_blocking)
             if spec_model is not None:
                 self.spec_agent.cache_engine = None
@@ -3817,6 +3827,30 @@ class BaseModelAgent:
         self._weights_offloaded = False
         self._pending_offloaded_restore = False
 
+    def _rebuild_wakeup_cache(self):
+        """Agree on cache readiness before any rank enters warmup
+        collectives."""
+        world_size = self.dist_config.world_size
+        local_error = None
+        try:
+            mega_moe = getattr(self.patched_model.get_model(), 'mega_moe', None)
+            if mega_moe is not None:
+                mega_moe.restore_workspaces()
+            self.build_cache_engine()
+        except Exception as exc:
+            if world_size == 1:
+                raise
+            local_error = f'{type(exc).__name__}: {exc}'
+
+        # Even ranks without a local Store segment must participate.
+        if world_size > 1:
+            errors = [None] * world_size
+            with torch.inference_mode(False):
+                dist.all_gather_object(errors, local_error, group=self.dist_ctx.cpu_group)
+            for rank, error in enumerate(errors):
+                if error is not None:
+                    raise RuntimeError(f'Cache rebuild failed on rank {rank}: {error}')
+
     @torch.inference_mode()
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
@@ -3850,6 +3884,8 @@ class BaseModelAgent:
                             self._rl_store_needs_commit = True
                         self._abort_updated_models()
                     raise
+                # Pageable offload can leave a model-sized free region in the host heap.
+                trim_cpu_memory()
             else:
                 # user should update weights after wakeup
                 self._rebuild_models_after_level2_sleep()
@@ -3859,10 +3895,19 @@ class BaseModelAgent:
                 raise RuntimeError('RL Store KV wakeup requires a successful full weight commit')
             if self.has_dirty_weight_update():
                 raise RuntimeError('Cannot resume inference with an unfinished or dirty weight update.')
-            mega_moe = getattr(self.patched_model.get_model(), 'mega_moe', None)
-            if mega_moe is not None:
-                mega_moe.restore_workspaces()
-            self.build_cache_engine()
+            try:
+                self._rebuild_wakeup_cache()
+            except Exception:
+                # Stop registered I/O before dropping any of its backing allocations.
+                self._shutdown_kv_connector()
+                self._close_pd_runtime()
+                self.cache_engine = None
+                self.state_cache_engine = None
+                self.spec_agent.cache_engine = None
+                if getattr(self, 'ssm_state_cursor', None) is not None:
+                    self.step_inputs.ssm_state_cursor = None
+                    self.ssm_state_cursor = None
+                raise
             self.warmup()
             self.state.is_sleeping = False
             if self.dist_config.dp > 1:

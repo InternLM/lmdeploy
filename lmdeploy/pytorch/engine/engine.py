@@ -1,6 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
-import ctypes
 import gc
 import os
 import sys
@@ -31,6 +30,7 @@ from ..messages import MessageStatus, SchedulerSequence, UpdateTokenMode
 from ..multimodal.data_type import ensure_multimodal_content_hashes
 from ..paging import Scheduler
 from ..strategies import build_strategy_factory
+from ..utils import trim_cpu_memory
 from .base import EngineBase
 from .config_builder import ConfigBuilder
 from .engine_checker import EngineChecker
@@ -423,7 +423,7 @@ class Engine(EngineBase):
         """Try to trim memory."""
         try:
             gc.collect()
-            ctypes.CDLL('libc.so.6').malloc_trim(0)
+            trim_cpu_memory()
         except Exception as e:
             logger.debug(f'Memory trim failed: {e}')
 

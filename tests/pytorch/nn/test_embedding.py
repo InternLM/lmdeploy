@@ -221,3 +221,46 @@ def test_fp32_lm_head(model_name, enabled):
     torch.testing.assert_close(logits, expected, rtol=0, atol=0)
     if enabled:
         assert not torch.equal(logits, torch.nn.functional.linear(hidden, weight).float())
+
+
+def test_tied_head_survives_weight_finalization_and_conversion():
+    from transformers import Qwen3Config
+
+    from lmdeploy.pytorch.models.qwen3 import Qwen3ForCausalLM
+    from lmdeploy.pytorch.weight_loader.model_weight_loader import process_weights_after_loading
+
+    config = Qwen3Config(vocab_size=128, hidden_size=64, num_hidden_layers=0, tie_word_embeddings=True)
+    with build_model_context(BuildModelContext(tie_word_embeddings=True)):
+        model = Qwen3ForCausalLM(config, None, dtype=torch.bfloat16, device='cpu')
+    embedding = model.get_input_embeddings()
+    for dtype in (torch.float32, torch.bfloat16):
+        process_weights_after_loading(model)
+        model.to(dtype=dtype)
+        assert model.lm_head.weight is embedding.weight
+        assert embedding.weight.weight_loader == embedding.weight_loader
+
+
+@pytest.mark.parametrize('tied', [True, False])
+def test_internlm2_repeated_weight_refresh(tied):
+    from lmdeploy.pytorch.models.internlm2 import InternLM2ForCausalLM
+    from lmdeploy.pytorch.weight_loader.model_weight_loader import process_weights_after_loading
+
+    config = SimpleNamespace(vocab_size=128, hidden_size=64, pad_token_id=None, num_hidden_layers=0,
+                             rms_norm_eps=1e-6, num_attention_heads=4, max_position_embeddings=128,
+                             tie_word_embeddings=tied)
+    with build_model_context(BuildModelContext(tie_word_embeddings=tied)):
+        model = InternLM2ForCausalLM(config, None, dtype=torch.float32, device='cpu')
+    for value in (1., 2.):
+        embedding = torch.full((128, 64), value)
+        weights = [('model.tok_embeddings.weight', embedding), ('output.weight', -embedding)]
+        model.load_weights(weights if value == 1. else reversed(weights))
+        process_weights_after_loading(model)
+        assert (model.output.weight is model.get_input_embeddings().weight) == tied
+        torch.testing.assert_close(model.output.weight, embedding if tied else -embedding)
+
+    output = torch.full((128, 64), 3.)
+    model.load_weights(iter([('output.weight', output)]))
+    process_weights_after_loading(model)
+    torch.testing.assert_close(model.output.weight, output)
+    torch.testing.assert_close(model.get_input_embeddings().weight, output if tied else embedding)
+    assert (model.output.weight is model.get_input_embeddings().weight) == tied

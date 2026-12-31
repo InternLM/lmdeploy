@@ -87,6 +87,9 @@ class TransferBackend:
         success)."""
         raise NotImplementedError
 
+    def unregister_buffer(self, store: Any, address: int) -> int:
+        return store.unregister_buffer(address)
+
     def make_ready_event(self) -> Any:
         """Return a fence event recorded on the compute stream."""
         raise NotImplementedError
@@ -287,6 +290,11 @@ class AscendTransferBackend(TransferBackend):
                 'Ascend TransferEngine must be initialized by setup_store before '
                 'register_buffer is called')
         return engine.register_memory(registration.address, registration.size)
+
+    def unregister_buffer(self, store: Any, address: int) -> int:
+        if self.use_fabric_mem:
+            return 0
+        return self._transfer_engine.unregister_memory(address)
 
     def make_ready_event(self) -> Any:
         return torch.npu.Event()

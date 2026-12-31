@@ -2938,27 +2938,21 @@ class TestDeepseekV41C8dPerf:
 
 class TestDeepseekV41C9SleepAndOnlineUpdate:
 
-    @pytest.mark.parametrize('model_pageable', [True, False])
-    def test_prefer_pageable_cpu_offload_and_sleep_wakeup_release_hooks(self, monkeypatch, model_pageable: bool):
-        """Verify sleep/wakeup/release honor model.prefer_pageable_cpu_offload
-        and call on_sleep/on_wakeup in order."""
+    def test_pageable_cpu_offload_and_sleep_wakeup_release_hooks(self, monkeypatch):
+        """Check pageable offload and model hook order."""
         import asyncio
         from types import SimpleNamespace
 
         from lmdeploy.pytorch.engine.model_agent import agent as agent_mod
         from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent, SleepWakeupState
-        from lmdeploy.pytorch.models.deepseek_v41.model import DeepseekV41ForCausalLM
-
-        assert DeepseekV41ForCausalLM.prefer_pageable_cpu_offload is True
 
         events: list[tuple] = []
 
         class _HookModel(torch.nn.Module):
 
-            def __init__(self, name: str, pageable: bool):
+            def __init__(self, name: str):
                 super().__init__()
                 self._name = name
-                self.prefer_pageable_cpu_offload = pageable
                 self.weight = torch.nn.Parameter(torch.zeros(1, dtype=torch.float32), requires_grad=False)
 
             def to(self, *args, **kwargs):
@@ -2972,8 +2966,8 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
             def on_wakeup(self):
                 events.append((self._name, 'on_wakeup'))
 
-        model = _HookModel('model', model_pageable)
-        spec_model = _HookModel('spec', False)
+        model = _HookModel('model')
+        spec_model = _HookModel('spec')
         agent = BaseModelAgent.__new__(BaseModelAgent)
         agent.memdecode_agent = None
         agent.state = SleepWakeupState(is_sleeping=False)
@@ -2982,7 +2976,7 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         agent.patched_model = SimpleNamespace(get_model=lambda: model)
         agent.spec_agent = SimpleNamespace(get_model=lambda: spec_model, cache_engine='ce')
         agent._checkpoint_engine_zmq_ctx = None
-        agent.shutdown_kv_connector = lambda: None
+        agent.shutdown_kv_connector = lambda **kwargs: None
         agent._shutdown_kv_connector = lambda: None
         agent._close_pd_runtime = lambda: None
         agent._advance_rl_store_weight_version = lambda reason=None: None
@@ -2994,10 +2988,10 @@ class TestDeepseekV41C9SleepAndOnlineUpdate:
         monkeypatch.setattr(agent_mod.torch.cuda, 'current_device', lambda: 'cuda:0')
         monkeypatch.setattr(agent_mod.torch.cuda, 'is_available', lambda: True)
 
-        # Level-1 sleep: pageable offload whenever model opts in; sync -> on_sleep(1) -> empty_cache.
+        # Level-1 sleep: pageable offload; sync -> on_sleep(1) -> empty_cache.
         asyncio.run(agent.sleep(level=1))
-        assert ('model', 'to', 'cpu', not model_pageable) in events
-        assert ('spec', 'to', 'cpu', not model_pageable) in events
+        assert ('model', 'to', 'cpu', False) in events
+        assert ('spec', 'to', 'cpu', False) in events
         assert events.index(('cuda', 'sync')) < events.index(('model', 'on_sleep', 1))
         assert events.index(('model', 'on_sleep', 1)) < events.index(('spec', 'on_sleep', 1))
         assert events.index(('spec', 'on_sleep', 1)) < events.index(('cuda', 'empty_cache'))

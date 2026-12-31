@@ -381,7 +381,15 @@ class InternLM2ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         ]
 
         params_dict = dict(self.named_parameters())
+        embedding_loaded = False
         for name, loaded_weight in weights:
+            # A tied refresh may send either name. Prefer the embedding if both appear.
+            if name == 'model.tok_embeddings.weight':
+                embedding_loaded = True
+            elif name == 'output.weight' and getattr(self.config, 'tie_word_embeddings', False):
+                if embedding_loaded:
+                    continue
+                name = 'model.tok_embeddings.weight'
             if 'rotary_emb.inv_freq' in name:
                 continue
             if ('rotary_emb.cos_cached' in name or 'rotary_emb.sin_cached' in name):

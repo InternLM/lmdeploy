@@ -113,13 +113,16 @@ class _CompactBytesStore(BytesStore):
 
 
 def _worker(tmp_path, monkeypatch, *, device='cpu', tp_rank=0, tp_size=1, store_routes=False,
-            store=None, rank=0, capacity=None, num_blocks=4):
+            store=None, rank=0, capacity=None, num_blocks=4, weight_version=None):
     plan = _plan(capacity=capacity)
     units, auxiliary = plan.allocate(device)
     config = replace(make_cache_config(write_store_config(tmp_path), num_gpu_blocks=num_blocks),
                      compact_state_capacity=plan.capacity, states_shapes=[((3,), torch.float32)],
                      prefill_save_alignment=64)
     config.kv_transfer_config.kv_connector_extra_config['store_routed_experts'] = store_routes
+    if weight_version:
+        config.kv_transfer_config.kv_connector_extra_config.update(rl_weight_versioning=True,
+                                                                  weight_version=weight_version)
     monkeypatch.setattr(MooncakeStoreWorker, '_start_lookup_server', lambda self: None)
     store = store or _CompactBytesStore()
     store.existing_keys = store.values
@@ -576,3 +579,19 @@ def test_interval_state_roundtrip_across_dp_workers(tmp_path, monkeypatch, mixed
                 consumer.compact_state_manager.acknowledge(ticket)
                 consumer.state_checkpoints.complete_forward(ticket)
             consumer.scheduler.end_session(session_id)
+
+
+def test_suspend_unregisters_compact_state_routes_and_publication(tmp_path, monkeypatch):
+    worker, store, plan, _, _, kv, pool = _worker(tmp_path, monkeypatch, store_routes=True, weight_version='v1')
+    routes = torch.zeros(4, 64, 2, 3, dtype=torch.uint16).as_subclass(_HostTensor)
+    released = []
+    store.unregister_buffer = lambda address: released.append(address) or 0
+    worker.register_kv_caches({'kv': kv}, state_cache_pools=(pool,), state_cache_schema=_schema(plan),
+                              routed_experts_cache=routes)
+    expected = {kv.data_ptr(), pool.tensor.data_ptr(), routes.data_ptr(), worker._publication_buffer.ctypes.data}
+    session = worker.suspend()
+    try:
+        assert len(released) == 4 and set(released) == expected
+        assert worker._publication_buffer is None and worker._routed_experts_cache is None
+    finally:
+        session.close()
