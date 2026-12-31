@@ -74,6 +74,13 @@ LMDeploy Router 也支持 `/nodes/add` 和 `/nodes/remove`。请求格式和部�
 
 旧的 `/nodes/terminate_all` 接口不再提供。如需停止 API server，请终止自己管理的进程；如果启动时启用了 `--allow-terminate-by-client`，也可以直接向各 API server 发送 `GET /terminate`。随后通过 `POST /nodes/remove` 从 Router 注销对应的 URL；注销 worker 不会终止其进程。
 
+:::{note}
+`GET /terminate` 受[管理端点门禁](api_server.md#管理端点安全)约束：跨节点终止时，
+Router 与 api_server 需共享 `--management-key` / `--api-keys` token，或同机部署，
+或临时设置 `--allow-insecure-management`。配置了 `--api-keys` 时，
+api_server 注册到 Router 的请求会自动携带 Bearer。
+:::
+
 ## Prefill/Decode 分离部署
 
 PD 分离部署时，使用 LMDeploy 专用模式启动 Router：

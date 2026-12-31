@@ -5,6 +5,11 @@ LMDeploy PyTorch Engine 可以通过 CUDA IPC 接收
 提供的模型权重。Broadcast 和 P2P 共用同一条 LMDeploy 接收链路，区别在于
 ParameterServer 如何把权重送入最终导出的 GPU buffer。
 
+:::{note}
+checkpoint-engine 通过 `127.0.0.1` 访问 api_server，
+[管理端点门禁](../llm/api_server.md#管理端点安全)对回环来源直接放行，无需额外配置。
+:::
+
 ## 支持范围
 
 | 项目     | 支持情况                                        |

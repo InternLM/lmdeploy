@@ -115,6 +115,7 @@ def launch_server(num_nodes: int,
                   proxy_url: str = None,
                   server_port: int | None = None,
                   monitoring_port: int | None = None,
+                  management_api_port: int | None = None,
                   **kwargs):
     """Run multiple server processes in dp mode."""
     log_level = kwargs.get('log_level', 'ERROR')
@@ -178,8 +179,21 @@ def launch_server(num_nodes: int,
             raise ValueError('monitoring_port range must be within 1-65535')
         monitoring_ports = set(range(monitoring_port, monitoring_port + dp_per_node))
 
+    # separate-port management plane: one listener per DP replica, like monitoring ports.
+    management_ports = set()
+    if management_api_port is not None:
+        if kwargs.get('management_api_mode', 'auto') == 'separate-port':
+            if not 1 <= management_api_port <= 65535 or management_api_port + dp_per_node - 1 > 65535:
+                raise ValueError('management_api_port range must be within 1-65535')
+            management_ports = set(range(management_api_port, management_api_port + dp_per_node))
+        else:
+            logger.warning('--management-api-port is ignored unless --management-api-mode=separate-port')
+        if management_ports & monitoring_ports:
+            raise ValueError('Management port overlaps a monitoring port')
+
     if proxy_url is not None and server_port is None:
-        server_port_li = find_available_ports(dp_per_node, server_name, excluded_ports=monitoring_ports)
+        server_port_li = find_available_ports(dp_per_node, server_name,
+                                              excluded_ports=monitoring_ports | management_ports)
     else:
         base_port = server_port if server_port is not None else 23333
         _validate_server_port_range(base_port, dp_per_node)
@@ -193,6 +207,12 @@ def launch_server(num_nodes: int,
             raise ValueError(f'Monitoring port {port} overlaps an API server port')
         if not is_port_available(port, server_name):
             raise ValueError(f'Monitoring port {port} is not available')
+
+    for port in sorted(management_ports):
+        if port in server_port_li:
+            raise ValueError(f'Management port {port} overlaps an API server port')
+        if not is_port_available(port, server_name):
+            raise ValueError(f'Management port {port} is not available')
 
     for idx in range(dp_per_node):
         backend_config_dp = copy.deepcopy(backend_config)
@@ -209,6 +229,8 @@ def launch_server(num_nodes: int,
         cur_server_kwargs['server_port'] = server_port
         if monitoring_port is not None:
             cur_server_kwargs['monitoring_port'] = monitoring_port + idx
+        if management_ports:
+            cur_server_kwargs['management_api_port'] = sorted(management_ports)[idx]
         cur_server_kwargs['backend_config'] = backend_config_dp
         cur_server_kwargs['proxy_url'] = proxy_url
         url = f'{http_or_https}://{server_name}:{server_port}'
