@@ -24,6 +24,7 @@ class SequenceLifecycle:
         prefix_cache_enabled: bool,
         is_ssm: bool,
         connector: 'KVConnectorBase | None',
+        hot_swa=None,
     ) -> None:
         self._seq_manager = seq_manager
         self._block_manager = block_manager
@@ -32,6 +33,7 @@ class SequenceLifecycle:
         self._prefix_cache_enabled = prefix_cache_enabled
         self._is_ssm = is_ssm
         self._connector = connector
+        self._hot_swa = hot_swa
         self._pd_submitted = 0
         self._pd_completed = 0
         self._pd_deferred: dict[int, list[np.ndarray]] = {}
@@ -121,6 +123,19 @@ class SequenceLifecycle:
 
     def release_paging_resources(self, seq: SchedulerSequence) -> None:
         """Release blocks and state without changing sequence status."""
+        if self._hot_swa is not None:
+            if not seq.prefix_cache.swa_prefill_inflight and seq.num_history_ids >= seq.prefix_cache.swa_write_floor:
+                self._hot_swa.finish(seq)
+            self._hot_swa.release_restore(seq)
+            pc = seq.prefix_cache
+            pc.swa_replica_step = pc.swa_committed_step = 0
+            pc.swa_inflight_tokens = 0
+        if self._hot_swa is not None or getattr(seq.prefix_cache, 'swa_prefill_inflight', 0):
+            seq.prefix_cache.reset_swa_prefill()
+        # Remote block-only replay can be enabled without a local trie.
+        if getattr(seq.prefix_cache, 'swa_write_floor', 0):
+            pc = seq.prefix_cache
+            pc.swa_kv_floor = pc.swa_write_floor = pc.swa_decoder_start = 0
         if self._prefix_cache_enabled:
             self._state_checkpoints.discard_save(seq)
             self._state_checkpoints.unpin_restore(seq)

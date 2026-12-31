@@ -1655,7 +1655,7 @@ def test_async_model_forward_preserves_cache_inputs_through_forward_impl():
     agent = BaseModelAgent.__new__(BaseModelAgent)
     agent.memdecode_agent = None
     agent.spec_agent = _SpecAgent()
-    agent._forward_impl = lambda inputs, cache_inputs=None: (
+    agent._forward_impl = lambda inputs, cache_inputs=None, **_kwargs: (
         seen.append((inputs, cache_inputs)) or {
             'hidden_states': hidden_states
         })
@@ -2590,7 +2590,8 @@ class TestCheckpointEngineWeightUpdate:
             reason = 'received no tensors' if fail in ('no-callback', 'empty-bucket') else f'injected {fail} failure'
             assert not success and reason in message
             assert not agent.can_reuse_weight_version(version)
-            assert extra['weight_version'] == 'previous' and not agent.can_reuse_weight_version('previous')
+            assert extra['weight_version'] == 'previous'
+            assert agent.can_reuse_weight_version('previous') == (fail in ('no-callback', 'empty-bucket'))
             assert ('module_update_weights' in events) == (fail == 'graph')
             return
         if store:
@@ -2636,6 +2637,36 @@ class TestCheckpointEngineWeightUpdate:
         assert success is False
         assert 'engine is awake' in message
         assert not any(isinstance(event, tuple) and event[0] == 'load_weights' for event in events)
+
+    def test_skipped_llama_weights_cannot_recover_partial_update(self, monkeypatch):
+        from transformers import LlamaConfig
+
+        from lmdeploy.pytorch.models.llama import LlamaForCausalLM
+
+        config = LlamaConfig(vocab_size=16, hidden_size=16, intermediate_size=32, num_hidden_layers=1,
+                             num_attention_heads=2)
+        model = LlamaForCausalLM(config, ctx_mgr=None, dtype=torch.float32, device=torch.device('cpu'))
+        agent = self._make_agent([])
+        agent.patched_model.model = model
+        agent._update_params_ipc_event = None
+        monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
+
+        def update(weights):
+            bucket = FlattenedTensorBucket(named_tensors=weights)
+            agent._update_params_ipc_tensor = bucket.get_flattened_tensor()
+            payload = pybase64.b64encode(pickle.dumps({'metadata': bucket.metadata})).decode()
+            agent.update_params(UpdateParamsRequest(serialized_named_tensors=payload,
+                                                    load_format='flattened_bucket', finished=True))
+
+        norm = model.model.norm.weight
+        with pytest.raises(KeyError, match='missing'):
+            update([('model.norm.weight', torch.zeros_like(norm)), ('missing', torch.ones(1))])
+        assert agent.has_dirty_weight_update() and not norm.count_nonzero()
+        with pytest.raises(RuntimeError, match='reload'):
+            update([('model.layers.0.self_attn.rotary_emb.inv_freq', torch.ones(4))])
+        assert agent.has_dirty_weight_update() and not getattr(agent, '_update_params_pending', False)
+        update([('model.norm.weight', torch.ones_like(norm))])
+        assert not agent.has_dirty_weight_update() and torch.all(norm == 1)
 
 
 class TestMemDecodeModelAgentLifecycle:
@@ -2744,7 +2775,7 @@ class TestMemDecodeModelAgentLifecycle:
                 indices = seq_length.cumsum(0) - 1
                 return hidden_states[indices]
 
-        async def _base_forward(forward_inputs, cache_inputs=None):
+        async def _base_forward(forward_inputs, cache_inputs=None, **_kwargs):
             assert cache_inputs is None
             calls.append(('base_forward', forward_inputs))
             return {'hidden_states': base_hidden.clone(), 'seq_length': forward_inputs.seq_length}
@@ -3022,4 +3053,945 @@ def test_checkpoint_engine_final_extraction_failure_never_commits(monkeypatch, g
     assert events.count(('load_weights', ['weight'])) == int(good_first)
     assert 'module_update_weights' not in events
     assert extra['weight_version'] == 'v1'
-    assert not agent.can_reuse_weight_version('v1') and not agent.can_reuse_weight_version('v2')
+    assert agent.can_reuse_weight_version('v1') == (not good_first) and not agent.can_reuse_weight_version('v2')
+
+
+def test_update_params_waits_ipc_event_before_clone_and_refreshes_graphs(monkeypatch):
+    """R05 & R06: wait producer IPC event before cloning bucket, call
+    begin_weight_update, refresh graphs on finish."""
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_mod
+    from lmdeploy.serve.openai.protocol import UpdateParamsRequest
+
+    events: list[str] = []
+
+    class _FakeEvent:
+
+        def wait(self):
+            events.append('event_wait')
+
+        def record(self):
+            events.append('event_record')
+
+    class _FakeTensor:
+
+        def clone(self):
+            events.append('tensor_clone')
+            return torch.zeros(4, dtype=torch.float32)
+
+    def _rebuild_tensor(*_args):
+        events.append('tensor_rebuild')
+        return _FakeTensor()
+
+    class _Target:
+
+        def begin_weight_update(self):
+            events.append('begin_weight_update')
+
+        def load_weights(self, weights):
+            events.append(f'load:{[k for k, _ in weights]}')
+
+    target = _Target()
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.dist_ctx = SimpleNamespace(rank=0, tp_group=SimpleNamespace(rank=0))
+    agent.dist_config = SimpleNamespace(world_size=1)
+    agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+    agent.kv_connector = None
+    agent.all_context = nullcontext
+    agent._update_params_ipc_tensor = None
+    agent._update_params_ipc_event = None
+    agent.patched_model = SimpleNamespace(get_model=lambda: target)
+    agent.spec_agent = SimpleNamespace(get_model=lambda: None)
+    agent._split_updated_weights = lambda w: (w, [])
+    agent._refresh_updated_graphs = lambda: events.append('refresh_graphs')
+
+    bucket = FlattenedTensorBucket(named_tensors=[('w', torch.ones(4, dtype=torch.float32))])
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: events.append('cuda_sync'))
+    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
+    monkeypatch.setattr(torch.cuda.Event, 'from_ipc_handle', lambda **_: _FakeEvent(), raising=False)
+    monkeypatch.setattr(agent_mod, 'process_weights_after_loading', lambda m: events.append('finalize'))
+    monkeypatch.setattr(agent_mod, 'ForkingPickler', SimpleNamespace(loads=lambda _: {
+        'metadata': bucket.metadata,
+        'flattened_tensor': (_rebuild_tensor, [0] * 7),
+        'event_ipc_handle': b'fake-ipc-handle',
+        'require_clone': True,
+    }))
+    monkeypatch.setattr(agent_mod.pybase64, 'b64decode', lambda x: x)
+
+    req = UpdateParamsRequest(serialized_named_tensors='ignored', load_format='flattened_bucket', finished=True)
+    agent.update_params(req)
+
+    assert events.index('event_wait') < events.index('tensor_rebuild') < events.index('tensor_clone')
+    assert events.index('begin_weight_update') < events.index("load:['w']")
+    assert events.index('finalize') < events.index('refresh_graphs')
+    assert agent._update_params_ipc_tensor is None and agent._update_params_ipc_event is None
+
+
+def test_release_prefers_on_release_and_build_model_propagates_global_r3(monkeypatch):
+    """R12 & persistent shm release: release() prefers on_release(),
+    _build_model sets global R3 & ext ctx."""
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_mod
+
+    events: list = []
+
+    class _Releasable:
+
+        def on_release(self):
+            events.append('on_release')
+
+        def on_sleep(self, level: int):
+            events.append(('on_sleep', level))
+
+    class _SleepOnly:
+
+        def on_sleep(self, level: int):
+            events.append(('spec_on_sleep', level))
+
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent._shutdown_kv_connector = lambda: None
+    agent._close_pd_runtime = lambda: None
+    agent.reset_graph_runner = lambda: None
+    agent._checkpoint_engine_zmq_ctx = None
+    agent.memdecode_agent = None
+    agent.patched_model = SimpleNamespace(get_model=lambda: _Releasable())
+    agent.spec_agent = SimpleNamespace(get_model=lambda: _SleepOnly(), cache_engine=None)
+    agent.cache_config = SimpleNamespace(compact_state_capacity=None)
+    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
+    agent.release()
+    assert events == ['on_release', ('spec_on_sleep', 2)]
+
+    # _build_model propagates any_rank_r3=True even when need_output=False, and saves ext_ctx on empty_init=True.
+    captured: dict = {}
+
+    class _DummyModel:
+
+        def set_external_weights_context(self, ctx):
+            captured['ext_ctx'] = ctx
+
+        def set_global_return_routed_experts(self, enabled):
+            captured['global_r3'] = enabled
+
+    monkeypatch.setattr(agent_mod, 'build_patched_model', lambda *a, **k: _DummyModel())
+    monkeypatch.setattr(agent_mod, 'get_runai_model_uri', lambda p: f's3://uri/{p}')
+    b_agent = BaseModelAgent.__new__(BaseModelAgent)
+    b_agent.model_path = '/ckpt/v41'
+    b_agent.adapters = None
+    b_agent.device = 'cpu'
+    b_agent.rank = 1
+    b_agent.need_output = False
+    b_agent.model_config = SimpleNamespace(
+        enable_replayssm=False,
+        custom_module_map=None,
+        hf_config=SimpleNamespace(model_type='deepseek_v41'),
+        state_cache_is_indexed=False,
+        quant_config=None,
+        fp32_lm_head=False,
+        tie_word_embeddings=False,
+        replayssm_buffer_len=16,
+    )
+    b_agent.cache_config = SimpleNamespace(kv_transfer_config=None, max_batches=4, max_prefill_token_num=128)
+    b_agent.misc_config = SimpleNamespace(
+        enable_return_routed_experts=True,
+        language_model_only=False,
+        dllm_config=None,
+        empty_init=True,
+    )
+    b_agent.backend_config = SimpleNamespace(
+        moe_backend='default',
+        enable_deterministic=False,
+        model_loader_extra_config={'concurrency': 8},
+    )
+    b_agent.strategy_factory = None
+    b_agent.spec_agent = SimpleNamespace(build_model_context=lambda: None, num_spec_tokens=0)
+
+    b_agent._build_model()
+    assert b_agent.build_model_ctx.enable_return_routed_experts is False
+    assert captured['global_r3'] is True
+    assert captured['ext_ctx'] == {
+        'model_path': '/ckpt/v41',
+        'runai_uri': 's3://uri//ckpt/v41',
+        'runai_config': {'concurrency': 8},
+    }
+
+
+def test_empty_init_build_model_preloads_external_weights_and_propagates_cache_config(tmp_path, monkeypatch):
+    """C04 / N01 / C05: empty_init pre-loads external weights before KV sizing
+    & forwards cache_config."""
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_mod
+
+    ckpt_dir = tmp_path / 'v41_ckpt'
+    ckpt_dir.mkdir()
+    (ckpt_dir / 'model.safetensors.index.json').write_text('{}')
+    empty_dir = tmp_path / 'config_only'
+    empty_dir.mkdir()
+
+    events: list = []
+
+    class _DummyModel:
+
+        def set_external_weights_context(self, ctx):
+            events.append(('ext_ctx', ctx['model_path']))
+
+        def set_global_return_routed_experts(self, enabled):
+            events.append(('r3', enabled))
+
+        def set_cache_config(self, cache_cfg):
+            events.append(('cache_cfg', getattr(cache_cfg, 'num_gpu_blocks', None)))
+
+        def load_external_weights(self, model_path, runai_uri=None, device=None, runai_config=None):
+            events.append(('load_ext', model_path, runai_uri, device, runai_config))
+
+    def _make_agent(model_path, *, in_level2=False):
+        a = BaseModelAgent.__new__(BaseModelAgent)
+        a.model_path = str(model_path)
+        a.adapters = None
+        a.device = 'cpu'
+        a.rank = 0
+        a.need_output = True
+        a._in_level2_wakeup_rebuild = in_level2
+        a.model_config = SimpleNamespace(
+            enable_replayssm=False,
+            custom_module_map=None,
+            hf_config=SimpleNamespace(model_type='deepseek_v41'),
+            state_cache_is_indexed=False,
+            quant_config=None,
+            fp32_lm_head=False,
+            tie_word_embeddings=False,
+            replayssm_buffer_len=16,
+        )
+        a.cache_config = SimpleNamespace(
+            kv_transfer_config=None, max_batches=4, max_prefill_token_num=128, num_gpu_blocks=0
+        )
+        a.misc_config = SimpleNamespace(
+            enable_return_routed_experts=False,
+            language_model_only=False,
+            dllm_config=None,
+            empty_init=True,
+        )
+        a.backend_config = SimpleNamespace(
+            moe_backend='default',
+            enable_deterministic=False,
+            model_loader_extra_config={'concurrency': 4},
+        )
+        a.strategy_factory = None
+        a.spec_agent = SimpleNamespace(
+            build_model_context=lambda: None,
+            num_spec_tokens=0,
+            set_cache_config=lambda _c: None,
+            build_graph_runner=lambda: None,
+        )
+        a.memdecode_agent = None
+        a.all_context = nullcontext
+        return a
+
+    monkeypatch.setattr(agent_mod, 'build_patched_model', lambda *a, **k: _DummyModel())
+    monkeypatch.setattr(agent_mod, 'get_runai_model_uri', lambda _p: None)
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_LOAD_ON_EMPTY_INIT', '1')
+
+    # 1. Initial empty_init=True with safetensors index pre-loads external weights right inside _build_model.
+    a1 = _make_agent(ckpt_dir)
+    a1._build_model()
+    assert ('load_ext', str(ckpt_dir), None, 'cpu', {'concurrency': 4}) in events
+    assert ('cache_cfg', 0) in events
+
+    # set_cache_config and build_graph_runner forward updated num_gpu_blocks to the model.
+    events.clear()
+    updated_cc = SimpleNamespace(kv_transfer_config=None, num_gpu_blocks=512, block_size=64)
+    a1.set_cache_config(updated_cc)
+    assert events == [('cache_cfg', 512)]
+
+    events.clear()
+    monkeypatch.setattr(
+        agent_mod,
+        'get_backend',
+        lambda: SimpleNamespace(
+            build_graph_runner=lambda model, **_kw: SimpleNamespace(get_model=lambda: model)
+        ),
+    )
+    a1.build_graph_runner()
+    assert events == [('cache_cfg', 512)]
+
+    # 2. LMDEPLOY_ENGRAM_LOAD_ON_EMPTY_INIT=0 skips pre-load.
+    events.clear()
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_LOAD_ON_EMPTY_INIT', '0')
+    _make_agent(ckpt_dir)._build_model()
+    assert not any(e[0] == 'load_ext' for e in events)
+
+    # 3. Level-2 wakeup rebuild flag skips _build_model pre-load so _rebuild_models_after_level2_sleep owns reload.
+    events.clear()
+    monkeypatch.setenv('LMDEPLOY_ENGRAM_LOAD_ON_EMPTY_INIT', '1')
+    _make_agent(ckpt_dir, in_level2=True)._build_model()
+    assert not any(e[0] == 'load_ext' for e in events)
+
+    # 4. Config-only directory without shards/runai_uri skips pre-load cleanly.
+    events.clear()
+    _make_agent(empty_dir)._build_model()
+    assert not any(e[0] == 'load_ext' for e in events)
+
+
+def test_update_params_require_clone_does_not_cache_ipc_tensor(monkeypatch):
+    """R06: require_clone=True must not cache private clone for metadata-only follow-up buckets."""
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_mod
+    from lmdeploy.serve.openai.protocol import UpdateParamsRequest
+
+    loaded: list[torch.Tensor] = []
+
+    class _Target:
+
+        def begin_weight_update(self):
+            pass
+
+        def load_weights(self, weights):
+            for _, t in weights:
+                loaded.append(t.clone())
+
+    def _make_agent():
+        agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.dist_ctx = SimpleNamespace(rank=0, tp_group=SimpleNamespace(rank=0))
+        agent.dist_config = SimpleNamespace(world_size=1)
+        agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+        agent.kv_connector = None
+        agent.all_context = nullcontext
+        agent._update_params_ipc_tensor = None
+        agent._update_params_ipc_event = None
+        agent.patched_model = SimpleNamespace(get_model=lambda: _Target())
+        agent.spec_agent = SimpleNamespace(get_model=lambda: None)
+        agent._split_updated_weights = lambda w: (w, [])
+        agent._refresh_updated_graphs = lambda: None
+        return agent
+
+    shared_buf = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32)
+    bucket = FlattenedTensorBucket(named_tensors=[('w', shared_buf)])
+    flat = bucket.get_flattened_tensor()
+    monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
+    monkeypatch.setattr(torch.cuda, 'empty_cache', lambda: None)
+    monkeypatch.setattr(agent_mod, 'process_weights_after_loading', lambda _m: None)
+    monkeypatch.setattr(agent_mod.pybase64, 'b64decode', lambda x: x)
+
+    def _rebuild(*_args):
+        return flat
+
+    # require_clone=True does NOT cache _update_params_ipc_tensor; metadata-only follow-up raises ValueError.
+    agent = _make_agent()
+    monkeypatch.setattr(agent_mod, 'ForkingPickler', SimpleNamespace(loads=lambda _: {
+        'metadata': bucket.metadata,
+        'flattened_tensor': (_rebuild, [0] * 7),
+        'require_clone': True,
+    }))
+    agent.update_params(UpdateParamsRequest(serialized_named_tensors='b1', load_format='flattened_bucket',
+                                            finished=False))
+    assert agent._update_params_ipc_tensor is None
+    assert len(loaded) == 1 and torch.equal(loaded[0], shared_buf)
+
+    monkeypatch.setattr(agent_mod, 'ForkingPickler', SimpleNamespace(loads=lambda _: {
+        'metadata': bucket.metadata,
+    }))
+    with pytest.raises(ValueError, match='no cached ipc tensor is available'):
+        agent.update_params(UpdateParamsRequest(serialized_named_tensors='b2', load_format='flattened_bucket',
+                                                finished=False))
+
+    # require_clone=False caches the live shared IPC buffer and serves a follow-up metadata-only bucket.
+    loaded.clear()
+    agent2 = _make_agent()
+    monkeypatch.setattr(agent_mod, 'ForkingPickler', SimpleNamespace(loads=lambda _: {
+        'metadata': bucket.metadata,
+        'flattened_tensor': (_rebuild, [0] * 7),
+        'require_clone': False,
+    }))
+    agent2.update_params(UpdateParamsRequest(serialized_named_tensors='b1', load_format='flattened_bucket',
+                                             finished=False))
+    assert agent2._update_params_ipc_tensor is flat
+    monkeypatch.setattr(agent_mod, 'ForkingPickler', SimpleNamespace(loads=lambda _: {
+        'metadata': bucket.metadata,
+    }))
+    agent2.update_params(UpdateParamsRequest(serialized_named_tensors='b2', load_format='flattened_bucket',
+                                             finished=True))
+    assert len(loaded) == 2 and agent2._update_params_ipc_tensor is None
+
+
+def _exercise_finalize_failure_skips_collective_graph_reset(rank, rendezvous):
+    """N01 / R08: rank-1 finalization failure must stop rank-0 from entering
+    collective graph reset."""
+    import base64
+    import pickle
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from lmdeploy.messages import KVTransferConfig
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_mod
+    from lmdeploy.serve.openai.protocol import UpdateParamsRequest, UpdateWeightsFromIPCRequest
+
+    dist.init_process_group('gloo', init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=20))
+    try:
+        transfer = KVTransferConfig(
+            kv_connector='MooncakeStoreConnector',
+            kv_role='kv_both',
+            kv_connector_extra_config={'rl_weight_versioning': True, 'weight_version': 'v0'},
+        )
+        agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.cache_config = SimpleNamespace(kv_transfer_config=transfer)
+        agent.kv_connector = None
+        agent.dist_config = SimpleNamespace(world_size=2, dp=1)
+        agent.dist_ctx = SimpleNamespace(rank=rank, cpu_group=dist.group.WORLD, tp_group=SimpleNamespace(rank=rank))
+        agent.all_context = nullcontext
+        agent.state = SimpleNamespace(is_sleeping=True)
+        agent._update_params_ipc_tensor = None
+        agent._update_params_ipc_event = None
+        agent._checkpoint_engine_zmq_ctx = object()
+        model = torch.nn.Linear(1, 1, bias=False)
+        model.load_weights = lambda weights: model.load_state_dict(dict(weights))
+        agent.patched_model = SimpleNamespace(get_model=lambda: model)
+        agent.spec_agent = SimpleNamespace(get_model=lambda: None)
+        agent._split_updated_weights = lambda weights: (weights, [])
+
+        reset_calls = 0
+
+        def _collective_reset():
+            nonlocal reset_calls
+            reset_calls += 1
+            # Mirrors DeepEPBuffer.destroy() barrier: deadlocks if only rank 0 enters.
+            dist.barrier(group=dist.group.WORLD)
+
+        agent.reset_graph_runner = _collective_reset
+
+        def _fail_rank1(_target):
+            if rank == 1:
+                raise RuntimeError('missing weights on rank 1')
+
+        with (
+            patch.object(torch.cuda, 'synchronize'),
+            patch.object(torch.cuda, 'empty_cache'),
+            patch.object(agent_mod, 'process_weights_after_loading', _fail_rank1),
+        ):
+            # 1. _finalize_updated_weights (used by distributed updates)
+            with pytest.raises(RuntimeError, match='rank 1: RuntimeError: missing weights on rank 1'):
+                agent._finalize_updated_weights(weight_version='v1')
+            assert reset_calls == 0
+
+            # 2. update_params(finished=True)
+            agent._weight_update_dirty = False
+            payload = base64.b64encode(pickle.dumps([])).decode()
+            req = UpdateParamsRequest(serialized_named_tensors=payload, finished=True, weight_version='v2')
+            with pytest.raises(RuntimeError, match='rank 1: RuntimeError: missing weights on rank 1'):
+                agent.update_params(req)
+            assert reset_calls == 0
+
+            # 3. update_weights_from_ipc
+            ipc_req = UpdateWeightsFromIPCRequest(zmq_handles={'GPU-0': 'ep0', 'GPU-1': 'ep1'}, weight_version='v3')
+            fake_worker = SimpleNamespace(
+                update_weights_from_ipc=lambda _ctx, _h, *, device_id, run, post_hook: run(
+                    [('weight', torch.ones(1, 1))]
+                )
+            )
+            with (
+                patch.object(agent_mod.importlib, 'import_module', return_value=fake_worker),
+                patch.object(torch.cuda, 'current_device', return_value=rank),
+                patch.object(torch.cuda, 'get_device_properties', return_value=SimpleNamespace(uuid=rank)),
+            ):
+                ok, msg = agent.update_weights_from_ipc(ipc_req)
+            assert not ok and 'rank 1: RuntimeError: missing weights on rank 1' in msg
+            assert reset_calls == 0
+
+        # 4. When all ranks succeed, both ranks enter the collective graph reset and commit.
+        with (
+            patch.object(torch.cuda, 'synchronize'),
+            patch.object(torch.cuda, 'empty_cache'),
+            patch.object(agent_mod, 'process_weights_after_loading', lambda _t: None),
+        ):
+            agent._finalize_updated_weights(weight_version='v4')
+            assert reset_calls == 1
+            assert transfer.kv_connector_extra_config['weight_version'] == 'v4'
+    finally:
+        dist.destroy_process_group()
+
+
+def test_multi_rank_finalize_error_skips_collective_graph_refresh(tmp_path):
+    """N01 / R08: 2-rank Gloo test ensuring finalize errors never deadlock
+    against collective graph resets."""
+    import torch.distributed as dist
+    import torch.multiprocessing as mp
+
+    if not dist.is_gloo_available():
+        pytest.skip('requires Gloo')
+    mp.spawn(
+        _exercise_finalize_failure_skips_collective_graph_reset,
+        args=((tmp_path / 'gloo_n01').as_uri(),),
+        nprocs=2,
+    )
+
+
+def _exercise_non_store_finalize_error_skips_collective_graph_reset(rank, rendezvous):
+    """R08 / R03: non-Store multi-rank error vote stops healthy peer from
+    entering DeepEP barrier & calls abort."""
+    import base64
+    import pickle
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_mod
+    from lmdeploy.serve.openai.protocol import UpdateParamsRequest, UpdateWeightsFromIPCRequest
+
+    dist.init_process_group('gloo', init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=20))
+    try:
+        agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+        agent.kv_connector = None
+        agent.dist_config = SimpleNamespace(world_size=2, dp=1)
+        agent.dist_ctx = SimpleNamespace(rank=rank, cpu_group=dist.group.WORLD, tp_group=SimpleNamespace(rank=rank))
+        agent.all_context = nullcontext
+        agent.state = SimpleNamespace(is_sleeping=True)
+        agent._update_params_ipc_tensor = None
+        agent._update_params_ipc_event = None
+        agent._checkpoint_engine_zmq_ctx = object()
+
+        aborts = 0
+
+        class _AbortableModel(torch.nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.zeros(1, 1))
+
+            def load_weights(self, weights):
+                for _k, v in weights:
+                    self.weight.data.copy_(v)
+
+            def abort_weight_update(self):
+                nonlocal aborts
+                aborts += 1
+
+        model = _AbortableModel()
+        agent.patched_model = SimpleNamespace(get_model=lambda: model)
+        agent.spec_agent = SimpleNamespace(get_model=lambda: None)
+        agent._split_updated_weights = lambda weights: (weights, [])
+
+        reset_calls = 0
+
+        def _collective_reset():
+            nonlocal reset_calls
+            reset_calls += 1
+            dist.barrier(group=dist.group.WORLD)
+
+        agent.reset_graph_runner = _collective_reset
+
+        def _fail_rank1(_target):
+            if rank == 1:
+                raise RuntimeError('non-store finalize failure on rank 1')
+
+        with (
+            patch.object(torch.cuda, 'synchronize'),
+            patch.object(torch.cuda, 'empty_cache'),
+            patch.object(agent_mod, 'process_weights_after_loading', _fail_rank1),
+        ):
+            # 1. _finalize_updated_weights without Mooncake Store versioning.
+            with pytest.raises(RuntimeError, match='non-store finalize failure on rank 1'):
+                agent._finalize_updated_weights()
+            assert reset_calls == 0 and aborts == 1
+
+            # 2. update_params(finished=True) without Mooncake Store versioning.
+            agent._weight_update_dirty = False
+            payload = base64.b64encode(pickle.dumps([])).decode()
+            req = UpdateParamsRequest(serialized_named_tensors=payload, finished=True)
+            with pytest.raises(RuntimeError, match='non-store finalize failure on rank 1'):
+                agent.update_params(req)
+            assert reset_calls == 0 and aborts == 2
+
+            # 3. update_weights_from_ipc without Mooncake Store versioning (rank 1 missing ZMQ handle).
+            ipc_req = UpdateWeightsFromIPCRequest(zmq_handles={'GPU-0': 'ep0'})
+            fake_worker = SimpleNamespace(
+                update_weights_from_ipc=lambda _ctx, _h, *, device_id, run, post_hook: run(
+                    [('weight', torch.ones(1, 1))]
+                )
+            )
+            with (
+                patch.object(agent_mod.importlib, 'import_module', return_value=fake_worker),
+                patch.object(torch.cuda, 'current_device', return_value=rank),
+                patch.object(torch.cuda, 'get_device_properties', return_value=SimpleNamespace(uuid=rank)),
+            ):
+                ok, msg = agent.update_weights_from_ipc(ipc_req)
+            assert not ok and 'No checkpoint-engine ZMQ handle' in msg
+            assert reset_calls == 0 and aborts == 3
+
+        # 4. When both ranks succeed, both enter collective graph reset cleanly without aborting.
+        with (
+            patch.object(torch.cuda, 'synchronize'),
+            patch.object(torch.cuda, 'empty_cache'),
+            patch.object(agent_mod, 'process_weights_after_loading', lambda _t: None),
+        ):
+            agent._finalize_updated_weights()
+            assert reset_calls == 1 and aborts == 3
+    finally:
+        dist.destroy_process_group()
+
+
+def test_non_store_multi_rank_finalize_error_skips_collective_graph_reset(tmp_path):
+    """R08 / R03: non-Store 2-rank Gloo test for deadlock-free error voting and
+    abort_weight_update."""
+    import torch.distributed as dist
+    import torch.multiprocessing as mp
+
+    if not dist.is_gloo_available():
+        pytest.skip('requires Gloo')
+    mp.spawn(
+        _exercise_non_store_finalize_error_skips_collective_graph_reset,
+        args=((tmp_path / 'gloo_r08').as_uri(),),
+        nprocs=2,
+    )
+
+
+def test_mid_bucket_failure_calls_abort_weight_update():
+    """R03: mid-bucket load error (finished=False) immediately aborts online weight update state."""
+    events: list[str] = []
+
+    class _FailTarget:
+
+        def begin_weight_update(self):
+            events.append('begin')
+
+        def load_weights(self, _weights):
+            events.append('load')
+            raise ValueError('bad tensor in bucket 1')
+
+        def abort_weight_update(self):
+            events.append('abort')
+
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+    agent.kv_connector = None
+    agent.patched_model = SimpleNamespace(get_model=lambda: _FailTarget())
+    agent.spec_agent = SimpleNamespace(get_model=lambda: None)
+    agent._split_updated_weights = lambda w: (w, [])
+
+    with pytest.raises(ValueError, match='bad tensor in bucket 1'):
+        agent._load_updated_weight_bucket([('w', torch.ones(1))], 'test_op')
+    assert events == ['begin', 'load', 'abort']
+
+
+def _exercise_two_group_load_failure_before_tp_finalize(rank, rendezvous):
+    """P1-S1-2 + P2-1: separate world vs TP CPU groups must vote load errors
+    before TP finalize & call commit."""
+    import base64
+    import pickle
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_mod
+    from lmdeploy.serve.openai.protocol import (
+        UpdateParamsRequest,
+        UpdateWeightsFromDistributedRequest,
+        UpdateWeightsFromIPCRequest,
+    )
+
+    dist.init_process_group('gloo', init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=20))
+    tp_pg = dist.new_group(backend='gloo')
+    try:
+        agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+        agent.kv_connector = None
+        agent.dist_config = SimpleNamespace(world_size=2, dp=1)
+        agent.dist_ctx = SimpleNamespace(
+            rank=rank,
+            cpu_group=dist.group.WORLD,
+            tp_group=SimpleNamespace(rank=rank, cpu_group=tp_pg),
+            attn_tp_group=SimpleNamespace(rank=rank, cpu_group=tp_pg),
+        )
+        agent.all_context = nullcontext
+        agent.state = SimpleNamespace(is_sleeping=True)
+        agent._update_params_ipc_tensor = None
+        agent._update_params_ipc_event = None
+        agent._checkpoint_engine_zmq_ctx = object()
+        agent._model_update_group = {'g': object()}
+        agent._pending_weight_group = None
+
+        aborts = 0
+        commits = 0
+        tp_finalizes = 0
+
+        class _TrackedModel(torch.nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.zeros(1, 1))
+
+            def load_weights(self, weights):
+                for _k, v in weights:
+                    self.weight.data.copy_(v)
+
+            def abort_weight_update(self):
+                nonlocal aborts
+                aborts += 1
+
+            def commit_weight_update(self):
+                nonlocal commits
+                commits += 1
+
+        model = _TrackedModel()
+        agent.patched_model = SimpleNamespace(get_model=lambda: model)
+        agent.spec_agent = SimpleNamespace(get_model=lambda: None)
+        agent._split_updated_weights = lambda weights: (weights, [])
+        agent.reset_graph_runner = lambda: dist.barrier(group=dist.group.WORLD)
+
+        def _tp_collective_finalize(_target):
+            nonlocal tp_finalizes
+            tp_finalizes += 1
+            # Emulates DeepSeek-V4.1 _sync_distributed_capabilities on attn_tp_group.cpu_group.
+            # If only rank 0 entered finalize while rank 1 jumped to dist.group.WORLD, this deadlocks!
+            out = [None, None]
+            dist.all_gather_object(out, rank, group=tp_pg)
+            assert out == [0, 1]
+
+        with (
+            patch.object(torch.cuda, 'synchronize'),
+            patch.object(torch.cuda, 'empty_cache'),
+            patch.object(torch.cuda, 'current_device', return_value=rank),
+            patch.object(torch.cuda, 'get_device_properties', return_value=SimpleNamespace(uuid=rank)),
+            patch.object(agent_mod, 'process_weights_after_loading', _tp_collective_finalize),
+        ):
+            # 1. update_params(finished=True): rank 1 fails deserialization; rank 0 must NOT enter tp_pg.
+            good_payload = base64.b64encode(pickle.dumps([])).decode()
+            bad_payload = 'not-valid-base64!!!'
+            req = UpdateParamsRequest(serialized_named_tensors=[good_payload, bad_payload], finished=True)
+            with pytest.raises(Exception):
+                agent.update_params(req)
+            assert tp_finalizes == 0 and commits == 0
+
+            # 2. update_weights_from_ipc(defer_finalize=True): rank 1 missing handle; rank 0 must NOT enter tp_pg.
+            ipc_fail = UpdateWeightsFromIPCRequest(zmq_handles={'GPU-0': 'ep0'})
+            fake_worker = SimpleNamespace(
+                update_weights_from_ipc=lambda _ctx, _h, *, device_id, run, post_hook: run(
+                    [('weight', torch.ones(1, 1))]
+                )
+            )
+            with patch.object(agent_mod.importlib, 'import_module', return_value=fake_worker):
+                ok, msg = agent.update_weights_from_ipc(ipc_fail)
+            assert not ok and 'No checkpoint-engine ZMQ handle' in msg
+            assert tp_finalizes == 0 and commits == 0 and aborts == 1
+
+            # 3. update_weights_from_distributed(finished=True): rank 1 rejects; rank 0 must NOT enter tp_pg.
+            agent._weight_update_dirty = False
+            dist_req = UpdateWeightsFromDistributedRequest(
+                names=[], shapes=[], dtypes=[], group_name='g', finished=True,
+            )
+            ok, msg = agent.update_weights_from_distributed(
+                dist_req, reject_reason='rank 1 load failed' if rank == 1 else None
+            )
+            assert not ok and 'rank 1 load failed' in msg
+            assert tp_finalizes == 0 and commits == 0
+
+            # 4. Success paths for all 3 methods: both ranks run tp_pg finalize and call commit_weight_update().
+            agent._weight_update_dirty = False
+            req_ok = UpdateParamsRequest(serialized_named_tensors=[good_payload, good_payload], finished=True)
+            agent.update_params(req_ok)
+            assert tp_finalizes == 1 and commits == 1
+
+            ipc_ok = UpdateWeightsFromIPCRequest(zmq_handles={'GPU-0': 'ep0', 'GPU-1': 'ep1'})
+            with patch.object(agent_mod.importlib, 'import_module', return_value=fake_worker):
+                ok, _ = agent.update_weights_from_ipc(ipc_ok)
+            assert ok and tp_finalizes == 2 and commits == 2
+
+            ok, _ = agent.update_weights_from_distributed(dist_req)
+            assert ok and tp_finalizes == 3 and commits == 3
+    finally:
+        dist.destroy_process_group()
+
+
+def test_p1_s1_2_two_group_load_failure_votes_before_tp_finalize_and_commits(tmp_path):
+    """P1-S1-2 + P2-1: 2-rank Gloo test with distinct world/TP groups verifying
+    no deadlock + commit hook."""
+    import torch.distributed as dist
+    import torch.multiprocessing as mp
+
+    if not dist.is_gloo_available():
+        pytest.skip('requires Gloo')
+    mp.spawn(
+        _exercise_two_group_load_failure_before_tp_finalize,
+        args=((tmp_path / 'gloo_p1_s1_2').as_uri(),),
+        nprocs=2,
+    )
+
+
+def _exercise_non_store_graph_refresh_failure_skips_commit(rank, rendezvous):
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_mod
+
+    dist.init_process_group('gloo', init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=20))
+    try:
+        agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+        agent.kv_connector = None
+        agent.dist_config = SimpleNamespace(world_size=2, dp=1)
+        agent.dist_ctx = SimpleNamespace(rank=rank, cpu_group=dist.group.WORLD, tp_group=SimpleNamespace(rank=rank))
+        agent.all_context = nullcontext
+        agent.state = SimpleNamespace(is_sleeping=True)
+        aborts = 0
+        commits = 0
+
+        class _Model(torch.nn.Module):
+            def abort_weight_update(self):
+                nonlocal aborts
+                aborts += 1
+
+            def commit_weight_update(self):
+                nonlocal commits
+                commits += 1
+
+        model = _Model()
+        agent.patched_model = SimpleNamespace(get_model=lambda: model)
+        agent.spec_agent = SimpleNamespace(get_model=lambda: None)
+
+        def _fail_refresh_rank1():
+            if rank == 1:
+                raise RuntimeError('rank 1 graph reset boom')
+
+        agent.reset_graph_runner = _fail_refresh_rank1
+        with (
+            patch.object(torch.cuda, 'synchronize'),
+            patch.object(agent_mod, 'process_weights_after_loading', lambda _t: None),
+        ):
+            with pytest.raises(RuntimeError, match='rank 1 graph reset boom'):
+                agent._finalize_updated_weights()
+        assert commits == 0 and aborts == 1
+    finally:
+        dist.destroy_process_group()
+
+
+def test_p1_s1_b_non_store_graph_refresh_failure_skips_commit_on_all_ranks(tmp_path):
+    """P1-S1-B: unversioned multi-rank graph-refresh error must abort all ranks and never commit peers."""
+    import torch.distributed as dist
+    import torch.multiprocessing as mp
+
+    if not dist.is_gloo_available():
+        pytest.skip('requires Gloo')
+    mp.spawn(
+        _exercise_non_store_graph_refresh_failure_skips_commit,
+        args=((tmp_path / 'gloo_p1_s1_b').as_uri(),),
+        nprocs=2,
+    )
+
+
+def test_p1_s1_dp_sleep_does_not_deadlock_on_step_idle():
+    """P1-S1-DP-SLEEP: DP>1 sleep() must not circular-deadlock waiting for _step_idle while parked on to_wakeup."""
+    from unittest.mock import patch
+
+    from lmdeploy.pytorch.config import DistConfig
+    from lmdeploy.pytorch.distributed import get_dist_manager
+    from lmdeploy.pytorch.engine.model_agent import agent as agent_mod
+
+    async def _run():
+        agent = BaseModelAgent.__new__(BaseModelAgent)
+        agent.rank = 0
+        agent.dist_config = DistConfig(dp=2, ep=2)
+        agent.dist_ctx = SimpleNamespace(rank=0, cpu_group=None, dist_config=agent.dist_config)
+        agent.state = SimpleNamespace(
+            is_sleeping=False,
+            to_sleep=asyncio.Event(),
+            to_wakeup=asyncio.Event(),
+        )
+        agent._step_idle = asyncio.Event()
+        agent._step_idle.set()
+        agent._postprocess_task = None
+        agent.memdecode_agent = None
+        agent.kv_connector = None
+        agent.cache_config = SimpleNamespace(kv_transfer_config=None)
+        agent.cache_engine = None
+        agent.pd_runtime = None
+        agent.state_cache_engine = None
+        agent.shutdown_kv_connector = lambda: None
+        agent._close_pd_runtime = lambda: None
+        agent._advance_rl_store_weight_version = lambda **kw: None
+        agent.reset_graph_runner = lambda: None
+        agent.reset_runtime_state = lambda: None
+        agent._pending_weight_group = None
+        model = SimpleNamespace(
+            to=lambda **k: None,
+            on_sleep=lambda level: None,
+        )
+        agent.patched_model = SimpleNamespace(get_model=lambda: model)
+        agent.spec_agent = SimpleNamespace(get_model=lambda: None, on_sleep=lambda level: None)
+        agent.all_context = nullcontext
+
+        async def _prepare_dp_v1(_inputs):
+            while not agent.state.is_sleeping:
+                await asyncio.sleep(0.005)
+            return None, True
+
+        agent._prepare_dp_v1 = _prepare_dp_v1
+        dummy_inputs = SimpleNamespace(is_dummy=True, is_decoding=True, ssm_state_meta=None)
+
+        async def _step_loop():
+            agent._step_idle.clear()
+            try:
+                await agent._async_step(inputs=dummy_inputs)
+            finally:
+                agent._step_idle.set()
+
+        with (
+            get_dist_manager().context(agent.dist_ctx),
+            patch.object(agent_mod, 'start_kv_connector_save', lambda *a, **k: None),
+            patch.object(agent_mod, 'finish_kv_connector_step', lambda *a, **k: None),
+            patch.object(torch.cuda, 'synchronize'),
+            patch.object(torch.cuda, 'empty_cache'),
+            patch.object(agent_mod.dist, 'barrier', lambda *a, **k: None),
+        ):
+            loop_task = asyncio.create_task(_step_loop())
+            await asyncio.sleep(0.01)
+            await asyncio.wait_for(agent.sleep(level=1), timeout=5.0)
+            assert not agent.state.to_sleep.is_set() and agent._step_idle.is_set()
+            agent.state.to_wakeup.set()
+            await asyncio.wait_for(loop_task, timeout=5.0)
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize('use_early', [False, True])
+def test_av_budget_copies_exact_eos_and_length_limits_before_draft(use_early):
+    from lmdeploy.pytorch.spec_decode.packed_verification import DraftConfidence, PackedBatch
+    from lmdeploy.pytorch.strategies.ar_spec.model_agent import ARSpecStoppingCriteria
+
+    agent = BaseModelAgent.__new__(BaseModelAgent)
+    agent.rank = 0
+    agent.dist_ctx = object()
+    tokens = torch.tensor([[3, 2, 9], [7, 8, -1], [9, -1, -1]])
+    next_ids = torch.tensor([9, 8, 9])
+    inputs = SimpleNamespace(is_decoding=True, is_dummy=False)
+    prior = torch.full((3, 2), .8)
+    caps = torch.tensor([12, 1, 7])
+    extra = SimpleNamespace(num_rejected_tokens=torch.tensor([0, 1, 2]), output_token_ids=tokens,
+                            draft_confidence=DraftConfidence.publish(prior, caps, 1))
+    plan = PackedBatch(SimpleNamespace(step=2), inputs, extra, 0, 0, None, layout=object())
+    agent.async_sampling_logits = lambda *_args: _async_value((next_ids, None, tokens, extra))
+    agent._broadcast_next_token = lambda *_args, **_kwargs: nullcontext()
+    agent._commit_mtp_replayssm = lambda *_args: None
+    agent.agent_strategy = SimpleNamespace(make_extra_outputs=lambda _extra: None)
+
+    async def propose(*_args):
+        assert (plan.staged_budget is not None) == use_early
+        if use_early:
+            packet, _ = plan.staged_budget
+            assert packet[:, 2].tolist() == [0, 0, 2]
+            assert torch.equal(packet[:, :2], prior)
+        return extra
+
+    agent.spec_agent = SimpleNamespace(async_model_forward=propose, post_broadcast=lambda *_args: nullcontext(),
+                                       is_enabled=lambda: True)
+    result = asyncio.run(
+        agent._step_postprocess_with_output(last_logits=None, logits=None, inputs=inputs,
+                                            sampling_inputs=SimpleNamespace(stop_words=torch.tensor([[2], [2], [2]])),
+                                            stopping_criteria=ARSpecStoppingCriteria(num_appendable_ids=caps),
+                                            model_metas=None, need_broadcast_next=False,
+                                            packed_plan=plan if use_early else None))
+    assert result[-1].stopped.tolist() == [True, True, False]
+    assert result[-1].stop_pos.tolist() == [1, 0, -1]
+    assert result[2].num_appendable_ids.tolist() == [0, -1, 6]

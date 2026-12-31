@@ -44,11 +44,11 @@ def _spec_topp_partial(P, Partial, Sums, vocab, PAD: tl.constexpr):
         span = 1 << m
         pairs = tl.reshape(prefix, (512 // (1 << m), 2 << m))
         offset = tl.arange(0, 2 << m)
-        # Broadcast exactly one BF16 partial per pair of subtrees.
-        left = tl.sum(tl.where(offset[None, :] == span - 1, pairs.to(tl.float32), 0.), 1)
+        # Broadcast exactly one FP32 partial per pair of subtrees.
+        left = tl.sum(tl.where(offset[None, :] == span - 1, pairs, 0.), 1)
         bias = tl.reshape(tl.broadcast_to(left[:, None], (512 // (1 << m), 2 << m)), (1024,))
         join = ((off & span) != 0) & (off >= 2 * span)
-        prefix = tl.where(join, (prefix.to(tl.float32) + bias).to(tl.bfloat16), prefix)
+        prefix = tl.where(join, prefix + bias, prefix)
     tl.store(Partial + row * vocab + col, prefix, col < vocab)
     # The rightmost elements of the eleven groups are at 2**i - 1.
     group = 31 - libdevice.clz(off + 1)
@@ -60,7 +60,7 @@ def _spec_topp_partial(P, Partial, Sums, vocab, PAD: tl.constexpr):
 def _spec_topp_carry(Sums, Offsets, PAD: tl.constexpr, UNROLL: tl.constexpr):
     """Perform the deferred joins in order, one row per lane."""
     lane = tl.program_id(0) * (PAD * 32) + tl.arange(0, 32)
-    carry = tl.full((32,), 0., tl.bfloat16)
+    carry = tl.full((32,), 0., tl.float32)
     for base in tl.range(0, PAD, UNROLL, num_stages=1):
         values = ()
         # Load ahead to hide memory latency along this serial chain.
@@ -68,7 +68,7 @@ def _spec_topp_carry(Sums, Offsets, PAD: tl.constexpr, UNROLL: tl.constexpr):
             values += (tl.load(Sums + (base + j) * 32 + lane),)
         for j in tl.static_range(UNROLL):
             tl.store(Offsets + (base + j) * 32 + lane, carry)
-            carry = (carry.to(tl.float32) + values[j].to(tl.float32)).to(tl.bfloat16)
+            carry = carry + values[j]
 
 
 @triton.jit
@@ -77,12 +77,12 @@ def _spec_topp_scatter(Scores, Ids, P, TopP, Partial, Offsets, Drafts, Bonus, vo
     row, tile = tl.program_id(0), tl.program_id(1)
     threshold = tl.load(TopP + row)
     base = (row // 32 * PAD + tile * 11) * 32 + row % 32
-    start = tl.load(Offsets + base).to(tl.float32)
-    largest = tl.load(P + row * vocab + tile * 1024).to(tl.float32)
+    start = tl.load(Offsets + base)
+    largest = tl.load(P + row * vocab + tile * 1024)
     # Each group's prefix is nonnegative, and probabilities are sorted.
     # Subtract the largest probability for a conservative lower bound.
     # Tile zero must always keep column zero, even for a negative threshold.
-    if ((start - largest).to(tl.bfloat16).to(tl.float32) > threshold) & (tile != 0):
+    if ((start - largest) > threshold) & (tile != 0):
         return
 
     off = tl.arange(0, 1024)
@@ -92,10 +92,10 @@ def _spec_topp_scatter(Scores, Ids, P, TopP, Partial, Offsets, Drafts, Bonus, vo
     local = tl.load(Partial + idx, col < vocab, 0.)
     group = 32 - libdevice.clz(off)
     bias = tl.load(Offsets + base + group * 32)
-    inclusive = (bias.to(tl.float32) + local.to(tl.float32)).to(tl.bfloat16)
-    exclusive = (inclusive.to(tl.float32) - p.to(tl.float32)).to(tl.bfloat16)
+    inclusive = bias + local
+    exclusive = inclusive - p
     # Match masked_fill_(exclusive > top_p) for NaNs too.
-    drop = exclusive.to(tl.float32) > threshold
+    drop = exclusive > threshold
     keep = ((drop == 0) | (col == 0)) & (col < vocab)
     value = tl.load(Scores + idx, keep, other=-float('inf'))
     request = row // width
@@ -163,7 +163,7 @@ def try_spec_topp(logits: torch.Tensor, top_p: torch.Tensor):
         scores, ids = sort_bf16_rows(flat)
     else:
         scores, ids = flat.sort(dim=1, descending=True)
-    probs = scores.softmax(-1)
+    probs = scores.float().softmax(-1)
     drafts, bonus = _filter(scores, ids, probs, top_p, width)
     if batch == 1:
         # ATen uses CUB for a single row, not the multi-row scan above.

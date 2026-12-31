@@ -122,7 +122,7 @@ class MooncakeStoreWorker:
         if cache_config.window_size > 1:
             raise ValueError('Mooncake Store does not support sliding-window KV caches')
         if (_envs.mooncake_store_strict_state_publication and kv_transfer_config.is_kv_consumer
-                and cache_config.states_shapes and cache_config.compact_state_capacity is None):
+                and cache_config.has_store_checkpoints and cache_config.compact_state_capacity is None):
             raise ValueError('LMDEPLOY_MOONCAKE_STORE_STRICT_STATE_PUBLICATION=1 requires tagged compact '
                              'state shards. This hybrid reader uses untagged legacy shards.')
 
@@ -179,8 +179,8 @@ class MooncakeStoreWorker:
         local_hostname = _get_local_hostname()
         factory = store_factory if store_factory is not None else _load_mooncake_store_factory()
         self.store: Any | None = self._create_store(factory)
-        if (_envs.mooncake_store_selective_lease and cache_config.states_shapes and kv_transfer_config.is_kv_consumer
-                and not callable(getattr(self.store, 'batch_probe_key', None))):
+        if (_envs.mooncake_store_selective_lease and cache_config.has_store_checkpoints
+                and kv_transfer_config.is_kv_consumer and not callable(getattr(self.store, 'batch_probe_key', None))):
             raise RuntimeError('Selective state leases require MooncakeDistributedStore.batch_probe_key. '
                                'Upgrade Mooncake or set LMDEPLOY_MOONCAKE_STORE_SELECTIVE_LEASE=0.')
         self._setup_store(self.store, local_hostname)
@@ -215,12 +215,12 @@ class MooncakeStoreWorker:
             raise ValueError('Mooncake Store requires num_gpu_blocks greater than 0')
         row_block_sizes = []
         for registration in registrations:
-            block_size, remainder = divmod(registration.size, num_gpu_blocks)
+            block_size, remainder = divmod(registration.size, num_gpu_blocks * registration.num_rows)
             if remainder != 0:
                 raise ValueError(
                     f'registered region {registration.name!r} size '
                     f'{registration.size} is not divisible by num_gpu_blocks '
-                    f'{num_gpu_blocks}')
+                    f'{num_gpu_blocks} blocks x {registration.num_rows} rows')
             if block_size <= 0:
                 raise ValueError(
                     f'registered region {registration.name!r} has an empty block')
@@ -374,6 +374,8 @@ class MooncakeStoreWorker:
     def _build_registrations(
         cls,
         kv_caches: Mapping[str, KVCacheValue],
+        *,
+        owner_blocks: int | None = None,
     ) -> tuple[tuple[MooncakeStoreRegistration, ...], int]:
         registrations = []
         backing_storages = set()
@@ -388,11 +390,17 @@ class MooncakeStoreWorker:
                     f'got device {device_type!r}')
             if not row.is_contiguous():
                 raise ValueError(f'KV cache row {name!r} must be contiguous')
+            num_rows = 1
+            if owner_blocks is not None:
+                if row.dim() < 3 or row.shape[1] != owner_blocks or not row.shape[0]:
+                    raise ValueError(f'Expected owner {name!r} with shape [rows, {owner_blocks}, ...].')
+                num_rows = row.shape[0]
             registrations.append(
                 MooncakeStoreRegistration(
                     name=name,
                     address=int(row.data_ptr()),
                     size=int(row.numel()) * int(row.element_size()),
+                    num_rows=num_rows,
                 ))
             backing_storages.add(int(row.untyped_storage().data_ptr()))
         return tuple(registrations), len(backing_storages)
@@ -494,12 +502,15 @@ class MooncakeStoreWorker:
             quant_policy=int(config.quant_policy),
             token_lookahead=config.prefix_cache_token_lookahead,
             replay_buffer_len=config.replayssm_buffer_len if config.enable_replayssm else None,
-            states_shapes=config.states_shapes,
+            states_shapes=config.states_shapes if config.has_store_checkpoints else [],
             kv_rows=[(name, str(row.dtype), size)
                      for (name, row), size in zip(self._iter_cache_rows(kv_caches), row_block_sizes)],
             state_rows=[(r.name, r.size // (r.slot_count * r.slot_size), r.slot_size, r.transfer_ranges)
                         for r in state_registrations],
         )
+        if config.bounded_swa:
+            layout['protocol'] = 'lmdeploy-mooncake-owner-blocks-v1'
+            layout['owner_rows'] = [tensor.shape[0] for _, tensor in self._iter_cache_rows(kv_caches)]
         return hashlib.sha256(json.dumps(layout, sort_keys=True, default=str).encode()).hexdigest()
 
     def register_kv_caches(
@@ -512,6 +523,9 @@ class MooncakeStoreWorker:
         routed_experts_cache: torch.Tensor | None = None,
     ) -> None:
         """Register standard KV rows and owning linear-attention pools."""
+        bounded = self._cache_config.bounded_swa
+        if bounded:
+            state_cache_pools = ()
         if not kv_caches and not state_cache_pools:
             raise ValueError(
                 'No KV cache rows or state pools were provided for Mooncake Store registration')
@@ -555,11 +569,12 @@ class MooncakeStoreWorker:
         self.key_metadata = replace(self.key_metadata, state_schema=state_cache_schema,
                                     routed_experts_shape=route_shape)
         registrations, backing_storages = (
-            self._build_registrations(kv_caches) if kv_caches else ((), 0))
+            self._build_registrations(kv_caches, owner_blocks=self._cache_config.num_gpu_blocks if bounded else None)
+            if kv_caches else ((), 0))
         state_registrations, state_backing_storages = self._build_state_registrations(state_cache_pools)
         row_block_sizes = self._prepare_transfer_layout(registrations) if registrations else ()
         # Publish the same immutable identity to lookup and both transfer threads.
-        if cache_schema:
+        if cache_schema or self._cache_config.swa_alignment:
             self.key_metadata = replace(self.key_metadata, layout_fingerprint=self._layout_fingerprint(
                 kv_caches, state_registrations, row_block_sizes, cache_schema))
         publication_registration = ()
@@ -616,6 +631,8 @@ class MooncakeStoreWorker:
         """Submit each new request to the background receiver once."""
         for request in connector_metadata.load_requests:
             if request.state_destination is not None:
+                if self._cache_config.bounded_swa:
+                    raise ValueError('Block-only Store cannot load an auxiliary state checkpoint.')
                 if (request.state_unit_id is not None) != (self.key_metadata.state_schema is not None):
                     raise ValueError('Store load state destination does not match registered schema mode.')
         receiver = self.kv_recv_thread
@@ -646,6 +663,8 @@ class MooncakeStoreWorker:
             return
         for request in requests:
             if request.state is not None:
+                if self._cache_config.bounded_swa:
+                    raise ValueError('Block-only Store cannot save an auxiliary state checkpoint.')
                 direct = isinstance(request.state, MooncakeStoreCompactStateSave)
                 if direct != (self.key_metadata.state_schema is not None):
                     raise ValueError('Store save state source does not match registered schema mode.')
@@ -721,12 +740,12 @@ class MooncakeStoreWorker:
             raise RuntimeError('Compact Store lookup requires registered recovery schema.')
         block_size = key_metadata.block_size
         full_blocks = min(token_len // block_size, len(block_hashes))
-        is_hybrid = bool(self._cache_config.states_shapes)
-        if is_hybrid:
-            state_interval_blocks = self._cache_config.state_lookup_alignment // block_size
-            # Probe eligible state boundaries and the FA margin needed to reuse them.
-            full_blocks = (max(0, full_blocks - recompute_blocks) // state_interval_blocks * state_interval_blocks
-                           + recompute_blocks)
+        is_hybrid = self._cache_config.has_store_checkpoints
+        lookup_alignment = (self._cache_config.state_lookup_alignment if is_hybrid
+                            else getattr(self._cache_config, 'lookup_alignment', block_size))
+        align_blocks = max(1, lookup_alignment // block_size)
+        # Keep the draft recompute margin outside the reusable boundary.
+        full_blocks = max(0, full_blocks - recompute_blocks) // align_blocks * align_blocks + recompute_blocks
         if full_blocks <= recompute_blocks:
             return (0, 0) if coverage_limit else 0
 
@@ -741,7 +760,7 @@ class MooncakeStoreWorker:
             # Each candidate has all TP ranks, even if FA KV heads are replicated.
             return [
                 build_store_key(key_metadata, rank, block_hashes[index], group_id=1)
-                for index in range(state_interval_blocks - 1, blocks, state_interval_blocks)
+                for index in range(align_blocks - 1, blocks, align_blocks)
                 for rank in range(self.tp_size)
             ]
 
@@ -800,13 +819,15 @@ class MooncakeStoreWorker:
                 if exists_states[route_offset + block_index] != 1:
                     matched_blocks = block_index
                     break
+        if not is_hybrid:
+            matched_blocks = matched_blocks // align_blocks * align_blocks
         matched_tokens = matched_blocks * block_size
         predecessor = 0
         probed_keys = 0
         if is_hybrid:
             matched_tokens = 0
             state_offset = full_blocks * unique_kv_ranks
-            if selective and matched_blocks >= state_interval_blocks:
+            if selective and matched_blocks >= align_blocks:
                 # Probe only reachable boundaries. LastHitOnly rechecks and leases
                 # the deepest complete group, returning coverage for earlier ones.
                 candidates = state_keys(matched_blocks)
@@ -821,10 +842,10 @@ class MooncakeStoreWorker:
                     return (0, 0) if coverage_limit else 0
             # Only the state at the resume boundary is required. Earlier state
             # checkpoints may be absent even when the FA prefix is complete.
-            for state_index in range(matched_blocks // state_interval_blocks - 1, -1, -1):
+            for state_index in range(matched_blocks // align_blocks - 1, -1, -1):
                 offset = state_offset + state_index * self.tp_size
                 if all(exists_states[offset + rank] == 1 for rank in range(self.tp_size)):
-                    step = (state_index + 1) * state_interval_blocks * block_size
+                    step = (state_index + 1) * align_blocks * block_size
                     if not matched_tokens:
                         matched_tokens = step
                     if not coverage_limit:

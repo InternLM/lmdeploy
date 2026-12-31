@@ -208,7 +208,15 @@ def limit_long_context_checkpoint(seq: 'SchedulerSequence', limit: int) -> int:
         step = ((seq.input_end_pos - 1) // alignment) * alignment
         if seq.num_history_ids < step and seq.is_prefix_cache_boundary_safe(step):
             stride = seq._seq_meta.compact_prefill_checkpoint_stride
-            if not stride or (step - seq.num_history_ids) % stride:
+            internal_stride = seq._seq_meta.internal_prefill_checkpoint_stride
+            internal_max_tail = getattr(seq._seq_meta, 'internal_prefill_checkpoint_max_tail', 128)
+            can_compact = bool(stride) and (step - seq.num_history_ids) % stride == 0
+            can_internal = (
+                bool(internal_stride)
+                and (seq.input_end_pos - step) < internal_max_tail
+                and (step - seq.num_history_ids) % internal_stride == 0
+            )
+            if not (can_compact or can_internal):
                 limit = min(limit, step - seq.num_history_ids)
     return limit
 
@@ -255,16 +263,17 @@ def plan_long_context_chunk(seq: 'SchedulerSequence',
 
     checkpoint_step = 0
     stride = seq._seq_meta.compact_prefill_checkpoint_stride
+    internal_stride = seq._seq_meta.internal_prefill_checkpoint_stride
     save_alignment = seq._seq_meta.prefill_save_alignment
     save_end = None
     if seq._seq_meta.prefill_save_last_only:
         save_end = get_last_prefill_save_step(seq)
     # Embedding-only inputs do not yet have a Store content identity.
     elif save_alignment and len(seq.history_embeddings) == 0:
-        # An identical prompt still needs a logits token. Compact mode can
-        # keep the normal final interval while exporting its preceding prefix.
+        # An identical prompt still needs a logits token. Compact / internal-export
+        # modes can keep the normal final interval while exporting its preceding prefix.
         candidate_end = end
-        if stride and seq._seq_meta.enable_prefix_caching and end == seq.input_end_pos:
+        if (stride or internal_stride) and seq._seq_meta.enable_prefix_caching and end == seq.input_end_pos:
             candidate_end -= 1
         save_end = candidate_end // save_alignment * save_alignment
         for span_start, span_end in reversed(chunk_spans):
@@ -273,11 +282,19 @@ def plan_long_context_chunk(seq: 'SchedulerSequence',
     if save_end is not None and start < save_end <= end:
         if stride and (save_end == end or (save_end - start) % stride == 0):
             checkpoint_step = save_end
+        elif internal_stride and (
+            save_end == end
+            or (
+                (end - save_end) < getattr(seq._seq_meta, 'internal_prefill_checkpoint_max_tail', 128)
+                and (save_end - start) % internal_stride == 0
+            )
+        ):
+            checkpoint_step = save_end
         else:
             # Unsupported internal offsets keep the legacy cut. Last-only
             # policy still selects the same turn-wide checkpoint in both modes.
             end = save_end
-            if stride:
+            if stride or internal_stride:
                 checkpoint_step = end
     # A compact forward exports one snapshot per row. If two selected states (or an
     # internal state and the ordinary endpoint) fall in one chunk, split at the first.

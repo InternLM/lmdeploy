@@ -6,7 +6,7 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['stride_i_b', 'stride_i_k', 'stride_di_b', 'stride_di_k'])
 def _build_decode_window_sparse_indices_kernel(
     kv_seqlens,
     start_pos,
@@ -21,6 +21,7 @@ def _build_decode_window_sparse_indices_kernel(
     stride_di_b,
     stride_di_k,
     WINDOW_SIZE: tl.constexpr,
+    RING_CAPACITY: tl.constexpr,
     PADDED_WINDOW_SIZE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -34,15 +35,15 @@ def _build_decode_window_sparse_indices_kernel(
     window_len = tl.minimum(kv_len, WINDOW_SIZE)
     first_abs_pos = kv_len - window_len
     valid = offs < window_len
-    ring_pos = (first_abs_pos + offs) % WINDOW_SIZE
-    vals = tl.where(valid, batch * WINDOW_SIZE + ring_pos, -1)
+    ring_pos = (first_abs_pos + offs) % RING_CAPACITY
+    vals = tl.where(valid, batch * RING_CAPACITY + ring_pos, -1)
 
     out_ptrs = indices + batch * stride_i_b + offs * stride_i_k
     tl.store(out_ptrs, vals, mask=offs < PADDED_WINDOW_SIZE)
 
     if tile == 0:
         tl.store(topk_length + batch, tl.where(padded, 1, window_len))
-        tl.store(window_pos + batch, seq_start % WINDOW_SIZE)
+        tl.store(window_pos + batch, seq_start % RING_CAPACITY)
         tl.store(disabled_topk_length + batch, tl.where(padded, 1, 0))
         tl.store(
             disabled_indices + batch * stride_di_b + offs * stride_di_k,
@@ -57,6 +58,7 @@ def build_decode_window_sparse_indices(
     is_padded: torch.Tensor,
     window_size: int,
     block: int = 128,
+    ring_capacity: int | None = None,
 ):
     """Build decode window metadata directly in FlashMLA sparse-index form.
 
@@ -70,6 +72,7 @@ def build_decode_window_sparse_indices(
         - disabled_topk_length: [bsz] int32, zero for active rows and one
           for padded rows.
     """
+    ring_cap = window_size if ring_capacity is None else int(ring_capacity)
     bsz = kv_seqlens.numel()
     padded_window_size = triton.cdiv(window_size, block) * block
     indices = torch.empty((bsz, 1, padded_window_size), dtype=torch.int32, device=kv_seqlens.device)
@@ -95,13 +98,16 @@ def build_decode_window_sparse_indices(
         stride_di_b=disabled_indices.stride(0),
         stride_di_k=disabled_indices.stride(2),
         WINDOW_SIZE=window_size,
+        RING_CAPACITY=ring_cap,
         PADDED_WINDOW_SIZE=padded_window_size,
         BLOCK=block,
     )
     return indices, topk_length, window_pos, disabled_indices, disabled_topk_length
 
 
-@triton.jit
+@triton.jit(do_not_specialize=[
+    'stride_l_b', 'stride_l_k', 'stride_bo_b', 'stride_bo_i', 'stride_o_b', 'stride_o_k', 'NUM_BLOCKS',
+])
 def _build_decode_compressed_sparse_indices_kernel(
     logical_topk,
     block_offsets,
@@ -114,7 +120,7 @@ def _build_decode_compressed_sparse_indices_kernel(
     stride_o_k,
     TOPK: tl.constexpr,
     PADDED_TOPK: tl.constexpr,
-    NUM_BLOCKS: tl.constexpr,
+    NUM_BLOCKS,
     BLOCK_SIZE: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -144,7 +150,7 @@ def _build_decode_compressed_sparse_indices_kernel(
     entries_per_block: tl.constexpr = BLOCK_SIZE // COMPRESS_RATIO
     block_off = safe_logical % entries_per_block
     phys_indices = phys_block * entries_per_block + block_off
-    valid = valid_col & (logical >= 0) & block_idx_valid
+    valid = valid_col & (logical >= 0) & block_idx_valid & (phys_block >= 0)
     vals = tl.where(valid, phys_indices, -1).to(tl.int32)
 
     tl.store(
@@ -196,7 +202,7 @@ def build_decode_compressed_sparse_indices(
     return out
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['stride_bo_b', 'stride_bo_i', 'stride_o_b', 'stride_o_k', 'NUM_BLOCKS'])
 def _build_decode_prefix_compressed_sparse_indices_kernel(
     num_compressed,
     block_offsets,
@@ -206,7 +212,7 @@ def _build_decode_prefix_compressed_sparse_indices_kernel(
     stride_o_b,
     stride_o_k,
     TOPK: tl.constexpr,
-    NUM_BLOCKS: tl.constexpr,
+    NUM_BLOCKS,
     BLOCK_SIZE: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -287,11 +293,13 @@ def _build_prefill_sparse_indices_kernel(
     stride_c_k,
     stride_o_t,
     stride_o_k,
+    kv_floor,
     WINDOW_SIZE: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
     HAS_COMPRESS: tl.constexpr,
     HAS_COMPRESS_TOPK: tl.constexpr,
     BLOCK: tl.constexpr,
+    HAS_KV_FLOOR: tl.constexpr = False,
 ):
     token = tl.program_id(0)
     tile = tl.program_id(1)
@@ -303,10 +311,17 @@ def _build_prefill_sparse_indices_kernel(
     abs_pos = seq_start + pos
     cu = tl.load(cu_seqlens_k + seq).to(tl.int32)
 
-    num_vis = tl.minimum(abs_pos + 1, WINDOW_SIZE)
-    window_start_abs = tl.maximum(seq_start - WINDOW_SIZE, 0)
-    first_vis_abs = tl.maximum(abs_pos - WINDOW_SIZE + 1, 0)
-    first_flat_pos = first_vis_abs - window_start_abs
+    if HAS_KV_FLOOR:
+        floor = tl.maximum(tl.load(kv_floor + seq).to(tl.int64), 0)
+        window_start_abs = tl.minimum(tl.maximum(seq_start - WINDOW_SIZE, floor), seq_start)
+        first_vis_abs = tl.maximum(abs_pos - WINDOW_SIZE + 1, floor)
+        num_vis = tl.maximum(abs_pos - first_vis_abs + 1, 0)
+        first_flat_pos = first_vis_abs - window_start_abs
+    else:
+        num_vis = tl.minimum(abs_pos + 1, WINDOW_SIZE)
+        window_start_abs = tl.maximum(seq_start - WINDOW_SIZE, 0)
+        first_vis_abs = tl.maximum(abs_pos - WINDOW_SIZE + 1, 0)
+        first_flat_pos = first_vis_abs - window_start_abs
 
     in_window = offs < WINDOW_SIZE
     window_valid = offs < num_vis
@@ -352,11 +367,14 @@ def build_prefill_sparse_indices(
     compress_topk: torch.Tensor | None = None,
     compress_width: int = 0,
     block: int = 128,
+    kv_floor: torch.Tensor | None = None,
 ):
     """Build padded prefill sparse indices and lengths for FlashMLA.
 
     This fuses the previous window-topk construction, compressed-prefix construction, global flat-KV offset application,
-    head-dimension unsqueeze, padding, and topk-length construction into one Triton launch.
+    head-dimension unsqueeze, padding, and topk-length construction into one Triton launch. When ``kv_floor``
+    (``[bsz]``, int32/int64) is supplied, sliding-window visibility and flat-KV base offsets are clamped at
+    ``kv_floor[seq]`` so trimmed decoder-replay sequences never index skipped ring-buffer slots.
     """
     assert token_seq.dim() == 1
     assert token_pos.dim() == 1
@@ -391,6 +409,13 @@ def build_prefill_sparse_indices(
     if num_tokens == 0:
         return out, topk_length
 
+    has_kv_floor = kv_floor is not None
+    if has_kv_floor:
+        kv_floor_t = (kv_floor if (kv_floor.device == token_seq.device and kv_floor.is_contiguous())
+                      else kv_floor.to(device=token_seq.device).contiguous())
+    else:
+        kv_floor_t = start_pos  # Pointer is never loaded when HAS_KV_FLOOR is false.
+
     grid = (num_tokens, triton.cdiv(padded_topk, block))
     _build_prefill_sparse_indices_kernel[grid](
         start_pos,
@@ -408,10 +433,400 @@ def build_prefill_sparse_indices(
         stride_c_k=stride_c_k,
         stride_o_t=out.stride(0),
         stride_o_k=out.stride(2),
+        kv_floor=kv_floor_t,
         WINDOW_SIZE=window_size,
         COMPRESS_RATIO=compress_ratio,
         HAS_COMPRESS=has_compress,
         HAS_COMPRESS_TOPK=has_compress_topk,
         BLOCK=block,
+        HAS_KV_FLOOR=has_kv_floor,
     )
     return out, topk_length
+
+
+@triton.jit(do_not_specialize=['stride_i_t', 'stride_i_k', 'stride_di_t', 'stride_di_k'])
+def _build_decode_verify_window_sparse_indices_kernel(
+    kv_seqlens,
+    start_pos,
+    q_seqlens,
+    token_seq,
+    token_pos,
+    slot,
+    indices,
+    topk_length,
+    topk_length_flashmla,
+    write_slot,
+    write_pos,
+    disabled_indices,
+    disabled_topk_length,
+    is_padded_token,
+    stride_i_t,
+    stride_i_k,
+    stride_di_t,
+    stride_di_k,
+    WINDOW_SIZE: tl.constexpr,
+    RING_CAPACITY: tl.constexpr,
+    PADDED_WINDOW_SIZE: tl.constexpr,
+    BIDIRECTIONAL: tl.constexpr,
+    USE_BATCH_AS_SLOT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Build per-token SWA ring indices for multi-token verify or bidirectional
+    draft."""
+    token = tl.program_id(0)
+    tile = tl.program_id(1)
+    offs = tile * BLOCK + tl.arange(0, BLOCK)
+
+    seq = tl.load(token_seq + token).to(tl.int64)
+    pos = tl.load(token_pos + token).to(tl.int64)
+    sid = tl.load(slot + seq).to(tl.int64)
+    ql = tl.load(q_seqlens + seq).to(tl.int64)
+    padded = (sid < 0) | (pos < 0) | (pos >= ql)
+
+    seq_start = tl.load(start_pos + seq).to(tl.int64)
+    kv_len = tl.load(kv_seqlens + seq).to(tl.int64)
+    abs_pos = seq_start + pos
+    vis_end = kv_len if BIDIRECTIONAL else (abs_pos + 1)
+    vis_end = tl.maximum(vis_end, 0)
+    win_len = tl.where(padded, 0, tl.minimum(vis_end, WINDOW_SIZE))
+    first_abs = vis_end - win_len
+
+    valid = (~padded) & (offs < win_len)
+    ring_pos = (first_abs + offs) % RING_CAPACITY
+    cache_row = seq if USE_BATCH_AS_SLOT else tl.maximum(sid, 0)
+    vals = tl.where(valid, cache_row * RING_CAPACITY + ring_pos, -1).to(tl.int32)
+    tl.store(indices + token * stride_i_t + offs * stride_i_k, vals, mask=offs < PADDED_WINDOW_SIZE)
+
+    if tile == 0:
+        tl.store(topk_length + token, win_len.to(tl.int32))
+        tl.store(topk_length_flashmla + token, tl.where(padded, 1, win_len).to(tl.int32))
+        w_slot = seq if USE_BATCH_AS_SLOT else sid
+        tl.store(write_slot + token, tl.where(padded, -1, w_slot).to(tl.int32))
+        tl.store(write_pos + token, tl.where(padded, -1, abs_pos % RING_CAPACITY).to(tl.int32))
+        tl.store(disabled_topk_length + token, tl.where(padded, 1, 0).to(tl.int32))
+        tl.store(is_padded_token + token, padded)
+        tl.store(disabled_indices + token * stride_di_t + offs * stride_di_k, -1, mask=offs < BLOCK)
+
+
+def build_decode_verify_window_sparse_indices(
+    kv_seqlens: torch.Tensor,
+    start_pos: torch.Tensor,
+    q_seqlens: torch.Tensor,
+    token_seq: torch.Tensor,
+    token_pos: torch.Tensor,
+    slot: torch.Tensor,
+    window_size: int,
+    ring_capacity: int | None = None,
+    *,
+    bidirectional: bool = False,
+    use_batch_as_slot: bool = False,
+    block: int = 128,
+):
+    """Build per-token SWA ring indices for multi-token verify or bidirectional
+    draft.
+
+    Supports both fixed ``s_q`` (e.g. ``s_q = 6``) and packed variable ``q_seqlens``
+    (``T = sum(q_seqlens)``) with zero host synchronization.
+
+    Returns:
+        ``(indices, topk_length, topk_length_flashmla, write_slot, write_pos,
+        disabled_indices, disabled_topk_length, is_padded_token)``.
+    """
+    ring_cap = window_size if ring_capacity is None else int(ring_capacity)
+    num_tokens = token_seq.numel()
+    device = kv_seqlens.device
+    padded_window_size = triton.cdiv(max(window_size, 1), block) * block
+
+    indices = torch.empty((num_tokens, 1, padded_window_size), dtype=torch.int32, device=device)
+    topk_length = torch.empty((num_tokens, ), dtype=torch.int32, device=device)
+    topk_length_flashmla = torch.empty((num_tokens, ), dtype=torch.int32, device=device)
+    write_slot = torch.empty((num_tokens, ), dtype=torch.int32, device=device)
+    write_pos = torch.empty((num_tokens, ), dtype=torch.int32, device=device)
+    disabled_indices = torch.empty((num_tokens, 1, block), dtype=torch.int32, device=device)
+    disabled_topk_length = torch.empty((num_tokens, ), dtype=torch.int32, device=device)
+    is_padded_token = torch.empty((num_tokens, ), dtype=torch.bool, device=device)
+    if num_tokens == 0:
+        return (
+            indices,
+            topk_length,
+            topk_length_flashmla,
+            write_slot,
+            write_pos,
+            disabled_indices,
+            disabled_topk_length,
+            is_padded_token,
+        )
+
+    grid = (num_tokens, triton.cdiv(padded_window_size, block))
+    _build_decode_verify_window_sparse_indices_kernel[grid](
+        kv_seqlens,
+        start_pos,
+        q_seqlens,
+        token_seq,
+        token_pos,
+        slot,
+        indices,
+        topk_length,
+        topk_length_flashmla,
+        write_slot,
+        write_pos,
+        disabled_indices,
+        disabled_topk_length,
+        is_padded_token,
+        stride_i_t=indices.stride(0),
+        stride_i_k=indices.stride(2),
+        stride_di_t=disabled_indices.stride(0),
+        stride_di_k=disabled_indices.stride(2),
+        WINDOW_SIZE=window_size,
+        RING_CAPACITY=ring_cap,
+        PADDED_WINDOW_SIZE=padded_window_size,
+        BIDIRECTIONAL=bidirectional,
+        USE_BATCH_AS_SLOT=use_batch_as_slot,
+        BLOCK=block,
+    )
+    return (
+        indices,
+        topk_length,
+        topk_length_flashmla,
+        write_slot,
+        write_pos,
+        disabled_indices,
+        disabled_topk_length,
+        is_padded_token,
+    )
+
+
+@triton.jit(do_not_specialize=[
+    'stride_l_t', 'stride_l_k', 'stride_bo_b', 'stride_bo_i', 'stride_o_t', 'stride_o_k', 'NUM_BLOCKS',
+])
+def _build_decode_verify_compressed_sparse_indices_kernel(
+    logical_topk,
+    block_offsets,
+    token_seq,
+    out,
+    stride_l_t,
+    stride_l_k,
+    stride_bo_b,
+    stride_bo_i,
+    stride_o_t,
+    stride_o_k,
+    TOPK: tl.constexpr,
+    PADDED_TOPK: tl.constexpr,
+    NUM_BLOCKS,
+    BLOCK_SIZE: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    token = tl.program_id(0)
+    tile = tl.program_id(1)
+    offs = tile * BLOCK + tl.arange(0, BLOCK)
+    valid_col = offs < TOPK
+
+    seq = tl.load(token_seq + token).to(tl.int64)
+    logical = tl.load(
+        logical_topk + token * stride_l_t + offs * stride_l_k,
+        mask=valid_col,
+        other=-1,
+    ).to(tl.int64)
+    safe_logical = tl.maximum(logical, 0)
+
+    token_positions = safe_logical * COMPRESS_RATIO
+    block_idx = token_positions // BLOCK_SIZE
+    safe_block_idx = tl.minimum(block_idx, NUM_BLOCKS - 1)
+    block_idx_valid = block_idx < NUM_BLOCKS
+    phys_block = tl.load(
+        block_offsets + seq * stride_bo_b + safe_block_idx * stride_bo_i,
+        mask=valid_col,
+        other=0,
+    ).to(tl.int64)
+
+    entries_per_block: tl.constexpr = BLOCK_SIZE // COMPRESS_RATIO
+    block_off = safe_logical % entries_per_block
+    phys_indices = phys_block * entries_per_block + block_off
+    valid = valid_col & (logical >= 0) & block_idx_valid & (phys_block >= 0)
+    vals = tl.where(valid, phys_indices, -1).to(tl.int32)
+    tl.store(out + token * stride_o_t + offs * stride_o_k, vals, mask=offs < PADDED_TOPK)
+
+
+def build_decode_verify_compressed_sparse_indices(
+    logical_topk: torch.Tensor,
+    block_offsets: torch.Tensor,
+    token_seq: torch.Tensor,
+    block_size: int,
+    compress_ratio: int,
+    block: int = 128,
+) -> torch.Tensor:
+    """Convert per-token logical topk ``[T, (1,) topk]`` to physical paged
+    indices."""
+    lt = logical_topk.squeeze(1) if logical_topk.dim() == 3 else logical_topk
+    assert lt.dim() == 2
+    num_tokens = lt.size(0)
+    topk = lt.size(1)
+    padded_topk = triton.cdiv(max(topk, 1), block) * block
+    out = torch.empty((num_tokens, 1, padded_topk), dtype=torch.int32, device=lt.device)
+    if num_tokens == 0:
+        return out
+
+    grid = (num_tokens, triton.cdiv(padded_topk, block))
+    _build_decode_verify_compressed_sparse_indices_kernel[grid](
+        lt,
+        block_offsets,
+        token_seq,
+        out,
+        stride_l_t=lt.stride(0),
+        stride_l_k=lt.stride(1),
+        stride_bo_b=block_offsets.stride(0),
+        stride_bo_i=block_offsets.stride(1),
+        stride_o_t=out.stride(0),
+        stride_o_k=out.stride(2),
+        TOPK=topk,
+        PADDED_TOPK=padded_topk,
+        NUM_BLOCKS=block_offsets.size(1),
+        BLOCK_SIZE=block_size,
+        COMPRESS_RATIO=compress_ratio,
+        BLOCK=block,
+    )
+    return out
+
+
+@triton.jit(do_not_specialize=['stride_bo_b', 'stride_bo_i', 'stride_o_t', 'stride_o_k', 'NUM_BLOCKS'])
+def _build_decode_verify_prefix_compressed_sparse_indices_kernel(
+    row_num_compressed,
+    block_offsets,
+    token_seq,
+    out,
+    stride_bo_b,
+    stride_bo_i,
+    stride_o_t,
+    stride_o_k,
+    TOPK: tl.constexpr,
+    NUM_BLOCKS,
+    BLOCK_SIZE: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    token = tl.program_id(0)
+    tile = tl.program_id(1)
+    offs = tile * BLOCK + tl.arange(0, BLOCK)
+
+    seq = tl.load(token_seq + token).to(tl.int64)
+    row_topk = tl.load(row_num_compressed + token).to(tl.int32)
+    logical = offs.to(tl.int64)
+    token_positions = logical * COMPRESS_RATIO
+    block_idx = token_positions // BLOCK_SIZE
+    safe_block_idx = tl.minimum(block_idx, NUM_BLOCKS - 1)
+    block_idx_valid = block_idx < NUM_BLOCKS
+    phys_block = tl.load(
+        block_offsets + seq * stride_bo_b + safe_block_idx * stride_bo_i,
+        mask=offs < TOPK,
+        other=0,
+    ).to(tl.int64)
+
+    entries_per_block: tl.constexpr = BLOCK_SIZE // COMPRESS_RATIO
+    block_off = logical % entries_per_block
+    phys_indices = phys_block * entries_per_block + block_off
+    valid = (offs < row_topk) & block_idx_valid
+    vals = tl.where(valid, phys_indices, -1).to(tl.int32)
+    tl.store(out + token * stride_o_t + offs * stride_o_k, vals, mask=offs < TOPK)
+
+
+def build_decode_verify_prefix_compressed_sparse_indices(
+    row_num_compressed: torch.Tensor,
+    block_offsets: torch.Tensor,
+    token_seq: torch.Tensor,
+    block_size: int,
+    compress_ratio: int,
+    max_topk: int | None = None,
+    block: int = 128,
+) -> torch.Tensor:
+    """Build per-token physical paged indices for full-prefix compressed KV."""
+    if max_topk is None:
+        max_topk = max(block_offsets.size(1) * block_size // compress_ratio, 1)
+    padded_topk = triton.cdiv(max_topk, block) * block
+    num_tokens = row_num_compressed.numel()
+    out = torch.empty((num_tokens, 1, padded_topk), dtype=torch.int32, device=row_num_compressed.device)
+    if num_tokens == 0:
+        return out
+
+    grid = (num_tokens, triton.cdiv(padded_topk, block))
+    _build_decode_verify_prefix_compressed_sparse_indices_kernel[grid](
+        row_num_compressed,
+        block_offsets,
+        token_seq,
+        out,
+        stride_bo_b=block_offsets.stride(0),
+        stride_bo_i=block_offsets.stride(1),
+        stride_o_t=out.stride(0),
+        stride_o_k=out.stride(2),
+        TOPK=padded_topk,
+        NUM_BLOCKS=block_offsets.size(1),
+        BLOCK_SIZE=block_size,
+        COMPRESS_RATIO=compress_ratio,
+        BLOCK=block,
+    )
+    return out
+
+
+@triton.jit
+def _build_prefill_swa_sparse_indices_kernel(
+    start_pos, q_seqlens, token_seq, token_pos, slot, cu_swa, kv_floor,
+    indices, lengths_cute, lengths_fm, is_padded,
+    WINDOW_SIZE: tl.constexpr, PADDED_WIDTH: tl.constexpr, BLOCK: tl.constexpr, HAS_KV_FLOOR: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    seq = tl.load(token_seq + token).to(tl.int64)
+    pos = tl.load(token_pos + token).to(tl.int64)
+    sid = tl.load(slot + seq).to(tl.int64)
+    padded = (sid < 0) | (pos < 0) | (pos >= tl.load(q_seqlens + seq))
+    start = tl.load(start_pos + seq).to(tl.int64)
+    abs_pos = start + pos
+    floor = 0
+    if HAS_KV_FLOOR:
+        floor = tl.maximum(tl.load(kv_floor + seq).to(tl.int64), 0)
+    window_start = tl.minimum(tl.maximum(start - WINDOW_SIZE, floor), start)
+    first_vis = tl.maximum(abs_pos - WINDOW_SIZE + 1, floor)
+    count = tl.where(padded, 0, tl.maximum(abs_pos - first_vis + 1, 0))
+    first = tl.load(cu_swa + seq).to(tl.int64) + first_vis - window_start
+    offs = tl.arange(0, BLOCK)
+    vals = tl.where(offs < count, first + offs, -1)
+    tl.store(indices + token * PADDED_WIDTH + offs, vals.to(tl.int32), mask=offs < PADDED_WIDTH)
+    tl.store(lengths_cute + token, count.to(tl.int32))
+    tl.store(lengths_fm + token, tl.maximum(count, 1).to(tl.int32))
+    tl.store(is_padded + token, padded)
+
+
+def build_prefill_swa_sparse_indices(
+    start_pos: torch.Tensor,
+    q_seqlens: torch.Tensor,
+    token_seq: torch.Tensor,
+    token_pos: torch.Tensor,
+    slot: torch.Tensor,
+    cu_swa: torch.Tensor,
+    window_size: int,
+    *,
+    kv_floor: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build causal indices into compact SWA pages and both kernels' row
+    lengths.
+
+    CuTe supports zero-length rows. FlashMLA receives a single invalid index for empty windows so that its scheduler
+    always has a tile to process.
+    """
+    if window_size <= 0:
+        raise ValueError('window_size must be positive.')
+    device = token_seq.device
+    tokens = token_seq.numel()
+    width = triton.cdiv(window_size, 128) * 128
+    indices = torch.empty((tokens, 1, width), dtype=torch.int32, device=device)
+    lengths_cute = torch.empty(tokens, dtype=torch.int32, device=device)
+    lengths_fm = torch.empty_like(lengths_cute)
+    is_padded = torch.empty(tokens, dtype=torch.bool, device=device)
+    if tokens:
+        _build_prefill_swa_sparse_indices_kernel[(tokens,)](
+            start_pos.contiguous(), q_seqlens.contiguous(), token_seq.contiguous(), token_pos.contiguous(),
+            slot.contiguous(), cu_swa.contiguous(), kv_floor.contiguous() if kv_floor is not None else None,
+            indices, lengths_cute, lengths_fm, is_padded,
+            WINDOW_SIZE=window_size, PADDED_WIDTH=width, BLOCK=triton.next_power_of_2(width),
+            HAS_KV_FLOOR=kv_floor is not None,
+        )
+    return indices, lengths_cute, lengths_fm, is_padded

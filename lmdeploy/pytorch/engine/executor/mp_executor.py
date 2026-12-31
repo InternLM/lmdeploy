@@ -432,11 +432,8 @@ class MPExecutor(ExecutorBase):
     @staticmethod
     def _reduce_worker_status(results: list[tuple[bool, str]], op_name: str) -> tuple[bool, str]:
         """Reduce status tuples returned by all model workers."""
-        successes, messages = zip(*results)
-        if all(successes):
-            return True, messages[0]
-        message = ' | '.join(f'rank{idx}: {message}' for idx, message in enumerate(messages))
-        return False, f'{op_name}: {message}'
+        from ..weight_update import reduce_worker_status
+        return reduce_worker_status(results, op_name)
 
     def get_checkpoint_engine_status(self):
         """Get checkpoint-engine readiness from all workers."""
@@ -446,6 +443,10 @@ class MPExecutor(ExecutorBase):
         """Receive weights through checkpoint-engine CUDA IPC."""
         results = self.collective_rpc('update_weights_from_ipc', args=(request, reject_reason))
         return self._reduce_worker_status(results, 'update_weights_from_ipc')
+
+    def update_weights_from_distributed(self, request: Any, reject_reason: str | None = None):
+        results = self.collective_rpc('update_weights_from_distributed', args=(request, reject_reason))
+        return self._reduce_worker_status(results, 'update_weights_from_distributed')
 
     def warmup(self):
         """Build cache engine."""

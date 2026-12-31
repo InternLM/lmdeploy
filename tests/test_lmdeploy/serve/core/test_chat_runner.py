@@ -643,3 +643,221 @@ def test_runner_snapshots_preprocessed_prompt_ids(enabled):
         await runner.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('finish_reason,stop_sequence', [
+    ('length', None),
+    ('stop', 'caller-stop'),
+])
+@pytest.mark.parametrize('names,valid', [
+    (['search'], True),
+    (['other'], False),
+    (['search', 'search'], False),
+])
+def test_named_tool_choice_rejects_invalid_calls_even_on_interruption(
+    stream, finish_reason, stop_sequence, names, valid
+):
+    class Parser(_Parser):
+        def stream_chunk(self, delta_text, delta_token_ids, **kwargs):
+            calls = [DeltaToolCall(index=i, id=f'call-{i}', type='function',
+                                   function=dict(name=name, arguments='{}')) for i, name in enumerate(names)]
+            return [(DeltaMessage(role='assistant', tool_calls=calls), True)]
+
+        def parse_complete(self, text, token_ids=None, **kwargs):
+            return None, [ToolCall(function=dict(name=name, arguments='{}')) for name in names], None
+
+    context = _FakeServerContext(Parser)
+    context.async_engine.outputs[0].finish_reason = finish_reason
+    context.async_engine.outputs[0].stop_sequence = stop_sequence
+
+    async def run():
+        runner = await ChatRunner.prepare(context, _request(
+            tools=_tools(), tool_choice={'type': 'function', 'function': {'name': 'search'}}))
+        if stream:
+            return [chunk async for chunk in runner.stream()][-1].finish_reason
+        return (await runner.collect()).finish_reason
+
+    if valid:
+        assert asyncio.run(run()) == finish_reason
+    else:
+        with pytest.raises(RequestError) as error:
+            asyncio.run(run())
+        assert error.value.code == ErrorCode.INTERNAL_ERROR
+    assert context.async_engine.generator_closed
+    assert context.session_manager.removed == [context.session_manager.session]
+
+
+def test_named_tool_choice_stream_rejects_before_yielding_invalid_delta():
+    """Invalid or duplicate named tool calls fail before yielding the offending
+    chunk, even mid-stream before finish_reason arrives."""
+    def _outputs(n):
+        return [
+            SimpleNamespace(
+                response=f'chunk-{i}',
+                token_ids=[i + 1],
+                input_token_len=3,
+                generate_token_len=i + 1,
+                finish_reason='length' if i == n - 1 else None,
+                cached_tokens=0,
+                logprobs=None,
+                routed_experts=None,
+                cache_block_ids=None,
+                pd_handoff=None,
+            )
+            for i in range(n)
+        ]
+
+    # Case 1: first chunk already carries a disallowed tool name -> 0 chunks yielded.
+    class WrongFirstParser(_Parser):
+        def stream_chunk(self, delta_text, delta_token_ids, **kwargs):
+            call = DeltaToolCall(index=0, id='c0', type='function', function=dict(name='other', arguments='{}'))
+            return [(DeltaMessage(role='assistant', tool_calls=[call]), True)]
+
+    context = _FakeServerContext(WrongFirstParser, outputs=_outputs(2))
+    yielded = []
+
+    async def run_wrong():
+        runner = await ChatRunner.prepare(context, _request(
+            tools=_tools(), tool_choice={'type': 'function', 'function': {'name': 'search'}}))
+        async for chunk in runner.stream():
+            yielded.append(chunk)
+
+    with pytest.raises(RequestError) as exc_info:
+        asyncio.run(run_wrong())
+    assert exc_info.value.code == ErrorCode.INTERNAL_ERROR
+    assert yielded == []
+    assert context.async_engine.generator_closed
+    assert context.session_manager.removed == [context.session_manager.session]
+
+    # Case 2: chunk 0 = valid call index 0, chunk 1 = args for index 0 (valid),
+    # chunk 2 = second call index 1 -> raises before yielding chunk 2.
+    class SecondCallParser(_Parser):
+        def __init__(self, request):
+            super().__init__(request)
+            self.step = 0
+
+        def stream_chunk(self, delta_text, delta_token_ids, **kwargs):
+            step = self.step
+            self.step += 1
+            if step == 0:
+                call = DeltaToolCall(index=0, id='c0', type='function', function=dict(name='search'))
+            elif step == 1:
+                call = DeltaToolCall(index=0, id=None, type=None, function=dict(arguments='{"q": "hi"}'))
+            else:
+                call = DeltaToolCall(index=1, id='c1', type='function', function=dict(name='search'))
+            return [(DeltaMessage(role='assistant', tool_calls=[call]), True)]
+
+    context2 = _FakeServerContext(SecondCallParser, outputs=_outputs(3))
+    yielded2 = []
+
+    async def run_second():
+        runner = await ChatRunner.prepare(context2, _request(
+            tools=_tools(), tool_choice={'type': 'function', 'function': {'name': 'search'}}))
+        async for chunk in runner.stream():
+            yielded2.append(chunk)
+
+    with pytest.raises(RequestError) as exc_info2:
+        asyncio.run(run_second())
+    assert exc_info2.value.code == ErrorCode.INTERNAL_ERROR
+    assert len(yielded2) == 2
+    assert context2.async_engine.generator_closed
+    assert context2.session_manager.removed == [context2.session_manager.session]
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('mode', ['required', 'auto'])
+@pytest.mark.parametrize('names,finish_reason,stop_sequence,expected_valid', [
+    (['search'], 'stop', None, True),
+    (['other'], 'stop', None, False),
+    (['other'], 'length', None, False),
+    (['other'], 'stop', 'caller-stop', False),
+    (['search', 'other'], 'length', None, False),
+    ([], 'length', None, True),
+    ([], 'stop', 'caller-stop', True),
+])
+def test_allowed_tool_choice_rejects_disallowed_immediately(
+    stream, mode, names, finish_reason, stop_sequence, expected_valid
+):
+    class Parser(_Parser):
+        supports_required_tool_choice = True
+
+        def stream_chunk(self, delta_text, delta_token_ids, **kwargs):
+            calls = [DeltaToolCall(index=i, id=f'call-{i}', type='function',
+                                   function=dict(name=name, arguments='{}')) for i, name in enumerate(names)]
+            return [(DeltaMessage(role='assistant', content='text' if not calls else None,
+                                  tool_calls=calls or None), bool(calls))]
+
+        def parse_complete(self, text, token_ids=None, **kwargs):
+            calls = [ToolCall(function=dict(name=name, arguments='{}')) for name in names]
+            return ('text' if not calls else None), (calls or None), None
+
+    tools = _tools() + [{'type': 'function', 'function': {'name': 'other', 'parameters': {'type': 'object'}}}]
+    choice = {
+        'type': 'allowed_tools',
+        'allowed_tools': {
+            'mode': mode,
+            'tools': [{'type': 'function', 'function': {'name': 'search'}}],
+        },
+    }
+    context = _FakeServerContext(Parser)
+    context.async_engine.outputs[0].finish_reason = finish_reason
+    context.async_engine.outputs[0].stop_sequence = stop_sequence
+
+    async def run():
+        runner = await ChatRunner.prepare(context, _request(tools=tools, tool_choice=choice))
+        if stream:
+            return [chunk async for chunk in runner.stream()][-1].finish_reason
+        return (await runner.collect()).finish_reason
+
+    if expected_valid:
+        assert asyncio.run(run()) == ('tool_calls' if names and finish_reason == 'stop' and stop_sequence is None
+                                      else finish_reason)
+    else:
+        with pytest.raises(RequestError) as error:
+            asyncio.run(run())
+        assert error.value.code == ErrorCode.INTERNAL_ERROR
+        assert 'disallowed tool' in error.value.message
+    assert context.async_engine.generator_closed
+    assert context.session_manager.removed == [context.session_manager.session]
+
+
+def test_runner_prepare_rejects_allowed_required_without_tool_parser():
+    from lmdeploy.serve.parsers import ResponseParserManager
+
+    base_cls = ResponseParserManager.get('default')
+
+    class NoToolParser(base_cls):
+        reasoning_parser_cls = None
+        tool_parser_cls = None
+
+    context = _FakeServerContext(NoToolParser)
+    choice = {
+        'type': 'allowed_tools',
+        'allowed_tools': {
+            'mode': 'required',
+            'tools': [{'type': 'function', 'function': {'name': 'search'}}],
+        },
+    }
+    with pytest.raises(RequestError) as exc_info:
+        asyncio.run(ChatRunner.prepare(context, _request(tools=_tools(), tool_choice=choice)))
+
+    assert exc_info.value.code == ErrorCode.INVALID_REQUEST
+    assert 'tool-call parser' in exc_info.value.message
+    assert context.async_engine.preprocess_kwargs is None
+
+
+def test_runner_prepare_rejects_allowed_required_for_unsupported_response_parser():
+    context = _FakeServerContext(_Parser)
+    choice = {
+        'type': 'allowed_tools',
+        'allowed_tools': {
+            'mode': 'required',
+            'tools': [{'type': 'function', 'function': {'name': 'search'}}],
+        },
+    }
+    with pytest.raises(RequestError) as exc_info:
+        asyncio.run(ChatRunner.prepare(context, _request(tools=_tools(), tool_choice=choice)))
+
+    assert exc_info.value.code == ErrorCode.INVALID_REQUEST
+    assert 'does not support `tool_choice="required"`' in exc_info.value.message

@@ -282,8 +282,70 @@ def _export_conv_history(channels, width, dtype, stride_x, state_stride, index_d
     return kernel
 
 
+@tilelang.jit(pass_configs={
+    tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
+    tilelang.PassConfigKey.TL_DISABLE_DATA_RACE_CHECK: True,
+})
+def _indexed_pcg(channels, rows, steps, threads, stride, index_dtype):
+    """Read history only for tiles on a request boundary."""
+    units = T.dynamic('units')
+    n = T.dynamic('n')
+    assert rows % steps == channels % threads == 0
+
+    @T.prim_func
+    def indexed_prefill(
+        X: T.Tensor((rows, channels), dtype=T.bfloat16),
+        W: T.Tensor((channels, 4), dtype=T.float32),
+        Seq: T.Tensor((rows,), dtype=T.int32),
+        Pool: T.StridedTensor((units, channels, 3), dtype=T.bfloat16, strides=stride),
+        Ids: T.Tensor((n,), dtype=index_dtype),
+        Out: T.Tensor((rows, channels), dtype=T.bfloat16),
+    ):
+        with T.Kernel(channels // threads, rows // steps, threads=threads) as (bc, bt):
+            c = bc * threads + T.get_thread_binding(0)
+            start = bt * steps
+            w = T.alloc_local((4,), T.float32)
+            v = T.alloc_local((steps + 3,), T.float32)
+            q = T.alloc_local((steps + 3,), T.int32)
+            acc = T.alloc_local((steps,), T.float32)
+            T.clear(acc)
+            for j in T.unroll(4):
+                w[j] = W[c, j]
+            fast = T.alloc_var(T.int32)
+            fast = 1
+            for j in T.unroll(steps + 3):
+                r = start + j - 3
+                v[j] = T.if_then_else(r >= 0, T.cast(X[r, c], T.float32), 0.)
+                q[j] = T.if_then_else(r >= 0, Seq[r], -1)
+                fast = T.if_then_else(q[j] == Seq[start] and q[j] >= 0, fast, 0)
+            if fast != 0:
+                for i in T.unroll(steps):
+                    for j in T.unroll(4):
+                        acc[i] += w[j] * v[i + j]
+            else:
+                for i in T.unroll(steps):
+                    row = q[i + 3]
+                    if row >= 0:
+                        prior = T.alloc_var(T.int32)
+                        prior = 0
+                        for j in T.unroll(3):
+                            prior = T.if_then_else(q[i + 2 - j] == row and prior == j, j + 1, prior)
+                        for j in T.unroll(4):
+                            if q[i + j] == row:
+                                acc[i] += w[j] * v[i + j]
+                            else:
+                                if prior + j < 3:
+                                    state = Ids[row]
+                                    if state >= 0 and state < units:
+                                        acc[i] += w[j] * T.cast(Pool[state, c, prior + j], T.float32)
+            for i in T.unroll(steps):
+                Out[start + i, c] = T.sigmoid(acc[i]) * acc[i]
+
+    return indexed_prefill
+
+
 def indexed_causal_conv1d_fwd(x, weight, pool, input_ids, final_ids, *, seq_idx, cu_seqlens, bias=None,
-                             activation=None, checkpoint_ids=None, checkpoint_offsets=None):
+                             activation=None, checkpoint_ids=None, checkpoint_offsets=None, pcg_prefill=False):
     """Packed prefill with unit inputs and direct ordered K-1 outputs.
 
     The owner must validate private destinations against every input/holder and supply consistent token-to-row and
@@ -323,15 +385,23 @@ def indexed_causal_conv1d_fwd(x, weight, pool, input_ids, final_ids, *, seq_idx,
             raise ValueError('All tensors must be on the compute device.')
     out = x.new_empty(length, channels).T
     if length:
-        # Keep indexed metadata/register pressure bounded; larger tiles regress
-        # short and ragged inputs even with history export outside the math loop.
-        # A short packed input needs only one eight-token tile. This is a host
-        # shape bound (also valid for ragged rows), not a device length readback.
-        kernel = causal_conv1d_fwd(channels, width, bias is not None, activation, x.dtype, x.stride(2), True, 4,
-                                  ChunkSizeL=8 if length <= 8 else 16, indexed_state=True, state_stride=pool.stride(),
-                                  index_dtype=input_ids.dtype,
-                                  weight_dtype=weight.dtype, bias_dtype=bias.dtype if bias is not None else x.dtype)
-        kernel(x.squeeze(0), weight, seq_idx, bias, pool, out, None, input_ids)
+        # The full PCG chunk uses a fixed-size kernel. Keep state export
+        # ordered after all reads, including history reused by a short row.
+        if (pcg_prefill and length == 8192 and channels == 24576 and width == 4 and bias is None
+                and x.stride(2) == channels and x.dtype == torch.bfloat16 and weight.dtype == torch.float32
+                and activation == 'silu' and torch.cuda.get_device_capability(x.device) == (9, 0)):
+            indexed = _indexed_pcg(channels, length, 16, 128, pool.stride(), input_ids.dtype)
+            indexed(x.squeeze(0).T, weight, seq_idx, pool, input_ids, out.T)
+        else:
+            # Keep indexed metadata/register pressure bounded; larger tiles regress
+            # short and ragged inputs even with history export outside the math loop.
+            # A short packed input needs only one eight-token tile. This is a host
+            # shape bound (also valid for ragged rows), not a device length readback.
+            kernel = causal_conv1d_fwd(channels, width, bias is not None, activation, x.dtype, x.stride(2), True, 4,
+                                      ChunkSizeL=8 if length <= 8 else 16, indexed_state=True,
+                                      state_stride=pool.stride(), index_dtype=input_ids.dtype,
+                                      weight_dtype=weight.dtype, bias_dtype=bias.dtype if bias is not None else x.dtype)
+            kernel(x.squeeze(0), weight, seq_idx, bias, pool, out, None, input_ids)
         export = _export_conv_history(channels, width, x.dtype, x.stride(2), pool.stride(),
                                       input_ids.dtype, checkpoint_ids is not None)
         export(x.squeeze(0), pool, input_ids, final_ids, cu_seqlens, checkpoint_ids, checkpoint_offsets)
