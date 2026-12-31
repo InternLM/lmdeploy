@@ -57,7 +57,7 @@ def _conv_prepare(
             z = tl.load(x + (t + tap - 3)[:, None] * SX + c[None, :])
             w = tl.load(weight + 4 * c + tap)
             acc = tl.fma(z.to(tl.float32), w[None, :].to(tl.float32), acc)
-        conv = (tl.sigmoid(acc) * acc).to(tl.bfloat16)
+        conv = (tl.sigmoid(acc) * acc).to(x.dtype.element_ty)
         if head < 2 * H:
             raw = conv.to(tl.float32)
             normalized = raw * (1.0 / tl.sqrt(tl.sum(raw * raw, 1) + 1e-6))[:, None]
@@ -98,7 +98,7 @@ def _conv_prepare(
                 z = tl.where(from_x[:, None], z, past)
             w = tl.load(weight + 4 * c + tap)
             acc = tl.fma(z.to(tl.float32), w[None, :].to(tl.float32), acc)
-        conv = (tl.sigmoid(acc) * acc).to(tl.bfloat16)
+        conv = (tl.sigmoid(acc) * acc).to(x.dtype.element_ty)
         if head < 2 * H:
             raw = conv.to(tl.float32)
             normalized = raw * (1.0 / tl.sqrt(tl.sum(raw * raw, 1) + 1e-6))[:, None]
@@ -232,7 +232,8 @@ def can_use_indexed_gdn_prefill(
     if (meta.is_decoding or not use_qk_l2norm_in_kernel or conv_bias is not None or conv_activation != 'silu'
             or prefill_meta is None or state_meta is None or not isinstance(seq_idx, torch.Tensor)
             or seq_idx.ndim != 1 or getattr(state_meta, 'runtime_is_auxiliary', False) != replay
-            or not isinstance(history, torch.Tensor) or x.dtype != torch.bfloat16 or x.ndim != 3 or x.size(0) != 1
+            or not isinstance(history, torch.Tensor) or x.dtype not in (torch.bfloat16, torch.float16)
+            or x.ndim != 3 or x.size(0) != 1
             or not 0 < x.size(1) <= 32768 or seq_idx.numel() != x.size(1)
             or x.stride(-1) != 1 or head_k_dim != head_v_dim or head_k_dim <= 0
             or (head_k_dim & (head_k_dim - 1)) != 0 or head_k_dim > 256 or ratio < 1
