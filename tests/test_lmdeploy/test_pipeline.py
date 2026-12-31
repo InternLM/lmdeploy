@@ -11,6 +11,7 @@ from lmdeploy.serve.core.async_engine import GenOut
 from lmdeploy.serve.core.exceptions import ErrorCode, RequestError
 from lmdeploy.serve.managers.session_manager import Session
 from lmdeploy.serve.processors import MultimodalProcessor
+from tests.hf_cache import cached_metadata, cached_model
 
 MODEL_ID = 'Qwen/Qwen3-8B'
 
@@ -131,7 +132,7 @@ class TestBackendInference:
     @pytest.fixture(scope='class', autouse=True)
     def pipe(self, backend_config):
         """Shared pipeline instance across all tests in class."""
-        pipe = pipeline(MODEL_ID, backend_config=backend_config)
+        pipe = pipeline(cached_model(MODEL_ID), backend_config=backend_config)
         yield pipe
         pipe.close()
         del pipe
@@ -305,7 +306,7 @@ class TestBackendInference:
     def test_get_ppl_single(self, pipe):
         """Test get_ppl with single input."""
         from transformers import AutoTokenizer
-        tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, trust_remote_code=True)
+        tokenizer = AutoTokenizer.from_pretrained(cached_metadata(MODEL_ID), trust_remote_code=True)
 
         text = 'This is a test sentence.'
         input_ids = tokenizer.encode(text, return_tensors='pt')[0].tolist()
@@ -320,7 +321,7 @@ class TestBackendInference:
     def test_get_ppl_batch(self, pipe):
         """Test get_ppl with batch inputs."""
         from transformers import AutoTokenizer
-        tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, trust_remote_code=True)
+        tokenizer = AutoTokenizer.from_pretrained(cached_metadata(MODEL_ID), trust_remote_code=True)
 
         texts = ['First text.', 'Second text.']
         input_ids_list = [tokenizer.encode(text, return_tensors='pt')[0].tolist() for text in texts]

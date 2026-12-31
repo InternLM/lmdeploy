@@ -18,12 +18,10 @@ from lmdeploy.vl import (
 )
 
 
-def test_image_encode_decode():
-    url = 'https://raw.githubusercontent.com/open-mmlab/mmdeploy/main/tests/data/tiger.jpeg'
-
-    img1 = load_image(url)
+def test_image_encode_decode(tiger_image_path):
+    img1 = load_image(tiger_image_path)
     # use PNG for lossless pixel-perfect comparison
-    b64 = encode_image_base64(url, format='PNG')
+    b64 = encode_image_base64(tiger_image_path, format='PNG')
     img2 = load_image(f'data:image/png;base64,{b64}')
 
     assert img1.size == img2.size
@@ -47,13 +45,10 @@ def test_owned_image_bytes_do_not_wait_for_shared_pil(defer_decode):
     assert image.size == (56, 112) and image.getpixel((0, 0)) == (255, 0, 0)
 
 
-def test_video_encode_decode():
-    # url = 'https://qianwen-res.oss-cn-beijing.aliyuncs.com/Qwen2-VL/space_woaudio.mp4'
-    url = 'https://raw.githubusercontent.com/CUHKSZzxy/Online-Data/main/clip_3_removed.mp4'
-
+def test_video_encode_decode(video_clip_path):
     # num_frames=4 to keep test fast
-    vid1, meta1 = load_video(url, num_frames=4)
-    b64 = encode_video_base64(url, num_frames=4, format='JPEG')
+    vid1, meta1 = load_video(video_clip_path, num_frames=4)
+    b64 = encode_video_base64(video_clip_path, num_frames=4, format='JPEG')
     vid2, meta2 = load_video(f'data:video/jpeg;base64,{b64}')
 
     gt_meta = {
@@ -70,12 +65,9 @@ def test_video_encode_decode():
     assert meta1['frames_indices'] == gt_meta['frames_indices']
 
 
-def test_time_series_encode_decode():
-    # url = "https://huggingface.co/internlm/Intern-S1-Pro/raw/main/0092638_seism.npy"
-    url = 'https://raw.githubusercontent.com/CUHKSZzxy/Online-Data/main/0092638_seism.npy'
-
-    ts1 = load_time_series(url)
-    b64 = encode_time_series_base64(url)
+def test_time_series_encode_decode(time_series_path):
+    ts1 = load_time_series(time_series_path)
+    b64 = encode_time_series_base64(time_series_path)
     ts2 = load_time_series(f'data:time_series/npy;base64,{b64}')
 
     assert ts1.shape == ts2.shape
@@ -208,9 +200,8 @@ def test_truncated_image(monkeypatch, orientation, defer_decode):
     assert im.mode == 'RGB'
 
 
-def test_single_frame_video():
-    url = 'https://raw.githubusercontent.com/CUHKSZzxy/Online-Data/main/clip_3_removed.mp4'
-    vid, meta = load_video(url, num_frames=1)
+def test_single_frame_video(video_clip_path):
+    vid, meta = load_video(video_clip_path, num_frames=1)
     assert vid.shape[0] == 1
 
     b64 = encode_video_base64(vid)
@@ -218,18 +209,16 @@ def test_single_frame_video():
     assert ',' not in b64  # should only be one JPEG block, no commas
 
 
-def test_video_sampling_params():
-    url = 'https://raw.githubusercontent.com/CUHKSZzxy/Online-Data/main/clip_3_removed.mp4'
-
+def test_video_sampling_params(video_clip_path):
     # 1. test num_frames constraint
     num_frames = 5
-    vid, meta = load_video(url, num_frames=num_frames)
+    vid, meta = load_video(video_clip_path, num_frames=num_frames)
     assert vid.shape[0] == num_frames
     assert len(meta['frames_indices']) == num_frames
 
     # 2. test fps constraint (original fps is ~29.97, duration ~16.6s)
     fps = 1
-    vid, meta = load_video(url, fps=fps)
+    vid, meta = load_video(video_clip_path, fps=fps)
     expected_frames = max(1, int(math.floor(meta['duration'] * fps)))
     assert vid.shape[0] == expected_frames
 
@@ -237,13 +226,13 @@ def test_video_sampling_params():
     # 10 fps x 16.6s ~= 166 frames > 10 frames, so will be limited by num_frames
     num_frames = 10
     fps = 10
-    vid, meta = load_video(url, num_frames=num_frames, fps=fps)
+    vid, meta = load_video(video_clip_path, num_frames=num_frames, fps=fps)
     assert vid.shape[0] == num_frames
 
     # 1 fps x 16.6s ~= 16 frames < 100 frames, so will be limited by fps
     num_frames = 100
     fps = 1
-    vid, meta = load_video(url, num_frames=num_frames, fps=fps)
+    vid, meta = load_video(video_clip_path, num_frames=num_frames, fps=fps)
     expected_frames = max(1, int(math.floor(meta['duration'] * fps)))
     assert vid.shape[0] == expected_frames
 

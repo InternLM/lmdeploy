@@ -32,6 +32,7 @@ import xgrammar as xgr
 
 from lmdeploy.pytorch.engine.logits_process import SamplingInputs
 from lmdeploy.pytorch.spec_decode.spec_agent import _expand_sampling_inputs
+from tests.hf_cache import cached_metadata
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -43,7 +44,7 @@ _QWEN_MODEL = 'Qwen/Qwen3.5-0.8B'
 @pytest.fixture(scope='module')
 def tokenizer_info():
     from transformers import AutoTokenizer
-    tokenizer = AutoTokenizer.from_pretrained(_QWEN_MODEL, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(cached_metadata(_QWEN_MODEL), trust_remote_code=True)
     # Use len(tokenizer) to match GuidedDecodingManager's vocab_size expansion
     return xgr.TokenizerInfo.from_huggingface(tokenizer, vocab_size=len(tokenizer))
 

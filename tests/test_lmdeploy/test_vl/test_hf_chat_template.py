@@ -1,4 +1,3 @@
-import os
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -6,16 +5,11 @@ import pytest
 
 from lmdeploy.model import MODELS
 from lmdeploy.vl.model.builder import load_vl_model
+from tests.hf_cache import vl_metadata
 
 
 def get_model_and_chat_template(model_path, trust_remote_code=False):
-    if os.getenv('LMDEPLOY_USE_MODELSCOPE', 'False').lower() == 'true':
-        from modelscope import snapshot_download
-    elif os.getenv('LMDEPLOY_USE_OPENMIND_HUB', 'False').lower() == 'true':
-        from openmind_hub import snapshot_download
-    else:
-        from huggingface_hub import snapshot_download
-    model_path = snapshot_download(model_path, allow_patterns=['*.json', '*.py', '*.txt', '*.model', '*.jinja'])
+    model_path = vl_metadata(model_path)
     model = load_vl_model(model_path=model_path, with_llm=False, backend='pytorch',
                           trust_remote_code=trust_remote_code)
     chat_template = MODELS.module_dict['hf'](model_path=model_path, trust_remote_code=trust_remote_code)

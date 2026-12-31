@@ -6,6 +6,7 @@ from jsonschema import validate
 
 from lmdeploy import pipeline
 from lmdeploy.messages import GenerationConfig, PytorchEngineConfig, TurbomindEngineConfig
+from tests.hf_cache import cached_model
 
 MODEL_IDS = [
     'Qwen/Qwen3-0.6B',
@@ -84,7 +85,7 @@ MIXED_SCHEMA = {
 @pytest.mark.parametrize('schema_type', list(SCHEMA_MAP.keys()) + [None])
 def test_guided_matrix(model_id, backend_name, backend_factory, schema_type):
     pipe = pipeline(
-        model_id,
+        cached_model(model_id),
         backend_config=backend_factory(),
         log_level='INFO',
         trust_remote_code=True,
@@ -130,7 +131,7 @@ def test_guided_matrix(model_id, backend_name, backend_factory, schema_type):
 @pytest.mark.parametrize('backend_name,backend_factory', BACKEND_FACTORIES)
 def test_mix_guided_matrix(model_id, backend_name, backend_factory):
     pipe = pipeline(
-        model_id,
+        cached_model(model_id),
         backend_config=backend_factory(),
         log_level='INFO',
         trust_remote_code=True,
