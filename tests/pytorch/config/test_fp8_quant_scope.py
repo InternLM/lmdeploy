@@ -278,3 +278,42 @@ def test_fp8_moe_only_scope_survives_mtp_draft_config(monkeypatch):
     assert main_model_config.quant_config.quant_method == 'fp8'
     assert specdecode_config.model_config.quant_config.fp8_quant_scope == 'moe_only'
     assert main_model_config.quant_config.fp8_quant_scope == 'moe_only'
+
+
+@pytest.mark.parametrize('enabled,prequantized,model_format,expected_scope', [
+    (True, False, 'fp8', 'moe_only'),
+    (False, False, 'fp8', None),
+    (True, True, 'fp8', None),
+    (True, False, None, None),
+])
+def test_fp8_moe_only_scope_for_qwen3_moe(monkeypatch, enabled, prequantized, model_format, expected_scope):
+    from transformers import PretrainedConfig
+
+    from lmdeploy.pytorch import envs
+
+    def config_factory():
+        hf_config = PretrainedConfig(torch_dtype='bfloat16', tie_word_embeddings=False)
+        hf_config.model_type = 'qwen3_moe'
+        hf_config.architectures = ['Qwen3MoeForCausalLM']
+        if prequantized:
+            hf_config.quantization_config = dict(quant_method='fp8', fmt='e4m3', weight_block_size=[128, 128])
+        return hf_config
+
+    monkeypatch.setattr(envs, 'fp8_moe_only', enabled)
+    _patch_config_builder(monkeypatch, config_factory)
+
+    model_config = ModelConfig.from_pretrained('fake-model', model_format=model_format)
+    quant_config = model_config.quant_config
+
+    assert quant_config.fp8_quant_scope == expected_scope
+    if quant_config.quant_method == 'fp8':
+        assert quant_config.hf_quant_config.get('fp8_quant_scope') == expected_scope
+        assert quant_config.get_quant_method('model.layers.0.mlp.experts', module_kind='moe') == 'fp8'
+        expected_non_moe = None if expected_scope == 'moe_only' else 'fp8'
+        assert quant_config.get_quant_method('model.layers.0.self_attn.q_proj',
+                                             module_kind='linear') == expected_non_moe
+        assert quant_config.get_quant_method('model.layers.0.input_layernorm', module_kind='norm') == expected_non_moe
+        if prequantized:
+            assert 'lmdeploy_patched' not in quant_config.hf_quant_config
+    else:
+        assert quant_config.quant_method is None
