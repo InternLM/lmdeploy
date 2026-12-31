@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from lmdeploy.messages import EngineOutput, ResponseType
-from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig
+from lmdeploy.pytorch.config import BackendConfig, CacheConfig, SchedulerConfig
 from lmdeploy.pytorch.engine.engine import Engine
 from lmdeploy.pytorch.engine.engine_instance import EngineInstance
 from lmdeploy.pytorch.engine.executor.mp_executor import MPExecutor
@@ -117,6 +117,7 @@ def event_loop():
 
 def _build_sleeping_test_engine(event_loop):
     engine = Engine.__new__(Engine)
+    engine.backend_config = BackendConfig()
     engine.engine_conn = SimpleNamespace(reset=lambda: None)
     engine.req_manager = RequestManager()
     resp = Response(type=ResponseType.INTERNAL_ENGINE_ERROR, sender_id=0, event=asyncio.Event())

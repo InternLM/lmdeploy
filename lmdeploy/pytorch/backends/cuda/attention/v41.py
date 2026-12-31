@@ -506,6 +506,10 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
             torch.cumsum(kept_q.to(torch.int32), dim=0, out=cu_q[1:])
         if max_q_seqlen is None:
             max_q_seqlen = int(kept_q.max().item()) if bsz > 0 else 0
+        # The engine supplies the packed tail size. Only legacy replay callers
+        # without a host extent need to read the cumulative length.
+        if sum_q_seqlen is None:
+            sum_q_seqlen = int(cu_q[-1]) if bsz else 0
         start_pos = (kv_seqlens.to(torch.long) - kept_q.to(torch.long)).clamp_min(0)
 
         replay = cls(

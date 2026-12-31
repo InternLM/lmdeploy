@@ -285,7 +285,7 @@ def test_megamoe_dummy_and_live_graph_padding_routes(monkeypatch):
     assert (runner.workspace.topk_idx == -1).all() and (runner.workspace.topk_weights == 0).all()
     binder = object.__new__(CUDASingleGraphRunner)
     binder._ctx_mgr = manager
-    binder.meta = SimpleNamespace(device=device)
+    binder.meta = SimpleNamespace(device=device, max_batchs=rows, max_tokens=rows)
     binder._moe_valid_token_count = None
     binder.model = SimpleNamespace(fill_buffers_cudagraph=lambda meta, **kwargs: kwargs,
                                    update_context_cudagraph=lambda meta, context: None)

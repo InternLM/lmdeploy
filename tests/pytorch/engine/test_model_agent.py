@@ -1851,7 +1851,8 @@ def test_v4_dspark_batched_forward_runs_target_once_and_preserves_logit_layout()
     )
     calls = []
 
-    async def batched_forward(step_inputs, cache_inputs=None):
+    async def batched_forward(step_inputs, cache_inputs=None, require_all_logits=False):
+        assert require_all_logits is True
         calls.append((step_inputs, cache_inputs))
         ids = step_inputs.input_ids.float()
         return {

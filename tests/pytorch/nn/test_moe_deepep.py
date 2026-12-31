@@ -772,13 +772,15 @@ def test_v4_fp4_gathers_dp_rows_before_tp_experts(monkeypatch, dp, tp, ep):
 
     model = v4_fp4.FusedMoEV4FP4.__new__(v4_fp4.FusedMoEV4FP4)
     nn.Module.__init__(model)
+    model._aborted_dirty = False
+    model.tp, model.attn_tp_group, model._requires_ep_all_reduce = config.moe_tp, None, False
     model.ep_size = ep
     model.tp_rank = 0
     model.tp_mode = config.moe_tp_mode
     model.tp_group = tp_group
     model.gather_group = gather_group
     model.impl = SimpleNamespace(forward=gemm)
-    model.gate_up = model.down = SimpleNamespace(weight=None, scale=None)
+    model.gate_up = model.down = SimpleNamespace(weight=None, scale=None, _repacked=False, _has_dirty=False)
     output = model(local, weights, ids)
     torch.testing.assert_close(output, local)
     expected_calls = ['gemm'] if ep > 1 else (
