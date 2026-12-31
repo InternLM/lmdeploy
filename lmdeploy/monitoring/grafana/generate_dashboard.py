@@ -18,6 +18,9 @@ UID = 'b281712d-8bff-41ef-9f3f-71ad43c05e9b'
 INSTANCE = '{{pd_role}} · {{pd_instance}} · {{instance}}'
 GROUP_KEYS = 'pd_group,pd_role,job,instance,model_name,engine'
 TARGET = 'pd_group,pd_role,job,instance'
+LENGTH_BUCKET_NOTE = ('Different session limits can produce different bucket boundaries. '
+                      'If boundaries differ, only the mean is available. '
+                      'Use DP Instance to select workers with matching buckets.')
 COLOR = {
     'Avg': 'gray',
     'P50': 'blue',
@@ -105,7 +108,14 @@ def bucket_counts(name, role):
         # through a window is excluded by the equal-coverage check above.
         fine = selector(name + '_bucket', role, 'le="0.001"')
         valid = f'({valid}) and on ({GROUP_KEYS}) count_over_time({fine}[$window])'
-    return aggregate(f'{delta(samples)} and on ({GROUP_KEYS}) ({valid})', 'le')
+    eligible = f'and on ({GROUP_KEYS}) ({valid})'
+    pooled = aggregate(f'{delta(samples)} {eligible}', 'le')
+    if name in ('request_prompt_tokens', 'request_generation_tokens'):
+        # Session limits determine the finite buckets. Every boundary must
+        # include every eligible worker, even when bucket counts are equal.
+        coverage = aggregate(f'count_over_time({samples}) {eligible}', 'le', 'count')
+        return f'{pooled} and on () (min({coverage}) == count({valid}))'
+    return pooled
 
 
 def quantile(name, role, p):
@@ -360,7 +370,7 @@ class Dashboard:
             unit,
             kind='heatmap',
             desc='Observed requests per bucket over the rolling window. Grafana subtracts adjacent cumulative '
-            'buckets. Workers with resets or incomplete bucket coverage are excluded.',
+            'buckets. Workers with resets or incomplete bucket coverage are excluded. ' + LENGTH_BUCKET_NOTE,
         )
 
     def save(self):
@@ -523,7 +533,7 @@ def profile(d):
     for i, (title, name, role) in enumerate((('Input', 'request_prompt_tokens', INPUT),
                                              ('Output', 'request_generation_tokens', OUTPUT))):
         d.latency(41 + i, title + ' Tokens per Request', name, role, unit='short',
-                  desc='Token count distribution for completed requests over the rolling window.')
+                  desc='Token count distribution for completed requests over the rolling window. ' + LENGTH_BUCKET_NOTE)
         d.heatmap(43 + i, title + ' Length Distribution', name, role, unit='short')
     accepted = 'spec_decode_num_accepted_tokens_total'
     acceptance = counter_ratio(accepted, 'spec_decode_num_draft_tokens_total', OUTPUT)

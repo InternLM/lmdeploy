@@ -112,6 +112,41 @@ def test_cold_length_buckets_do_not_fabricate_long_requests(tmp_path):
 
 
 @pytest.mark.skipif(not PROMTOOL, reason='promtool is optional')
+@pytest.mark.parametrize('pid, role', [(41, 'hybrid'), (42, 'hybrid'), (41, 'prefill'), (42, 'decode')])
+@pytest.mark.parametrize('other', ['shorter', 'different', 'same', 'restarted'])
+def test_length_buckets_must_match_across_eligible_workers(tmp_path, pid, role, other):
+    # With 4096 and 8192 session limits, only the second worker has le=5000.
+    # Pooling would yield 100 at le=2000 and 10 at le=5000, a negative heatmap bin.
+    name = 'request_prompt_tokens' if pid == 41 else 'request_generation_tokens'
+    inputs = []
+    for worker, (n, length) in enumerate([(100, 256), (10, 3000)]):
+        inputs += [series(name + '_sum', f'0x5 {n * length}x6', role=role, worker=worker),
+                   series(name + '_count', f'0x5 {n}x6', role=role, worker=worker)]
+        bounds = ['200', '500', '2000', '+Inf']
+        if worker or other == 'same':
+            bounds.append('5000')
+        elif other == 'different':
+            bounds.append('4000')  # Same number of buckets but different boundaries.
+        for le in bounds:
+            value = n if length <= float(le) else 0
+            inputs.append(series(name + '_bucket', f'0x5 {value}x6', role=role, worker=worker, le=le))
+    if other == 'restarted':
+        inputs.append(series('process_start_time_seconds', '1x5 2x6', role=role))
+    checks = [(panel_expr(pid), 3000 if other == 'restarted' else 55600 / 110)]
+    if other in ('shorter', 'different'):
+        checks.extend((panel_expr(pid, i), None) for i in range(1, 5))
+        checks.append((panel_expr(pid + 2), None))
+        # Selecting a compatible subset restores the distribution.
+        checks.append((render(PANELS[pid]['targets'][3]['expr'], instance='host:1', window='1m'), 4850))
+    else:
+        base = 100 if other == 'same' else 0
+        counts = {'200': 0, '500': base, '2000': base, '5000': base + 10, '+Inf': base + 10}
+        checks += [(panel_expr(pid, 3), 3350 if base else 4850),
+                   (panel_expr(pid + 2), {'{le="' + le + '"}': v for le, v in counts.items()})]
+    replay(tmp_path, inputs, checks)
+
+
+@pytest.mark.skipif(not PROMTOOL, reason='promtool is optional')
 @pytest.mark.parametrize('fine', ['absent', 'new', 'partial'])
 def test_queue_percentiles_exclude_incompatible_buckets(tmp_path, fine):
     inputs = []
