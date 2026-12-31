@@ -112,6 +112,20 @@ def test_process_bad_words():
                 assert score[w] == filter_value
 
 
+def test_process_bad_words_masks_token_zero_in_padded_batch():
+    from lmdeploy.pytorch.engine.logits_process import _process_bad_words_
+
+    scores = torch.tensor([[9.0, 4.0, 3.0], [8.0, 2.0, 1.0], [7.0, 5.0, 6.0]])
+    bad_words = torch.tensor([[0, -1], [1, 2], [-1, -1]])
+    neg_inf = -float('inf')
+    expected = torch.tensor([[neg_inf, 4.0, 3.0], [8.0, neg_inf, neg_inf], [7.0, 5.0, 6.0]])
+
+    out = _process_bad_words_(scores, bad_words, bad_words >= 0)
+
+    assert out is scores
+    torch.testing.assert_close(out, expected)
+
+
 def test_processrepetition_penalty():
     from lmdeploy.pytorch.engine.logits_process import _process_repetition_penalty_
     batch_size = 4
