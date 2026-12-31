@@ -73,10 +73,20 @@ def _hc_pre_reduce_norm_kernel(
     tl.store(out_ptr + row_id * dim + offs_d, out, mask=mask)
 
 
+def _validate_hc_pre_inputs(x: torch.Tensor, pre: torch.Tensor, hc_mult: int) -> None:
+    if hc_mult <= 0:
+        raise ValueError(f'hc_mult must be positive, got {hc_mult}')
+    if x.ndim < 3 or x.size(-2) != hc_mult:
+        raise ValueError(f'Expected x of shape [..., {hc_mult}, dim] with x.ndim >= 3, got {tuple(x.shape)}')
+    if pre.shape != x.shape[:-1]:
+        raise ValueError(f'Expected pre of shape {tuple(x.shape[:-1])}, got {tuple(pre.shape)}')
+
+
 def hc_pre_reduce_norm(x: torch.Tensor, pre: torch.Tensor, hc_mult: int,
                        weight: torch.Tensor, eps: float,
                        out_dtype: torch.dtype) -> torch.Tensor:
     """Fuse HC reduction and RMSNorm while retaining the intermediate cast."""
+    _validate_hc_pre_inputs(x, pre, hc_mult)
     dim = x.size(-1)
     assert weight.shape == (dim,) and weight.is_contiguous()
     out_shape = (*x.shape[:-2], dim)
@@ -157,6 +167,7 @@ def hc_pre_reduce(
 ) -> torch.Tensor:
     """Reduce DeepSeek-V4 HC states from ``[..., hc, dim]`` to ``[...,
     dim]``."""
+    _validate_hc_pre_inputs(x, pre, hc_mult)
     if out_dtype is None:
         out_dtype = x.dtype
     dim = x.size(-1)
