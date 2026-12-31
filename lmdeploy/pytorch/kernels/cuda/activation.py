@@ -216,21 +216,20 @@ def silu_and_mul_moe_ep(gate_up: torch.Tensor, mask_m: torch.Tensor, out: torch.
     E = gate_up.size(0)
     M = gate_up.size(1)
     N = gate_up.size(-1) // 2
+    assert mask_m.size(0) == E
     if out is None:
         out_shape = (E, M, N)
         out = gate_up.new_empty(out_shape)
-    if (
-        E == 0
-        or M == 0
-        or N == 0
-        or gate_up.numel() == 0
-        or mask_m.numel() == 0
-        or out.numel() == 0
-        or (output_scale is not None and output_scale.numel() == 0)
-    ):
+    else:
+        assert out.shape == (E, M, N)
+    if output_scale is not None:
+        assert out.is_contiguous() and output_scale.is_contiguous()
+        assert N % quant_group_size == 0
+        assert output_scale.shape == (E, M, N // quant_group_size)
+        assert scale_fmt in (None, 'ue8m0')
+    if E == 0 or M == 0 or N == 0:
         return out
 
-    assert mask_m.size(0) == E
     stride_m = mask_m.stride(0)
     assert E % stride_m == 0
 
@@ -291,17 +290,15 @@ def silu_and_mul_masked_post_quant_fwd(input: torch.Tensor, output: torch.Tensor
     assert input.is_contiguous()
     assert output.is_contiguous()
     assert input.dim() == 3
-    if (
-        input.numel() == 0
-        or output.numel() == 0
-        or output_scale.numel() == 0
-        or masked_m.numel() == 0
-    ):
-        return
+    assert masked_m.dim() == 1
     assert input.shape[0] == masked_m.shape[0]
     assert input.shape[-1] % 2 == 0
     size_n = input.shape[-1] // 2
     assert size_n % quant_group_size == 0
+    assert output.shape == (*input.shape[:2], size_n)
+    assert output_scale.shape == (*input.shape[:2], size_n // quant_group_size)
+    if input.numel() == 0:
+        return
     if act_func is not None:
         activated = act_func(input, masked_m=masked_m)
         from .blocked_gemm_fp8 import _quant_fp8_launcher

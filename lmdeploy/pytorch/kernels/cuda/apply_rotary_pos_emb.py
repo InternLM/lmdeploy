@@ -1,4 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+import math
+
 import torch
 import triton
 import triton.language as tl
@@ -160,77 +162,118 @@ def apply_rotary_pos_emb(q: Tensor,
     Returns:
         tuple[Tensor, Tensor]: Embedded query and key.
     """
+    if q.dim() < 3 or k.dim() < 3:
+        raise ValueError(
+            f'Expected q and k with at least 3 dims, got q.shape={tuple(q.shape)}, k.shape={tuple(k.shape)}'
+        )
     if q_embed is None:
         q_embed = torch.empty_like(q)
+    elif q_embed.shape != q.shape:
+        raise ValueError(f'Expected q_embed.shape == q.shape ({tuple(q.shape)}), got {tuple(q_embed.shape)}')
     if k_embed is None:
         k_embed = torch.empty_like(k)
-    if (
-        q.numel() == 0
-        or k.numel() == 0
-        or cos.numel() == 0
-        or sin.numel() == 0
-        or q_embed.numel() == 0
-        or k_embed.numel() == 0
-    ):
+    elif k_embed.shape != k.shape:
+        raise ValueError(f'Expected k_embed.shape == k.shape ({tuple(k.shape)}), got {tuple(k_embed.shape)}')
+
+    if q.numel() == 0 and k.numel() == 0:
         return q_embed, k_embed
 
-    if cos.device != q.device:
-        cos = cos.to(device=q.device)
-    if sin.device != q.device:
-        sin = sin.to(device=q.device)
+    if cos.numel() == 0 or sin.numel() == 0:
+        raise ValueError(
+            f'cos and sin must be non-empty when q or k is non-empty, '
+            f'got cos.shape={tuple(cos.shape)}, sin.shape={tuple(sin.shape)}'
+        )
+    if cos.size(-1) != sin.size(-1) or cos.numel() != sin.numel():
+        raise ValueError(
+            f'Expected matching cos and sin shapes, got cos.shape={tuple(cos.shape)}, sin.shape={tuple(sin.shape)}'
+        )
+
+    seq_len = cos.numel() // cos.size(-1)
+    q_active = q.numel() > 0
+    k_active = k.numel() > 0
+    if not q_active and q.size(-2) > 0:
+        raise ValueError(
+            f'Empty q with non-zero heads cannot pair with non-empty k: '
+            f'q.shape={tuple(q.shape)}, k.shape={tuple(k.shape)}'
+        )
+    if not k_active and k.size(-2) > 0:
+        raise ValueError(
+            f'Empty k with non-zero heads cannot pair with non-empty q: '
+            f'q.shape={tuple(q.shape)}, k.shape={tuple(k.shape)}'
+        )
+    if q_active and math.prod(q.shape[:-2]) != seq_len:
+        raise ValueError(
+            f'Mismatched q token count and cos/sin seq_len: q.shape={tuple(q.shape)}, seq_len={seq_len}'
+        )
+    if k_active and math.prod(k.shape[:-2]) != seq_len:
+        raise ValueError(
+            f'Mismatched k token count and cos/sin seq_len: k.shape={tuple(k.shape)}, seq_len={seq_len}'
+        )
+
+    active = q if q_active else k
+    if cos.device != active.device:
+        cos = cos.to(device=active.device)
+    if sin.device != active.device:
+        sin = sin.to(device=active.device)
     # Kernel uses flat offset indexing, so cos/sin must be contiguous
     cos = cos.contiguous()
     sin = sin.contiguous()
 
-    seq_len = cos.numel() // cos.size(-1)
-
     if complex_mode:
         half_size = cos.size(-1)
-    elif q.size(-1) == cos.size(-1):
-        half_size = q.size(-1) // 2
-    elif q.size(-1) > cos.size(-1):
-        # only do rope with rope_dim size
-        half_size = cos.size(-1) // 2
+        min_head_dim = half_size * 2
     else:
-        raise ValueError('Not support head_dim < rope_dim, '
-                         f'but given head_dim={q.size(-1)} '
-                         f'rope_dim={cos.size(-1)}')
+        if cos.size(-1) % 2 != 0:
+            raise ValueError(f'Expected even rope_dim in rotate_half mode, got {cos.size(-1)}')
+        half_size = cos.size(-1) // 2
+        min_head_dim = cos.size(-1)
+    for tensor, is_active in ((q, q_active), (k, k_active)):
+        if is_active and tensor.size(-1) < min_head_dim:
+            raise ValueError('Not support head_dim < rope_dim, '
+                             f'but given head_dim={tensor.size(-1)} '
+                             f'rope_dim={min_head_dim}')
+
     BLOCK_N = triton.next_power_of_2(half_size)
-    num_heads_q = q.size(-2)
-    num_heads_k = k.size(-2)
+    num_heads_q = q.size(-2) if q_active else 0
+    num_heads_k = k.size(-2) if k_active else 0
     num_warps = 2
     num_stages = 1
 
     # compute best BLOCK size
     num_threads = num_warps * 32
-    elem_size = q.dtype.itemsize
+    elem_size = active.dtype.itemsize
     elem_per_ldgv4 = 16 // elem_size
     BLOCK = num_threads * elem_per_ldgv4 // BLOCK_N
     BLOCK = max(1, BLOCK)
+
+    q_arg = q if q_active else k
+    k_arg = k if k_active else q
+    qe_arg = q_embed if q_active else k_embed
+    ke_arg = k_embed if k_active else q_embed
 
     grid = (
         num_heads_q + num_heads_k,
         triton.cdiv(seq_len, BLOCK),
     )
-    apply_rotary_pos_emb_qk_kernel[grid](q,
-                                         k,
+    apply_rotary_pos_emb_qk_kernel[grid](q_arg,
+                                         k_arg,
                                          cos,
                                          sin,
-                                         q_embed,
-                                         k_embed,
+                                         qe_arg,
+                                         ke_arg,
                                          seq_len=seq_len,
-                                         stride_qs=q.stride(-3),
-                                         stride_qh=q.stride(-2),
-                                         stride_qd=q.stride(-1),
-                                         stride_ks=k.stride(-3),
-                                         stride_kh=k.stride(-2),
-                                         stride_kd=k.stride(-1),
-                                         stride_qes=q_embed.stride(-3),
-                                         stride_qeh=q_embed.stride(-2),
-                                         stride_qed=q_embed.stride(-1),
-                                         stride_kes=k_embed.stride(-3),
-                                         stride_keh=k_embed.stride(-2),
-                                         stride_ked=k_embed.stride(-1),
+                                         stride_qs=q_arg.stride(-3),
+                                         stride_qh=q_arg.stride(-2),
+                                         stride_qd=q_arg.stride(-1),
+                                         stride_ks=k_arg.stride(-3),
+                                         stride_kh=k_arg.stride(-2),
+                                         stride_kd=k_arg.stride(-1),
+                                         stride_qes=qe_arg.stride(-3),
+                                         stride_qeh=qe_arg.stride(-2),
+                                         stride_qed=qe_arg.stride(-1),
+                                         stride_kes=ke_arg.stride(-3),
+                                         stride_keh=ke_arg.stride(-2),
+                                         stride_ked=ke_arg.stride(-1),
                                          half_size=half_size,
                                          BLOCK=BLOCK,
                                          BLOCK_QH=num_heads_q,

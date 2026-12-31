@@ -258,17 +258,35 @@ def greedy_rejection_sample(
     is_greedy: torch.Tensor | None,
 ):
     """Launch greedy longest-prefix verification."""
+    if draft_token_ids.dim() != 2:
+        return
+    batch_size, num_spec_tokens = draft_token_ids.shape
     if (
-        output_token_ids.numel() == 0
+        batch_size == 0
+        or output_token_ids.numel() == 0
         or num_rejected_tokens.numel() == 0
         or last_token_ids.numel() == 0
-        or draft_token_ids.numel() == 0
-        or target_token_ids.numel() == 0
         or bonus_token_ids.numel() == 0
         or (is_greedy is not None and is_greedy.numel() == 0)
     ):
         return
-    batch_size, num_spec_tokens = draft_token_ids.shape
+    if num_spec_tokens == 0:
+        if target_token_ids.dim() >= 1 and target_token_ids.size(0) == 0:
+            return
+        bonus = bonus_token_ids[:batch_size]
+        if is_greedy is None:
+            output_token_ids[:batch_size, 0].copy_(bonus)
+            num_rejected_tokens[:batch_size].zero_()
+            last_token_ids[:batch_size].copy_(bonus)
+        else:
+            mask = is_greedy[:batch_size].to(torch.bool)
+            selected_bonus = bonus[mask]
+            output_token_ids[:batch_size, 0].masked_scatter_(mask, selected_bonus)
+            num_rejected_tokens[:batch_size].masked_fill_(mask, 0)
+            last_token_ids[:batch_size].masked_scatter_(mask, selected_bonus)
+        return
+    if target_token_ids.numel() == 0:
+        return
     greedy_stride = 0 if is_greedy is None else is_greedy.stride(0)
     _rejection_greedy_sample_kernel[(batch_size, )](
         output_token_ids,
@@ -302,20 +320,41 @@ def random_rejection_sample(
     is_greedy: torch.Tensor | None,
 ):
     """Launch probabilistic rejection for non-greedy rows."""
+    if draft_token_ids.dim() != 2:
+        return
+    batch_size, num_spec_tokens = draft_token_ids.shape
     if (
-        output_token_ids.numel() == 0
+        batch_size == 0
+        or output_token_ids.numel() == 0
         or num_rejected_tokens.numel() == 0
         or last_token_ids.numel() == 0
-        or draft_token_ids.numel() == 0
-        or (draft_probs is not None and draft_probs.numel() == 0)
-        or target_probs.numel() == 0
         or bonus_token_ids.numel() == 0
         or random_seeds.numel() == 0
         or random_offsets.numel() == 0
         or (is_greedy is not None and is_greedy.numel() == 0)
     ):
         return
-    batch_size, num_spec_tokens = draft_token_ids.shape
+    if num_spec_tokens == 0:
+        if target_probs.size(-1) == 0 or (target_probs.dim() == 3 and target_probs.size(0) == 0):
+            return
+        if draft_probs is not None and (
+            draft_probs.size(-1) == 0 or (draft_probs.dim() == 3 and draft_probs.size(0) == 0)
+        ):
+            return
+        bonus = bonus_token_ids[:batch_size]
+        if is_greedy is None:
+            output_token_ids[:batch_size, 0].copy_(bonus)
+            num_rejected_tokens[:batch_size].zero_()
+            last_token_ids[:batch_size].copy_(bonus)
+        else:
+            mask = ~is_greedy[:batch_size].to(torch.bool)
+            selected_bonus = bonus[mask]
+            output_token_ids[:batch_size, 0].masked_scatter_(mask, selected_bonus)
+            num_rejected_tokens[:batch_size].masked_fill_(mask, 0)
+            last_token_ids[:batch_size].masked_scatter_(mask, selected_bonus)
+        return
+    if target_probs.numel() == 0 or (draft_probs is not None and draft_probs.numel() == 0):
+        return
     vocab_size = target_probs.shape[-1]
     _rejection_random_sample_kernel[(batch_size, )](
         output_token_ids,
