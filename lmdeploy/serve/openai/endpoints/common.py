@@ -3,7 +3,7 @@
 
 from http import HTTPStatus
 
-from lmdeploy.messages import GenerationConfig
+from lmdeploy.messages import TURBOMIND_MAX_TOP_K, GenerationConfig, TurbomindEngineConfig
 from lmdeploy.serve.core.generation_config import build_generation_config
 from lmdeploy.serve.openai.errors import create_error_response
 from lmdeploy.serve.openai.utils import get_model_list
@@ -35,6 +35,11 @@ def validate_request(request, server_context, request_validator,
 
     error_message = request_validator(request, server_context,
                                       **validator_kwargs)
+    top_k = getattr(request, 'top_k', None)
+    if (not error_message and top_k is not None and top_k > TURBOMIND_MAX_TOP_K
+            and isinstance(server_context.engine_config, TurbomindEngineConfig)):
+        error_message = (f'The top_k {top_k!r} must not exceed {TURBOMIND_MAX_TOP_K} '
+                         'with the TurboMind backend.')
     if error_message:
         return create_error_response(HTTPStatus.BAD_REQUEST, error_message)
     return None

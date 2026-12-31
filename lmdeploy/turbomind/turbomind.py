@@ -15,7 +15,14 @@ import pybase64
 import torch
 
 from lmdeploy._guided_decoding import compile_response_format
-from lmdeploy.messages import EngineOutput, GenerationConfig, ResponseType, ScheduleMetrics, TurbomindEngineConfig
+from lmdeploy.messages import (
+    TURBOMIND_MAX_TOP_K,
+    EngineOutput,
+    GenerationConfig,
+    ResponseType,
+    ScheduleMetrics,
+    TurbomindEngineConfig,
+)
 from lmdeploy.serve.openai.protocol import UpdateParamsRequest
 from lmdeploy.tokenizer import Tokenizer
 from lmdeploy.utils import get_logger, get_max_batch_size, get_model
@@ -801,6 +808,9 @@ class TurboMindInstance:
         return EngineOutput(status=self.errcode_map[status], token_ids=[])
 
     def _get_generation_config(self, cfg: GenerationConfig):
+        # The engine thread aborts the whole process on a top_k its kernel does not support.
+        if cfg.top_k > TURBOMIND_MAX_TOP_K:
+            raise ValueError(f'TurboMind supports top_k up to {TURBOMIND_MAX_TOP_K}, got {cfg.top_k}')
         c = _tm.GenerationConfig()
         c.max_new_tokens = cfg.max_new_tokens
         c.top_k = cfg.top_k
