@@ -11,7 +11,8 @@ class DefaultSoftmaxTopKImpl(SoftmaxTopKImpl):
         self.top_k = top_k
         self.dim = dim
         self.n_groups = n_groups
-        assert self.top_k % self.n_groups == 0, f'{self.top_k} cannot be divided by {self.n_groups}'
+        if self.n_groups > 0:
+            assert self.top_k % self.n_groups == 0, f'{self.top_k} cannot be divided by {self.n_groups}'
 
     def forward(self, x: torch.Tensor):
         """forward."""

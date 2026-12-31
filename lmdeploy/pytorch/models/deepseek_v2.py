@@ -630,7 +630,8 @@ class MoEGate(nn.Module):
         self.norm_topk_prob = config.norm_topk_prob
         self.renormalize = self.top_k > 1 and self.norm_topk_prob
         self.router_n_groups = getattr(config, 'router_n_groups', -1)
-        assert self.top_k % self.router_n_groups == 0, f'{self.top_k} cannot be divided by {self.router_n_groups}'
+        if self.router_n_groups > 0:
+            assert self.top_k % self.router_n_groups == 0, f'{self.top_k} cannot be divided by {self.router_n_groups}'
         # topk selection algorithm
         self.norm_topk_prob = config.norm_topk_prob
         self.gating_dim = config.hidden_size
