@@ -110,6 +110,19 @@ def test_image_modes(source_mode, image_mode):
     assert img_out.tobytes() == image.convert(image_mode).tobytes()
 
 
+@pytest.mark.parametrize('defer_decode', [False, True])
+def test_grayscale_png_rgb_range(defer_decode):
+    from lmdeploy.vl.media.image import EncodedImage, ImageMediaIO
+
+    buffer = BytesIO()
+    Image.fromarray(np.array([[0, 1024, 32768, 65535]], dtype=np.uint16)).save(buffer, format='PNG')
+    image = ImageMediaIO(defer_decode=defer_decode).load_bytes(buffer.getvalue())
+    if isinstance(image, EncodedImage):
+        image = image.decode()
+    assert image.mode == 'RGB'
+    assert [image.getpixel((x, 0)) for x in range(4)] == [(v,) * 3 for v in (0, 4, 128, 255)]
+
+
 @pytest.mark.parametrize('orientation', range(1, 10))
 @pytest.mark.parametrize('defer_decode', [False, True])
 def test_image_exif_orientation(tmp_path, orientation, defer_decode):

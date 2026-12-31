@@ -11,7 +11,7 @@ from test_decision_openai import http_service as _http_service
 from test_decision_openai import request
 from test_decision_service import FakeEngine, config
 
-from lmdeploy.serve.parsers.decision_assets import DecisionImageIO
+from lmdeploy.serve.parsers.decision_assets import DecisionImageIO, decode_asset
 from lmdeploy.serve.parsers.decision_parser import DecisionParser
 
 http_service = _http_service
@@ -31,6 +31,18 @@ def body_with_images(data, count=1):
     url = 'data:image/png;base64,' + base64.b64encode(data).decode()
     return {**request(), 'input': [dict(role='user', content=[
         dict(type='input_image', image_url=url) for _ in range(count)])]}
+
+
+@pytest.mark.parametrize('mode, value, expected', [('I;16', 1024, 4), ('L', 40, 40)])
+def test_grayscale_png(mode, value, expected):
+    with BytesIO() as buffer, Image.new(mode, (320, 320), value) as image:
+        image.save(buffer, format='PNG')
+        data = buffer.getvalue()
+    asset = dict(format='png', data_base64=base64.b64encode(data).decode())
+    with DecisionImageIO().load_bytes(data) as decision, decode_asset(asset) as systemone:
+        for decoded in (decision, systemone):
+            assert decoded.mode == 'RGB'
+            assert decoded.getpixel((0, 0)) == (expected,) * 3
 
 
 @pytest.mark.parametrize('fmt', ['PNG', 'JPEG', 'WEBP', 'GIF'])
