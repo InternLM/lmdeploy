@@ -39,7 +39,11 @@ from lmdeploy.serve.core.generation_config import (
 )
 from lmdeploy.serve.monitoring import monitoring_server, mount_metrics
 from lmdeploy.serve.openai.endpoints import MANAGEMENT_API_MODES, create_openai_router
-from lmdeploy.serve.openai.endpoints.management_app import create_management_app, management_server
+from lmdeploy.serve.openai.endpoints.management_app import (
+    create_management_app,
+    loop_bound_management_context,
+    management_server,
+)
 from lmdeploy.serve.openai.responses import create_responses_router
 from lmdeploy.serve.openai.utils import get_model_list
 from lmdeploy.serve.utils.server_utils import (
@@ -47,6 +51,7 @@ from lmdeploy.serve.utils.server_utils import (
     DecisionOnlyMiddleware,
     EngineSleepingMiddleware,
     ManagementGuardMiddleware,
+    is_management_path,
     protocol_error_response,
 )
 from lmdeploy.utils import get_logger, get_model
@@ -378,9 +383,11 @@ def create_lifespan_handler(backend_config: PytorchEngineConfig
                         **monitoring_config))
                 if management_config is not None:
                     # Engine and health monitor are live by now; the hard-isolated
-                    # management app shares this context (T4 ordering).
+                    # management app shares this context (T4 ordering). Engine
+                    # operations from the management listener are dispatched back
+                    # to this loop, which owns the engine and its MP/ZMQ listeners.
                     management_app = create_management_app(
-                        context,
+                        loop_bound_management_context(context, asyncio.get_running_loop()),
                         management_keys=management_config['management_keys'],
                         api_keys=management_config['api_keys'],
                         allow_insecure_management=management_config['allow_insecure_management'])
@@ -677,7 +684,12 @@ def serve(model_path: str,
         app.add_middleware(DecisionOnlyMiddleware)
 
     if api_keys is not None and (tokens := [key for key in api_keys if key]):
-        app.add_middleware(AuthenticationMiddleware, tokens=tokens)
+        # Management paths are governed by ManagementGuardMiddleware's union
+        # policy; the inference-facing auth middleware must not double-gate
+        # them with only --api-keys.
+        app.add_middleware(AuthenticationMiddleware,
+                           tokens=tokens,
+                           skip_predicate=is_management_path)
 
     def is_engine_sleeping() -> bool:
         eng = server_context.async_engine

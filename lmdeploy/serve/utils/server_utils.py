@@ -182,7 +182,10 @@ class AuthenticationMiddleware:
         2. The request path doesn't start with /v1 (e.g. /health).
     """
 
-    def __init__(self, app: ASGIApp, tokens: list[str]) -> None:
+    def __init__(self,
+                 app: ASGIApp,
+                 tokens: list[str],
+                 skip_predicate: Callable[[str], bool] | None = None) -> None:
         self.app = app
         self.verifier = BearerVerifier(tokens)
         # Path prefixes that bypass authentication
@@ -191,6 +194,9 @@ class AuthenticationMiddleware:
             '/docs',  # Swagger UI documentation
             '/redoc',  # ReDoc documentation
         ]
+        # Extra per-path bypass, e.g. management endpoints gated by
+        # ManagementGuardMiddleware with its own (union) token policy.
+        self.skip_predicate = skip_predicate
 
     def __call__(self, scope: Scope, receive: Receive, send: Send) -> Awaitable[None]:
         if scope['type'] not in ('http', 'websocket'):
@@ -203,7 +209,9 @@ class AuthenticationMiddleware:
         root_path = scope.get('root_path', '')
         url_path = URL(scope=scope).path.removeprefix(root_path)
         headers = Headers(scope=scope)
-        if not any(url_path.startswith(path) for path in self.skip_prefixes) and not self.verifier.verify(headers):
+        if not any(url_path.startswith(path) for path in self.skip_prefixes) \
+                and not (self.skip_predicate and self.skip_predicate(url_path)) \
+                and not self.verifier.verify(headers):
             response = protocol_error_response(
                 url_path, RequestError(ErrorCode.UNAUTHORIZED))
             return response(scope, receive, send)

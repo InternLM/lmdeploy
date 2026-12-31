@@ -9,6 +9,7 @@ lifecycle, and the zero-flag compatibility contract.
 import asyncio
 import logging
 import threading
+import time
 
 import httpx
 import pytest
@@ -23,12 +24,15 @@ from lmdeploy.serve.openai.api_server import (
 )
 from lmdeploy.serve.openai.endpoints import create_openai_router
 from lmdeploy.serve.openai.endpoints.management_app import (
+    LoopDispatchedEngine,
     create_management_app,
+    loop_bound_management_context,
     management_server,
 )
 from lmdeploy.serve.utils.server_utils import (
     AuthenticationMiddleware,
     ManagementGuardMiddleware,
+    is_management_path,
 )
 
 REMOTE_HOST = ('10.0.0.5', 54321)
@@ -93,7 +97,11 @@ def _build_main_app(context,
                            tokens=[*(management_keys or []), *(api_keys or [])],
                            allow_insecure_management=allow_insecure_management)
     if with_auth_middleware and api_keys:
-        app.add_middleware(AuthenticationMiddleware, tokens=api_keys)
+        # serve() wiring: management paths are governed by the guard's union
+        # token policy and skip the inference-facing auth middleware.
+        app.add_middleware(AuthenticationMiddleware,
+                           tokens=api_keys,
+                           skip_predicate=is_management_path)
     return app
 
 
@@ -180,12 +188,45 @@ def test_auto_mode_distserve_paths_are_gated_too(context):
     assert 'remediation' in response.json()
 
 
-def test_auto_mode_with_api_keys_loopback_needs_bearer_as_before(context):
-    """Documented pre-PR behavior: with --api-keys, management endpoints always
-    required a bearer — loopback does not change that."""
-    app = _build_main_app(context, api_keys=[API_KEY], with_auth_middleware=True)
-    assert _post(app, '/sleep', json={}).status_code == 401
-    assert _post(app, '/sleep', json={}, headers={'Authorization': f'Bearer {API_KEY}'}).status_code == 200
+def test_auto_mode_with_api_keys_both_key_sets_production_order(context):
+    """Production middleware order (management guard outermost, bearer auth
+    inner) with BOTH key sets configured: the documented matrix rules decide
+    management access, and inference keeps the api_keys-only policy."""
+    app = _build_main_app(context,
+                          management_keys=[MGMT_KEY],
+                          api_keys=[API_KEY],
+                          with_auth_middleware=True)
+    # Matrix rule 1: loopback is exempt on management endpoints.
+    assert _post(app, '/sleep', json={}).status_code == 200
+    # Remote without a bearer never reaches the auth middleware: guard 403.
+    assert _post(app, '/sleep', json={}, remote=True).status_code == 403
+    # A management-key bearer passes the guard; the auth middleware no longer
+    # double-gates management paths with only --api-keys.
+    assert _post(app,
+                 '/sleep',
+                 json={},
+                 remote=True,
+                 headers={'Authorization': f'Bearer {MGMT_KEY}'}).status_code == 200
+    assert _post(app,
+                 '/sleep',
+                 json={},
+                 remote=True,
+                 headers={'Authorization': f'Bearer {API_KEY}'}).status_code == 200
+    assert _post(app,
+                 '/sleep',
+                 json={},
+                 remote=True,
+                 headers={'Authorization': 'Bearer nope'}).status_code == 403
+    # Inference policy preserved: only --api-keys authenticate /v1/models.
+    assert _get(app, '/v1/models', remote=True).status_code == 401
+    assert _get(app,
+                '/v1/models',
+                remote=True,
+                headers={'Authorization': f'Bearer {MGMT_KEY}'}).status_code == 401
+    assert _get(app,
+                '/v1/models',
+                remote=True,
+                headers={'Authorization': f'Bearer {API_KEY}'}).status_code == 200
 
 
 # ---------------------------------------------------------------------------
@@ -389,6 +430,93 @@ def test_management_server_thread_lifecycle(context):
         assert not thread.is_alive()
 
     asyncio.run(run())
+
+
+def test_management_thread_dispatches_engine_ops_to_owner_loop(context):
+    """Separate-port loop-boundary regression: engine coroutines issued from
+    the management listener run on the engine-owner loop (where the MP/ZMQ
+    listeners live), the owner loop keeps serving inference while the engine
+    sleeps, and a staged wakeup brings inference back —
+    inference -> sleep -> staged wakeup -> inference."""
+
+    class ZmqStyleEngine(FakeAsyncEngine):
+        """Fake engine whose async sleep models an owner-loop RPC."""
+
+        def __init__(self):
+            super().__init__()
+            self.owner_thread = None
+            self.inference_log = []
+            self.wake_log = []
+
+        async def sleep(self, level, weight_version=None):
+            self.owner_thread = threading.current_thread().name
+            await asyncio.sleep(0.15)  # engine-side work happens on the owner loop
+            self.is_sleeping = True
+            self.sleeping_tags = {'weights', 'kv_cache'} if level >= 2 else {'kv_cache'}
+
+        def wakeup(self, tags=None):
+            self.wake_log.append(tags)
+            if tags == ['weights']:
+                time.sleep(0.15)  # weights load keeps the engine unavailable a while
+                self.sleeping_tags = {'kv_cache'}
+            else:
+                self.is_sleeping = False
+                self.sleeping_tags = set()
+
+        async def inference(self):
+            self.inference_log.append('rejected' if self.is_sleeping else 'ok')
+            await asyncio.sleep(0.02)
+            if self.is_sleeping:
+                raise RuntimeError('engine is sleeping')
+
+    zmq_engine = ZmqStyleEngine()
+    context.async_engine = zmq_engine
+    status = []
+    stop = threading.Event()
+
+    def mgmt_client(url):
+        headers = {'Authorization': f'Bearer {MGMT_KEY}'}
+        with httpx.Client(timeout=30) as client:
+            status.append(client.post(f'{url}/sleep?level=2', json={}, headers=headers).status_code)
+            status.append(client.post(f'{url}/wakeup?tags=weights', json={}, headers=headers).status_code)
+            status.append(client.post(f'{url}/wakeup?tags=kv_cache', json={}, headers=headers).status_code)
+        stop.set()
+
+    async def main():
+        owner_loop = asyncio.get_running_loop()
+        bound_context = loop_bound_management_context(context, owner_loop)
+        assert isinstance(bound_context.async_engine, LoopDispatchedEngine)
+        app = create_management_app(bound_context, management_keys=[MGMT_KEY])
+        async with management_server(app, host='127.0.0.1', port=0) as port:
+            threading.Thread(target=mgmt_client, args=(f'http://127.0.0.1:{port}', ),
+                             daemon=True).start()
+
+            async def ticker():
+                while not stop.is_set():
+                    try:
+                        await zmq_engine.inference()
+                    except RuntimeError:
+                        pass
+                    await asyncio.sleep(0.02)
+
+            tick_task = asyncio.create_task(ticker())
+            while not stop.is_set():
+                await asyncio.sleep(0.05)
+            await tick_task
+            await zmq_engine.inference()  # one tick after the staged wakeup finished
+
+    asyncio.run(main())
+
+    assert status == [200, 200, 200]
+    # sleep ran on the owner loop's thread, not on the management listener thread
+    assert zmq_engine.owner_thread == 'MainThread'
+    # staged wakeup crossed the boundary in client-driven order
+    assert zmq_engine.wake_log == [['weights'], ['kv_cache']]
+    # inference: served before sleep, rejected while asleep, resumed after
+    assert 'ok' in zmq_engine.inference_log
+    assert 'rejected' in zmq_engine.inference_log
+    assert zmq_engine.inference_log[-1] == 'ok'
+    assert not zmq_engine.is_sleeping
 
 
 # ---------------------------------------------------------------------------
