@@ -138,6 +138,19 @@ def _stringify_block_value(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+def _tool_result_with_status(
+    block: ContentBlockParam | dict[str, Any],
+    content: str | list[dict[str, Any]],
+) -> str | list[dict[str, Any]]:
+    """Expose failed tool results to templates without a status field."""
+    if not _block_get(block, 'is_error'):
+        return content
+    message = 'Tool execution failed.'
+    if isinstance(content, list):
+        return [dict(type='text', text=message + '\n'), *content]
+    return f'{message}\n{content}' if content else message
+
+
 def _text_from_block_content(content: Any, field_name: str) -> str:
     if content is None:
         return ''
@@ -167,7 +180,8 @@ def _text_from_blocks(blocks: list[ContentBlockParam | dict[str, Any]], field_na
             out.append(text)
         elif block_type == 'tool_result':
             result_text = _text_from_block_content(content, field_name=f'{field_name}[{idx}].content')
-            out.append(f'\n[tool_result id={tool_use_id or ""}]\n{result_text}\n[/tool_result]\n')
+            rendered = _tool_result_with_status(block, result_text)
+            out.append(f'\n[tool_result id={tool_use_id or ""}]\n{rendered}\n[/tool_result]\n')
         elif block_type == 'tool_use':
             # assistant tool calls ride on ``tool_calls`` (see
             # ``to_lmdeploy_messages``), never flattened into the content
@@ -304,7 +318,7 @@ def _convert_user_tool_result(block: ContentBlockParam | dict[str, Any]) -> list
             tool_content = '\n'.join(part['text'] for part in parts)
     return [dict(role='tool',
                  tool_call_id=_block_get(block, 'tool_use_id') or _block_get(block, 'id') or '',
-                 content=tool_content)]
+                 content=_tool_result_with_status(block, tool_content))]
 
 
 def to_openai_messages(
@@ -376,7 +390,8 @@ def to_openai_messages(
                         _block_get(block, 'content'),
                         field_name=f'messages[{idx}].content[{block_idx}].content',
                     )
-                    content_parts.append(dict(type='text', text=f'Tool result: {result_text}'))
+                    rendered = _tool_result_with_status(block, result_text)
+                    content_parts.append(dict(type='text', text=f'Tool result: {rendered}'))
                 continue
 
             if block_type == 'thinking':
