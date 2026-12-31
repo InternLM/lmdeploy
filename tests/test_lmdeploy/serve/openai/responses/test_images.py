@@ -109,9 +109,10 @@ def test_images_outside_user_messages_remain_unsupported(role):
 def test_tool_result_images_preserve_call_id_and_image_parameters():
     image = dict(_image(), detail='high', max_dynamic_patch=4)
     request = ResponsesRequest(model='fake-model', input=[
+        dict(type='function_call', call_id='call_1', name='screenshot', arguments='{}'),
         dict(type='function_call_output', call_id='call_1', output=[image]),
     ])
-    assert messages_from_input(request) == [dict(
+    assert messages_from_input(request)[1:] == [dict(
         role='tool', tool_call_id='call_1', content=[dict(
             type='image_url', image_url=dict(url=image['image_url'], detail='high', max_dynamic_patch=4))])]
 
