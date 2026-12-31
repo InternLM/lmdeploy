@@ -202,6 +202,63 @@ def test_recomputed_sequence_keeps_its_new_table_when_old_forward_completes():
     assert pages.get_num_free_gpu_blocks() == 8
 
 
+@pytest.mark.parametrize('connector_only', [False, True])
+def test_sleep_drains_prefetched_forward_before_parking(connector_only):
+    from lmdeploy.pytorch.engine.cache_inputs import CacheCheckpointInputs
+    from lmdeploy.pytorch.engine.model_agent.agent import BatchedOutputs
+
+    async def run():
+        loop, _, _, _ = make_transfer(None, admit=False)
+        scheduler = loop.scheduler
+        pages = scheduler.block_manager
+        free = pages.get_num_free_gpu_blocks()
+        seq = scheduler.add_session(3).add_sequence(np.arange(6))
+        pages.allocate(seq)
+        pending = []
+        prefetched = asyncio.Event()
+        release = asyncio.Event()
+
+        async def submit():
+            assert not loop._sleep_requested
+            if pending and connector_only:
+                pending.append(None)
+                return dict(inputs=None, delta=None, cache_inputs=None), []
+            forward_id = scheduler.sequence_lifecycle.submit_pd_forward([seq])
+            pending.append(forward_id)
+            delta = SimpleNamespace(ssm_checkpoint_state_ids=None)
+            cache = CacheCheckpointInputs(pd_forward_id=forward_id)
+            return dict(inputs=None, delta=delta, cache_inputs=cache), [seq]
+
+        async def output():
+            if pending[0] == 1:
+                prefetched.set()
+                await release.wait()
+            else:
+                assert loop._sleep_requested and not loop._main_sleep_drain_event.is_set()
+            return BatchedOutputs(None, None, pd_forward_id=pending.pop(0))
+
+        async def sleep():
+            await prefetched.wait()
+            assert pending == [1, None if connector_only else 2]
+            scheduler.end_session(seq.session_id)
+            assert pages.get_num_free_gpu_blocks() == free - 2
+            release.set()
+            await loop.drain_for_sleep()
+            assert not pending
+            assert pages.get_num_free_gpu_blocks() == free
+            loop.stop_event.set()
+            loop.resume_from_sleep()
+
+        loop.inputs_maker.send_next_inputs = submit
+        loop.inputs_maker.prefetch_next_inputs = submit
+        loop.inputs_maker.update_running_seqs = lambda *_: None
+        loop.inputs_maker.preempt_invalid_decode_seqs = lambda: None
+        loop.executor.get_output_async = output
+        await asyncio.wait_for(asyncio.gather(loop.main_loop(), loop.migration_loop(), sleep()), timeout=3)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('case', ['ok', 'missing', 'stale', 'dispatch_failure'])
 def test_end_during_dispatch_defers_pages_until_matching_output_or_worker_drain(case):
     import torch

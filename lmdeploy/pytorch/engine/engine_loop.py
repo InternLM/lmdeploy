@@ -202,7 +202,7 @@ class EngineLoop:
             job.exception()
 
     async def drain_for_sleep(self):
-        """Pause scheduling after the current forward step drains."""
+        """Pause scheduling after all submitted forwards drain."""
         if self._sleep_requested:
             logger.info('EngineLoop sleep drain already requested; waiting for drain point.')
             await self._main_sleep_drain_event.wait()
@@ -845,14 +845,9 @@ class EngineLoop:
         next_running = None
 
         while not self.stop_event.is_set():
-            if self._sleep_requested:
-                # Drop prefetched work from before sleep. Sleep ends scheduler
-                # sessions and releases KV cache, so any saved next batch is
-                # stale after the drain point.
-                forward_inputs = None
-                next_running = None
-                # Acknowledge that no new forward input will be scheduled until
-                # wakeup resumes this loop.
+            # A prefetched forward is already queued, even for a connector-only
+            # batch with no sequences. Only None means there is nothing to drain.
+            if self._sleep_requested and next_running is None:
                 self._main_sleep_drain_event.set()
                 await self._sleep_resume_event.wait()
                 continue
