@@ -141,6 +141,7 @@ def awq_linear_kernel(
     offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
     BLOCK_SIZE_QN: tl.constexpr = BLOCK_SIZE_N // 8
     offs_wn = pid_n * BLOCK_SIZE_QN + tl.arange(0, BLOCK_SIZE_QN)
+    wn_mask = offs_wn < N // 8
     offs_k = tl.arange(0, BLOCK_SIZE_K)
     a_ptrs = a_ptr + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
     qw_ptrs = qw_ptr + (offs_k[:, None] * stride_wk + offs_wn[None, :] * stride_wn)
@@ -157,13 +158,18 @@ def awq_linear_kernel(
     k_start = kid
     k_last = K // BLOCK_SIZE_K
 
+    # SPLIT_K may exceed the split range: such CTAs have an empty k range and
+    # the prefetch below would read past qweight/qzeros/scales.
+    if k_start >= k_last:
+        return
+
     # prefetch
     a_ptrs += k_start * BLOCK_SIZE_K * stride_ak
     qw_ptrs += k_start * BLOCK_SIZE_K * stride_wk
     s_ptrs += k_start * stride_sk
     qz_ptrs += k_start * stride_zk
-    qw = tl.load(qw_ptrs)
-    qz = tl.load(qz_ptrs)[None, :]
+    qw = tl.load(qw_ptrs, mask=wn_mask[None, :])
+    qz = tl.load(qz_ptrs, mask=wn_mask)[None, :]
     s = tl.load(s_ptrs)[None, :]
     qw_ptrs += SPLIT_K * BLOCK_SIZE_K * stride_wk
     s_ptrs += SPLIT_K * stride_sk
@@ -181,9 +187,9 @@ def awq_linear_kernel(
 
         # load next q
         mask = k + SPLIT_K < k_last
-        qz = tl.load(qz_ptrs, mask=mask)[None, :]
+        qz = tl.load(qz_ptrs, mask=mask & wn_mask)[None, :]
         s = tl.load(s_ptrs, mask=mask)[None, :]
-        qw = tl.load(qw_ptrs, mask=mask)
+        qw = tl.load(qw_ptrs, mask=mask & wn_mask[None, :])
 
         # We accumulate along the K dimension.
         accumulator = tl.dot(a, b, acc=accumulator)
