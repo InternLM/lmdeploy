@@ -304,8 +304,7 @@ class DPForwardInputsMaker:
             finally:
                 if not wake_task.done():
                     wake_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await wake_task
+                    await asyncio.gather(wake_task, return_exceptions=True)
 
     async def _wait_for_followup_real_input(self):
         """Give engine_loop a brief event-driven grace window after a real

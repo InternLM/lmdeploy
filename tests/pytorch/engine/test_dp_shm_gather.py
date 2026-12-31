@@ -221,19 +221,30 @@ def assert_released(refs):
     assert all(ref() is None for ref in refs)
 
 
-def _worker(rank, size, init, run):
-    os.environ['GLOO_SOCKET_IFNAME'] = 'lo'
+def _has_loopback_iface():
+    try:
+        return any(name == 'lo' for _, name in socket.if_nameindex())
+    except OSError:
+        return os.path.isdir('/sys/class/net/lo')
+
+
+def _worker(rank, size, init, run, barrier_on_exit=False):
+    if _has_loopback_iface():
+        os.environ.setdefault('GLOO_SOCKET_IFNAME', 'lo')
     os.environ['LMDEPLOY_DP_SHM_GATHER'] = '1'
     envs.dp_shm_gather = True
     dist.init_process_group('gloo', init_method=init, rank=rank, world_size=size, timeout=timedelta(seconds=60))
     try:
         asyncio.run(run(rank, size, dist.group.WORLD))
+        if barrier_on_exit:
+            dist.barrier()
     finally:
+        gc.collect()
         dist.destroy_process_group()
 
 
-def _start_workers(tmp_path, size, run, start_method='forkserver'):
-    return mp.start_processes(_worker, args=(size, (tmp_path / 'store').as_uri(), run),
+def _start_workers(tmp_path, size, run, start_method='forkserver', barrier_on_exit=False):
+    return mp.start_processes(_worker, args=(size, (tmp_path / 'store').as_uri(), run, barrier_on_exit),
                               nprocs=size, start_method=start_method, join=False)
 
 
@@ -246,7 +257,7 @@ def _stop_workers(workers):
 
 
 def _run_workers(tmp_path, size, run):
-    workers = _start_workers(tmp_path, size, run)
+    workers = _start_workers(tmp_path, size, run, barrier_on_exit=True)
     deadline = time.monotonic() + 90
     try:
         while not workers.join(timeout=1):
@@ -331,6 +342,10 @@ async def _benchmark(rank, size, group):
     assert shm[0] * 2 < gloo[0]
 
 
+@pytest.mark.skipif(
+    os.getenv('LMDEPLOY_RUN_PERF_BENCHMARKS') != '1',
+    reason='Opt-in latency microbenchmark; set LMDEPLOY_RUN_PERF_BENCHMARKS=1 to run.',
+)
 def test_ws8_benchmark(tmp_path):
     _run_workers(tmp_path, 8, _benchmark)
 
@@ -870,6 +885,7 @@ def _warm_group(group, size):
     # Materialize any lazy Gloo connections before measuring channel FD ownership.
     dist.all_gather_object([None] * size, True, group=group)
     dist.broadcast_object_list([True], src=0, group=group)
+    gc.collect()
     return _fd_count()
 
 
@@ -906,6 +922,8 @@ def test_peer_pipe_ownership_and_fd_cleanup(tmp_path):
 
 
 async def _fallback(rank, size, group):
+    shm._load_library()
+
     async def check(value, group):
         gather = DistGatherScalar(value, size, group=group)
         assert gather._channel is None
@@ -959,6 +977,7 @@ async def _fallback(rank, size, group):
     gc.collect()
     groups = [dist.new_group(backend='gloo') for _ in failures]
     for failed, (target, method, failure, failed_rank) in zip(groups, failures):
+        gc.collect()
         before = _warm_group(failed, size)
         if rank == failed_rank:
             with patch.object(target, method, side_effect=failure, create=True):
@@ -968,6 +987,7 @@ async def _fallback(rank, size, group):
         assert shm._channels[failed] is None
         assert not _shm_files()
         await check(42, failed)
+        gc.collect()
         after = _fd_count()
         assert after == before, (method, rank, before, after)
     for failed in groups:

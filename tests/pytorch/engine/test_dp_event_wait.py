@@ -10,6 +10,7 @@ import torch
 
 from lmdeploy.pytorch.engine.model_agent.dp_utils import DistGatherScalar, wait_dist_work
 from lmdeploy.pytorch.engine.model_agent.inputs_maker import DPForwardInputsMaker
+from lmdeploy.utils import get_logger
 
 
 class _FakeTorchFuture:
@@ -345,6 +346,63 @@ def test_dp_maker_propagates_ready_event_error_and_cancellation(monkeypatch):
     asyncio.run(_cancel())
 
 
+def test_dp_maker_wait_for_inputs_propagates_parent_cancellation(monkeypatch):
+    from lmdeploy.pytorch.engine.model_agent import inputs_maker as mod
+
+    monkeypatch.setattr(mod, '_PREPROCESS_POLL_INTERVAL', 5.0)
+
+    ev_wait = _BlockingCudaEvent()
+
+    async def _cancel_while_waiting():
+        maker, _, _ = _make_dp_maker(ev_wait)
+        try:
+            task = asyncio.create_task(maker._wait_for_inputs_or_ready_event())
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, lambda: ev_wait.entered.wait(1.0))
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            ev_wait.trigger()
+            maker.close()
+
+    asyncio.run(_cancel_while_waiting())
+
+    ev_cleanup = _BlockingCudaEvent()
+
+    class _CancelParentOnWakeCleanupEvent(asyncio.Event):
+
+        def __init__(self):
+            super().__init__()
+            self.parent_task = None
+
+        async def wait(self):
+            try:
+                return await super().wait()
+            except asyncio.CancelledError:
+                if self.parent_task is not None:
+                    self.parent_task.cancel()
+                raise
+
+    async def _cancel_during_cleanup():
+        maker, agent, _ = _make_dp_maker(ev_cleanup)
+        wake_event = _CancelParentOnWakeCleanupEvent()
+        agent._input_wake_event = wake_event
+        try:
+            task = asyncio.create_task(maker._wait_for_inputs_or_ready_event())
+            wake_event.parent_task = task
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(None, lambda: ev_cleanup.entered.wait(1.0))
+            ev_cleanup.trigger()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=0.5)
+        finally:
+            ev_cleanup.trigger()
+            maker.close()
+
+    asyncio.run(_cancel_during_cleanup())
+
+
 def test_dp_maker_step_clears_cached_future_and_calls_wait(monkeypatch):
     ev1 = _BlockingCudaEvent()
     ev2 = Mock()
@@ -482,6 +540,8 @@ def test_dp_maker_followup_real_input_grace_catches_late_input(monkeypatch):
 def test_wait_dist_work_watchdog_recovers_missed_future_callback(monkeypatch, caplog):
     from lmdeploy.pytorch.engine.model_agent import dp_utils as mod
 
+    monkeypatch.setattr(get_logger('lmdeploy'), 'propagate', True)
+    monkeypatch.setattr(mod.logger, 'propagate', True)
     monkeypatch.setattr(mod, '_FUTURE_CALLBACK_CHECK_INTERVAL', 0.005)
     monkeypatch.setattr(mod, '_FUTURE_STALL_WARN_INTERVAL', 5.0)
 
@@ -503,7 +563,7 @@ def test_wait_dist_work_watchdog_recovers_missed_future_callback(monkeypatch, ca
         fut._done = True
         await asyncio.wait_for(task, timeout=0.5)
 
-    with caplog.at_level('WARNING'):
+    with caplog.at_level('WARNING', logger='lmdeploy'):
         asyncio.run(_run_ok())
     assert work.wait_calls == 1
     assert 'completed without invoking callback' in caplog.text
@@ -527,6 +587,8 @@ def test_wait_dist_work_watchdog_recovers_missed_future_callback(monkeypatch, ca
 def test_wait_dist_work_watchdog_recovers_work_completed_and_warns_on_stall(monkeypatch, caplog):
     from lmdeploy.pytorch.engine.model_agent import dp_utils as mod
 
+    monkeypatch.setattr(get_logger('lmdeploy'), 'propagate', True)
+    monkeypatch.setattr(mod.logger, 'propagate', True)
     monkeypatch.setattr(mod, '_FUTURE_CALLBACK_CHECK_INTERVAL', 0.005)
     monkeypatch.setattr(mod, '_FUTURE_STALL_WARN_INTERVAL', 0.015)
 
@@ -541,7 +603,7 @@ def test_wait_dist_work_watchdog_recovers_work_completed_and_warns_on_stall(monk
         work._completed = True
         await asyncio.wait_for(task, timeout=0.5)
 
-    with caplog.at_level('WARNING'):
+    with caplog.at_level('WARNING', logger='lmdeploy'):
         asyncio.run(_run())
     assert work.wait_calls == 1
     assert 'still waiting on dist work' in caplog.text
@@ -551,6 +613,8 @@ def test_wait_dist_work_watchdog_recovers_work_completed_and_warns_on_stall(monk
 def test_wait_dist_work_watchdog_suppresses_benign_callback_race_warning(monkeypatch, caplog):
     from lmdeploy.pytorch.engine.model_agent import dp_utils as mod
 
+    monkeypatch.setattr(get_logger('lmdeploy'), 'propagate', True)
+    monkeypatch.setattr(mod.logger, 'propagate', True)
     monkeypatch.setattr(mod, '_FUTURE_CALLBACK_CHECK_INTERVAL', 0.005)
     monkeypatch.setattr(mod, '_FUTURE_CALLBACK_CONFIRM_INTERVAL', 0.02)
     monkeypatch.setattr(mod, '_FUTURE_STALL_WARN_INTERVAL', 5.0)
@@ -579,7 +643,7 @@ def test_wait_dist_work_watchdog_suppresses_benign_callback_race_warning(monkeyp
         captured[0]()
         await asyncio.wait_for(task, timeout=0.5)
 
-    with caplog.at_level('WARNING'):
+    with caplog.at_level('WARNING', logger='lmdeploy'):
         asyncio.run(_run_queued_race())
     assert work1.wait_calls == 1
     assert 'wait_dist_work:' not in caplog.text
@@ -602,7 +666,7 @@ def test_wait_dist_work_watchdog_suppresses_benign_callback_race_warning(monkeyp
         await asyncio.wait_for(task, timeout=0.5)
 
     caplog.clear()
-    with caplog.at_level('WARNING'):
+    with caplog.at_level('WARNING', logger='lmdeploy'):
         asyncio.run(_run_gil_handoff_race())
     assert work2.wait_calls == 1
     assert 'wait_dist_work:' not in caplog.text
