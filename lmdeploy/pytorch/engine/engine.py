@@ -4,7 +4,9 @@ import ctypes
 import gc
 import os
 import sys
+import threading
 import time
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -34,6 +36,7 @@ from .config_builder import ConfigBuilder
 from .engine_checker import EngineChecker
 from .executor import build_executor, get_distributed_executor_backend
 from .request import Request, RequestManager, RequestType, Response
+from .weight_update import WeightUpdateRejected
 
 logger = get_logger('lmdeploy')
 
@@ -273,7 +276,10 @@ class Engine(EngineBase):
         self._sleeping_tags = _SLEEPING_TAGS.copy() if self.misc_config.empty_init else set()
         if self._sleeping_tags:
             self._block_new_inputs()
-        self._weights_update_lock: asyncio.Lock | None = None
+        self._weight_rpc_lock = threading.Lock()
+        self._weight_update_state = 'ready'
+        self._weight_update_owner = None
+        self._weight_update_blocked = None
         self._multimodal_session_trim_count = max(0, _envs.multimodal_session_trim_count)
         self._multimodal_session_end_count = 0
 
@@ -567,6 +573,18 @@ class Engine(EngineBase):
                 continue
             # TODO: support 1 session n sequence
             sampling_param = req.data['sampling_param']
+            if any(
+                    getattr(seq, 'status', None) == MessageStatus.WAITING_FOR_REMOTE_KVS
+                    for seq in sess.sequences.values()):
+                self._response(req.resp, ResponseType.NOT_SUPPORTED,
+                               err_msg='The previous remote KV load is still draining. Retry after it completes.')
+                continue
+            if (getattr(sampling_param, 'logprob_start_len', -1) >= 0
+                    and getattr(sampling_param, 'num_logprobs', -1) >= 0
+                    and (sampling_param.out_ce_loss or sampling_param.out_logits)):
+                self._response(req.resp, ResponseType.NOT_SUPPORTED,
+                               err_msg='Prompt logprobs cannot be combined with CE loss or all logits.')
+                continue
             # Check the expanded prompt before allocating a sequence, including for direct Engine callers.
             if self.cache_config.requires_single_prefill and (
                     sess.sequences or sampling_param.max_new_tokens != 0
@@ -706,22 +724,211 @@ class Engine(EngineBase):
         if self._is_dflash2():
             raise ValueError('DFlash2 live weight replacement is not supported; recreate the engine.')
 
+    def _rpc_lock(self):
+        # Also support lightweight engines constructed without __init__.
+        if not hasattr(self, '_weight_rpc_lock'):
+            self.__dict__.setdefault('_weight_rpc_lock', threading.Lock())
+        return self._weight_rpc_lock
+
+    @contextmanager
+    def _sync_weight_operation(self):
+        lock = self._rpc_lock()
+        if not lock.acquire(blocking=False):
+            raise RuntimeError('Another weight update or sleep/wakeup operation is running.')
+        try:
+            yield
+        finally:
+            lock.release()
+
+    @asynccontextmanager
+    async def _async_weight_operation(self):
+        lock = self._rpc_lock()
+        # A sync update may be waiting for the scheduler event loop itself.
+        while not lock.acquire(blocking=False):
+            await asyncio.sleep(0.005)
+        try:
+            yield
+        finally:
+            lock.release()
+
+    def _on_scheduler_thread(self, fn, *args):
+        """Serialize admission with RequestManager.process_request even for
+        management threads."""
+        task = getattr(self, '_loop_main', None)
+        if task is None or task.done():
+            return fn(*args)
+        loop = task.get_loop()
+        try:
+            current = asyncio.get_running_loop()
+        except RuntimeError:
+            current = None
+        if loop is current:
+            return fn(*args)
+
+        async def invoke():
+            return fn(*args)
+
+        return asyncio.run_coroutine_threadsafe(invoke(), loop).result()
+
+    def _set_update_state(self, state, owner=None):
+        self._weight_update_state = state
+        self._weight_update_owner = owner
+        if state == 'ready':
+            blocked = getattr(self, '_weight_update_blocked', None)
+            if blocked and not getattr(self, '_sleeping_tags', None):
+                self.req_manager.unblock_request_types(blocked)
+            self._weight_update_blocked = None
+
+    def _begin_cache_weight_update(self, owner, request):
+        previous = (getattr(self, '_weight_update_state', 'ready'), getattr(self, '_weight_update_owner', None))
+        manager = getattr(self, 'req_manager', None)
+        if manager is not None and getattr(self, '_weight_update_blocked', None) is None:
+            self._weight_update_blocked = {t for t in _INPUT_REQUEST_TYPES if not manager.is_request_blocked(t)}
+            manager.block_request_types(self._weight_update_blocked)
+        try:
+            from .executor.base import ExecutorBase
+            self._check_dflash2_weight_update()
+            if (
+                owner == ('params', None)
+                and getattr(type(self.executor), 'update_params', None) is ExecutorBase.update_params
+            ):
+                raise NotImplementedError('update_params is not supported by this executor.')
+            if previous[0] == 'updating' and owner != previous[1]:
+                raise RuntimeError('Another source owns the unfinished weight update.')
+            if previous[0] == 'dirty' and (
+                getattr(request, 'names', None) == []
+                or getattr(request, 'serialized_named_tensors', None) in ([], '')
+            ):
+                raise RuntimeError('A failed update requires a full reload before a final marker.')
+            if (getattr(getattr(self, 'dist_config', None), 'dp', 1) > 1
+                    and 'kv_cache' not in getattr(self, '_sleeping_tags', set())):
+                raise RuntimeError('DP > 1 weight updates require sleep(1) across all ranks before updating weights.')
+            scheduler = getattr(self, 'scheduler', None)
+            if scheduler is not None:
+                if scheduler.has_kv_connector():
+                    transfer = scheduler.cache_config.kv_transfer_config
+                    extra = getattr(transfer, 'kv_connector_extra_config', None) or {}
+                    if not extra.get('rl_weight_versioning', False):
+                        raise RuntimeError('Mooncake Store weight updates require rl_weight_versioning=True.')
+                    if 'kv_cache' not in self._sleeping_tags:
+                        raise RuntimeError('RL Mooncake Store weight updates require sleep before updating weights.')
+                hot = getattr(scheduler, 'hot_swa', None)
+                loop = getattr(self, '_engine_loop', None)
+                if (scheduler.sessions or scheduler.has_unfinished()
+                        or getattr(loop, 'forward_started_at', None) is not None
+                        or (hot and (hot.retained or any(e.pin_count for e in hot.index.entries.values())))):
+                    raise RuntimeError('Live weight updates require drained requests and no active sessions.')
+                if previous[0] != 'updating' and 'kv_cache' not in self._sleeping_tags:
+                    scheduler.reset_cache_after_worker_drain()
+        except BaseException:
+            self._set_update_state(*previous)
+            raise
+        if previous[0] != 'updating':
+            self._pre_round_update_state = previous
+        self._set_update_state('updating', owner)
+        return previous
+
+    def _finish_weight_rpc(self, previous, result, finished, cancelled=False):
+        if isinstance(result, WeightUpdateRejected):
+            restore = getattr(self, '_pre_round_update_state', previous) if previous[0] == 'updating' else previous
+            self._set_update_state(*restore)
+        elif cancelled or (isinstance(result, tuple) and result and not result[0]):
+            self._set_update_state('dirty')
+        elif finished:
+            self._set_update_state('ready')
+
     def update_params(self, request: Any):
-        """Update params."""
-        self._check_dflash2_weight_update()
-        self.executor.update_params(request)
+        """Update one local bucket.
 
-    def _get_weights_update_lock(self):
-        """Get the disaggregated weights-update lock."""
-        if self._weights_update_lock is None:
-            self._weights_update_lock = asyncio.Lock()
-        return self._weights_update_lock
+        Admission and cache invalidation run on the scheduler loop.
+        """
+        with self._sync_weight_operation():
+            previous = self._on_scheduler_thread(self._begin_cache_weight_update, ('params', None), request)
+            try:
+                result = self.executor.update_params(request)
+            except NotImplementedError:
+                self._on_scheduler_thread(self._set_update_state, *previous)
+                raise
+            except BaseException as exc:
+                agent = getattr(self.executor, 'model_agent', None)
+                zero_write = getattr(exc, '_weight_update_zero_write', False) or (
+                    agent is not None and not getattr(agent, '_weight_update_mutated', True)
+                    and getattr(agent, '_weight_update_store_untouched', True)
+                )
+                if zero_write:
+                    restore = (getattr(self, '_pre_round_update_state', previous)
+                               if previous[0] == 'updating' else previous)
+                    self._on_scheduler_thread(self._set_update_state, *restore)
+                else:
+                    self._on_scheduler_thread(self._set_update_state, 'dirty')
+                raise
+            self._on_scheduler_thread(self._finish_weight_rpc, previous, result, getattr(request, 'finished', True))
+            if isinstance(result, tuple) and not result[0]:
+                raise RuntimeError(result[1])
 
-    async def _run_weights_update(self, func, *args):
-        """Run one serialized disaggregated weights-update operation."""
-        self._check_dflash2_weight_update()
-        async with self._get_weights_update_lock():
-            return await asyncio.to_thread(func, *args)
+    def _release_destroyed_weight_group(self, group_name, result=None, failed=False):
+        """Release interrupted distributed ownership when its group is torn
+        down."""
+        if (getattr(self, '_weight_update_state', 'ready') == 'updating'
+                and getattr(self, '_weight_update_owner', None) == ('distributed', group_name)):
+            if not failed and isinstance(result, WeightUpdateRejected) and result[0]:
+                restore = getattr(self, '_pre_round_update_state', ('ready', None))
+                self._set_update_state(*restore)
+            else:
+                self._set_update_state('dirty')
+
+    async def _run_weights_update(self, func, request, *, source=None, reject_reason=None, release_group=None):
+        """External senders may already be blocked in a collective or IPC
+        exchange."""
+        try:
+            self._check_dflash2_weight_update()
+        except ValueError as exc:
+            if source == 'ipc' and getattr(request, 'zmq_handles', None):
+                reject_reason = str(exc)
+            elif source == 'distributed' and getattr(request, 'names', None):
+                reject_reason = str(exc)
+            else:
+                raise
+        async with self._async_weight_operation():
+            previous = None
+            if source is None:
+                args = (request,)
+            else:
+                if reject_reason is None:
+                    owner = (source, getattr(request, 'group_name', None))
+                    try:
+                        previous = self._on_scheduler_thread(self._begin_cache_weight_update, owner, request)
+                    except Exception as exc:
+                        # Even an unexpected admission error must reach the sender.
+                        reject_reason = str(exc)
+                args = (request, reject_reason)
+            task = asyncio.create_task(asyncio.to_thread(func, *args))
+            cancelled = False
+            try:
+                # Keep the lock until the worker thread has really stopped.
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                result = task.result()
+            except BaseException:
+                if previous is not None:
+                    self._on_scheduler_thread(self._set_update_state, 'dirty')
+                elif release_group is not None:
+                    self._on_scheduler_thread(self._release_destroyed_weight_group, release_group, None, True)
+                raise
+            if previous is not None:
+                self._on_scheduler_thread(
+                    self._finish_weight_rpc, previous, result, getattr(request, 'finished', True), cancelled)
+            elif release_group is not None:
+                self._on_scheduler_thread(
+                    self._release_destroyed_weight_group, release_group, result, cancelled)
+            if cancelled:
+                raise asyncio.CancelledError
+            if reject_reason is not None:
+                return False, reject_reason
+            return result
 
     async def get_checkpoint_engine_status(self):
         """Get checkpoint-engine readiness from all local model workers."""
@@ -735,7 +942,7 @@ class Engine(EngineBase):
     async def update_weights_from_ipc(self, request: Any, reject_reason: str | None = None):
         """Receive weights through checkpoint-engine CUDA IPC."""
         return await self._run_weights_update(self.executor.update_weights_from_ipc,
-                                              request, reject_reason)
+                                              request, source='ipc', reject_reason=reject_reason)
 
     def complete_weights_update(self):
         """Record successful initialization/update without waking KV cache."""
@@ -747,11 +954,16 @@ class Engine(EngineBase):
 
     async def update_weights_from_distributed(self, request: Any):
         """Receive weights through the disaggregated process group."""
-        return await self._run_weights_update(self.executor.update_weights_from_distributed, request)
+        return await self._run_weights_update(self.executor.update_weights_from_distributed, request,
+                                              source='distributed')
 
     async def destroy_weights_update_group(self, request: Any):
         """Tear down a previously initialized weights-update process group."""
-        return await self._run_weights_update(self.executor.destroy_weights_update_group, request)
+        return await self._run_weights_update(
+            self.executor.destroy_weights_update_group,
+            request,
+            release_group=getattr(request, 'group_name', None),
+        )
 
     def _block_new_inputs(self):
         """Block new inference work from engine instances."""
@@ -795,6 +1007,10 @@ class Engine(EngineBase):
 
     async def sleep(self, level: int = 1, weight_version: str | None = None):
         """Sleep."""
+        async with self._async_weight_operation():
+            await self._sleep(level, weight_version)
+
+    async def _sleep(self, level, weight_version):
         if error := await self.get_sleep_error(level):
             raise ValueError(error)
         logger.info('PyTorch engine sleep requested: level=%s.', level)
@@ -821,7 +1037,8 @@ class Engine(EngineBase):
             # engine permanently paused; existing PD holds remain authoritative.
             self._sleeping_tags = previous_tags
             self.req_manager.unblock_request_types(newly_blocked)
-            if self._engine_loop is not None and not previous_tags:
+            if (self._engine_loop is not None and not previous_tags
+                    and getattr(self, '_weight_update_state', 'ready') == 'ready'):
                 self._engine_loop.resume_from_sleep()
             raise
         if weight_version is None:
@@ -834,12 +1051,42 @@ class Engine(EngineBase):
             self._engine_loop.reset_runtime_state()
         logger.info('PyTorch engine entered sleep: level=%s, sleeping_tags=%s.', level, sorted(self._sleeping_tags))
 
+    def _refresh_hot_swa_capacity(self):
+        """Ray recomputes the worker RAM budget while rebuilding the KV
+        arena."""
+        hot = getattr(self.scheduler, 'hot_swa', None)
+        if hot is None:
+            return
+        config = self.executor.cache_config
+        slots = config.hot_swa_pool_slots if config.hot_swa_enabled else 0
+        if hot.index.capacity != slots:
+            hot.resize_after_drain(slots)
+        self.cache_config.hot_swa_pool_slots = self.scheduler.cache_config.hot_swa_pool_slots = slots
+        if getattr(self, '_engine_loop', None) is not None:
+            self._engine_loop.inputs_maker.config.hot_swa_enabled = bool(slots)
+
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
+        with self._sync_weight_operation():
+            if (getattr(self, '_weight_update_state', 'ready') != 'ready'
+                    and (tags is None or not self._sleeping_tags.difference(tags))):
+                raise RuntimeError('Cannot resume inference with an unfinished or dirty weight update.')
+            self._wakeup(tags)
+
+    def _wakeup(self, tags):
         wakeup_tags = tags
         logger.info('PyTorch engine wakeup requested: tags=%s, sleeping_tags=%s.',
                     wakeup_tags, sorted(self._sleeping_tags))
-        self.executor.wakeup(wakeup_tags)
+        try:
+            self.executor.wakeup(wakeup_tags)
+        except BaseException:
+            agent = getattr(self.executor, 'model_agent', None)
+            if (agent is not None and callable(getattr(agent, 'has_dirty_weight_update', None))
+                    and agent.has_dirty_weight_update()):
+                self._set_update_state('dirty')
+            raise
+        if wakeup_tags is None or 'kv_cache' in wakeup_tags:
+            self._refresh_hot_swa_capacity()
         if wakeup_tags is None:
             self._sleeping_tags.clear()
         else:
@@ -883,7 +1130,9 @@ class Engine(EngineBase):
             original_error = sys.exc_info()[1]
             try:
                 try:
-                    needs_drain = self.scheduler.pd_coordinator.has_pending() or self.cache_config.use_mooncake_store
+                    hot = getattr(self.scheduler, 'hot_swa', None)
+                    needs_drain = (self.scheduler.pd_coordinator.has_pending() or self.cache_config.use_mooncake_store
+                                   or bool(hot and (hot.index.capacity or hot.pending or hot.retained)))
                     try:
                         if needs_drain:
                             self._block_new_inputs()

@@ -20,6 +20,7 @@ import sys
 key_packages = (
     "lmdeploy", "lmdeploy-router", "torch", "torchvision", "triton", "transformers",
     "cuda-bindings", "cuda-python", "cuda-tile", "nccl4py", "tilelang",
+    "deepseek-recipe", "humming-kernels",
     "flashinfer-python", "flashinfer-cubin", "flashinfer-jit-cache", "flash-attn-3",
     "flash-linear-attention", "flash-kda", "lmdeploy-flashkda", "deep-ep", "deep-gemm",
     "deep-gemm-mega", "mooncake-transfer-engine", "mooncake-transfer-engine-cuda13",

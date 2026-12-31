@@ -229,6 +229,10 @@ class SequenceMeta:
     # Zero uses checkpoint-cut scheduling; positive enables direct internal
     # exports at this relative chunk stride (final boundaries always work).
     compact_prefill_checkpoint_stride: int = 0
+    # Non-compact model-supported internal prefill checkpoint export stride (0 keeps legacy cuts).
+    internal_prefill_checkpoint_stride: int = 0
+    # Max unaligned tail length allowed past an internal prefill checkpoint boundary before cutting.
+    internal_prefill_checkpoint_max_tail: int = 128
     store_checkpoint_interval: int = 0
     prefix_cache_checkpoint_block_size: int = 0
     prefix_cache_token_lookahead: int = 0
@@ -581,7 +585,7 @@ class HistoryLogits(_HistoryDataBase):
             return None
 
         logits_np = self.get_real()
-        return torch.frombuffer(logits_np, dtype=self._torch_dtype).view(logits_np.shape)
+        return torch.from_numpy(np.ascontiguousarray(logits_np)).view(self._torch_dtype)
 
     def clone(self):
         """clone."""
@@ -1016,6 +1020,9 @@ class SchedulerSequence:
 
     def get_prefix_cache_max_candidate_step(self):
         """Get the exclusive raw prefix-reuse limit before safety rewinds."""
+        if self.return_ce_loss or self.return_logits:
+            # Neither owner blocks nor an exact checkpoint contain prompt scores.
+            return 0
         max_step = self.num_valid_ids - 1
         logprob_start = self.logprob_start_pos
         if logprob_start >= 0:

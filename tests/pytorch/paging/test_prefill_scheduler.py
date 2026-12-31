@@ -1122,7 +1122,7 @@ def test_generation_and_input_scoring_use_separate_prefill_batches(busy_budget):
 
     # Use a fixed CPU model output; keep the worker's scoring/sampling dispatch
     # and the engine's response and sequence updates.
-    async def forward(inputs, cache_inputs=None):
+    async def forward(inputs, cache_inputs=None, **_kwargs):
         logits = torch.zeros(1, inputs.input_ids.numel(), 8)
         logits[..., 7] = 1
         return {'hidden_states': logits}

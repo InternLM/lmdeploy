@@ -791,7 +791,7 @@ def test_packed_random_filter_and_bonus_rng(mixed, monkeypatch):
                             random_seeds=torch.tensor([7, 5, 3, 9]), random_offsets=torch.arange(4) * 19)
     observed = {}
 
-    def sample(processor, values):
+    def sample(processor, values, *args):
         config = processor.sampling_inputs
         observed['bonus'] = (values, config.random_seeds, config.random_offsets)
         return values.argmax(-1)

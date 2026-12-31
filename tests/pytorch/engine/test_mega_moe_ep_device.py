@@ -23,7 +23,7 @@ from tests.pytorch.distributed_test_utils import spawn_with_timeout
 def test_mega_moe_ep_device(monkeypatch, device_type, moe_backend, dp, ep, device):
     """Only the MegaMoE EP group needs the current device for its first
     barrier."""
-    config = DistConfig(dp=dp, ep=ep, dp_rank=1)
+    config = DistConfig(dp=dp, ep=ep, tp=ep // dp, dp_rank=1)
     rank = config.dp_rank * config.attn_tp
     worker = SimpleNamespace(world_size=config.world_size, device_type=device_type, dist_config=config,
                              backend_config=BackendConfig(moe_backend=moe_backend))
@@ -79,3 +79,34 @@ def _check_permuted_ep(rank, master_port):
 @pytest.mark.skipif(not dist.is_nccl_available() or torch.cuda.device_count() < 4, reason='requires four CUDA GPUs')
 def test_mega_moe_permuted_ep_group():
     spawn_with_timeout(_check_permuted_ep, args=(find_available_port(),), nprocs=4, timeout=120)
+
+
+def test_v41_auto_mega_moe_binds_ep_device(monkeypatch):
+    """V4.1 auto MegaMoE binds ep_gpu_group even with moe_backend='default'."""
+    from lmdeploy.pytorch.backends.cuda.comm import policy
+
+    monkeypatch.setattr(policy, '_is_sm90_mega_moe_available', lambda: True)
+    config = DistConfig(dp=4, ep=8, tp=2, dp_rank=1)
+    worker = SimpleNamespace(
+        world_size=config.world_size,
+        device_type='cuda',
+        dist_config=config,
+        backend_config=BackendConfig(moe_backend='default'),
+        model_config=SimpleNamespace(model_type='deepseek_v41'),
+    )
+    backend = Mock()
+    backend.ccl_backend.return_value = 'nccl'
+    monkeypatch.setattr(base_worker, 'get_backend', lambda _: backend)
+    monkeypatch.setattr(base_worker, 'init_process_group', Mock())
+    monkeypatch.setattr(dist, 'is_initialized', lambda: True)
+    monkeypatch.setattr(
+        dist, 'all_gather_object',
+        lambda out, obj, **_: out.__setitem__(slice(None), [obj] * len(out)),
+    )
+    new_group = Mock(side_effect=lambda **kwargs: kwargs)
+    monkeypatch.setattr(dist, 'new_group', new_group)
+    monkeypatch.setattr(torch.cuda, 'current_device', Mock(return_value=6))
+
+    base_worker.WorkerWrapperBase.init_process_group(worker, config.dp_rank * config.attn_tp)
+    assert worker.dist_ctx.ep_gpu_group['device_id'] == torch.device('cuda', 6)
+    assert sum('device_id' in call.kwargs for call in new_group.call_args_list) == 1

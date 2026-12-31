@@ -412,6 +412,10 @@ class CUDAGraphRunner(GraphRunner):
         is_decoding = inputs.global_is_decoding()
         dp_meta = inputs.dp_meta
         if is_decoding and dp_meta is not None:
+            model = self.get_model() if hasattr(self, 'model') else None
+            can_graph = getattr(model, 'can_use_decode_cuda_graph', None)
+            if callable(can_graph) and not can_graph(inputs):
+                return inputs
             meta = self.get_meta()
             padding_batch_size = meta.padding_batch_size
             batch_size = inputs.seq_length.size(0)

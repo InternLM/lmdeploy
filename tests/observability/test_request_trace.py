@@ -672,7 +672,7 @@ class AdditionalIntegrationTests(RecordTestCase):
         path = SOURCE / 'lmdeploy/pytorch/paging/kv_load_coordinator.py'
         tree = ast.parse(path.read_text())
         coordinator = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'KVLoadCoordinator')
-        methods = ('__init__', '_allocate_and_start_load', 'start_load', 'apply_load_results')
+        methods = ('__init__', '_bounded_swa_config', '_allocate_and_start_load', 'start_load', 'apply_load_results')
         coordinator.body = [n for n in coordinator.body if getattr(n, 'name', '') in methods]
         helper_names = ('_LoadPhase', '_DeferredLoadCleanup', '_LoadRecord')
         helpers = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name in helper_names]
@@ -845,7 +845,8 @@ class ReviewedScopeTests(RecordTestCase):
         for remote_tokens, prefetched in ((0, False), (8, False), (0, True), (8, True), (6, True)):
             c = names['MooncakeStoreScheduler']()
             c._cache_config = NS(block_size=4, prefix_cache_token_lookahead=0,
-                                 state_lookup_alignment=4, max_batches=8, store_checkpoint_interval=0)
+                                 state_lookup_alignment=4, lookup_alignment=4, bounded_swa=False,
+                                 max_batches=8, store_checkpoint_interval=0)
             c._is_hybrid = remote_tokens == 6
             c._compact_capacity = None
             c._compact_loads = {}

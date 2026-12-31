@@ -327,6 +327,27 @@ def test_shifted_prefill_keeps_multimodal_embeddings_in_their_chunk(spans, budge
         chunker.multimodals = seq._input_multimodals
 
 
+def test_block_only_store_omits_runtime_state_ids():
+    seq = _DummySeq(0, 16, {}, {})
+    maker = _make_policy_maker(seq)
+    maker.config.is_ssm = True
+    maker.long_context_chunker.clear()
+    maker.scheduler = _FakeScheduler([seq])
+    maker.scheduler.cache_config = SimpleNamespace(has_store_checkpoints=False)
+    maker.scheduler.kv_connector = object()
+    inputs = _fake_model_inputs()
+    inputs.state_offsets = torch.tensor([1])
+    inputs.seq_length = torch.tensor([16])
+    maker.create_model_inputs = lambda seqs, is_prefill: inputs
+    maker.create_model_inputs_delta_valid_only = lambda: (None, [], [])
+    maker._prepare_prefill_cache_inputs = lambda seqs: None
+    maker.scheduler.build_connector_meta = Mock(return_value=None)
+    maker._make_forward_inputs(prefill=True)
+    kwargs = maker.scheduler.build_connector_meta.call_args.kwargs
+    assert kwargs['connector_token_lens'] == (16,)
+    assert kwargs['connector_state_ids'] == ()
+
+
 @pytest.mark.parametrize('local_copy', [None, ((1,), (3,))])
 def test_store_state_copy_is_attached_to_actual_prefill_without_apc(local_copy):
     seq = _DummySeq(0, 16, {}, {})
@@ -334,6 +355,7 @@ def test_store_state_copy_is_attached_to_actual_prefill_without_apc(local_copy):
     maker.config.is_ssm = True
     maker.long_context_chunker.clear()
     maker.scheduler = _FakeScheduler([seq])
+    maker.scheduler.cache_config = SimpleNamespace(has_store_checkpoints=True)
     maker.scheduler.kv_connector = object()
     inputs = _fake_model_inputs()
     inputs.history_lengths = torch.tensor([0])
@@ -2257,3 +2279,212 @@ def test_dp_feedback_across_prefetched_poll_and_idle_peer(peer_did_work):
     asyncio.run(loop._main_loop_try_send_next_inputs())
     assert maker._next_dp_round is None
     assert loop._prefill_stall is None
+
+
+def test_do_prefill_default_ssm_prefix_cache_prevents_decode_starvation():
+    def _make_maker(*, is_ssm: bool, enable_pc: bool, num_running: int, num_ready: int = 0,
+                    num_waiting: int = 1, max_batches: int = 64, prefill_interval: int = 16,
+                    waiting_tokens: int = 65536, spec_decoding: bool = False,
+                    internal_stride: int = 64):
+        maker = InputsMakerAsync.__new__(InputsMakerAsync)
+        maker.compact_state_manager = None
+        maker.spec_decoding = spec_decoding
+        maker.config = SimpleNamespace(
+            role=EngineRole.Hybrid,
+            max_prefill_token_num=8192,
+            max_batches=max_batches,
+            prefill_interval=prefill_interval,
+            is_ssm=is_ssm,
+            enable_prefix_caching=enable_pc,
+            internal_prefill_checkpoint_stride=internal_stride,
+            interleaved_prefill_tokens=0,
+        )
+        maker.scheduler = _FakeScheduler(
+            [],
+            waiting=[SimpleNamespace(num_token_ids=waiting_tokens) for _ in range(num_waiting)],
+            num_ready=num_ready,
+            num_running=num_running,
+        )
+        maker.long_context_chunker = LongContextChunker(max_prefill_token_num=8192)
+        maker._decode_count = 0
+        return maker
+
+    # 1. Idle server and low-batch ramp-up (num_active < min(16, max_batches * 0.5)) admit immediately.
+    assert _make_maker(is_ssm=True, enable_pc=True, num_running=0).do_prefill_default() is True
+    assert _make_maker(is_ssm=True, enable_pc=True, num_running=15, max_batches=64).do_prefill_default() is True
+    assert _make_maker(is_ssm=True, enable_pc=True, num_running=3, max_batches=8).do_prefill_default() is True
+
+    # 2. Burst waiting queue (num_waiting >= max(8, int(max_batches * 0.25))) drains immediately even at high C.
+    burst_64 = _make_maker(is_ssm=True, enable_pc=True, num_running=32, num_waiting=16, max_batches=64)
+    assert burst_64.do_prefill_default() is True
+    burst_16 = _make_maker(is_ssm=True, enable_pc=True, num_running=16, num_waiting=8, max_batches=16)
+    assert burst_16.do_prefill_default() is True
+
+    # 3. Steady-state AR (num_active >= min(16, max_batches*0.5), num_waiting < burst) waits full prefill_interval,
+    #    ignoring huge raw pre-trie waiting token_count.
+    steady_ar = _make_maker(is_ssm=True, enable_pc=True, num_running=16, num_waiting=15, max_batches=64,
+                            prefill_interval=6, spec_decoding=False)
+    for expected_count in range(1, 7):
+        assert steady_ar.do_prefill_default() is False
+        assert steady_ar._decode_count == expected_count
+    assert steady_ar.do_prefill_default() is True
+
+    # 4. Steady-state speculative decoding uses spec-aware eff_interval = max(2, prefill_interval // 4).
+    steady_spec = _make_maker(is_ssm=True, enable_pc=True, num_running=32, num_waiting=4, max_batches=64,
+                              prefill_interval=16, spec_decoding=True)
+    for expected_count in range(1, 5):
+        assert steady_spec.do_prefill_default() is False
+        assert steady_spec._decode_count == expected_count
+    assert steady_spec.do_prefill_default() is True
+
+    # Floor at 2 when prefill_interval // 4 < 2.
+    steady_spec_floor = _make_maker(is_ssm=True, enable_pc=True, num_running=32, num_waiting=4, max_batches=64,
+                                    prefill_interval=4, spec_decoding=True)
+    for expected_count in range(1, 3):
+        assert steady_spec_floor.do_prefill_default() is False
+        assert steady_spec_floor._decode_count == expected_count
+    assert steady_spec_floor.do_prefill_default() is True
+
+    # Small max_batches (8 -> threshold 4) protects decode once num_active >= 4.
+    small_batch = _make_maker(is_ssm=True, enable_pc=True, num_running=4, num_waiting=1, max_batches=8,
+                              prefill_interval=4, spec_decoding=False)
+    assert small_batch.do_prefill_default() is False
+
+    # 5. Non-V4.1 SSM (internal_prefill_checkpoint_stride=0) or prefix-caching OFF preserves legacy behavior.
+    assert _make_maker(is_ssm=True, enable_pc=True, num_running=32, internal_stride=0).do_prefill_default() is True
+    assert _make_maker(is_ssm=False, enable_pc=True, num_running=32, internal_stride=0).do_prefill_default() is True
+    assert _make_maker(is_ssm=True, enable_pc=False, num_running=32, internal_stride=64).do_prefill_default() is True
+
+    # 6. InputsMakerConfig.from_engine plumbs cache_config.internal_prefill_checkpoint_stride.
+    fake_engine = SimpleNamespace(
+        specdecode_config=None,
+        cache_config=SimpleNamespace(
+            max_batches=64,
+            max_prefill_token_num=8192,
+            role=EngineRole.Hybrid,
+            block_size=64,
+            kernel_block_size=64,
+            window_size=-1,
+            enable_prefix_caching=True,
+            prefix_cache_decode_state_interval=0,
+            states_shapes=[(1, 2)],
+            enable_decode_checkpoints=False,
+            requires_single_prefill=False,
+            internal_prefill_checkpoint_stride=64,
+        ),
+        model_config=SimpleNamespace(use_mrope=False, enable_replayssm=False),
+        dist_config=SimpleNamespace(dp=1),
+        misc_config=SimpleNamespace(enable_chunked_prefill=False),
+        engine_config=SimpleNamespace(prefill_interval=16),
+    )
+    cfg_v41 = InputsMakerConfig.from_engine(fake_engine)
+    assert cfg_v41.internal_prefill_checkpoint_stride == 64
+    delattr(fake_engine.cache_config, 'internal_prefill_checkpoint_stride')
+    cfg_other = InputsMakerConfig.from_engine(fake_engine)
+    assert cfg_other.internal_prefill_checkpoint_stride == 0
+
+
+def test_prepare_prefill_cache_inputs_emits_internal_save_plan_and_tensors():
+    seq_int = _state_seq(1)
+    seq_int._seq_meta = SequenceMeta(block_size=64, enable_prefix_caching=True, internal_prefill_checkpoint_stride=64)
+    seq_int.prefix_cache.pending_save.reserve(101, 256, SimpleNamespace())
+    seq_int.logprob_start_pos = -1
+
+    seq_none = _state_seq(2)
+    seq_none._seq_meta = SequenceMeta(block_size=64, enable_prefix_caching=True, internal_prefill_checkpoint_stride=64)
+    seq_none.logprob_start_pos = -1
+
+    seq_exact = _state_seq(3)
+    seq_exact._seq_meta = SequenceMeta(block_size=64, enable_prefix_caching=True, internal_prefill_checkpoint_stride=64)
+    seq_exact.prefix_cache.pending_save.reserve(103, 128, SimpleNamespace())
+    seq_exact.logprob_start_pos = -1
+
+    class _FakeStateCkpts:
+        def prepare_restore_batch(self, msgs):
+            return CheckpointCopyPlan()
+
+        def reserve_prefill_save_batch(self, msgs, steps=None):
+            return CheckpointCopyPlan(state_pairs=((1, 101), (3, 103)))
+
+    maker = InputsMakerAsync.__new__(InputsMakerAsync)
+    maker.compact_state_manager = None
+    maker.spec_decoding = False
+    maker.config = SimpleNamespace(is_ssm=True, enable_prefix_caching=True)
+    maker.state_checkpoints = _FakeStateCkpts()
+    maker.scheduler = SimpleNamespace(cache_config=SimpleNamespace(num_store_state_caches=0))
+
+    mi = SimpleNamespace(
+        seq_length=torch.tensor([300, 40, 128], dtype=torch.long),
+        history_lengths=torch.tensor([0, 0, 0], dtype=torch.long),
+        state_save_dst_slots=None,
+        state_save_offsets=None,
+    )
+    ci = maker._prepare_prefill_cache_inputs([seq_int, seq_none, seq_exact], save_steps=(256, 0, 128), model_inputs=mi)
+    assert ci is not None
+    assert ci.state_save_plan == ((1, 3), (101, 103))
+    assert ci.state_save_end_offsets == (44, 0)
+    assert mi.state_save_dst_slots.tolist() == [101, -1, -1]
+    assert mi.state_save_offsets.tolist() == [256, 0, 0]
+
+    # Exact-end-only batches leave internal save tensors and state_save_end_offsets as None.
+    mi_exact = SimpleNamespace(
+        seq_length=torch.tensor([128], dtype=torch.long),
+        history_lengths=torch.tensor([0], dtype=torch.long),
+        state_save_dst_slots=None,
+        state_save_offsets=None,
+    )
+    maker.state_checkpoints.reserve_prefill_save_batch = lambda msgs, steps=None: CheckpointCopyPlan(
+        state_pairs=((3, 103),)
+    )
+    ci_exact = maker._prepare_prefill_cache_inputs([seq_exact], save_steps=(128,), model_inputs=mi_exact)
+    assert ci_exact.state_save_plan == ((3,), (103,))
+    assert ci_exact.state_save_end_offsets is None
+    assert mi_exact.state_save_dst_slots is None and mi_exact.state_save_offsets is None
+
+    # Opus P2-2: mismatch between pending internal saves and state_save_plan length must raise loudly.
+    maker.state_checkpoints.reserve_prefill_save_batch = lambda msgs, steps=None: CheckpointCopyPlan(
+        state_pairs=((1, 101),)
+    )
+    mi_mismatch = SimpleNamespace(
+        seq_length=torch.tensor([300, 40, 128], dtype=torch.long),
+        history_lengths=torch.tensor([0, 0, 0], dtype=torch.long),
+        state_save_dst_slots=None,
+        state_save_offsets=None,
+    )
+    with pytest.raises(ValueError, match='plan length mismatch'):
+        maker._prepare_prefill_cache_inputs([seq_int, seq_none, seq_exact], save_steps=(256, 0, 128),
+                                            model_inputs=mi_mismatch)
+
+
+def test_internal_prefill_checkpoint_max_tail_configures_long_context_cut():
+    """Neon P2-3: SequenceMeta.internal_prefill_checkpoint_max_tail replaces hardcoded 128."""
+
+    def _mk_seq(num_tokens: int, *, alignment: int, stride: int, max_tail: int | None = None):
+        seq = _DummySeq(0, num_tokens, {}, {})
+        seq.input_end_pos = num_tokens
+        seq.is_prefix_cache_boundary_safe = lambda _step: True
+        seq._seq_meta.enable_prefix_caching = True
+        seq._seq_meta.prefill_save_alignment = alignment
+        seq._seq_meta.internal_prefill_checkpoint_stride = stride
+        if max_tail is not None:
+            seq._seq_meta.internal_prefill_checkpoint_max_tail = max_tail
+        return seq
+
+    # Prompt length 320 with alignment=64 -> save boundary step=256, tail=64.
+    seq_default = _mk_seq(320, alignment=64, stride=64)
+    assert seq_default._seq_meta.internal_prefill_checkpoint_max_tail == 128
+    assert get_long_context_chunk_limit(seq_default, 1024) == 1024
+    plan_default = plan_long_context_chunk(seq_default, get_long_context_chunk_limit(seq_default, 1024))
+    assert plan_default.chunk_end == 320 and plan_default.checkpoint_step == 256
+
+    # Tightening max_tail to 64 forces a legacy cut at step=256 because tail (64) is not < 64.
+    seq_tight = _mk_seq(320, alignment=64, stride=64, max_tail=64)
+    assert get_long_context_chunk_limit(seq_tight, 1024) == 256
+    plan_tight = plan_long_context_chunk(seq_tight, get_long_context_chunk_limit(seq_tight, 1024))
+    assert plan_tight.chunk_end == 256 and plan_tight.checkpoint_step == 256
+
+    # Expanding max_tail to 256 permits a 192-token tail past step=256 (end=448, alignment=256).
+    seq_wide = _mk_seq(448, alignment=256, stride=64, max_tail=256)
+    assert get_long_context_chunk_limit(seq_wide, 1024) == 1024
+    plan_wide = plan_long_context_chunk(seq_wide, get_long_context_chunk_limit(seq_wide, 1024))
+    assert plan_wide.chunk_end == 448 and plan_wide.checkpoint_step == 256

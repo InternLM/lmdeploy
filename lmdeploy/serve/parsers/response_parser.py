@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from mmengine import Registry
 
-from lmdeploy.serve.openai.protocol import DeltaMessage, ToolChoice
+from lmdeploy.serve.openai.protocol import AllowedToolChoice, DeltaMessage, Tool, ToolChoice
 from lmdeploy.utils import get_logger
 
 from .token_id_buffer import ControlSpan, LocatedText, ParseBuffer
@@ -28,6 +28,47 @@ if TYPE_CHECKING:
 logger = get_logger('lmdeploy')
 
 ResponseParserManager = Registry('response_parser', locations=['lmdeploy.serve.parsers.response_parser'])
+
+
+def is_mandatory_tool_choice(tool_choice: Any) -> bool:
+    """Return whether ``tool_choice`` requires emitting at least one tool
+    call."""
+    return (
+        tool_choice == 'required'
+        or isinstance(tool_choice, ToolChoice)
+        or (isinstance(tool_choice, AllowedToolChoice) and tool_choice.allowed_tools.mode == 'required')
+    )
+
+
+def _resolve_required_tools(request: ChatCompletionRequest) -> list[Tool]:
+    """Resolve the effective list of Tool definitions for required guided
+    decoding."""
+    if not isinstance(request.tool_choice, AllowedToolChoice):
+        return request.tools or []
+
+    allowed_entries = request.tool_choice.allowed_tools.tools
+    allowed_names: set[str] = set()
+    for entry in allowed_entries:
+        func = entry.get('function') if isinstance(entry, dict) else None
+        name = func.get('name') if isinstance(func, dict) else None
+        if isinstance(name, str) and name:
+            allowed_names.add(name)
+
+    if request.tools:
+        selected = [tool for tool in request.tools if tool.function.name in allowed_names]
+    else:
+        selected = []
+        for entry in allowed_entries:
+            func = entry.get('function') if isinstance(entry, dict) else None
+            name = func.get('name') if isinstance(func, dict) else None
+            if isinstance(name, str) and name:
+                selected.append(Tool.model_validate(entry))
+
+    if not selected:
+        raise ValueError(
+            '`tool_choice` with `allowed_tools.mode="required"` requires at least one allowed tool.'
+        )
+    return selected
 
 
 def validate_parser_names(
@@ -368,7 +409,7 @@ class BaseResponseParser(ResponseParser):
             else:
                 logger.warning(
                     '`enable_thinking` in `chat_template_kwargs` will override the value in request.')
-        if request.reasoning_effort in ('high', 'max'):
+        if request.reasoning_effort is not None:
             chat_template_kwargs.setdefault('reasoning_effort', request.reasoning_effort)
         return chat_template_kwargs
 
@@ -379,7 +420,7 @@ class BaseResponseParser(ResponseParser):
         cls = type(self)
         profile = cls._token_profile if cls._token_profile_key == (cls.tokenizer, rcls, tcls) else None
         named_tool_choice = isinstance(request.tool_choice, ToolChoice)
-        mandatory_tool_choice = request.tool_choice == 'required' or named_tool_choice
+        mandatory_tool_choice = is_mandatory_tool_choice(request.tool_choice)
         response_format = request.response_format
         format_type = (response_format.get('type') if isinstance(response_format, dict)
                        else getattr(response_format, 'type', None))
@@ -392,12 +433,19 @@ class BaseResponseParser(ResponseParser):
             template_kwargs['enable_thinking'] = False
             if 'thinking' in template_kwargs:
                 template_kwargs['thinking'] = False
+            if 'thinking_mode' in template_kwargs:
+                template_kwargs['thinking_mode'] = 'chat'
             request = request.model_copy(update={'chat_template_kwargs': template_kwargs})
         self._kwargs = type(self).chat_template_kwargs_from_request(request)
         self.enable_thinking: bool | None = self._kwargs.get(
             'enable_thinking', self._kwargs.get('thinking', None))
         if self._kwargs.get('thinking') is True:
             self.enable_thinking = True
+        thinking_mode = self._kwargs.get('thinking_mode')
+        if thinking_mode == 'thinking':
+            self.enable_thinking = True
+        elif thinking_mode == 'chat':
+            self.enable_thinking = False
         self.reasoning_parser: ReasoningParser | None = rcls(**self._kwargs) if rcls else None
         self.tool_parser: ToolParser | None = tcls() if tcls else None
         self.reasoning_enabled = bool(
@@ -421,6 +469,10 @@ class BaseResponseParser(ResponseParser):
                 raise ValueError('`tool_choice="required"` requires a configured tool-call parser.')
             if named_tool_choice:
                 raise ValueError('A named tool_choice requires a configured tool-call parser.')
+            if mandatory_tool_choice:
+                raise ValueError(
+                    '`tool_choice` with `allowed_tools.mode="required"` requires a configured tool-call parser.'
+                )
             from .tool_parser.tool_parser import dump_tools
 
             self.request = dump_tools(request)
@@ -433,8 +485,9 @@ class BaseResponseParser(ResponseParser):
                     request.tools or [], request.tool_choice, reasoning=self.reasoning_enabled,
                     tokenizer=type(self).tokenizer)
             else:
+                required_tools = _resolve_required_tools(request)
                 required_response_format = self.tool_parser.build_required_response_format(
-                    request.tools or [], reasoning=self.reasoning_enabled)
+                    required_tools, reasoning=self.reasoning_enabled)
             if profile is not None:
                 required_response_format = self.tool_parser.constrain_token_id_boundaries(
                     required_response_format, profile.controls)
