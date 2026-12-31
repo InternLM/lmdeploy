@@ -78,7 +78,7 @@ class ResponsesRequest(BaseModel):
     previous_response_id: str | None = None
     prompt: ResponsePrompt | None = None
     prompt_cache_key: str | None = None
-    prompt_cache_retention: Literal['in-memory', '24h'] | None = None
+    prompt_cache_retention: Literal['in_memory', 'in-memory', '24h'] | None = None
     reasoning: ResponsesReasoning | None = None
     safety_identifier: str | None = Field(default=None, max_length=64)
     service_tier: Literal['auto', 'default', 'flex', 'scale', 'priority'] | None = 'auto'
@@ -138,7 +138,7 @@ class ResponsesResponse(BaseModel):
     previous_response_id: str | None = None
     prompt: ResponsePrompt | None = None
     prompt_cache_key: str | None = None
-    prompt_cache_retention: Literal['in-memory', '24h'] | None = None
+    prompt_cache_retention: Literal['in_memory', 'in-memory', '24h'] | None = None
     reasoning: ResponsesReasoning | None = None
     safety_identifier: str | None = None
     service_tier: Literal['auto', 'default', 'flex', 'scale', 'priority'] | None = 'auto'

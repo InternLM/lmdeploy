@@ -574,3 +574,9 @@ def test_responses_rejects_unusable_reasoning_items(fields, error):
 
     with pytest.raises(ValueError, match=error):
         messages_from_input(request)
+
+
+@pytest.mark.parametrize('retention', ['in_memory', 'in-memory', '24h'])
+def test_responses_accepts_prompt_cache_retention_values(retention):
+    request = ResponsesRequest(model='fake-model', input='hi', prompt_cache_retention=retention)
+    assert request.prompt_cache_retention == retention
