@@ -387,6 +387,8 @@ class StateCheckpointLifecycle:
         state_manager = self._state_manager
         if state_manager is None:
             return False
+        if state_manager.get_num_free_runtime_slots() == 0:
+            return False
         if state_manager.get_num_free_runtime() > 0:
             return True
         self.evict(1)

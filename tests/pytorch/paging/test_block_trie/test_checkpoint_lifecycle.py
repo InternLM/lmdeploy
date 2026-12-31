@@ -877,3 +877,30 @@ class TestStateCheckpointLifecycle(BlockTrieTestMixin):
 
         assert node_a.state_checkpoint is None
         assert scheduler.block_trie.num_evicted_blocks == 1
+
+    def test_make_runtime_state_available_skips_eviction_when_runtime_slots_exhausted(
+        self, ssm_cache_config, scheduler_config, seq_meta
+    ):
+        cache_config = ssm_cache_config
+        cache_config.prefix_cache_state_budget = 1
+        # 3 total: 1 reserved, 1 runtime slot, 1 checkpoint slot.
+        cache_config.num_state_caches = 3
+        scheduler = Scheduler(scheduler_config=scheduler_config, cache_config=cache_config, seq_meta=seq_meta)
+        scheduler.seq_meta.prefill_save_alignment = 0
+        block_size = scheduler.seq_meta.block_size
+
+        seq_a = scheduler.add_session(0).add_sequence([1] * (block_size + 1))
+        scheduler.block_manager.allocate(seq_a)
+        scheduler.block_trie.allocate(seq_a)
+        assert scheduler.block_trie.state_checkpoints.reserve_save(seq_a) >= 0
+        node_a = seq_a.prefix_cache.pending_save.node
+        assert scheduler.block_trie.state_checkpoints.publish_save(seq_a)
+
+        seq_b = scheduler.add_session(1).add_sequence([2] * (block_size + 1))
+        scheduler.state_manager.allocate(seq_b)
+        assert scheduler.state_manager.get_num_free_runtime_slots() == 0
+
+        assert not scheduler.block_trie.state_checkpoints.make_runtime_state_available()
+        assert not scheduler.block_trie.state_checkpoints.make_runtime_state_available()
+        assert node_a.state_checkpoint is not None
+        assert scheduler.block_trie.num_evicted_blocks == 0
