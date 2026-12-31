@@ -18,13 +18,13 @@ from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.cuda.attention.sparse_mla import build_sparse_decode_impl
 from lmdeploy.pytorch.backends.cuda.kpool import (
     CudaKPoolAttention,
+    CudaKPoolMetadata,
     kpool_decode_metadata_cuda,
     kpool_decode_update_cuda,
     kpool_dense_indices_cuda,
     kpool_expand_groups_cuda,
     kpool_gather_token_tail_cuda,
     kpool_prefill_metadata,
-    kpool_prefill_metadata_cuda,
     kpool_prefill_update_cuda,
     kpool_raw_decode_update_cuda,
     kpool_rotate_query_cuda,
@@ -35,7 +35,7 @@ from lmdeploy.pytorch.backends.cuda.kpool import (
     kpool_write_token_cache_cuda,
 )
 from lmdeploy.pytorch.backends.gated_delta_rule import GatedDeltaReplayState, build_gated_delta_replay_state
-from lmdeploy.pytorch.configurations.glm5_next import is_glm5_kda_layer
+from lmdeploy.pytorch.configurations.glm5_next import is_glm5_kda_layer, kpool_all_fit_limit
 from lmdeploy.pytorch.consts import (
     GDN_REPLAY_CURSOR_CACHE_NAME,
     GLM5_KDA_CONV_STATE,
@@ -642,12 +642,18 @@ class Glm5NextMoE(DeepseekV2MoE):
             get_piecewise_graph_execution,
         )
 
-        @eager_boundary(adapter_factory=ViewTolerantPaddedAdapter, reuse_bridge_after_next_step=True)
-        def run_eager(hidden_states, topk_weights, topk_ids):
+        @eager_boundary(
+            adapter_factory=ViewTolerantPaddedAdapter,
+            reuse_bridge_after_next_step=True,
+            replay_out_kwarg='piecewise_out',
+        )
+        def run_eager(hidden_states, topk_weights, topk_ids, **kwargs):
             execution = get_piecewise_graph_execution()
             assert execution is not None
             rows = execution.raw_tokens
-            return self._forward_experts_impl(hidden_states[:rows], topk_weights[:rows], topk_ids[:rows])
+            if rows != hidden_states.size(0):
+                hidden_states, topk_weights, topk_ids = hidden_states[:rows], topk_weights[:rows], topk_ids[:rows]
+            return self._forward_experts_impl(hidden_states, topk_weights, topk_ids, **kwargs)
 
         def piecewise_forward(hidden_states, topk_weights, topk_ids):
             if get_piecewise_graph_execution() is None:
@@ -661,7 +667,7 @@ class Glm5NextMoE(DeepseekV2MoE):
             return self._piecewise_mega_forward(hidden_states, topk_weights, topk_ids)
         return self._forward_experts_impl(hidden_states, topk_weights, topk_ids)
 
-    def _forward_experts_impl(self, hidden_states, topk_weights, topk_ids):
+    def _forward_experts_impl(self, hidden_states, topk_weights, topk_ids, **kwargs):
         runner = None
         if self.mega_moe is not None:
             runner = self.mega_moe.for_step(get_step_ctx_manager().current_context())
@@ -672,7 +678,7 @@ class Glm5NextMoE(DeepseekV2MoE):
         weights = self.mega_moe_weights
         if weights is None:
             raise RuntimeError('MegaMoE weights have not been initialized.')
-        return runner(hidden_states, topk_weights, topk_ids, weights, self.mega_moe_shared_weights)
+        return runner(hidden_states, topk_weights, topk_ids, weights, self.mega_moe_shared_weights, **kwargs)
 
     def forward(
         self,
@@ -919,6 +925,13 @@ class Glm5NextLinearAttention(nn.Module):
             conv_state, recurrent_state = None, past_key_value
         else:
             conv_state, recurrent_state = past_key_value
+        packed = getattr(kda_metadata, 'packed_state', None)
+        if packed is not None and packed.expand is not None:
+            # Only the existing indexed recurrence requires a rectangular
+            # input. Padded destinations have been disabled in its bank.
+            mixed_qkv = mixed_qkv.index_select(1, packed.expand)
+            raw_gate = raw_gate.index_select(1, packed.expand)
+            raw_beta = raw_beta.index_select(1, packed.expand)
         core_output = self.kda(
             mixed_qkv=mixed_qkv,
             raw_gate=raw_gate,
@@ -934,6 +947,8 @@ class Glm5NextLinearAttention(nn.Module):
             head_dim=self.head_dim,
             lower_bound=self.lower_bound,
         )
+        if packed is not None and packed.compact is not None:
+            core_output = core_output.index_select(1, packed.compact)
         norm_gate = norm_gate.unflatten(-1,
                                         (self.local_num_heads, self.head_dim))
         output_shape = core_output.shape
@@ -1124,9 +1139,14 @@ class Glm5NextSparseAttention(DeepseekV32Attention):
             key = self.indexer.project_key(hidden_states)[0]
             score = self.indexer.project_compress_score(hidden_states)[0]
             cache = self.indexer.get_block_cache()
+            packed = getattr(attn_metadata, 'packed_state', None)
+            if packed is not None:
+                key, score, q, kv, starts, blocks = packed.kpool_inputs(key, score)
+            else:
+                q, kv = attn_metadata.q_seqlens, attn_metadata.kv_seqlens
+                starts, blocks = attn_metadata.cu_seqlens_q, attn_metadata.block_offsets
             kpool_raw_decode_update_cuda(
-                key, score, *tail_state, state_ids, attn_metadata.q_seqlens, attn_metadata.kv_seqlens,
-                attn_metadata.cu_seqlens_q, cache, attn_metadata.block_offsets,
+                key, score, *tail_state, state_ids, q, kv, starts, cache, blocks,
                 self.indexer.index_kpool_compress_ape, self.index_kpool, self.indexer.scale_fmt is not None)
             return cache
         from lmdeploy.pytorch.kernels.cuda.kpool import read_raw_tail, write_raw_ring
@@ -1685,6 +1705,8 @@ class Glm5NextDecoderLayer(nn.Module):
 class Glm5NextModel(nn.Module):
     """GLM-5.3 hybrid backbone shared by text and multimodal generation."""
 
+    kpool_meta_builder: CudaKPoolMetadata | None = None
+
     def __init__(self,
                  config: Any,
                  dtype: torch.dtype | None = None,
@@ -1710,6 +1732,10 @@ class Glm5NextModel(nn.Module):
             Glm5NextDecoderLayer(config, layer_idx, dtype=dtype, device=device, mega_moe=self.mega_moe)
             for layer_idx in range(config.num_hidden_layers)
         ])
+        first_full_layer = next((layer for layer in self.layers if not layer.is_linear_attention), None)
+        if first_full_layer is not None:
+            self.kpool_meta_builder = CudaKPoolMetadata(config.index_kpool, config.index_topk,
+                                                        first_full_layer.self_attn.indexer.get_block_cache)
         self.norm = RMSNorm(config.hidden_size,
                             config.rms_norm_eps,
                             quant_config=None,
@@ -1733,41 +1759,33 @@ class Glm5NextModel(nn.Module):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
+        kpool_metadata = None
+        if inputs_embeds.device.type == 'cuda' and self.kpool_meta_builder is not None:
+            kpool_metadata = self.kpool_meta_builder.forward(attn_metadata, inputs_embeds.size(1), kpool_all_fit)
         hidden_states = inputs_embeds.unsqueeze(2).repeat(
             1, 1, self.config.hc_mult, 1)
         kda_metadata = self.gated_delta_meta_builder(hidden_states.size(1),
                                       self.config.linear_conv_kernel_dim,
                                       state_ids, attn_metadata)
+        if getattr(kda_metadata, 'packed_state', None) is not None:
+            attn_metadata.packed_state = kda_metadata.packed_state
         if len(past_key_values) != len(self.layers):
             raise RuntimeError(
                 f'GLM-5.3 expects {len(self.layers)} layer caches, got {len(past_key_values)}.'
             )
-        kpool_metadata = None
         if hidden_states.device.type == 'npu':
             from lmdeploy.pytorch.backends.ascend.kpool import build_pool_key_metadata
 
             kpool_metadata = build_pool_key_metadata(
                 attn_metadata, hidden_states.size(1), self.config.index_kpool, self.config.index_topk)
-        elif hidden_states.device.type == 'cuda' and (attn_metadata.is_decoding
-                                                     or attn_metadata.max_kv_seqlen > self.config.index_topk):
-            first_full_layer = next(layer for layer in self.layers if not layer.is_linear_attention)
-            page_size = first_full_layer.self_attn.indexer.get_block_cache().size(1)
-            if attn_metadata.is_decoding:
-                kpool_metadata = kpool_decode_metadata_cuda(
-                    attn_metadata, hidden_states.size(1), self.config.index_kpool,
-                    not kpool_all_fit and get_tp_world_rank('attn')[1] == 0, page_size=page_size,
-                    dense_topk=self.config.index_topk if kpool_all_fit else None)
-            else:
-                kpool_metadata = kpool_prefill_metadata_cuda(
-                    attn_metadata.q_seqlens, attn_metadata.kv_seqlens,
-                    attn_metadata.block_offsets, hidden_states.size(1),
-                    self.config.index_kpool, page_size=page_size)
         hc_state = None
         num_tokens = hidden_states.size(0) * hidden_states.size(1)
         is_cuda = hidden_states.device.type == 'cuda'
         small_cuda_batch = is_cuda and num_tokens <= 32
         fuse_mhc = (is_cuda and self.layers[0].hc_prepost.can_fuse_decode(
             hidden_states, self.norm.weight, attn_metadata.is_decoding))
+        if is_cuda and not small_cuda_batch and not attn_metadata.is_decoding:
+            fuse_mhc = self.layers[0].hc_prepost.can_fuse_prefill(hidden_states)
         prepare_hc_fp32 = small_cuda_batch and not fuse_mhc
         aux_hidden_states = []
         for idx, (layer, past_key_value) in enumerate(zip(self.layers, past_key_values)):
@@ -2066,8 +2084,7 @@ class Glm5NextForConditionalGeneration(DeepseekV32ForCausalLM, PiecewiseCudaGrap
             if not context.dp_meta.dp_is_decoding:
                 return False
             bound = context.dp_meta.max_kv_seqlen
-        pool = self.config.index_kpool
-        return bound is not None and 0 < bound and bound // pool <= self.config.index_topk // pool
+        return bound is not None and 0 < bound <= kpool_all_fit_limit(self.config)
 
     def prepare_inputs_for_generation(
         self,

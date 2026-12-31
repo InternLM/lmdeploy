@@ -48,3 +48,34 @@ class LinearBlockedF8BuildSpec(BuildSpec[LinearBlockedF8Impl]):
     output_dtype: torch.dtype | None
     fp8_dtype: torch.dtype
     scale_fmt: str | None
+
+
+class V41GroupedWoAImpl(ABC):
+    """Optional packed block-32 projection.
+
+    The model retains the dense weights.
+    """
+
+    @abstractmethod
+    def is_available(self, device=None) -> bool:
+        raise NotImplementedError
+
+    def pack_weights(self, weight, scale):
+        return None
+
+    def alloc_counters(self, packed_weight):
+        return None
+
+    def get_max_tokens(self) -> int:
+        return 0
+
+    def forward_bmm(self, x, weight, scale, output, *, counters=None):
+        return None
+
+
+@dataclass(frozen=True)
+class V41GroupedWoABuildSpec(BuildSpec[V41GroupedWoAImpl]):
+    num_groups: int
+    in_features: int
+    out_features: int
+    output_dtype: torch.dtype | None = None

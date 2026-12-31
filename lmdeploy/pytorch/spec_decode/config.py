@@ -36,6 +36,9 @@ def build_specdecode_config(target_model,
 
     specdecode_config = None
     if speculative_config is not None:
+        if speculative_config.enable_adaptive_verification:
+            from lmdeploy.pytorch.spec_decode.dflash_utils import validate_adaptive_verification_config
+            validate_adaptive_verification_config(engine_config, cache_config, dist_config)
         if speculative_config.method == 'dspark':
             if engine_config.empty_init:
                 raise ValueError('DSpark requires checkpoint-loaded draft weights; empty_init is not supported.')
@@ -85,8 +88,13 @@ def build_specdecode_config(target_model,
                     or cache_config.role != EngineRole.Hybrid):
                 raise ValueError('DFlash-family DP/EP does not support KV transfer or PD.')
     if specdecode_config is not None and speculative_config.method == 'dflash':
-        from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2
-        if is_dflash2(specdecode_config.model_config.hf_config):
+        from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2, is_dflash2_ep8_topology
+        draft_hf = specdecode_config.model_config.hf_config
+        adaptive = speculative_config.enable_adaptive_verification
+        if adaptive and not is_dflash2(draft_hf):
+            raise ValueError('Adaptive verification requires a DFlash2DraftModel checkpoint.')
+        if is_dflash2(draft_hf):
+            specdecode_config.enable_adaptive_verification = adaptive
             if engine_config.empty_init:
                 raise ValueError('DFlash2 does not support empty_init: live weight loading is not supported.')
             from lmdeploy.pytorch.backends.cuda.attention import _enable_fa3
@@ -94,17 +102,32 @@ def build_specdecode_config(target_model,
             if not _enable_fa3(False, False, 1, head_dim):
                 raise ValueError('DFlash2 requires verified draft FA3; target DSA is independent.')
             transfer = cache_config.kv_transfer_config
-            if (transfer is not None and transfer.is_kv_transfer_instance and not cache_config.use_mooncake_store
+            transfer_enabled = transfer is not None and transfer.is_kv_transfer_instance
+            if (transfer_enabled and not cache_config.use_mooncake_store
                     or cache_config.role != EngineRole.Hybrid):
                 raise ValueError('DFlash2 PD disaggregation is not supported.')
             if (dist_config.dp > 1 or dist_config.ep > 1
                     or cache_config.enable_prefix_caching or cache_config.use_mooncake_store):
                 # Model/topology compatibility was checked with the resolved
                 # target in from_config. These are serving-mode constraints.
-                if engine_config.piecewise_cudagraph_max_tokens is not None:
-                    raise ValueError('DFlash2 DP/EP or prefix/Store does not support piecewise CUDA Graph.')
                 if engine_config.enable_microbatch:
                     raise ValueError('DFlash2 DP/EP or prefix/Store does not support microbatch overlap.')
                 if engine_config.enable_replayssm or cache_config.num_cpu_blocks:
                     raise ValueError('DFlash2 DP/EP does not support ReplaySSM or CPU KV paging.')
+                if engine_config.piecewise_cudagraph_max_tokens is not None:
+                    if engine_config.adapters:
+                        raise ValueError('DFlash2 piecewise CUDA Graph does not support LoRA adapters. '
+                                         'Disable piecewise CUDA graphs or remove the adapters.')
+                    if (engine_config.device_type != 'cuda' or engine_config.eager_mode
+                            or engine_config.enable_return_routed_experts
+                            or engine_config.moe_backend not in ('default', 'deepgemm_mega_moe')
+                            or not cache_config.enable_prefix_caching or transfer_enabled
+                            or not is_dflash2_ep8_topology(dist_config)
+                            or dist_config.dcp != 1 or dist_config.moe_tp != 1
+                            or speculative_config.num_speculative_tokens != 7):
+                        raise ValueError('DFlash2 piecewise CUDA Graph requires CUDA graph mode, '
+                                         'DP4/TP2/EP8 or DP8/TP1/EP8, '
+                                         'DCP1, MoE TP1, default or Mega MoE, K=7 and local prefix caching without '
+                                         'KV transfer or routed-expert output.')
+                    cache_config.dflash2_piecewise = True
     return specdecode_config

@@ -25,7 +25,8 @@ def _process_temperature_(scores: torch.Tensor, temperature: torch.Tensor):
 def _process_bad_words_(scores: torch.Tensor,
                         bad_words: torch.Tensor,
                         mask: torch.Tensor,
-                        filter_value: float = -float('inf')):
+                        filter_value: float = -float('inf'),
+                        all_valid: bool = False):
     """Apply bad-word filtering to token scores.
 
     This function updates ``scores`` in place by setting the scores of
@@ -45,6 +46,9 @@ def _process_bad_words_(scores: torch.Tensor,
             invalid/masked and are not applied to ``scores``.
         filter_value (float, optional): The value to assign to the scores of
             bad-word tokens. Defaults to ``-float('inf')``.
+        all_valid (bool, optional): Whether every entry in ``bad_words`` is
+            guaranteed valid and requires no padding mask. Defaults to
+            ``False``.
     Returns:
         torch.Tensor: The ``scores`` tensor after bad-word filtering has
         been applied.
@@ -52,11 +56,20 @@ def _process_bad_words_(scores: torch.Tensor,
     if is_ascend():
         from lmdeploy.pytorch.backends.ascend.logits import _process_bad_words_ as ascend_bad_words
         return ascend_bad_words(scores, bad_words, mask, filter_value)
+    if all_valid:
+        scores.scatter_(1, bad_words, filter_value)
+        return scores
     # invalid badwords might be negative
     valid_bad_words = bad_words.where(mask, 0)
-    filtered_scores = scores.gather(1, valid_bad_words)
-    filtered_scores[mask] = filter_value
-    scores.scatter_(1, valid_bad_words, filtered_scores)
+    # Padding aliases token zero. Reduce using +inf as the neutral value
+    # so padding can never undo a real suppression at the same index.
+    if filter_value == -float('inf'):
+        values = torch.where(mask, scores.new_full((), filter_value), scores.new_full((), float('inf')))
+        scores.scatter_reduce_(1, valid_bad_words, values, reduce='amin', include_self=True)
+    else:
+        blocked = torch.zeros_like(scores, dtype=torch.bool)
+        blocked.scatter_reduce_(1, valid_bad_words, mask, reduce='amax', include_self=True)
+        scores.masked_fill_(blocked, filter_value)
     return scores
 
 
@@ -81,9 +94,9 @@ def _filter_topk_sorted_(scores: torch.Tensor, topk: torch.LongTensor, filter_va
 
 def _filter_topp_sorted_(scores: torch.Tensor, topp: torch.Tensor, filter_value: float = -float('inf')):
     """Filter topp on sorted scores."""
-    softmax_scores = scores.softmax(-1)
+    softmax_scores = scores.float().softmax(-1)
     cum_scores = softmax_scores.cumsum(1) - softmax_scores
-    mask = cum_scores > topp[:, None]
+    mask = cum_scores > topp.to(softmax_scores.dtype)[:, None]
     mask[:, 0] = False  # keep at least one
     scores.masked_fill_(mask, filter_value)
     return scores
@@ -91,9 +104,9 @@ def _filter_topp_sorted_(scores: torch.Tensor, topp: torch.Tensor, filter_value:
 
 def _filter_minp_sorted_(scores: torch.Tensor, minp: torch.Tensor, filter_value: float = -float('inf')):
     """Filter minp on sorted scores."""
-    softmax_scores = scores.softmax(-1)
+    softmax_scores = scores.float().softmax(-1)
     top_probs, _ = softmax_scores.max(dim=-1, keepdim=True)
-    scaled_min_p = minp.unsqueeze(dim=1) * top_probs
+    scaled_min_p = minp.to(softmax_scores.dtype).unsqueeze(dim=1) * top_probs
     mask = softmax_scores < scaled_min_p
     scores.masked_fill_(mask, filter_value)
     return scores
@@ -460,7 +473,7 @@ class FusedLogitsProcessor:
             await asyncio.to_thread(self._fill_guided_bitmask, guided_bitmask)
             self.guided_decoding_manager.apply_batched_bitmap(scores, guided_bitmask)
 
-        if apply_custom_processors and any(custom_logits_processors):
+        if apply_custom_processors and any(custom_logits_processors or ()):
             await self._wait_stream_once()
             scores = _apply_custom_logits_processors(custom_logits_processors, all_ids, scores)
 
@@ -486,7 +499,21 @@ class FusedLogitsProcessor:
 
         temperature = sampling_inputs.temperature
         if temperature is not None:
-            scores = _process_temperature_(scores, temperature)
+            if scores.dtype in (torch.float16, torch.bfloat16):
+                if sampling_inputs.max_top_k == 1 and sampling_inputs.top_k is None:
+                    # Greedy rows only depend on argmax; skip BF16/FP16 division to avoid
+                    # low-temperature saturation or rounding ties that alter argmax.
+                    pass
+                elif sampling_inputs.top_k is not None:
+                    top_k = sampling_inputs.top_k
+                    if top_k.device != temperature.device:
+                        top_k = top_k.to(device=temperature.device)
+                    effective_temperature = torch.where(top_k == 1, torch.ones_like(temperature), temperature)
+                    scores = _process_temperature_(scores, effective_temperature)
+                else:
+                    scores = _process_temperature_(scores, temperature)
+            else:
+                scores = _process_temperature_(scores, temperature)
 
         bad_words = sampling_inputs.bad_words
         if bad_words is not None:
@@ -530,6 +557,19 @@ class FusedLogitsProcessor:
     def _filter_sorted_logits(self, logits: torch.Tensor):
         scores, indices = self._sort_logits(logits)
         return self._filter_probs_(scores), indices
+
+    @torch.inference_mode()
+    def filter_logits(self, logits: torch.Tensor):
+        """Apply sampling filters in vocabulary order without modifying logits.
+
+        Speculative verification needs the same target distribution as AR, but its backend consumes logits rather than
+        sampled token IDs.
+        """
+        inputs = self.sampling_inputs
+        if inputs.max_top_k <= 0 and inputs.top_k is None and inputs.top_p is None and inputs.min_p is None:
+            return logits
+        scores, indices = self._filter_sorted_logits(logits)
+        return torch.full_like(logits, -float('inf')).scatter_(1, indices, scores)
 
     @torch.inference_mode()
     def filter_spec_logits(self, logits: torch.Tensor, bonus_inputs: SamplingInputs):

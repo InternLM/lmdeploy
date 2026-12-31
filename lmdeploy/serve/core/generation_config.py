@@ -20,34 +20,61 @@ _GENERATION_CONFIG_FIELDS = {field.name for field in dataclasses.fields(Generati
 
 
 _GLM5_FLASH_ARCH = 'Glm5NextForConditionalGeneration'
+_DEEPSEEK_V41_ARCH = 'DeepseekV41ForCausalLM'
 _GLM5_FLASH_EFFORT_ALIASES = {'medium': 'high', 'xhigh': 'max', 'ultra': 'max'}
+_DEFAULT_REASONING_EFFORTS: tuple[str, ...] = ('low', 'medium', 'high', 'max')
+_DEEPSEEK_V41_REASONING_EFFORTS: tuple[str, ...] = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 _SUPPORTED_REASONING_EFFORTS_BY_ARCH: dict[str, tuple[str, ...]] = {
     _GLM5_FLASH_ARCH: ('low', 'high', 'max'),
+    _DEEPSEEK_V41_ARCH: _DEEPSEEK_V41_REASONING_EFFORTS,
 }
 
 
-def resolve_reasoning_effort_alias(engine, effort: str | None) -> str | None:
+def _format_supported_efforts(supported: tuple[str, ...]) -> str:
+    return ', '.join(supported[:-1]) + f' and {supported[-1]}'
+
+
+def resolve_reasoning_effort_alias(engine, effort: str | int | None) -> str | int | None:
     """Resolve API effort aliases for GLM-5.3-Flash."""
-    if effort is not None and getattr(engine, 'arch', None) == _GLM5_FLASH_ARCH:
+    if effort is not None and isinstance(effort, str) and getattr(engine, 'arch', None) == _GLM5_FLASH_ARCH:
         return _GLM5_FLASH_EFFORT_ALIASES.get(effort, effort)
     return effort
 
 
 def validate_reasoning_effort(
     engine,
-    effort: str | None,
+    effort: str | int | None,
     *,
     supported_by_arch: dict[str, tuple[str, ...]] | None = None,
 ) -> None:
     """Reject unsupported architecture-specific reasoning effort levels."""
     if effort is None:
         return
-    efforts_by_arch = _SUPPORTED_REASONING_EFFORTS_BY_ARCH if supported_by_arch is None else supported_by_arch
-    supported = efforts_by_arch.get(engine.arch)
-    if supported is None or effort in supported:
+    arch = getattr(engine, 'arch', None)
+    model_label = f' for {engine.model_name}' if getattr(engine, '_has_configured_model_name', False) else ''
+    if supported_by_arch is not None:
+        supported = supported_by_arch.get(arch)
+        if supported is None or (isinstance(effort, str) and effort in supported):
+            return
+        expected = _format_supported_efforts(supported)
+        raise RequestError(
+            ErrorCode.INVALID_REQUEST,
+            f'Unsupported reasoning_effort {effort!r}{model_label}. Supported efforts are {expected}.')
+
+    if arch == _DEEPSEEK_V41_ARCH:
+        if (type(effort) is int and 1 <= effort <= 100) or (
+                isinstance(effort, str) and effort in _DEEPSEEK_V41_REASONING_EFFORTS):
+            return
+        expected = _format_supported_efforts(_DEEPSEEK_V41_REASONING_EFFORTS)
+        raise RequestError(
+            ErrorCode.INVALID_REQUEST,
+            f'Unsupported reasoning_effort {effort!r}{model_label}. '
+            f'Supported efforts are {expected}, or an integer in [1, 100].')
+
+    supported = _SUPPORTED_REASONING_EFFORTS_BY_ARCH.get(arch, _DEFAULT_REASONING_EFFORTS)
+    if isinstance(effort, str) and effort in supported:
         return
-    model_label = f' for {engine.model_name}' if engine._has_configured_model_name else ''
-    expected = ', '.join(supported[:-1]) + f' and {supported[-1]}'
+    expected = _format_supported_efforts(supported)
     raise RequestError(
         ErrorCode.INVALID_REQUEST,
         f'Unsupported reasoning_effort {effort!r}{model_label}. Supported efforts are {expected}.')

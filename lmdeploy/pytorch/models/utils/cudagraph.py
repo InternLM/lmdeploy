@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from dataclasses import replace as dataclass_replace
 from typing import TYPE_CHECKING, Any
 
@@ -17,6 +17,17 @@ if TYPE_CHECKING:
     from lmdeploy.pytorch.backends.cuda.step_metadata import CudaStepMetaGraphBuffers, CudaStepMetaPlan
 
 BuffType = dict[str, Tensor]
+_FILL_GRAPH_COMMON_INPUTS = None
+
+
+def _get_fill_graph_common_inputs():
+    global _FILL_GRAPH_COMMON_INPUTS
+    if _FILL_GRAPH_COMMON_INPUTS is None:
+        from lmdeploy.pytorch.kernels.cuda.step_metadata.fill_graph_common_inputs import (
+            fill_graph_common_inputs,
+        )
+        _FILL_GRAPH_COMMON_INPUTS = fill_graph_common_inputs
+    return _FILL_GRAPH_COMMON_INPUTS
 
 
 def _bind_replayssm_force_flush(past_key_values: list,
@@ -67,6 +78,8 @@ class CudaGraphMeta:
     step_meta_plan: 'CudaStepMetaPlan | None' = None
     step_meta_buffers: 'CudaStepMetaGraphBuffers | None' = None
     ssm_state_id_buffers: SSMStateMetadata | None = None
+    packed_state_batches: int | None = None
+    packed_block_offsets: Tensor | None = field(default=None, repr=False)
 
 
 class CudaGraphMixin:
@@ -140,7 +153,10 @@ class CudaGraphMixin:
         input_buffers['position_ids'] = torch.zeros((1, max_tokens), dtype=torch.int64, device=device)
 
         # flash_mla requires block_offsets and kv_lens int32
-        input_buffers['block_offsets'] = torch.zeros((max_batches, num_blocks), dtype=torch.int32, device=device)
+        block_offsets = graph_meta.packed_block_offsets
+        if block_offsets is None:
+            block_offsets = torch.zeros((max_batches, num_blocks), dtype=torch.int32, device=device)
+        input_buffers['block_offsets'] = block_offsets
         input_buffers['qkv_lens'] = torch.zeros(3, max_batches, dtype=torch.int32, device=device)
 
         input_buffers['q_start_loc'] = input_buffers['qkv_lens'][0]
@@ -193,17 +209,26 @@ class CudaGraphMixin:
 
         context = get_step_ctx_manager().current_context()
         compact = None if context is None else context.ssm_state_meta
+        state_batches = max_batches
+        if context is not None and context.packed_q_lengths is not None:
+            # Attention has one row per query. Recurrent banks and KPool
+            # rings remain request-local even as the admission vector changes.
+            state_batches = graph_meta.packed_state_batches
+            if state_batches is None or not context.packed_q_lengths.numel() <= state_batches <= max_batches:
+                raise ValueError('Packed graph capacity cannot hold the requested recurrent states.')
+            decode_query_len = compact.output_state_ids.size(1)
+            input_buffers['packed_q_lengths'] = torch.zeros(state_batches, dtype=torch.long, device=device)
         if compact is not None:
             if not graph_meta.is_ssm or not context.is_decoding:
                 raise ValueError('Compact full-graph buffers require stateful decode.')
             graph_meta.ssm_state_id_buffers = SSMStateMetadata(
-                torch.full((max_batches, compact.state_ids.shape[1]), -1, dtype=torch.int64, device=device),
-                torch.full((max_batches,), -1, dtype=torch.int64, device=device),
-                torch.full((max_batches, decode_query_len), -1, dtype=torch.int64, device=device))
+                torch.full((state_batches, compact.state_ids.shape[1]), -1, dtype=torch.int64, device=device),
+                torch.full((state_batches,), -1, dtype=torch.int64, device=device),
+                torch.full((state_batches, decode_query_len), -1, dtype=torch.int64, device=device))
 
         # ssm
         if graph_meta.is_ssm:
-            state_ids = torch.full((max_batches, ), -1, dtype=torch.int64, device=device)
+            state_ids = torch.full((state_batches, ), -1, dtype=torch.int64, device=device)
             input_buffers['state_ids'] = state_ids
             if graph_meta.needs_replayssm_force_flush:
                 # This buffer must exist even when dummy capture has no save
@@ -231,6 +256,11 @@ class CudaGraphMixin:
         if compact is not None:
             from lmdeploy.pytorch.kernels.cuda.compact_state import stage_compact_state_ids
             stage_compact_state_ids(compact, graph_meta.ssm_state_id_buffers)
+        if 'packed_q_lengths' in graph_meta.input_buffers:
+            lengths = context.packed_q_lengths
+            buffer = graph_meta.input_buffers['packed_q_lengths']
+            buffer[:len(lengths)].copy_(lengths)
+            buffer[len(lengths):].zero_()
 
         block_offsets: Tensor = attn_metadata.block_offsets
         q_start_loc: Tensor = attn_metadata.q_start_loc
@@ -242,20 +272,19 @@ class CudaGraphMixin:
         decode_query_len = graph_meta.decode_query_len
         dcp_world_size, dcp_rank = get_dcp_world_rank()
         # fill buffer
-        # Random padding balances MoE routing; the fused deterministic fill
-        # below overwrites only the real token prefix.
-        input_buffers['input_ids'].random_(0, graph_meta.vocab_size)
-        from lmdeploy.pytorch.kernels.cuda.step_metadata.fill_graph_common_inputs import (
-            fill_graph_common_inputs,
-        )
-        fill_graph_common_inputs(
+        # Random padding balances MoE routing; skip entirely when the real batch
+        # fills the graph buffer with no padding tokens.
+        graph_input_ids = input_buffers['input_ids']
+        if num_tokens < graph_input_ids.size(-1):
+            graph_input_ids[:, num_tokens:].random_(0, graph_meta.vocab_size)
+        _get_fill_graph_common_inputs()(
             input_ids,
             position_ids,
             block_offsets,
             q_start_loc,
             q_seqlens,
             kv_seqlens,
-            input_buffers['input_ids'],
+            graph_input_ids,
             input_buffers['position_ids'],
             input_buffers['block_offsets'],
             input_buffers['qkv_lens'],
@@ -370,9 +399,12 @@ class CudaGraphMixin:
         # ssm
         if graph_meta.is_ssm:
             state_ids = kwargs['state_ids']
-            input_buffers['state_ids'].fill_(-1)
-            input_buffers['state_ids'][:state_ids.size(0)].copy_(state_ids)
-            new_inputs['state_ids'] = input_buffers['state_ids']
+            buf_state_ids = input_buffers['state_ids']
+            n_state_ids = state_ids.size(0)
+            if n_state_ids < buf_state_ids.size(0):
+                buf_state_ids[n_state_ids:].fill_(-1)
+            buf_state_ids[:n_state_ids].copy_(state_ids)
+            new_inputs['state_ids'] = buf_state_ids
 
         return new_inputs
 
@@ -384,11 +416,13 @@ class CudaGraphMixin:
         input_buffers = graph_meta.input_buffers
         local_adapter_ids = context.local_adapter_ids
         if local_adapter_ids is not None:
-            if input_buffers['local_adapter_ids'].data_ptr() != local_adapter_ids.data_ptr():
-                input_buffers['local_adapter_ids'].fill_(0)
+            buf_adapter_ids = input_buffers['local_adapter_ids']
             batch_size = local_adapter_ids.size(0)
-            input_buffers['local_adapter_ids'][:batch_size] = local_adapter_ids
-            context.local_adapter_ids = input_buffers['local_adapter_ids']
+            if buf_adapter_ids.data_ptr() != local_adapter_ids.data_ptr():
+                if batch_size < buf_adapter_ids.size(0):
+                    buf_adapter_ids[batch_size:].fill_(0)
+                buf_adapter_ids[:batch_size].copy_(local_adapter_ids)
+            context.local_adapter_ids = buf_adapter_ids
         context.q_seqlens = input_buffers['q_seqlens']
         context.kv_seqlens = input_buffers['kv_seqlens']
         context.q_start_loc = input_buffers['q_start_loc']
@@ -404,12 +438,18 @@ class CudaGraphMixin:
             if graph_meta.needs_replayssm_force_flush:
                 runtime_force_flush = context.replayssm_force_flush
                 force_flush = input_buffers['replayssm_force_flush']
-                force_flush.fill_(False)
-                if runtime_force_flush is not None:
-                    force_flush[:runtime_force_flush.size(0)].copy_(runtime_force_flush)
+                if runtime_force_flush is None:
+                    force_flush.fill_(False)
+                else:
+                    n_flush = runtime_force_flush.size(0)
+                    if n_flush < force_flush.size(0):
+                        force_flush[n_flush:].fill_(False)
+                    force_flush[:n_flush].copy_(runtime_force_flush)
                 context.replayssm_force_flush = force_flush
         if graph_meta.ssm_state_id_buffers is not None:
             context.ssm_state_meta = graph_meta.ssm_state_id_buffers
+        if 'packed_q_lengths' in input_buffers:
+            context.packed_q_lengths = input_buffers['packed_q_lengths']
 
     def get_outputs_cudagraph(self, output_buffers: dict[str, torch.Tensor], input_ids: Tensor, **kwargs):
         """Get outputs from buffers."""

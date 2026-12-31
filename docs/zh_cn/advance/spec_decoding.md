@@ -6,7 +6,11 @@
 请注意，这是lmdeploy中的实验性功能。
 :::
 
-在 PyTorch CUDA 后端，`GenerationConfig.random_seed`（或 OpenAI API 的 `seed`）控制 draft 接受判定、拒绝后的重采样和 bonus token 采样。随机数由每个请求的 seed 和 token 位置确定，不受其他请求影响。logits 和 draft tokens 相同时，同 seed 可复现采样结果；batch、硬件或模型计算变化仍可能改变输出。开启投机解码不保证与相同 seed 的普通自回归解码逐 token 一致。
+在 PyTorch CUDA 后端，`GenerationConfig.random_seed`（或 OpenAI API 的 `seed`）控制
+草稿接受判定、拒绝后的重采样和 bonus token 采样。保持随机种子、请求随机流、
+token 位置、logits、草稿 token 和验证长度一致时，可复现采样结果。
+批处理、硬件或模型计算的变化仍可能影响输出。相同 seed 下，投机解码与普通
+自回归解码可能生成不同的序列。
 
 如需对输入打分（`logprob_start_len >= 0`），请关闭投机解码。
 
@@ -313,10 +317,73 @@ if __name__ == '__main__':
 
 请选择对应的 target/draft 配对；两个 GLM-5.3 版本不能混用：
 
-| Target                  | DFlash2 draft                  | 并行方式                       | Prefix 复用                              |
-| ----------------------- | ------------------------------ | ------------------------------ | ---------------------------------------- |
-| `zai-org/GLM-5.3`       | `incoai/GLM-5.3-DFlash2`       | TP；不支持 DP/EP               | 不支持                                   |
-| `zai-org/GLM-5.3-Flash` | `incoai/GLM-5.3-Flash-DFlash2` | TP、DP2/EP4/TP2 或 DP4/EP4/TP1 | 本地及 Mooncake Store prefill checkpoint |
+| Target                  | DFlash2 draft                  | 并行方式                                                 | Prefix 复用                              |
+| ----------------------- | ------------------------------ | -------------------------------------------------------- | ---------------------------------------- |
+| `zai-org/GLM-5.3`       | `incoai/GLM-5.3-DFlash2`       | TP；不支持 DP/EP                                         | 不支持                                   |
+| `zai-org/GLM-5.3-Flash` | `incoai/GLM-5.3-Flash-DFlash2` | TP、DP2/EP4/TP2、DP4/EP4/TP1、DP4/EP8/TP2 或 DP8/EP8/TP1 | 本地及 Mooncake Store prefill checkpoint |
+
+#### Sage2.1-Flash 与 DFlash2
+
+自适应验证（AV）默认关闭。DFlash2 在每轮解码中为每条请求提议 K 个草稿 token。
+主模型根据估计的接受概率和执行成本，验证当前 token 和前 0 到 K 个草稿 token。
+
+以下示例使用 8 张 GPU，假设 LMDeploy 代理已在 8800 端口运行。
+草稿路径应指向包含 DFlash2 配置和权重的推理目录。块大小为 8 时，K 为 7。
+移除 `--enable-adaptive-verification` 即可使用固定 K。
+
+若使用 DP8 × TP1 + EP8，将 `--dp 4 --tp 2 --ep 8` 换为 `--dp 8 --tp 1 --ep 8`。
+在 Prefill 和 Decode 混合轮中，AV 使用全局 Prefill 模式下单独测量的草稿和主模型耗时。
+主模型计时包含输出投影。在 DP8 × TP1 + EP8 下，若单个 Prefill 副本的 token 数
+达到所有活跃解码副本的完整块 token 总数，解码副本可送验全部可用前缀。
+
+AV 在引擎生命周期内为采样请求分配新的随机数流。所有会话结束后会释放请求映射，
+但不回收随机流编号，因为在线估计器仍保留先前采样的反馈。重复使用同一 seed
+不会重置请求随机流。复现结果还需保持随机流分配、token 偏移和
+每轮验证的前缀长度一致。即使结束之前的会话，在线估计器和计时数据仍可能改变前缀
+长度。前缀变短后，原本要验证草稿的位置可能改为从目标分布直接采样 bonus token。
+两种路径都遵循目标分布，但单次采样结果可能不同。
+
+```shell
+lmdeploy serve api_server /path/to/Sage2.1-Flash \
+  --backend pytorch --dp 4 --tp 2 --ep 8 \
+  --distributed-executor-backend ray --proxy-url http://127.0.0.1:8800 \
+  --speculative-algorithm dflash --speculative-draft-model /path/to/DFlash2 \
+  --speculative-dflash-block-size 8 --enable-adaptive-verification
+```
+
+在 Python 中可以使用以下等价的投机解码配置。
+
+```python
+from lmdeploy.messages import SpeculativeConfig
+
+speculative_config = SpeculativeConfig(
+    method='dflash',
+    model='/path/to/DFlash2',
+    dflash_block_size=8,
+    enable_adaptive_verification=True,
+)
+```
+
+AV 需要 CUDA 和预热，主模型须为使用 Gated Delta 和索引式状态缓存的 `glm5_next`，
+草稿模型须为 `DFlash2DraftModel`。请设置 `DCP=1`，保持 MLP 与注意力的 TP 大小一致。
+仅使用 TP 时，可省略 `mlp_tp_size` 和 `attn_tp_size`，或将两者都设为 `tp`。
+DP/EP 部署还须满足 `moe_tp_size == 1`。
+AV 支持 CUDA Graph 回放，仅允许通过预填充检查点复用本地前缀。
+暂不支持 KV 传输（包括 Mooncake Store）、微批重叠执行、ReplaySSM 和路由专家输出。
+
+若要为启用 AV 的主模型开启分段 CUDA 图（PCG），请保持草稿块大小为 8，
+沿用上例的 DP4/TP2/EP8，或改为 `--dp 8 --tp 1 --ep 8`。
+为每个副本添加相同的参数。
+
+```shell
+--enable-prefix-caching --prefix-cache-state-budget 16 --prefill-save-alignment 1024 \
+  --max-prefill-token-num 8192 --piecewise-cudagraph-max-tokens 8192
+```
+
+纯预填充轮和混合轮中，主模型可以回放命中已捕获尺寸的预填充。
+混合轮中的打包验证和小批量解码走 eager 路径，纯解码轮保留完整 CUDA 图。
+捕获的图会占用显存，可能减少 KV 缓存容量。在支持的硬件上，
+也可指定 `--moe-backend deepgemm_mega_moe`。
 
 #### GLM-5.3
 
@@ -386,7 +453,15 @@ Compact Store 会自动隔离 `store_routed_experts` ON/OFF 的命名空间。
 从 publication-v1 升级后，远端缓存从冷态重新建立；旧对象不会被删除或修复，
 producer 和 consumer 应使用相同协议版本。
 
-DP/EP 使用 DP2/EP4/TP2 或 DP4/EP4/TP1，dense MLP TP 必须等于 attention TP
-（`mlp_tp_size` 分别为 2 或 1）。DCP 保持为 1。不支持 PCG、prefill microbatch、
-EPLB、ReplaySSM、KV/draft/head 量化、PD 和在线换权重。
-上文的采样策略及 level-2 sleep 限制也适用于 Flash；不要向该服务发送 level-2 sleep 请求。
+使用 DP/EP 时，dense MLP TP 必须等于 attention TP，DCP 保持为 1。
+不支持 prefill microbatch、EPLB、ReplaySSM、KV/draft/head 量化、PD 和在线换权重。
+上文的采样策略及 level-2 sleep 限制也适用于 Flash。
+
+DP4/TP2/EP8 和 DP8/TP1/EP8 可为主模型开启分段 CUDA 图。
+单机八卡、每副本一卡时，使用 Ray 执行器及 `--dp 8 --tp 1 --ep 8`。
+使用默认 MoE 后端或 `deepgemm_mega_moe`，开启本地前缀缓存，
+关闭 KV 传输和路由专家输出。
+将 Flash 示例中的草稿块大小改为 `--speculative-dflash-block-size 8`（K=7），
+并为所有副本设置 `--max-prefill-token-num 8192 --piecewise-cudagraph-max-tokens 8192`。
+纯 Prefill 和混合轮中，命中已捕获尺寸时回放分段图，其他尺寸走 eager。
+纯 Decode 轮保留完整 CUDA 图。

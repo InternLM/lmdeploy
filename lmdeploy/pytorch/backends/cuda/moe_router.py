@@ -5,6 +5,7 @@ import torch
 import torch.nn.functional as F
 
 from lmdeploy.pytorch import envs as _envs
+from lmdeploy.pytorch.kernels.cuda import v41_router
 from lmdeploy.pytorch.kernels.cuda.moe.route_noaux_tc import fused_noaux_tc_routing
 from lmdeploy.pytorch.kernels.cuda.moe.route_single_group import (
     fused_single_group_topk_router,
@@ -59,6 +60,7 @@ class TritonRouterNoauxTCImpl(DefaultRouterNoauxTCImpl):
         routed_scaling_factor: float,
         renormalize: bool = True,
         router_n_groups: int = -1,
+        enable_deterministic: bool = False,
     ):
         super().__init__(
             scoring_func=scoring_func,
@@ -71,6 +73,7 @@ class TritonRouterNoauxTCImpl(DefaultRouterNoauxTCImpl):
             router_n_groups=router_n_groups,
         )
 
+        self.enable_deterministic = enable_deterministic
         self.enable_custom_kernel = self.should_enable_custom_kernel()
         single_group_eligible = (
             not self.enable_custom_kernel
@@ -122,8 +125,32 @@ class TritonRouterNoauxTCImpl(DefaultRouterNoauxTCImpl):
             ),
         )
 
-    def forward(self, logits: torch.Tensor, bias: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def try_fused_gate_router(self, x, weight, bias, *, ids_dtype=torch.int64, **kwargs):
+        if self.scoring_func != 'sqrtsoftplus' or self.enable_deterministic or not x.is_cuda:
+            return None
+        return v41_router.try_v41_fused_gate_router(
+            x, weight, bias, topk=self.top_k, routed_scaling_factor=self.routed_scaling_factor,
+            norm_topk_prob=self.renormalize, eps=1e-20, ids_dtype=ids_dtype, **kwargs)
+
+    def warmup(self, device) -> None:
+        if (self.scoring_func == 'sqrtsoftplus' and not self.enable_deterministic
+                and torch.device(device).type == 'cuda'):
+            v41_router.warmup_v41_router_cuda(device)
+
+    def forward(self, logits: torch.Tensor, bias: torch.Tensor, *, image_mask: torch.Tensor | None = None,
+                bias_vl: torch.Tensor | None = None, out_routed_experts: torch.Tensor | None = None,
+                layer_id: int = 0, ids_dtype: torch.dtype = torch.int64) -> tuple[torch.Tensor, torch.Tensor]:
         """Router forward."""
+        if self.scoring_func == 'sqrtsoftplus' or bias_vl is not None:
+            if (self.scoring_func == 'sqrtsoftplus' and logits.is_cuda and logits.dim() == 2
+                    and not self.enable_deterministic and 1 <= logits.size(-1) <= v41_router.V41_ROUTER_MAX_EXPERTS
+                    and 1 <= self.top_k <= min(v41_router.V41_ROUTER_MAX_TOPK, logits.size(-1))):
+                return v41_router.v41_fused_router(
+                    logits, bias, topk=self.top_k, routed_scaling_factor=self.routed_scaling_factor,
+                    norm_topk_prob=self.renormalize, eps=1e-20, bias_vl=bias_vl, image_mask=image_mask,
+                    out_routed_experts=out_routed_experts, layer_id=layer_id, ids_dtype=ids_dtype)
+            return super().forward(logits, bias, image_mask=image_mask, bias_vl=bias_vl,
+                                   out_routed_experts=out_routed_experts, layer_id=layer_id, ids_dtype=ids_dtype)
         if self.enable_single_group_fused:
             return self._forward_single_group_fused(
                 logits,

@@ -88,7 +88,7 @@ def test_worker_consumes_bindings_before_forward(monkeypatch, decoding):
     agent.rank = 0
     agent.kv_connector = agent.memdecode_agent = None
     agent.cache_engine = SimpleNamespace()
-    agent.spec_agent = SimpleNamespace(cache_engine=None)
+    agent.spec_agent = SimpleNamespace(packed_verification=None, cache_engine=None)
     inputs = _inputs(batch=1, width=1, prefill=not decoding, device='cpu')
     ids = torch.tensor([7])
     carrier = CacheCheckpointInputs(ssm_state_access_id=1)
@@ -443,12 +443,13 @@ def test_async_step_continues_chunks_from_final_with_current_bank(monkeypatch, w
     ref_cache = SimpleNamespace(compact_plan=state_cache.compact_plan,
                                 state_caches=[reference.conv, reference.recurrent], named_state_caches={})
     agent = module.BaseModelAgent.__new__(module.BaseModelAgent)
+    agent.dist_config = SimpleNamespace(attn_tp=1, dp=1)
     agent.rank = 1 if path == 'non_output_rank' else 0
     agent.need_output = path != 'non_output_rank'
     agent.kv_connector = agent.memdecode_agent = None
     agent.cache_engine = cache
     agent.cache_config = SimpleNamespace(role=module.EngineRole.Hybrid)
-    agent.spec_agent = SimpleNamespace(cache_engine=None, is_enabled=lambda: False,
+    agent.spec_agent = SimpleNamespace(packed_verification=None, cache_engine=None, is_enabled=lambda: False,
                                        get_proposal_method=lambda: None)
     agent._prev_chunk_output = None
     agent.ssm_state_cursor = SSMStateCursor(1100)
@@ -477,7 +478,7 @@ def test_async_step_continues_chunks_from_final_with_current_bank(monkeypatch, w
         get_model_inputs_next_decoding(inputs, torch.zeros((1, width), device='cuda', dtype=torch.long), width, None,
                                        ssm_state_cursor=agent.ssm_state_cursor)))
     monkeypatch.setattr(module, 'get_dist_manager', lambda: SimpleNamespace(current_context=lambda: SimpleNamespace(
-        dist_config=SimpleNamespace(attn_tp=1, dp=1))))
+        dist_config=agent.dist_config)))
 
     async def forward(inputs, return_logits, cache_inputs=None, sampling_inputs=None):
         assert inputs.ssm_source_state_ids is None
