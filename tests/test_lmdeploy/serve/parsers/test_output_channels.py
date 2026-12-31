@@ -76,3 +76,55 @@ def test_user_turn_still_starts_with_reasoning():
     parser = Parser(ChatCompletionRequest(model='fake', messages=[{'role': 'user', 'content': 'Hi'}]))
     assert parser.parse_complete('analysis</think>answer', [100, 2, 101]) == ('answer', None, 'analysis')
     assert parser.reasoning_tokens == 1
+
+
+class TextModeReasoningParser(BaseResponseParser):
+    reasoning_parser_cls = ReasoningParserManager.get('default')
+    tool_parser_cls = None
+    tokenizer = None
+
+
+@pytest.mark.parametrize('split_idx', range(1, len('<think>')))
+def test_split_text_mode_reasoning_open_tag_is_stripped(split_idx):
+    request = ChatCompletionRequest(model='m', messages=[], stream=True, tool_choice='none')
+    full = '<think>x</think>OK'
+
+    parser = TextModeReasoningParser(request)
+    deltas = [
+        delta for delta, _ in parser.stream_chunk(full[:split_idx], [])
+        + parser.stream_chunk(full[split_idx:], [], final=True)
+    ]
+    assert ''.join(delta.reasoning_content or '' for delta in deltas) == 'x'
+    assert ''.join(delta.content or '' for delta in deltas) == 'OK'
+
+
+def test_split_text_mode_reasoning_open_tag_char_by_char_and_truncated_edge_cases():
+    request = ChatCompletionRequest(model='m', messages=[], stream=True, tool_choice='none')
+
+    # Single-character streaming of open tag + reasoning + close tag + content.
+    full = '<think>x</think>OK'
+    parser = TextModeReasoningParser(request)
+    deltas = []
+    for idx, ch in enumerate(full):
+        deltas.extend(delta for delta, _ in parser.stream_chunk(ch, [], final=idx == len(full) - 1))
+    assert ''.join(delta.reasoning_content or '' for delta in deltas) == 'x'
+    assert ''.join(delta.content or '' for delta in deltas) == 'OK'
+
+    # False prefix must be preserved without loss once it diverges from <think>.
+    false_prefix = '<this is reasoning</think>OK'
+    parser = TextModeReasoningParser(request)
+    deltas = [
+        delta for delta, _ in parser.stream_chunk('<th', [])
+        + parser.stream_chunk(false_prefix[3:], [], final=True)
+    ]
+    assert ''.join(delta.reasoning_content or '' for delta in deltas) == '<this is reasoning'
+    assert ''.join(delta.content or '' for delta in deltas) == 'OK'
+
+    # Truncated prefix at stream end (final=True) must still flush.
+    parser = TextModeReasoningParser(request)
+    deltas = [
+        delta for delta, _ in parser.stream_chunk('<th', [])
+        + parser.stream_chunk('', [], final=True)
+    ]
+    assert ''.join(delta.reasoning_content or '' for delta in deltas) == '<th'
+    assert ''.join(delta.content or '' for delta in deltas) == ''
