@@ -1077,16 +1077,19 @@ class SpeculativeConfig:
 
     def __post_init__(self):
         """Validate method-specific options and resolve the draft window."""
-        if self.method != 'dspark':
-            if self.draft_sample_method is not None:
-                raise ValueError('draft_sample_method is supported only when method="dspark".')
-            if self.confidence_threshold is not None:
-                raise ValueError('confidence_threshold is supported only when method="dspark".')
-        if self.draft_sample_method is not None and self.draft_sample_method not in ('greedy', 'probabilistic'):
-            raise ValueError(
-                f'Unsupported draft_sample_method={self.draft_sample_method!r}; '
-                'expected "greedy" or "probabilistic".'
-            )
+        supported_sample_methods = ('deepseek_mtp', 'qwen3_5_mtp', 'hy3_mtp', 'dspark', 'dflash')
+        if self.draft_sample_method is not None:
+            if self.method not in supported_sample_methods:
+                raise ValueError(
+                    'draft_sample_method is supported only for MTP, dspark, and dflash speculative methods.'
+                )
+            if self.draft_sample_method not in ('greedy', 'probabilistic'):
+                raise ValueError(
+                    f'Unsupported draft_sample_method={self.draft_sample_method!r}; '
+                    'expected "greedy" or "probabilistic".'
+                )
+        if self.confidence_threshold is not None and self.method != 'dspark':
+            raise ValueError('confidence_threshold is supported only when method="dspark".')
         if self.confidence_threshold is not None and not (0.0 <= float(self.confidence_threshold) <= 1.0):
             raise ValueError(f'confidence_threshold must be in [0, 1], got {self.confidence_threshold!r}.')
         if self.dflash_block_size is not None:

@@ -2013,13 +2013,15 @@ def test_phase5_stack2_neon_p1_3_p3_1_no_tilelang_no_triton_and_spec_config_vali
     import subprocess
     import sys
 
-    # Neon P3-1: non-dspark methods reject dspark-only SpeculativeConfig options.
+    # Neon P3-1: unsupported methods reject method-specific SpeculativeConfig options.
     with pytest.raises(ValueError, match='enable_adaptive_verification'):
         SpeculativeConfig(method='eagle3', enable_adaptive_verification=True)
     with pytest.raises(ValueError, match='draft_sample_method'):
-        SpeculativeConfig(method='dflash', draft_sample_method='probabilistic')
+        SpeculativeConfig(method='eagle3', draft_sample_method='probabilistic')
     with pytest.raises(ValueError, match='confidence_threshold'):
         SpeculativeConfig(method='eagle3', confidence_threshold=0.5)
+    dflash_cfg = SpeculativeConfig(method='dflash', draft_sample_method='probabilistic')
+    assert dflash_cfg.draft_sample_method == 'probabilistic'
     ok_cfg = SpeculativeConfig(
         method='dspark',
         enable_adaptive_verification=True,

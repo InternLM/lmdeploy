@@ -722,6 +722,11 @@ class SpecModelAgent(BaseSpecModelAgent):
             inputs = self.proposer.model.update_inputs(inputs)
             return inputs
 
+        use_probabilistic = (
+            getattr(getattr(self.proposer, 'specdecode_config', None), 'draft_sample_method', None)
+            == 'probabilistic'
+        )
+        draft_probs = None
         outputs = self._forward_impl(inputs)
         if inputs.dp_meta is None and inputs.is_chunk and not inputs.is_last_chunk:
             # DP=1 non-last chunks do not consume draft tokens, so skip the
@@ -739,10 +744,16 @@ class SpecModelAgent(BaseSpecModelAgent):
                                            if not self.guided_helper.manager.is_terminated(proc)}
 
             loop_count = self.num_spec_tokens - 1
+            step_kwargs = (
+                dict(sampling_inputs=sampling_inputs, step_offset=0, num_steps=self.num_spec_tokens)
+                if use_probabilistic else {}
+            )
             draft_token_ids, model_metas, target_hidden_states = await self.proposer.get_outputs(
                 outputs, inputs, extra_inputs,
-                guided_processors=draft_guided_processors)
+                guided_processors=draft_guided_processors,
+                **step_kwargs)
             draft_tokens_li = [draft_token_ids]
+            draft_probs_li = [getattr(self.proposer, '_last_step_draft_probs', None)] if use_probabilistic else []
             if loop_count > 0:
                 inputs = self.proposer.update_inputs_decoding(inputs, extra_inputs, draft_token_ids.transpose(0, 1),
                                                               target_hidden_states, model_metas)
@@ -756,10 +767,17 @@ class SpecModelAgent(BaseSpecModelAgent):
                 for loop_idx in range(loop_count):
                     inputs = _update_dp_model_inputs(inputs, dp_meta, padding_batch_size)
                     outputs = self._forward_impl(inputs)
+                    step_kwargs = (
+                        dict(sampling_inputs=sampling_inputs, step_offset=loop_idx + 1, num_steps=self.num_spec_tokens)
+                        if use_probabilistic else {}
+                    )
                     draft_token_ids, model_metas, target_hidden_states = await self.proposer.get_outputs(
                         outputs, inputs,
-                        guided_processors=draft_guided_processors)
+                        guided_processors=draft_guided_processors,
+                        **step_kwargs)
                     draft_tokens_li.append(draft_token_ids)
+                    if use_probabilistic:
+                        draft_probs_li.append(getattr(self.proposer, '_last_step_draft_probs', None))
                     if loop_idx < loop_count - 1:
                         step_seqlens = inputs.seq_length.new_ones(inputs.seq_length.size(0))
                         inputs = inputs.step(draft_token_ids.transpose(0, 1), step_seqlens)
@@ -769,6 +787,8 @@ class SpecModelAgent(BaseSpecModelAgent):
                             inputs.target_position_ids += 1
 
             output_draft_ids = torch.cat(draft_tokens_li, dim=-1)
+            if use_probabilistic and draft_probs_li and all(p is not None for p in draft_probs_li):
+                draft_probs = torch.stack(draft_probs_li, dim=1)
 
         # create new extra inputs
         extra_inputs = ARSpecExtraInputs(
@@ -780,6 +800,7 @@ class SpecModelAgent(BaseSpecModelAgent):
             effective_accepted=getattr(extra_inputs, 'effective_accepted', None),
             swa_stopped=getattr(extra_inputs, 'swa_stopped', None),
             logprobs=extra_inputs.logprobs,
+            draft_probs=draft_probs,
         )
         return extra_inputs
 

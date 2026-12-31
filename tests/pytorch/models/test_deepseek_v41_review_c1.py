@@ -433,10 +433,11 @@ def test_p1_3_prefill_xors_random_seeds_for_dspark_and_dflash_av(monkeypatch, av
         assert torch.equal(captured_seeds[0], base_seeds)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA Philox sampling')
 def test_p1_3_dspark_av_stream_isolation_prevents_cross_request_shift():
     """Sharing base random_seed under DSpark AV isolates per-request RNG
     streams across dynamic AV budgets."""
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    device = 'cuda'
     model_cfg = SimpleNamespace(bos_token_id=0)
     dist_cfg = SimpleNamespace(dp=1, dp_rank=0)
     spec_cfg = SimpleNamespace(
@@ -482,29 +483,21 @@ def test_p1_3_dspark_av_stream_isolation_prevents_cross_request_shift():
         layout = _make_layout('dspark_av', [verified_a, 2], num_spec, device)
         packed_logits = dense_logits[layout.rows, layout.columns]
         expanded = expand_sampling_inputs_packed(si_ab, layout, draft_token_ids=drafts)
-        if device == 'cpu':
-            torch.manual_seed(777)
         out, rej, nxt = packed_rejection_sample(impl, packed_logits, drafts, expanded, None, layout, si_ab)
         b_results.append((out[1].clone(), rej[1].clone(), nxt[1].clone()))
 
     # Compare against running Request B solo (same seed stream, verified=2).
-    if device == 'cuda':
-        # On CUDA, Philox is stateless per-(seed, offset) so solo B matches batched B identically.
-        layout_b = _make_layout('dspark_av', [2], num_spec, device)
-        packed_b = dense_logits[1:2][layout_b.rows, layout_b.columns]
-        expanded_b = expand_sampling_inputs_packed(si_b_only, layout_b, draft_token_ids=drafts[1:2])
-        out_b, rej_b, nxt_b = packed_rejection_sample(
-            impl, packed_b, drafts[1:2], expanded_b, None, layout_b, si_b_only
-        )
-        for out_row, rej_row, nxt_row in b_results:
-            assert torch.equal(out_row, out_b[0])
-            assert torch.equal(rej_row, rej_b[0])
-            assert torch.equal(nxt_row, nxt_b[0])
-    else:
-        for out_row, rej_row, nxt_row in b_results[1:]:
-            assert torch.equal(out_row, b_results[0][0])
-            assert torch.equal(rej_row, b_results[0][1])
-            assert torch.equal(nxt_row, b_results[0][2])
+    # On CUDA, Philox is stateless per-(seed, offset) so solo B matches batched B identically.
+    layout_b = _make_layout('dspark_av', [2], num_spec, device)
+    packed_b = dense_logits[1:2][layout_b.rows, layout_b.columns]
+    expanded_b = expand_sampling_inputs_packed(si_b_only, layout_b, draft_token_ids=drafts[1:2])
+    out_b, rej_b, nxt_b = packed_rejection_sample(
+        impl, packed_b, drafts[1:2], expanded_b, None, layout_b, si_b_only
+    )
+    for out_row, rej_row, nxt_row in b_results:
+        assert torch.equal(out_row, out_b[0])
+        assert torch.equal(rej_row, rej_b[0])
+        assert torch.equal(nxt_row, nxt_b[0])
 
 
 # ---------------------------------------------------------------------------

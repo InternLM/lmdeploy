@@ -1139,6 +1139,7 @@ class SpecDecodeConfig:
     mask_token_id: int | None = None
     dspark: DSparkConfig | None = None
     enable_adaptive_verification: bool = False
+    draft_sample_method: str = 'greedy'
 
     @classmethod
     def from_config(
@@ -1157,6 +1158,11 @@ class SpecDecodeConfig:
         draft_sample_method: str | None = None,
         confidence_threshold: float | None = None,
     ):
+        if draft_sample_method is not None and draft_sample_method not in ('greedy', 'probabilistic'):
+            raise ValueError(
+                f'Unsupported draft_sample_method={draft_sample_method!r}; '
+                'expected "greedy" or "probabilistic".'
+            )
         if method == 'dspark' and not model:
             from lmdeploy.pytorch.models.deepseek_v41.dspark_config import has_bundled_v41_dspark_config
             if not has_bundled_v41_dspark_config(
@@ -1196,6 +1202,7 @@ class SpecDecodeConfig:
         target_layer_ids = None
         mask_token_id = None
         dspark_config = None
+        resolved_draft_sample_method = draft_sample_method or 'greedy'
         if method == 'dflash':
             from lmdeploy.pytorch.spec_decode.dflash_utils import parse_dflash_config
             if target_model is None:
@@ -1229,6 +1236,7 @@ class SpecDecodeConfig:
                 validate_block_draft_cache_config(
                     target_cache_cfg, method, allow_prefix=is_glm5_dflash2_pair(target_model_config, model_config))
             if 'DFlash2DraftModel' in model_config.hf_config.architectures:
+                resolved_draft_sample_method = draft_sample_method or 'probabilistic'
                 draft = model_config.hf_config
                 target = target_model_config.llm_config
                 for attr in ('hidden_size', 'vocab_size'):
@@ -1278,6 +1286,7 @@ class SpecDecodeConfig:
             )
             target_layer_ids = dspark_config.target_layer_ids
             mask_token_id = dspark_config.mask_token_id
+            resolved_draft_sample_method = dspark_config.draft_sample_method
             # Draft model constructors consume normalized values regardless of
             # whether the source checkpoint used Speculators or dspark_* keys.
             for key, value in (
@@ -1333,6 +1342,7 @@ class SpecDecodeConfig:
                 and dspark_config is not None
                 and dspark_config.enable_confidence_head
             ),
+            draft_sample_method=resolved_draft_sample_method,
         )
         return obj
 

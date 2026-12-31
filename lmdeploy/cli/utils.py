@@ -991,7 +991,8 @@ class ArgumentHelper:
             type=str,
             default=None,
             choices=['greedy', 'probabilistic'],
-            help='DSpark only. Draft proposal sampling method (`probabilistic` default for V4.1, or `greedy`).')
+            help='Draft proposal sampling method for MTP, DSpark, DFlash, and DFlash2 '
+            '(`greedy` or `probabilistic`; preserves each proposer\'s default when omitted).')
 
         spec_group.add_argument(
             '--speculative-confidence-threshold',

@@ -2521,20 +2521,30 @@ def sample_dspark_from_inputs(
         hidden_local = hidden[:local_tokens]
     ids_local = query_inputs.input_ids.reshape(-1)[:local_tokens].unsqueeze(0)
 
-    if (getattr(draft_model, 'draft_sample_method', 'probabilistic') != 'probabilistic'
-            or sampling_inputs is None or sampling_inputs.max_top_k == 1):
-        sampled, confidences, _ = draft_model.sample_proposal(hidden_local, ids_local, sync_output=outputs)
+    accepts_si = bool(getattr(draft_model, '_accepts_sampling_inputs', False))
+    _, tp_rank = get_tp_world_rank('attn')
+    extra_kw = dict(sampling_inputs=sampling_inputs) if accepts_si else {}
+
+    if (
+        getattr(draft_model, 'draft_sample_method', 'probabilistic') != 'probabilistic'
+        or (sampling_inputs is None and (tp_rank != 0 or not accepts_si))
+        or (sampling_inputs is not None and sampling_inputs.max_top_k == 1)
+    ):
+        sampled, confidences, _ = draft_model.sample_proposal(
+            hidden_local, ids_local, sync_output=outputs, **extra_kw
+        )
         return sampled, confidences, None
 
-    temp: torch.Tensor | float = (
-        sampling_inputs.temperature if sampling_inputs.temperature is not None else 1.0
-    )
-    greedy = (
-        sampling_inputs.top_k == 1
-        if (sampling_inputs.has_greedy and sampling_inputs.top_k is not None)
-        else None
-    )
-    _, tp_rank = get_tp_world_rank('attn')
+    if sampling_inputs is None:
+        temp: torch.Tensor | float = 1.0
+        greedy = None
+    else:
+        temp = sampling_inputs.temperature if sampling_inputs.temperature is not None else 1.0
+        greedy = (
+            sampling_inputs.top_k == 1
+            if (sampling_inputs.has_greedy and sampling_inputs.top_k is not None)
+            else None
+        )
     want_probs = tp_rank == 0
     scratch = getattr(draft_model, '_draft_probs_scratch', None)
     probs_out: torch.Tensor | None = None
@@ -2558,5 +2568,6 @@ def sample_dspark_from_inputs(
         return_draft_probs=True,
         draft_probs_out=probs_out,
         sync_output=outputs,
+        **extra_kw,
     )
     return sampled, confidences, draft_probs
