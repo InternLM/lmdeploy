@@ -1172,3 +1172,123 @@ class TestPagedAttentionFP16vsQuant42(TestPagedAttentionBase):
         # Note: SNR is low due to scale differences between FP16 and quant42
         # (quant42 outputs in original domain after inverse rotation, but with different scale)
         # The important thing is that cosine similarity is high
+
+
+class TestPagedAttentionPageTableValidation:
+    """Page table checks of ``flash_attn_with_kvcache``."""
+
+    # Runs in a subprocess because the debug asserts are fixed when Triton is imported. ``cpu`` uses the Triton
+    # interpreter, so it needs no GPU. ``cuda`` uses ``TRITON_DEBUG=1``.
+    _SCRIPT = """
+import sys
+import torch
+mode, case = sys.argv[1:3]
+dev = 'cuda' if mode == 'cuda' else 'cpu'
+if mode == 'cpu':
+    import triton.language as tl
+    import triton.runtime.interpreter as ti
+    object.__setattr__(ti.interpreter_builder.options, 'debug', True)
+    import lmdeploy.pytorch.kernels.cuda.pagedattention as m
+    props = {'multi_processor_count': 108, 'compute_capability': (8, 0), 'warps_per_sm': 64, 'blocks_per_sm': 32}
+    m.get_device_props = lambda *args, **kwargs: props
+    m.is_cuda = lambda: False
+    m.tl_log2 = lambda *args, **kwargs: tl.log2(*args, **kwargs)
+    m.tl_exp2 = lambda *args, **kwargs: tl.exp2(*args, **kwargs)
+from lmdeploy.pytorch.kernels.cuda.pagedattention import flash_attn_with_kvcache
+torch.manual_seed(0)
+k_cache = torch.randn(4, 16, 1, 64, dtype=torch.float16, device=dev)
+v_cache = torch.randn_like(k_cache)
+q = torch.randn(2, 2, 64, dtype=torch.float16, device=dev)
+seqlens = torch.tensor([32, 16], dtype=torch.int32, device=dev)
+tables = {
+    'short': [[0], [3]],
+    'high': [[0, 6], [1, 0]],
+    'negative': [[0, -2], [1, 0]],
+    'padded': [[0, 1, 99], [3, 99, 99]],
+    'valid': [[0, 1], [3, 0]],
+}
+
+def run(name):
+    page_table = torch.tensor(tables[name], dtype=torch.int32, device=dev)
+    out = flash_attn_with_kvcache(q, k_cache, v_cache, cache_seqlens=seqlens, page_table=page_table, max_seqlen_q=1)
+    torch.cuda.synchronize() if dev == 'cuda' else None
+    return out
+
+out = run(case)
+if case == 'padded':
+    assert torch.equal(out, run('valid')), 'padded output differs from valid output'
+print('PASSED')
+"""
+
+    @staticmethod
+    def _inputs():
+        k_cache = torch.randn(4, 16, 1, 64, dtype=torch.float16)
+        v_cache = torch.randn_like(k_cache)
+        q = torch.randn(2, 2, 64, dtype=torch.float16)
+        seqlens = torch.tensor([32, 16], dtype=torch.int32)
+        return q, k_cache, v_cache, seqlens
+
+    @pytest.mark.parametrize('page_table',
+                             [
+                                 torch.zeros(4, dtype=torch.int32),
+                                 torch.zeros(3, 2, dtype=torch.int32),
+                                 torch.zeros(2, 4, dtype=torch.int32)[:, ::2],
+                             ],
+                             ids=['1d', 'wrong_rows', 'column_stride'])
+    def test_invalid_page_table_metadata(self, page_table):
+        from lmdeploy.pytorch.kernels.cuda.pagedattention import flash_attn_with_kvcache
+        q, k_cache, v_cache, seqlens = self._inputs()
+        with pytest.raises(ValueError, match='page_table'):
+            flash_attn_with_kvcache(q, k_cache, v_cache, cache_seqlens=seqlens, page_table=page_table, max_seqlen_q=1)
+
+    def test_scale_page_count_mismatch(self):
+        from lmdeploy.pytorch.kernels.cuda.pagedattention import flash_attn_with_kvcache
+        q, k_cache, v_cache, seqlens = self._inputs()
+        scales = torch.zeros(3, 16, 1, 2, dtype=torch.float16)
+        page_table = torch.zeros(2, 2, dtype=torch.int32)
+        with pytest.raises(ValueError, match='scale'):
+            flash_attn_with_kvcache(q,
+                                    k_cache.to(torch.uint8),
+                                    v_cache.to(torch.uint8),
+                                    cache_seqlens=seqlens,
+                                    page_table=page_table,
+                                    max_seqlen_q=1,
+                                    k_scales_zeros=scales,
+                                    v_scales_zeros=scales,
+                                    quant_policy=QuantPolicy.INT8)
+
+    @staticmethod
+    def _run(mode, case):
+        import os
+        import subprocess
+        import sys
+        env = dict(os.environ)
+        env['TRITON_INTERPRET' if mode == 'cpu' else 'TRITON_DEBUG'] = '1'
+        return subprocess.run([sys.executable, '-c', TestPagedAttentionPageTableValidation._SCRIPT, mode, case],
+                              env=env,
+                              capture_output=True,
+                              text=True)
+
+    _MODES = ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(not torch.cuda.is_available(), reason='no CUDA'))]
+
+    @pytest.mark.parametrize('mode', _MODES)
+    @pytest.mark.parametrize(('case', 'message'), [
+        ('short', 'page_table row is too short for cache_seqlens'),
+        ('high', 'page_table id is outside the KV cache'),
+        ('negative', 'page_table id is outside the KV cache'),
+    ])
+    def test_invalid_page_table_debug(self, mode, case, message):
+        result = self._run(mode, case)
+        assert result.returncode != 0
+        output = result.stdout + result.stderr
+        if mode == 'cpu':
+            assert message in output
+        else:
+            # The CUDA driver can lose the assertion message, so check the device-side assert only.
+            assert 'device-side assert triggered' in output
+
+    @pytest.mark.parametrize('mode', _MODES)
+    def test_padded_page_table_debug(self, mode):
+        result = self._run(mode, 'padded')
+        assert result.returncode == 0, result.stderr
+        assert 'PASSED' in result.stdout
