@@ -10,7 +10,7 @@ import torch
 import lmdeploy.pytorch.paging.scheduler as scheduler_module
 from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig
 from lmdeploy.pytorch.disagg.conn.protocol import MigrationProtocol, MigrationRequest
-from lmdeploy.pytorch.messages import MessageStatus, SequenceMeta
+from lmdeploy.pytorch.messages import MessageStatus, SequenceMeta, UpdateTokenMode
 from lmdeploy.pytorch.paging.scheduler import Scheduler
 
 
@@ -614,3 +614,52 @@ def test_schedule_running_keeps_other_running_sequence_when_decode_growth_fails(
     assert long_chunk.status == MessageStatus.RUNNING
     assert long_chunk.num_blocks == 1
     assert scheduler.block_manager.get_num_free_gpu_blocks() == 0
+
+
+def test_preempted_decode_does_not_append_shared_block_after_retained_blocks():
+    """A decode row preempted before its completed block is attached keeps a
+    lagging trie cursor; re-admission must not append the identical block that
+    another request attached after its own retained table."""
+    from lmdeploy.pytorch.strategies.ar.sequence import ARSequenceStrategy
+    block_size = 4
+    cache_config = CacheConfig(max_batches=4,
+                               block_size=block_size,
+                               num_cpu_blocks=0,
+                               num_gpu_blocks=5,
+                               enable_prefix_caching=True)
+    scheduler_config = SchedulerConfig(max_batches=4,
+                                       max_session_len=64,
+                                       max_request_output_len=64,
+                                       eviction_type='recompute')
+    scheduler = Scheduler(scheduler_config=scheduler_config,
+                          cache_config=cache_config,
+                          seq_meta=SequenceMeta(block_size, strategy=ARSequenceStrategy()))
+    prompt = [1, 2, 3, 4, 5, 6]
+    preempted = scheduler.add_session(1).add_sequence(prompt)
+    other = scheduler.add_session(2).add_sequence(prompt)
+    assert scheduler.schedule(is_prefill=True).running == [preempted, other]
+    pressure = scheduler.add_session(3).add_sequence([9] * block_size)
+    assert scheduler.schedule(is_prefill=True).running == [pressure]
+    scheduler.activate_seqs([preempted, other, pressure])
+    # Greedy duplicates generate identical tokens and complete block [5, 6, 7, 8].
+    for seq in (preempted, other):
+        seq.update_token_ids([7], mode=UpdateTokenMode.PREFILL)
+        seq.update_token_ids([8], mode=UpdateTokenMode.DECODE)
+        seq.update_token_ids([9], mode=UpdateTokenMode.DECODE)
+    assert scheduler.block_manager.get_num_free_gpu_blocks() == 1
+
+    # The other row grows first and attaches its completed block.
+    assert scheduler.schedule_running([other], num_required_tokens=1, prealloc_size=1) == [True]
+    shared_block = int(other.logical_blocks[1])
+    assert scheduler.schedule_running([preempted], num_required_tokens=1, prealloc_size=1) == [False]
+    assert preempted.status == MessageStatus.WAITING
+    assert preempted.prefix_cache.trie_cursor.prefix_len == block_size
+
+    scheduler.end_session(pressure.session_id)
+    assert scheduler.schedule(is_prefill=True).running == [preempted]
+    table = preempted.logical_blocks.get_real_blocks().tolist()
+    # The block holding tokens [5, 6, 7, 8] may be shared, but only at its
+    # own position; position 8 must not be written into it.
+    assert shared_block not in table[2:]
+    assert len(set(table)) == len(table)
+    assert preempted.num_history_ids == 2 * block_size

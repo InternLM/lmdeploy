@@ -706,15 +706,15 @@ class _PrefillAdmissionAttempt:
         A block beyond ``history // block_size`` occupies the logical range
         that another shared match would append, misaligning table positions.
         Block-granular external load reuses the boundary block as its first
-        destination.
+        destination. A match also appends from the trie cursor, which lags the
+        table when completed blocks were never attached, e.g. a decode row
+        preempted because the growth that would attach them failed.
         """
         seq = self.seq
         if seq.num_blocks > int(seq.num_history_ids) // seq.block_size:
             return True
-        if not self.prefill_scheduler.is_ssm:
-            return False
         # Decode can fill a private page without advancing the trie cursor.
-        # A sparse hit appends from the cursor, even after preemption.
+        # A match (a sparse hit for SSM) appends from the cursor, even after preemption.
         cursor = seq.prefix_cache.trie_cursor
         cursor_step = cursor.prefix_len if cursor is not None else 0
         return cursor_step != seq.num_blocks * self.prefill_scheduler.block_trie.block_size
