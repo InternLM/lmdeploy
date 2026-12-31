@@ -676,15 +676,18 @@ def test_receive_does_not_count_unavailable_hanging_blocks(hold, monkeypatch):
     assert scheduler.block_manager.get_num_free_gpu_blocks() == 4
 
 
+def make_stateful_pd_scheduler(role=EngineRole.Decode, *, compact=False):
+    cache = CacheConfig(max_batches=2, block_size=4, num_gpu_blocks=8, num_cpu_blocks=0,
+                        states_shapes=[((2,), torch.float32)], num_state_caches=4, role=role)
+    if compact:
+        cache.compact_state_capacity = SSMStateCapacity.from_cache_config(cache, 1)
+    return Scheduler(SchedulerConfig(max_batches=2, max_session_len=32), cache,
+                     SequenceMeta(4, strategy=ARSequenceStrategy()))
+
+
 @pytest.mark.parametrize('retire', ['completion', 'drain'])
 def test_pd_receive_does_not_reuse_pending_legacy_state(retire):
-    def build_scheduler(role):
-        cache = CacheConfig(max_batches=2, block_size=4, num_gpu_blocks=8, num_cpu_blocks=0,
-                            states_shapes=[((2,), torch.float32)], num_state_caches=4, role=role)
-        return Scheduler(SchedulerConfig(max_batches=2, max_session_len=32), cache,
-                         SequenceMeta(4, strategy=ARSequenceStrategy()))
-
-    prefill = build_scheduler(EngineRole.Prefill)
+    prefill = make_stateful_pd_scheduler(EngineRole.Prefill)
     source = prefill.add_session(1).add_sequence(np.arange(8), preserve_cache=True)
     source.pd_prompt_tokens = np.arange(8)
     source.sampling_param.random_seed = 42
@@ -693,7 +696,7 @@ def test_pd_receive_does_not_reuse_pending_legacy_state(retire):
     source.update_token_ids(np.array([8]), mode=UpdateTokenMode.PREFILL)
     handoff = prefill.pd_coordinator.publish(source, 'schema', [])
 
-    decode = build_scheduler(EngineRole.Decode)
+    decode = make_stateful_pd_scheduler()
     old = decode.add_session(2).add_sequence(np.arange(6))
     decode.block_manager.allocate(old)
     decode.state_manager.allocate(old)
@@ -727,3 +730,107 @@ def test_pd_receive_does_not_reuse_pending_legacy_state(retire):
     else:
         lifecycle.drain_pd_forwards()
     assert decode.state_manager.allocate_state() == old_slot
+
+
+
+@pytest.mark.parametrize('method', ['release_logical_blocks', 'free_state'])
+@pytest.mark.parametrize('recover', ['complete', 'drain'])
+def test_pd_release_retries_only_unreleased_items(monkeypatch, method, recover):
+    scheduler = make_stateful_pd_scheduler()
+    pages, states = scheduler.block_manager, scheduler.state_manager
+    lifecycle = scheduler.sequence_lifecycle
+    rows = [scheduler.add_session(i).add_sequence(np.arange(6)) for i in range(2)]
+    for seq in rows:
+        pages.allocate(seq)
+        states.allocate(seq)
+    slots = [seq.logical_state for seq in rows]
+    forward = lifecycle.submit_pd_forward(rows)
+    for seq in rows:
+        scheduler.end_session(seq.session_id)
+
+    owner = pages if method == 'release_logical_blocks' else states
+    release = getattr(owner, method)
+    calls = []
+
+    def fail_once(item):
+        calls.append(tuple(item) if isinstance(item, np.ndarray) else item)
+        if len(calls) == 2:
+            raise RuntimeError('injected release failure')
+        release(item)
+
+    monkeypatch.setattr(owner, method, fail_once)
+    with pytest.raises(RuntimeError, match='injected release failure'):
+        lifecycle.complete_pd_forward(forward)
+
+    assert lifecycle._pd_completed == forward - 1
+    assert lifecycle.has_pending_pd_forwards()
+    if method == 'release_logical_blocks':
+        assert len(lifecycle._pd_deferred[forward]) == 1
+        assert list(lifecycle._pd_deferred_states[forward]) == slots
+        assert pages.get_num_free_gpu_blocks() == 6
+    else:
+        assert not lifecycle._pd_deferred[forward]
+        assert list(lifecycle._pd_deferred_states[forward]) == slots[1:]
+        assert states.get_num_free() == 2
+
+    if recover == 'complete':
+        assert lifecycle.complete_pd_forward(forward)
+    else:
+        lifecycle.drain_pd_forwards()
+    lifecycle.drain_pd_forwards()
+    assert len(calls) == 3 and calls[0] != calls[1] == calls[2]
+    assert not lifecycle.has_pending_pd_forwards()
+    assert not lifecycle._pd_deferred and not lifecycle._pd_deferred_states
+    assert pages.get_num_free_gpu_blocks() == 8
+    assert not states._runtime_state_refs
+    assert {states.allocate_state(), states.allocate_state()} == set(slots)
+
+
+def test_pd_state_release_is_idempotent_and_completion_is_ordered():
+    scheduler = make_stateful_pd_scheduler()
+    lifecycle, states = scheduler.sequence_lifecycle, scheduler.state_manager
+    seq = scheduler.add_session(1).add_sequence([1])
+    states.allocate(seq)
+    slot = seq.logical_state
+    first = lifecycle.submit_pd_forward([seq])
+    last = lifecycle.submit_pd_forward([seq])
+    lifecycle.release_paging_resources(seq)
+    lifecycle.release_paging_resources(seq)
+    assert list(lifecycle._pd_deferred_states[last]) == [slot]
+    assert states._runtime_state_refs == {slot: 1}
+
+    for invalid in (last, last + 1):
+        with pytest.raises(RuntimeError, match='Out-of-order'):
+            lifecycle.complete_pd_forward(invalid)
+    assert lifecycle._pd_completed == 0
+    assert not lifecycle.complete_pd_forward(first)
+    with pytest.raises(RuntimeError, match='Out-of-order'):
+        lifecycle.complete_pd_forward(first)
+    assert states._runtime_state_refs == {slot: 1}
+    assert lifecycle.complete_pd_forward(last)
+    with pytest.raises(RuntimeError, match='Out-of-order'):
+        lifecycle.complete_pd_forward(last)
+    assert not states._runtime_state_refs
+
+
+@pytest.mark.parametrize(('role', 'compact', 'forward'), [
+    (EngineRole.Hybrid, False, 'none'),
+    (EngineRole.Prefill, False, 'none'),
+    (EngineRole.Decode, True, 'pending'),
+    (EngineRole.Decode, False, 'completed'),
+])
+def test_paging_release_without_pending_legacy_pd_state(role, compact, forward):
+    scheduler = make_stateful_pd_scheduler(role, compact=compact)
+    lifecycle, states = scheduler.sequence_lifecycle, scheduler.state_manager
+    seq = scheduler.add_session(1).add_sequence([1])
+    free = states.get_num_free()
+    states.allocate(seq)
+    if forward != 'none':
+        forward_id = lifecycle.submit_pd_forward([seq])
+        if forward == 'completed':
+            assert not lifecycle.complete_pd_forward(forward_id)
+    scheduler.end_session(seq.session_id)
+    assert seq.logical_state == -1
+    assert states.get_num_free() == free
+    assert not lifecycle._pd_deferred_states
+    lifecycle.drain_pd_forwards()

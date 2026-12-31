@@ -1,4 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
+from collections import deque
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -36,8 +37,8 @@ class SequenceLifecycle:
         self._hot_swa = hot_swa
         self._pd_submitted = 0
         self._pd_completed = 0
-        self._pd_deferred: dict[int, list[np.ndarray]] = {}
-        self._pd_deferred_states: dict[int, list[int]] = {}
+        self._pd_deferred: dict[int, deque[np.ndarray]] = {}
+        self._pd_deferred_states: dict[int, deque[int]] = {}
 
     def submit_pd_forward(self, seqs: list[SchedulerSequence]) -> int:
         """Record table users before dispatch can yield to session cleanup."""
@@ -59,25 +60,35 @@ class SequenceLifecycle:
         # Only teardown needs a copy of the whole table. Deduplication passes
         # the IDs it replaced, which are no longer in the live table.
         removed = seq.logical_blocks.get_real_blocks().copy() if blocks is None else np.asarray(blocks, dtype=np.int64)
-        self._pd_deferred.setdefault(seq.pd_forward_id, []).append(removed)
+        self._pd_deferred.setdefault(seq.pd_forward_id, deque()).append(removed)
         return True
 
+    def has_pending_pd_forwards(self) -> bool:
+        """Report outstanding forward acknowledgments or deferred resources."""
+        return self._pd_completed < self._pd_submitted or bool(self._pd_deferred or self._pd_deferred_states)
+
     def complete_pd_forward(self, forward_id: int) -> bool:
-        """Retire an acknowledged forward and report released table
-        references."""
+        """Retire an acknowledged forward and report released paging references."""
         if forward_id != self._pd_completed + 1 or forward_id > self._pd_submitted:
             raise RuntimeError('Out-of-order PD forward completion.')
+        blocks = self._pd_deferred.get(forward_id)
+        states = self._pd_deferred_states.get(forward_id)
+        # Keep the failing item and any later items available for a retry.
+        while blocks:
+            self._block_manager.release_logical_blocks(blocks[0])
+            blocks.popleft()
+        while states:
+            self._state_manager.free_state(states[0])
+            states.popleft()
+        self._pd_deferred.pop(forward_id, None)
+        self._pd_deferred_states.pop(forward_id, None)
         self._pd_completed = forward_id
-        batch = self._pd_deferred.pop(forward_id, ())
-        for blocks in batch:
-            self._block_manager.release_logical_blocks(blocks)
-        states = self._pd_deferred_states.pop(forward_id, ())
-        for state_id in states:
-            self._state_manager.free_state(state_id)
-        return bool(batch or states)
+        return blocks is not None or states is not None
 
     def drain_pd_forwards(self) -> None:
-        """Retire discarded or failed dispatches only after worker drain."""
+        """Retire outstanding forwards after workers drain for sleep or shutdown."""
+        # Migration is paused or stopped during this cleanup. Only normal
+        # forward completion wakes the live migration loop.
         while self._pd_completed < self._pd_submitted:
             self.complete_pd_forward(self._pd_completed + 1)
 
@@ -158,7 +169,7 @@ class SequenceLifecycle:
             if isinstance(self._state_manager, StateManager) and not self.can_release_blocks(seq):
                 # Keep legacy state alive for the same forward that still owns its KV pages.
                 self._state_manager.retain_state(seq.logical_state)
-                self._pd_deferred_states.setdefault(seq.pd_forward_id, []).append(seq.logical_state)
+                self._pd_deferred_states.setdefault(seq.pd_forward_id, deque()).append(seq.logical_state)
             self._state_manager.free(seq)
         seq.pd_forward_id = 0
         seq.set_step(0)

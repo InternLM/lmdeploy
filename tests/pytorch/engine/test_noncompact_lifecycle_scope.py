@@ -138,7 +138,8 @@ def test_engine_finally_keeps_baseline_release(monkeypatch, compact):
     from lmdeploy.pytorch.engine.engine import Engine
 
     engine = Engine.__new__(Engine)
-    engine.scheduler = SimpleNamespace(pd_coordinator=SimpleNamespace(has_pending=lambda: False))
+    engine.scheduler = SimpleNamespace(pd_coordinator=SimpleNamespace(has_pending=lambda: False),
+                                       sequence_lifecycle=SimpleNamespace(has_pending_pd_forwards=lambda: False))
     engine.cache_config = SimpleNamespace(compact_state_capacity=object() if compact else None,
                                          use_mooncake_store=False)
     events = []
@@ -169,7 +170,8 @@ def test_mtp_shutdown_orders_broadcast_before_release(monkeypatch, device, tp, m
 
     events = []
     engine = Engine.__new__(Engine)
-    engine.scheduler = SimpleNamespace(pd_coordinator=SimpleNamespace(has_pending=lambda: False))
+    engine.scheduler = SimpleNamespace(pd_coordinator=SimpleNamespace(has_pending=lambda: False),
+                                       sequence_lifecycle=SimpleNamespace(has_pending_pd_forwards=lambda: False))
     engine.cache_config = SimpleNamespace(use_mooncake_store=False)
     engine.specdecode_config = SimpleNamespace(method=method) if method else None
     engine.executor = SimpleNamespace(device_type=device, dist_config=SimpleNamespace(attn_tp=tp),

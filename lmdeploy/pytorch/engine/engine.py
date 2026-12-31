@@ -1131,7 +1131,9 @@ class Engine(EngineBase):
             try:
                 try:
                     hot = getattr(self.scheduler, 'hot_swa', None)
-                    needs_drain = (self.scheduler.pd_coordinator.has_pending() or self.cache_config.use_mooncake_store
+                    needs_drain = (self.scheduler.pd_coordinator.has_pending()
+                                   or self.scheduler.sequence_lifecycle.has_pending_pd_forwards()
+                                   or self.cache_config.use_mooncake_store
                                    or bool(hot and (hot.index.capacity or hot.pending or hot.retained)))
                     try:
                         if needs_drain:

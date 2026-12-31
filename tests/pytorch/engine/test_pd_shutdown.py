@@ -9,7 +9,7 @@ import pytest
 from lmdeploy.pytorch.disagg.messages import PDTransferResult
 from lmdeploy.pytorch.engine.engine import Engine
 from tests.pytorch.engine.test_pd_failure_recovery import make_transfer
-from tests.pytorch.paging.test_pd_coordinator import make_export
+from tests.pytorch.paging.test_pd_coordinator import make_export, make_stateful_pd_scheduler
 
 
 @pytest.mark.parametrize('terminal', ['completed', 'failed_drained'])
@@ -156,3 +156,52 @@ def test_mp_pd_timeout_uses_process_termination_and_join():
     executor.release = Mock()
     executor.terminate()
     executor.release.assert_called_once()
+
+
+
+@pytest.mark.parametrize('state_only', [False, True])
+def test_engine_shutdown_drains_pending_pd_forward_without_transfers(monkeypatch, state_only):
+    from lmdeploy.pytorch.engine import engine_loop
+
+    scheduler = make_stateful_pd_scheduler()
+    lifecycle, states = scheduler.sequence_lifecycle, scheduler.state_manager
+    seq = scheduler.add_session(1).add_sequence([1])
+    if state_only:
+        states.allocate(seq)
+    forward = lifecycle.submit_pd_forward([seq])
+    slot = seq.logical_state
+    scheduler.end_session(seq.session_id)
+    assert not scheduler.sessions and not scheduler.pd_coordinator.has_pending()
+    assert not scheduler.cache_config.use_mooncake_store and scheduler.hot_swa is None
+
+    engine = Engine.__new__(Engine)
+    engine.scheduler, engine.cache_config = scheduler, scheduler.cache_config
+    engine._block_new_inputs = Mock()
+    loop = SimpleNamespace(migration_event=None, start=Mock(), stop=Mock(), wait_tasks=AsyncMock(),
+                           drain_pd_transfers=AsyncMock())
+    monkeypatch.setattr(engine_loop, 'build_engine_loop', lambda _: loop)
+    events = []
+
+    async def drain():
+        loop.stop.assert_called_once()
+        assert lifecycle._pd_completed < forward
+        if state_only:
+            assert states._runtime_state_refs == {slot: 1}
+        events.append('worker drain')
+
+    finish = scheduler.finish_kv_transfers_after_worker_drain
+
+    def finish_after_drain():
+        assert events == ['worker drain']
+        finish()
+        assert lifecycle._pd_completed == forward
+        assert not states._runtime_state_refs
+        events.append('retire paging')
+
+    monkeypatch.setattr(scheduler, 'finish_kv_transfers_after_worker_drain', finish_after_drain)
+    engine.executor = Mock(drain_for_shutdown=AsyncMock(side_effect=drain),
+                           release=lambda: events.append('release'))
+    asyncio.run(engine.async_loop())
+    assert events == ['worker drain', 'retire paging', 'release']
+    engine.executor.drain_for_shutdown.assert_awaited_once()
+    loop.drain_pd_transfers.assert_not_awaited()
