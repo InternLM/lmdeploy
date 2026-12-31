@@ -49,7 +49,7 @@ async def stream_response(parsed_stream,
         model=model_name,
         status='in_progress',
         **response_metadata_kwargs(request),
-    ).model_dump(exclude_none=True)
+    ).model_dump(exclude_none=True, by_alias=True)
     yield _sse('response.created', {'type': 'response.created', 'sequence_number': 0, 'response': initial_response})
     yield _sse('response.in_progress', {
         'type': 'response.in_progress',
@@ -391,6 +391,6 @@ async def stream_response(parsed_stream,
         {
             'type': terminal_event,
             'sequence_number': sequence_number,
-            'response': final_response.model_dump(exclude_none=True),
+            'response': final_response.model_dump(exclude_none=True, by_alias=True),
         },
     )
