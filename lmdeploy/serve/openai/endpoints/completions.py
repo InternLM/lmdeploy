@@ -281,7 +281,7 @@ def register(router: APIRouter, server_context) -> None:
             random_seed=request.seed,
             **pd_options,
         )
-        prepared_requests = await asyncio.gather(*[
+        preprocessors = [
             server_context.async_engine.preprocess(prompt if input_ids is None else None,
                                                    session,
                                                    input_ids=input_ids,
@@ -291,7 +291,14 @@ def register(router: APIRouter, server_context) -> None:
                                                    trace_model=model_name,
                                                    trace_prompt_index=prompt_index)
             for prompt_index, (prompt, session) in enumerate(zip(request.prompt, sessions))
-        ], return_exceptions=True)
+        ]
+        try:
+            prepared_requests = await asyncio.gather(*preprocessors, return_exceptions=True)
+        except asyncio.CancelledError:
+            # Prompts that already finished preprocessing won't see the cancellation.
+            for session in sessions:
+                server_context.session_manager.remove(session)
+            raise
         preprocess_error = next((result for result in prepared_requests if isinstance(result, BaseException)), None)
         if preprocess_error is not None:
             for result in prepared_requests:
