@@ -29,3 +29,4 @@ class PrefillMetrics:
     preemption_wait_seconds: float
     preemption_count: int
     reschedule_count: int
+    pd_import: bool = False

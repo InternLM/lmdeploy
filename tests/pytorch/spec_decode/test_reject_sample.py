@@ -121,7 +121,7 @@ def test_filter_spec_logits_matches_separate_sampling(monkeypatch, policy):
     monkeypatch.setattr(FusedLogitsProcessor, '_sort_logits', record_sort)
     torch.manual_seed(42)
     drafts, sampled = processor.filter_spec_logits(logits, bonus)
-    assert calls == [batch if policy == 'unfiltered' else batch * width]
+    assert calls == ([] if policy == 'unfiltered' else [batch * width])
     torch.testing.assert_close(sampled, expected)
     torch.testing.assert_close(drafts, reference.view_as(logits)[:, :-1])
     torch.testing.assert_close(logits, original)
@@ -436,7 +436,8 @@ class TestRejectSample:
 
 
 @pytest.mark.parametrize('backend, arch, warp_size', [('cuda', 90, 32), ('hip', 'gfx942', 64)])
-def test_recovery_kernel_compiles(backend, arch, warp_size):
+@pytest.mark.parametrize('row_map', [None, '*i32', '*i64'])
+def test_recovery_kernel_compiles(backend, arch, warp_size, row_map):
     import triton
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource
@@ -446,10 +447,13 @@ def test_recovery_kernel_compiles(backend, arch, warp_size):
     signature = dict(
         partial_scores_ptr='*fp32', partial_tokens_ptr='*i64', num_rejected_tokens_ptr='*i64',
         draft_token_ids_ptr='*i64', draft_probs_ptr='*fp32', target_probs_ptr='*fp32',
+        row_map_ptr=row_map or 'constexpr', map_stride_b='i32', map_stride_s='i32',
         random_seeds_ptr='*i64', random_offsets_ptr='*i64', is_greedy_ptr='*i1',
         seed_stride='i32', offset_stride='i32', num_spec_tokens='i32', vocab_size='i32', num_vocab_blocks='i32')
-    source = ASTSource(_sample_recovered_tokens_kernel, signature,
-                       constexprs=dict(BLOCK_SIZE=1024, NO_DRAFT_PROBS=True))
+    constants = dict(BLOCK_SIZE=1024, NO_DRAFT_PROBS=row_map is None)
+    if row_map is None:
+        constants['row_map_ptr'] = None
+    source = ASTSource(_sample_recovered_tokens_kernel, signature, constexprs=constants)
     triton.compile(source, target=GPUTarget(backend, arch, warp_size))
 
 

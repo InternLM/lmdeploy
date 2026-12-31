@@ -1,7 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import asyncio
+import math
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from lmdeploy.messages import EngineOutput, ResponseType
@@ -238,9 +239,10 @@ class EngineWorkerBase:
         """Wakeup."""
         return self.engine.wakeup(tags)
 
-    def update_params(self, request: Any):
-        """Update params."""
-        return self.engine.update_params(request)
+    async def update_params(self, request: Any):
+        """Allow the scheduler to finish admitted forwards before live
+        writes."""
+        return await self.engine.async_update_params(request)
 
     async def get_checkpoint_engine_status(self):
         """Get checkpoint-engine readiness."""
@@ -305,15 +307,40 @@ class EngineOutputGather:
             self._output[stream_id] = EngineOutput(status=None, token_ids=[], logprobs=None)
         return self._output[stream_id]
 
+    @staticmethod
+    def _merge_metrics(output, result):
+        previous, current = output.req_metrics, result.req_metrics
+        if previous is None and not output.token_ids:
+            return current
+        # An empty FINISH can replace the last token batch in the mailbox.
+        latest = previous if output.token_ids and not result.token_ids else current
+        first = getattr(previous, 'first_token_timestamp', 0.0)
+        if not first and previous is not None and len(output.token_ids) == 1:
+            first = previous.token_timestamp
+        first = first or getattr(latest, 'first_token_timestamp', 0.0)
+        if previous is not None and 0 < previous.token_timestamp < first:
+            # Advancing the last timestamp must not make a reversed first boundary look valid.
+            first = math.nan
+        prefill = getattr(previous, 'prefill', None) or getattr(current, 'prefill', None)
+        if latest is None:
+            if previous is None and prefill is None:
+                return None
+            # Keep the summary without attributing an earlier timestamp or draft to this batch.
+            latest = replace(previous or current, token_timestamp=0.0, first_token_timestamp=first, spec_info=None)
+        elif prefill is latest.prefill and first == latest.first_token_timestamp:
+            return latest
+        else:
+            latest = replace(latest, first_token_timestamp=first)
+        if prefill is not None:
+            latest.prefill = prefill
+        return latest
+
     def add(self, stream_id, result):
         if not isinstance(result, EngineOutput):
             return
         output = self.get(stream_id)
+        output.req_metrics = self._merge_metrics(output, result)
         output.token_ids.extend(result.token_ids or [])
-        metrics = result.req_metrics
-        if (metrics is not None and getattr(metrics, 'prefill', None) is not None
-                and (output.req_metrics is None or getattr(output.req_metrics, 'prefill', None) is None)):
-            output.req_metrics = metrics
         if result.logprobs is not None:
             if output.logprobs is None:
                 output.logprobs = []
@@ -327,11 +354,7 @@ class EngineOutputGather:
             return result
         result.token_ids = output.token_ids or []
         result.logprobs = output.logprobs
-        if output.req_metrics is not None:
-            if result.req_metrics is None:
-                result.req_metrics = output.req_metrics
-            else:
-                result.req_metrics.prefill = output.req_metrics.prefill
+        result.req_metrics = output.req_metrics
         return result
 
     def discard(self, stream_id):

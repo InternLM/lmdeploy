@@ -18,13 +18,31 @@ def register_config(model_type: str):
         # Standalone Kimi EAGLE checkpoints do not provide an auto_map.
         from .configuration_kimi_k2 import KimiK2Config
         AutoConfig.register(KimiK2Config.model_type, KimiK2Config)
+    elif model_type == 'deepseek_v41':
+        from .configuration_deepseek_v41 import DeepseekV41Config
+        AutoConfig.register(DeepseekV41Config.model_type, DeepseekV41Config)
+    elif model_type == 'deepseek_v41_text':
+        from .configuration_deepseek_v41 import DeepseekV41TextConfig
+        AutoConfig.register(DeepseekV41TextConfig.model_type, DeepseekV41TextConfig)
+    elif model_type == 'deepseek_v41_vision':
+        from .configuration_deepseek_v41 import DeepseekV41VisionConfig
+        AutoConfig.register(DeepseekV41VisionConfig.model_type, DeepseekV41VisionConfig)
     else:
         logger.debug(f'Can not register config for model_type: {model_type}')
 
 
+def _finalize_config(config, pretrained_model_name_or_path: str):
+    if getattr(config, 'model_type', None) in ('deepseek_v41', 'deepseek_v41_text') and not getattr(
+            config, '_model_path', None):
+        from .configuration_deepseek_v41 import _normalize_model_path
+        config._model_path = _normalize_model_path(pretrained_model_name_or_path)
+    return config
+
+
 def config_from_pretrained(pretrained_model_name_or_path: str, **kwargs):
     try:
-        return AutoConfig.from_pretrained(pretrained_model_name_or_path, **kwargs)
+        return _finalize_config(AutoConfig.from_pretrained(pretrained_model_name_or_path, **kwargs),
+                                pretrained_model_name_or_path)
     except Exception as error:
         logger.debug(f'AutoConfig.from_pretrained failed: {error}, try register config manually.')
 
@@ -40,6 +58,8 @@ def config_from_pretrained(pretrained_model_name_or_path: str, **kwargs):
         kwargs['trust_remote_code'] = trust_remote_code
     register_config(model_type)
     try:
-        return AutoConfig.from_pretrained(pretrained_model_name_or_path, **kwargs)
+        return _finalize_config(AutoConfig.from_pretrained(pretrained_model_name_or_path, **kwargs),
+                                pretrained_model_name_or_path)
     except Exception:
-        return PretrainedConfig.from_pretrained(pretrained_model_name_or_path, **kwargs)
+        return _finalize_config(PretrainedConfig.from_pretrained(pretrained_model_name_or_path, **kwargs),
+                                pretrained_model_name_or_path)

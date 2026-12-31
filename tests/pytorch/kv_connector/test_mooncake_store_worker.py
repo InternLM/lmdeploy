@@ -2088,6 +2088,7 @@ def test_rl_failed_commit_then_full_refresh_restores_only_new_routes(tmp_path, m
     monkeypatch.setattr(worker_module, '_get_local_hostname', lambda: 'localhost')
     agent = module.BaseModelAgent.__new__(module.BaseModelAgent)
     agent.cache_config = cfg
+    agent.backend_config = SimpleNamespace(eager_mode=False)
     agent.state = module.SleepWakeupState(is_sleeping=False)
     agent.dist_config = SimpleNamespace(world_size=2, dp=1)
     agent.dist_ctx = SimpleNamespace(rank=0, cpu_group=object())
@@ -2109,7 +2110,10 @@ def test_rl_failed_commit_then_full_refresh_restores_only_new_routes(tmp_path, m
     peer = 'different'
 
     def gather(out, local, group):
-        out[:] = [local, (peer, None)]
+        if isinstance(local, tuple) and len(local) == 2 and isinstance(local[0], str):
+            out[:] = [local, (peer, None)]
+        else:
+            out[:] = [local, local]
 
     monkeypatch.setattr(module.dist, 'all_gather_object', gather)
 

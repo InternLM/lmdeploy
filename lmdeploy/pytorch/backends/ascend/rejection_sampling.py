@@ -7,8 +7,10 @@ from ..default.rejection_sampling import DefaultRejectionSamplingImpl
 class AscendRejectionSamplingImpl(DefaultRejectionSamplingImpl):
     """Select the portable sampler or the optional Ascend Triton kernels."""
 
+    supports_target_row_map = False
+
     def forward(self, target_logits, draft_token_ids, bonus_token_ids, *, is_greedy,
-                random_seeds, random_offsets, draft_probs=None):
+                random_seeds, random_offsets, draft_probs=None, greedy_target_token_ids=None):
         import os
         from types import SimpleNamespace
 
@@ -17,7 +19,8 @@ class AscendRejectionSamplingImpl(DefaultRejectionSamplingImpl):
         if os.getenv('DLINFER_ASCEND_REJECT_SAMPLE_USE_TRITON', '0') != '1':
             return super().forward(
                 target_logits.float(), draft_token_ids, bonus_token_ids, is_greedy=is_greedy,
-                random_seeds=random_seeds, random_offsets=random_offsets, draft_probs=draft_probs)
+                random_seeds=random_seeds, random_offsets=random_offsets, draft_probs=draft_probs,
+                greedy_target_token_ids=greedy_target_token_ids)
 
         from lmdeploy.pytorch.kernels.ascend.triton_ops.reject_sample import rejection_sample
 

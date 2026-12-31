@@ -44,6 +44,8 @@ class MacaOpsBackend(DefaultOpsBackend):
         from ..rejection_sampling import RejectionSamplingBuildSpec
 
         if isinstance(spec, SiluAndMulBuildSpec):
+            if spec.swiglu_limit is not None:
+                return super().build_op(spec, enable_deterministic=enable_deterministic)
             from .activation import MacaSiluAndMulImpl
 
             return cast(ImplT, MacaSiluAndMulImpl(spec.inplace))

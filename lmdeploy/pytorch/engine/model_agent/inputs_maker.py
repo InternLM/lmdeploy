@@ -178,8 +178,11 @@ class DPForwardInputsMaker:
         if forward_inputs is None:
             forward_inputs = self._make_dummy_forward_inputs()
         elif forward_inputs['inputs'] is None and forward_inputs['delta'] is None:
-            assert forward_inputs['kv_connector_metadata'] is not None
-            forward_inputs.update(self._make_dummy_forward_inputs())
+            if forward_inputs['kv_connector_metadata'] is None:
+                # Pure local copies do not enter world collectives or consume a DP round.
+                assert forward_inputs['cache_inputs'].hot_swa_flush_plan
+            else:
+                forward_inputs.update(self._make_dummy_forward_inputs())
 
         return forward_inputs
 

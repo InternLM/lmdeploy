@@ -75,15 +75,19 @@ def _scatter_block(
     if block_id < 0 or block_id >= num_gpu_blocks:
         raise ValueError(
             f'physical block ID {block_id} is outside [0, {num_gpu_blocks})')
-    addresses = [
-        registration.address + block_id * block_size
-        for registration, block_size in zip(
-            registrations,
-            row_block_sizes,
-            strict=True,
-        )
-    ]
-    return addresses, list(row_block_sizes)
+    addresses, sizes = [], []
+    for registration, size in zip(registrations, row_block_sizes, strict=True):
+        # A single owner registration can span multiple layer-major rows.
+        # Taking a contiguous slice of their combined size would cross pages.
+        base = registration.address + block_id * size
+        addresses.append(base)
+        sizes.append(size)
+        if registration.num_rows > 1:
+            stride = num_gpu_blocks * size
+            for row in range(1, registration.num_rows):
+                addresses.append(base + row * stride)
+                sizes.append(size)
+    return addresses, sizes
 
 
 def _state_row_layout(

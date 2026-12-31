@@ -200,6 +200,8 @@ class CausalConv1dTilelangImpl(CausalConv1dImpl):
         conv_state: torch.Tensor,
         metadata: GatedDeltaMeta,
         activation: str,
+        *,
+        pcg_prefill: bool = False,
     ) -> torch.Tensor:
         """Shared indexed Qwen/KDA convolution; inputs/outputs are unit
         views."""
@@ -222,7 +224,7 @@ class CausalConv1dTilelangImpl(CausalConv1dImpl):
             x.transpose(1, 2), weight, conv_state,
             ssm_state_meta.input_state_ids, ssm_state_meta.output_state_ids[:, 0],
             seq_idx=ssm_prefill_meta.seq_idx, cu_seqlens=ssm_prefill_meta.cu_seqlens,
-            bias=bias, activation=activation,
+            bias=bias, activation=activation, pcg_prefill=pcg_prefill,
             checkpoint_ids=ssm_prefill_meta.checkpoint_ids, checkpoint_offsets=ssm_prefill_meta.checkpoint_offsets)
         return output.transpose(1, 2)
 

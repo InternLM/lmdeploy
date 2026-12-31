@@ -1,5 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import enum
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -228,9 +229,16 @@ class SequenceMeta:
     # Zero uses checkpoint-cut scheduling; positive enables direct internal
     # exports at this relative chunk stride (final boundaries always work).
     compact_prefill_checkpoint_stride: int = 0
+    # Non-compact model-supported internal prefill checkpoint export stride (0 keeps legacy cuts).
+    internal_prefill_checkpoint_stride: int = 0
+    prefix_reuse_alignment: int = 0
+    prefix_replay_tail: int = 1
+    # Max unaligned tail length allowed past an internal prefill checkpoint boundary before cutting.
+    internal_prefill_checkpoint_max_tail: int = 128
     store_checkpoint_interval: int = 0
     prefix_cache_checkpoint_block_size: int = 0
     prefix_cache_token_lookahead: int = 0
+    enable_metrics: bool = False
 
 
 class SequenceManager:
@@ -267,6 +275,8 @@ class SequenceManager:
         status_map = self._status_seq_map[status]
         self._seq_map[seq_id] = seq
         status_map[seq_id] = seq
+        if status == MessageStatus.WAITING:
+            seq.waiting_since = time.monotonic()
 
     def unregister_sequence(self, seq: 'SchedulerSequence'):
         """Remove a sequence from the global and status indexes."""
@@ -288,6 +298,8 @@ class SequenceManager:
         if seq_id in old_status_map:
             old_status_map.pop(seq_id)
             new_status_map[seq_id] = seq
+            if new_status == MessageStatus.WAITING:
+                seq.waiting_since = time.monotonic()
 
 
 def _to_ndarray(token_ids) -> np.ndarray:
@@ -575,7 +587,7 @@ class HistoryLogits(_HistoryDataBase):
             return None
 
         logits_np = self.get_real()
-        return torch.frombuffer(logits_np, dtype=self._torch_dtype).view(logits_np.shape)
+        return torch.from_numpy(np.ascontiguousarray(logits_np)).view(self._torch_dtype)
 
     def clone(self):
         """clone."""
@@ -711,11 +723,16 @@ class SchedulerSequence:
     cached_tokens: int = 0
     # API usage follows P's cache reuse; D's local paging statistics stay separate.
     remote_prefill_cached_tokens: int | None = None
+    # Keep usage stable across later chunks and replays even without a trace.
+    prompt_cache_pending: bool = False
     prefill_trace: 'PrefillTrace | None' = None
+    waiting_since: float = 0.0
 
     def reset_prefill_trace(self):
-        """Start an independent summary for each input turn."""
-        if TRACE_ENABLED:
+        """Start independent cache usage and an optional summary for each input
+        turn."""
+        self.prompt_cache_pending = True
+        if TRACE_ENABLED or self._seq_meta.enable_metrics:
             from lmdeploy.pytorch.trace import PrefillTrace
             self.prefill_trace = PrefillTrace()
         else:
@@ -986,6 +1003,11 @@ class SchedulerSequence:
 
         block_size = self.block_size if block_size is None else block_size
         lookahead = self._seq_meta.prefix_cache_token_lookahead
+        alignment = self._seq_meta.prefix_reuse_alignment
+        if alignment:
+            from math import lcm
+            block_size = lcm(block_size, alignment)
+            step = min(step, max(0, self.num_valid_ids - max(lookahead, self._seq_meta.prefix_replay_tail)))
         spans = [(max(0, span.start - lookahead), span.end) for span in self.prefix_cache.multimodal_spans]
         spans.extend((max(0, emb.start - lookahead), emb.end) for emb in self.history_embeddings.embeddings)
         if len(spans) == 0:
@@ -1005,6 +1027,9 @@ class SchedulerSequence:
 
     def get_prefix_cache_max_candidate_step(self):
         """Get the exclusive raw prefix-reuse limit before safety rewinds."""
+        if self.return_ce_loss or self.return_logits:
+            # Neither owner blocks nor an exact checkpoint contain prompt scores.
+            return 0
         max_step = self.num_valid_ids - 1
         logprob_start = self.logprob_start_pos
         if logprob_start >= 0:
