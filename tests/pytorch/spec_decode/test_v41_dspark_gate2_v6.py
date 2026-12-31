@@ -182,10 +182,15 @@ def test_store_clean_rejection_restores_exact_prior_state(worker, pending):
 
 
 def _vote_prewrite(rank, rendezvous):
+    import gc
+    import os
     from datetime import timedelta
 
     import torch.distributed as dist
+
+    os.environ.setdefault('GLOO_SOCKET_IFNAME', 'lo')
     dist.init_process_group('gloo', init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=45))
+    agent = None
     try:
         with pytest.MonkeyPatch.context() as patch:
             agent = gate.worker.__wrapped__(patch)
@@ -220,8 +225,14 @@ def _vote_prewrite(rank, rendezvous):
                 else:
                     with pytest.raises(RuntimeError, match='successful full weight commit'):
                         agent.wakeup(['kv_cache'])
+        dist.barrier()
     finally:
-        dist.destroy_process_group()
+        if agent is not None:
+            agent.dist_ctx = None
+            agent = None
+        gc.collect()
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 def test_two_rank_store_zero_write_and_peer_dirty_vote(tmp_path):
@@ -523,6 +534,8 @@ def test_p1_s2_1_and_2_spec_cudagraph_state_lifecycle_and_fail_closed(monkeypatc
 
 
 def _exercise_p1_s2_3_validate_before_tp_finalize(rank, rendezvous):
+    import gc
+    import os
     from contextlib import nullcontext
     from datetime import timedelta
     from unittest.mock import patch
@@ -532,8 +545,10 @@ def _exercise_p1_s2_3_validate_before_tp_finalize(rank, rendezvous):
     from lmdeploy.pytorch.engine.model_agent import agent as agent_mod
     from lmdeploy.pytorch.engine.model_agent.agent import BaseModelAgent
 
+    os.environ.setdefault('GLOO_SOCKET_IFNAME', 'lo')
     dist.init_process_group('gloo', init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=20))
     tp_pg = dist.new_group(backend='gloo')
+    agent = None
     try:
         agent = BaseModelAgent.__new__(BaseModelAgent)
         agent.cache_config = SimpleNamespace(kv_transfer_config=None)
@@ -585,8 +600,15 @@ def _exercise_p1_s2_3_validate_before_tp_finalize(rank, rendezvous):
             with pytest.raises(RuntimeError, match='Unpaired FP8 scale on rank 1'):
                 agent._finalize_updated_weights()
         assert tp_finalizes == 0 and aborts == 1
+        dist.barrier()
     finally:
-        dist.destroy_process_group()
+        if agent is not None:
+            agent.dist_ctx = None
+            agent = None
+        tp_pg = None
+        gc.collect()
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 def test_p1_s2_3_weight_manifest_includes_dtype_and_validates_before_tp_finalize(tmp_path):
@@ -615,6 +637,7 @@ def test_p1_s2_3_weight_manifest_includes_dtype_and_validates_before_tp_finalize
 
 def _exercise_p1_s2_4_unfrozen_engram_ipc_and_update_params(rank, rendezvous):
     import base64
+    import gc
     import os
     import pickle
     from contextlib import nullcontext
@@ -628,8 +651,10 @@ def _exercise_p1_s2_4_unfrozen_engram_ipc_and_update_params(rank, rendezvous):
     from lmdeploy.serve.openai.protocol import UpdateParamsRequest, UpdateWeightsFromIPCRequest
 
     os.environ['LMDEPLOY_V41_ENGRAM_FROZEN'] = '0'
+    os.environ.setdefault('GLOO_SOCKET_IFNAME', 'lo')
     dist.init_process_group('gloo', init_method=rendezvous, world_size=2, rank=rank, timeout=timedelta(seconds=20))
     engram_pg = dist.new_group(backend='gloo')
+    agent = None
     try:
         agent = BaseModelAgent.__new__(BaseModelAgent)
         agent.cache_config = SimpleNamespace(kv_transfer_config=None)
@@ -761,8 +786,15 @@ def _exercise_p1_s2_4_unfrozen_engram_ipc_and_update_params(rank, rendezvous):
                 with pytest.raises(Exception):
                     agent.update_params(req)
             assert not engram_loads
+        dist.barrier()
     finally:
-        dist.destroy_process_group()
+        if agent is not None:
+            agent.dist_ctx = None
+            agent = None
+        engram_pg = None
+        gc.collect()
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 def test_p1_s2_4_unfrozen_engram_ipc_asymmetric_buckets_and_update_params_preflight(tmp_path):
