@@ -3,7 +3,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
@@ -11,6 +11,7 @@ import torch
 from torch.profiler import record_function
 
 from lmdeploy.messages import RequestMetrics
+from lmdeploy.metrics.stats import SpeculativeDecodingStats
 from lmdeploy.pytorch.disagg.config import PD_RENEW_INTERVAL, PD_SHUTDOWN_TIMEOUT, EngineRole
 from lmdeploy.pytorch.disagg.conn.protocol import PDControlRequest
 from lmdeploy.pytorch.disagg.messages import MigrationExecutionBatch, PDTransferResult
@@ -303,6 +304,9 @@ class EngineLoop:
     def _send_resp(self, out: InferOutput):
         """Send response."""
         logprobs = None if out.resp.data is None else out.resp.data.get('logprobs', None)
+        # A second send can replace an unread response even across queue drains.
+        if out.resp.data and out.resp.event.is_set():
+            out.req_metrics = SpeculativeDecodingStats.coalesce(out.resp.data.get('req_metrics'), out.req_metrics)
         if out.finish:
             resp_type = ResponseType.FINISH
         elif out.resp.is_done:
@@ -342,11 +346,12 @@ class EngineLoop:
         self._log_resps(step_outputs)
         self._update_logprobs(step_outputs)
 
-        is_done = set()
+        pending = {}
         for out in reversed(step_outputs):
-            if out.session_id in is_done:
-                continue
-            is_done.add(out.session_id)
+            latest = pending.setdefault(out.session_id, out)
+            if latest is not out:
+                latest.req_metrics = SpeculativeDecodingStats.coalesce(out.req_metrics, latest.req_metrics)
+        for out in pending.values():
             self._send_resp(out)
 
     async def send_response_loop(self):
@@ -569,9 +574,13 @@ class EngineLoop:
             logger.info('PD multimodal recompute requested: session=%s seq=%s generated=%s',
                         seq.session_id, seq.seq_id, seq.num_new_tokens)
             # A coalesced media request carries prior tokens. Keep their original timing.
+            metrics = seq.resp.req_metrics
+            if metrics is not None and metrics.spec_info:
+                # The control message reuses token timing but performs no new verification.
+                metrics = replace(metrics, spec_info=None)
             output = InferOutput(session_id=seq.session_id, resp=seq.resp,
                                  token_ids=seq.generated_ids.copy(), input_multimodals_request=seq.seq_id,
-                                 req_metrics=seq.resp.req_metrics)
+                                 req_metrics=metrics)
             self.resp_queue.put_nowait({seq.session_id: output})
         self.has_runable_event.set()
 

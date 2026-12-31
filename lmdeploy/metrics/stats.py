@@ -3,11 +3,19 @@
 
 import math
 import time
+from copy import copy
 from dataclasses import dataclass
 
 import numpy as np
 
-from lmdeploy.messages import EngineEvent, EngineOutput, ResponseType, ScheduleMetrics, SchedulerPressure
+from lmdeploy.messages import (
+    EngineEvent,
+    EngineOutput,
+    RequestMetrics,
+    ResponseType,
+    ScheduleMetrics,
+    SchedulerPressure,
+)
 
 
 @dataclass
@@ -366,10 +374,42 @@ class SpeculativeDecodingStats:
 
     def update_from_output(self, outputs: EngineOutput):
         """Update from engine output."""
-        spec_info = getattr(outputs.req_metrics, 'spec_info', None)
-        if spec_info:
-            self.update_per_draft(spec_info['num_draft_tokens'], spec_info['num_accepted_tokens'],
-                                  spec_info.get('num_verified_tokens'))
+        metrics = outputs.req_metrics
+        self._add_history(getattr(metrics, 'spec_history', None))
+        self._add_round(getattr(metrics, 'spec_info', None))
+
+    def _add_history(self, history):
+        if history is None:
+            return
+        self.num_drafts += history.num_drafts
+        self.num_draft_tokens += history.num_draft_tokens
+        self.num_accepted_tokens += history.num_accepted_tokens
+        width = history.num_spec_tokens
+        self.num_draft_tokens_per_pos[:width] += history.num_draft_tokens_per_pos
+        self.num_accepted_tokens_per_pos[:width] += history.num_accepted_tokens_per_pos
+
+    def _add_round(self, info):
+        if info:
+            self.update_per_draft(info['num_draft_tokens'], info['num_accepted_tokens'],
+                                  info.get('num_verified_tokens'))
+
+    @classmethod
+    def coalesce(cls, previous: RequestMetrics | None, latest: RequestMetrics | None):
+        """Carry earlier drafts forward without changing the latest batch's
+        timing or mutating either input."""
+        if previous is None or (not previous.spec_info and previous.spec_history is None):
+            return latest
+        merged = copy(latest) if latest is not None else RequestMetrics()
+        # A slow reader can merge arbitrarily many rounds. Bound storage by the widest proposal.
+        width = max((previous.spec_info or {}).get('num_draft_tokens', 0),
+                    getattr(previous.spec_history, 'num_spec_tokens', 0),
+                    getattr(merged.spec_history, 'num_spec_tokens', 0), 1)
+        history = cls(width)
+        history._add_history(previous.spec_history)
+        history._add_round(previous.spec_info)
+        history._add_history(merged.spec_history)
+        merged.spec_history = history
+        return merged
 
     def update_per_draft(self, num_draft_tokens: int, num_accepted_tokens: int, num_verified_tokens: int | None = None):
         """Count proposals globally and verified prefixes per position."""

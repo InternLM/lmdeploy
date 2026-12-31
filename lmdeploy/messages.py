@@ -3,7 +3,7 @@ import enum
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 from pydantic.dataclasses import dataclass as pydantic_dataclass
@@ -14,6 +14,9 @@ from lmdeploy.pytorch.disagg.conn.protocol import MigrationRequest
 from .tokenizer import Tokenizer
 from .trace import PrefillMetrics
 from .utils import get_logger
+
+if TYPE_CHECKING:
+    from lmdeploy.metrics.stats import SpeculativeDecodingStats
 
 logger = get_logger('lmdeploy')
 
@@ -991,6 +994,8 @@ class RequestMetrics:
     # Keep absent summaries out of per-token pickle payloads. The first API
     # read after an accepted prefill attaches the summary only once.
     prefill: PrefillMetrics | None = field(default=None, init=False)
+    # Earlier rounds folded into this delivery. spec_info describes only the latest batch.
+    spec_history: 'SpeculativeDecodingStats | None' = field(default=None, init=False)
 
 
 @dataclass
