@@ -34,13 +34,15 @@ def m_grouped_fp8_fp4_gemm_nt_contiguous(
     B, B_scale = b
     M = A.size(0)
     E = B.size(0)
+    if M == 0 or E == 0:
+        return
 
-    # Build exp_start / exp_end from grouped_layout.
+    # Build exp_start / exp_end from grouped_layout without host sync.
     # Input rows are already sorted by expert (after ep_scatter).
     expert_counts = torch.zeros(E, dtype=torch.int64, device=A.device)
-    valid = grouped_layout >= 0
-    valid_layout = grouped_layout[valid]
-    expert_counts.scatter_add_(0, valid_layout.long(), torch.ones_like(valid_layout, dtype=torch.int64))
+    valid = (grouped_layout >= 0).to(torch.int64)
+    safe_layout = grouped_layout.to(torch.int64).clamp_min(0)
+    expert_counts.scatter_add_(0, safe_layout, valid)
     exp_end = expert_counts.cumsum(0)
     exp_start = exp_end - expert_counts
 
@@ -93,6 +95,8 @@ def m_grouped_fp8_fp4_gemm_nt_masked(
     B, B_scale = b
     E = B.size(0)
     max_m = A.size(1)
+    if E == 0 or max_m == 0:
+        return
 
     # Flatten 3D -> 2D for kernel.
     A = A.reshape(E * max_m, A.size(-1))
@@ -105,6 +109,8 @@ def m_grouped_fp8_fp4_gemm_nt_masked(
 
     sorted_idx = torch.arange(E * max_m, device=A.device, dtype=torch.int64)
 
+    eff_m = max(1, min(int(expected_m), max_m))
+    routing_topk = max(1, (eff_m * E) // max_m)
     fused_moe_v4_fp4_kernel_launcher(
         A,
         A_scale,
@@ -115,10 +121,11 @@ def m_grouped_fp8_fp4_gemm_nt_masked(
         exp_start=exp_start,
         exp_end=exp_end,
         top_k=1,
-        num_tokens=E * max_m,
+        num_tokens=max_m,
         expert_offset=0,
         reindex_a=False,
         reindex_c=False,
+        routing_topk=routing_topk,
         is_gate_up=is_gate_up,
     )
 
@@ -127,7 +134,7 @@ def fused_moe_v4_fp4_ep_normal(
     recv_x: torch.Tensor,
     recv_topk_idx: torch.Tensor,
     recv_topk_weights: torch.Tensor,
-    recv_tokens_per_expert: torch.Tensor,
+    recv_tokens_per_expert: torch.Tensor | list[int] | None,
     w1: torch.Tensor,
     w1_scale: torch.Tensor,
     w2: torch.Tensor,
@@ -137,22 +144,17 @@ def fused_moe_v4_fp4_ep_normal(
     swiglu_limit: float = 0.0,
     group_size: int = 128,
     out_dtype: torch.dtype = torch.bfloat16,
+    m_indices: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Prefill EP: contiguous GEMM x2 on dispatcher-permuted tokens.
-
-    The caller (DeepEPTokenDispatcher) has already all-to-all dispatched
-    and permuted tokens by expert. The returned ``recv_x`` is sorted
-    expert-contiguously, so we can directly quantize + GEMM without
-    ep_scatter/ep_gather.  The caller's combine() will handle unpermute
-    + weight multiply + all-to-all combine.
+    """Prefill EP: contiguous GEMM x2 on expert-contiguous tokens.
 
     Args:
-        recv_x: [recv_tokens, K] BF16, already permuted by expert.
-        recv_topk_idx: [recv_tokens, top_k] global expert IDs (unused here,
-            permute was done by dispatcher).
-        recv_topk_weights: [recv_tokens, top_k] float32 (unused here).
-        recv_tokens_per_expert: [num_local_experts] int64, token count per
-            local expert after permute.
+        recv_x: [M, K] BF16 expert-contiguous tokens (either from ``ep_scatter``
+            with ``m_indices`` or pre-permuted rows matching ``recv_tokens_per_expert``).
+        recv_topk_idx: [recv_tokens, top_k] expert IDs (kept for API compatibility).
+        recv_topk_weights: [recv_tokens, top_k] float32 (kept for API compatibility).
+        recv_tokens_per_expert: [num_local_experts] token count per local expert
+            (Tensor or list[int]), used when ``m_indices`` is not provided.
         w1/w1_scale: FP4 gate_up weights [num_local_experts, ...].
         w2/w2_scale: FP4 down weights [num_local_experts, ...].
         num_local_experts: Number of experts on this rank.
@@ -160,17 +162,24 @@ def fused_moe_v4_fp4_ep_normal(
         swiglu_limit: Clamp value for V4 SwiGLU.
         group_size: Quantization group size.
         out_dtype: Output dtype.
+        m_indices: Optional [M] int32 expert id per row (e.g. from ``ep_scatter``).
     """
+    del recv_topk_idx, recv_topk_weights, expert_offset
     M, K = recv_x.size()
     if M <= 0:
         return recv_x.new_empty(0, w2.size(1), dtype=out_dtype)
 
     N = w1.size(1)
 
-    # Build grouped_layout from recv_tokens_per_expert.
-    # Tokens are already contiguous per expert after dispatcher permute.
-    expert_ids = torch.arange(num_local_experts, device=recv_x.device, dtype=torch.int32)
-    m_indices = torch.repeat_interleave(expert_ids, recv_tokens_per_expert.to(torch.int64))
+    if m_indices is None:
+        if recv_tokens_per_expert is None:
+            return recv_x.new_empty(0, w2.size(1), dtype=out_dtype)
+        if isinstance(recv_tokens_per_expert, torch.Tensor):
+            counts = recv_tokens_per_expert.to(device=recv_x.device, dtype=torch.int64)
+        else:
+            counts = torch.tensor(recv_tokens_per_expert, device=recv_x.device, dtype=torch.int64)
+        expert_ids = torch.arange(num_local_experts, device=recv_x.device, dtype=torch.int32)
+        m_indices = torch.repeat_interleave(expert_ids, counts, output_size=M)
 
     # --- Quantize BF16 tokens to FP8 ---
     input_quant, input_scale = quant_fp8(recv_x, group_size, dtype=torch.float8_e4m3fn, scale_fmt='ue8m0')

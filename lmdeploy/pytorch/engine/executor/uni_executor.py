@@ -33,7 +33,8 @@ class UniExecutor(ExecutorBase):
                          model_config=model_config,
                          cache_config=cache_config,
                          backend_config=backend_config,
-                         dist_config=DistConfig(),
+                         dist_config=DistConfig(
+                             enable_deterministic=getattr(backend_config, 'enable_deterministic', False)),
                          misc_config=misc_config,
                          adapters=adapters,
                          device_type=device_type,
@@ -94,6 +95,9 @@ class UniExecutor(ExecutorBase):
     def update_weights_from_ipc(self, request, reject_reason: str | None = None):
         """Receive weights through checkpoint-engine CUDA IPC."""
         return self.model_agent.update_weights_from_ipc(request, reject_reason)
+
+    def update_weights_from_distributed(self, request, reject_reason: str | None = None):
+        return self.model_agent.update_weights_from_distributed(request, reject_reason)
 
     def warmup(self):
         self.model_agent.warmup()

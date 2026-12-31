@@ -69,12 +69,18 @@ class WorkerWrapperBase:
 
         backend = get_backend(self.device_type)
         ep_device = None
-        if (self.device_type == 'cuda' and self.dist_config.ep > 1
-                and self.backend_config.moe_backend == 'deepgemm_mega_moe'):
-            # MegaMoE calls an EP barrier without a device before DeepEP
-            # exchanges tensors. Ray's local CUDA index can differ from rank.
-            ep_device = torch.device('cuda', torch.cuda.current_device())
-            logger.info('Binding the MegaMoE EP group for rank %d to %s.', rank, ep_device)
+        if self.device_type == 'cuda' and self.dist_config.ep > 1:
+            from lmdeploy.pytorch.backends.cuda.comm.policy import requires_ep_device_binding
+
+            if requires_ep_device_binding(
+                self.dist_config,
+                self.backend_config.moe_backend,
+                model_config=getattr(self, 'model_config', None),
+            ):
+                # MegaMoE calls an EP barrier without a device before DeepEP
+                # exchanges tensors. Ray's local CUDA index can differ from rank.
+                ep_device = torch.device('cuda', torch.cuda.current_device())
+                logger.info('Binding the MegaMoE EP group for rank %d to %s.', rank, ep_device)
         self.dist_ctx = DistContext.build(
             rank=self.rank,
             dist_config=self.dist_config,
@@ -136,7 +142,14 @@ class WorkerWrapperBase:
 
     def update_params(self, request: Any):
         """Update params."""
-        self.model_agent.update_params(request)
+        from ..weight_update import WeightUpdateRejected
+        try:
+            self.model_agent.update_params(request)
+        except Exception as exc:
+            if (getattr(self.model_agent, '_weight_update_mutated', True)
+                    or not getattr(self.model_agent, '_weight_update_store_untouched', True)):
+                raise
+            return WeightUpdateRejected(False, str(exc))
 
     def get_checkpoint_engine_status(self):
         """Get local checkpoint-engine readiness."""
@@ -150,9 +163,9 @@ class WorkerWrapperBase:
         """Init disaggregated weights-update process group."""
         return self.model_agent.init_weights_update_group(request)
 
-    def update_weights_from_distributed(self, request: Any):
+    def update_weights_from_distributed(self, request: Any, reject_reason: str | None = None):
         """Receive weights through the disaggregated process group."""
-        return self.model_agent.update_weights_from_distributed(request)
+        return self.model_agent.update_weights_from_distributed(request, reject_reason)
 
     def destroy_weights_update_group(self, request: Any):
         """Tear down a previously initialized weights-update process group."""
@@ -176,6 +189,9 @@ class WorkerWrapperBase:
     def wakeup(self, tags: list[str] | None = None):
         """Wakeup."""
         self.model_agent.wakeup(tags)
+        if tags is None or 'kv_cache' in tags:
+            hot = getattr(getattr(self.model_agent, 'state_cache_engine', None), 'hot_swa', None)
+            return hot.pool_slots if hot is not None else 0
 
     def get_input_processor(self):
         """Build cache engine."""

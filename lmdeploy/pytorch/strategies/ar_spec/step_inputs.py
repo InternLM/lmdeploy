@@ -27,6 +27,19 @@ from ..base.step_inputs import StepInputs
 from .model_agent import ARSpecExtraInputs, ARSpecExtraOutputs
 
 
+def _accepted(inputs, extra):
+    effective = getattr(extra, 'effective_accepted', None)
+    return effective if effective is not None else inputs.seq_length - extra.num_rejected_tokens
+
+
+def _mask_stopped(inputs, extra):
+    # Keep rectangular verify rows for graphs. Negative slots suppress all
+    # recurrent writes and make the next (already prefetched) step inert.
+    stopped = getattr(extra, 'swa_stopped', None)
+    if stopped is not None:
+        inputs.state_offsets = inputs.state_offsets.masked_fill(stopped.reshape_as(inputs.state_offsets), -1)
+
+
 def _reindex_model_inputs_arspec(
     inputs: ModelInputs,
     delta: ModelInputsDelta,
@@ -122,13 +135,16 @@ class ARSpecStepInputs(StepInputs):
         imported_decode = inputs.is_decoding
         num_new_tokens = 1
         if imported_decode:
-            num_new_tokens = inputs.seq_length - extra_inputs.num_rejected_tokens
-            inputs = inputs.step(next_token_ids_flat, num_new_tokens, ssm_state_cursor=self.ssm_state_cursor)
+            num_new_tokens = _accepted(inputs, extra_inputs)
+            inputs = inputs.step(next_token_ids_flat, num_new_tokens, next_q_seqlen=max_q_seqlen,
+                                 ssm_state_cursor=self.ssm_state_cursor)
             inputs.model_metas = model_metas
         else:
             inputs = get_model_inputs_next_decoding(
                 inputs, next_token_ids_flat,
                 max_q_seqlen=max_q_seqlen, model_metas=model_metas, ssm_state_cursor=self.ssm_state_cursor)
+
+        _mask_stopped(inputs, extra_inputs)
 
         # update mrope pos ids
         mrope_pos_ids = inputs.mrope_pos_ids
@@ -188,13 +204,15 @@ class ARSpecStepInputs(StepInputs):
         model_inputs.model_metas = model_metas
 
         # update inputs with rejected token adjustment
-        step_seqlens = model_inputs.seq_length - extra_inputs.num_rejected_tokens
+        step_seqlens = _accepted(model_inputs, extra_inputs)
         batch_size = step_seqlens.size(0)
         input_ids = next_token_ids.new_empty((batch_size, num_spec_tokens + 1))
         input_ids[:, 0] = next_token_ids
         input_ids[:, 1:] = extra_inputs.output_draft_token_ids
         input_ids = input_ids.flatten()[None, :]
-        self.model_inputs = model_inputs.step(input_ids, step_seqlens, ssm_state_cursor=self.ssm_state_cursor)
+        self.model_inputs = model_inputs.step(input_ids, step_seqlens, next_q_seqlen=num_spec_tokens + 1,
+                                              ssm_state_cursor=self.ssm_state_cursor)
+        _mask_stopped(self.model_inputs, extra_inputs)
         self.extra_inputs = extra_inputs
 
         # advance sampling state

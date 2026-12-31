@@ -152,9 +152,11 @@ class SubCliServe:
         ArgumentHelper.dllm_denoising_steps(pt_group)
         ArgumentHelper.dllm_confidence_threshold(pt_group)
         ArgumentHelper.enable_return_routed_experts(pt_group)
+        ArgumentHelper.enable_deterministic(pt_group)
         ArgumentHelper.distributed_executor_backend(pt_group)
         ArgumentHelper.kernel_block_size(pt_group)
         ArgumentHelper.prefix_cache_state_budget(pt_group)
+        ArgumentHelper.swa_recovery(pt_group)
         ArgumentHelper.prefix_cache_decode_state_interval(pt_group)
         ArgumentHelper.prefix_cache_decode_save_first(pt_group)
         ArgumentHelper.prefix_cache_decode_store_last_only(pt_group)
@@ -286,6 +288,12 @@ class SubCliServe:
                 adapters=adapters,
                 enable_prefix_caching=args.enable_prefix_caching,
                 prefix_cache_state_budget=args.prefix_cache_state_budget,
+                swa_recovery_policy=args.swa_recovery_policy,
+                encoder_swa_bounded_replay=args.encoder_swa_bounded_replay,
+                decoder_swa_bounded_replay=args.decoder_swa_bounded_replay,
+                hot_swa_pool_backend=args.hot_swa_pool_backend,
+                hot_swa_pool_slots=args.hot_swa_pool_slots,
+                hot_swa_ttl_sec=args.hot_swa_ttl_sec,
                 prefix_cache_decode_state_interval=args.prefix_cache_decode_state_interval,
                 prefix_cache_decode_save_first=args.prefix_cache_decode_save_first,
                 prefix_cache_decode_store_last_only=args.prefix_cache_decode_store_last_only,
@@ -316,6 +324,7 @@ class SubCliServe:
                 dllm_denoising_steps=args.dllm_denoising_steps,
                 dllm_confidence_threshold=args.dllm_confidence_threshold,
                 enable_return_routed_experts=args.enable_return_routed_experts,
+                enable_deterministic=args.enable_deterministic,
                 distributed_executor_backend=args.distributed_executor_backend,
                 download_dir=args.download_dir,
                 model_loader_extra_config=args.model_loader_extra_config,

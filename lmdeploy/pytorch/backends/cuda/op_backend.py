@@ -34,15 +34,15 @@ class CudaOpsBackend(DefaultOpsBackend):
         """Build a typed CUDA operator implementation."""
         from ..activation import SiluAndMulBuildSpec
         from ..apply_rotary_emb import ApplyRotaryEmbBuildSpec
-        from ..attention import PagedAttentionBuildSpec, V4AttentionBuildSpec
+        from ..attention import PagedAttentionBuildSpec, V4AttentionBuildSpec, V41AttentionBuildSpec
         from ..awq_modules import LinearW4A16BuildSpec
-        from ..blockedf8_modules import LinearBlockedF8BuildSpec
+        from ..blockedf8_modules import LinearBlockedF8BuildSpec, V41GroupedWoABuildSpec
         from ..causal_conv1d import CausalConv1dBuildSpec
-        from ..compressor import V4CompressorBuildSpec
+        from ..compressor import V4CompressorBuildSpec, V41CompressorBuildSpec
         from ..flash_attention import FlashAttentionBuildSpec
         from ..gated_delta_rule import GatedDeltaMetaBuildSpec, GatedDeltaRuleBuildSpec
         from ..hc_prepost import HCPrePostBuildSpec
-        from ..indexer import V4IndexerBuildSpec
+        from ..indexer import V4IndexerBuildSpec, V41IndexerBuildSpec
         from ..kda import KdaBuildSpec
         from ..lora import LoRABuildSpec
         from ..moe import (
@@ -60,9 +60,35 @@ class CudaOpsBackend(DefaultOpsBackend):
         from ..qmodules import LinearW8A8BuildSpec, RMSNormW8A8BuildSpec
         from ..rejection_sampling import RejectionSamplingBuildSpec
         from ..static_fp8_modules import LinearStaticF8BuildSpec
+        from ..v41_engram import V41EngramOpsBuildSpec
+
+        if isinstance(spec, V41AttentionBuildSpec):
+            from .attention.v41 import CudaV41AttentionImpl
+            return cast(
+                ImplT,
+                CudaV41AttentionImpl(
+                    head_dim=spec.head_dim,
+                    scale=spec.scale,
+                    window_size=spec.window_size,
+                    compress_ratio=spec.compress_ratio,
+                    deterministic=bool(spec.deterministic or enable_deterministic),
+                ),
+            )
+        if isinstance(spec, V41CompressorBuildSpec):
+            from .v41_compressor import CudaV41CompressorImpl
+            return cast(ImplT, CudaV41CompressorImpl())
+        if isinstance(spec, V41IndexerBuildSpec):
+            from .v41_indexer import CudaV41IndexerImpl
+            return cast(ImplT, CudaV41IndexerImpl(spec))
+        if isinstance(spec, V41GroupedWoABuildSpec):
+            from .blockedf8_modules import CudaV41GroupedWoAImpl
+            return cast(ImplT, CudaV41GroupedWoAImpl(spec.num_groups, enable_deterministic))
+        if isinstance(spec, V41EngramOpsBuildSpec):
+            from .v41_engram import CudaV41EngramOpsImpl
+            return cast(ImplT, CudaV41EngramOpsImpl())
         if isinstance(spec, SiluAndMulBuildSpec):
             from .activation import TritonSiluAndMulImpl
-            return cast(ImplT, TritonSiluAndMulImpl(spec.inplace))
+            return cast(ImplT, TritonSiluAndMulImpl(spec.inplace, spec.swiglu_limit, enable_deterministic))
         if isinstance(spec, KdaBuildSpec):
             from .kda import CudaKdaImpl
             return cast(ImplT, CudaKdaImpl(indexed_state=spec.indexed_state))
@@ -129,7 +155,7 @@ class CudaOpsBackend(DefaultOpsBackend):
             )
         if isinstance(spec, HCPrePostBuildSpec):
             from .hc_prepost import TritonHCPrePostImpl
-            return cast(ImplT, TritonHCPrePostImpl(spec.hc_mult, spec.sinkhorn_iters, spec.eps))
+            return cast(ImplT, TritonHCPrePostImpl(spec.hc_mult, spec.sinkhorn_iters, spec.eps, enable_deterministic))
         if isinstance(spec, RouterGemmBuildSpec):
             from .moe_router import CudaRouterGemmImpl
             return cast(ImplT, CudaRouterGemmImpl(out_dtype=spec.output_dtype))
@@ -146,6 +172,7 @@ class CudaOpsBackend(DefaultOpsBackend):
                     routed_scaling_factor=spec.routed_scaling_factor,
                     renormalize=spec.renormalize,
                     router_n_groups=spec.router_n_groups,
+                    enable_deterministic=enable_deterministic,
                 ),
             )
         if isinstance(spec, CausalConv1dBuildSpec):
@@ -230,6 +257,11 @@ class CudaOpsBackend(DefaultOpsBackend):
         """Get attention metadata class."""
         from .attention import TritonAttentionMetadata
         return TritonAttentionMetadata
+
+    @staticmethod
+    def get_v41_attention_metadata_cls():
+        from .attention.v41 import V41AttentionMetadata
+        return V41AttentionMetadata
 
     @staticmethod
     def get_v4_attention_metadata_cls():

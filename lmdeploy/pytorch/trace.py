@@ -20,6 +20,23 @@ def observation_error_count():
     return _observation_errors
 
 
+def is_pd_import(seq):
+    """A completed handoff clears migration_request but retains Prefill
+    usage."""
+    return (getattr(seq, 'remote_prefill_cached_tokens', None) is not None
+            or getattr(seq, 'migration_request', None) is not None)
+
+
+def _commit_prompt_reuse(seq, start):
+    """Freeze current-turn usage at the first real prefill dispatch."""
+    end = min(start, seq.input_end_pos)
+    reused = max(0, end - seq.input_start_pos)
+    if not is_pd_import(seq):
+        seq.cached_tokens = reused
+    seq.prompt_cache_pending = False
+    return end, reused
+
+
 @dataclass(slots=True)
 class PrefillTrace:
     """One accumulator per input turn, frozen after accepted prefill output."""
@@ -76,12 +93,12 @@ class PrefillTrace:
         if self.invalid or self.summary is not None:
             return
         if not self.dispatched:
-            # Observe committed ownership only. Tentative matches, lookup hits,
-            # failed loads and retained history outside this input are excluded.
-            self.external_cached = max(0, min(start, self.external_end, seq.input_end_pos)
+            # A retry can keep, lose or extend its original prefix. Only
+            # positions before this dispatch are actually reused.
+            end, reused = _commit_prompt_reuse(seq, start)
+            self.external_cached = max(0, min(end, self.external_end)
                                        - max(self.external_start, seq.input_start_pos))
-            self.external_cached = min(self.external_cached, seq.cached_tokens)
-            self.local_cached = max(0, seq.cached_tokens - self.external_cached)
+            self.local_cached = reused - self.external_cached
         if self.pending == 0 and self.completed_at is not None:
             gap = max(0.0, now - self.completed_at)
             self.wait += gap
@@ -113,13 +130,13 @@ class PrefillTrace:
         self.max_tokens = max(self.max_tokens, count)
         self.completed_at = now
 
-    def accept(self):
+    def accept(self, *, pd_import=False):
         """Freeze only when the engine accepts the final prefill output."""
         if self.invalid or self.summary is not None or self.pending or not self.chunks:
             return
         try:
             self.summary = PrefillMetrics(
-                chunk_count=self.chunks, computed_tokens=self.tokens,
+                pd_import=pd_import, chunk_count=self.chunks, computed_tokens=self.tokens,
                 computed_input_tokens=self.input_tokens, recomputed_tokens=self.recomputed,
                 min_chunk_tokens=self.min_tokens, max_chunk_tokens=self.max_tokens,
                 local_cached_tokens=self.local_cached, external_cached_tokens=self.external_cached,
@@ -130,13 +147,20 @@ class PrefillTrace:
             self.invalidate('accept', type(exc).__name__)
 
 
-def begin_prefill(running, inputs):
+def begin_prefill(running, inputs, *, observe=True):
     """Capture immutable token ranges before async prefetch mutates sequences.
 
     Inputs must still be on the host. Never transfer a tensor just for metrics. The returned batch-sized sidecar stays
     in the engine loop, not the workers.
     """
-    if inputs is None or inputs.is_decoding:
+    if inputs is None or inputs.is_decoding or getattr(inputs, 'is_dummy', False):
+        return None
+    if not observe:
+        # API usage and PD handoff also need the initial boundary when
+        # tracing and metrics are off. Avoid materializing tensor lists.
+        for seq in running:
+            if seq.prompt_cache_pending and seq.num_token_ids > 0:
+                _commit_prompt_reuse(seq, seq.num_history_ids)
         return None
     try:
         if inputs.seq_length.device.type != 'cpu' or inputs.history_lengths.device.type != 'cpu':

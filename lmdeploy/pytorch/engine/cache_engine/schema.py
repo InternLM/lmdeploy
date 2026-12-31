@@ -330,7 +330,7 @@ def build_state_cache_tensor_specs(
                 shape = (layer_rows.num_rows, *shape)
             desc = CacheDesc(shape=shape, dtype=spec.dtype, alignment=spec.alignment)
             tensor_specs.append(CacheTensorSpec(name=spec.name, desc=desc, layer_rows=layer_rows,
-                                               store_cacheable=spec.store_cacheable))
+                                               store_cacheable=spec.prefix_checkpoint and spec.store_cacheable))
         return tuple(tensor_specs)
 
     return tuple(

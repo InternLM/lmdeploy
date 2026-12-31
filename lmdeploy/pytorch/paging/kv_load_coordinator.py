@@ -10,8 +10,8 @@ sequence and GPU-block lifetimes without performing worker I/O itself:
 2. While workers may write those blocks, the sequence stays in
    ``WAITING_FOR_REMOTE_KVS`` and cannot be evicted or removed.
 3. :meth:`apply_load_results` publishes a successful load. Failed/cancelled
-   FA loads retain their local full blocks; hybrid loads release the request
-   to rematch because the runtime state may have been overwritten.
+   FA loads retain their local full blocks. Hybrid and bounded-replay
+   extensions release their paging state for a fresh local match.
 4. The completed request is admitted for its remaining prefill, after which
    its load record and soft reservation can be released.
 
@@ -35,8 +35,10 @@ from lmdeploy.pytorch.messages import MessageStatus, SchedulerSequence, Schedule
 from lmdeploy.trace import ENABLED as TRACE_ENABLED
 
 from .block_trie import PrefixCacheStats
+from .block_trie.hot_swa import bounded_store_step
 
 if TYPE_CHECKING:
+    from lmdeploy.pytorch.config import CacheConfig
     from lmdeploy.pytorch.kv_connector import KVConnectorBase
 
     from .block_manager.base_block_manager import BaseBlockManager
@@ -136,13 +138,15 @@ class KVLoadCoordinator:
         block_trie: BlockTrie,
         sessions: dict[int, SchedulerSession],
         state_manager: StateManager | None = None,
+        cache_config: CacheConfig | None = None,
     ) -> None:
         self.lookup_enabled = lookup_enabled
         self.connector = connector
         self.block_manager = block_manager
         self.block_trie = block_trie
         self.sessions = sessions
-        self.state_manager = state_manager
+        self.cache_config = cache_config if cache_config is not None else getattr(block_trie, 'swa_config', None)
+        self.state_manager = None if self._bounded_swa_config() is not None else state_manager
         self.prefix_cache_stats = PrefixCacheStats()
         self.num_loaded_tokens = 0
         self.num_failed_loads = 0
@@ -151,7 +155,24 @@ class KVLoadCoordinator:
         self._loads: dict[int, _LoadRecord] = {}
         # Full-prefill target for both remote loads and already-admitted local
         # prefills. The difference from seq.num_blocks is only softly reserved.
-        self._prefill_targets: dict[int, tuple[SchedulerSequence, int]] = {}
+        self._prefill_targets: dict[int, tuple[SchedulerSequence, int, int]] = {}
+
+    def _bounded_swa_config(self) -> CacheConfig | None:
+        return self.cache_config if getattr(self.cache_config, 'bounded_swa', False) is True else None
+
+    @staticmethod
+    def _local_kv_step(seq: SchedulerSequence) -> int:
+        """Replay can start one window before the end of immutable local owner
+        blocks."""
+        return max(int(seq.num_history_ids), int(getattr(seq.prefix_cache, 'swa_write_floor', 0)))
+
+    def _clear_swa_match(self, seq: SchedulerSequence) -> None:
+        hot = getattr(self.block_trie, 'hot_swa', None)
+        if hot is not None:
+            hot.release_restore(seq)
+        pc = seq.prefix_cache
+        pc.hot_swa_restore = None
+        pc.swa_kv_floor = pc.swa_write_floor = pc.swa_decoder_start = 0
 
     def prefill_target_blocks(
         self,
@@ -186,7 +207,12 @@ class KVLoadCoordinator:
             return
         if target_blocks is None:
             target_blocks = self.prefill_target_blocks(seq, prealloc_size)
-        self._prefill_targets[int(seq.seq_id)] = (seq, int(target_blocks))
+        # Recompute can include an entire generated turn beyond input_end_pos.
+        # Freeze this before the first sampled output grows num_valid_ids.
+        end = int(seq.input_end_pos)
+        if self._bounded_swa_config() is not None:
+            end = max(end, int(seq.num_valid_ids), int(seq.prefix_cache.swa_write_floor))
+        self._prefill_targets[int(seq.seq_id)] = (seq, int(target_blocks), end)
 
     def soft_reserved_blocks(self, exclude_seq: SchedulerSequence | None = None) -> int:
         """Return unallocated prefill blocks visible only to load admission.
@@ -197,7 +223,7 @@ class KVLoadCoordinator:
         exclude_id = None if exclude_seq is None else int(exclude_seq.seq_id)
         return sum(
             max(0, target_blocks - int(seq.num_blocks))
-            for request_id, (seq, target_blocks) in self._prefill_targets.items()
+            for request_id, (seq, target_blocks, _) in self._prefill_targets.items()
             if request_id != exclude_id
         )
 
@@ -216,11 +242,20 @@ class KVLoadCoordinator:
         free_blocks = self.block_manager.get_num_free_gpu_blocks()
         return missing_blocks + soft_reserved <= free_blocks
 
+    def _is_live_swa_session(self, seq: SchedulerSequence) -> bool:
+        """Return whether ``seq`` already owns live bounded-SWA runtime
+        state."""
+        return (self._bounded_swa_config() is not None
+                and seq.num_history_ids > 0
+                and seq.logical_state >= 0)
+
     def is_lookup_pending(self, seq: SchedulerSequence) -> bool:
         """Whether this request already has an asynchronous lookup in
         flight."""
         connector = self.connector
         if not self.lookup_enabled or connector is None:
+            return False
+        if self._is_live_swa_session(seq):
             return False
         return connector.is_lookup_pending(seq.seq_id)
 
@@ -248,9 +283,15 @@ class KVLoadCoordinator:
         if not self.lookup_enabled or connector is None:
             return KVLoadAdmission.NO_LOAD
 
+        # A live SWA ring cannot be paired with a different remote cursor.
+        if self._is_live_swa_session(seq):
+            # A prefetched query may predate the local match.
+            connector.cancel_lookup(seq.seq_id)
+            return KVLoadAdmission.NO_LOAD
+
         num_external_tokens, _ = connector.get_num_new_matched_tokens(
             seq,
-            seq.num_history_ids,
+            self._local_kv_step(seq),
         )
         if num_external_tokens is None:
             return KVLoadAdmission.PENDING
@@ -298,14 +339,23 @@ class KVLoadCoordinator:
         prealloc_size: int,
     ) -> _LoadPlan | None:
         """Plan the safe block-aligned interval before mutating ownership."""
+        swa = self._bounded_swa_config()
+        if self._is_live_swa_session(seq):
+            return None
         block_size = seq.block_size
-        local_step = int(seq.num_history_ids)
+        local_step = self._local_kv_step(seq)
         # Transfers are block-granular. Reuse a private partial boundary block,
         # publish only full loaded blocks, and leave the final token to compute.
         load_start_step = local_step // block_size * block_size
         remote_step = local_step + num_external_tokens
+        if swa is not None and remote_step < swa.swa_alignment:
+            return None
         max_step = int(seq.get_prefix_cache_max_match_step())
-        if self.state_manager is not None:
+        if swa is not None:
+            remote_step = bounded_store_step(seq, swa, min(remote_step, max_step))
+            if remote_step < swa.swa_alignment:
+                return None
+        elif self.state_manager is not None:
             # GDN can only resume from the exact checkpoint accepted by lookup.
             # Clipping it would pair FA with a state from a different boundary.
             if remote_step > max_step or seq.clamp_prefix_cache_match_step(remote_step) != remote_step:
@@ -335,11 +385,11 @@ class KVLoadCoordinator:
         # Only the remote hit is allocated now, but admission guarantees the
         # complete prefill can finish beside every existing soft reservation.
         seq.kv_token_limit = None
+        # A block-only transfer can progress while all runtime slots are busy.
+        # The actual replay will acquire a slot during normal prefill admission.
+        options = {'require_runtime_state': False} if self._bounded_swa_config() is not None else {}
         full_prefill_fits = eviction_helper.try_make_capacity_for(
-            seq,
-            list(evictable_seqs),
-            prealloc_size,
-        )
+            seq, list(evictable_seqs), prealloc_size, **options)
         if not full_prefill_fits:
             seq.kv_token_limit = plan.original_kv_token_limit
             return KVLoadAdmission.FULL_PREFILL_UNAVAILABLE
@@ -408,6 +458,10 @@ class KVLoadCoordinator:
             # may later overwrite it. Keep the restore intact if binding fails.
             self.block_trie.state_checkpoints.unpin_restore(seq)
             seq.prefix_cache.restore.clear()
+        elif self._bounded_swa_config() is not None:
+            # The connector owns the extension now. An older local snapshot
+            # must never overwrite the state reconstructed at the new end.
+            self._clear_swa_match(seq)
         # Match vLLM's admission-time counters: the reloaded partial FA block
         # belongs to the external prefix, and transfer outcomes do not undo a hit.
         if TRACE_ENABLED:
@@ -472,6 +526,13 @@ class KVLoadCoordinator:
                 if record.seq.return_routed_experts:
                     routes = result.routed_experts
                     start = record.load_start_step
+                    cursor = record.seq.prefix_cache.trie_cursor
+                    if (cursor is not None and cursor.prefix_len >= start
+                            and len(record.seq.all_routed_experts) < start):
+                        # Bounded-SWA local hit truncated cached R3 at compute_start;
+                        # refill [compute_start, start) from the trie before appending remote routes.
+                        self.block_trie._append_state_checkpoint_routed_experts(
+                            record.seq, cursor, len(record.seq.all_routed_experts))
                     if (routes is None or routes.ndim != 3 or len(routes) != record.remote_step - start
                             or len(record.seq.all_routed_experts) < start):
                         if self.connector is not None:
@@ -488,6 +549,40 @@ class KVLoadCoordinator:
                 if TRACE_ENABLED:
                     record.seq.record_event(EventType.KV_LOAD_FINISHED)
 
+    def _resume_bounded_swa(self, seq: SchedulerSequence, step: int, config: CacheConfig) -> None:
+        """Restore a concurrent local publication or replay the immutable
+        terminal window."""
+        pc = seq.prefix_cache
+        hot = getattr(self.block_trie, 'hot_swa', None)
+        node = pc.trie_cursor
+        pc.swa_write_floor = step
+        if (hot is not None and config.swa_recovery_policy == 'hot_swa_plus_bounded_replay'
+                and node is not None and node.prefix_len == step and node.adapter_name == seq.adapter_name):
+            slot = hot.index.lookup(node)
+            if slot is not None:
+                pc.hot_swa_restore = (slot, step, node)
+                pc.swa_kv_floor = 0
+                pc.swa_decoder_start = step
+                hot.index.hot_swa_hits += 1
+                seq.set_step(step)
+                return
+            hot.index.hot_swa_misses += 1
+
+        pc.hot_swa_restore = None
+        pc.swa_decoder_start = 0
+        if step < config.swa_alignment:
+            pc.swa_kv_floor = pc.swa_write_floor = 0
+            seq.set_step(0)
+            if seq.return_routed_experts and len(seq.all_routed_experts) > 0:
+                seq.all_routed_experts.resize(0)
+            return
+        pc.swa_kv_floor = step - config.swa_alignment
+        if hot is not None:
+            hot.index.encoder_bounded_replays += 1
+        seq.set_step(pc.swa_kv_floor)
+        if seq.return_routed_experts and len(seq.all_routed_experts) > pc.swa_kv_floor:
+            seq.all_routed_experts.resize(pc.swa_kv_floor)
+
     def _publish(self, record: _LoadRecord) -> None:
         """Publish fully written blocks and return the sequence to waiting.
 
@@ -495,11 +590,15 @@ class KVLoadCoordinator:
         advances sequence history, and exposes cached-token metrics only after all ranks have valid contents.
         """
         seq = record.seq
+        swa = self._bounded_swa_config()
         if self.state_manager is not None:
             # The load replaces the fresh range, but allocation resumes at the
             # trie cursor. Keep the mappings for private blocks before it so
             # checkpoint snapshots still refer to the trie-owned prefix.
             seq.prefix_cache.recompute_overlap.clear_fresh_block_range()
+        elif swa is not None:
+            # A completed bounded-SWA load supersedes any tentative local recompute range.
+            seq.prefix_cache.recompute_overlap.clear_tracking()
         # Limit trie publication to the successfully loaded prefix. The request
         # may already own preallocated blocks after remote_step.
         seq.kv_token_limit = record.remote_step
@@ -516,7 +615,10 @@ class KVLoadCoordinator:
             overlap = seq.prefix_cache.recompute_overlap
             start_block = record.remote_step // seq.block_size
             overlap.set_fresh_block_range(start_block, start_block + overlap.recompute_blocks)
-        seq.set_step(record.remote_step)
+        if swa is not None:
+            self._resume_bounded_swa(seq, record.remote_step, swa)
+        else:
+            seq.set_step(record.remote_step)
         seq.kv_token_limit = None
         if seq.prefix_cache.match_start_step < 0:
             seq.prefix_cache.match_start_step = record.match_start_step
@@ -538,6 +640,13 @@ class KVLoadCoordinator:
         Pure FA retains the untouched full blocks before ``load_start_step``.
         """
         seq = record.seq
+        if self._bounded_swa_config() is not None:
+            self._clear_swa_match(seq)
+            if record.load_start_step > 0:
+                # Local KV may have been retained past the previous compute
+                # cursor. Re-match it with a fresh restore pin or new floors.
+                seq.state.release_paging_resources()
+                return
         if self.state_manager is not None:
             # A failed Store load invalidates the checkpoint coverage used
             # to size the remaining prefill. Clear it before the admission
@@ -613,23 +722,36 @@ class KVLoadCoordinator:
             return
         self._prefill_targets.pop(request_id, None)
         if record is not None:
+            if self._bounded_swa_config() is not None and (
+                    record.phase is _LoadPhase.READY or seq.prefix_cache.swa_prefill_inflight
+                    or seq.num_history_ids < seq.prefix_cache.swa_write_floor):
+                # Stop before admission or inside the immutable replay span.
+                # Drop the entire paging tuple before any subsequent turn.
+                seq.state.release_paging_resources()
+                self._clear_swa_match(seq)
             self._loads.pop(request_id, None)
 
-    def release_completed_prefill_reservations(self, seqs: list[SchedulerSequence]) -> None:
-        """Release reservations after model output advances sequence history.
+    def complete_prefill_tracking(self, seq: SchedulerSequence) -> None:
+        """Retire only accounting.
 
-        Dispatch alone is insufficient proof: only after EngineLoop applies the
-        forward output can ``num_history_ids`` show that the accepted prefill
-        reached ``input_end_pos``.
+        A successful prefill retains all live paging resources.
         """
+        request_id = int(seq.seq_id)
+        record = self._loads.get(request_id)
+        if record is not None and record.phase is not _LoadPhase.PREFILLING:
+            return
+        self._prefill_targets.pop(request_id, None)
+        self._loads.pop(request_id, None)
+
+    def release_completed_prefill_reservations(self, seqs: list[SchedulerSequence]) -> None:
         for seq in seqs:
-            request_id = int(seq.seq_id)
-            if request_id not in self._prefill_targets:
+            target = self._prefill_targets.get(int(seq.seq_id))
+            if target is None:
                 continue
-            if self.is_remote_ready(seq):
-                continue
-            if int(seq.num_history_ids) >= int(seq.input_end_pos):
-                self.release_tracking(seq)
+            pc = getattr(seq, 'prefix_cache', None)
+            if (not getattr(pc, 'swa_prefill_inflight', 0)
+                    and seq.num_history_ids >= max(target[2], getattr(pc, 'swa_write_floor', 0))):
+                self.complete_prefill_tracking(seq)
 
     def finish_deferred_loads_after_worker_drain(self) -> None:
         """Remove ended requests after workers can no longer write KV blocks.

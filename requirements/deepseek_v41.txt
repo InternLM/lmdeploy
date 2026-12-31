@@ -1,0 +1,6 @@
+apache-tvm-ffi==0.1.11; sys_platform == "linux" and "aarch64" not in platform_machine and "arm" not in platform_machine
+deepseek-recipe==0.2.0; sys_platform == "linux"
+flashinfer-python>=0.7.4; sys_platform == "linux"
+humming-kernels==0.1.22; sys_platform == "linux"
+nvidia-cutlass-dsl==4.9.0; sys_platform == "linux"
+tilelang==0.1.11; sys_platform == "linux" and "aarch64" not in platform_machine and "arm" not in platform_machine

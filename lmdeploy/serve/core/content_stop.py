@@ -47,6 +47,41 @@ class BufferedEngineStream:
             offset = 0
 
 
+class _StopWord:
+    """Incremental prefix matching with a KMP failure table for overlapping
+    stops."""
+
+    def __init__(self, word: str):
+        self.word = word
+        self.length = 0
+        self.failure = [0] * len(word)
+        for i in range(1, len(word)):
+            self.failure[i] = self._advance(self.failure[i - 1], word[i])
+
+    def _advance(self, length: int, char: str) -> int:
+        while length and char != self.word[length]:
+            length = self.failure[length - 1]
+        return length + (char == self.word[length])
+
+    def scan(self, text: str, can_stop: bool = True, *, preview: bool = False) -> int | None:
+        """Return the first match end in this delta.
+
+        Preview leaves the cursor intact.
+        """
+        length = self.length
+        if not length and self.word[0] not in text:
+            return None
+        for end, char in enumerate(text, 1):
+            length = self._advance(length, char)
+            if length == len(self.word):
+                if can_stop:
+                    return end
+                length = self.failure[length - 1]
+        if not preview:
+            self.length = length
+        return None
+
+
 class ChatContentStop:
     """Match request stop strings across content deltas, after channel
     parsing."""
@@ -60,14 +95,29 @@ class ChatContentStop:
         self.preview_text = preview_text
         self.words = words
         self.include_stop = include_stop
-        self.pending = ''
+        self._patterns = [_StopWord(word) for word in words if word]
+        self._longest: _StopWord | None = None
         self.matched: str | None = None
+
+    @property
+    def pending(self) -> str:
+        # A pending suffix is always a prefix of a stop word. Materialize it
+        # only on flush, never copy a growing prefix on each sampled token.
+        return self._longest.word[:self._longest.length] if self._longest else ''
+
+    def _flush(self) -> DeltaMessage:
+        message = DeltaMessage(content=self.pending)
+        for pattern in self._patterns:
+            pattern.length = 0
+        self._longest = None
+        return message
 
     def can_match_separator(self) -> bool:
         """Can more newlines complete a stop using the pending content
         suffix?"""
-        stem = self.pending.rstrip('\n')
-        newlines = len(self.pending) - len(stem)
+        pending = self.pending
+        stem = pending.rstrip('\n')
+        newlines = len(pending) - len(stem)
         return any(not prefix or (stem.endswith(prefix) and newlines < count)
                    for prefix, count in self.separator_stops)
 
@@ -78,39 +128,28 @@ class ChatContentStop:
         text = self.preview_text(ids)
         if text is None:
             return False
-        candidate = self.pending + text
-        return not any(word in candidate for word in self.words)
+        return not any(p.scan(text, preview=True) is not None for p in self._patterns)
 
     def _consume(self, content: str, can_stop: bool) -> str:
-        pending_len = len(self.pending)
-        text = self.pending + content
-        self.pending = ''
-        best_end = len(text) + 1
-        if can_stop:
-            for word in self.words:
-                # A match must end in this delta. A shorter word in pending may
-                # have completed before min_new_tokens while a longer one was open.
-                pos = text.find(word, max(0, pending_len - len(word) + 1))
-                if pos >= 0 and pos + len(word) < best_end:
-                    self.matched = word
-                    best_end = pos + len(word)
-        if self.matched is not None:
-            end = best_end if self.include_stop else best_end - len(self.matched)
-            return text[:end]
+        previous = self._longest
+        pending_len = previous.length if previous else 0
+        self._longest = None
+        best_end = len(content) + 1
+        for pattern in self._patterns:
+            end = pattern.scan(content, can_stop)
+            if end is not None and end < best_end:
+                self.matched = pattern.word
+                best_end = end
+            if pattern.length and (self._longest is None or pattern.length > self._longest.length):
+                self._longest = pattern
 
-        # Only hold back a suffix that can still complete a stop string.
-        keep = 0
-        for word in self.words:
-            pos = text.find(word[0], max(0, len(text) - len(word) + 1))
-            while pos >= 0 and len(text) - pos > keep:
-                if word.startswith(text[pos:]):
-                    keep = len(text) - pos
-                    break
-                pos = text.find(word[0], pos + 1)
-        if keep:
-            self.pending = text[-keep:]
-            return text[:-keep]
-        return text
+        if self.matched is not None:
+            self._longest = None
+            emit = pending_len + best_end - (0 if self.include_stop else len(self.matched))
+        else:
+            emit = pending_len + len(content) - (self._longest.length if self._longest else 0)
+        prefix = previous.word[:min(emit, pending_len)] if previous else ''
+        return prefix + content[:max(0, emit - pending_len)]
 
     def filter_deltas(self,
                       deltas: list[tuple[DeltaMessage, bool]],
@@ -121,9 +160,8 @@ class ChatContentStop:
             return []
         result = []
         for message, tool_emitted in deltas:
-            if self.pending and (message.reasoning_content or message.tool_calls):
-                result.append((DeltaMessage(content=self.pending), False))
-                self.pending = ''
+            if self._longest and (message.reasoning_content or message.tool_calls):
+                result.append((self._flush(), False))
             if message.content:
                 content = self._consume(message.content, can_stop)
                 message = message.model_copy(update={'content': content or None})
@@ -133,7 +171,6 @@ class ChatContentStop:
                     break
             else:
                 result.append((message, tool_emitted))
-        if final and self.pending:
-            result.append((DeltaMessage(content=self.pending), False))
-            self.pending = ''
+        if final and self._longest:
+            result.append((self._flush(), False))
         return result

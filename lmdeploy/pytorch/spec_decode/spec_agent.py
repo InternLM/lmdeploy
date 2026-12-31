@@ -372,23 +372,25 @@ class SpecModelAgent(BaseSpecModelAgent):
         """Do rejection sampling."""
 
         @torch.inference_mode()
-        def __compute_logprobs(raw_logprobs: torch.Tensor, token_ids: torch.LongTensor,
-                               max_num_logprobs: int):
-            """Compute logprobs."""
-            if raw_logprobs is None or max_num_logprobs <= 0:
+        def __compute_logprobs(raw_logprobs: torch.Tensor | None, token_ids: torch.LongTensor,
+                               max_num_logprobs: int | None):
+            """Compute logprobs for sampled tokens and optional top-k
+            alternatives."""
+            if raw_logprobs is None or max_num_logprobs is None or max_num_logprobs < 0:
                 return None
 
-            indices = token_ids.flatten().unsqueeze(-1)
-            clamped_indices = indices.clamp_min(0)
-            logprobs = raw_logprobs.gather(-1, clamped_indices)
-            topk_logprobs, topk_indices = _torch_topk(raw_logprobs, max_num_logprobs, dim=-1)
-            logprobs = torch.cat([logprobs, topk_logprobs], dim=-1)
-            indices = torch.cat([indices, topk_indices], dim=-1).to(torch.int32)
-            output_logprobs = BatchedLogProbs(
-                vals=logprobs,
-                indices=indices,
-            )
-            return output_logprobs
+            indices = token_ids.reshape(-1, 1)
+            selected = raw_logprobs.gather(1, indices.clamp_min(0))
+            if max_num_logprobs == 0:
+                result = BatchedLogProbs(vals=selected, indices=indices.int())
+                result.mask_invalid_(indices.flatten() < 0)
+                return result
+
+            top_vals, top_ids = _torch_topk(raw_logprobs, max_num_logprobs, dim=-1)
+            result = BatchedLogProbs(vals=torch.cat([selected, top_vals], dim=-1),
+                                     indices=torch.cat([indices, top_ids], dim=-1).int())
+            result.mask_invalid_(indices.flatten() < 0)
+            return result
 
         target_logits = extra_inputs.target_logits
         batch_size = model_inputs.seq_length.size(0)

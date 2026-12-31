@@ -318,9 +318,21 @@ class DecodeCheckpointCoordinator:
             checkpoint.deferred_start_block = None
             checkpoint.store_prefix = self.connector.get_store_prefix(seq)
 
-    def _queue_save(self, seq: SchedulerSequence, end: int, slot: int,
+    def save_owner_blocks(self, seq: SchedulerSequence) -> bool:
+        """Lease only complete, accepted pages.
+
+        A prefetched verify can write only the suffix.
+        """
+        end = int(seq.num_history_ids)
+        count = end // seq.block_size
+        if (self.connector is None or end <= seq.input_end_pos or not count
+                or count > len(seq.logical_blocks) or count * seq.block_size > seq.num_valid_ids):
+            return False
+        return self._queue_save(seq, count * seq.block_size, slot=None, reference=None)
+
+    def _queue_save(self, seq: SchedulerSequence, end: int, slot: int | None,
                     reference: StateReference | None, blocks: np.ndarray | None = None) -> bool:
-        slots = (slot,) if reference is None else ()
+        slots = (slot,) if reference is None and slot is not None else ()
         if blocks is None:
             blocks = seq.logical_blocks.get_real_blocks()
             offsets = self.block_manager.get_block_table(seq)

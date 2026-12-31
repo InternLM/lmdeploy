@@ -20,6 +20,8 @@ class DefaultRouterGemmImpl(RouterGemmImpl):
 
 def _compute_scores(scoring_func: str, logits: torch.Tensor):
     """Compute scores."""
+    if scoring_func == 'sqrtsoftplus':
+        return F.softplus(logits.float()).sqrt()
     if scoring_func == 'softmax':
         scores = logits.softmax(dim=-1, dtype=torch.float32)
     elif scoring_func == 'sigmoid':
@@ -101,11 +103,24 @@ class DefaultRouterNoauxTCImpl(RouterNoauxTCImpl):
         topk_weight = topk_weight * self.routed_scaling_factor
         return topk_weight
 
-    def forward(self, logits: torch.Tensor, bias: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, logits: torch.Tensor, bias: torch.Tensor, *, image_mask: torch.Tensor | None = None,
+                bias_vl: torch.Tensor | None = None, out_routed_experts: torch.Tensor | None = None,
+                layer_id: int = 0, ids_dtype: torch.dtype = torch.int64) -> tuple[torch.Tensor, torch.Tensor]:
         """Router forward."""
         sequence_length = logits.shape[0]
 
         scores = _compute_scores(self.scoring_func, logits)
+        if self.scoring_func == 'sqrtsoftplus' or bias_vl is not None:
+            if image_mask is not None and bias_vl is not None:
+                bias = torch.where(image_mask.reshape(-1, 1), bias_vl, bias)
+            indices = (scores + bias).topk(self.top_k, dim=-1).indices
+            weights = scores.gather(1, indices)
+            if self.renormalize and self.top_k > 1:
+                weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
+            if out_routed_experts is not None:
+                out_routed_experts[:sequence_length, layer_id, :] = indices.to(out_routed_experts.dtype)
+            return weights * self.routed_scaling_factor, indices.to(ids_dtype)
+
         scores_for_choice = scores.view(sequence_length, -1) + bias[None]
         if self.router_n_groups > 0:
             topk_weight, topk_idx = self._forward_router_n_groups(scores_for_choice)
