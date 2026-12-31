@@ -687,3 +687,72 @@ def test_interleaved_params_mix_streaming_and_buffered(parser_cls):
     streamed = stream_tool_arguments(parser, chunks)
     assert json.loads(streamed) == expected
     Draft202012Validator(MULTI_PARAM_PARAMETERS).validate(json.loads(streamed))
+
+
+def test_lookup_local_ref_array_indices():
+    from lmdeploy.serve.parsers.tool_parser.xml_tool_parser import XmlToolParser
+
+    embedded = {'$id': 'https://example.com/sub.json', '$defs': {'Inner': {'type': 'integer'}}}
+    root = {
+        '$defs': {
+            'T': {
+                'anyOf': [{'type': 'integer'}, embedded],
+                'enum': ['foo'],
+            },
+            'Empty': {'anyOf': []},
+        },
+        'prefixItems': [True, False],
+    }
+
+    assert XmlToolParser._lookup_local_ref('#/$defs/T/anyOf/0', root) == ({'type': 'integer'}, root)
+    assert XmlToolParser._lookup_local_ref('#/$defs/T/anyOf/1', root) == (embedded, embedded)
+    assert XmlToolParser._lookup_local_ref('#/$defs/T/anyOf/1/$defs/Inner', root) == (
+        {'type': 'integer'},
+        embedded,
+    )
+    assert XmlToolParser._lookup_local_ref('#/prefixItems/0', root) == (True, root)
+    assert XmlToolParser._lookup_local_ref('#/prefixItems/1', root) == (False, root)
+
+    invalid_refs = [
+        '#/$defs/T/anyOf/00',
+        '#/$defs/T/anyOf/01',
+        '#/$defs/T/anyOf/-1',
+        '#/$defs/T/anyOf/-',
+        '#/$defs/T/anyOf/\u0660',
+        '#/$defs/T/anyOf/\u00b2',
+        '#/$defs/T/anyOf/',
+        '#/$defs/T/anyOf/2',
+        '#/$defs/Empty/anyOf/0',
+        '#/$defs/T/enum/0',
+        '#/$defs/T/anyOf/' + '1' + '0' * 5000,
+    ]
+    for ref in invalid_refs:
+        assert XmlToolParser._lookup_local_ref(ref, root) is None
+
+
+@pytest.mark.parametrize('parser_cls', PARSERS)
+@pytest.mark.parametrize('stream', [False, True], ids=['complete', 'stream'])
+@pytest.mark.parametrize(
+    ('ref', 'expected'),
+    [
+        pytest.param('#/$defs/T/anyOf/0', 42, id='valid-index'),
+        pytest.param('#/$defs/T/anyOf/01', '42', id='leading-zero-rejected'),
+    ],
+)
+def test_ref_through_array_index_coerces_valid_pointers_only(parser_cls, stream, ref, expected):
+    parameters = {
+        'type': 'object',
+        'properties': {'value': {'$ref': ref}},
+        'required': ['value'],
+        '$defs': {'T': {'anyOf': [{'type': 'integer'}]}},
+    }
+    parser = parser_cls()
+    parser.adjust_request(_request_with_parameters(parser_cls, parameters))
+    raw_value = '42'
+    arguments = (
+        stream_tool_arguments(parser, _chunks(parser_cls, raw_value))
+        if stream
+        else final_tool_call(parser, _payload(parser_cls, raw_value)).function.arguments
+    )
+    assert json.loads(arguments) == {'value': expected}
+

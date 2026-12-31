@@ -639,9 +639,19 @@ class XmlToolParser(ToolParser):
         for token in ref[2:].split('/'):
             # RFC 6901: decode pointer escapes, ``~1`` before ``~0``.
             part = token.replace('~1', '/').replace('~0', '~')
-            if not isinstance(target, dict) or part not in target:
+            if isinstance(target, list):
+                if (not part.isascii() or not part.isdecimal()
+                        or (len(part) > 1 and part.startswith('0'))
+                        or len(part) > len(str(len(target)))):
+                    return None
+                idx = int(part)
+                if idx >= len(target):
+                    return None
+                target = target[idx]
+            elif isinstance(target, dict) and part in target:
+                target = target[part]
+            else:
                 return None
-            target = target[part]
             if isinstance(target, dict) and isinstance(target.get('$id'), str):
                 root_schema = target
         return (target, root_schema) if isinstance(target, (dict, bool)) else None
