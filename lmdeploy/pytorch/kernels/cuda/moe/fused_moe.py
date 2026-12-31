@@ -951,7 +951,8 @@ def _moe_reduce_kernel(
 ):
     pid = tl.program_id(0)
     num_n_split = tl.cdiv(N, BLOCK_N)
-    mid = pid // num_n_split
+    # Widen the token index so mid * stride_* cannot overflow signed int32.
+    mid = (pid // num_n_split).to(tl.int64)
     nid = pid % num_n_split
 
     offs_k = tl.arange(0, BLOCK_K)
