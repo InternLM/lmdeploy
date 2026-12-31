@@ -4,7 +4,7 @@ import os
 import torch
 import torch.distributed as dist
 
-from lmdeploy.pytorch.kernels.ascend.types import MoECommType
+from lmdeploy.pytorch.kernels.ascend.types import MoECommType, hccl_window_bytes
 
 # aclnnGroupedMatmulV5 requires the groupList tensor to have at most 1024
 # entries. Models with more experts than this (e.g. meta-MoE with 2560
@@ -73,6 +73,33 @@ def zero_chunked_moe_weight_padding(
         down_weights[end_offset].zero_()
         start_expert = end_expert
         chunk_idx += 1
+
+
+# Bound DFC workspace even for all-to-one routing. The ordinary EP
+# exchange handles larger inputs without changing the sequence layout.
+_DFC_RECEIVE_BUDGET = 65536
+
+
+def dfc_output_size(rows, topk, hidden_size, ep_size):
+    """Bound both receive workspace and the HCCL window without a host sync."""
+    # Every sender could route every token to one rank. A singleton may
+    # need a duplicate, so account for both rows before selecting DFC.
+    slots = max(rows, 2) * topk
+    worst = slots * ep_size
+    # Tiling reserves 10 MiB plus an INT8 dispatch and a BF16 combine.
+    if worst > _DFC_RECEIVE_BUDGET or slots * hidden_size * 3 + (10 << 20) > hccl_window_bytes():
+        return 0
+    return max(512, worst) if rows else 0
+
+
+def prepare_dfc_inputs(x, ids, weights, mask):
+    """Duplicate a singleton on its own rank, including on graph replay."""
+    if x.size(0) == 1:
+        return tuple(t.expand(2, *t.shape[1:]).contiguous() for t in (x, ids, weights, mask))
+    rows = torch.arange(x.size(0), device=x.device)
+    duplicate = (rows == 1) & mask[0] & ~mask[1]
+    source = rows.masked_fill(duplicate, 0)
+    return x.index_select(0, source), ids.index_select(0, source), weights.index_select(0, source), mask | duplicate
 
 
 def fused_moe_mc2_w8a8(
@@ -413,7 +440,6 @@ def moe_prepare(
     moe_comm_type: MoECommType,
     topk_ids: torch.Tensor = None,
     topk_weights: torch.Tensor = None,
-    fused: bool = False,
 ):
     if ep_size <= 1:
         return hidden_states, None, None, None, topk_ids, topk_weights
@@ -432,17 +458,6 @@ def moe_prepare(
         if need_topk_pad:
             topk_ids = torch.nn.functional.pad(topk_ids, (0, 0, 0, pad_size))
             topk_weights = torch.nn.functional.pad(topk_weights, (0, 0, 0, pad_size))
-    if fused and mc2_like and need_topk_pad:
-        # Fused dispatch needs space to duplicate singleton shards into padding.
-        if hidden_states.size(0) < 2 * tp_size:
-            extra = 2 * tp_size - hidden_states.size(0)
-            hidden_states = torch.nn.functional.pad(hidden_states, (0, 0, 0, extra))
-            topk_ids = torch.nn.functional.pad(topk_ids, (0, 0, 0, extra))
-            topk_weights = torch.nn.functional.pad(topk_weights, (0, 0, 0, extra))
-            if x_active_mask is not None:
-                x_active_mask = torch.nn.functional.pad(
-                    x_active_mask, (0, extra), value=False
-                )
     # split hidden_states, x_active_mask, and topk tensors if tp_size > 1
     paded_num_tokens = hidden_states.size(0)
     if tp_size > 1:
@@ -454,16 +469,6 @@ def moe_prepare(
         if need_topk_split:
             topk_ids = torch.tensor_split(topk_ids, tp_size, dim=0)[tp_rank]
             topk_weights = torch.tensor_split(topk_weights, tp_size, dim=0)[tp_rank]
-    # TP1 (including already-sharded inputs) can also have one live row.
-    # Keep the decision on device because the mask changes across replays.
-    if fused and mc2_like and x_active_mask is not None and hidden_states.size(0) >= 2:
-        rows = torch.arange(hidden_states.size(0), device=hidden_states.device)
-        duplicate = (rows == 1) & x_active_mask[0] & ~x_active_mask[1]
-        source = rows.masked_fill(duplicate, 0)
-        hidden_states = hidden_states.index_select(0, source)
-        topk_ids = topk_ids.index_select(0, source)
-        topk_weights = topk_weights.index_select(0, source)
-        x_active_mask = x_active_mask | duplicate
     return (
         hidden_states,
         num_tokens,
@@ -685,6 +690,10 @@ def fused_moe_mc2(
     )
     kwargs_mc2.update(stage3_kwargs)
     moe_output = torch.ops.npu.npu_moe_distribute_combine_v2(**kwargs_mc2)
+    # Combine may leave inactive output rows unwritten. Keep NaNs out of
+    # subsequent SP residuals and graph buckets, including empty senders.
+    if x_active_mask is not None:
+        moe_output.masked_fill_(~x_active_mask[:, None], 0)
     return moe_output
 
 
@@ -715,9 +724,14 @@ def fused_moe_all2all(
     gate_up_scales: torch.Tensor = None,
     down_scales: torch.Tensor = None,
     act_func=None,
+    valid_rows: int | None = None,
+    prequant: bool = False,
 ):
     num_local_experts = chunked_moe_layout.num_experts if chunked_moe_layout is not None else gate_up_weights.size(0)
     num_experts = num_local_experts * ep_size
+
+    setting = os.getenv('LMDEPLOY_ASCEND_A2A_PREQUANT')
+    prequant = gate_up_scales is not None and (prequant if setting is None else setting == '1')
 
     def dispatch(hidden_states, topk_ids):
         # dispatch pre-process
@@ -740,46 +754,40 @@ def fused_moe_all2all(
         ]
         global_splits_tensor = num_global_tokens_per_local_expert.sum(dim=-1)
 
+        # Quantize each input once, before top-k expands it into several
+        # routes. The INT8 payload and its FP32 scale share both permutations.
+        payload = hidden_states
+        if prequant:
+            if num_out_tokens:
+                tokens, scale = torch.ops.npu.npu_dynamic_quant(hidden_states, dst_type=torch.int8)
+                payload = _pack_quantized_rows(tokens, scale)
+            else:
+                payload = hidden_states.new_empty((0, hidden_states.size(1) + 4), dtype=torch.int8)
+        reversed_local_input_permutation_mapping = None
+        if num_out_tokens:
+            payload, reversed_local_input_permutation_mapping = torch.ops.npu.npu_moe_token_permute(
+                tokens=payload, indices=topk_ids, num_out_tokens=num_out_tokens)
+
         combined_splits = torch.cat([local_splits_tensor, global_splits_tensor]).tolist()
         input_splits = combined_splits[:ep_size]
         output_splits = combined_splits[ep_size:]
         num_tokens_per_local_expert = num_global_tokens_per_local_expert.sum(dim=0)
-        if num_out_tokens:
-            permutated_local_input_tokens, reversed_local_input_permutation_mapping = (
-                torch.ops.npu.npu_moe_token_permute(tokens=hidden_states, indices=topk_ids,
-                                                   num_out_tokens=num_out_tokens)
-            )
-        else:
-            permutated_local_input_tokens = hidden_states
-            reversed_local_input_permutation_mapping = None
-
-        prequant = gate_up_scales is not None and os.getenv('LMDEPLOY_ASCEND_A2A_PREQUANT') == '1'
-        if prequant:
-            if num_out_tokens:
-                tokens, scale = torch.ops.npu.npu_dynamic_quant(permutated_local_input_tokens, dst_type=torch.int8)
-                permutated_local_input_tokens = _pack_quantized_rows(tokens, scale)
-            else:
-                # Empty senders still exchange INT8 rows with an FP32 scale.
-                permutated_local_input_tokens = hidden_states.new_empty(
-                    (0, hidden_states.size(1) + 4), dtype=torch.int8)
-
         # dispatch
-        global_input_tokens = permutated_local_input_tokens.new_empty(
-            size=[sum(output_splits)] + list(permutated_local_input_tokens.size()[1:]),
-            dtype=permutated_local_input_tokens.dtype,
+        global_input_tokens = payload.new_empty(
+            size=[sum(output_splits)] + list(payload.size()[1:]),
+            dtype=payload.dtype,
             device=torch.npu.current_device(),
         )
         permute1_ep_all_to_all_handle = torch.distributed.all_to_all_single(
             global_input_tokens,
-            permutated_local_input_tokens,
+            payload,
             output_split_sizes=output_splits,
             input_split_sizes=input_splits,
             group=ep_group,
             async_op=True,
         )
         permute1_ep_all_to_all_handle.wait()
-        # permutated_local_input_tokens.untyped_storage().resize_(0)
-        del permutated_local_input_tokens
+        del payload
 
         # Empty ranks still participate in both collectives. A single local
         # expert already receives its rows in the required order.
@@ -840,7 +848,6 @@ def fused_moe_all2all(
             async_op=True,
         )
         unpermute1_ep_all_to_all_handle.wait()
-        # hidden_states.untyped_storage().resize_(0)
         del hidden_states
 
         if reversed_local_input_permutation_mapping is None:
@@ -913,4 +920,11 @@ def fused_moe_all2all(
         )
         return combined_output
 
-    return fused_moe_all2all_forward(hidden_states, gate_up_weights, down_weights, topk_ids, topk_weights)
+    # A2A supports variable and empty sends. Drop local alignment and
+    # DP padding before routing, then restore the TP layout for the caller.
+    rows = hidden_states.size(0)
+    if valid_rows is None or valid_rows == rows:
+        return fused_moe_all2all_forward(hidden_states, gate_up_weights, down_weights, topk_ids, topk_weights)
+    out = fused_moe_all2all_forward(hidden_states[:valid_rows], gate_up_weights, down_weights,
+                                   topk_ids[:valid_rows], topk_weights[:valid_rows])
+    return torch.nn.functional.pad(out, (0, 0, 0, rows - valid_rows))

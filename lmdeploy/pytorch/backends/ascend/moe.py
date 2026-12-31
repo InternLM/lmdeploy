@@ -101,6 +101,13 @@ class AscendFusedMoEImpl(FusedMoEImpl):
 
         return gate_up_weights, down_weights
 
+    def _layer_metadata(self, metadata):
+        if metadata is None:
+            metadata = getattr(get_step_ctx_manager().current_context(), 'moe_metadata', None)
+        if metadata is None:
+            return None
+        return replace(metadata, expert_ids_per_ep_rank=self.expert_ids_per_ep_rank)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -112,15 +119,14 @@ class AscendFusedMoEImpl(FusedMoEImpl):
         down_bias: torch.Tensor = None,
         expert_list: list[int] = None,
         act_func: Callable = None,
+        *,
+        moe_metadata: AscendMoeMetadata | None = None,
     ):
         """forward."""
         assert gate_up_bias is None
         assert down_bias is None
 
-        step_context = get_step_ctx_manager().current_context()
-        moe_metadata = getattr(step_context, 'moe_metadata', None)
-        if moe_metadata is not None:
-            moe_metadata.expert_ids_per_ep_rank = self.expert_ids_per_ep_rank
+        moe_metadata = self._layer_metadata(moe_metadata)
         output = fused_moe(
             hidden_states,
             gate_up_weights,
@@ -243,22 +249,12 @@ class AscendFusedMoEW8A8Impl(AscendFusedMoEImpl, FusedMoEW8A8Impl):
         down_scale: torch.Tensor,
         expert_list: list[int] = None,
         *,
-        sp_valid_tokens: int | None = None,
-        sp_active_mask: torch.Tensor | None = None,
+        moe_metadata: AscendMoeMetadata | None = None,
     ):
-        """Forward through LMDeploy's public-op W8A8 fallback."""
-        step_context = get_step_ctx_manager().current_context()
-        moe_metadata = getattr(step_context, 'moe_metadata', None)
+        """Run the layer with global or already sequence-sharded inputs."""
+        moe_metadata = self._layer_metadata(moe_metadata)
         if moe_metadata is None:
             raise RuntimeError('Ascend W8A8 MoE requires moe_metadata in the current step context.')
-        if sp_valid_tokens is not None:
-            # The EP kernel still exchanges tokens with every expert rank.
-            # Only the redundant TP split and output gather are disabled.
-            active_mask = sp_active_mask
-            if moe_metadata.moe_comm_type.uses_active_mask and active_mask is None:
-                active_mask = torch.arange(hidden_states.size(0), device=hidden_states.device) < sp_valid_tokens
-            moe_metadata = replace(moe_metadata, tp_size=1, tp_rank=0, pad_size=0, x_active_mask=active_mask)
-        moe_metadata.expert_ids_per_ep_rank = self.expert_ids_per_ep_rank
         if self._fallback_scales is not None:
             gate_up_scale, down_scale = self._fallback_scales
         output = fused_moe_w8a8(

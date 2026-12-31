@@ -4,7 +4,7 @@ import math
 import os
 import re
 from dataclasses import dataclass
-from functools import cache, lru_cache
+from functools import cache, cached_property, lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -16,6 +16,7 @@ from lmdeploy.pytorch.config import BackendConfig, CacheConfig, ModelConfig
 from lmdeploy.pytorch.distributed import get_dist_manager
 from lmdeploy.pytorch.kernels.ascend.types import MoECommType as AscendMoECommType
 from lmdeploy.pytorch.kernels.ascend.types import MoeMetadata as AscendMoeMetadata
+from lmdeploy.pytorch.kernels.ascend.types import hccl_window_bytes
 from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
 from lmdeploy.utils import get_logger
 
@@ -104,13 +105,22 @@ class SocVersion:
         return 250 <= cls.soc_version() <= 255
 
 
-def _select_glm_prefill_dispatch(rows: int) -> AscendMoECommType:
+def _glm_mc2_capacity(config):
+    """Conservative per-rank budget for standard A3 dispatch and combine."""
+    # Standard MC2 reserves space per expert, unlike DispatchFFNCombine.
+    # Allow two BF16 buffers including row alignment and control data.
+    row_bytes = 2 * (2 * config.hidden_size + 1024)
+    available = max(0, hccl_window_bytes() - (16 << 20))
+    return min(512, available // (row_bytes * config.n_routed_experts))
+
+
+def _select_glm_prefill_dispatch(rows: int, mc2_capacity: int) -> AscendMoECommType:
     """Select the A3 GLM prefill route before checking each layer's weights."""
-    if rows > 512:
-        return AscendMoECommType.ALLTOALL
-    if os.getenv('LMDEPLOY_ASCEND_PREFILL_MC2') == '1':
+    sp = os.getenv('LMDEPLOY_ASCEND_PREFILL_SP')
+    if rows <= mc2_capacity and os.getenv('LMDEPLOY_ASCEND_PREFILL_MC2', sp) == '1':
         return AscendMoECommType.MC2
-    if os.getenv('LMDEPLOY_ASCEND_FUSED_MOE') == '1' and os.getenv('LMDEPLOY_ASCEND_PREFILL_DFC') == '1':
+    use_dfc = os.getenv('LMDEPLOY_ASCEND_PREFILL_DFC', sp)
+    if os.getenv('LMDEPLOY_ASCEND_FUSED_MOE') == '1' and use_dfc == '1':
         return AscendMoECommType.DFC
     return AscendMoECommType.ALLTOALL
 
@@ -138,6 +148,16 @@ class DistMeta:
     ep_rank: int
     tp_group: torch.distributed.ProcessGroup
     ep_group: torch.distributed.ProcessGroup
+    mc2_group: torch.distributed.ProcessGroup = None
+
+    @cached_property
+    def mc2_group_name(self):
+        """Initialize a dedicated HCCL window on first use in this context."""
+        if self.mc2_group is None:
+            return None
+        rank = dist.get_rank(group=self.mc2_group)
+        backend = self.mc2_group._get_backend(torch.device('npu'))
+        return backend.get_hccl_comm_name(rank, init_comm=True)
 
 
 class AscendKVQuantMeta:
@@ -489,9 +509,11 @@ class AscendOpsBackend(DefaultOpsBackend):
             return kv_start_indices, attention_mask
 
         def get_dist_meta():
-            if cls.dist_meta is not None:
-                return cls.dist_meta
             dist_ctx = get_dist_manager().current_context()
+            if (cls.dist_meta is not None and cls.dist_meta.ep_group is dist_ctx.ep_gpu_group
+                    and cls.dist_meta.mc2_group is dist_ctx.ep_mc2_group
+                    and cls.dist_meta.tp_group is dist_ctx.attn_tp_group.gpu_group):
+                return cls.dist_meta
             dp_size, tp_size, ep_size = dist_ctx.dist_config.dp, dist_ctx.dist_config.tp, dist_ctx.dist_config.ep
             tp_rank, ep_rank = dist_ctx.attn_tp_group.rank, dist_ctx.ep_rank
             tp_group = dist_ctx.attn_tp_group.gpu_group
@@ -504,6 +526,7 @@ class AscendOpsBackend(DefaultOpsBackend):
                 ep_rank=ep_rank,
                 tp_group=tp_group,
                 ep_group=ep_group,
+                mc2_group=dist_ctx.ep_mc2_group,
             )
             return cls.dist_meta
 
@@ -563,9 +586,11 @@ class AscendOpsBackend(DefaultOpsBackend):
             if is_graph:
                 max_tokens_across_dp = math.ceil(max_tokens_across_dp / tp_size) * tp_size
             hf_config = getattr(step_context.model_config, 'hf_config', None)
-            if (not global_is_decoding and dp_size == 1 and tp_size == ep_size and SocVersion.is_A3()
-                    and getattr(hf_config, 'model_type', None) == 'glm5_next'):
-                return _select_glm_prefill_dispatch(math.ceil(max_tokens_across_dp / tp_size))
+            if SocVersion.is_A3() and getattr(hf_config, 'model_type', None) == 'glm5_next':
+                capacity = _glm_mc2_capacity(hf_config.text_config)
+                if not global_is_decoding:
+                    return _select_glm_prefill_dispatch(math.ceil(max_tokens_across_dp / tp_size), capacity)
+                mc2_token_capacity = min(mc2_token_capacity, capacity * tp_size)
             return _select_ep_dispatch(max_tokens_across_dp, mc2_token_capacity, dp_size * tp_size, global_is_decoding)
 
         def get_pad_info(
@@ -586,15 +611,6 @@ class AscendOpsBackend(DefaultOpsBackend):
             else:
                 pad_size = 0
             return pad_size, x_active_mask
-
-        @lru_cache(maxsize=1)
-        def get_moe_group_name(group):
-            if group is None:
-                return None
-            local_rank = torch.distributed.get_rank(group=group)
-            backend = group._get_backend(torch.device('npu'))
-            group_name = backend.get_hccl_comm_name(local_rank)
-            return group_name
 
         max_q_seqlen = step_context.max_q_seqlen
         max_kv_seq_len = step_context.max_kv_seqlen
@@ -724,7 +740,7 @@ class AscendOpsBackend(DefaultOpsBackend):
             cls.dist_meta.tp_size,
             moe_comm_type,
         )
-        moe_group_name = get_moe_group_name(cls.dist_meta.ep_group)
+        moe_group_name = cls.dist_meta.mc2_group_name if moe_comm_type.uses_active_mask else None
 
         moe_metadata = AscendMoeMetadata(
             max_tokens_across_dp=max_tokens_across_dp,
@@ -739,6 +755,11 @@ class AscendOpsBackend(DefaultOpsBackend):
             moe_comm_type=moe_comm_type,
             x_active_mask=x_active_mask,
             moe_group_name=moe_group_name,
+            # DP ranks can be in different local phases. The wire format
+            # must follow the global phase, even when a layer falls back.
+            prequant=(not global_is_decoding and os.getenv('LMDEPLOY_ASCEND_PREFILL_SP') == '1'
+                      and getattr(getattr(step_context.model_config, 'hf_config', None),
+                                  'model_type', None) == 'glm5_next'),
         )
         step_context.moe_metadata = moe_metadata
         return step_context

@@ -14,6 +14,14 @@ class AscendCausalConv1dImpl(CausalConv1dImpl):
         from lmdeploy.pytorch.kernels.ascend.triton_ops.causal_conv1d import causal_conv1d_fn, causal_conv1d_update_npu
 
         self.use_kda = use_kda
+        self.use_fla_update = use_kda
+        if use_kda:
+            import torch_npu
+
+            # FLA CausalConv1d can fault during decode warmup with internal
+            # formats enabled for NZ experts. Use the existing strided Triton
+            # update in that mode, including when the batch has padding.
+            self.use_fla_update = torch_npu._C._npu_getOption('ALLOW_INTERNAL_FORMAT') != b'enable'
         self.causal_conv1d_fn = causal_conv1d_fn
         self.causal_conv1d_update = causal_conv1d_update_npu
 
@@ -40,7 +48,7 @@ class AscendCausalConv1dImpl(CausalConv1dImpl):
 
         is_ring = conv_state.size(1) > weight.size(1)
         if (self.use_kda and gated_delta_meta.is_decoding
-                and not gated_delta_meta.is_multi_token_decoding and not is_ring):
+                and not gated_delta_meta.is_multi_token_decoding and not is_ring and self.use_fla_update):
             from fla_npu.ops.ascendc import causal_conv1d_update
             out = causal_conv1d_update(
                 x, conv_state, weight.t().contiguous().to(x.dtype), bias, activation=activation,

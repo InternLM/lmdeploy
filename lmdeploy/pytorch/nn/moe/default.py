@@ -293,6 +293,12 @@ class FusedMoE(FusedMoEBase):
             raise NotImplementedError(f'Not supported moe type: {moe_type}')
         return recv_state
 
+    def forward_sequence_parallel(self, hidden_states, topk_weights, topk_ids, moe_metadata):
+        """Run EP directly on a TP shard without repeating split and gather."""
+        return self.impl.forward(hidden_states, topk_weights, topk_ids, self.gate_up.weight, self.down.weight,
+                                 self.gate_up.bias, self.down.bias, self.expert_list, act_func=self.act_func,
+                                 moe_metadata=moe_metadata)
+
     def gemm(self, state: dict):
         """gemm."""
         moe_type = state['moe_type']

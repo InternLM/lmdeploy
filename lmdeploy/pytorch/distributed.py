@@ -265,6 +265,7 @@ class DistContext:
 
     cpu_group: dist.ProcessGroup = None
     ep_gpu_group: dist.ProcessGroup = None
+    ep_mc2_group: dist.ProcessGroup = None
     ep_gpu_groups: list[dist.ProcessGroup] = None
     dist_config: DistConfig = None
     communicator_builder: Callable = None
@@ -297,6 +298,18 @@ class DistContext:
             group = dist.new_group(ranks=ep_ranks, timeout=timeout, backend=ccl_backend, **group_kwargs)
             ep_gpu_groups.append(group)
         ep_gpu_group = ep_gpu_groups[ep_group_id]
+
+        if ccl_backend == 'hccl':
+            # MC2 keeps synchronization state in its HCCL window. Ordinary
+            # all-to-all and DP metadata collectives must not overwrite it.
+            # Create groups in the same order on every rank and track them
+            # with the EP groups for teardown.
+            for start in range(0, world_size, ep):
+                ep_ranks = ranks[start:start + ep]
+                group = dist.new_group(ranks=ep_ranks, timeout=timeout, backend=ccl_backend)
+                if context.rank in ep_ranks:
+                    context.ep_mc2_group = group
+                ep_gpu_groups.append(group)
 
         context.ep_rank = ep_rank
         context.ep_gpu_group = ep_gpu_group
@@ -383,6 +396,7 @@ class DistContext:
             for group in self.ep_gpu_groups:
                 dist.destroy_process_group(group)
             self.ep_gpu_groups = None
+            self.ep_mc2_group = None
 
 
 DefaultContext = DistContext.build()

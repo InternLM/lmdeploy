@@ -6,7 +6,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any
 
@@ -470,8 +470,7 @@ class _GlmSequenceParallel:
     size: int
     rank: int
     group: dist.ProcessGroup
-    route_mask: torch.Tensor | None = None
-    route_rows: torch.Tensor | None = None
+    moe_metadata: Any = None
     is_decoding: bool = False
 
     @property
@@ -481,6 +480,21 @@ class _GlmSequenceParallel:
     @property
     def valid_rows(self):
         return min(self.rows, max(0, self.tokens - self.rank * self.rows))
+
+    def with_moe_metadata(self, metadata):
+        """Keep TP-local rows for attention, padding only the EP exchange
+        across DP."""
+        mask = None
+        pad = 0
+        if metadata.moe_comm_type.uses_active_mask:
+            # Capture a view of the device mask, not a host count. Graph replay
+            # updates it in place, including for singleton or empty shards.
+            active = metadata.x_active_mask
+            mask = self.shard(active[None, :self.tokens]).squeeze(0)
+            pad = (self.tokens + metadata.pad_size) // self.size - self.rows
+        local = replace(metadata, tp_size=1, tp_rank=0, pad_size=pad,
+                        valid_rows=self.valid_rows, x_active_mask=mask)
+        return replace(self, moe_metadata=local)
 
     def pad(self, x):
         padding = self.rows * self.size - x.size(1)
@@ -542,6 +556,10 @@ class Glm5NextMLP(DeepseekV2MLP):
         clipped_swiglu = self.prefill_clipped_swiglu and not sp.is_decoding
         if self.down_proj.tp == 1:
             return self(x, clipped_swiglu=clipped_swiglu)
+        if self.down_proj.tp != sp.size:
+            # A wider MLP group spans DP replicas. Its own DP/TP forward
+            # handles variable replica lengths and restores the local batch.
+            return sp.shard(self(sp.gather(x), clipped_swiglu=clipped_swiglu))
         partial = self(sp.gather(x), local_output=True, clipped_swiglu=clipped_swiglu)
         return sp.scatter_sum(partial, self.down_proj.tp_reduce_dtype)
 
@@ -654,8 +672,7 @@ class Glm5NextMoE(DeepseekV2MoE):
                 and os.getenv('LMDEPLOY_ASCEND_PREFILL_SP') == '1'
                 and os.getenv('LMDEPLOY_ASCEND_SP_SHARED') == '1'
                 and layer_idx < config.num_hidden_layers
-                and dist_config.dp == 1
-                and dist_config.attn_tp == dist_config.ep == dist_config.mlp_tp > 1
+                and dist_config.ep > 1 and dist_config.attn_tp > 1
                 and self.shared_experts is not None
                 and self.shared_experts.down_proj.tp > 1):
             shared = self.shared_experts.gate_up_proj
@@ -778,13 +795,13 @@ class Glm5NextMoE(DeepseekV2MoE):
             out = out.to(output_dtype)
         return out
 
-    def forward_sequence_parallel(self, hidden_states, sp):
+    def forward_sequence_parallel(self, hidden_states, sp, all_routed_experts=None):
         flat = hidden_states.squeeze(0)
-        if sp.route_rows is not None:
-            flat = flat.index_select(0, sp.route_rows)
         weights, ids = self.gate(flat)
+        if all_routed_experts is not None:
+            all_routed_experts[:, self.layer_idx, :].copy_(sp.gather(ids.unsqueeze(0)).squeeze(0))
         out = self.experts.forward_sequence_parallel(
-            flat, weights, ids, sp.valid_rows, active_mask=sp.route_mask).unsqueeze(0)
+            flat, weights.to(flat.dtype), ids, sp.moe_metadata).unsqueeze(0)
         if self.prefill_shared_experts is not None:
             shared = self.prefill_shared_experts
             shared_out = None
@@ -1712,8 +1729,8 @@ class Glm5NextDecoderLayer(nn.Module):
             dist_config = get_dist_manager().current_config()
             if (get_device_manager().current_context().device_type == 'ascend'
                     and os.getenv('LMDEPLOY_ASCEND_PREFILL_SP') == '1'
-                    and dist_config.dp == 1
-                    and dist_config.attn_tp == dist_config.ep == dist_config.mlp_tp == dist_config.world_size
+                    and dist_config.ep > 1
+                    and dist_config.attn_tp == dist_config.mlp_tp
                     and self.mlp.down_proj.tp > 1):
                 self.prefill_dense_mlp = Glm5NextMLP(
                     config, dtype=dtype, device=device, tp_override=False,
@@ -1832,7 +1849,10 @@ class Glm5NextDecoderLayer(nn.Module):
             mlp = self.mlp
             if self.prefill_dense_mlp is not None and not sequence_parallel.is_decoding:
                 mlp = self.prefill_dense_mlp
-            hidden_states = mlp.forward_sequence_parallel(hidden_states, sequence_parallel)
+            if isinstance(mlp, Glm5NextMoE):
+                hidden_states = mlp.forward_sequence_parallel(hidden_states, sequence_parallel, all_routed_experts)
+            else:
+                hidden_states = mlp.forward_sequence_parallel(hidden_states, sequence_parallel)
         elif isinstance(self.mlp, Glm5NextMoE):
             hidden_states = self.mlp(hidden_states, all_routed_experts=all_routed_experts)
         else:
@@ -1882,47 +1902,31 @@ class Glm5NextModel(nn.Module):
                             dtype=dtype,
                             device=device)
 
-    def _sequence_parallel(self, inputs, metadata, all_routed_experts):
-        if inputs.device.type != 'npu' or metadata is None or self.aux_hidden_state_layers:
+    def _sequence_parallel(self, inputs, metadata):
+        if inputs.device.type != 'npu' or metadata is None or inputs.size(0) != 1 or not inputs.size(1):
             return None
         decoding = metadata.is_decoding or getattr(metadata, 'is_multi_token_decoding', False)
         flag = 'LMDEPLOY_ASCEND_DECODE_SP' if decoding else 'LMDEPLOY_ASCEND_PREFILL_SP'
-        if (os.getenv(flag) != '1' or inputs.device.type != 'npu'
-                or all_routed_experts is not None or inputs.size(0) != 1):
+        if os.getenv(flag) != '1':
             return None
-        from lmdeploy.pytorch.backends.ascend.moe import AscendFusedMoEW8A8Impl
-
         ctx = get_dist_manager().current_context()
         cfg = ctx.dist_config
         tp = cfg.attn_tp
+        if tp <= 1 or cfg.ep <= 1:
+            return None
         moe_metadata = get_step_ctx_manager().current_context().moe_metadata
-        if (cfg.dp != 1 or tp <= 1 or tp != cfg.ep or tp != cfg.mlp_tp or tp != cfg.world_size
-                or inputs.size(1) < 2 * tp or moe_metadata is None
-                or not moe_metadata.moe_comm_type.uses_active_mask):
+        if moe_metadata is None or moe_metadata.tp_size != tp:
             return None
-        if not all(isinstance(layer.mlp.experts.impl, AscendFusedMoEW8A8Impl)
-                   for layer in self.layers if isinstance(layer.mlp, Glm5NextMoE)):
-            return None
-        if (moe_metadata.moe_comm_type.requires_packed_weights
-                and any(layer.mlp.experts.impl._fused_scales is None
-                        for layer in self.layers if isinstance(layer.mlp, Glm5NextMoE))):
-            return None
-        tokens = inputs.size(1)
-        rank = ctx.attn_tp_group.rank
-        group = ctx.attn_tp_group.gpu_group
-        layout = _GlmSequenceParallel(tokens, tp, rank, group)
-        if decoding:
+        if moe_metadata.moe_comm_type.uses_active_mask:
             active = moe_metadata.x_active_mask
-            if active is None or active.numel() < tokens:
+            if active is None or active.numel() < inputs.size(1):
                 return None
-            mask = layout.shard(active[None, :tokens]).squeeze(0)
-            # Graph replay updates active in place. Keep the singleton
-            # workaround on device and apply it before routing.
-            rows = torch.arange(layout.rows, device=inputs.device)
-            duplicate = (rows == 1) & mask[0] & ~mask[1]
-            layout = _GlmSequenceParallel(tokens, tp, rank, group, mask | duplicate,
-                                          rows.masked_fill(duplicate, 0), is_decoding=True)
-        return layout
+        if any(not hasattr(layer.mlp.experts, 'forward_sequence_parallel')
+               for layer in self.layers if isinstance(layer.mlp, Glm5NextMoE)):
+            return None
+        group = ctx.attn_tp_group
+        layout = _GlmSequenceParallel(inputs.size(1), tp, group.rank, group.gpu_group, is_decoding=decoding)
+        return layout.with_moe_metadata(moe_metadata)
 
     def forward(
         self,
@@ -1944,7 +1948,7 @@ class Glm5NextModel(nn.Module):
         kpool_metadata = None
         if inputs_embeds.device.type == 'cuda' and self.kpool_meta_builder is not None:
             kpool_metadata = self.kpool_meta_builder.forward(attn_metadata, inputs_embeds.size(1), kpool_all_fit)
-        sequence_parallel = self._sequence_parallel(inputs_embeds, attn_metadata, all_routed_experts)
+        sequence_parallel = self._sequence_parallel(inputs_embeds, attn_metadata)
         token_count = inputs_embeds.size(1)
         if sequence_parallel is not None:
             inputs_embeds = sequence_parallel.shard(inputs_embeds)
@@ -1985,7 +1989,8 @@ class Glm5NextModel(nn.Module):
                 prepare_hc_fp32=prepare_hc_fp32, all_routed_experts=all_routed_experts,
                 sequence_parallel=sequence_parallel, materialize_ffn_post=capture_aux)
             if capture_aux:
-                aux_hidden_states.append(hidden_states.mean(dim=2))
+                aux = hidden_states.mean(dim=2)
+                aux_hidden_states.append(sequence_parallel.gather(aux) if sequence_parallel is not None else aux)
         hidden_states = self.norm(hidden_states.mean(dim=2))
         if sequence_parallel is not None:
             hidden_states = sequence_parallel.gather(hidden_states)

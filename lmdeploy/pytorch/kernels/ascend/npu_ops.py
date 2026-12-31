@@ -785,6 +785,7 @@ def fused_moe(
             moe_metadata.ep_group,
             moe_metadata.expert_ids_per_ep_rank,
             chunked_moe_layout,
+            valid_rows=moe_metadata.local_rows(num_tokens, hidden_states.size(0)),
             act_func=act_func,
         )
     # TODO: fused_moe_allgather
@@ -850,52 +851,38 @@ def fused_moe_w8a8(
         comm_type,
         topk_ids,
         topk_weights,
-        fused=fused_scales is not None,
     )
 
-    # Prefill already uses the same padding, active-mask, and weight layout as MC2.
-    # Select DFC only when its receive buffer can hold every possible route.
-    route_slots = max(moe_metadata.ep_size, moe_metadata.tp_size) * hidden_states.shape[0] * topk_ids.shape[1]
-    eligible = (fused_scales is not None and x_active_mask is not None
-                and hidden_states.shape[0] <= 512 and route_slots <= 65536)
-    if comm_type == MoECommType.DFC and not eligible:
-        comm_type = MoECommType.ALLTOALL
-    if comm_type in (MoECommType.MC2, MoECommType.DFC):
-        if eligible:
-            gate_up_scales, down_scales = fused_scales
-            moe_output = moe.fused_moe_mc2_w8a8(
-                hidden_states,
-                gate_up_weights,
-                gate_up_scales,
-                down_weights,
-                down_scales,
-                topk_weights,
-                topk_ids,
-                moe_metadata.ep_size,
-                moe_metadata.ep_rank,
-                moe_metadata.moe_group_name,
-                x_active_mask,
-                max_output_size=max(512, route_slots),
-                swiglu_limit=swiglu_limit,
-            )
-        else:
-            moe_output = moe.fused_moe_mc2(
-                hidden_states,
-                gate_up_weights,
-                down_weights,
-                topk_weights,
-                topk_ids,
-                renormalize,
-                moe_metadata.ep_size,
-                moe_metadata.ep_rank,
-                moe_metadata.moe_group_name,
-                x_active_mask,
-                None,
-                gate_up_scales,
-                down_scales,
-                act_func=act_func,
-            )
-    elif comm_type == MoECommType.ALLTOALL:
+    output_size = 0
+    if comm_type.uses_active_mask and fused_scales is not None and x_active_mask is not None:
+        output_size = moe.dfc_output_size(*topk_ids.shape, hidden_states.size(1), moe_metadata.ep_size)
+    if output_size:
+        tokens, ids, weights, mask = moe.prepare_dfc_inputs(hidden_states, topk_ids, topk_weights, x_active_mask)
+        moe_output = moe.fused_moe_mc2_w8a8(
+            tokens, gate_up_weights, fused_scales[0], down_weights, fused_scales[1], weights, ids,
+            moe_metadata.ep_size, moe_metadata.ep_rank, moe_metadata.moe_group_name, mask,
+            max_output_size=output_size, swiglu_limit=swiglu_limit)
+        # Discard the temporary duplicate before the TP gather.
+        moe_output = moe_output[:hidden_states.size(0)]
+        moe_output.masked_fill_(~x_active_mask[:, None], 0)
+    elif comm_type == MoECommType.MC2:
+        moe_output = moe.fused_moe_mc2(
+            hidden_states,
+            gate_up_weights,
+            down_weights,
+            topk_weights,
+            topk_ids,
+            renormalize,
+            moe_metadata.ep_size,
+            moe_metadata.ep_rank,
+            moe_metadata.moe_group_name,
+            x_active_mask,
+            None,
+            gate_up_scales,
+            down_scales,
+            act_func=act_func,
+        )
+    elif comm_type in (MoECommType.ALLTOALL, MoECommType.DFC):
         moe_output = moe.fused_moe_all2all(
             hidden_states,
             gate_up_weights,
@@ -910,6 +897,8 @@ def fused_moe_w8a8(
             None,
             gate_up_scales,
             down_scales,
+            prequant=moe_metadata.prequant,
+            valid_rows=moe_metadata.local_rows(num_tokens, hidden_states.size(0)),
             act_func=act_func,
         )
     else:
@@ -935,9 +924,6 @@ def fused_moe_w8a8(
         moe_metadata.tp_size,
         moe_metadata.tp_group,
     )
-    if comm_type == MoECommType.DFC:
-        # The singleton workaround may have temporarily activated a padding row.
-        moe_output.masked_fill_(~moe_metadata.x_active_mask[:, None], 0)
     return moe_output
 
 
