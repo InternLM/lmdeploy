@@ -29,7 +29,6 @@ class KimiK2ToolParser(ToolParser):
     def __init__(self) -> None:
         super().__init__()
         self._phase = 'call_start'
-        self._arguments_emitted = False
         self._value_scanner = JsonValueScanner()
 
     def adjust_request(self, request: ChatCompletionRequest) -> ChatCompletionRequest:
@@ -40,7 +39,6 @@ class KimiK2ToolParser(ToolParser):
     def begin_tool_block(self) -> None:
         super().begin_tool_block()
         self._phase = 'call_start'
-        self._arguments_emitted = False
         self._value_scanner.reset()
 
     @classmethod
@@ -83,23 +81,17 @@ class KimiK2ToolParser(ToolParser):
                     deltas,
                     name=self._resolve_function_name(raw_id),
                 )
-                self._arguments_emitted = False
                 self._value_scanner.reset()
                 pos = argument_at + len(self.argument_begin)
                 self._phase = 'arguments'
                 continue
 
             if self._phase == 'arguments':
-                if not self._value_scanner.started and text.startswith(self.call_end, pos):
-                    self._emit_arguments(deltas, '{}')
-                    self._phase = 'call_end'
-                    continue
-
                 if self._value_scanner.in_string and text.find('"', pos) < 0:
                     start = pos
                     pos = self._value_scanner.feed(text, pos)
                     if pos > start:
-                        self._emit_arguments(deltas, text[start:pos])
+                        self._emit_delta(deltas, arguments=text[start:pos])
                     break
 
                 marker_at = text.find(self.call_end, pos)
@@ -107,7 +99,7 @@ class KimiK2ToolParser(ToolParser):
                 start = pos
                 pos = self._value_scanner.feed(text, pos, scan_limit)
                 if pos > start:
-                    self._emit_arguments(deltas, text[start:pos])
+                    self._emit_delta(deltas, arguments=text[start:pos])
                 if marker_at >= 0 and pos == marker_at and self._value_scanner.finish_scalar():
                     self._phase = 'call_end'
                     continue
@@ -121,7 +113,7 @@ class KimiK2ToolParser(ToolParser):
                     start = pos
                     pos = self._value_scanner.feed(text, pos)
                     if pos > start:
-                        self._emit_arguments(deltas, text[start:pos])
+                        self._emit_delta(deltas, arguments=text[start:pos])
                     if self._value_scanner.complete:
                         self._phase = 'call_end'
                         continue
@@ -138,22 +130,13 @@ class KimiK2ToolParser(ToolParser):
                         break
                     pos = next_pos
                     continue
-                if not self._arguments_emitted:
-                    self._emit_arguments(deltas, '{}')
+                if not self._value_scanner.started:
+                    self._emit_delta(deltas, arguments='{}')
                 pos += len(self.call_end)
                 self._phase = 'call_start'
                 continue
 
         return pos
-
-    def _emit_arguments(self, deltas: list[DeltaToolCall], arguments: str) -> None:
-        if not arguments:
-            return
-        self._emit_delta(
-            deltas,
-            arguments=arguments,
-        )
-        self._arguments_emitted = True
 
     @staticmethod
     def _resolve_function_name(raw_id: str) -> str:
