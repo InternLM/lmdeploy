@@ -722,6 +722,12 @@ class SpecModelAgent(BaseSpecModelAgent):
             inputs = self.proposer.model.update_inputs(inputs)
             return inputs
 
+        def _pop_step_draft_probs():
+            probs = getattr(self.proposer, '_last_step_draft_probs', None)
+            if hasattr(self.proposer, '_last_step_draft_probs'):
+                self.proposer._last_step_draft_probs = None
+            return probs
+
         use_probabilistic = (
             getattr(getattr(self.proposer, 'specdecode_config', None), 'draft_sample_method', None)
             == 'probabilistic'
@@ -753,7 +759,7 @@ class SpecModelAgent(BaseSpecModelAgent):
                 guided_processors=draft_guided_processors,
                 **step_kwargs)
             draft_tokens_li = [draft_token_ids]
-            draft_probs_li = [getattr(self.proposer, '_last_step_draft_probs', None)] if use_probabilistic else []
+            draft_probs_li = [_pop_step_draft_probs()] if use_probabilistic else []
             if loop_count > 0:
                 inputs = self.proposer.update_inputs_decoding(inputs, extra_inputs, draft_token_ids.transpose(0, 1),
                                                               target_hidden_states, model_metas)
@@ -777,7 +783,7 @@ class SpecModelAgent(BaseSpecModelAgent):
                         **step_kwargs)
                     draft_tokens_li.append(draft_token_ids)
                     if use_probabilistic:
-                        draft_probs_li.append(getattr(self.proposer, '_last_step_draft_probs', None))
+                        draft_probs_li.append(_pop_step_draft_probs())
                     if loop_idx < loop_count - 1:
                         step_seqlens = inputs.seq_length.new_ones(inputs.seq_length.size(0))
                         inputs = inputs.step(draft_token_ids.transpose(0, 1), step_seqlens)
@@ -1054,6 +1060,8 @@ class SpecModelAgent(BaseSpecModelAgent):
                 self.proposer.model.reset()
 
     def reset_runtime_state(self):
+        if hasattr(getattr(self, 'proposer', None), '_last_step_draft_probs'):
+            self.proposer._last_step_draft_probs = None
         if (av := getattr(self, 'adaptive_verification', None)) is not None:
             av.reset_runtime_state()
 

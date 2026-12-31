@@ -5,6 +5,8 @@ DFlash2."""
 from __future__ import annotations
 
 import asyncio
+import gc
+import weakref
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -366,7 +368,20 @@ def test_mtp_proposer_draft_sample_method(sampler_backend, sample_method):
         last_token_indices=torch.arange(batch, device=device, dtype=torch.long),
     )
 
+    step_prob_refs: list[weakref.ref] = []
+    orig_get_outputs = proposer.get_outputs
+
+    async def _recording_get_outputs(*args, **kwargs):
+        out = await orig_get_outputs(*args, **kwargs)
+        step_q = getattr(proposer, '_last_step_draft_probs', None)
+        if step_q is not None:
+            step_prob_refs.append(weakref.ref(step_q))
+        return out
+
+    proposer.get_outputs = _recording_get_outputs
+
     draft_extra = asyncio.run(agent._async_autoregressive_model_forward(draft_inputs, in_extra, sampling_inputs))
+    assert getattr(proposer, '_last_step_draft_probs', None) is None
     target_probs = torch.full((batch, num_spec + 1, vocab), 1e-6, device=device, dtype=torch.float32)
     target_probs[..., t0] = 0.2
     target_probs[..., t1] = 0.8
@@ -375,6 +390,14 @@ def test_mtp_proposer_draft_sample_method(sampler_backend, sample_method):
         agent, draft_extra, anchors, sampling_inputs, target_probs, device
     )
     _assert_two_token_behavior(sample_method, draft_extra.output_draft_token_ids, captured_q, t0=t0, t1=t1)
+    if sample_method == 'probabilistic':
+        assert len(step_prob_refs) == num_spec
+        del draft_extra, captured_q
+        gc.collect()
+        assert all(ref() is None for ref in step_prob_refs)
+        proposer._last_step_draft_probs = torch.zeros((1, vocab), device=device)
+        agent.reset_runtime_state()
+        assert proposer._last_step_draft_probs is None
 
 
 @pytest.mark.parametrize('reduced_vocab', [False, True])
