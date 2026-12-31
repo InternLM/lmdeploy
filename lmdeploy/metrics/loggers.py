@@ -269,6 +269,9 @@ class PrometheusStatLogger(StatLoggerBase):
             labelnames + ['kind'])
         self.gauge_oldest_wait = prometheus_client.Gauge(
             'lmdeploy:oldest_waiting_seconds', 'Age of the oldest ordinary scheduler queue entry.', labelnames)
+        self.gauge_pd_oldest = prometheus_client.Gauge(
+            'lmdeploy:pd_oldest_request_seconds', 'Longest current stay in each Decode KV receive stage.',
+            labelnames + ['stage'])
         self.gauge_last_progress = prometheus_client.Gauge(
             'lmdeploy:scheduler_last_progress_timestamp_seconds',
             'First scheduler snapshot or last observed dispatch tick change.', labelnames).labels(*labelvalues)
@@ -600,6 +603,9 @@ class PrometheusStatLogger(StatLoggerBase):
             for kind in ('capacity', 'allocated', 'used'):
                 self.gauge_kv_blocks.labels(*labels, kind).set(getattr(pressure, kind))
             self.gauge_oldest_wait.labels(*labels).set(pressure.oldest_waiting_seconds)
+            if pressure.pd_stage_ages is not None:
+                for stage, age in pressure.pd_stage_ages.items():
+                    self.gauge_pd_oldest.labels(*labels, stage).set(age)
             delta = pressure.preemptions - self._last_preemptions
             self.counter_preemptions.labels(*labels).inc(delta if delta >= 0 else pressure.preemptions)
             self._last_preemptions = pressure.preemptions

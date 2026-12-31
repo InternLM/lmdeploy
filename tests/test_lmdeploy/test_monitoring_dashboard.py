@@ -15,7 +15,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2] / 'lmdeploy' / 'monitoring'
 GRAFANA = ROOT / 'grafana'
 BOARD = json.loads((GRAFANA / 'dashboards/json/lmdeploy-dashboard.json').read_text())
-PANELS = {p['id']: p for p in BOARD['panels'] if p['type'] != 'row'}
+PANELS = {p['id']: p for item in BOARD['panels'] for p in item.get('panels', [item]) if p['type'] != 'row'}
 PROMTOOL = shutil.which('promtool')
 
 
@@ -141,6 +141,26 @@ def test_distribution_and_mean_skip_restarted_workers(tmp_path, restart):
     ]
     replay(tmp_path, inputs, [(panel_expr(42), None), (panel_expr(42, 4), None), (panel_expr(44), None),
                               (f'sum({panel_expr(51, 3)})', int(restart == 'process'))])
+
+
+@pytest.mark.skipif(not PROMTOOL, reason='promtool is optional')
+def test_decode_receive_stages_use_healthy_selected_workers(tmp_path):
+    inputs, checks = [], []
+    for worker, (role, up, stamp) in enumerate([('decode', 1, 55), ('decode', 1, 55), ('decode', 1, 5),
+                                               ('decode', 0, 55), ('prefill', 1, 55), ('hybrid', 1, 55)]):
+        labels = dict(role=role, worker=worker)
+        inputs.extend([series('up', f'{up}x12', **labels),
+                       series('scheduler_last_update_timestamp_seconds', f'{stamp}x12', **labels)])
+        for i, stage in enumerate(('queued', 'receiving', 'ready')):
+            inputs.append(series('num_pd_requests_' + stage, f'{worker + i + 1}x12', **labels))
+            inputs.append(series('pd_oldest_request_seconds', f'{worker + i + 2}x12', stage=stage, **labels))
+    for i in range(3):
+        checks.extend([(panel_expr(61, i), 3 + 2 * i), (panel_expr(62, i), 3 + i)])
+        for pid, expected in ((61, i + 1), (62, i + 2)):
+            expr = PANELS[pid]['targets'][i]['expr']
+            checks.extend([(render(expr, instance='host:0'), expected),
+                           (render(expr, instance='host:5'), None)])
+    replay(tmp_path, inputs, checks)
 
 
 def test_provisioned_dashboard():

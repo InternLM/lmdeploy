@@ -947,6 +947,8 @@ class SchedulerPressure:
     preemptions: int
     oldest_waiting_seconds: float
     scheduler_id: str | None = None
+    # Decode only. Each value is the oldest current stay in a receive stage.
+    pd_stage_ages: dict[str, float] | None = None
 
 
 @dataclass
