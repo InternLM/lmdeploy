@@ -62,6 +62,31 @@ def test_ascend_communicator_builder_accepts_group_name(monkeypatch):
     assert dcp.communicator.device_group is dcp.gpu_group
 
 
+@pytest.mark.parametrize('reduce, sizes', [(False, [1, 3]), (True, None), (True, [1, 3])])
+def test_ascend_linear_tp_reduction(monkeypatch, reduce, sizes):
+    from unittest.mock import Mock
+
+    from lmdeploy.pytorch import distributed
+    from lmdeploy.pytorch.backends.ascend import linear
+
+    group = object()
+    x = torch.arange(8.).reshape(1, 4, 2)
+    monkeypatch.setattr(linear, 'linear', lambda x, weight, bias, all_reduce: x)
+    all_reduce = Mock()
+    scatter = Mock(return_value=x[:, 1:])
+    monkeypatch.setattr(linear.dist, 'all_reduce', all_reduce)
+    monkeypatch.setattr(distributed, 'reduce_scatter_by_tp_sizes', scatter)
+    out = linear.AscendLinearImpl().forward(x, torch.eye(2), all_reduce=reduce, group=group, rank=1, scatter_size=sizes)
+    if reduce and sizes is not None:
+        scatter.assert_called_once_with(x, 1, sizes, group=group)
+        all_reduce.assert_not_called()
+        torch.testing.assert_close(out, x[:, 1:])
+    else:
+        scatter.assert_not_called()
+        assert all_reduce.call_count == int(reduce)
+        torch.testing.assert_close(out, x)
+
+
 def test_native_selection_and_cuda_import_are_isolated():
     # A fresh interpreter catches accidental transitive imports and import-time patches.
     code = """
@@ -76,7 +101,7 @@ from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMixin
 before = dict(CudaGraphMixin.__dict__)
 compile_before = torch.compile
 from lmdeploy.pytorch.backends import get_backend
-from lmdeploy.pytorch.backends.ascend import graph_runner, model_config, modelslim
+from lmdeploy.pytorch.backends.ascend import graph_runner, model_config, modelslim, moe, qmodules
 assert get_backend('ascend').__module__ == 'lmdeploy.pytorch.backends.ascend.op_backend'
 assert get_backend('cuda').__module__ == 'lmdeploy.pytorch.backends.cuda.op_backend'
 assert dict(CudaGraphMixin.__dict__) == before
@@ -394,6 +419,45 @@ def test_rejection_greedy_and_mixed_torch_path(monkeypatch):
                                          random_seeds=torch.tensor([42, 43]), random_offsets=torch.tensor([10, 20]))
     assert output.tolist() == [[1, 2, -1], [2, 3, 4]]
     assert rejected.tolist() == [1, 0] and last.tolist() == [2, 4]
+
+
+def test_torch_recovery_uses_absolute_token_position(monkeypatch):
+    monkeypatch.delenv('DLINFER_ASCEND_REJECT_SAMPLE_USE_TRITON', raising=False)
+    impl = AscendRejectionSamplingImpl()
+    batch, vocab = 8, 32
+    logits = torch.zeros(batch, 2, vocab)
+    logits[:, 0, 0] = 1000  # Always accept the first draft.
+    logits[:, 1, 0] = -1000  # Always reject the second.
+    drafts = torch.zeros(batch, 2, dtype=torch.long)
+    bonus = torch.zeros(batch, dtype=torch.long)
+    seeds = torch.arange(batch)
+
+    def sample(start):
+        return impl.forward(
+            logits[:, start:], drafts[:, start:], bonus,
+            is_greedy=None, random_seeds=seeds, random_offsets=torch.full_like(seeds, 2**32 + start),
+        )
+
+    # Removing the accepted prefix must preserve the recovery draw.
+    full, rejected, last = sample(0)
+    suffix, suffix_rejected, suffix_last = sample(1)
+    assert torch.all(rejected == 1)
+    assert torch.all(last > 0)
+    assert torch.equal(full[:, 1:], suffix)
+    assert torch.equal(rejected, suffix_rejected)
+    assert torch.equal(last, suffix_last)
+
+
+def test_rejection_explicit_triton_requires_extension(monkeypatch):
+    from lmdeploy.pytorch.kernels.ascend.triton_ops import reject_sample
+
+    monkeypatch.setenv('DLINFER_ASCEND_REJECT_SAMPLE_USE_TRITON', '1')
+    monkeypatch.setattr(reject_sample, '_TRITON_AVAILABLE', False)
+    with pytest.raises(RuntimeError, match='get_element'):
+        AscendRejectionSamplingImpl().forward(
+            torch.zeros(1, 1, 2), torch.tensor([[0]]), torch.tensor([1]),
+            is_greedy=None, random_seeds=torch.tensor([42]), random_offsets=torch.tensor([0]),
+        )
 
 
 def test_ascend_cache_uses_contiguous_layout():

@@ -7,7 +7,7 @@ from http import HTTPStatus
 
 from fastapi import Request
 
-from ..adapter import get_model_list
+from ..adapter import enabled_tools, get_model_list
 from ..errors import create_error_response
 from ..protocol import MessagesRequest
 
@@ -159,7 +159,7 @@ def _validate_tool_choice_request(request: MessagesRequest, parser_cls):
                 HTTPStatus.BAD_REQUEST,
                 f"Tool choice 'tool' not found in `tools`: {tool_name!r}.")
 
-    if request.tools and (parser_cls is None or parser_cls.tool_parser_cls is None):
+    if enabled_tools(request) and (parser_cls is None or parser_cls.tool_parser_cls is None):
         return create_error_response(
             HTTPStatus.BAD_REQUEST,
             'Please launch the api_server with --tool-call-parser if you want to use tool calling.')

@@ -29,8 +29,16 @@ class RouterGemmBuildSpec(BuildSpec[RouterGemmImpl]):
 class RouterNoauxTCImpl(ABC):
     """Noaux tc implementation api."""
 
+    def try_fused_gate_router(self, x, weight, bias, **kwargs) -> tuple[torch.Tensor, torch.Tensor] | None:
+        return None
+
+    def warmup(self, device) -> None:
+        """Prepare optional fused kernels."""
+
     @abstractmethod
-    def forward(self, logits: torch.Tensor, bias: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, logits: torch.Tensor, bias: torch.Tensor, *, image_mask: torch.Tensor | None = None,
+                bias_vl: torch.Tensor | None = None, out_routed_experts: torch.Tensor | None = None,
+                layer_id: int = 0, ids_dtype: torch.dtype = torch.int64) -> tuple[torch.Tensor, torch.Tensor]:
         """forward."""
         raise NotImplementedError
 

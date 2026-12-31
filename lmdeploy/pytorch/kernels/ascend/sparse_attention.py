@@ -4,6 +4,20 @@ from torch import Tensor
 from . import ops as ext_ops
 
 
+def _zero_rope_cache(key_cache: Tensor) -> Tensor:
+    # NoPE layers share the KV allocation. Keep the graph operand alive for
+    # that allocation's lifetime, including when another engine is started.
+    storage = key_cache.untyped_storage()
+    shape = (*key_cache.shape[:-1], 64)
+    buffers = getattr(storage, '_lmdeploy_zero_rope', None)
+    if buffers is None:
+        buffers = storage._lmdeploy_zero_rope = {}
+    key = (shape, key_cache.dtype)
+    if key not in buffers:
+        buffers[key] = key_cache.new_zeros(shape)
+    return buffers[key]
+
+
 def sparse_attention_fwd(
     query: Tensor,
     key_cache: Tensor,
@@ -17,15 +31,20 @@ def sparse_attention_fwd(
     attn_output: Tensor = None,
 ) -> Tensor:
     """Run Ascend sparse MLA attention over split noPE and RoPE caches."""
-    if query.size(-1) <= value_head_size:
-        raise ValueError('sparse MLA query must contain both latent and RoPE dimensions')
+    if query.size(-1) < value_head_size:
+        raise ValueError('sparse MLA query is narrower than its latent dimension')
     if sparse_indices.dim() == 2:
         sparse_indices = sparse_indices.unsqueeze(1)
     if sparse_indices.dim() != 3 or sparse_indices.size(1) != 1:
         raise ValueError(f"sparse indices must have shape [tokens, 1, topk], got {tuple(sparse_indices.shape)}")
 
     q_nope = query[..., :value_head_size].contiguous()
-    q_rope = query[..., value_head_size:].contiguous()
+    if query.size(-1) == value_head_size:
+        q_rope = query.new_zeros((*query.shape[:-1], 64))
+        key_rope = _zero_rope_cache(key_cache)
+    else:
+        q_rope = query[..., value_head_size:].contiguous()
+        key_rope = key_cache
 
     output = ext_ops.sparse_flash_attention(
         q_nope,
@@ -37,7 +56,7 @@ def sparse_attention_fwd(
         actual_seq_lengths_query=actual_seq_lengths_q,
         kv_seqlens=kv_seqlens,
         query_rope=q_rope,
-        key_rope=key_cache,
+        key_rope=key_rope,
     )
     if attn_output is not None:
         attn_output.copy_(output)

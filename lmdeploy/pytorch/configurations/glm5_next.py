@@ -37,6 +37,13 @@ _GLM5_FULL_LAYER_TYPES = frozenset({
 })
 
 
+def kpool_all_fit_limit(config) -> int:
+    """Largest KV bound whose complete KPool groups fit the dense top-k
+    path."""
+    pool = config.index_kpool
+    return (config.index_topk // pool + 1) * pool - 1
+
+
 def update_cache_config(cache_config):
     """Keep the 64-token MLA / 16-entry KPool owner under one allocator
     reference."""
@@ -277,6 +284,25 @@ def _check_env_glm5_next(device: str):
             'K=512 and K=2048.')
 
 
+def _validate_ascend_geometry(text_config):
+    """Check both native and legacy KDA dimensions after HF overrides."""
+    head_dim = text_config.linear_attn_config['head_dim']
+    native_dim = getattr(text_config, 'linear_head_dim', None)
+    if head_dim != 128 or native_dim not in (None, 128) or text_config.qk_rope_head_dim != 0:
+        raise ValueError('Ascend GLM-5.3 requires KDA head_dim=128 and qk_rope_head_dim=0.')
+
+
+def _validate_ascend_cache(config, cache_config):
+    """Check the resolved dtype and policy before cache layout selection."""
+    if config.dtype != torch.bfloat16:
+        component = 'MTP' if config.draft_weight_names else 'recurrent KDA'
+        raise ValueError(f'GLM-5.3 {component} on Ascend requires bfloat16, got {config.dtype}.')
+    if cache_config.quant_policy:
+        raise ValueError(f'GLM-5.3 MLA on Ascend does not support quant_policy={int(cache_config.quant_policy)}. '
+                         'Use quant_policy=0 for BF16 KV cache.')
+    _validate_ascend_geometry(config.hf_config.text_config)
+
+
 class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
     """Combine sparse-MLA KV cache and KDA recurrent-state resources."""
 
@@ -294,6 +320,10 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
         text_config = hf_config.text_config
         if text_config.index_kpool != 4:
             raise ValueError('GLM-5.3 currently requires index_kpool=4 for its 64-token cache owner.')
+        ascend = kwargs.get('device_type') in ('ascend', 'npu')
+        if ascend:
+            from lmdeploy.pytorch.backends.ascend.model_config import load_modelslim_config
+            load_modelslim_config(hf_config, model_path)
         quant_config = getattr(hf_config, 'quantization_config', None)
         if (_envs.fp8_moe_only and quant_config is not None
                 and quant_config.get('quant_method') == 'fp8'
@@ -342,18 +372,28 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
         # DeepSeek-V3.2 token indexer selected by mla_index_topk.  Keeping this
         # unset avoids selecting the generic token indexer.
         config.mla_index_topk = None
-        config.supports_mla_fp8_cache = True
+        if ascend:
+            _validate_ascend_geometry(text_config)
+            config.validate_cache_config_func = _validate_ascend_cache
+            config.uses_device_sparse_mla = True
+            # The NoPE kernel retains one 64-channel zero RoPE tensor per KV allocation.
+            config.cache_workspace_bytes_per_token = 64 * torch.bfloat16.itemsize
+        config.supports_mla_fp8_cache = not ascend
         config.reserve_dsa_score_workspace = True
         config.k_head_dim = text_config.kv_lora_rank
         # CUDA stores exact-boundary KDA units; KPool remains request-private.
         # Store resumes on 64-token boundaries, where the KPool tail is empty.
         config.state_cache_is_indexed = kwargs.get('device_type', 'cuda') in ('cuda', 'auto')
         ring_shape = ((num_spec_tokens + 1,) if num_spec_tokens else ()) if not config.state_cache_is_indexed else ()
+        conv_len = conv_kernel_size - 1 if config.state_cache_is_indexed else conv_kernel_size + num_spec_tokens
+        # Ascend updates token-major convolution rows and checkpoints each speculative tail.
+        conv_shape = (conv_len, conv_dim) if ascend else (conv_dim, conv_len)
+        tail_shape = ((*ring_shape, text_config.index_kpool) if ascend else
+                      (text_config.index_kpool + 1 + num_spec_tokens,))
         config.state_cache_specs = [
             StateCacheSpec(
                 GLM5_KDA_CONV_STATE,
-                (num_linear_layers, conv_dim,
-                 conv_kernel_size - 1 if config.state_cache_is_indexed else conv_kernel_size + num_spec_tokens),
+                (num_linear_layers, *conv_shape),
                 torch.bfloat16,
             ),
             StateCacheSpec(
@@ -363,8 +403,7 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
             ),
             StateCacheSpec(
                 GLM5_KPOOL_TAIL_K_STATE,
-                (num_full_layers, text_config.index_kpool + 1 + num_spec_tokens,
-                 text_config.index_head_dim),
+                (num_full_layers, *tail_shape, text_config.index_head_dim),
                 torch.bfloat16,
                 store_cacheable=False,
                 # Prefix checkpoints are 64-token aligned and index_kpool=4:
@@ -374,8 +413,7 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
             ),
             StateCacheSpec(
                 GLM5_KPOOL_TAIL_SCORE_STATE,
-                (num_full_layers, text_config.index_kpool + 1 + num_spec_tokens,
-                 text_config.index_head_dim),
+                (num_full_layers, *tail_shape, text_config.index_head_dim),
                 torch.bfloat16,
                 store_cacheable=False,
                 prefix_checkpoint=False,
@@ -402,6 +440,7 @@ class Glm5NextModelConfigBuilder(AutoModelConfigBuilder):
         if is_draft_model:
             # The predictor has MLA/KPool but no KDA or mHC. Its unfinished
             # KPool tail is reconstructed from its own pageable token cache.
+            config.draft_weight_names = ('rot.weight',)
             hf_config.architectures = ['Glm5NextMTPModel']
             if hasattr(hf_config, 'auto_map'):
                 del hf_config.auto_map

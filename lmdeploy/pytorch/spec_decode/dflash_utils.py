@@ -7,6 +7,33 @@ if TYPE_CHECKING:
     from ..config import DistConfig
 
 
+def is_dflash2_ep8_topology(dist_config: DistConfig) -> bool:
+    """EP8 layouts with one local attention group per DP replica."""
+    return (dist_config.dp, dist_config.ep, dist_config.attn_tp) in ((4, 8, 2), (8, 8, 1))
+
+
+def get_dflash2_piecewise_token_sizes(cap: int, *, dp: int = 4) -> tuple[int, ...]:
+    """Keep common K=7 verification sizes, power-of-two chunks and the exact
+    cap.
+
+    GLM cannot pad these projections. Capturing every 512-token multiple retains a private pool for each rarely matched
+    prefill remainder.
+    """
+    if cap <= 0:
+        return ()
+    verify_sizes = (96, 112, 120, 128)
+    if dp == 8:
+        # Short prefills can use these exact sizes on DP8. Mixed decode
+        # through 96 rows uses different kernels and stays eager.
+        verify_sizes = (48, 56, 64, *verify_sizes)
+    sizes = [size for size in verify_sizes if size < cap]
+    chunk = 512
+    while chunk < cap:
+        sizes.append(chunk)
+        chunk *= 2
+    return (*sizes, cap)
+
+
 def _parse_layer_ids(value: Any) -> tuple[int, ...] | None:
     """Parse target layer ids."""
     if value is None:
@@ -251,6 +278,47 @@ def validate_dflash2_prefix_config(model_config, cache_config, dist_config, spec
     return True
 
 
+def _validate_dflash2_mlp_tp(dist_config):
+    if dist_config.mlp_tp != dist_config.attn_tp:
+        raise ValueError('DFlash2 requires dense MLP TP equal to attention TP; set mlp_tp_size accordingly.')
+
+
+def validate_adaptive_verification_config(engine_config, cache_config, dist_config):
+    """Check AV serving constraints before loading the draft checkpoint."""
+    from ..disagg.config import EngineRole
+
+    distributed = dist_config.dp != 1 or dist_config.ep != 1
+    _validate_dflash2_mlp_tp(dist_config)
+    # DistConfig normalizes single-replica layer overrides to TP. Reject
+    # conflicting explicit values before they can silently be ignored.
+    if not distributed:
+        for name in ('mlp_tp_size', 'attn_tp_size'):
+            size = getattr(engine_config, name)
+            if size is not None and size != dist_config.attn_tp:
+                raise ValueError('DFlash2 adaptive verification requires dense MLP TP equal to attention TP. '
+                                 f'Omit {name}={size} or set it to tp={dist_config.attn_tp}.')
+    if distributed and dist_config.moe_tp != 1:
+        raise ValueError('DFlash2 adaptive verification requires MoE TP=1 for DP/EP.')
+    transfer = cache_config.kv_transfer_config
+    if (engine_config.device_type != 'cuda' or engine_config.enable_microbatch
+            or engine_config.enable_return_routed_experts or engine_config.enable_replayssm
+            or (transfer is not None and transfer.is_kv_transfer_instance)
+            or cache_config.role != EngineRole.Hybrid):
+        raise ValueError('DFlash2 adaptive verification requires CUDA and hybrid serving. Microbatch, '
+                         'routed-expert output, ReplaySSM and KV transfer are unsupported.')
+
+
+def validate_packed_dflash2_target(model_config, specdecode_config):
+    """Reject unsupported targets before packed-AV graph warmup."""
+    if specdecode_config is None or not specdecode_config.enable_adaptive_verification:
+        return
+    if not (is_glm5_dflash2_pair(model_config, specdecode_config.model_config)
+            and model_config.is_gated_delta and model_config.state_cache_is_indexed):
+        raise ValueError('Adaptive verification requires a glm5_next target with Gated Delta '
+                         '(is_gated_delta=True), an indexed state cache (state_cache_is_indexed=True) '
+                         'and a DFlash2DraftModel draft.')
+
+
 def validate_dflash2_dist_config(target_config: Any, draft_config: Any, dist_config: Any) -> None:
     """Keep the first distributed DFlash2 contract local to attention TP.
 
@@ -263,10 +331,11 @@ def validate_dflash2_dist_config(target_config: Any, draft_config: Any, dist_con
             or not target_config.is_gated_delta or not target_config.state_cache_is_indexed
             or target_config.enable_replayssm or draft_config.states_shapes):
         raise ValueError('DFlash2 DP/EP requires a compact GLM-5.3-Flash target and stateless DFlash2 draft.')
-    if (dist_config.dp, dist_config.ep, dist_config.attn_tp) not in ((2, 4, 2), (4, 4, 1)):
-        raise ValueError('DFlash2 DP/EP currently supports DP2/EP4/TP2 or DP4/EP4/TP1.')
-    if dist_config.mlp_tp != dist_config.attn_tp:
-        raise ValueError('DFlash2 DP/EP requires dense MLP TP equal to attention TP; set mlp_tp_size accordingly.')
+    topology = dist_config.dp, dist_config.ep, dist_config.attn_tp
+    if topology not in ((2, 4, 2), (4, 4, 1)) and not is_dflash2_ep8_topology(dist_config):
+        raise ValueError('DFlash2 DP/EP currently supports DP2/EP4/TP2, DP4/EP4/TP1, '
+                         'DP4/EP8/TP2 or DP8/EP8/TP1.')
+    _validate_dflash2_mlp_tp(dist_config)
     import torch
     if (target_config.dtype != torch.bfloat16 or draft_config.dtype != torch.bfloat16
             or target_config.quant_config.quant_method != 'fp8'):

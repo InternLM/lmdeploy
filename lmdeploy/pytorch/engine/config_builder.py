@@ -70,9 +70,10 @@ class ConfigBuilder:
         return scheduler_config
 
     @staticmethod
-    def build_cache_config(engine_config: PytorchEngineConfig):
+    def build_cache_config(engine_config: PytorchEngineConfig, model_config=None):
         """Build cache config."""
         cache_config = CacheConfig(
+            max_session_len=engine_config.session_len,
             max_batches=engine_config.max_batch_size,
             block_size=engine_config.block_size,
             kernel_block_size=engine_config.kernel_block_size,
@@ -84,6 +85,14 @@ class ConfigBuilder:
             cudagraph_capture_batch_sizes=engine_config.cudagraph_capture_batch_sizes,
             enable_prefix_caching=engine_config.enable_prefix_caching,
             prefix_cache_state_budget=engine_config.prefix_cache_state_budget,
+            swa_recovery_policy=engine_config.swa_recovery_policy,
+            encoder_swa_bounded_replay=engine_config.encoder_swa_bounded_replay,
+            decoder_swa_bounded_replay=engine_config.decoder_swa_bounded_replay,
+            hot_swa_pool_backend=engine_config.hot_swa_pool_backend,
+            hot_swa_pool_slots=engine_config.hot_swa_pool_slots,
+            hot_swa_ttl_sec=engine_config.hot_swa_ttl_sec,
+            swa_require_exact=(getattr(engine_config, 'enable_return_routed_experts', False)
+                               or getattr(engine_config, 'enable_deterministic', False)),
             prefix_cache_decode_state_interval=engine_config.prefix_cache_decode_state_interval,
             prefix_cache_decode_save_first=engine_config.prefix_cache_decode_save_first,
             prefix_cache_decode_store_last_only=engine_config.prefix_cache_decode_store_last_only,
@@ -99,6 +108,11 @@ class ConfigBuilder:
             # reserve 1 blocks for dummy input and padding
             num_reserved_gpu_blocks=1,
             kv_transfer_config=copy.deepcopy(engine_config.kv_transfer_config))
+        unset_fields = getattr(engine_config, '_unset_cache_fields', None)
+        if unset_fields is not None:
+            object.__setattr__(cache_config, '_unset_cache_fields', set(unset_fields))
+        if model_config is not None and (model_config.state_cache_specs or not model_config.states_shapes):
+            cache_config.bind_store_state_specs(model_config.state_cache_specs)
         return cache_config
 
     @staticmethod
@@ -106,6 +120,7 @@ class ConfigBuilder:
         """Build backend config."""
         backend_config = BackendConfig(
             eager_mode=engine_config.eager_mode,
+            enable_deterministic=getattr(engine_config, 'enable_deterministic', False),
             device_type=engine_config.device_type,
             piecewise_cudagraph_max_tokens=engine_config.piecewise_cudagraph_max_tokens,
             moe_backend=engine_config.moe_backend,

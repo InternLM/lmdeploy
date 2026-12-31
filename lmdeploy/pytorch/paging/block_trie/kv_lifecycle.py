@@ -29,9 +29,10 @@ class KVBlockLifecycle:
     detached, while an unpinned checkpoint must be released first.
     """
 
-    def __init__(self, allocator: LogicalAllocator, state_checkpoints: StateCheckpointLifecycle):
+    def __init__(self, allocator: LogicalAllocator, state_checkpoints: StateCheckpointLifecycle, hot_swa=None):
         self.allocator = allocator
         self.state_checkpoints = state_checkpoints
+        self.hot_swa = hot_swa
         self.leaves: set[Node] = set()
 
     def begin_path_extension(self, node: Node):
@@ -67,6 +68,9 @@ class KVBlockLifecycle:
         return (node.block_id >= 0 and len(node.children) == 0
                 and (node.parent is None or node.is_attached()))
 
+    def _is_pinned(self, node: Node) -> bool:
+        return self.state_checkpoints.is_pinned(node) or bool(self.hot_swa and self.hot_swa.index.is_pinned(node))
+
     def _try_evict_leaf(self,
                         candidate_heap: list[tuple[float, int, Node]],
                         evicted_blocks: list[int]) -> tuple[bool, Node | None]:
@@ -77,7 +81,7 @@ class KVBlockLifecycle:
             if not self._is_leaf_eviction_candidate(leaf):
                 self.leaves.discard(leaf)
                 continue
-            if self.state_checkpoints.is_pinned(leaf):
+            if self._is_pinned(leaf):
                 continue
             if int(self.allocator.get_ref_count(leaf.block_id)) != 1:
                 continue
@@ -87,6 +91,8 @@ class KVBlockLifecycle:
 
         evicted_blocks.append(leaf.block_id)
         self.state_checkpoints.release_checkpoint(leaf)
+        if self.hot_swa is not None:
+            self.hot_swa.index.discard(leaf)
         parent = leaf.parent
         if parent is not None:
             leaf.detach_leaf()
@@ -100,6 +106,34 @@ class KVBlockLifecycle:
         if self.allocator.get_ref_count(parent.block_id) == 1:
             access_time = self.allocator.get_access_time(parent.block_id)
             heapq.heappush(candidate_heap, (access_time, id(parent), parent))
+
+    def can_evict(self, num_blocks: int, projected_refs: dict[int, int]) -> bool:
+        """Count reclaimable leaves and ancestors without detaching them."""
+        # The order only matters when choosing victims. For feasibility, walk
+        # up from each leaf until a sibling, pin or external reference stops us.
+        remaining_children = {}
+        for leaf in self.leaves:
+            if not self._is_leaf_eviction_candidate(leaf):
+                continue
+            node = leaf
+            while not self._is_pinned(node):
+                block = node.block_id
+                refs = projected_refs.get(block)
+                if refs is None:
+                    refs = self.allocator.get_ref_count(block)
+                if refs != 1:
+                    break
+                if self.allocator.get_physical_blocks(block) < self.allocator.cpu_mem_offset():
+                    num_blocks -= 1
+                    if num_blocks <= 0:
+                        return True
+                node = node.parent
+                if node is None or not node.is_attached():
+                    break
+                remaining_children[node] = remaining_children.get(node, len(node.children)) - 1
+                if remaining_children[node]:
+                    break
+        return False
 
     def evict(self, max_num_blocks: int):
         """Evict least-recently-used trie-owned KV leaf blocks."""

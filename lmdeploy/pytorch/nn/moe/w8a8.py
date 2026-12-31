@@ -35,6 +35,7 @@ class LinearWeightsW8A8(LinearWeights):
             device=device,
             expert_list=expert_list,
         )
+        self.weight.require_matching_dtype = quant_dtype == torch.int8
         scale = torch.empty((num_experts, out_features, 1), dtype=torch.float32, device=device)
         scale = torch.nn.Parameter(scale, requires_grad=False)
         self.register_parameter('scale', scale)
@@ -47,6 +48,7 @@ class LinearWeightsW8A8(LinearWeights):
     def update_weight(self, weight: torch.Tensor, scale: torch.Tensor):
         """Update weight."""
         super().update_weight(weight=weight)
+        self.weight.require_matching_dtype = self.weight.dtype == torch.int8
         weight_loader = self.scale.weight_loader
         scale = torch.nn.Parameter(scale, requires_grad=False)
         scale.weight_loader = weight_loader
@@ -83,7 +85,9 @@ class FusedMoEW8A8(FusedMoEBase):
                  dtype: torch.dtype | None = None,
                  quant_dtype: torch.dtype | None = torch.int8,
                  device: torch.device | None = None,
-                 all_reduce: bool = True):
+                 all_reduce: bool = True,
+                 act_func=None,
+                 output_scale: float = 1.0):
 
         device = device or torch.device('cpu')
         dtype = dtype or torch.float16
@@ -108,6 +112,8 @@ class FusedMoEW8A8(FusedMoEBase):
                 quant_dtype=quant_dtype,
                 ep_size=self.ep_size,
                 ep_group=dist_ctx.ep_gpu_group,
+                act_func=act_func,
+                output_scale=output_scale,
             ),
             enable_deterministic=get_build_model_context().enable_deterministic,
         )

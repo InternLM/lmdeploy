@@ -20,7 +20,8 @@ For Anthropic `POST` endpoints, include:
 - `POST /v1/messages` supports text output, reasoning output (`thinking` blocks), and tool-use output (`tool_use` blocks).
 - A final assistant text prefill continues in a `text` block. Plain answer continuations are not classified as `thinking` merely because a reasoning parser is configured.
 - `tool_result.content` accepts text and image blocks when the model supports images in tool results. These blocks remain in the same tool result, retaining `tool_use_id` and their internal order. Ordinary user content before, between, or after tool results retains its position.
-- Tool use requires launching API server with a configured tool parser (`--tool-call-parser ...`).
+- When you omit `tool_choice`, the default is `auto` with a nonempty `tools` list and `none` otherwise. Without tools, text such as `<tool_call>example</tool_call>` stays in the response.
+- To disable tools for one request, set `tool_choice` to `{"type": "none"}`. Generation and token counting then omit the tool definitions. Only enabled tools require a tool parser (`--tool-call-parser ...`).
 - Reasoning block extraction depends on parser configuration (same parser stack used by OpenAI-compatible chat endpoint).
 - `thinking.type` controls the template and reasoning parser: `disabled` turns thinking off, while `enabled` and `adaptive` turn it on. The model's chat template must support `enable_thinking`; for early GLM-5.3 templates that always open `<think>`, LMDeploy prefills `</think>` when thinking is disabled. `budget_tokens` is accepted for compatibility but does not enforce a separate thinking budget; `max_tokens` limits total output.
 - `usage.cache_read_input_tokens` reports engine prefix-cache hits; `usage.input_tokens` excludes those hits. This uses LMDeploy prefix caching, not Anthropic cache breakpoints or TTLs. Cache-write accounting is not exposed.

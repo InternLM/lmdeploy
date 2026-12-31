@@ -22,6 +22,12 @@ zero-copy RDMA handoff of the complete prompt state.
    expires. Decode keeps its destination buffers quarantined if it cannot
    confirm that native I/O has stopped on every rank.
 
+When Decode replaces a private KV block with a shared prefix block, new
+forwards can use the shared block immediately. Decode retains the old block
+until all tensor-parallel ranks finish the last forward that used it or the
+workers drain. This prevents a new transfer from reusing the block while a
+previous forward can still write to it, even after the session ends.
+
 Mooncake TE registers each worker's GPU cache pools once, validates that both
 peers expose a compatible execution schema, and then transfers only the selected
 block ranges. Prefill and Decode may have different cache capacities and

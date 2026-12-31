@@ -3,7 +3,8 @@
 accelerate>=0.29.3
 aiohttp
 apache-tvm-ffi==0.1.11; sys_platform == "linux" and "aarch64" not in platform_machine and "arm" not in platform_machine
-flash-linear-attention==0.5.2
+deepseek-recipe==0.2.0; sys_platform == "linux"
+flash-linear-attention==0.6.0
 opencv-python-headless
 peft<=0.14.0
 prometheus_client

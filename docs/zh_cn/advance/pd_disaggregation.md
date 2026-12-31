@@ -19,6 +19,9 @@ worker 完整执行一次 prompt，Decode worker 导入生成的缓存后继续�
 4. Prefill 保留源端的块，直到 Decode 通知释放或租约过期。如果无法确认所有 rank 的
    原生 I/O 都已结束，Decode 会继续隔离目标缓冲区。
 
+Decode 用共享前缀块替换私有 KV 块后，后续推理可以立即使用共享块。即使原会话已经结束，
+也要等所有 TP 分片完成最后一次使用旧块的推理，或执行端排空后，新的 PD 接收才能复用旧块。
+
 Mooncake TE 对每个 worker 的 GPU 缓存池只注册一次，校验双方执行 schema 兼容后，
 只传输选定的块区间。Prefill 和 Decode 的缓存容量、DP/EP 布局可以不同，但模型执行
 契约必须一致。

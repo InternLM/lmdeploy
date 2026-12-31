@@ -105,7 +105,7 @@ def _make_multi_pool_state_cache_engine(num_caches: int = 4):
                                             num_cpu_blocks=0,
                                             num_gpu_blocks=0,
                                             num_state_caches=num_caches,
-                                            states_shapes=[])
+                                            states_shapes=[((2,), torch.float32), ((3, 2), torch.float16)])
     cache_engine.allocation = _make_multi_pool_state_allocation(num_caches)
     cache_engine._cache_tensors = list(cache_engine.allocation.tensor_views)
     cache_engine._slot_tensors = tuple((pool.tensor, pool.entry_axis) for pool in cache_engine.allocation.pools)
@@ -120,6 +120,9 @@ def test_connector_state_cache_pools_expose_owning_pools_and_axes():
     assert [pool.entry_axis for pool in pools] == [0, 1]
     assert all(pool.tensor is allocation_pool.tensor
                for pool, allocation_pool in zip(pools, cache_engine.allocation.pools))
+
+    cache_engine.cache_config.states_shapes = []
+    assert cache_engine.connector_state_cache_pools == ()
 
 
 @pytest.fixture(params=['cpu'])
@@ -410,3 +413,17 @@ def test_state_cache_engine_checkpoint_policy_preserves_runtime_state(monkeypatc
     for view in views:
         assert torch.count_nonzero(view[0]) == 0
         assert torch.all(view[3] == -7)
+
+
+def test_mixed_runtime_only_state_never_has_store_transfer_range():
+    specs = [StateCacheSpec('checkpoint', (8,), torch.float32),
+             StateCacheSpec('runtime', (8,), torch.float32, prefix_checkpoint=False, store_cacheable=True)]
+    shapes = [(s.shape, s.dtype) for s in specs]
+    cfg = CacheConfig(max_batches=1, block_size=64, num_cpu_blocks=0, num_gpu_blocks=8, states_shapes=shapes)
+    cfg.bind_store_state_specs(specs)
+    tensors = build_state_cache_tensor_specs(shapes, state_specs=specs)
+    assert tuple(s.name for s in tensors if s.store_cacheable) == tuple(s.name for s in cfg.store_state_specs)
+    allocation, _ = state_module._allocate_state_cache_groups(tensors, specs, 2, 'cpu')
+    checkpoint, runtime = allocation.pools
+    assert checkpoint.transfer_ranges is None and runtime.transfer_ranges == ()
+    assert len(allocation.tensor_views) == 2
