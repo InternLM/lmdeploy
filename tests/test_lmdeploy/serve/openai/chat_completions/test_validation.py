@@ -536,3 +536,55 @@ def test_gpt_oss_deployed_chat_template_preserves_effort_aliases(
     rendered_prompt = encode.call_args.args[0]
     assert 'Reasoning: high\n\n' in rendered_prompt
     assert 'Reasoning: max' not in rendered_prompt
+
+
+def test_http_session_id_occupancy_checks_mapped_user_ids(preprocessing_client):
+    client, engine = preprocessing_client
+    anonymous_session = engine.session_mgr.get()
+    mapped_internal_id = engine.session_mgr.map_user_session_id(42)
+    explicit_session = engine.session_mgr.get(mapped_internal_id)
+    assert anonymous_session.session_id == 0
+    assert explicit_session.session_id == 1
+
+    occupied_resp = client.post(
+        '/v1/chat/completions',
+        json=dict(
+            model='fake-model',
+            messages=[dict(role='user', content='hi')],
+            session_id=42,
+            max_completion_tokens=16,
+        ),
+    )
+    assert occupied_resp.status_code == 400, occupied_resp.text
+    assert 'The session_id 42 is occupied.' in occupied_resp.text
+    assert engine.call_count == 0
+
+    unused_zero_resp = client.post(
+        '/v1/chat/completions',
+        json=dict(
+            model='fake-model',
+            messages=[dict(role='user', content='hi')],
+            session_id=0,
+            max_completion_tokens=16,
+        ),
+    )
+    assert unused_zero_resp.status_code == 200, unused_zero_resp.text
+    assert engine.call_count == 1
+    assert 0 not in engine.session_mgr.user_session_id_map
+
+    engine.session_mgr.remove(explicit_session)
+    engine.session_mgr.remove(anonymous_session)
+
+    reused_resp = client.post(
+        '/v1/chat/completions',
+        json=dict(
+            model='fake-model',
+            messages=[dict(role='user', content='hi')],
+            session_id=42,
+            max_completion_tokens=16,
+        ),
+    )
+    assert reused_resp.status_code == 200, reused_resp.text
+    assert engine.call_count == 2
+    assert engine.session_mgr.sessions == {}
+    assert engine.session_mgr.user_session_id_map == {}

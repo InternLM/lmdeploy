@@ -340,3 +340,52 @@ def test_pd_handles_bypass_full_model_pool_but_remain_bounded_and_counted(monkey
         assert mgr.request_handle_pool.num_dispatched == 0
 
     asyncio.run(run())
+
+
+def test_session_manager_has_tracks_mapped_user_session_ids():
+    from lmdeploy.messages import PytorchEngineConfig
+    from lmdeploy.serve.openai.api_server import ServerContext
+    from lmdeploy.serve.openai.chat_completions.validation import check_request as check_chat
+    from lmdeploy.serve.openai.endpoints.completions import check_request as check_completions
+    from lmdeploy.serve.openai.endpoints.generate import check_request as check_generate
+    from lmdeploy.serve.openai.protocol import ChatCompletionRequest, CompletionRequest, GenerateReqInput
+
+    context = ServerContext()
+    context.async_engine = SimpleNamespace(
+        backend_config=PytorchEngineConfig(),
+        session_mgr=SessionManager(),
+        epoch=0,
+    )
+    session_mgr = context.session_manager
+
+    anonymous_session = context.create_session(-1)
+    explicit_session = context.create_session(42)
+
+    assert anonymous_session.session_id == 0
+    assert explicit_session.session_id == 1
+    assert not session_mgr.has(None)
+    assert not session_mgr.has(-1)
+    assert not session_mgr.has(0)
+    assert not session_mgr.has(1)
+    assert session_mgr.has(42)
+
+    assert check_chat(
+        ChatCompletionRequest(model='fake-model', messages=[{'role': 'user', 'content': 'hi'}], session_id=0),
+        context,
+    ) == ''
+    assert check_completions(CompletionRequest(model='fake-model', prompt='hi', session_id=0), context) == ''
+    assert check_generate(GenerateReqInput(prompt='hi', session_id=0), context) == ''
+
+    for occupied_error in (
+        check_chat(
+            ChatCompletionRequest(model='fake-model', messages=[{'role': 'user', 'content': 'hi'}], session_id=42),
+            context,
+        ),
+        check_completions(CompletionRequest(model='fake-model', prompt='hi', session_id=42), context),
+        check_generate(GenerateReqInput(prompt='hi', session_id=42), context),
+    ):
+        assert occupied_error == 'The session_id 42 is occupied.'
+
+    session_mgr.remove(explicit_session)
+    assert not session_mgr.has(42)
+    session_mgr.remove(anonymous_session)

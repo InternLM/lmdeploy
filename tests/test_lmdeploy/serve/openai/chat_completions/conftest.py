@@ -113,8 +113,10 @@ class FakeSessionManager:
         self.sessions[session_id] = session
         return session
 
-    def has(self, session_id):
-        return session_id in self.sessions
+    def has(self, user_session_id):
+        if user_session_id is None or user_session_id == -1:
+            return False
+        return user_session_id in self.user_session_id_map
 
     def remove(self, session):
         if session is None:
