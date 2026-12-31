@@ -1,8 +1,10 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import enum
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from numbers import Real
 from typing import Any, Literal
 
 import torch
@@ -76,6 +78,16 @@ tensor for the next token, and returns a modified tensor of logits to sample
 from."""
 
 
+def _is_finite_real(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, Real):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        # Large integers may not fit in a float.
+        return False
+
+
 @dataclass
 class GenerationConfig:
     """Generation parameters used by inference engines.
@@ -101,9 +113,8 @@ class GenerationConfig:
             opposite of normal `top_p` values)
         temperature: Sampling temperature. Defaults to 1.0, which leaves
             the logits unscaled. Set to 0.8 to retain the previous default.
-        repetition_penalty: Penalty to prevent the model from
-            generating repeated words or phrases. A value larger than
-            1 discourages repetition
+        repetition_penalty: Finite positive penalty for repeated tokens.
+            Values greater than 1 discourage repetition.
         ignore_eos: Indicator to ignore the eos_token_id or not
         random_seed: Seed used when sampling a token
         stop_words: Words that stop generating further tokens
@@ -287,6 +298,10 @@ class GenerationConfig:
         assert self.temperature >= 0 and self.temperature <= 2  # [0,2]
         assert 0 <= self.min_p <= 1, \
             f'min_p should be in range [0, 1], but found {self.min_p}'
+        if not _is_finite_real(self.repetition_penalty) or self.repetition_penalty <= 0:
+            raise ValueError(
+                f'repetition_penalty must be a finite positive number, but found {self.repetition_penalty}'
+            )
         if type(self.routed_experts_start_len) is not int or self.routed_experts_start_len < 0:
             raise ValueError('routed_experts_start_len must be a non-negative integer')
         if self.logprob_start_len < -1:
