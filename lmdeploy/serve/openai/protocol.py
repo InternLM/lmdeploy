@@ -269,7 +269,7 @@ class ChatCompletionRequest(BaseModel):
     # Extended input fields from /generate endpoint.
     # input_ids and image_data are fallback inputs — they are only used when
     # messages is empty. When messages is non-empty, it takes priority.
-    input_ids: list[int] | None = Field(
+    input_ids: list[StrictInt] | None = Field(
         default=None,
         description=('Token IDs as input. Only used when messages is empty. '
                      'Mutually exclusive with non-empty messages.'),
@@ -519,7 +519,7 @@ class PoolingRequest(BaseModel):
     https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/entrypoints/http_server.py#L383
     """
     model: str | None = None
-    input: list[int] | list[list[int]] | str | list[str]
+    input: list[StrictInt] | list[list[StrictInt]] | str | list[str]
     encoding_format: Literal['float', 'base64'] = 'float'
     dimensions: int | None = None
     user: str | None = None
@@ -541,7 +541,7 @@ class PPLRequest(BaseModel):
     The input may be raw text or token ids. Text is tokenized with
     ``tokenizer.encode`` (no chat template applied).
     """
-    input: str | list[int]
+    input: str | list[StrictInt]
 
 
 class PPLResponse(BaseModel):
@@ -635,7 +635,7 @@ class DestroyWeightsUpdateGroupRequest(BaseModel):
 class GenerateReqInput(BaseModel):
     session_id: int | None = -1
     prompt: str | None = None
-    input_ids: list[int] | None = None
+    input_ids: list[StrictInt] | None = None
     image_tokens_expanded: bool = Field(default=False, strict=True)
     image_data: ImageDataFormat | None = None
     return_logprob: bool | None = None
