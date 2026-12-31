@@ -86,6 +86,26 @@ class DSpark(DFlash):
                      for batch_size in capture_batch_sizes)
         return ProposalWarmupPlan(tuple(cases))
 
+    def prepare_warmup_forward(self, inputs: ModelInputs, cache_engine: CacheEngine) -> ModelInputs | None:
+        # The bundled draft writes the entire verifier block before rolling
+        # back the query. Check the actual ring allocation before the first write.
+        if self.specdecode_config.dspark.bundled_draft:
+            model = self._draft_model()
+            named = cache_engine.state_cache_engine.named_state_caches
+            if set(named) != {'v4_window_kv_fp8'}:
+                raise ValueError('DeepSeek-V4 DSpark requires a window-only draft cache.')
+            if named['v4_window_kv_fp8'].size(2) != model.args.ring_storage_capacity:
+                raise RuntimeError('DSpark draft ring capacity does not match the allocated cache.')
+        return super().prepare_warmup_forward(inputs, cache_engine)
+
+    def _prepare_context_materialization(self, model_inputs: ModelInputs, extra_inputs: ARSpecExtraInputs):
+        context, hidden, lengths, starts = super()._prepare_context_materialization(model_inputs, extra_inputs)
+        # The bundled V4 draft owns a separate ring indexed by the same
+        # scheduler slot. It needs the slot, not the target's SSM metadata.
+        if getattr(self.specdecode_config.dspark, 'bundled_draft', False):
+            context.state_offsets = model_inputs.state_offsets
+        return context, hidden, lengths, starts
+
     def _build_query_inputs(self,
                             model_inputs: ModelInputs,
                             context_lengths: torch.Tensor,
@@ -115,6 +135,32 @@ class DSpark(DFlash):
             target_inputs_embeds=None,
         )
 
+    def _forward_query(self, query_inputs: ModelInputs,
+                       cache_engine: CacheEngine):
+        """Run a DSpark query block without committing mask-query V4 state.
+
+        Query rows are proposal workspace, not committed context.  They share the bundled V4 draft's circular window
+        cache, so leaving them there can evict live history once the 128-token ring wraps.  Materialized target rows
+        remain committed; only the following query forward is rolled back.
+        """
+        state_engine = getattr(cache_engine, 'state_cache_engine', None)
+        if (state_engine is None
+                or 'v4_window_kv_fp8' not in state_engine.named_state_caches):
+            return self._forward(query_inputs, cache_engine=cache_engine)
+        transaction = state_engine.begin_v4_speculative_transaction(
+            query_inputs.state_offsets,
+            query_inputs.history_lengths,
+            query_inputs.seq_length,
+            query_inputs.max_q_seqlen,
+        )
+        try:
+            return self._forward(query_inputs, cache_engine=cache_engine)
+        finally:
+            # None of the anchor/mask query KVs is the target-feature KV that
+            # represents committed context.  Restore every touched row.
+            state_engine.finish_v4_speculative_transaction(
+                transaction, query_inputs.seq_length)
+
     async def propose_block(self,
                             model_inputs: ModelInputs,
                             extra_inputs: ARSpecExtraInputs,
@@ -134,7 +180,7 @@ class DSpark(DFlash):
         self._materialize_context(context_inputs, target_hidden, cache_engine)
         local_batch = model_inputs.seq_length.numel()
         query_inputs = prepare_query(self, query_inputs, cache_engine)
-        outputs = self._forward(query_inputs, cache_engine=cache_engine)
+        outputs = self._forward_query(query_inputs, cache_engine)
         batch_size = query_inputs.seq_length.numel()
         sampled = outputs.get('draft_token_ids')
         if sampled is None:

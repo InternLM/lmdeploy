@@ -15,6 +15,7 @@ from lmdeploy.pytorch.nn.linear import (
     build_o_proj,
     build_qkv_proj,
 )
+from lmdeploy.pytorch.nn.linear.default import QKVBaseLinear
 from lmdeploy.pytorch.spec_decode.dflash_utils import is_dflash2, resolve_dflash_causal
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 
@@ -133,8 +134,33 @@ class DFlashQwen3Attention(nn.Module):
         qkv_states = qkv_states.flatten(0, -2)
         return self.qkv_proj.split_qkv(qkv_states)
 
+    def _dense_context_rows(self):
+        """Return rank-local contiguous K/V rows for a plain dense
+        projection."""
+        proj = self.qkv_proj
+        if (type(proj) is not QKVBaseLinear or proj.lora_adapters or proj.dp_gather or proj.all_reduce
+                or proj.weight.dtype not in (torch.bfloat16, torch.float16)):
+            return None
+        q = proj.all_out_features[0]
+        return proj.weight[q:], None if proj.bias is None else proj.bias[q:]
+
+    def _split_context_kv(self, kv):
+        proj = self.qkv_proj
+        k, v = kv.flatten(0, -2).split(proj.all_out_features[1:], dim=-1)
+        return (k.unflatten(-1, (proj.num_kv_heads, proj.head_size)),
+                v.unflatten(-1, (proj.num_kv_heads, proj.head_size_v)))
+
+    @staticmethod
+    def _use_context_gemm(x):
+        # Changing GEMM N can change BF16 rounding for short, wide inputs.
+        # Retain the checkpoint QKV reduction in that regime.
+        return x.size(-1) < 4096 or x.numel() // x.size(-1) >= 128
+
     def kv_proj_only(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Project hidden states to K/V for DFlash context materialization."""
+        rows = self._dense_context_rows()
+        if rows is not None and rows[0].dtype == hidden_states.dtype and self._use_context_gemm(hidden_states):
+            return self._split_context_kv(torch.nn.functional.linear(hidden_states, *rows))
         _, key_states, value_states = self._split_qkv(hidden_states)
         return key_states, value_states
 
@@ -320,6 +346,8 @@ class DFlashDraftModel(nn.Module, CudaGraphMixin):
                                     prefix=add_prefix(f'layers.{layer_idx}', prefix))
             for layer_idx in range(config.num_hidden_layers)
         ])
+        self.register_buffer('_context_weight', None, persistent=False)
+        self.register_buffer('_context_bias', None, persistent=False)
         self.fc = build_colwise_linear(
             fc_input_size,
             config.hidden_size,
@@ -396,6 +424,24 @@ class DFlashDraftModel(nn.Module, CudaGraphMixin):
         cos, sin = self.rotary_emb(hidden_states.unsqueeze(0), rope_position_ids)
         return cos[0], sin[0]
 
+    @torch.no_grad()
+    def process_weights_after_loading(self):
+        """Pack finalized TP-local rows once, never on the query or replay
+        path."""
+        self._context_weight = self._context_bias = None
+        layers = getattr(self, 'layers', ())
+        if not all(isinstance(getattr(layer, 'self_attn', None), DFlashQwen3Attention) for layer in layers):
+            return
+        rows = [layer.self_attn._dense_context_rows() for layer in layers]
+        if len(rows) < 2 or any(row is None for row in rows):
+            return
+        weights, biases = zip(*rows)
+        if len({(w.device, w.dtype, w.size(1), b is None) for w, b in rows}) != 1:
+            return
+        self._context_weight = torch.cat(weights, dim=0)
+        if biases[0] is not None:
+            self._context_bias = torch.cat(biases, dim=0)
+
     @torch.inference_mode()
     def precompute_context_kv(
         self,
@@ -405,6 +451,18 @@ class DFlashDraftModel(nn.Module, CudaGraphMixin):
         """Project target features into per-layer draft context K/V tensors."""
         context_states = self.project_target_hidden(target_hidden)
         rotary_pos_emb = self._rotary_pos_emb_for_context(context_states, position_ids)
+        weight = getattr(self, '_context_weight', None)
+        if (weight is not None and weight.device == context_states.device and weight.dtype == context_states.dtype
+                and DFlashQwen3Attention._use_context_gemm(context_states)
+                and not any(layer.self_attn.qkv_proj.lora_adapters for layer in self.layers)):
+            attns = [layer.self_attn for layer in self.layers]
+            widths = [sum(attn.qkv_proj.all_out_features[1:]) for attn in attns]
+            packed = torch.nn.functional.linear(context_states, weight, self._context_bias)
+            result = []
+            for attn, chunk in zip(attns, packed.split(widths, dim=-1)):
+                k, v = attn._split_context_kv(chunk)
+                result.append((attn.apply_k_rope(attn.apply_k_norm(k), rotary_pos_emb), v))
+            return result
         return [layer.self_attn.project_context_kv(context_states, rotary_pos_emb) for layer in self.layers]
 
     @torch.inference_mode()

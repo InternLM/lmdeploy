@@ -27,6 +27,7 @@ from lmdeploy.pytorch.nn.rotary_embedding import build_rotary_embedding
 from lmdeploy.pytorch.weight_loader.model_weight_loader import load_weight
 from lmdeploy.utils import get_logger
 
+from .patch import get_build_model_context
 from .utils.cudagraph import CudaGraphMixin
 from .utils.model import DeployModelMixinV1, build_embedding
 
@@ -99,6 +100,7 @@ class V4Args:
     o_groups: int
     o_lora_rank: int
     window_size: int
+    ring_storage_capacity: int
     compress_ratios: tuple[int, ...]
     compress_rope_theta: float
     original_seq_len: int
@@ -226,7 +228,8 @@ class Compressor(nn.Module):
 
         # ---- Phase G: Resolve and write the compressor-owned block cache ----
         block_caches = self.compressor_impl.resolve_block_caches(caches.block_caches)
-        self.compressor_impl.write_compressed_kv(compressed_kv, block_caches, v4_compressor_meta)
+        self.compressor_impl.write_compressed_kv(
+            compressed_kv, block_caches, v4_compressor_meta)
         return block_caches
 
     def rotate_activation(self, x: torch.Tensor) -> torch.Tensor:
@@ -357,6 +360,7 @@ class Attention(nn.Module):
         self.n_groups = args.o_groups
         self.n_local_groups = args.o_groups // world_size
         self.window_size = args.window_size
+        self.ring_storage_capacity = args.ring_storage_capacity
         self.compress_ratio = args.compress_ratios[layer_id]
         self.eps = args.norm_eps
         self.o_lora_rank = args.o_lora_rank
@@ -382,7 +386,8 @@ class Attention(nn.Module):
             device=device,
             is_tp=True,
             quant_config=quantization_config,
-            dp_disable_tp=True,
+            # Shard over attention TP even when attention DP is also enabled.
+            # The local head count, sink and output projection use that group.
         )
         self.wkv = build_colwise_linear(
             args.dim, self.head_dim,
@@ -412,6 +417,7 @@ class Attention(nn.Module):
         self.attn_fwd = NativeV4Attention(head_size=self.head_dim,
                                           scale=self.softmax_scale,
                                           window_size=self.window_size,
+                                          ring_storage_capacity=self.ring_storage_capacity,
                                           compress_ratio=self.compress_ratio)
         self.compressor = None
         self.indexer = None
@@ -632,7 +638,7 @@ class Block(nn.Module):
                 input_ids: torch.Tensor, slot: torch.Tensor, caches: V4Caches,
                 rotary_pos_emb: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
                 compress_pos_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
-                fuse_mhc: bool = False):
+                fuse_mhc: bool = False, collect_aux: bool = False):
         x, state = x if isinstance(x, tuple) else (x, None)
         hc = self.hc_prepost_impl
         residual, x, post, comb = hc.pre_with_norm(
@@ -644,7 +650,7 @@ class Block(nn.Module):
         residual, x, post, comb = hc.pre_with_norm(
             x, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base, self.ffn_norm, state, separate_norm=True)
         x = self.ffn(x, input_ids)
-        x, state = hc.post(x, residual, post, comb, defer=fuse_mhc and not self.is_last_layer)
+        x, state = hc.post(x, residual, post, comb, defer=fuse_mhc and not self.is_last_layer and not collect_aux)
         return x if state is None else (x, state)
 
 
@@ -687,6 +693,8 @@ class DeepseekV4ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
             o_groups=config.o_groups,
             o_lora_rank=config.o_lora_rank,
             window_size=config.sliding_window,
+            ring_storage_capacity=getattr(config, 'v4_ring_storage_capacity',
+                                          config.sliding_window),
             compress_ratios=tuple(get_v4_compress_ratios(config)),
             compress_rope_theta=config.compress_rope_theta,
             original_seq_len=compress_rope_params['original_max_position_embeddings'],
@@ -729,10 +737,21 @@ class DeepseekV4ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
                                        device=self.device,
                                        dtype=self.dtype,
                                        is_tp=True,)
+        build_ctx = get_build_model_context()
+        if build_ctx.moe_backend == 'deepgemm_mega_moe':
+            from lmdeploy.pytorch.backends.cuda.moe.mega_moe import build_sm90_mega_moe
+
+            build_ctx.mega_moe = build_sm90_mega_moe(config, self.dtype, self.device, build_ctx,
+                                                     layout='packed_fp4')
         self.layers = nn.ModuleList([
             Block(config, layer_idx, self.args, dtype=self.dtype, device=self.device)
             for layer_idx in range(config.num_hidden_layers)
         ])
+        # The model agent releases/restores symmetric buffers via this attribute.
+        self.mega_moe = build_ctx.mega_moe
+        self.aux_hidden_state_layers: tuple[int, ...] = \
+            get_build_model_context().spec_model_ctx.target_aux_hidden_state_layers
+        self._aux_hidden_state_layers_set = frozenset(self.aux_hidden_state_layers)
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps, dtype=self.dtype, device=self.device)
         self.head = self.build_lm_head(
                             config.hidden_size,
@@ -783,7 +802,9 @@ class DeepseekV4ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
         v4_meta_cls = get_backend().get_v4_attention_metadata_cls()
         v4_meta = v4_meta_cls.from_step_context(
             attn_metadata, context,
-            window_size=self.args.window_size, slot=safe_state_ids)
+            window_size=self.args.window_size,
+            ring_storage_capacity=self.args.ring_storage_capacity,
+            slot=safe_state_ids)
 
         # Pre-build indexer/compressor metadata once (not per-layer).
         v4_indexer_meta = v4_meta.build_indexer_metadata()
@@ -825,15 +846,39 @@ class DeepseekV4ForCausalLM(nn.Module, DeployModelMixinV1, CudaGraphMixin):
 
         fuse_mhc = self.layers[0].hc_prepost_impl.can_fuse_decode(h, self.norm.weight, v4_meta.is_decoding)
         # Single layer loop — no tensor indexing inside
+        aux_hidden_states = []
         for layer in self.layers:
             if layer.attn.compress_ratio:
                 rot_emb, comp_emb = rotary_pos_emb_compress, compress_pos_emb[layer.attn.compress_ratio]
             else:
                 rot_emb, comp_emb = rotary_pos_emb_plain, None
+            collect_aux = layer.layer_id in self._aux_hidden_state_layers_set
             h = layer(h, v4_meta, v4_indexer_meta, v4_compressor_meta, input_ids, safe_state_ids, caches,
-                      rotary_pos_emb=rot_emb, compress_pos_emb=comp_emb, fuse_mhc=fuse_mhc)
+                      rotary_pos_emb=rot_emb, compress_pos_emb=comp_emb,
+                      fuse_mhc=fuse_mhc, collect_aux=collect_aux)
+            if collect_aux:
+                # DSpark consumes one ordinary hidden vector per selected V4
+                # layer.  V4 carries ``hc_mult`` residual streams internally;
+                # match the reference runtime by mean-pooling those streams.
+                aux_hidden_states.append(h.mean(dim=2))
 
+        if aux_hidden_states:
+            return dict(hidden_states=h,
+                        aux_hidden_states=torch.cat(aux_hidden_states, dim=-1))
         return h
+
+    def get_input_embeddings(self):
+        """Return the target embedding shared by bundled DSpark stages."""
+        return self.embed
+
+    def get_outputs_cudagraph(self, output_buffers: dict[str, torch.Tensor],
+                              input_ids: torch.Tensor, **kwargs):
+        """Preserve DSpark target auxiliary states across graph replay."""
+        outputs = super().get_outputs_cudagraph(output_buffers, input_ids, **kwargs)
+        aux_hidden_states = output_buffers.get('aux_hidden_states')
+        if aux_hidden_states is not None:
+            outputs['aux_hidden_states'] = aux_hidden_states[:, :input_ids.size(-1)]
+        return outputs
 
     def prepare_inputs_for_generation(self,
                                       past_key_values: list[list[torch.Tensor]],

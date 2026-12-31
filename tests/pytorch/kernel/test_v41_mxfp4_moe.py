@@ -514,6 +514,8 @@ def test_v41_dp8_mega_moe_peer_visibility_envs_and_agent_gate(monkeypatch):
 
     def _fake_build_patched(model_config, device=None, build_model_ctx=None):
         built_ctxs.append((model_config.hf_config, build_model_ctx.moe_backend))
+        if model_config.hf_config.model_type == 'glm5_next':
+            build_model_ctx.mega_moe = object()
         return SimpleNamespace()
 
     monkeypatch.setattr(agent_mod, 'build_patched_model', _fake_build_patched)
@@ -1255,6 +1257,9 @@ def test_cu13_nvrtc_cdll_preload_suppresses_warning(monkeypatch, tmp_path, caplo
     import ctypes
     import importlib
     import logging
+
+    # The application logger does not propagate to pytest's root capture handler.
+    monkeypatch.setattr(logging.getLogger('lmdeploy'), 'propagate', True)
 
     lib_dir = tmp_path / 'lib'
     inc_dir = tmp_path / 'include'

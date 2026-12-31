@@ -506,6 +506,10 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
             torch.cumsum(kept_q.to(torch.int32), dim=0, out=cu_q[1:])
         if max_q_seqlen is None:
             max_q_seqlen = int(kept_q.max().item()) if bsz > 0 else 0
+        # The engine supplies the packed tail size. Only legacy replay callers
+        # without a host extent need to read the cumulative length.
+        if sum_q_seqlen is None:
+            sum_q_seqlen = int(cu_q[-1]) if bsz else 0
         start_pos = (kv_seqlens.to(torch.long) - kept_q.to(torch.long)).clamp_min(0)
 
         replay = cls(
@@ -620,14 +624,7 @@ class V41AttentionMetadata(BaseV41AttentionMetadata):
 
         window_indices, window_topk_length, window_pos, disabled_indices, disabled_topk_length = (
             build_decode_window_sparse_indices(
-                kv_seqlens, meta.start_pos, is_padded, window_size, ring_capacity=ring_cap))
-        if bsz > 0:
-            # Offset window indices once per step so decode indexes window_state_fp8
-            # directly as extra_k_cache without a per-layer index_select copy.
-            slot_safe = slot.clamp_min(0).to(torch.int32)
-            batch_idx = torch.arange(bsz, dtype=torch.int32, device=device)
-            delta = (slot_safe - batch_idx).view(bsz, 1, 1) * ring_cap
-            window_indices = torch.where(window_indices >= 0, window_indices + delta, window_indices)
+                kv_seqlens, meta.start_pos, slot, window_size, ring_storage_capacity=ring_cap))
         meta.decode_ones = torch.ones((bsz, ), dtype=torch.int32, device=device)
         meta.decode_zeros = torch.zeros((bsz, ), dtype=torch.int32, device=device)
         meta.decode_window_topk_length_cute = torch.where(is_padded, meta.decode_zeros, window_topk_length)
@@ -2073,8 +2070,8 @@ def warmup_v41_attn_kernels(
                                          window_size, 1, compress_topk=ctopk, compress_width=index_topk)
             build_prefill_sparse_indices(start_0, kv_len_4, tok_seq, tok_pos, cu_k_pre, unkv_l,
                                          window_size, 0, compress_topk=None, compress_width=0)
-            build_decode_window_sparse_indices(kv_len_dec, start_0, torch.zeros((1, ), dtype=torch.bool, device=dev),
-                                               window_size, ring_capacity=ring_cap)
+            build_decode_window_sparse_indices(kv_len_dec, start_0, start_0, window_size,
+                                               ring_storage_capacity=ring_cap)
             build_decode_compressed_sparse_indices(ctopk[:1].unsqueeze(1), bo_1, block_size, 1)
             build_decode_compressed_sparse_indices(ctopk[:1].unsqueeze(1), bo_1, block_size, 2)
             build_decode_prefix_compressed_sparse_indices(torch.tensor([2], dtype=torch.int32, device=dev),

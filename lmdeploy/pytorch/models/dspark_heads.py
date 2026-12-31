@@ -162,6 +162,9 @@ def compute_dspark_proposal_ids(model: nn.Module,
             'DSpark sampled hidden-row count does not match the configured '
             f'width: {sample_hidden.size(1)} vs {num_spec_tokens}.')
 
+    prepare = getattr(model, 'prepare_proposal_hidden', None)
+    if prepare is not None:
+        sample_hidden = prepare(sample_hidden)
     base_logits = model.compute_base_logits(sample_hidden)
     prev = input_ids.reshape(batch_size, query_len)[:, 0]
     state = model.init_sequential_state(

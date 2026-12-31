@@ -651,7 +651,12 @@ class FusedMoEV4FP4(nn.Module):
                     device=device,
                 )
 
-            if use_mega_moe:
+            if not enable_v41_mxfp4 and getattr(build_ctx, 'moe_backend', 'default') == 'deepgemm_mega_moe':
+                self.impl = build_ctx.mega_moe
+                if self.impl is None:
+                    raise ValueError('Packed FP4 experts require a MegaMoE runner.')
+                self.impl.validate(hidden_dim, ffn_dim, num_experts, top_k, swiglu_limit)
+            elif use_mega_moe:
                 prefill_cap = getattr(build_ctx, 'max_prefill_token_num', None)
                 self.impl = build_v41_sm90_mega_moe_impl(
                     ep_size=self.ep_size,
