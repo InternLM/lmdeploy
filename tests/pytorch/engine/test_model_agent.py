@@ -2339,6 +2339,10 @@ class TestModelAgentWakeup:
                 events.append((self.name, 'to', args, kwargs))
                 return self
 
+            def modules(self):
+                # The sleep release walk probes modules for TM hooks.
+                return iter(())
+
         class _PatchedModel:
 
             def __init__(self):
@@ -4010,6 +4014,8 @@ def test_p1_s1_dp_sleep_does_not_deadlock_on_step_idle():
         model = SimpleNamespace(
             to=lambda **k: None,
             on_sleep=lambda level: None,
+            # The TurboMind sleep-release walk probes modules for hooks.
+            modules=lambda: iter(()),
         )
         agent.patched_model = SimpleNamespace(get_model=lambda: model)
         agent.spec_agent = SimpleNamespace(get_model=lambda: None, on_sleep=lambda level: None)

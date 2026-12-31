@@ -10,6 +10,11 @@ from .base import BuildSpec
 class LinearW4A16Impl(ABC):
     """W4a16 linear implementation."""
 
+    # Whether the implementation keeps the TurboMind packed native handle
+    # that ``sleep_release``/``sleep_wakeup`` must free and re-pack. The nn
+    # layer probes this capability instead of importing the CUDA module.
+    supports_tm_release: bool = False
+
     def update_weights(self,
                        qweight: torch.Tensor,
                        scales: torch.Tensor,

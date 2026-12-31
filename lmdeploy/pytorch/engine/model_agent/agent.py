@@ -2970,10 +2970,12 @@ class BaseModelAgent:
             try:
                 self._finalize_updated_modules(loaded_targets=loaded_targets)
             except Exception as exc:
-                # TurboMind repacking closes native allocations captured
-                # graphs still reference; drop the graphs before any raise
-                # path so a failed update can never replay freed memory.
-                self.reset_graph_runner()
+                # Never reset the graph runner here: the reset is a cross-rank
+                # contract and only ranks that all finalized successfully may
+                # run it (via ``_refresh_updated_graphs``). A failed update
+                # leaves the engine dirty — the TurboMind lanes raise loudly on
+                # a lost packed handle, and the dirty/abort flags force a
+                # weight reload before inference resumes.
                 if not (versioned or can_vote):
                     if abort_on_error:
                         self._abort_updated_models()

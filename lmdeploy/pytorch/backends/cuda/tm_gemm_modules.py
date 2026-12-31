@@ -58,6 +58,8 @@ class TurbomindGemmW4A16Impl(LinearW4A16Impl):
     """Adapt AWQ W4A16 parameters to the TurboMind Linear API with spill
     support and SiLU gate/up fusion."""
 
+    supports_tm_release = True
+
     # The channel has no one-input-many-weights entry. Keep batched
     # projections on their per-projection fallback.
     supports_batched = False

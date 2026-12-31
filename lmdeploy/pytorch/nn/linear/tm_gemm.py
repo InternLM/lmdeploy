@@ -11,7 +11,6 @@ from contextlib import nullcontext
 import torch
 
 from lmdeploy.pytorch.backends import get_backend
-from lmdeploy.pytorch.backends.cuda.tm_gemm_modules import TurbomindGemmW4A16Impl
 from lmdeploy.pytorch.backends.tm_gemm_modules import LinearTmGemmBuildSpec
 from lmdeploy.pytorch.models.patch import get_build_model_context
 
@@ -92,7 +91,7 @@ class TmGemmLinearMixin:
         """Whether the packed quant storages live on the host (CPU-direct
         TurboMind route)."""
         return (self.release_torch_weights
-                and isinstance(getattr(self, 'impl', None), TurbomindGemmW4A16Impl))
+                and getattr(getattr(self, 'impl', None), 'supports_tm_release', False))
 
     def register_all_parameters(self, qweight: torch.Tensor, scales: torch.Tensor, qzeros: torch.Tensor,
                                 bias: torch.Tensor | None = None):
@@ -151,7 +150,7 @@ class TmGemmLinearMixin:
         Level-1 wakeup re-packs from the CPU-direct storages. Level 2 rebuilds the model, so retaining those storages
         only doubles host memory during rebuild.
         """
-        if not isinstance(self.impl, TurbomindGemmW4A16Impl):
+        if not getattr(self.impl, 'supports_tm_release', False):
             return
         self.impl.sleep_release()
         if level == 2 and self.cpu_resident:
@@ -167,7 +166,7 @@ class TmGemmLinearMixin:
         CPU-direct modules re-pack from the unchanged host storages; MLA-exempt modules re-pack from their registered
         CUDA copies. No spill/restore exists in either path.
         """
-        if not isinstance(self.impl, TurbomindGemmW4A16Impl):
+        if not getattr(self.impl, 'supports_tm_release', False):
             return
         if self.qweight.numel() == 0:
             raise RuntimeError('TurboMind W4A16 weights were never loaded; '
