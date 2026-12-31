@@ -41,4 +41,10 @@ Launch the server first (you may refer [here](../llm/api_server.md) for guide) a
 python3 benchmark/profile_restful_api.py --backend lmdeploy --num-prompts 5000 --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json
 ```
 
+By default, all requests are sent at once. To measure the latency and throughput under a fixed load, limit the number of requests in flight with `--max-concurrency`:
+
+```shell
+python3 benchmark/profile_restful_api.py --backend lmdeploy --max-concurrency 64 --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json
+```
+
 For detailed argument specification of `profile_restful_api.py`, please run the help command `python3 benchmark/profile_restful_api.py -h`.

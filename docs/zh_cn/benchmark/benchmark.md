@@ -41,4 +41,10 @@ python3 benchmark/profile_throughput.py ShareGPT_V3_unfiltered_cleaned_split.jso
 python3 benchmark/profile_restful_api.py --backend lmdeploy  --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json
 ```
 
+默认情况下，所有请求会一次性发出。如需测试固定并发下的时延和吞吐，可以通过 `--max-concurrency` 限制同时处理的请求数：
+
+```shell
+python3 benchmark/profile_restful_api.py --backend lmdeploy --max-concurrency 64 --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json
+```
+
 关于 `profile_restful_api.py`的帮助信息，可以通过`python3 benchmark/profile_restful_api.py -h`查阅
