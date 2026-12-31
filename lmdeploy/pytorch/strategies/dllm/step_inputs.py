@@ -22,6 +22,7 @@ from lmdeploy.pytorch.engine.logits_process import SamplingInputsDelta
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta
 
 from ..ar.model_inputs import merge_model_inputs
+from ..ar.step_inputs import decode_row_delta
 from ..base.model_agent import ExtraInputs, ExtraOutputs, StoppingCriteria
 from ..base.step_inputs import StepInputs
 from .model_agent import DLLMExtraInputs, DLLMExtraOutputs
@@ -197,6 +198,7 @@ class DLLMStepInputs(StepInputs):
         extra_outputs: DLLMExtraOutputs,
     ):
         """Add prefill result into accumulated decode state."""
+        keep = decode_row_delta(inputs)
         block_size = self._block_size
         dllm_mask = extra_outputs.dllm_mask
         next_token_ids, dllm_mask, step_seqlens = _update_dllm(
@@ -210,7 +212,15 @@ class DLLMStepInputs(StepInputs):
         extra_inputs = DLLMExtraInputs(dllm_mask=dllm_mask)
 
         # advance sampling state
-        stopping_criteria = stopping_criteria.clone()
+        if keep is None:
+            stopping_criteria = stopping_criteria.clone()
+        else:
+            # Scoring rows never join the decode loop.
+            inputs = _reindex_model_inputs_dllm(inputs, keep, block_size)
+            dllm_mask = dllm_mask.reshape(-1, block_size)[keep.indices].flatten()
+            extra_inputs = DLLMExtraInputs(dllm_mask=dllm_mask)
+            stopping_criteria = stopping_criteria.update(keep)
+            sampling_delta = _reindex_sampling_delta_dllm(sampling_delta, keep, block_size)
         sampling_delta = _step_sampling_delta_dllm(
             sampling_delta, extra_inputs, block_size)
 

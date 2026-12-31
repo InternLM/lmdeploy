@@ -1826,6 +1826,38 @@ def test_prefill_running_update_filters_by_decode_need_not_logits_metadata():
     assert maker.running_seqs == [decode_seq]
 
 
+def test_prefill_inputs_select_decode_rows_like_the_running_list():
+    scoring_seq = _DummySeq(history_ids=0, token_ids=16, all_multimodals={}, input_multimodals={})
+    decode_seq = _DummySeq(history_ids=0, token_ids=16, all_multimodals={}, input_multimodals={})
+    single_seq = _DummySeq(history_ids=0, token_ids=16, all_multimodals={}, input_multimodals={})
+    scoring_seq.sampling_param.max_new_tokens = 0
+    decode_seq.sampling_param.max_new_tokens = 12
+    single_seq.sampling_param.max_new_tokens = 1
+    seqs = [scoring_seq, decode_seq, single_seq]
+    for seq in seqs:
+        seq.token_ids = np.arange(16)
+        seq.num_ignored_history = 0
+        seq.model_meta = {}
+        seq.logprob_start_pos = -1
+        seq.history_multimodals.empty = lambda: True
+    maker = _make_policy_maker(decode_seq)
+    maker.scheduler.get_block_tables = lambda messages: [np.arange(4) for _ in messages]
+    maker.executor = SimpleNamespace(device_type='cpu')
+    maker.kernel_blocks_per_kv = 1
+    maker.adapter_manager = SimpleNamespace(num_adapters=lambda: 0)
+    maker.config.use_mrope = False
+
+    inputs = maker.create_model_inputs(seqs, True)
+
+    assert inputs.decode_indices.tolist() == [1, 2]
+    assert inputs.decode_indice_cpu.tolist() == [1, 2]
+    maker.update_running_seqs(seqs, inputs)
+    assert [seqs[i] for i in inputs.decode_indice_cpu] == maker.running_seqs == [decode_seq, single_seq]
+
+    # Every row decoding leaves the selection unset.
+    assert maker.create_model_inputs([decode_seq, single_seq], True).decode_indices is None
+
+
 def test_last_long_context_chunk_runs_as_prefill_on_prefill_turn():
     image = _DummyMultiModal(start=600, end=700)
     long_seq = _DummySeq(history_ids=512,

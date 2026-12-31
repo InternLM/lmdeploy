@@ -21,7 +21,7 @@ from lmdeploy.pytorch.engine.logits_process import SamplingInputsDelta
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta
 
 from ..ar.model_inputs import get_model_inputs_next_decoding, merge_model_inputs
-from ..ar.step_inputs import merge_sampling_delta, reindex_sampling_delta, step_sampling_delta
+from ..ar.step_inputs import decode_row_delta, merge_sampling_delta, reindex_sampling_delta, step_sampling_delta
 from ..base.model_agent import ExtraInputs, StoppingCriteria
 from ..base.step_inputs import StepInputs
 from .model_agent import ARSpecExtraInputs, ARSpecExtraOutputs
@@ -112,6 +112,7 @@ class ARSpecStepInputs(StepInputs):
         extra_outputs: ARSpecExtraOutputs,
     ):
         """Add prefill result into accumulated decode state."""
+        keep = decode_row_delta(inputs)
 
         # convert prefill inputs → first decode step (with draft tokens)
         next_token_ids_expanded = next_token_ids[:, None]
@@ -143,7 +144,17 @@ class ARSpecStepInputs(StepInputs):
         extra_inputs = extra_inputs.clone()
 
         # advance sampling state
-        stopping_criteria = stopping_criteria.clone()
+        if keep is None:
+            stopping_criteria = stopping_criteria.clone()
+        else:
+            # Scoring rows never join the decode loop.
+            inputs = _reindex_model_inputs_arspec(inputs, keep, self._num_spec_tokens)
+            extra_inputs = extra_inputs.update(keep)
+            next_token_ids = next_token_ids[keep.indices]
+            if imported_decode:
+                num_new_tokens = num_new_tokens[keep.indices]
+            stopping_criteria = stopping_criteria.update(keep)
+            sampling_delta = reindex_sampling_delta(sampling_delta, keep)
         output_ids = extra_inputs.output_token_ids if imported_decode else next_token_ids
         if output_ids is None:
             output_ids = next_token_ids
