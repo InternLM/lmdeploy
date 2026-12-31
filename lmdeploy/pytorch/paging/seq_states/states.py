@@ -4,12 +4,12 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from lmdeploy.pytorch.messages import MessageStatus, SchedulerSequence, SequenceManager
+from lmdeploy.pytorch.paging.state_manager import StateManager
 
 if TYPE_CHECKING:
     from lmdeploy.pytorch.kv_connector.base import KVConnectorBase
     from lmdeploy.pytorch.paging.block_manager import BaseBlockManager
     from lmdeploy.pytorch.paging.block_trie.checkpoint_lifecycle import StateCheckpointLifecycle
-    from lmdeploy.pytorch.paging.state_manager import StateManager
 
 
 class SequenceLifecycle:
@@ -37,6 +37,7 @@ class SequenceLifecycle:
         self._pd_submitted = 0
         self._pd_completed = 0
         self._pd_deferred: dict[int, list[np.ndarray]] = {}
+        self._pd_deferred_states: dict[int, list[int]] = {}
 
     def submit_pd_forward(self, seqs: list[SchedulerSequence]) -> int:
         """Record table users before dispatch can yield to session cleanup."""
@@ -70,15 +71,15 @@ class SequenceLifecycle:
         batch = self._pd_deferred.pop(forward_id, ())
         for blocks in batch:
             self._block_manager.release_logical_blocks(blocks)
-        return bool(batch)
+        states = self._pd_deferred_states.pop(forward_id, ())
+        for state_id in states:
+            self._state_manager.free_state(state_id)
+        return bool(batch or states)
 
     def drain_pd_forwards(self) -> None:
         """Retire discarded or failed dispatches only after worker drain."""
-        for batch in self._pd_deferred.values():
-            for blocks in batch:
-                self._block_manager.release_logical_blocks(blocks)
-        self._pd_deferred.clear()
-        self._pd_completed = self._pd_submitted
+        while self._pd_completed < self._pd_submitted:
+            self.complete_pd_forward(self._pd_completed + 1)
 
     def new_sequence_id(self) -> int:
         return self._seq_manager.new_sequence_id()
@@ -153,9 +154,13 @@ class SequenceLifecycle:
                 seq.logical_blocks.reset()
             else:
                 self._block_manager.free(seq)
-        seq.pd_forward_id = 0
         if seq.logical_state >= 0:
+            if isinstance(self._state_manager, StateManager) and not self.can_release_blocks(seq):
+                # Keep legacy state alive for the same forward that still owns its KV pages.
+                self._state_manager.retain_state(seq.logical_state)
+                self._pd_deferred_states.setdefault(seq.pd_forward_id, []).append(seq.logical_state)
             self._state_manager.free(seq)
+        seq.pd_forward_id = 0
         seq.set_step(0)
 
     def disable_connector(self) -> None:

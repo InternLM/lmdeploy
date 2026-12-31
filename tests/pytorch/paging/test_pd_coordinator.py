@@ -674,3 +674,56 @@ def test_receive_does_not_count_unavailable_hanging_blocks(hold, monkeypatch):
     assert scheduler.schedule_migration() == [incoming]
     assert stopped.num_blocks == 0
     assert scheduler.block_manager.get_num_free_gpu_blocks() == 4
+
+
+@pytest.mark.parametrize('retire', ['completion', 'drain'])
+def test_pd_receive_does_not_reuse_pending_legacy_state(retire):
+    def build_scheduler(role):
+        cache = CacheConfig(max_batches=2, block_size=4, num_gpu_blocks=8, num_cpu_blocks=0,
+                            states_shapes=[((2,), torch.float32)], num_state_caches=4, role=role)
+        return Scheduler(SchedulerConfig(max_batches=2, max_session_len=32), cache,
+                         SequenceMeta(4, strategy=ARSequenceStrategy()))
+
+    prefill = build_scheduler(EngineRole.Prefill)
+    source = prefill.add_session(1).add_sequence(np.arange(8), preserve_cache=True)
+    source.pd_prompt_tokens = np.arange(8)
+    source.sampling_param.random_seed = 42
+    prefill.block_manager.allocate(source)
+    prefill.state_manager.allocate(source)
+    source.update_token_ids(np.array([8]), mode=UpdateTokenMode.PREFILL)
+    handoff = prefill.pd_coordinator.publish(source, 'schema', [])
+
+    decode = build_scheduler(EngineRole.Decode)
+    old = decode.add_session(2).add_sequence(np.arange(6))
+    decode.block_manager.allocate(old)
+    decode.state_manager.allocate(old)
+    old_blocks = set(old.logical_blocks.get_real_blocks().tolist())
+    old_slot = old.logical_state
+    lifecycle = decode.sequence_lifecycle
+    first = lifecycle.submit_pd_forward([old])
+    last = lifecycle.submit_pd_forward([old])
+    decode.end_session(old.session_id)
+    assert old.logical_state == -1
+    assert not lifecycle.complete_pd_forward(first)
+
+    migration = MigrationRequest(protocol=MigrationProtocol.RDMA, remote_engine_id='prefill',
+                                 remote_session_id=1, handoff=handoff)
+    incoming = decode.add_session(3).add_sequence(np.arange(8), migration_request=migration)
+    coordinator = decode.pd_coordinator
+    coordinator.enqueue_receive(incoming)
+    coordinator.receives[incoming.seq_id].lease_deadline = monotonic() + 300
+    assert decode.schedule_migration() == [incoming]
+    receive = coordinator.receives[incoming.seq_id].request
+    assert old_blocks.isdisjoint(dst for _, dst in receive.block_pairs)
+
+    # The sender transfers B's recurrent state before A's submitted write.
+    slots = torch.zeros(4, 2)
+    slots[receive.legacy_state_id].fill_(5)
+    slots[old_slot].add_(1)
+    torch.testing.assert_close(slots[receive.legacy_state_id], torch.full((2,), 5.))
+
+    if retire == 'completion':
+        assert lifecycle.complete_pd_forward(last)
+    else:
+        lifecycle.drain_pd_forwards()
+    assert decode.state_manager.allocate_state() == old_slot
