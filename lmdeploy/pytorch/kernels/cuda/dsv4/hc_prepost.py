@@ -30,7 +30,7 @@ def _hc_pre_reduce_kernel(
     hc_mult: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    row_id = tl.program_id(0)
+    row_id = tl.program_id(0).to(tl.int64)
     d_tile = tl.program_id(1)
     offs_d = d_tile * BLOCK_D + tl.arange(0, BLOCK_D)
     mask = offs_d < dim
@@ -56,7 +56,7 @@ def _hc_pre_reduce_norm_kernel(
     dim: tl.constexpr, hc_mult: tl.constexpr, eps: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    row_id = tl.program_id(0)
+    row_id = tl.program_id(0).to(tl.int64)
     offs_d = tl.arange(0, BLOCK_D)
     mask = offs_d < dim
     acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
@@ -120,7 +120,7 @@ def _hc_post_expand_kernel(
     BLOCK_D: tl.constexpr,
     STORE_FP32: tl.constexpr,
 ):
-    row_h = tl.program_id(0)
+    row_h = tl.program_id(0).to(tl.int64)
     row_id = row_h // hc_mult
     out_h = row_h - row_id * hc_mult
     d_tile = tl.program_id(1)
