@@ -242,28 +242,41 @@ def test_ray_executor_aborts_workers_after_failed_init(monkeypatch):
     executor.workers = workers
     shutdown_calls = []
     killed_workers = []
+    logged = []
+    order = []
     init_error = RuntimeError('injected init failure')
 
     def fail_init(_):
         raise init_error
 
+    def log_error(fmt, *args):
+        order.append('log')
+        logged.append(fmt % args)
+
     def kill_worker(worker):
+        order.append('kill')
         killed_workers.append(worker)
         if worker is workers[0]:
             raise RuntimeError('injected kill failure')
 
     def shutdown():
+        order.append('shutdown')
         shutdown_calls.append(True)
         raise RuntimeError('injected shutdown failure')
 
     executor.ray_ctx = SimpleNamespace(shutdown=shutdown)
     monkeypatch.setattr(ExecutorBase, 'init', fail_init)
     monkeypatch.setattr(ray_executor_module.ray, 'kill', kill_worker)
+    monkeypatch.setattr(ray_executor_module.logger, 'error', log_error)
 
     with pytest.raises(RuntimeError, match='injected init failure') as exc_info:
         executor.init()
 
     assert exc_info.value is init_error
+    assert order == ['log', 'kill', 'kill', 'shutdown']
+    assert len(logged) == 1
+    assert logged[0].startswith('RayExecutor init failed:\nTraceback (most recent call last):')
+    assert logged[0].rstrip('\n').endswith('RuntimeError: injected init failure')
     assert killed_workers == workers
     assert shutdown_calls == [True]
 

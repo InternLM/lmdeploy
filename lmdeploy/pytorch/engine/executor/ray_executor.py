@@ -3,6 +3,7 @@ import asyncio
 import contextlib
 import copy
 import os
+import traceback
 from collections import deque
 from typing import Any
 
@@ -385,6 +386,9 @@ class RayExecutor(ExecutorBase):
         try:
             super().init()
         except BaseException:
+            # Inside a Ray actor, the teardown below replaces the actor error with
+            # a Ray shutdown failure; log the cause first.
+            logger.error('RayExecutor init failed:\n%s', traceback.format_exc())
             for worker in self.workers:
                 with contextlib.suppress(Exception):
                     ray.kill(worker)
